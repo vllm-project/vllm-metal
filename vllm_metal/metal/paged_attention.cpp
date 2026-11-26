@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
-#include <optional>
 
 // ---------------------------------------------------------------------------
 // Library caching
@@ -101,12 +100,6 @@ NaxPrefillTraceResult take_nax_prefill_dispatch_trace() {
   g_nax_prefill_trace_append_ns = 0;
   return result;
 }
-
-// Split a mixed batch's decode rows on pre-M5 GPUs only when they carry at
-// least this much KV work (the sum of their context lengths). #1159 measured
-// it on M1 Max and M5 with the split's halves serialized, which pre-M5 GPUs
-// keep. On M5 the halves run concurrently and every batch splits.
-constexpr int64_t kMixedDecodeMinWork = 512;
 
 // Window mode for spec-decode verification (per-token kernel): query rows
 // per threadgroup (2 = the measured register/occupancy sweet spot on Apple
@@ -235,29 +228,6 @@ static const bool nax_gqa_prefill_enabled_ = []() {
   const char* value = std::getenv("VLLM_METAL_NAX_GQA_PREFILL");
   return value == nullptr || std::string(value) == "1";
 }();
-
-// Pre-M5 GPUs keep #1159's mixed split: serialized halves and the
-// decode-work floor. On M2 Ultra the concurrent halves were slower than the
-// serialized split for one or two long decode rows (#1189), so they stay M5
-// only until that is understood. -1 follows the hardware; 0 or 1 forces the
-// M5 or pre-M5 split. Set only by `_override_pre_m5_mixed_split_for_test`.
-static std::atomic<int> g_test_pre_m5_mixed_split{-1};
-
-static bool pre_m5_mixed_split() {
-  const int override = g_test_pre_m5_mixed_split.load(std::memory_order_relaxed);
-  if (override >= 0) return override != 0;
-  static const bool pre_m5 = !metal::device(Device::gpu).mtl_device()->supportsFamily(
-      static_cast<MTL::GPUFamily>(hardware::kApple10));
-  return pre_m5;
-}
-
-int override_pre_m5_mixed_split_for_test(int pre_m5) {
-  if (pre_m5 < -1 || pre_m5 > 1)
-    throw std::invalid_argument(
-        "pre-M5 mixed split override must be -1, 0 or 1 (got " +
-        std::to_string(pre_m5) + ")");
-  return g_test_pre_m5_mixed_split.exchange(pre_m5, std::memory_order_relaxed);
-}
 
 void init_nax_library_path(const std::string& path) {
   init_library_path("paged_attention_nax_kern", path);
@@ -661,7 +631,6 @@ struct PagedAttentionMetadata {
   bool use_sinks;
   bool nax_ready;
   bool nax_enabled;
-  bool pre_m5_mixed_split;
   int num_decode_requests;
   int num_decode_tokens;
   int max_decode_context_len;
@@ -766,20 +735,13 @@ static PagedAttentionPlan select_paged_attention_route(
 
   // Split ordinary decode rows from NAX or tiled prefill: a one-row decode
   // sequence would otherwise occupy a whole BQ-row prefill tile with no
-  // KV-length parallelism. On M5 the two halves run concurrently, so the
-  // split pays no serialization cost even for short decode rows
-  // (tools/benchmark/mixed_decode_split_benchmark.py). Pre-M5 GPUs serialize
-  // the halves and keep the decode-work floor (see pre_m5_mixed_split). The
-  // decode-prefix length plan carries the exact work; without one, the
-  // longest row is a lower bound on it, so uneven rows are never split on
-  // overcounted work. Spec verify windows keep their whole-batch route.
-  const int64_t decode_work =
-      m.gqa_length_plan.num_requests == m.num_decode_requests
-      ? m.gqa_length_plan.total_length : m.max_decode_context_len;
+  // KV-length parallelism. The two halves run concurrently, so the split
+  // pays no serialization cost and needs no decode-work floor, even for one
+  // short decode row (tools/benchmark/mixed_decode_split_benchmark.py).
+  // Spec verify windows keep their whole-batch route.
   const bool split_mixed_batch = m.num_decode_requests > 0
       && m.num_decode_requests < num_seqs
       && m.num_decode_tokens == m.num_decode_requests
-      && (!m.pre_m5_mixed_split || decode_work >= kMixedDecodeMinWork)
       && (use_nax || tile_config.has_value());
   PagedAttentionPlan plan;
   plan.total_q_tokens = total_q_tokens;
@@ -1255,7 +1217,6 @@ static void dispatch_paged_attention_v2_online(
   metadata.use_sinks = sinks != nullptr;
   metadata.nax_ready = nax_lib_ready_;
   metadata.nax_enabled = nax_enabled_;
-  metadata.pre_m5_mixed_split = pre_m5_mixed_split();
   metadata.num_decode_requests = num_decode_requests;
   metadata.num_decode_tokens = num_decode_tokens;
   metadata.max_decode_context_len = max_decode_context_len;
@@ -1355,15 +1316,13 @@ static void dispatch_paged_attention_mixed(
       metadata.gqa_length_plan.num_requests == metadata.num_decode_requests;
   const bool nax = plan.route == PagedAttentionRoute::MixedNaxSplit ||
       plan.route == PagedAttentionRoute::MixedNaxUnsplit;
-  // Both halves write disjoint rows of `out`. MLX's hazard tracking only sees
-  // the shared buffer and would serialize them, so on M5 encode them in one
-  // concurrent scope; a split-KV reduce inside it adds its own barrier.
-  // Pre-M5 GPUs keep the serialized halves (see pre_m5_mixed_split).
+  // Both halves write disjoint rows of `out`, so they are independent on
+  // every GPU. MLX's hazard tracking only sees the shared buffer and would
+  // serialize them; encode them in one concurrent scope instead. A split-KV
+  // reduce inside it adds its own barrier.
   auto& enc = metal::get_command_encoder(arrays.s);
-  const bool concurrent = !metadata.pre_m5_mixed_split;
   {
-    std::optional<metal::CommandEncoder::ConcurrentContext> scope;
-    if (concurrent) scope.emplace(enc);
+    metal::CommandEncoder::ConcurrentContext scope(enc);
     // Decode rows lead the batch, so the first prefill sequence starts at
     // q-block cu_seqlens_q[D] / BQ + D with D = num_decode_requests.
     if (nax) {
@@ -1403,7 +1362,7 @@ static void dispatch_paged_attention_mixed(
         metadata.max_decode_context_len,
         metadata.num_decode_tokens, metadata.gqa_disabled, /*force_gqa=*/false,
         prefix_plan ? metadata.gqa_length_plan : GqaDecodeLengthPlan{},
-        -1, -1, concurrent);
+        -1, -1, /*concurrent=*/true);
     g_last_nax_split.store(nax_split, std::memory_order_relaxed);
     g_last_nax_heads_per_tg.store(nax_heads_per_tg, std::memory_order_relaxed);
   }
