@@ -2598,6 +2598,168 @@ class TestMetalPlatform:
         MetalPlatform.check_and_update_config(vllm_config)
         assert vllm_config.scheduler_config.disable_chunked_mm_input is False
 
+    @staticmethod
+    def _block_fp8_model_config(
+        *,
+        model_type: str = "qwen3",
+        architectures: list[str] | None = None,
+        quantization: str | None = None,
+        multimodal_config: MultiModalConfig | None = None,
+        block_fp8: bool = True,
+    ) -> SimpleNamespace:
+        hf_kwargs: dict[str, object] = {
+            "model_type": model_type,
+            "architectures": architectures or ["Qwen3ForCausalLM"],
+        }
+        if block_fp8:
+            hf_kwargs["quantization_config"] = {
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128],
+            }
+        return SimpleNamespace(
+            quantization=quantization,
+            enable_sleep_mode=False,
+            model="test-model",
+            disable_cascade_attn=False,
+            tokenizer=None,
+            max_model_len=128,
+            multimodal_config=multimodal_config,
+            hf_config=SimpleNamespace(**hf_kwargs),
+            hf_text_config=None,
+            is_hybrid=False,
+        )
+
+    def test_check_and_update_config_rejects_unsupported_block_fp8_target(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vllm_metal.quant.awq_config import UnsupportedQuantizationConfigError
+
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        vllm_config = self._platform_config(model_config=self._block_fp8_model_config())
+
+        with pytest.raises(UnsupportedQuantizationConfigError, match="qwen3.*bf16"):
+            MetalPlatform.check_and_update_config(vllm_config)
+
+    def test_check_and_update_config_rejects_unsupported_block_fp8_engine_config(
+        self, tmp_path
+    ) -> None:
+        from pydantic import ValidationError
+
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    **TINY_QWEN3_CONFIG,
+                    "quantization_config": {
+                        "activation_scheme": "dynamic",
+                        "fmt": "e4m3",
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Pydantic wraps ValueError subclasses raised inside VllmConfig validation.
+        with pytest.raises(ValidationError) as excinfo:
+            EngineArgs(
+                model=str(tmp_path),
+                skip_tokenizer_init=True,
+                max_model_len=128,
+            ).create_engine_config()
+
+        msg = str(excinfo.value)
+        assert "qwen3" in msg
+        assert "weight_block_size=[128, 128]" in msg
+
+    def test_check_and_update_config_allows_qwen35_moe_block_fp8_override(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        reset_config()
+        try:
+            model_config = self._block_fp8_model_config(
+                model_type="qwen3_5_moe",
+                architectures=["Qwen3_5MoeForConditionalGeneration"],
+                multimodal_config=MultiModalConfig(),
+            )
+            vllm_config = self._platform_config(
+                model_config=model_config,
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+            )
+
+            MetalPlatform.check_and_update_config(vllm_config)
+            assert model_config.multimodal_config is None
+        finally:
+            reset_config()
+
+    @pytest.mark.parametrize(
+        ("backend", "quantization", "mode", "multimodal"),
+        [
+            ("mlx", "gguf", None, False),
+            ("mlx", None, "multimodal-native", True),
+            ("mps", None, None, False),
+        ],
+        ids=["gguf", "mlx-vlm-native", "mps-backend"],
+    )
+    def test_check_and_update_config_skips_block_fp8_outside_mlx_lm(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        backend: str,
+        quantization: str | None,
+        mode: str | None,
+        multimodal: bool,
+    ) -> None:
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", backend)
+        if backend == "mps":
+            monkeypatch.setattr(
+                "vllm_metal.pytorch_backend.worker.configure_mps",
+                lambda *_args, **_kwargs: None,
+            )
+        if mode is not None:
+            monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", mode)
+        reset_config()
+        try:
+            model_config = self._block_fp8_model_config(
+                model_type="qwen3_vl" if multimodal else "qwen3",
+                architectures=(
+                    ["Qwen3VLForConditionalGeneration"]
+                    if multimodal
+                    else ["Qwen3ForCausalLM"]
+                ),
+                quantization=quantization,
+                multimodal_config=MultiModalConfig() if multimodal else None,
+            )
+            vllm_config = self._platform_config(
+                model_config=model_config,
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+            )
+
+            MetalPlatform.check_and_update_config(vllm_config)
+        finally:
+            reset_config()
+
+    def test_check_and_update_config_rejects_block_fp8_draft_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vllm_metal.quant.awq_config import UnsupportedQuantizationConfigError
+
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        vllm_config = self._platform_config(
+            model_config=self._block_fp8_model_config(block_fp8=False),
+            speculative_config=SimpleNamespace(
+                method="draft_model",
+                custom_method=None,
+                num_speculative_tokens=3,
+                dspark_draft_topk=None,
+                draft_model_config=self._block_fp8_model_config(),
+            ),
+        )
+
+        with pytest.raises(UnsupportedQuantizationConfigError, match="draft model"):
+            MetalPlatform.check_and_update_config(vllm_config)
+
 
 class TestKvBudgetBytes:
     """Tests for paged-attention base KV budget calculation.
