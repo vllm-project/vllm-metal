@@ -45,7 +45,12 @@ from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_Q4,
     DSPARK_Q4_GROUP_SIZE,
 )
-from vllm_metal.v1.dflash import DFlashConfig, DFlashModel
+from vllm_metal.v1.dflash import (
+    DFlashConfig,
+    DFlashModel,
+    default_rope_theta,
+    speculators_layout,
+)
 from vllm_metal.v1.draft_checkpoint import COMMON_DRAFT_OPTIONS, load_draft_weights
 
 _DSPARK_OPTIONS = {
@@ -121,19 +126,7 @@ class DSparkConfig:
     ) -> DSparkConfig:
         if raw.get("markov_head_type") != "vanilla":
             raise ValueError("DSpark requires an explicit vanilla markov_head_type")
-        rope = raw.get("rope_parameters")
-        if rope is None:
-            rope = {}
-        if not isinstance(rope, dict) or set(rope) - {"rope_type", "rope_theta"}:
-            raise ValueError("DSpark requires full default RoPE")
-        if rope.get("rope_type", "default") != "default":
-            raise ValueError("DSpark requires full default RoPE")
-        if (
-            "rope_theta" in raw
-            and "rope_theta" in rope
-            and raw["rope_theta"] != rope["rope_theta"]
-        ):
-            raise ValueError("Conflicting DSpark rope_theta values")
+        rope_theta = default_rope_theta(raw, "DSpark")
         try:
             values = {
                 f.name: raw[f.name]
@@ -141,7 +134,7 @@ class DSparkConfig:
                 if f.name != "rope_theta"
             }
             values["target_layer_ids"] = tuple(values["target_layer_ids"])
-            values["rope_theta"] = rope.get("rope_theta", raw.get("rope_theta"))
+            values["rope_theta"] = rope_theta
             config = cls(
                 backbone=DFlashConfig(**values),
                 markov_rank=raw["markov_rank"],
@@ -166,72 +159,18 @@ class DSparkConfig:
     ) -> DSparkConfig:
         if target is None:
             raise ValueError("Speculators DSpark requires the target configuration")
-        backbone = raw.get("transformer_layer_config")
-        metadata = raw.get("speculators_config")
-        if (
-            raw.get("architectures") not in (["DSparkDraftModel"], ["DSparkSpeculator"])
-            or not isinstance(backbone, Mapping)
-            or backbone.get("model_type") != "qwen3"
-            or not isinstance(metadata, Mapping)
-            or metadata.get("algorithm") != "dspark"
-        ):
-            raise ValueError("Expected a Qwen3 Speculators DSpark checkpoint")
+        merged, windows, causal_blocks = speculators_layout(
+            raw,
+            target,
+            algorithm="dspark",
+            architectures=("DSparkDraftModel", "DSparkSpeculator"),
+            options=_DSPARK_OPTIONS,
+            name="DSpark",
+        )
         if raw.get("sample_from_anchor") is not True:
             raise ValueError("Speculators DSpark requires sample_from_anchor=True")
-        if raw.get("draft_vocab_size") != backbone.get("vocab_size"):
-            raise ValueError("Speculators DSpark requires the full target vocabulary")
-        if raw.get("target_hidden_size") not in (None, backbone.get("hidden_size")):
-            raise ValueError("Speculators DSpark requires matching target hidden size")
-        for source in (raw, backbone):
-            for name, expected in _DSPARK_OPTIONS.items():
-                if name not in {"use_sliding_window", "sliding_window"} and (
-                    source.get(name, expected) != expected
-                ):
-                    raise ValueError(f"Unsupported DSpark {name}: {source[name]!r}")
-        layers = backbone.get("layer_types")
-        if (
-            not isinstance(layers, list)
-            or len(layers) != backbone.get("num_hidden_layers")
-            or any(
-                kind not in ("full_attention", "sliding_attention") for kind in layers
-            )
-        ):
-            raise ValueError(
-                "Speculators DSpark requires explicit attention layer types"
-            )
-        sliding = "sliding_attention" in layers
-        window = backbone.get("sliding_window")
-        if sliding and (type(window) is not int or window < 1):
-            raise ValueError("Speculators DSpark requires a positive sliding window")
-        if backbone.get("use_sliding_window", sliding) is not sliding:
-            raise ValueError("Conflicting Speculators DSpark sliding-window settings")
-        non_causal = raw.get("sliding_window_non_causal", False)
-        if type(non_causal) is not bool:
-            raise ValueError("DSpark sliding_window_non_causal must be a boolean")
-        taps = raw.get("aux_hidden_state_layer_ids")
-        count = target.get("num_hidden_layers")
-        if (
-            type(count) is not int
-            or not isinstance(taps, list)
-            or not taps
-            or any(type(i) is not int or not 1 <= i < count for i in taps)
-        ):
-            raise ValueError(
-                "Speculators DSpark requires interior target hidden-state taps"
-            )
-        # Speculators uses hidden-state tuple indices directly, unlike DeepSpec's
-        # decoder indices. Preserve its attention policy separately from geometry.
         config = cls._from_fields(
-            {
-                **raw,
-                **backbone,
-                "num_target_layers": count,
-                "target_layer_ids": [i - 1 for i in taps],
-            },
-            context_windows=tuple(
-                window if kind == "sliding_attention" else None for kind in layers
-            ),
-            causal_blocks=not non_causal,
+            merged, context_windows=windows, causal_blocks=causal_blocks
         )
         config.backbone.validate_target(target)
         return config

@@ -56,12 +56,14 @@ def load_draft_weights(
     *,
     model_name: str,
     strip_prefix: str = "",
+    skip: frozenset[str] = frozenset(),
 ) -> None:
     """Load one unsharded checkpoint, preserving its uniform floating precision.
 
     Config and target compatibility must be validated by the caller first.
     ``strip_prefix`` removes a model-side namespace when deriving checkpoint names;
     DSpark's shared backbone is nested under ``backbone.`` only in the model.
+    ``skip`` names checkpoint tensors the model deliberately does not own.
     """
     files = sorted(path.glob("*.safetensors"))
     if len(files) != 1 or (path / "model.safetensors.index.json").exists():
@@ -77,7 +79,7 @@ def load_draft_weights(
     }
     # Check headers before evaluating any checkpoint or randomly initialized weight.
     with safe_open(files[0], framework="numpy") as stream:
-        if set(stream.keys()) != expected.keys():
+        if set(stream.keys()) - skip != expected.keys():
             raise ValueError(
                 f"{model_name} checkpoint tensor names do not match the model"
             )
@@ -97,7 +99,8 @@ def load_draft_weights(
             )
     weights = cast(dict[str, mx.array], mx.load(files[0]))
     model.load_weights(
-        [(names[name], value) for name, value in weights.items()], strict=True
+        [(names[name], value) for name, value in weights.items() if name not in skip],
+        strict=True,
     )
     model.eval()
     mx.eval(model.parameters())
