@@ -6,9 +6,9 @@ checkpoint on disk and each MoE layer reads the experts its tokens route to,
 through a cache in unified memory. This serves MoE models that do not fit in
 memory when fully loaded.
 
-The compute path is unchanged. The experts a step touches are stacked and the
-layer runs mlx-lm's own `SwitchGLU` forward on them, so outputs are identical
-to the fully resident model.
+Each step stacks the selected expert weights and remaps the router's indices
+to their positions in the stack. The layer uses mlx-lm's `SwitchGLU` with the
+checkpoint's projection weights and quantization settings.
 
 ## Quick Start
 
@@ -23,7 +23,7 @@ vllm serve mlx-community/Qwen1.5-MoE-A2.7B-Chat-4bit \
 |-----|-------------|
 | `moe_expert_offload.cache_gb` | Memory for cached experts, in GiB. Required to enable offloading. |
 
-The cache retains at most `cache_gb` of expert weights between calls. A long
+The cache retains at most `cache_gb` GiB of expert weights between calls. A long
 prefill can touch every expert in a layer. Those weights must stay available
 until MLX stacks them, even when they exceed the cache size. KV sizing
 therefore reserves the larger of the cache and the largest expert layer, plus

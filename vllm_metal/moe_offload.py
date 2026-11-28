@@ -4,9 +4,8 @@
 Experts are the bulk of an MoE checkpoint, but each token uses only ``top_k``
 of them. With offloading enabled, the expert tensors stay on disk and each
 MoE layer reads the experts its tokens route to, through a byte-bounded LRU
-cache. The compute path is unchanged: the touched experts are stacked and the
-layer runs mlx-lm's own ``SwitchGLU`` forward on them, so outputs are identical
-to the fully resident model.
+cache. The layer stacks the selected weights and runs mlx-lm's own
+``SwitchGLU`` forward with remapped expert indices.
 
 Two checkpoint layouts are read in place: experts stacked under
 ``<block>.switch_mlp`` (mlx-community conversions) and one tensor per expert

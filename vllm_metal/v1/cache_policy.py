@@ -979,12 +979,11 @@ class WorkerCachePlanner:
                     "memory budget before KV sizing.",
                     workspace / 2**20,
                 )
-        if get_config().moe_expert_cache_bytes:
-            # The expert store budgets cached weights and the working set
-            # needed to assemble one layer after profiling.
-            expert_bytes = self._worker.model_runner.moe_expert_reserved_bytes
-            overhead += expert_bytes
-            future_reserved_bytes += expert_bytes
+        # The installed store reserves retained weights and the working set
+        # for one expert layer. A runner without a store reserves zero.
+        expert_bytes = self._worker.model_runner.moe_expert_reserved_bytes
+        overhead += expert_bytes
+        future_reserved_bytes += expert_bytes
         usable_metal = int(metal_limit * fraction)
         kv_budget = (
             explicit
