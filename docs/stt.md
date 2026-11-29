@@ -32,6 +32,15 @@ Any OpenAI Whisper checkpoint (HuggingFace or MLX format):
 
 MLX-format weights (e.g. from `mlx-community`) are also supported.
 
+For a single concurrent request, Whisper Tiny needs a batch token budget large
+enough for its 1,500-token audio input. With only `--max-num-seqs 1`, vLLM
+derives a budget of 448 tokens from the decoder length and fails at startup.
+Set both options when limiting concurrency:
+
+```bash
+vllm serve openai/whisper-tiny.en --max-num-seqs 1 --max-num-batched-tokens 1500
+```
+
 ### Qwen3-ASR
 
 | Model | Parameters | HuggingFace ID |
