@@ -160,7 +160,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable lazy GDN kernels by default.
     # Set to "0" to force the eager conv / C++ recurrent fallback path.
     "VLLM_METAL_GDN_LAZY_KERNELS": _bool("VLLM_METAL_GDN_LAZY_KERNELS", True),
-    # SIMD-cooperative Metal kernels for GGUF Q2_K/Q3_K/Q6_K (default on).
+    # Temporary kill switch for GGUF Q2_K/Q3_K/Q6_K SIMD kernels (default on,
+    # read on tensor load); set to "0" to restore the previous per-row kernels.
     "VLLM_METAL_GGUF_FAST_QMV": _bool("VLLM_METAL_GGUF_FAST_QMV", True),
     # One-step-ahead decode pipelining (default on). Eligible pure-decode
     # native samples (including seeded requests) defer the sync one step so the
