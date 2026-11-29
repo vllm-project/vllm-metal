@@ -48,6 +48,20 @@ as ``db * grid[qs[c] | ((qh[c/4] >> 2*(c%4)) & 3) << 8][e%8] * sign`` with
 ``db = d * (0.5 + sc[e/16]) * 0.25``, where ``sc[h]`` is nibble ``h%2`` of
 ``scales[h/2]``; ``sign`` is bit ``e%8`` of ``signs[c]``, set meaning
 negative.
+
+An IQ2_XS superblock is 74 bytes for 256 weights: an fp16 ``d``, 32
+little-endian uint16 ``qs``, one per 8-element chunk, and IQ2_S's eight bytes
+of 4-bit scales. Element ``e`` of chunk ``c = e/8`` decodes as
+``db * grid[qs[c] & 511][e%8] * sign`` with IQ2_S's ``db``; ``sign`` is bit
+``e%8`` of ``ksigns[qs[c] >> 9]``.
+
+An IQ2_XXS superblock is 66 bytes for 256 weights: an fp16 ``d`` and two
+little-endian uint32 words per 32-element group ``g``. The first holds four
+grid-index bytes, one per 8-element chunk; the second holds four 7-bit sign
+indices and, in its top four bits, the scale. Element ``e`` decodes as
+``db * grid[byte (e%32)/8 of word 0][e%8] * sign`` with
+``db = d * (0.5 + (aux >> 28)) * 0.25``, ``aux`` being word 1; ``sign`` is bit
+``e%8`` of ``ksigns[(aux >> (7*((e%32)/8))) & 0x7F]``.
 """
 
 from __future__ import annotations
@@ -58,7 +72,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 from gguf import GGML_QUANT_SIZES, GGMLQuantizationType
-from gguf.quants import IQ2_S, IQ2_XXS, IQ3_XXS
+from gguf.quants import IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS
 
 # qtypes executed from raw GGUF block bytes by the kernels below (#761).
 _RAW_KERNEL_BITS: dict[GGMLQuantizationType, int] = {
@@ -67,6 +81,8 @@ _RAW_KERNEL_BITS: dict[GGMLQuantizationType, int] = {
     GGMLQuantizationType.Q6_K: 6,
     GGMLQuantizationType.IQ3_XXS: 3,
     GGMLQuantizationType.IQ2_S: 2,
+    GGMLQuantizationType.IQ2_XS: 2,
+    GGMLQuantizationType.IQ2_XXS: 2,
 }
 RAW_KERNEL_GGUF_TYPES = frozenset(_RAW_KERNEL_BITS)
 
@@ -76,23 +92,38 @@ def _metal_uint8_table(name: str, values: np.ndarray) -> str:
     return f"constant uint8_t {name}[{values.size}] = {{{body}}};\n"
 
 
-# IQ3_XXS lookup tables, taken from gguf-py so they match the oracle: 256 grid
-# rows of four magnitudes, and 128 sign bytes (bit i set = element i negative).
-IQ3_XXS.init_grid()
-_IQ3XXS_HEADER = _metal_uint8_table(
-    "kIq3xxsGrid", np.asarray(IQ3_XXS.grid, dtype=np.uint8).reshape(-1)
-) + _metal_uint8_table("kIqSigns", np.frombuffer(IQ2_XXS.ksigns, dtype=np.uint8))
-# IQ2_S grid, also from gguf-py: 1024 rows of eight magnitudes, each row
-# packed little-endian into two uint32 words so a chunk takes two loads.
-IQ2_S.init_grid()
-_IQ2S_GRID_WORDS = np.asarray(IQ2_S.grid, dtype=np.uint8).reshape(-1).view("<u4")
-_IQ2S_HEADER = (
-    f"constant uint kIq2sGrid[{_IQ2S_GRID_WORDS.size}] = "
-    f"{{{', '.join(str(int(v)) for v in _IQ2S_GRID_WORDS)}}};\n"
+def _metal_grid_words(name: str, grid: np.ndarray) -> str:
+    # One row of eight magnitudes packed little-endian into two uint32 words,
+    # so an 8-element chunk takes two loads.
+    words = np.asarray(grid, dtype=np.uint8).reshape(-1).view("<u4")
+    body = ", ".join(str(int(v)) for v in words)
+    return f"constant uint {name}[{words.size}] = {{{body}}};\n"
+
+
+# Lookup tables, taken from gguf-py so they match the oracle. The 128 sign
+# bytes (bit i set = element i negative) serve IQ3_XXS, IQ2_XS and IQ2_XXS.
+_IQ_SIGNS = _metal_uint8_table(
+    "kIqSigns", np.frombuffer(IQ2_XXS.ksigns, dtype=np.uint8)
 )
+# IQ3_XXS: 256 grid rows of four magnitudes.
+IQ3_XXS.init_grid()
+_IQ3XXS_HEADER = (
+    _metal_uint8_table(
+        "kIq3xxsGrid", np.asarray(IQ3_XXS.grid, dtype=np.uint8).reshape(-1)
+    )
+    + _IQ_SIGNS
+)
+# IQ2_S, IQ2_XS and IQ2_XXS: 1024, 512 and 256 rows of eight magnitudes.
+IQ2_S.init_grid()
+IQ2_XS.init_grid()
+IQ2_XXS.init_grid()
 _KERNEL_HEADERS: dict[GGMLQuantizationType, str] = {
     GGMLQuantizationType.IQ3_XXS: _IQ3XXS_HEADER,
-    GGMLQuantizationType.IQ2_S: _IQ2S_HEADER,
+    GGMLQuantizationType.IQ2_S: _metal_grid_words("kIq2sGrid", IQ2_S.grid),
+    GGMLQuantizationType.IQ2_XS: _metal_grid_words("kIq2xsGrid", IQ2_XS.grid)
+    + _IQ_SIGNS,
+    GGMLQuantizationType.IQ2_XXS: _metal_grid_words("kIq2xxsGrid", IQ2_XXS.grid)
+    + _IQ_SIGNS,
 }
 
 # Above this flattened batch the per-row qmv kernel loses to a transient
@@ -182,6 +213,42 @@ _IQ2S_DEQUANT_SOURCE = """
     uint word = kIq2sGrid[idx * 2 + (e % 8) / 4];
     float v = db * float((word >> (8 * (e % 4))) & 0xFF);
     out[elem] = static_cast<T>(((b[34 + c] >> (e % 8)) & 1) ? -v : v);
+"""
+
+_IQ2XS_DEQUANT_SOURCE = """
+    uint elem = thread_position_in_grid.x;
+    if (elem >= n[0]) return;
+    uint block = elem / 256;
+    uint e = elem % 256;
+    device const uint8_t* b = blocks + (size_t)block * 74;
+    float d = float(as_type<half>(((device const uint16_t*)b)[0]));
+    uint q = ((device const uint16_t*)(b + 2))[e / 8];
+    uint sc = (b[66 + e / 32] >> (4 * ((e / 16) % 2))) & 0x0F;
+    float db = d * (0.5f + float(sc)) * 0.25f;
+    uint word = kIq2xsGrid[(q & 511) * 2 + (e % 8) / 4];
+    float v = db * float((word >> (8 * (e % 4))) & 0xFF);
+    uint signs = kIqSigns[q >> 9];
+    out[elem] = static_cast<T>(((signs >> (e % 8)) & 1) ? -v : v);
+"""
+
+_IQ2XXS_DEQUANT_SOURCE = """
+    uint elem = thread_position_in_grid.x;
+    if (elem >= n[0]) return;
+    uint block = elem / 256;
+    uint e = elem % 256;
+    device const uint8_t* b = blocks + (size_t)block * 66;
+    float d = float(as_type<half>(((device const uint16_t*)b)[0]));
+    // 66-byte blocks leave the group's words unaligned for a uint32 load,
+    // so assemble the sign/scale word from bytes.
+    device const uint8_t* q = b + 2 + 8 * (e / 32);
+    uint aux = uint(q[4]) | (uint(q[5]) << 8) | (uint(q[6]) << 16)
+        | (uint(q[7]) << 24);
+    float db = d * (0.5f + float(aux >> 28)) * 0.25f;
+    uint k = (e % 32) / 8;
+    uint word = kIq2xxsGrid[uint(q[k]) * 2 + (e % 8) / 4];
+    float v = db * float((word >> (8 * (e % 4))) & 0xFF);
+    uint signs = kIqSigns[(aux >> (7 * k)) & 0x7F];
+    out[elem] = static_cast<T>(((signs >> (e % 8)) & 1) ? -v : v);
 """
 
 # Shared QMV skeleton: one 256-thread threadgroup per row. Thread t strides
@@ -372,6 +439,72 @@ _IQ2S_QMV_BODY = """
         }
 """
 
+_IQ2XS_QMV_BODY = """
+        device const uint8_t* b =
+            blocks + ((size_t)row * blocks_per_row + blk) * 74;
+        float d = float(as_type<half>(((device const uint16_t*)b)[0]));
+        uint sc = (b[66 + grp / 2] >> (4 * (grp % 2))) & 0x0F;
+        float db = d * (0.5f + float(sc)) * 0.25f;
+        // The group's two 8-element chunks are 2*grp and 2*grp+1.
+        device const uint16_t* qs = (device const uint16_t*)(b + 2) + 2 * grp;
+        float w[16];
+        #pragma unroll
+        for (uint h = 0; h < 2; ++h) {
+            uint q = qs[h];
+            uint s = kIqSigns[q >> 9];
+            uint lo = kIq2xsGrid[(q & 511) * 2];
+            uint hi = kIq2xsGrid[(q & 511) * 2 + 1];
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                float mag = float(((i < 4 ? lo : hi) >> (8 * (i % 4))) & 0xFF);
+                w[h * 8 + i] = ((s >> i) & 1) ? -mag : mag;
+            }
+        }
+        uint x_offset = blk * 256 + grp * 16;
+        for (uint batch = 0; batch < NB; ++batch) {
+            device const float* xg =
+                x + (size_t)batch * blocks_per_row * 256 + x_offset;
+            float part = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) part += xg[i] * w[i];
+            acc[batch] += db * part;
+        }
+"""
+
+_IQ2XXS_QMV_BODY = """
+        device const uint8_t* b =
+            blocks + ((size_t)row * blocks_per_row + blk) * 66;
+        float d = float(as_type<half>(((device const uint16_t*)b)[0]));
+        device const uint8_t* q = b + 2 + 8 * (grp / 2);
+        uint aux = uint(q[4]) | (uint(q[5]) << 8) | (uint(q[6]) << 16)
+            | (uint(q[7]) << 24);
+        float db = d * (0.5f + float(aux >> 28)) * 0.25f;
+        // This 16-element half of the 32-element group is chunks
+        // 2*(grp%2) and 2*(grp%2)+1.
+        float w[16];
+        #pragma unroll
+        for (uint h = 0; h < 2; ++h) {
+            uint k = 2 * (grp % 2) + h;
+            uint s = kIqSigns[(aux >> (7 * k)) & 0x7F];
+            uint lo = kIq2xxsGrid[uint(q[k]) * 2];
+            uint hi = kIq2xxsGrid[uint(q[k]) * 2 + 1];
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                float mag = float(((i < 4 ? lo : hi) >> (8 * (i % 4))) & 0xFF);
+                w[h * 8 + i] = ((s >> i) & 1) ? -mag : mag;
+            }
+        }
+        uint x_offset = blk * 256 + grp * 16;
+        for (uint batch = 0; batch < NB; ++batch) {
+            device const float* xg =
+                x + (size_t)batch * blocks_per_row * 256 + x_offset;
+            float part = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) part += xg[i] * w[i];
+            acc[batch] += db * part;
+        }
+"""
+
 # mlx types metal_kernel's return as a plain object; the callable contract
 # lives in its docs, so the constants carry Any.
 _DEQUANT_SOURCES: dict[GGMLQuantizationType, str] = {
@@ -380,6 +513,8 @@ _DEQUANT_SOURCES: dict[GGMLQuantizationType, str] = {
     GGMLQuantizationType.Q6_K: _Q6K_DEQUANT_SOURCE,
     GGMLQuantizationType.IQ3_XXS: _IQ3XXS_DEQUANT_SOURCE,
     GGMLQuantizationType.IQ2_S: _IQ2S_DEQUANT_SOURCE,
+    GGMLQuantizationType.IQ2_XS: _IQ2XS_DEQUANT_SOURCE,
+    GGMLQuantizationType.IQ2_XXS: _IQ2XXS_DEQUANT_SOURCE,
 }
 _QMV_BODIES: dict[GGMLQuantizationType, str] = {
     GGMLQuantizationType.Q2_K: _Q2K_QMV_BODY,
@@ -387,6 +522,8 @@ _QMV_BODIES: dict[GGMLQuantizationType, str] = {
     GGMLQuantizationType.Q6_K: _Q6K_QMV_BODY,
     GGMLQuantizationType.IQ3_XXS: _IQ3XXS_QMV_BODY,
     GGMLQuantizationType.IQ2_S: _IQ2S_QMV_BODY,
+    GGMLQuantizationType.IQ2_XS: _IQ2XS_QMV_BODY,
+    GGMLQuantizationType.IQ2_XXS: _IQ2XXS_QMV_BODY,
 }
 
 # Kernel names stay unique per qtype so Metal caches them separately.
