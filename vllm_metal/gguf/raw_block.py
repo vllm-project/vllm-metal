@@ -52,7 +52,7 @@ negative.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
@@ -466,6 +466,10 @@ _GATHER_QMV_LEGACY_MAX_ASSIGNMENTS_PER_EXPERT = 2
 
 _SIMD_LANES = 32
 _SIMDGROUPS_PER_TG = 2
+_SIMD_DEQUANT_THREADGROUP = 256
+_SIMD_QMV_SMALL_BATCH_MAX = 4  # 4-row acc fits in registers up to B=4
+_SIMD_QMV_ROWS_SMALL_BATCH = 4  # reuse x loads across 4 rows (B<=4, gather)
+_SIMD_QMV_ROWS_LARGE_BATCH = 2  # halve rows for B=5..8 to bound acc registers
 _FAST_QMV_QTYPES: frozenset[GGMLQuantizationType] = frozenset(
     (
         GGMLQuantizationType.Q2_K,
@@ -518,12 +522,18 @@ class GGUFRawBlockTensor:
 
     qweight: mx.array
     qweight_type: GGMLQuantizationType
+    _use_fast_qmv: bool = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self, "qweight_type", self._normalize_qtype(self.qweight_type)
         )
         self._validate_contract()
+        object.__setattr__(
+            self,
+            "_use_fast_qmv",
+            envs.VLLM_METAL_GGUF_FAST_QMV and self.qweight_type in _FAST_QMV_QTYPES,
+        )
 
     @staticmethod
     def _normalize_qtype(value: GGMLQuantizationType | int) -> GGMLQuantizationType:
@@ -692,14 +702,15 @@ class GGUFRawBlockTensor:
         """Materialize the packed bytes backing this quantized tensor."""
         mx.eval(self.qweight)
 
-    def _use_fast_qmv(self) -> bool:
-        return envs.VLLM_METAL_GGUF_FAST_QMV and self.qweight_type in _FAST_QMV_QTYPES
-
     def _qmv(self, x: mx.array) -> mx.array:
         batch = x.shape[0]
-        if self._use_fast_qmv():
+        if self._use_fast_qmv:
             _, qmv_kernel, _ = _fast_kernels()
-            nr = 4 if batch <= 4 else 2
+            nr = (
+                _SIMD_QMV_ROWS_SMALL_BATCH
+                if batch <= _SIMD_QMV_SMALL_BATCH_MAX
+                else _SIMD_QMV_ROWS_LARGE_BATCH
+            )
             row_groups = (self.out_features + nr - 1) // nr
             tg_y = min(_SIMDGROUPS_PER_TG, row_groups)
             (y,) = qmv_kernel(
@@ -734,10 +745,10 @@ class GGUFRawBlockTensor:
         """Dequantize packed byte rows into an ``(rows, in)`` array."""
         n_rows = packed_rows.shape[0]
         n_elements = n_rows * self.in_features
-        if self._use_fast_qmv():
+        if self._use_fast_qmv:
             dequant_kernel, _, _ = _fast_kernels()
             total_chunks = n_elements // 8
-            tg_x = min(_KERNEL_THREADGROUP, max(1, total_chunks))
+            tg_x = min(_SIMD_DEQUANT_THREADGROUP, max(1, total_chunks))
             (out,) = dequant_kernel(
                 inputs=[packed_rows],
                 template=[("T", output_dtype), ("QTYPE", int(self.qweight_type))],
@@ -789,7 +800,7 @@ class GGUFRawBlockTensor:
             )
         assignment_shape = mx.broadcast_shapes(tuple(batch_dims), indices.shape)
         idx = mx.broadcast_to(indices, assignment_shape).flatten()
-        use_fast_qmv = self._use_fast_qmv()
+        use_fast_qmv = self._use_fast_qmv
         assignments_per_expert = (
             _GATHER_QMV_MAX_ASSIGNMENTS_PER_EXPERT
             if use_fast_qmv
@@ -846,7 +857,7 @@ class GGUFRawBlockTensor:
     ) -> mx.array:
         _, _, gather_kernel = _fast_kernels()
         assignments = idx.shape[0]
-        nr = 4
+        nr = _SIMD_QMV_ROWS_SMALL_BATCH
         row_groups = (rows_per_expert + nr - 1) // nr
         tg_y = min(_SIMDGROUPS_PER_TG, row_groups)
         (y,) = gather_kernel(

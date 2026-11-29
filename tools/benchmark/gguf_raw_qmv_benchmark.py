@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Microbenchmark for GGUF raw-block QMV and gather-QMV kernels."""
+"""Microbenchmark for GGUF raw-block QMV/gather-QMV (run: python -m tools.benchmark.gguf_raw_qmv_benchmark)."""
 
 from __future__ import annotations
 
@@ -32,10 +32,25 @@ def _parse_linear_shape(spec: str) -> tuple[str, int, int]:
     return f"{in_f}x{out_f}", in_f, out_f
 
 
-def _time_linear_arm(
-    qt: GGUFRawBlockTensor, x: mx.array, fast: bool, calls: int
-) -> float:
-    os.environ["VLLM_METAL_GGUF_FAST_QMV"] = "1" if fast else "0"
+def _make_arms(
+    raw: np.ndarray, shape: tuple[int, int], qtype: GGMLQuantizationType
+) -> tuple[GGUFRawBlockTensor, GGUFRawBlockTensor]:
+    prev = os.environ.get("VLLM_METAL_GGUF_FAST_QMV")
+    try:
+        os.environ["VLLM_METAL_GGUF_FAST_QMV"] = "0"
+        qt_ref = GGUFRawBlockTensor.from_raw_blocks(raw, shape, qtype)
+        os.environ["VLLM_METAL_GGUF_FAST_QMV"] = "1"
+        qt_fast = GGUFRawBlockTensor(qweight=qt_ref.qweight, qweight_type=qtype)
+    finally:
+        if prev is None:
+            os.environ.pop("VLLM_METAL_GGUF_FAST_QMV", None)
+        else:
+            os.environ["VLLM_METAL_GGUF_FAST_QMV"] = prev
+    qt_ref.eval_arrays()
+    return qt_ref, qt_fast
+
+
+def _time_linear_arm(qt: GGUFRawBlockTensor, x: mx.array, calls: int) -> float:
     mx.synchronize()
     t0 = time.perf_counter()
     outs = [qt.matmul(x) for _ in range(calls)]
@@ -49,10 +64,8 @@ def _time_moe_arm(
     x: mx.array,
     indices: mx.array,
     num_experts: int,
-    fast: bool,
     calls: int,
 ) -> float:
-    os.environ["VLLM_METAL_GGUF_FAST_QMV"] = "1" if fast else "0"
     mx.synchronize()
     t0 = time.perf_counter()
     outs = [qt.gather_matmul(x, indices, num_experts=num_experts) for _ in range(calls)]
@@ -129,8 +142,8 @@ def main() -> int:
         _, block_bytes = GGML_QUANT_SIZES[qtype]
         for label, in_f, out_f in (_parse_linear_shape(s) for s in args.shapes):
             raw = build_kquant_blocks(out_f, in_f, qtype, seed=args.seed)
-            qt = GGUFRawBlockTensor.from_raw_blocks(raw, (out_f, in_f), qtype)
-            qt.eval_arrays()
+            qt_ref, qt_fast = _make_arms(raw, (out_f, in_f), qtype)
+            arm_tensors = {"ref": qt_ref, "fast": qt_fast}
             weight_bytes = out_f * (in_f // 256) * block_bytes
 
             for dname in args.dtypes:
@@ -140,10 +153,8 @@ def main() -> int:
                     x = mx.random.normal((batch, in_f)).astype(dtype)
                     mx.eval(x)
 
-                    os.environ["VLLM_METAL_GGUF_FAST_QMV"] = "0"
-                    ref_out = qt.matmul(x)
-                    os.environ["VLLM_METAL_GGUF_FAST_QMV"] = "1"
-                    fast_out = qt.matmul(x)
+                    ref_out = qt_ref.matmul(x)
+                    fast_out = qt_fast.matmul(x)
                     mx.eval(ref_out, fast_out)
                     max_err = float(
                         np.max(
@@ -155,8 +166,8 @@ def main() -> int:
                     )
 
                     for _ in range(args.warmup):
-                        _time_linear_arm(qt, x, False, args.calls)
-                        _time_linear_arm(qt, x, True, args.calls)
+                        _time_linear_arm(qt_ref, x, args.calls)
+                        _time_linear_arm(qt_fast, x, args.calls)
 
                     samples = {"ref": [], "fast": []}
                     for _ in range(args.reps):
@@ -164,7 +175,7 @@ def main() -> int:
                         rng.shuffle(order)
                         for arm in order:
                             samples[arm].append(
-                                _time_linear_arm(qt, x, arm == "fast", args.calls)
+                                _time_linear_arm(arm_tensors[arm], x, args.calls)
                             )
 
                     ref_ms = statistics.median(samples["ref"])
@@ -199,16 +210,16 @@ def main() -> int:
                             "max_abs_err": max_err,
                         }
                     )
-            del qt, raw
+            del qt_ref, qt_fast, arm_tensors, raw
             mx.clear_cache()
 
         # MoE gather_matmul benchmark (Qwen3-30B-A3B expert geometry)
         moe_rows = args.num_experts * args.moe_inter
         raw_moe = build_kquant_blocks(moe_rows, args.moe_hidden, qtype, seed=args.seed)
-        qt_moe = GGUFRawBlockTensor.from_raw_blocks(
+        qt_moe_ref, qt_moe_fast = _make_arms(
             raw_moe, (moe_rows, args.moe_hidden), qtype
         )
-        qt_moe.eval_arrays()
+        moe_arm_tensors = {"ref": qt_moe_ref, "fast": qt_moe_fast}
         expert_bytes = args.moe_inter * (args.moe_hidden // 256) * block_bytes
 
         for dname in args.dtypes:
@@ -223,10 +234,10 @@ def main() -> int:
                 ].astype(mx.uint32)
                 mx.eval(x, indices)
 
-                os.environ["VLLM_METAL_GGUF_FAST_QMV"] = "0"
-                ref_out = qt_moe.gather_matmul(x, indices, num_experts=args.num_experts)
-                os.environ["VLLM_METAL_GGUF_FAST_QMV"] = "1"
-                fast_out = qt_moe.gather_matmul(
+                ref_out = qt_moe_ref.gather_matmul(
+                    x, indices, num_experts=args.num_experts
+                )
+                fast_out = qt_moe_fast.gather_matmul(
                     x, indices, num_experts=args.num_experts
                 )
                 mx.eval(ref_out, fast_out)
@@ -240,12 +251,8 @@ def main() -> int:
                 )
 
                 for _ in range(args.warmup):
-                    _time_moe_arm(
-                        qt_moe, x, indices, args.num_experts, False, args.calls
-                    )
-                    _time_moe_arm(
-                        qt_moe, x, indices, args.num_experts, True, args.calls
-                    )
+                    _time_moe_arm(qt_moe_ref, x, indices, args.num_experts, args.calls)
+                    _time_moe_arm(qt_moe_fast, x, indices, args.num_experts, args.calls)
 
                 samples = {"ref": [], "fast": []}
                 for _ in range(args.reps):
@@ -254,11 +261,10 @@ def main() -> int:
                     for arm in order:
                         samples[arm].append(
                             _time_moe_arm(
-                                qt_moe,
+                                moe_arm_tensors[arm],
                                 x,
                                 indices,
                                 args.num_experts,
-                                arm == "fast",
                                 args.calls,
                             )
                         )
@@ -297,10 +303,9 @@ def main() -> int:
                         "max_abs_err": max_err,
                     }
                 )
-        del qt_moe, raw_moe
+        del qt_moe_ref, qt_moe_fast, moe_arm_tensors, raw_moe
         mx.clear_cache()
 
-    os.environ.pop("VLLM_METAL_GGUF_FAST_QMV", None)
     if args.json:
         with open(args.json, "w") as handle:
             json.dump({"metadata": meta, "results": records}, handle, indent=2)

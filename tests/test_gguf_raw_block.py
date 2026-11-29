@@ -427,14 +427,15 @@ def test_simd_qmv_matches_reference_path_and_oracle_edge_shapes(
     monkeypatch, qtype, dtype, atol, rtol, batch
 ):
     rows, cols = 7, 3 * 256  # partial tail for NR=4 and NR=2
-    qt, oracle = _make_raw_tensor(rows=rows, cols=cols, qtype=qtype)
+    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
+    qt_fast, oracle = _make_raw_tensor(rows=rows, cols=cols, qtype=qtype)
+    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "0")
+    qt_ref = GGUFRawBlockTensor(qweight=qt_fast.qweight, qweight_type=qtype)
     mx.random.seed(17 + rows + batch)
     x = mx.random.normal((batch, cols)).astype(dtype)
 
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
-    fast_out = qt.matmul(x)
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "0")
-    ref_out = qt.matmul(x)
+    fast_out = qt_fast.matmul(x)
+    ref_out = qt_ref.matmul(x)
     oracle_out = mx.matmul(x.astype(mx.float32), mx.array(oracle).T, stream=mx.cpu)
     mx.eval(fast_out, ref_out, oracle_out)
 
@@ -476,19 +477,20 @@ def test_simd_gather_qmv_edge_expert_rows_and_broadcasts(
     monkeypatch, qtype, dtype, atol, rtol, x_leading, idx_shape
 ):
     num_experts, rows_per_expert, cols = 4, 7, 3 * 256
-    qt, oracle = _make_raw_tensor(
+    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
+    qt_fast, oracle = _make_raw_tensor(
         rows=num_experts * rows_per_expert, cols=cols, qtype=qtype
     )
+    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "0")
+    qt_ref = GGUFRawBlockTensor(qweight=qt_fast.qweight, qweight_type=qtype)
     experts = oracle.reshape(num_experts, rows_per_expert, cols)
     mx.random.seed(91 + rows_per_expert)
 
     x = mx.random.normal((*x_leading, cols)).astype(dtype)
     indices = mx.random.randint(0, num_experts, idx_shape)
 
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
-    fast_out = qt.gather_matmul(x, indices, num_experts=num_experts)
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "0")
-    ref_out = qt.gather_matmul(x, indices, num_experts=num_experts)
+    fast_out = qt_fast.gather_matmul(x, indices, num_experts=num_experts)
+    ref_out = qt_ref.gather_matmul(x, indices, num_experts=num_experts)
     oracle_out = _gather_oracle(x.astype(mx.float32), indices, experts)
     mx.eval(fast_out, ref_out, oracle_out)
 
@@ -508,3 +510,23 @@ def test_simd_gather_qmv_edge_expert_rows_and_broadcasts(
         rtol=0,
         atol=ref_max * oracle_rel,
     )
+
+
+def test_fast_qmv_flag_is_snapshotted_at_construction(monkeypatch):
+    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
+    qt_fast, _ = _make_expert_tensor(GGMLQuantizationType.Q6_K)
+    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "0")
+    qt_legacy = GGUFRawBlockTensor(
+        qweight=qt_fast.qweight, qweight_type=GGMLQuantizationType.Q6_K
+    )
+
+    x = mx.random.normal((1, 5, 1, 1, qt_fast.in_features))
+    indices = mx.random.randint(0, _NUM_EXPERTS, (1, 5, 2))
+    calls = _spy_matmul_paths(monkeypatch)
+
+    qt_fast.gather_matmul(x, indices, num_experts=_NUM_EXPERTS)
+    assert calls["gemm"] == 0
+
+    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
+    qt_legacy.gather_matmul(x, indices, num_experts=_NUM_EXPERTS)
+    assert calls["gemm"] == 1
