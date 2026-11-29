@@ -282,7 +282,9 @@ class ModelLifecycle:
                 "Metal encoder pooling does not support LoRA yet."
             )
 
-        return load_encoder_pooling_backend(runner.model_config)
+        return load_encoder_pooling_backend(
+            runner.model_config, runner.vllm_config.load_config.download_dir
+        )
 
     def _load_generation(
         self,

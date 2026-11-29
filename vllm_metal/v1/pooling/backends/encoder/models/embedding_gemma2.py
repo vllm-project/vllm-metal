@@ -21,7 +21,10 @@ def supports_embedding_gemma2_encoder(model_config: Any) -> bool:
     return model_config.hf_config.model_type == "embedding_gemma2"
 
 
-def load_embedding_gemma2_backend(model_config: Any) -> LoadedEncoderBackend:
+def load_embedding_gemma2_backend(
+    model_config: Any,
+    download_dir: str | None = None,
+) -> LoadedEncoderBackend:
     config = model_config.hf_config.to_dict()
     if (
         model_config.quantization is not None
@@ -36,7 +39,7 @@ def load_embedding_gemma2_backend(model_config: Any) -> LoadedEncoderBackend:
     config.update(vision_config=None, audio_config=None)
     args = ModelConfig.from_dict(config)
     model = Model(args)
-    load_encoder_checkpoint(model, model_config)
+    load_encoder_checkpoint(model, model_config, download_dir)
 
     encoder = MLXVLMEncoderAdapter(model)
     return LoadedEncoderBackend(
