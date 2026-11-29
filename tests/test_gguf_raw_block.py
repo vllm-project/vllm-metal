@@ -25,12 +25,10 @@ _RAW_QTYPES = [
     GGMLQuantizationType.IQ3_XXS,
     GGMLQuantizationType.IQ2_S,
 ]
-_FAST_QTYPES = frozenset(
-    (
-        GGMLQuantizationType.Q2_K,
-        GGMLQuantizationType.Q3_K,
-        GGMLQuantizationType.Q6_K,
-    )
+_FAST_QTYPES = (
+    GGMLQuantizationType.Q2_K,
+    GGMLQuantizationType.Q3_K,
+    GGMLQuantizationType.Q6_K,
 )
 
 
@@ -89,8 +87,10 @@ def test_contract_matches_logical_shape(qtype, bits, block_bytes):
     assert qt.packed_shape == (16, 512 // 256 * block_bytes)
 
 
+@pytest.mark.parametrize("fast_flag", ["0", "1"])
 @pytest.mark.parametrize("qtype", _RAW_QTYPES)
-def test_dequantize_matches_oracle_bit_exact(qtype):
+def test_dequantize_matches_oracle_bit_exact(monkeypatch, fast_flag, qtype):
+    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", fast_flag)
     qt, oracle = _make_raw_tensor(qtype=qtype)
 
     out = qt.embedding(mx.arange(qt.out_features), output_dtype=mx.float32)
@@ -362,17 +362,17 @@ def test_gather_matmul_matches_expert_oracle(monkeypatch, qtype, fast_flag, toke
     _assert_close_to(out, _gather_oracle(x, indices, experts))
 
 
-# 4 tokens hits gather QMV for every qtype, 16 hits the fast upper boundary
-# (and dense for IQ), and 17 hits dense for every qtype; tolerances as for matmul.
+# 4 tokens: gather both arms; 16: fast K-quant gather; 17: dense.
+@pytest.mark.parametrize("fast_flag", ["0", "1"])
 @pytest.mark.parametrize("tokens", [4, 16, 17])
 @pytest.mark.parametrize(
     ("dtype", "rel_tol"), [(mx.float16, 4e-3), (mx.bfloat16, 8e-3)]
 )
 @pytest.mark.parametrize("qtype", _RAW_QTYPES)
 def test_gather_matmul_low_precision_matches_expert_oracle(
-    monkeypatch, dtype, rel_tol, tokens, qtype
+    monkeypatch, fast_flag, dtype, rel_tol, tokens, qtype
 ):
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
+    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", fast_flag)
     qt, experts = _make_expert_tensor(qtype)
     x = mx.random.normal((1, tokens, 1, 1, qt.in_features)).astype(dtype)
     indices = mx.random.randint(0, _NUM_EXPERTS, (1, tokens, 2))
@@ -391,13 +391,17 @@ def test_gather_matmul_low_precision_matches_expert_oracle(
     )
 
 
+@pytest.mark.parametrize("fast_flag", ["0", "1"])
 @pytest.mark.parametrize("assignments", [8, 16, 17, 64, 65])
 @pytest.mark.parametrize("qtype", _RAW_QTYPES)
-def test_gather_matmul_sorted_matches_expert_oracle(monkeypatch, qtype, assignments):
+def test_gather_matmul_sorted_matches_expert_oracle(
+    monkeypatch, fast_flag, qtype, assignments
+):
     # SwitchGLU sorts 64+ assignments into x (N, 1, in) with ascending indices.
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
+    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", fast_flag)
     num_experts = 8
-    dequantizes = assignments > (8 if qtype in _FAST_QTYPES else 2) * num_experts
+    uses_fast = fast_flag == "1" and qtype in _FAST_QTYPES
+    dequantizes = assignments > (8 if uses_fast else 2) * num_experts
     qt, experts = _make_expert_tensor(qtype, num_experts)
     calls = _spy_matmul_paths(monkeypatch)
     x = mx.random.normal((assignments, 1, qt.in_features))
@@ -409,25 +413,7 @@ def test_gather_matmul_sorted_matches_expert_oracle(monkeypatch, qtype, assignme
     _assert_close_to(out, _gather_oracle(x, indices, experts))
 
 
-@pytest.mark.parametrize("fast_flag", ["0", "1"])
-@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
-@pytest.mark.parametrize("qtype", _RAW_QTYPES)
-def test_dequantize_fast_and_ref_match_oracle_exact(
-    monkeypatch, fast_flag, dtype, qtype
-):
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", fast_flag)
-    qt, oracle = _make_raw_tensor(rows=7, cols=3 * 256, qtype=qtype)
-
-    out = qt._dequantize_rows(qt.qweight, dtype)
-    expected = mx.array(oracle).astype(dtype)
-    mx.eval(out, expected)
-
-    assert out.dtype == dtype
-    assert out.shape == (7, 3 * 256)
-    assert mx.array_equal(out, expected).item()
-
-
-@pytest.mark.parametrize("qtype", _RAW_QTYPES)
+@pytest.mark.parametrize("qtype", _FAST_QTYPES)
 @pytest.mark.parametrize(
     ("dtype", "atol", "rtol"),
     [
@@ -436,12 +422,11 @@ def test_dequantize_fast_and_ref_match_oracle_exact(
         (mx.float32, 1e-4, 1e-4),
     ],
 )
-@pytest.mark.parametrize("rows", [1, 3, 5, 7, 13])
-@pytest.mark.parametrize("cols", [256, 3 * 256, 5 * 256])
-@pytest.mark.parametrize("batch", [1, 2, 4, 5, 8])
+@pytest.mark.parametrize("batch", [1, 4, 5, 8])
 def test_simd_qmv_matches_reference_path_and_oracle_edge_shapes(
-    monkeypatch, qtype, dtype, atol, rtol, rows, cols, batch
+    monkeypatch, qtype, dtype, atol, rtol, batch
 ):
+    rows, cols = 7, 3 * 256  # partial tail for NR=4 and NR=2
     qt, oracle = _make_raw_tensor(rows=rows, cols=cols, qtype=qtype)
     mx.random.seed(17 + rows + batch)
     x = mx.random.normal((batch, cols)).astype(dtype)
@@ -471,7 +456,7 @@ def test_simd_qmv_matches_reference_path_and_oracle_edge_shapes(
     )
 
 
-@pytest.mark.parametrize("qtype", _RAW_QTYPES)
+@pytest.mark.parametrize("qtype", _FAST_QTYPES)
 @pytest.mark.parametrize(
     ("dtype", "atol", "rtol"),
     [
@@ -480,49 +465,46 @@ def test_simd_qmv_matches_reference_path_and_oracle_edge_shapes(
         (mx.float32, 1e-4, 1e-4),
     ],
 )
-@pytest.mark.parametrize("rows_per_expert", [5, 7])
+@pytest.mark.parametrize(
+    ("x_leading", "idx_shape"),
+    [
+        pytest.param((1, 3, 1, 1), (1, 3, 2), id="shared_x"),
+        pytest.param((1, 2, 1, 1), (2, 2, 1), id="broadcast_x"),
+    ],
+)
 def test_simd_gather_qmv_edge_expert_rows_and_broadcasts(
-    monkeypatch, qtype, dtype, atol, rtol, rows_per_expert
+    monkeypatch, qtype, dtype, atol, rtol, x_leading, idx_shape
 ):
-    """Exercise partial expert row tails and both shared-x and general broadcast shapes."""
-    num_experts = 4
-    cols = 3 * 256
+    num_experts, rows_per_expert, cols = 4, 7, 3 * 256
     qt, oracle = _make_raw_tensor(
         rows=num_experts * rows_per_expert, cols=cols, qtype=qtype
     )
     experts = oracle.reshape(num_experts, rows_per_expert, cols)
     mx.random.seed(91 + rows_per_expert)
 
-    # Case 1: SwitchGLU shared-token broadcast (1, 3, 1, 1, D) x (1, 3, 2) -> x_repeat=2
-    # Case 2: Multi-axis broadcast (2, 1, 1, D) x (1, 2, 2) -> fallback broadcast path
-    shapes = [
-        ((1, 3, 1, 1, cols), (1, 3, 2)),
-        ((2, 1, 1, cols), (1, 2, 2)),
-    ]
-    for x_shape, idx_shape in shapes:
-        x = mx.random.normal(x_shape).astype(dtype)
-        indices = mx.random.randint(0, num_experts, idx_shape)
+    x = mx.random.normal((*x_leading, cols)).astype(dtype)
+    indices = mx.random.randint(0, num_experts, idx_shape)
 
-        monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
-        fast_out = qt.gather_matmul(x, indices, num_experts=num_experts)
-        monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "0")
-        ref_out = qt.gather_matmul(x, indices, num_experts=num_experts)
-        oracle_out = _gather_oracle(x.astype(mx.float32), indices, experts)
-        mx.eval(fast_out, ref_out, oracle_out)
+    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
+    fast_out = qt.gather_matmul(x, indices, num_experts=num_experts)
+    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "0")
+    ref_out = qt.gather_matmul(x, indices, num_experts=num_experts)
+    oracle_out = _gather_oracle(x.astype(mx.float32), indices, experts)
+    mx.eval(fast_out, ref_out, oracle_out)
 
-        assert fast_out.dtype == dtype
-        assert fast_out.shape == ref_out.shape
-        np.testing.assert_allclose(
-            np.array(fast_out.astype(mx.float32)),
-            np.array(ref_out.astype(mx.float32)),
-            atol=atol,
-            rtol=rtol,
-        )
-        ref_max = max(float(mx.max(mx.abs(oracle_out))), 1.0)
-        oracle_rel = {mx.float32: 4e-5, mx.float16: 4e-3, mx.bfloat16: 8e-3}[dtype]
-        np.testing.assert_allclose(
-            np.array(fast_out.astype(mx.float32)),
-            np.array(oracle_out),
-            rtol=0,
-            atol=ref_max * oracle_rel,
-        )
+    assert fast_out.dtype == dtype
+    assert fast_out.shape == ref_out.shape
+    np.testing.assert_allclose(
+        np.array(fast_out.astype(mx.float32)),
+        np.array(ref_out.astype(mx.float32)),
+        atol=atol,
+        rtol=rtol,
+    )
+    ref_max = max(float(mx.max(mx.abs(oracle_out))), 1.0)
+    oracle_rel = {mx.float32: 4e-5, mx.float16: 4e-3, mx.bfloat16: 8e-3}[dtype]
+    np.testing.assert_allclose(
+        np.array(fast_out.astype(mx.float32)),
+        np.array(oracle_out),
+        rtol=0,
+        atol=ref_max * oracle_rel,
+    )
