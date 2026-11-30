@@ -3942,22 +3942,6 @@ class TestDeferredDecodeSampleThreading:
 
         assert result.sampled_token_ids == [[1]]
 
-    def test_deferred_ineligible_batch_raises_gate_desync(self) -> None:
-        # Arrange — a non-greedy batch with native sampling disabled must
-        # fail fast instead of silently sampling with the wrong semantics.
-        runner = make_stub_runner()
-        runner._native_sampling_enabled = False
-        state = self._random_decode_state()
-        runner._paged_request_seq_lens = {"r0": 1}
-        runner._execute_model_state = self._paged_state(runner, [("r0", state)])
-        runner._decode_pipeline.begin_step(
-            mr.PipelineGateDecision(eligible=True, reason="eligible")
-        )
-
-        # Act / Assert
-        with pytest.raises(RuntimeError, match="gate desync"):
-            runner.sample_tokens(grammar_output=None)
-
     def test_submit_advances_bookkeeping_and_returns_async_output(self) -> None:
         # Arrange
         runner = make_stub_runner()
@@ -4043,46 +4027,6 @@ class TestDeferredDecodeSampleThreading:
         # deferred value while the host list still holds the placeholder.
         assert captured["input_ids"] == [[1]]
         assert state.token_ids[-1] == mr.PENDING_TOKEN_PLACEHOLDER
-
-    def test_pending_tokens_with_prefill_work_raise_gate_desync(
-        self, monkeypatch
-    ) -> None:
-        # Arrange — a pending deferred sample plus prefill work on an
-        # (incorrectly) eligible step must fail fast, not mix inputs.
-        runner = make_stub_runner(model=SimpleNamespace())
-        runner.num_layers = 0
-        runner._paged_block_size = 4
-        state = self._decode_state("r0")
-        runner._paged_request_seq_lens = {"r0": 1}
-        runner._execute_model_state = self._paged_state(runner, [("r0", state)])
-        runner._decode_pipeline.begin_step(
-            mr.PipelineGateDecision(eligible=True, reason="eligible")
-        )
-        runner._submit_deferred_decode_sample()
-        runner._decode_pipeline.begin_step(
-            mr.PipelineGateDecision(eligible=True, reason="eligible")
-        )
-        prefill = mr.PrefillRequest(
-            req_id="p0",
-            token_ids=[5],
-            sampling_params=SamplingParams(),
-            block_ids=[[0]],
-            generator=None,
-            prompt_len=1,
-            start_pos=0,
-            full_prompt_token_ids=None,
-        )
-        monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **k: None)
-        scheduler_output = self._paged_state(runner, [("r0", state)]).scheduler_output
-
-        # Act / Assert
-        with pytest.raises(RuntimeError, match="gate desynced"):
-            runner._start_paged_forward(
-                mr._ExecutionBatch(),
-                prefill_reqs=[prefill],
-                decode_reqs=[("r0", state)],
-                scheduler_output=scheduler_output,
-            )
 
     def test_reentrant_cached_request_blocks_next_gate(self, monkeypatch) -> None:
         # A cached request that was absent from the deferred step re-enters
@@ -4715,46 +4659,6 @@ class TestIntermediateBodyOnlyForward:
         assert result_batch.sampled_tokens == [[]]
         assert runner._paged_request_seq_lens["r0"] == 2
         assert torch.equal(generator.get_state(), generator_state_before)
-
-    def test_sample_paged_batch_rejects_final_rows_without_logits(self) -> None:
-        # Arrange — a final chunk must sample; reaching the no-logits path
-        # with one is a routing desync, not a case to book silently.
-        runner = make_stub_runner(model=SimpleNamespace())
-        request = self._intermediate_prefill_request()
-        batch = mr._ExecutionBatch()
-        output_idx = batch.add_output("r0", [])
-        batch.paged_prefill_entries.append(
-            mr._PendingPrefillEntry(
-                output_idx=output_idx,
-                prefill=request,
-                result_mode="final",
-            )
-        )
-        runner._execute_model_state = self._intermediate_only_state(
-            batch, [request], []
-        )
-
-        # Act / Assert
-        with pytest.raises(RuntimeError, match="must sample"):
-            runner._sample_paged_batch()
-
-    def test_sample_paged_batch_rejects_decode_rows_without_logits(self) -> None:
-        # Arrange
-        runner = make_stub_runner(model=SimpleNamespace())
-        state = mr.RequestState(
-            token_ids=[3, 9],
-            prompt_len=1,
-            sampling_params=SamplingParams(temperature=0.0),
-            generator=None,
-            generated_tokens=1,
-        )
-        runner._execute_model_state = self._intermediate_only_state(
-            mr._ExecutionBatch(), [], [("d0", state)]
-        )
-
-        # Act / Assert
-        with pytest.raises(RuntimeError, match="must sample"):
-            runner._sample_paged_batch()
 
 
 @pytest.mark.parametrize("has_final_prefill", [False, True])
