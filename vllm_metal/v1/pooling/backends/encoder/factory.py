@@ -63,7 +63,9 @@ def load_encoder_pooling_backend(
 ) -> LoadedEncoderBackend:
     for loader in _ENCODER_BACKEND_LOADERS:
         if loader.supports(model_config):
-            if not PoolingConfigView(model_config).is_text_only:
+            if not PoolingConfigView(
+                model_config
+            ).is_text_only and not supports_embedding_gemma2_encoder(model_config):
                 raise NotImplementedError(
                     "Metal encoder pooling supports only text inputs. "
                     "Use --language-model-only."

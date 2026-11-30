@@ -679,6 +679,22 @@ class DefaultModelAdapter(ModelAdapter):
                 keep_video,
             )
             return
+        if (
+            getattr(hf_config, "model_type", None) == "embedding_gemma2"
+            and model_config.runner_type == "pooling"
+        ):
+            self._restrict_modalities(
+                model_config.multimodal_config,
+                keep_image=getattr(hf_config, "vision_config", None) is not None,
+                keep_audio=getattr(hf_config, "audio_config", None) is not None,
+                keep_video=getattr(hf_config, "vision_config", None) is not None,
+            )
+            if model_config.multimodal_config.enable_mm_embeds:
+                raise NotImplementedError(
+                    "Metal EmbeddingGemma 2 does not support precomputed "
+                    "multimodal embeddings."
+                )
+            return
         if self._native_multimodal_family(hf_config) is None:
             self._restrict_modalities(
                 model_config.multimodal_config,
