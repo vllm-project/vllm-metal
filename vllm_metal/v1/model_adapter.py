@@ -458,6 +458,12 @@ _NATIVE_MM_RULES: dict[
     "lfm3_vl": (frozenset(), _LFM3_VL_ARCHITECTURES),
     "lfm2_vl": (_LFM2_VL_MODEL_TYPES, _LFM2_VL_ARCHITECTURES),
 }
+# Native families whose adapter sets ``requires_explicit_positions = True`` so
+# even text-only batches route through ``_run_mm_paged_forward``, which cannot
+# run multi-token speculative verification yet.
+_EXPLICIT_POSITION_MM_FAMILIES: frozenset[_NativeMultimodalFamily] = frozenset(
+    {"paddleocr_vl"}
+)
 
 
 class DefaultModelAdapter(ModelAdapter):
@@ -628,9 +634,14 @@ class DefaultModelAdapter(ModelAdapter):
         encoder, and video is turned off on prefix-LM checkpoints, so the
         frontend rejects inputs the sidecar cannot serve. ``native`` keeps the
         config but turns off every modality and ``--enable-mm-embeds`` when no
-        native adapter serves the checkpoint, so the frontend rejects inputs
-        the runner cannot serve. :meth:`multimodal_backbone_mode` is the
-        single source of truth for which mode applies.
+        native adapter serves the checkpoint or when speculative decoding is
+        configured (multi-token verification is unsupported on the multimodal
+        paged path), so the frontend rejects inputs the runner cannot serve.
+        Native families whose adapter forces even text-only batches through the
+        multimodal forward (``requires_explicit_positions``) cannot run
+        speculative decoding and are rejected at startup.
+        :meth:`multimodal_backbone_mode` is the single source of truth for
+        which mode applies.
         """
         if model_config.multimodal_config is None:
             return
@@ -670,20 +681,9 @@ class DefaultModelAdapter(ModelAdapter):
                 keep_video,
             )
             return
-        if self._native_multimodal_family(hf_config) is None:
-            self._restrict_modalities(
-                model_config.multimodal_config,
-                keep_image=False,
-                keep_audio=False,
-                keep_video=False,
-            )
-            # vLLM lets embeddings past a 0 limit when --enable-mm-embeds is set.
-            if model_config.multimodal_config.enable_mm_embeds:
-                logger.warning(
-                    "Metal: multimodal embedding inputs are unsupported for this "
-                    "model; overriding --enable-mm-embeds with False"
-                )
-                model_config.multimodal_config.enable_mm_embeds = False
+        family = self._native_multimodal_family(hf_config)
+        if family is None:
+            self._refuse_all_modalities(model_config.multimodal_config)
             logger.warning(
                 "Metal: no native multimodal adapter for model_type=%s "
                 "(architectures=%s, multimodal_mode=%s); image, video and "
@@ -692,6 +692,43 @@ class DefaultModelAdapter(ModelAdapter):
                 getattr(hf_config, "architectures", None),
                 self._multimodal_mode(),
             )
+            return
+        if speculative_config is not None:
+            if family in _EXPLICIT_POSITION_MM_FAMILIES:
+                raise NotImplementedError(
+                    "Speculative decoding on Metal is not supported for "
+                    f"model_type={getattr(hf_config, 'model_type', 'unknown')!r}: "
+                    "this model routes text batches through the multimodal "
+                    "paged path, which does not support multi-token "
+                    "verification yet. Remove --speculative-config."
+                )
+            self._refuse_all_modalities(model_config.multimodal_config)
+            logger.warning(
+                "Metal: speculative decoding is configured for model_type=%s "
+                "(multimodal_mode=%s); image, video and audio inputs are "
+                "refused because multi-token verification is unsupported on "
+                "the multimodal paged path",
+                getattr(hf_config, "model_type", "unknown"),
+                self._multimodal_mode(),
+            )
+
+    @classmethod
+    def _refuse_all_modalities(cls, multimodal_config: Any) -> None:
+        """Turn off every media modality and ``--enable-mm-embeds`` so the
+        frontend rejects multimodal inputs with HTTP 400 (idempotent)."""
+        cls._restrict_modalities(
+            multimodal_config,
+            keep_image=False,
+            keep_audio=False,
+            keep_video=False,
+        )
+        # vLLM lets embeddings past a 0 limit when --enable-mm-embeds is set.
+        if getattr(multimodal_config, "enable_mm_embeds", False):
+            logger.warning(
+                "Metal: multimodal embedding inputs are unsupported for this "
+                "configuration; overriding --enable-mm-embeds with False"
+            )
+            multimodal_config.enable_mm_embeds = False
 
     @staticmethod
     def _restrict_modalities(

@@ -31,6 +31,11 @@ These methods currently have these Metal-specific constraints:
 - Pipeline parallelism is not supported with speculative decoding.
 - Multi-token verification is not supported on the multimodal paged path,
   including text speculative decode sharing a batch with multimodal prefill.
+  When `--speculative-config` is set on a multimodal model on MLX, multimodal
+  inputs (images, video, audio, and multimodal embeddings) are refused at the
+  frontend (HTTP 400) so text requests can still speculate; models that route
+  text batches through the multimodal forward (such as PaddleOCR-VL) are
+  rejected at startup.
 - Heterogeneous draft vocabularies are not supported.
 - `long_prefill_token_threshold`, when set, must be at least
   `1 + num_speculative_tokens`.

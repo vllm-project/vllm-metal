@@ -919,6 +919,102 @@ class TestNormalizeModelConfig:
             "image": ImageDummyOptions(count=4)
         }
 
+    @pytest.mark.parametrize("enable_mm_embeds", [False, True])
+    @pytest.mark.parametrize("multimodal_mode", ["auto", "multimodal-native"])
+    @pytest.mark.parametrize(
+        ("model_type", "architecture"),
+        [
+            ("qwen3_vl", "Qwen3VLForConditionalGeneration"),
+            ("qwen3_5", "Qwen3_5ForConditionalGeneration"),
+            ("lfm2_vl", "Lfm2VlForConditionalGeneration"),
+            ("lfm3_vl", "Lfm3VlForConditionalGeneration"),
+            ("lfm3_audio", "Lfm3AudioForConditionalGeneration"),
+        ],
+    )
+    def test_native_adapter_with_spec_decode_keeps_config_and_refuses_media(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        multimodal_mode: str,
+        model_type: str,
+        architecture: str,
+        enable_mm_embeds: bool,
+    ) -> None:
+        """Issue #1364: native VLMs with speculative decoding must refuse media
+        at the frontend (HTTP 400) so text requests stay on the plain text path
+        instead of crashing the engine on the first multimodal verification."""
+        monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", multimodal_mode)
+        reset_config()
+        multimodal_config = MultiModalConfig(
+            limit_per_prompt={"image": 4}, enable_mm_embeds=enable_mm_embeds
+        )
+        model_config = SimpleNamespace(
+            quantization=None,
+            multimodal_config=multimodal_config,
+            hf_config=SimpleNamespace(
+                model_type=model_type, architectures=[architecture]
+            ),
+        )
+        spec_config = SimpleNamespace(method="ngram", num_speculative_tokens=4)
+
+        with caplog.at_level("WARNING"):
+            DefaultModelAdapter().normalize_model_config(
+                model_config, speculative_config=spec_config
+            )
+            DefaultModelAdapter().normalize_model_config(
+                model_config, speculative_config=spec_config
+            )
+
+        assert model_config.multimodal_config is multimodal_config
+        assert [
+            multimodal_config.get_limit_per_prompt(modality)
+            for modality in ("image", "video", "audio", "vision_chunk")
+        ] == [0, 0, 0, 0]
+        assert multimodal_config.enable_mm_embeds is False
+        assert caplog.text.count("overriding --limit-mm-per-prompt image=4") == 1
+        assert "speculative decoding is configured" in caplog.text
+
+    def test_explicit_position_native_adapter_rejects_spec_decode(self) -> None:
+        """PaddleOCR-VL routes text batches through the multimodal forward
+        (``requires_explicit_positions = True``), so speculative decoding must
+        fail fast at config time rather than on the first text request."""
+        multimodal_config = MultiModalConfig(limit_per_prompt={"image": 1})
+        model_config = SimpleNamespace(
+            quantization=None,
+            multimodal_config=multimodal_config,
+            hf_config=SimpleNamespace(
+                model_type="paddleocr_vl",
+                architectures=["PaddleOCRVLForConditionalGeneration"],
+            ),
+        )
+
+        with pytest.raises(
+            NotImplementedError, match="routes text batches through the multimodal"
+        ):
+            DefaultModelAdapter().normalize_model_config(
+                model_config,
+                speculative_config=SimpleNamespace(
+                    method="ngram", num_speculative_tokens=4
+                ),
+            )
+
+    def test_explicit_position_families_match_adapter_classes(self) -> None:
+        """Keep ``_EXPLICIT_POSITION_MM_FAMILIES`` in sync with adapter classes."""
+        adapters_by_family: dict[str, type[Any]] = {
+            "qwen3_vl": Qwen3VLMultimodalAdapter,
+            "paddleocr_vl": PaddleOCRVLMultimodalAdapter,
+            "lfm2_vl": Lfm2VlMultimodalAdapter,
+            "lfm3_vl": Lfm3VlMultimodalAdapter,
+            "lfm3_audio": Lfm3AudioMultimodalAdapter,
+        }
+        assert set(adapters_by_family) == set(model_adapter_module._NATIVE_MM_RULES)
+        expected = {
+            family
+            for family, adapter_cls in adapters_by_family.items()
+            if adapter_cls.requires_explicit_positions
+        }
+        assert model_adapter_module._EXPLICIT_POSITION_MM_FAMILIES == expected
+
 
 class TestTextModel:
     def test_returns_language_model_when_present(self) -> None:
