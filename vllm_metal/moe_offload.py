@@ -151,36 +151,14 @@ class ExpertStore:
     def get(self, module_path: str, experts: Iterable[int]) -> list[ExpertWeights]:
         """Return ``{projection: {component: array}}`` per expert, in order."""
         experts = list(experts)
-        missing: dict[int, ExpertWeights] = {
-            expert: {p: {} for p in self.PROJECTIONS}
-            for expert in experts
-            if (module_path, expert) not in self._entries
-        }
-        jobs = [
-            (expert, projection, component, piece)
-            for expert in missing
-            for projection in self.PROJECTIONS
-            for component in self.COMPONENTS
-            if (
-                piece := self._expert_slice(
-                    self._index, module_path, projection, component, expert
-                )
-            )
-            is not None
-        ]
-        # Let each I/O worker read a batch of components. A wide prefill
-        # otherwise schedules hundreds of futures for one layer.
-        batch_size = max(1, cdiv(len(jobs), self.READ_THREADS))
-        reads = self._pool.map(
-            lambda pieces: [self._read(piece) for piece in pieces],
-            batched((job[3] for job in jobs), batch_size),
+        missing, bytes_read = self._load_missing_experts(
+            module_path,
+            (
+                expert
+                for expert in experts
+                if (module_path, expert) not in self._entries
+            ),
         )
-        bytes_read = 0
-        for (expert, projection, component, piece), raw in zip(
-            jobs, chain.from_iterable(reads), strict=True
-        ):
-            missing[expert][projection][component] = self._to_array(piece, raw)
-            bytes_read += len(raw)
         # Publish only complete reads so a failed batch can be retried.
         for expert, entry in missing.items():
             self._entries[(module_path, expert)] = entry
@@ -203,6 +181,41 @@ class ExpertStore:
     def clear(self) -> None:
         self._entries.clear()
         self.bytes = 0
+
+    def _load_missing_experts(
+        self, module_path: str, experts: Iterable[int]
+    ) -> tuple[dict[int, ExpertWeights], int]:
+        """Read and convert expert weights without changing the cache."""
+        weights: dict[int, ExpertWeights] = {
+            expert: {projection: {} for projection in self.PROJECTIONS}
+            for expert in experts
+        }
+        jobs = [
+            (expert, projection, component, piece)
+            for expert in weights
+            for projection in self.PROJECTIONS
+            for component in self.COMPONENTS
+            if (
+                piece := self._expert_slice(
+                    self._index, module_path, projection, component, expert
+                )
+            )
+            is not None
+        ]
+        # Let each I/O worker read a batch of components. A wide prefill
+        # otherwise schedules hundreds of futures for one layer.
+        batch_size = max(1, cdiv(len(jobs), self.READ_THREADS))
+        reads = self._pool.map(
+            lambda pieces: [self._read(piece) for piece in pieces],
+            batched((piece for _, _, _, piece in jobs), batch_size),
+        )
+        bytes_read = 0
+        for (expert, projection, component, piece), raw in zip(
+            jobs, chain.from_iterable(reads), strict=True
+        ):
+            weights[expert][projection][component] = self._to_array(piece, raw)
+            bytes_read += len(raw)
+        return weights, bytes_read
 
     def _read(self, piece: ExpertSlice) -> bytes:
         return os.pread(
