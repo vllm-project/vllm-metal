@@ -43,14 +43,10 @@ WHISPER_TASKS = frozenset({"transcribe", "translate"})
 
 class WhisperTranscriber:
     @staticmethod
-    def validate_language(
-        code: str | None,
-        *,
-        default: str | None = "en",
-    ) -> str | None:
-        """Validate and normalize an ISO 639-1 language code."""
+    def validate_language(code: str | None) -> str | None:
+        """Normalize a language code, keeping None for auto-detection."""
         if code is None:
-            return default
+            return None
 
         code = code.strip().lower()
         code = TO_LANGUAGE_CODE.get(code, code)
@@ -276,9 +272,9 @@ class WhisperTranscriber:
             )
 
         if self.model.is_multilingual:
-            return self.validate_language(language, default=None), task
+            return self.validate_language(language), task
 
-        resolved_language = self.validate_language(language, default=None)
+        resolved_language = self.validate_language(language)
         if task == "translate":
             raise ValueError("English-only Whisper models do not support translation.")
         if resolved_language not in (None, "en"):
