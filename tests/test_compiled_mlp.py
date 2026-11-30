@@ -16,7 +16,6 @@ from mlx_lm.models.qwen3_next import (
 )
 from mlx_vlm.models.qwen3_5.language import Qwen3_5MLP
 
-import vllm_metal.envs as envs
 from tests.stub_runner import make_stub_runner
 from vllm_metal.compiled_mlp import (
     CompiledMLPBlock,
@@ -122,10 +121,6 @@ class _TargetVerifyMLPContract(nn.Module):
 
 
 class TestInstall:
-    def test_flag_defaults_off(self):
-        # Assert — opt-in while the dispatch gathers serve mileage.
-        assert envs.VLLM_METAL_COMPILED_MLP is False
-
     def test_kill_switch_leaves_modules_untouched(self, monkeypatch):
         # Arrange
         _require_metal()
