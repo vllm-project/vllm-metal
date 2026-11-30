@@ -11,9 +11,17 @@ import mlx.nn as nn
 import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models import olmoe
+from mlx_lm.models.switch_layers import SwitchMLP
 
 from vllm_metal.config import moe_expert_cache_bytes
-from vllm_metal.moe_offload import ExpertStore, OffloadedSwitchGLU
+from vllm_metal.moe_offload import (
+    ByteRange,
+    ExpertStore,
+    OffloadedExpertStack,
+    OffloadedSwitchLayer,
+    offload_experts,
+)
+from vllm_metal.safetensors_offload import find_expert_stacks
 
 NUM_EXPERTS = 8
 TOP_K = 2
@@ -83,8 +91,13 @@ def checkpoint(request, tmp_path) -> tuple[nn.Module, Path]:
 def _offloaded_twin(reference: nn.Module, model_dir: Path, cache_bytes: int):
     twin = _tiny_olmoe(seed=2)
     twin.load_weights(tree_flatten(reference.parameters()))
-    store = ExpertStore.install(twin, str(model_dir), None, cache_bytes)
-    return twin, store
+    return twin, _offload(twin, model_dir, cache_bytes)
+
+
+def _offload(model: nn.Module, model_dir: Path, cache_bytes: int):
+    store = offload_experts(model, find_expert_stacks(model, model_dir), cache_bytes)
+    mx.eval(model.parameters())
+    return store
 
 
 @pytest.mark.parametrize("num_tokens", [1, 4, 32, 128])
@@ -103,54 +116,82 @@ def test_offloaded_forward_matches_resident_model(checkpoint, num_tokens) -> Non
     assert store.bytes <= cache_bytes
     assert store.misses > 0
     switch = twin.model.layers[0].mlp.switch_mlp
-    assert isinstance(switch, OffloadedSwitchGLU)
-    assert switch.gate_proj.weight.shape[0] == 0
+    assert isinstance(switch, OffloadedSwitchLayer)
+    assert tree_flatten(switch.parameters()) == []
 
 
-def test_cache_honours_its_byte_budget_and_counts_hits(checkpoint) -> None:
+class _LetterStack(OffloadedExpertStack):
+    """Expert ``e`` is the letter at byte ``e`` of ``path``."""
+
+    def __init__(self, path: Path, sizes: dict[str, int] | None = None) -> None:
+        self.num_experts = 4
+        self.expert_bytes = 1
+        self._path = path
+        self._sizes = sizes or {}
+
+    def byte_ranges_in_file(self, expert: int) -> list[ByteRange]:
+        return [ByteRange(self._path, expert, 1)]
+
+    def decode(self, expert: int, raws: list[bytes]) -> tuple[str, int]:
+        letter = raws[0].decode()
+        return letter, self._sizes.get(letter.lower(), 1)
+
+    def assemble(self, replaced: nn.Module, parts: list[str]) -> nn.Module:
+        raise NotImplementedError
+
+
+def _fetch(store: ExpertStore, stack: _LetterStack, letters: str) -> str:
+    experts = ["abcd".index(letter) for letter in letters]
+    return "".join(store.fetch(stack, experts)())
+
+
+def test_store_evicts_the_least_recently_used_down_to_its_budget(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "values"
+    path.write_bytes(b"abcd")
+    stack = _LetterStack(path)
+    store = ExpertStore(cache_bytes=3, stack_bytes=0)
+    _fetch(store, stack, "abc")
+    _fetch(store, stack, "a")
+    path.write_bytes(b"ABCD")
+
+    assert _fetch(store, stack, "d") == "D"
+    # b was the least recently used; the others come from the cache.
+    assert _fetch(store, stack, "acdb") == "acDB"
+
+
+def test_store_returns_a_call_over_budget_without_retaining_it(
+    tmp_path: Path,
+) -> None:
+    """A layer gets every expert it touches; the cache still keeps its budget."""
+    path = tmp_path / "values"
+    path.write_bytes(b"abcd")
+    stack = _LetterStack(path, sizes={"a": 2, "b": 2})
+    store = ExpertStore(cache_bytes=1, stack_bytes=0)
+    _fetch(store, stack, "c")
+
+    assert _fetch(store, stack, "ab") == "ab"
+    assert store.bytes == 0
+    assert _fetch(store, stack, "ab") == "ab"
+    assert (store.hits, store.misses) == (0, 5)
+
+
+def test_failed_read_is_retried(checkpoint) -> None:
+    """A short read caches nothing, so the next call reads the expert again."""
     reference, model_dir = checkpoint
-    _, store = _offloaded_twin(reference, model_dir, 3 * _expert_bytes(reference))
-    path = "model.layers.0.mlp.switch_mlp"
-
-    store.get(path, [0, 1, 2, 3])
-    assert store.bytes == 3 * _expert_bytes(reference)
-    store.get(path, [2, 4])
-    assert (store.hits, store.misses) == (1, 5)
-
-    # Expert 0 was the least recently used, so only it needs reading again.
-    store.get(path, [3, 4])
-    store.get(path, [0])
-    assert (store.hits, store.misses) == (3, 6)
-
-
-def test_expert_larger_than_cache_is_returned_and_read_again(checkpoint) -> None:
-    reference, model_dir = checkpoint
-    _, store = _offloaded_twin(reference, model_dir, _expert_bytes(reference) - 1)
-    path = "model.layers.0.mlp.switch_mlp"
-
-    expected = reference.model.layers[0].mlp.switch_mlp.up_proj.weight[1]
-    for _ in range(2):
-        (entry,) = store.get(path, [1])
-        assert mx.array_equal(entry["up_proj"]["weight"], expected)
-        assert store.bytes == 0
-    assert (store.hits, store.misses) == (0, 2)
-
-
-def test_short_checkpoint_read_can_be_retried(checkpoint) -> None:
-    reference, model_dir = checkpoint
-    _, store = _offloaded_twin(reference, model_dir, _expert_bytes(reference))
-    path = "model.layers.0.mlp.switch_mlp"
+    twin, store = _offloaded_twin(reference, model_dir, _expert_bytes(reference))
+    stack = twin.model.layers[0].mlp.switch_mlp.up_proj.expert_stack
     shard = model_dir / "model.safetensors"
     data = shard.read_bytes()
     shard.write_bytes(b"")
     with pytest.raises(ValueError):
-        store.get(path, [1])
+        store.fetch(stack, [1])()
 
     shard.write_bytes(data)
-    (entry,) = store.get(path, [1])
+    (part,) = store.fetch(stack, [1])()
     assert mx.array_equal(
-        entry["up_proj"]["weight"],
-        reference.model.layers[0].mlp.switch_mlp.up_proj.weight[1],
+        part["weight"], reference.model.layers[0].mlp.switch_mlp.up_proj.weight[1]
     )
     assert (store.hits, store.misses) == (0, 1)
 
@@ -170,6 +211,32 @@ def test_reserve_covers_inputs_and_one_stacked_layer(
     assert store.reserved_bytes == reserved_experts * expert_bytes
 
 
+def _switch_mlp_model(seed: int) -> nn.Module:
+    mx.random.seed(seed)
+    model = nn.Module()
+    model.mlp = SwitchMLP(32, 16, NUM_EXPERTS, bias=True)
+    mx.eval(model.parameters())
+    return model
+
+
+def test_offloaded_switch_mlp_matches_resident_layer(tmp_path) -> None:
+    """SwitchMLP experts (fc1/fc2 with per-expert biases) offload like SwitchGLU."""
+    reference = _switch_mlp_model(seed=1)
+    model_dir = tmp_path / "switch_mlp"
+    model_dir.mkdir()
+    mx.save_safetensors(
+        str(model_dir / "model.safetensors"), dict(tree_flatten(reference.parameters()))
+    )
+    twin = _switch_mlp_model(seed=2)
+    _offload(twin, model_dir, 1)
+    # 40 tokens x top-2 crosses SwitchMLP's sort threshold (64 assignments).
+    x = mx.random.normal((40, 32))
+    indices = mx.random.randint(0, NUM_EXPERTS, (40, TOP_K))
+
+    assert mx.allclose(reference.mlp(x, indices), twin.mlp(x, indices))
+    assert tree_flatten(twin.parameters()) == []
+
+
 @pytest.mark.parametrize(
     ("drop", "match"),
     [
@@ -183,12 +250,12 @@ def test_missing_expert_tensors_fail_at_install(tmp_path, drop, match) -> None:
     _save_checkpoint(reference, broken, per_expert=False, drop=f"down_proj.{drop}")
 
     with pytest.raises(KeyError, match=match):
-        ExpertStore.install(_tiny_olmoe(seed=3), str(broken), None, 1 << 20)
+        _offload(_tiny_olmoe(seed=3), broken, 1 << 20)
 
 
 def test_dense_model_is_rejected(tmp_path) -> None:
     with pytest.raises(ValueError, match="SwitchGLU"):
-        ExpertStore.install(nn.Linear(4, 4), str(tmp_path), None, 1 << 20)
+        _offload(nn.Linear(4, 4), tmp_path, 1 << 20)
 
 
 def test_shutdown_closes_expert_checkpoint(tmp_path) -> None:
