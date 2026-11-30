@@ -76,6 +76,10 @@ class TestNativeRandomEligibility:
                 "mixed min_p",
                 [_random_params(min_p=0.1), _random_params(min_p=0.0)],
             ),
+            (
+                "seeded request",
+                [_random_params(seed=7), _random_params()],
+            ),
         ],
     )
     def test_per_row_masks_keep_mixed_batches_eligible(
@@ -89,7 +93,6 @@ class TestNativeRandomEligibility:
         ("label", "params_list"),
         [
             ("empty batch", []),
-            ("seeded request", [_random_params(seed=7)]),
             ("frequency penalty", [_random_params(frequency_penalty=0.5)]),
             ("presence penalty", [_random_params(presence_penalty=0.5)]),
             ("repetition penalty", [_random_params(repetition_penalty=1.2)]),
@@ -442,7 +445,6 @@ class TestSeededNativeSampling:
             vocab_size=VOCAB_SIZE,
             next_native_rng_key=lambda: key,
             output_lengths=output_lengths,
-            allow_seed=True,
         )
         mx.eval(tokens)
         return tokens.tolist()
@@ -469,15 +471,9 @@ class TestSeededNativeSampling:
                 vocab_size=VOCAB_SIZE,
                 next_native_rng_key=runner._next_native_sample_key,
                 output_lengths=[n] * len(params),
-                allow_seed=True,
             )
             mx.eval(tokens)
         assert runner._native_sampling_step == steps_per_call * steps
-
-    def test_seeded_rows_are_eligible_only_with_allow_seed(self) -> None:
-        params = [_random_params(seed=7), _random_params()]
-        assert not SamplingBatch.params_allow_native_random(params)
-        assert SamplingBatch.params_allow_native_random(params, allow_seed=True)
 
     def test_row_key_is_pure_and_position_dependent(self) -> None:
         a = native_sampling_key(7, 3)
@@ -549,21 +545,9 @@ class TestSeededNativeSampling:
             vocab_size=VOCAB_SIZE,
             next_native_rng_key=lambda: key,
             output_lengths=[0, 0, 0],
-            allow_seed=True,
         )
         mx.eval(base, mixed)
         assert [base.tolist()[i] for i in (0, 2)] == [mixed.tolist()[i] for i in (0, 2)]
-
-    def test_native_call_without_allow_seed_rejects_seeded_rows(self) -> None:
-        logits = mx.zeros((1, VOCAB_SIZE))
-        with pytest.raises(RuntimeError, match="gate desync"):
-            SamplingBatch.native_sample_tokens(
-                logits,
-                [_random_params(seed=1)],
-                vocab_size=VOCAB_SIZE,
-                next_native_rng_key=lambda: mx.random.key(0),
-                output_lengths=[0],
-            )
 
 
 def _sampling_golden_cases():

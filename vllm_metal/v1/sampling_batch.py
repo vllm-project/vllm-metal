@@ -230,8 +230,6 @@ class SamplingBatch:
     def params_allow_native_random(
         sampling_params_list: Sequence[SamplingParams],
         output_lengths: Sequence[int] | None = None,
-        *,
-        allow_seed: bool = False,
     ) -> bool:
         """Whether the native MLX sampler supports *sampling_params_list*.
 
@@ -248,8 +246,7 @@ class SamplingBatch:
         return not SamplingBatch._min_tokens_pending(
             sampling_params_list, output_lengths
         ) and all(
-            (allow_seed or sp.seed is None)
-            and sp.frequency_penalty == 0.0
+            sp.frequency_penalty == 0.0
             and sp.presence_penalty == 0.0
             and sp.repetition_penalty == 1.0
             and sp.num_logprobs is None
@@ -289,14 +286,12 @@ class SamplingBatch:
         vocab_size: int,
         next_native_rng_key: Callable[[], mx.array] | None,
         output_lengths: Sequence[int],
-        allow_seed: bool = False,
     ) -> mx.array:
         """Build the lazy native token graph for an eligible batch.
 
-        ``output_lengths`` holds the tokens already generated per row. With
-        ``allow_seed`` each seeded row draws from :func:`native_sampling_key`
-        instead of the shared step key; without it, seeded rows are rejected
-        as a gate desync.
+        ``output_lengths`` holds the tokens already generated per row. Each
+        seeded row draws from :func:`native_sampling_key` instead of the shared
+        step key.
 
         Uses greedy argmax when the batch allows it. Otherwise the shared Metal
         sampler draws from the first ``vocab_size`` logits to exclude padded
@@ -309,7 +304,7 @@ class SamplingBatch:
         if cls.params_allow_native_greedy(sampling_params_list, output_lengths):
             return mlx_greedy_tokens(logits_2d)
         random_eligible = cls.params_allow_native_random(
-            sampling_params_list, output_lengths, allow_seed=allow_seed
+            sampling_params_list, output_lengths
         )
         if next_native_rng_key is not None and random_eligible:
             row_keys = None
@@ -817,7 +812,7 @@ def sample_from_logits(
         and not batch.needs_logprobs
         and batch.generators_are_seeded()
         and SamplingBatch.params_allow_native_random(
-            batch.sampling_params_list, batch.output_lengths, allow_seed=True
+            batch.sampling_params_list, batch.output_lengths
         )
     ):
         tokens = SamplingBatch.native_sample_tokens(
@@ -826,7 +821,6 @@ def sample_from_logits(
             vocab_size=batch.vocab_size,
             next_native_rng_key=next_native_rng_key,
             output_lengths=batch.output_lengths,
-            allow_seed=True,
         )
         mx.eval(tokens)
         return _SamplingResult(tokens.tolist())
