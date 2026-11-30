@@ -76,7 +76,7 @@ pure decode retains its existing kernel. There is no separate packed user switch
 | `gdn_recurrent_decode.metal` | Lazy GDN decode: recurrent state update. |
 | `gdn_recurrent_prefill.metal` | Lazy GDN prefill: recurrent state updates over packed sequences. |
 | `gguf_raw_block.metal` | SIMD-cooperative GGUF Q2_K/Q3_K/Q6_K dequant, QMV, and MoE gather-QMV kernels. |
-| `sampling_filter.metal` | Shared O(V) per-row temperature, top-k, min-p, and top-p logit filtering kernel (no full-vocab sort). |
+| `sampling_filter.metal` | Shared O(V) per-row temperature, top-k, min-p, and top-p logit filtering kernel compiled by MLX (`mx.fast.metal_kernel`) and PyTorch MPS (`torch.mps.compile_shader`). |
 
 ### D512 NAX prefill
 
