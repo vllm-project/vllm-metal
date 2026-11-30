@@ -740,6 +740,28 @@ class TestTargetForwardEmbeddings:
 class TestNormalizeModelConfig:
     """Tests for normalize_model_config()."""
 
+    def test_embedding_gemma2_pooling_preserves_supported_modalities(self) -> None:
+        multimodal = MultiModalConfig()
+        model_config = SimpleNamespace(
+            quantization=None,
+            runner_type="pooling",
+            multimodal_config=multimodal,
+            hf_config=SimpleNamespace(
+                model_type="embedding_gemma2",
+                architectures=["EmbeddingGemma2Model"],
+                vision_config=object(),
+                audio_config=object(),
+            ),
+        )
+
+        DefaultModelAdapter().normalize_model_config(model_config)
+
+        assert model_config.multimodal_config is multimodal
+        assert all(
+            multimodal.get_limit_per_prompt(modality) > 0
+            for modality in ("image", "audio", "video")
+        )
+
     def test_clears_multimodal_config_for_gemma4(self) -> None:
         """A gemma4 checkpoint whose ``model`` is not a local path fails the
         sidecar's local-checkpoint-directory check, so normalize falls back
