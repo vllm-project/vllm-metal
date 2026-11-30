@@ -979,8 +979,8 @@ class WorkerCachePlanner:
                     "memory budget before KV sizing.",
                     workspace / 2**20,
                 )
-        # Experts stream in after profiling: the cache plus one layer of
-        # experts stacked for a forward.
+        # The installed store reserves retained weights and the working set
+        # for one expert layer. A runner without a store reserves zero.
         expert_bytes = self._worker.model_runner.moe_expert_reserved_bytes
         overhead += expert_bytes
         future_reserved_bytes += expert_bytes

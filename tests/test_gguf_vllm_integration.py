@@ -848,7 +848,7 @@ def test_remote_load_source_rejects_unsupported_tag_before_download(
     ("model_type", "architecture"),
     [
         ("phi3", "Phi3ForCausalLM"),
-        ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
+        ("qwen3_next", "Qwen3NextForCausalLM"),
         ("qwen3_5_text", "Qwen3_5ForCausalLM"),
     ],
 )
@@ -998,6 +998,9 @@ def test_remote_tag_selects_embedded_mtp_model_over_draft_sibling(
         "IQ4_XS",
         "IQ3_S",
         "IQ3_M",
+        "IQ3_XS",
+        "IQ3_XXS",
+        "IQ2_M",
         "IQ2_S",
         "IQ2_XS",
         "IQ2_XXS",
@@ -1016,6 +1019,9 @@ def test_remote_tag_resolves_its_own_file(tmp_path, monkeypatch, tag) -> None:
         "model-IQ4_XS.gguf",
         "model-IQ3_S.gguf",
         "model-IQ3_M.gguf",
+        "model-IQ3_XS.gguf",
+        "model-IQ3_XXS.gguf",
+        "model-IQ2_M.gguf",
         "model-IQ2_S.gguf",
         "model-IQ2_XS.gguf",
         "model-IQ2_XXS.gguf",
