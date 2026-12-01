@@ -40,7 +40,9 @@ from vllm_metal.attention.runtime.sdpa import (
 )
 from vllm_metal.config import MetalConfig
 from vllm_metal.metal import get_ops
+from vllm_metal.metal.constants import KERNEL_HEAD_SIZES
 from vllm_metal.v1.cache_policy import WorkerCachePlanner
+from vllm_metal.v1.draft_model_proposer import DraftDims
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
 
@@ -357,6 +359,54 @@ class TestCachePolicyPerLayerBytes:
         with pytest.raises(
             NotImplementedError,
             match="TurboQuant with per-layer KV shapes is not yet supported",
+        ):
+            runner.get_kv_cache_spec()
+
+    @pytest.mark.parametrize("head_dim", [32, 48])
+    def test_head_dim_without_kernel_raises_at_spec_time(self, head_dim: int) -> None:
+        """Fail at startup instead of on the first request's kernel load."""
+        runner = self._make_runner(num_layers=2, num_kv_heads=2, head_dim=head_dim)
+
+        with pytest.raises(
+            NotImplementedError,
+            match=(
+                rf"head_dim={head_dim} \(layer 'layers\.0\.self_attn'\); "
+                rf"supported head_dim values: {', '.join(map(str, KERNEL_HEAD_SIZES))}\."
+            ),
+        ):
+            runner.get_kv_cache_spec()
+
+    @pytest.mark.parametrize("head_dim", KERNEL_HEAD_SIZES)
+    def test_every_kernel_head_size_builds_specs(self, head_dim: int) -> None:
+        runner = self._make_runner(num_layers=2, num_kv_heads=2, head_dim=head_dim)
+
+        specs = runner.get_kv_cache_spec()
+
+        assert [spec.head_size for spec in specs.values()] == [head_dim, head_dim]
+
+    def test_per_layer_head_dim_without_kernel_raises_at_spec_time(self) -> None:
+        """A layer-local head_dim is checked, not only the model's scalar one."""
+        runner = self._make_runner(
+            num_layers=2,
+            num_kv_heads=2,
+            head_dim=256,
+            kv_heads_per_layer=[2, 2],
+            head_dim_per_layer=[256, 32],
+        )
+
+        with pytest.raises(
+            NotImplementedError, match=r"head_dim=32 \(layer 'layers\.1\.self_attn'\)"
+        ):
+            runner.get_kv_cache_spec()
+
+    def test_draft_head_dim_without_kernel_raises_at_spec_time(self) -> None:
+        """Draft-model layers run the same kernel as the target's."""
+        runner = self._make_runner(num_layers=1, num_kv_heads=2, head_dim=128)
+        runner._draft_dims = DraftDims(num_layers=1, num_kv_heads=1, head_dim=32)
+
+        with pytest.raises(
+            NotImplementedError,
+            match=r"head_dim=32 \(layer 'draft_layers\.0\.self_attn'\)",
         ):
             runner.get_kv_cache_spec()
 

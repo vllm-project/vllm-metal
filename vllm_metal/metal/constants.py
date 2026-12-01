@@ -8,6 +8,12 @@ PARTITION_SIZE = 512
 # largest valid divisor first, minimising the block-table expansion ratio.
 KERNEL_BLOCK_SIZES = (32, 16, 8)
 
+# The general paged attention kernel is template-instantiated for these head
+# sizes only.  Every non-MLA MLX attention dispatch can fall back to it, so it
+# bounds the head sizes those layers can serve; the tiled, NAX and GQA-decode
+# kernels are optional fast paths over subsets of it.
+KERNEL_HEAD_SIZES = (64, 80, 96, 112, 128, 192, 256, 512)
+
 # The MLA single-pass decode kernel admits a narrower set than the general
 # paged kernel above: it is instantiated for block sizes 16 and 32 only.
 # Membership test only, so a frozenset (no picker order is needed).

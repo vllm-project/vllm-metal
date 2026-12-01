@@ -45,6 +45,7 @@ from vllm_metal.config import (
     MetalConfig,
     get_config,
 )
+from vllm_metal.metal.constants import KERNEL_HEAD_SIZES
 from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
@@ -385,6 +386,24 @@ def kv_pool_bytes_after_probe(
     return min(plan_bytes, max(0, cap))
 
 
+def _require_kernel_head_sizes(specs: dict[str, KVCacheSpec]) -> None:
+    """Reject attention layers whose head size has no paged-attention kernel.
+
+    Otherwise the server starts, and the first request fails to load the kernel
+    and takes down EngineCore.
+    """
+    for name, spec in specs.items():
+        # MLA layers keep a latent cache and do not run this kernel.
+        if not isinstance(spec, AttentionSpec) or isinstance(spec, MLAAttentionSpec):
+            continue
+        if spec.head_size not in KERNEL_HEAD_SIZES:
+            supported = ", ".join(str(size) for size in KERNEL_HEAD_SIZES)
+            raise NotImplementedError(
+                f"Metal paged attention does not support head_dim={spec.head_size} "
+                f"(layer {name!r}); supported head_dim values: {supported}."
+            )
+
+
 class ModelCachePolicy:
     """Cache shape, size, and backend-selection policy for one runner."""
 
@@ -550,6 +569,7 @@ class ModelCachePolicy:
         )
         if self._runner._drafter is not None:
             specs.update(self._runner._drafter.kv_specs(block_size))
+        _require_kernel_head_sizes(specs)
         return specs
 
     def _state_layer_spec(self, hybrid_plan: HybridRuntimePlan) -> MambaSpec:

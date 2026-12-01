@@ -24,7 +24,11 @@ from vllm_metal.attention.context import (
     prepare_unified,
 )
 from vllm_metal.attention.impls.sdpa import _kernel_metadata
-from vllm_metal.metal.constants import KERNEL_BLOCK_SIZES, MLA_KERNEL_BLOCK_SIZES
+from vllm_metal.metal.constants import (
+    KERNEL_BLOCK_SIZES,
+    KERNEL_HEAD_SIZES,
+    MLA_KERNEL_BLOCK_SIZES,
+)
 
 
 class TestPickKernelBlockSize:
@@ -701,3 +705,36 @@ class TestNaxKernelInstantiations:
             (t, hs, bs) for t in gate_dtypes for hs in head_sizes for bs in block_sizes
         }
         assert self._instantiations() == expected
+
+
+class TestPagedAttentionKernelHeadSizes:
+    """KERNEL_HEAD_SIZES is the Python-side copy of the head sizes the general
+    paged-attention kernel and its v2 reducer are instantiated for.  Startup
+    admits exactly this set, so drift either admits a head size whose first
+    request fails to load a kernel, or rejects a model that would run."""
+
+    _PAGED_METAL = TestMLAKernelBlockSizes._MLA_METAL.with_name("pagedattention.metal")
+
+    @pytest.mark.parametrize(
+        ("macro", "row"),
+        [
+            (
+                "instantiate_paged_attention_heads",
+                r"instantiate_paged_attention_inner\(\s*type\s*,\s*k_cache_type\s*,"
+                r"\s*v_cache_type\s*,\s*(\d+)\s*,",
+            ),
+            (
+                "instantiate_paged_attention_v2_reduce_heads",
+                r"instantiate_paged_attention_v2_reduce_inner\(\s*type\s*,\s*(\d+)\s*,",
+            ),
+        ],
+    )
+    def test_matches_pagedattention_metal_instantiations(
+        self, macro: str, row: str
+    ) -> None:
+        src = self._PAGED_METAL.read_text()
+        start = src.index(f"#define {macro}(")
+        body = src[start : src.index("\n\n", start)]
+        head_sizes = [int(v) for v in re.findall(row, body)]
+        assert head_sizes, f"no head sizes parsed from {macro}"
+        assert sorted(head_sizes) == sorted(KERNEL_HEAD_SIZES)
