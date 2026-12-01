@@ -8,8 +8,8 @@ is inherited. No mlx import here: the scheduler process loads this module.
 
 from __future__ import annotations
 
-from hashlib import sha256
 import weakref
+from hashlib import sha256
 from typing import TYPE_CHECKING, ClassVar
 
 from vllm.config import VllmConfig
