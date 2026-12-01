@@ -140,16 +140,14 @@ constexpr int kWindowMaxHeadSize = VLLM_METAL_PA_WINDOW_MAX_HEAD;
 
 
 bool gqa_decode_geometry_supported(int num_heads, int num_kv_heads,
-                                   int head_size, int block_size, bool windowed) {
-  const auto matches = [=](const auto& geometry) {
-    return geometry.num_heads == num_heads &&
-        geometry.num_kv_heads == num_kv_heads &&
-        geometry.head_size == head_size && geometry.block_size == block_size;
-  };
-  return std::any_of(kGqaDecodeGeometries.begin(), kGqaDecodeGeometries.end(),
-                     matches) ||
-      (windowed && std::any_of(kGqaWindowedDecodeGeometries.begin(),
-                               kGqaWindowedDecodeGeometries.end(), matches));
+                                           int head_size, int block_size) {
+  return std::any_of(
+      kGqaDecodeGeometries.begin(), kGqaDecodeGeometries.end(),
+      [=](const auto& geometry) {
+        return geometry.num_heads == num_heads &&
+            geometry.num_kv_heads == num_kv_heads &&
+            geometry.head_size == head_size && geometry.block_size == block_size;
+      });
 }
 
 std::string gqa_decode_kernel_name(
@@ -198,31 +196,31 @@ static const std::vector<int64_t>* gqa_compact_offsets(
 
 int gqa_decode_plan_for_lengths(
     int num_heads, int num_kv_heads, int head_size,
-    const GqaDecodeLengthPlan& lengths, int gpu_cores, int block_size,
+    const GqaDecodeLengthPlan& plan, int gpu_cores, int block_size,
     int max_seq_len, int sliding_window) {
-  // A sliding layer needs a plan for its own window, and a full-attention
-  // layer an unwindowed one.
-  const int window = sliding_window > 0 ? sliding_window : 0;
-  if (lengths.window != window) return 0;
   // This table is the calibrated default scope, not a claim that every
   // unlisted geometry is mathematically unsupported by the kernel.
   if (!gqa_decode_geometry_supported(
-          num_heads, num_kv_heads, head_size, block_size, window > 0)) return 0;
-  // Plan a windowed layer over its visible span: the producer, scratch and
-  // reducer never cover tokens left of the window.
-  GqaDecodeLengthPlan plan = lengths;
-  if (window > 0) {
-    plan.max_length = std::min(plan.max_length, window);
-    max_seq_len = std::min(max_seq_len, window);
+          num_heads, num_kv_heads, head_size, block_size)) return 0;
+  if (gpu_cores <= 0 || plan.num_requests == 0 || !plan.lengths) return 0;
+  // A sliding layer is planned over its visible span: the producer, scratch
+  // and reducer never cover tokens left of the window, and its dense layout
+  // takes no offsets planned over whole contexts.
+  int64_t work = plan.full_partitions;
+  int64_t length = std::max(max_seq_len, plan.max_length);
+  if (sliding_window > 0) {
+    work = 0;
+    for (int row : *plan.lengths)
+      work += std::min(row, sliding_window) / kGqaPartitionSize;
+    length = std::min<int64_t>(length, sliding_window);
   }
   // Performance admission: a work budget of complete partitions per GPU core.
-  if (gpu_cores <= 0 || plan.num_requests == 0 ||
-      plan.full_partitions * num_heads < kGqaSimdGroupsPerCore * gpu_cores) return 0;
-  const int64_t length = std::max(max_seq_len, plan.max_length);
+  if (work * num_heads < kGqaSimdGroupsPerCore * gpu_cores) return 0;
   const int64_t partitions = (length + kGqaPartitionSize - 1) / kGqaPartitionSize;
   // Every admitted GQA dtype stores a two-byte partial output.
   return gqa_scratch_fits(plan.num_requests, num_heads, partitions, head_size, 2,
-                         gqa_compact_offsets(plan, partitions))
+                         sliding_window > 0 ? nullptr
+                                            : gqa_compact_offsets(plan, partitions))
       ? kGqaPartitionSize : 0;
 }
 
@@ -675,8 +673,7 @@ static bool gqa_decode_metadata_eligible(
   const bool gqa_cache_dtypes = m.use_turboquant
       ? gqa_turboquant
       : m.query_dtype == m.key_dtype && m.query_dtype == m.value_dtype;
-  // The windowed producer has no TurboQuant variant. Default admission of
-  // a sliding layer also needs a plan for its window (see the planner).
+  // The windowed producer has no TurboQuant variant.
   const bool gqa_window = m.sliding_window < 0
       || (m.sliding_window > 0 && !m.use_turboquant);
   return !has_prefill && m.window_seqlen_q <= 1 && gqa_decode_rows
@@ -861,16 +858,14 @@ static PagedAttentionPlan select_paged_attention_route(
   const bool gqa_supported = !m.gqa_disabled
       && gqa_decode_metadata_eligible(m, total_q_tokens, num_seqs, has_prefill)
       && gqa_decode_geometry_supported(
-          m.num_heads, m.num_kv_heads, m.head_size, m.block_size,
-          m.sliding_window > 0);
+          m.num_heads, m.num_kv_heads, m.head_size, m.block_size);
 
   const int gqa_partition_size = !gqa_supported ? 0
       : m.force_gqa ? kGqaPartitionSize
       : gqa_decode_plan_for_lengths(
             m.num_heads, m.num_kv_heads, m.head_size,
             num_seqs == 1 && m.decode_only_rows == 0
-                ? gqa_decode_length_plan(std::array<int, 1>{m.max_seq_len},
-                                         m.sliding_window)
+                ? gqa_decode_length_plan(std::array<int, 1>{m.max_seq_len})
                 : m.gqa_length_plan,
             get_detected_gpu_cores(), m.block_size, m.max_seq_len, m.sliding_window);
 

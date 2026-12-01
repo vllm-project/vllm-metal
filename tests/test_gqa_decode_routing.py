@@ -26,7 +26,6 @@ from tests.test_gqa_paged_decode import (
     GQA_GEOMETRIES,
     GQA_SIMD_GROUPS_PER_CORE,
     NUM_QUERY_HEADS,
-    WINDOWED_GEOMETRIES,
 )
 from vllm_metal.metal import get_ops
 
@@ -38,7 +37,6 @@ def test_native_reports_public_routing_capabilities():
         "decode_routing_metadata": True,
         "gqa_length_plan": True,
         "gqa_mixed_decode_plan": True,
-        "gqa_windowed_decode": True,
         "nax_split_hint": True,
         "nax_prefill_split_hint": True,
     }
@@ -548,6 +546,7 @@ _ADMISSION_AT_CORE_COUNT = {
     32: {20: 5376, 40: 10752},
     24: {40: 14080, 86: 30464},
     16: {40: 21248, 80: 42240, 86: 45568},
+    8: {20: 21248, 40: 42240},
 }
 
 
@@ -657,9 +656,18 @@ def test_sliding_layer_takes_gqa_over_its_window() -> None:
     _assert_close(out, ref, mx.bfloat16)
 
 
-@pytest.mark.parametrize("q,kv,head,block_size", WINDOWED_GEOMETRIES)
+# Sliding-layer geometries (#1272), admitted for both layer types.
+SLIDING_MODEL_GEOMETRIES = (
+    (8, 4, 256, 16),
+    (8, 2, 256, 16),
+    (16, 8, 256, 16),
+    (32, 16, 128, 16),
+)
+
+
+@pytest.mark.parametrize("q,kv,head,block_size", SLIDING_MODEL_GEOMETRIES)
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-def test_windowed_geometries_take_gqa_on_sliding_layers(
+def test_sliding_model_geometries_take_gqa_on_both_layer_types(
     q, kv, head, block_size, dtype
 ) -> None:
     window = 1024
@@ -682,42 +690,12 @@ def test_windowed_geometries_take_gqa_on_sliding_layers(
         "max_decode_context_len": max(lengths),
         "gqa_lengths": lengths,
     }
-    out, ref = _run_primitive(
-        lengths, dtype, sliding_window=window, plan_window=window, **common
-    )
-    assert _dispatch_family() == "gqa_decode"
-    assert get_ops().last_gqa_num_requests() == requests
-    _assert_close(out, ref, dtype)
-
-    # The same geometry on a full-attention layer keeps the established path.
-    out, ref = _run_primitive(lengths, dtype, **common)
-    _assert_fallback()
-    _assert_close(out, ref, dtype)
-
-
-@pytest.mark.parametrize(
-    "layer_window,plan_window",
-    [(1024, -1), (1024, 512), (-1, 1024)],
-    ids=["unwindowed_plan", "other_window", "full_layer_windowed_plan"],
-)
-def test_plan_must_describe_the_layer_window(layer_window, plan_window) -> None:
-    """A plan for another window never sizes a layer's work or scratch."""
-    lengths = [16384] * 8
-    _require_window_work(NUM_QUERY_HEADS, 1024, len(lengths))
-    out, ref = _run_primitive(
-        lengths,
-        mx.float16,
-        interleaved=True,
-        seed=1274,
-        sliding_window=layer_window,
-        num_decode_requests=len(lengths),
-        num_decode_tokens=len(lengths),
-        max_decode_context_len=max(lengths),
-        gqa_lengths=lengths,
-        plan_window=plan_window,
-    )
-    _assert_fallback()
-    _assert_close(out, ref, mx.float16)
+    # One plan for the forward: the sliding layer counts only its window.
+    for layer_window in (window, -1):
+        out, ref = _run_primitive(lengths, dtype, sliding_window=layer_window, **common)
+        assert _dispatch_family() == "gqa_decode"
+        assert get_ops().last_gqa_num_requests() == requests
+        _assert_close(out, ref, dtype)
 
 
 def test_windowed_work_counts_only_the_visible_span() -> None:
@@ -731,8 +709,10 @@ def test_windowed_work_counts_only_the_visible_span() -> None:
     # 16 heads x 4 full P256 partitions per request against 33 x 10.
     assert partition(5) == 0
     assert partition(6) == GQA_PARTITION_SIZE
-    # The same lengths on a full-attention layer: not an admitted geometry.
-    assert ops.gqa_decode_batch_partition_size(16, 8, 256, [100000] * 6, 10, 16) == 0
+    # The same plan on a full-attention layer counts whole contexts.
+    assert ops.gqa_decode_batch_partition_size(16, 8, 256, [100000] * 1, 10, 16) == (
+        GQA_PARTITION_SIZE
+    )
     # A sliding layer of a full-attention geometry also counts only its window.
     assert (
         ops.gqa_decode_batch_partition_size(
@@ -742,32 +722,23 @@ def test_windowed_work_counts_only_the_visible_span() -> None:
     )
 
 
-def test_windowed_length_plan_records_its_window() -> None:
-    ops = get_ops()
-    plan = ops.gqa_decode_length_plan([3000, 10], sliding_window=1024)
-    assert (plan.window, plan.num_requests, plan.max_length) == (1024, 2, 3000)
-    assert ops.gqa_decode_length_plan([3000, 10]).window == 0
-    for invalid in (0, -2):
-        with pytest.raises(ValueError, match="sliding_window"):
-            ops.gqa_decode_length_plan([3000], sliding_window=invalid)
-
-
 def test_mixed_decode_prefix_takes_windowed_gqa(mixed_family) -> None:
-    """A sliding layer's decode prefix takes GQA with its window's plan."""
+    """A sliding layer's decode prefix takes GQA from the forward's plan."""
     window, lengths = 1024, [3000, 1500, 4100, 1024, 2600, 5000, 999, 3333]
     inputs = _mixed_inputs(lengths, prefill_kv=40, geometry=(16, 8, 256, 16))
     inputs["sliding_window"] = window
     ops = get_ops()
-    plan = ops.gqa_decode_length_plan(lengths, sliding_window=window)
-    with _gpu_cores(8):
+    plan = ops.gqa_decode_length_plan(lengths)
+    # 16 heads x 31 visible P256 partitions = 496; whole contexts hold 81.
+    with _gpu_cores(8):  # budget 264
         mixed = _mixed_call(inputs, gqa_length_plan=plan)
         assert _dispatch_family() == mixed_family
         assert ops.last_gqa_partition_size() > 0
         assert ops.last_gqa_num_requests() == len(lengths)
-        # The unwindowed plan keeps the prefix on the windowed per-token kernel.
-        established = _mixed_call(
-            inputs, gqa_length_plan=ops.gqa_decode_length_plan(lengths)
-        )
+    # Budget 660: met by whole contexts (1296) but not by the visible span, so
+    # the prefix stays on the windowed per-token kernel.
+    with _gpu_cores(20):
+        established = _mixed_call(inputs, gqa_length_plan=plan)
         assert ops.last_gqa_partition_size() == 0
     rows = len(lengths)
     _assert_close(mixed[:rows], established[:rows], mx.bfloat16)
