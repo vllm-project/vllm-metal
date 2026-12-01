@@ -55,6 +55,7 @@ def configure_mps(config, *, omni=False):
         or config.parallel_config.data_parallel_size != 1
         or config.lora_config is not None
         or config.kv_transfer_config is not None
+        or getattr(config.cache_config, "kv_offloading_size", None) is not None
         or config.additional_config.get("turboquant", False)
     ):
         raise NotImplementedError(

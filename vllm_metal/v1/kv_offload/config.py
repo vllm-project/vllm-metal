@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any
 import vllm.envs as vllm_envs
 from vllm.logger import init_logger
 
+import vllm_metal.envs as envs
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
@@ -101,6 +103,17 @@ def default_host_pool_bytes(vllm_config: VllmConfig) -> int:
     return per_token * tokens * _DEFAULT_POOL_REQUESTS
 
 
+def requests_kv_offloading(vllm_config: VllmConfig) -> bool:
+    """True when the config enables Metal KV offloading by size or connector."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    explicit_connector = (
+        kv_transfer_config.kv_connector if kv_transfer_config is not None else None
+    )
+    return vllm_config.cache_config.kv_offloading_size is not None or (
+        explicit_connector in ("OffloadingConnector", "MetalOffloadingConnector")
+    )
+
+
 def configure_kv_offloading(vllm_config: VllmConfig) -> None:
     """Translate --kv-offloading-size and validate the KV connector.
 
@@ -131,6 +144,13 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
         )
     if kv_offloading_size is None and explicit_connector is None:
         return
+
+    backend = envs.VLLM_METAL_BACKEND
+    if backend != "mlx":
+        raise NotImplementedError(
+            "KV offloading is supported on the MLX backend only "
+            f"(VLLM_METAL_BACKEND={backend!r})."
+        )
 
     if (
         kv_offloading_size is not None
@@ -163,6 +183,10 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
     if model_config.runner_type == "pooling":
         raise NotImplementedError(
             "KV offloading on Metal does not support pooling models."
+        )
+    if getattr(model_config, "is_diffusion", False):
+        raise NotImplementedError(
+            "KV offloading on Metal does not support diffusion models."
         )
     # Hybrid models keep recurrent state the connector cannot restore. The
     # connector refuses their extra cache groups too, but after the weights.

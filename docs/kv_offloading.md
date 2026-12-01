@@ -75,7 +75,8 @@ for example Qwen3 dense models or MiniCPM3. Refused at startup:
 - Sliding-window models, and models whose KV cache splits into more than one
   group (hybrid models).
 - Draft-model speculative decoding.
-- Pooling and speech-to-text models.
+- Pooling, diffusion, and speech-to-text models.
+- The experimental PyTorch MPS backend (`VLLM_METAL_BACKEND=mps`).
 - Pipeline and data parallelism, and any executor other than `uni`.
 - `--kv-offloading-size` combined with a different KV connector.
 - `canonical_layout` in `kv_connector_extra_config`. Metal does not write the

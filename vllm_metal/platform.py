@@ -964,10 +964,6 @@ class MetalPlatform(Platform):
             # rejections (multimodal, STT) further below, so an unsupported DP
             # config fails fast before any ray.init side effect.
 
-        from vllm_metal.v1.kv_offload.config import configure_kv_offloading
-
-        configure_kv_offloading(vllm_config)
-
         scheduler_config = vllm_config.scheduler_config
 
         # Pipeline parallelism relays each sampled token to the first stage via the
@@ -1094,6 +1090,11 @@ class MetalPlatform(Platform):
                     "(the multimodal tensor-IPC path is DP=1 only)."
                 )
 
+        from vllm_metal.v1.kv_offload.config import (
+            configure_kv_offloading,
+            requests_kv_offloading,
+        )
+
         if serves_stt_model:
             # STT checkpoints use a dedicated STTModelRunner with no pipeline-
             # split path. Reject PP here, with the other config-time PP guards,
@@ -1108,6 +1109,10 @@ class MetalPlatform(Platform):
                     "Data parallelism (data_parallel_size > 1) is not "
                     "supported for speech-to-text models."
                 )
+            if requests_kv_offloading(vllm_config):
+                raise NotImplementedError(
+                    "KV offloading is not supported for STT models on Metal."
+                )
             cache_config = vllm_config.cache_config
             was_async_scheduling = bool(scheduler_config.async_scheduling)
             was_prefix_caching = bool(cache_config.enable_prefix_caching)
@@ -1117,6 +1122,8 @@ class MetalPlatform(Platform):
             if was_prefix_caching and not cache_config.enable_prefix_caching:
                 logger.info("STT: disabled prefix caching (no KV cache to reuse)")
             logger.info("STT model detected")
+
+        configure_kv_offloading(vllm_config)
 
         # The text AWQ and GGUF loaders materialize the full checkpoint before
         # stage slicing. Multimodal and STT models take different loader paths.
