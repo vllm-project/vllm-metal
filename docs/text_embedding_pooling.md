@@ -230,7 +230,11 @@ llm = LLM(
     model="google/embeddinggemma-2",
     runner="pooling",
     max_model_len=2048,
-    limit_mm_per_prompt={"image": 1, "audio": 1, "video": {"count": 1, "num_frames": 2}},
+    limit_mm_per_prompt={
+        "image": 1,
+        "audio": 1,
+        "video": {"count": 1, "num_frames": 2},
+    },
 )
 image = Image.open("image.jpg").convert("RGB")
 audio = np.zeros(16000, dtype=np.float32)  # Mono waveform at 16 kHz.
@@ -243,11 +247,13 @@ metadata = {
     "video_backend": "opencv",
     "do_sample_frames": False,
 }
-outputs = llm.embed([
-    {"prompt": "<|image|>", "multi_modal_data": {"image": image}},
-    {"prompt": "<|audio|>", "multi_modal_data": {"audio": (audio, 16000)}},
-    {"prompt": "<|video|>", "multi_modal_data": {"video": (frames, metadata)}},
-])
+outputs = llm.embed(
+    [
+        {"prompt": "<|image|>", "multi_modal_data": {"image": image}},
+        {"prompt": "<|audio|>", "multi_modal_data": {"audio": (audio, 16000)}},
+        {"prompt": "<|video|>", "multi_modal_data": {"video": (frames, metadata)}},
+    ]
+)
 print([len(output.outputs.embedding) for output in outputs])  # [768, 768, 768]
 ```
 
