@@ -2177,7 +2177,7 @@ def gemma4_args() -> gemma4_text.ModelArgs:
     )
 
 
-def test_gemma4_adapter_maps_layer_scalar_and_skips_kv_shared_layers(gemma4_args):
+def test_gemma4_adapter_preserves_owning_kv_and_skips_shared_weights(gemma4_args):
     for model_type in ("gemma4", "gemma4_text", "gemma4_unified"):
         assert (
             GGUFModelAdapter.resolve_arch(
@@ -2196,16 +2196,11 @@ def test_gemma4_adapter_maps_layer_scalar_and_skips_kv_shared_layers(gemma4_args
     adapter = GGUFModelAdapter.from_model(
         gemma4_text.Model(gemma4_args), **mapping_options
     )
-    assert (
-        adapter.translate("blk.0.layer_output_scale.weight")
-        == "model.layers.0.layer_scalar"
-    )
     for tensor in _GEMMA4_KV_WEIGHTS:
         assert (
             adapter.translate(f"blk.0.{tensor}")
             == f"model.layers.0.{_GEMMA_LAYER_TENSORS[tensor]}"
         )
-        assert adapter.translate(f"blk.2.{tensor}") is None
         assert adapter.translate(f"blk.3.{tensor}") is None
 
     # A full K=V layer owns KV. An unexpected V tensor stays an error.

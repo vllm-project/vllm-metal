@@ -170,9 +170,7 @@ class GGUFModelAdapter:
             tiled_v_heads=True,
             appended_mtp_blocks=True,
         ),
-        # Dense Gemma 4 (E2B, E4B, 12B, 31B). Its norms are stored as is, and the
-        # 12B's gemma4_unified config converts here too. llama.cpp names the
-        # per-layer scalar ``layer_scalar.weight``; mlx-lm's has no ``.weight``.
+        # llama.cpp adds ".weight" when naming mlx-lm's layer_scalar.
         "gemma4": GGUFArchSpec(
             config_model_types=frozenset({"gemma4_text", "gemma4_unified"}),
             param_aliases={"layer_scalar": "layer_scalar.weight"},
