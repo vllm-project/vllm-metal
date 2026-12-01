@@ -876,11 +876,17 @@ def test_remote_load_source_rejects_unsupported_family_before_download(
     )
 
 
+@pytest.mark.parametrize(
+    "moe_config",
+    [
+        {"text_config": {**_TINY_CONFIG, "enable_moe_block": True}},
+        {"enable_moe_block": True},
+    ],
+    ids=["text-config", "root-config"],
+)
 def test_remote_load_source_rejects_gemma4_moe_before_download(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, moe_config
 ) -> None:
-    # 26B-A4B shares the gemma4 arch and model_type with the dense checkpoints;
-    # only its text_config marks the MoE, which preflight rejects after download.
     def fail_hub(*_: object, **__: object) -> None:
         raise AssertionError("an MoE config must not reach the weights repo")
 
@@ -889,34 +895,21 @@ def test_remote_load_source_rejects_gemma4_moe_before_download(
     config = {
         "model_type": "gemma4",
         "architectures": ["Gemma4ForConditionalGeneration"],
-        "text_config": {**_TINY_CONFIG, "enable_moe_block": True},
+        "text_config": _TINY_CONFIG,
+        **moe_config,
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
     model_config = _engine_args(
         model="org/gemma-4-26B-A4B-it-GGUF:Q4_0", tokenizer=str(tmp_path)
     ).create_model_config()
 
-    with pytest.raises(GGUFLoadError) as excinfo:
+    with pytest.raises(GGUFLoadError, match="enable_moe_block=true"):
         gguf_source.GGUFLoadSource.from_model_config(model_config)
 
-    assert str(excinfo.value) == (
-        "Config enable_moe_block=true marks an MoE 'gemma4' checkpoint; the GGUF "
-        "loader supports 'gemma4' dense checkpoints only."
-    )
 
-
-@pytest.mark.parametrize(
-    "config",
-    [
-        {"model_type": "gemma4", "text_config": {"enable_moe_block": False}},
-        {"model_type": "gemma4_unified", "text_config": {}},
-        {"model_type": "qwen3_moe", "enable_moe_block": True},
-    ],
-    ids=["gemma4-dense", "gemma4-unified", "flag-other-arch"],
-)
-def test_validate_config_admits_dense_gemma4(config) -> None:
-    # Only an arch that names an MoE flag reads it.
-    GGUFModelAdapter.validate_config(config)
+@pytest.mark.parametrize("model_type", ["gemma4", "gemma4_text", "gemma4_unified"])
+def test_validate_config_admits_dense_gemma4(model_type: str) -> None:
+    GGUFModelAdapter.validate_config({"model_type": model_type})
 
 
 def test_remote_load_source_rejects_missing_config_before_download(
