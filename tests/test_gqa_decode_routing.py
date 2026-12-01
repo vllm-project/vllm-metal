@@ -205,10 +205,10 @@ def test_each_geometry_stays_on_gqa_at_long_context(q, kv, head, block_size, n, 
     [
         (32, 4, 64, 16),  # Head dim 64 is not a shipped GQA specialization.
         (16, 2, 96, 16),  # Neither is head dim 96.
-        (16, 4, 256, 16),  # 16/4/256 is outside default routing.
+        (32, 4, 256, 16),  # 32/4/256 is outside default routing.
         (16, 16, 128, 16),  # MHA.
         (32, 8, 128, 8),  # Unmeasured page size on a shipped geometry.
-        (16, 4, 256, 32),
+        (32, 4, 256, 32),
     ],
 )
 def test_unselected_shapes_really_use_fallback(q, kv, head, block_size):
@@ -535,7 +535,10 @@ def test_gqa_disable_flag_forces_established_kernels(monkeypatch) -> None:
 # Golden boundaries remain independent of the exported budget. Sharing the
 # supported geometries must not turn these into an implementation self-check.
 _ADMISSION_AT_CORE_COUNT = {
+    64: {10: 1536, 20: 2816, 40: 5376},
+    40: {10: 2304, 20: 4352, 40: 8448},
     32: {20: 5376, 40: 10752},
+    28: {10: 3072, 20: 6144, 40: 12288},
     24: {40: 14080, 86: 30464},
     16: {40: 21248, 80: 42240, 86: 45568},
 }
@@ -573,20 +576,21 @@ def test_policy_has_no_fixed_long_context_ceiling(q, kv, head, block, n):
 @pytest.mark.parametrize(
     "q,kv,head,block",
     [
-        (16, 4, 256, 16),
         (32, 4, 64, 16),
         (64, 8, 64, 16),
         (16, 2, 96, 16),
         (32, 4, 256, 16),
-        (16, 8, 128, 16),
+        (32, 4, 256, 32),
         (16, 16, 128, 16),
         (8, 1, 128, 16),
         (18, 4, 128, 16),
         (16, 0, 128, 16),
         (32, 8, 128, 8),
         (32, 8, 128, 32),
+        (64, 8, 128, 32),
+        (28, 4, 128, 32),
         (16, 2, 256, 8),
-        (16, 4, 256, 32),
+        (16, 4, 256, 8),
     ],
 )
 def test_policy_rejects_unmeasured_geometries(q, kv, head, block):
