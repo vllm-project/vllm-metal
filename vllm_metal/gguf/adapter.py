@@ -113,8 +113,6 @@ class GGUFArchSpec:
     appended_mtp_blocks: bool = False
     # token_embd cut to the tokenizer's tokens, so config vocab_size can exceed it.
     trimmed_vocab: bool = False
-    # Layers that reuse an earlier layer's K/V, whose own K/V the file may keep.
-    kv_shared_layers: bool = False
     # Config flag marking an MoE variant that shares this arch and model_type.
     moe_config_flag: str | None = None
 
@@ -176,9 +174,8 @@ class GGUFModelAdapter:
         # 12B's gemma4_unified config converts here too. llama.cpp names the
         # per-layer scalar ``layer_scalar.weight``; mlx-lm's has no ``.weight``.
         "gemma4": GGUFArchSpec(
-            config_model_types=frozenset({"gemma4_unified"}),
+            config_model_types=frozenset({"gemma4_text", "gemma4_unified"}),
             param_aliases={"layer_scalar": "layer_scalar.weight"},
-            kv_shared_layers=True,
             moe_config_flag="enable_moe_block",
         ),
         "qwen3moe": GGUFArchSpec(
@@ -399,9 +396,18 @@ class GGUFModelAdapter:
                 gguf, arch_enum, num_hidden_layers, nextn_predict_layers
             ):
                 translation_map[name] = None
-        if spec.kv_shared_layers:
-            for name in cls._kv_shared_layer_names(model):
-                translation_map[name] = None
+        if arch == "gemma4":
+            # Some exports retain unused weights on layers that reuse earlier KV.
+            first_shared_layer = num_hidden_layers - model.args.num_kv_shared_layers
+            kv_tensors = (
+                gguf.MODEL_TENSOR.ATTN_K,
+                gguf.MODEL_TENSOR.ATTN_V,
+                gguf.MODEL_TENSOR.ATTN_K_NORM,
+            )
+            for bid in range(first_shared_layer, num_hidden_layers):
+                for kind in kv_tensors:
+                    name = gguf.TENSOR_NAMES[kind].format(bid=bid)
+                    translation_map.setdefault(f"{name}.weight", None)
         v_head_rows, v_head_columns = (
             cls._build_v_head_index(model) if spec.tiled_v_heads else ({}, {})
         )
@@ -504,20 +510,6 @@ class GGUFModelAdapter:
             )
             for kind in kinds
             if "{bid}" in gguf.TENSOR_NAMES[kind]
-        ]
-
-    @staticmethod
-    def _kv_shared_layer_names(model: nn.Module) -> list[str]:
-        """GGUF K/V tensors of the layers that reuse an earlier layer's K/V.
-
-        llama.cpp's converter keeps them though nothing reads them; mlx-lm builds
-        no K/V module for these layers and its own ``sanitize`` drops them.
-        """
-        return [
-            f"blk.{i}.{tensor}"
-            for i, layer in enumerate(model.model.layers)
-            if not layer.self_attn.has_kv
-            for tensor in ("attn_k.weight", "attn_v.weight", "attn_k_norm.weight")
         ]
 
     @staticmethod
