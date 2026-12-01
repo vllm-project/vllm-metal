@@ -166,6 +166,18 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
             "KV offloading on Metal does not support pooling models."
         )
     if model_config.is_hybrid:
+        from vllm_metal.attention.runtime.factory import (
+            state_family_for_model_type,
+        )
+
+        state_family = state_family_for_model_type(
+            model_config.hf_text_config.model_type
+        )
+        if state_family.label != "gdn":
+            raise NotImplementedError(
+                "KV offloading on Metal supports only GDN hybrid state; "
+                f"the {state_family.label!r} state family is not supported."
+            )
         # Metal also detects MLA from the checkpoint's latent rank.
         if (
             model_config.use_mla
@@ -173,6 +185,19 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
         ):
             raise NotImplementedError(
                 "KV offloading on Metal does not support hybrid MLA models."
+            )
+        extra = (
+            kv_transfer_config.kv_connector_extra_config
+            if kv_transfer_config is not None
+            else {}
+        )
+        blocks_per_chunk = extra.get("blocks_per_chunk", 1)
+        if isinstance(blocks_per_chunk, int) and blocks_per_chunk > 1:
+            logger.warning_once(
+                "KV offloading on Metal with hybrid GDN models and "
+                "blocks_per_chunk=%d restores state only at chunk-aligned "
+                "prefixes; use blocks_per_chunk=1 to restore partial chunks.",
+                blocks_per_chunk,
             )
         if not cache_config.enable_prefix_caching:
             raise NotImplementedError(

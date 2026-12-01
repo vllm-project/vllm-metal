@@ -450,10 +450,50 @@ def test_pooling_rejected_at_config_time() -> None:
         MetalPlatform.check_and_update_config(vllm_config)
 
 
-def test_hybrid_offloading_requires_prefix_caching() -> None:
+@pytest.mark.parametrize(
+    ("model_type", "state_family"),
+    [
+        ("lfm2", "shortconv"),
+        ("granitemoehybrid", "granite"),
+        ("nemotron_h", "nemotron_h"),
+    ],
+)
+def test_non_gdn_hybrid_offloading_fails_before_prefix_cache_validation(
+    model_type: str, state_family: str
+) -> None:
     vllm_config = _base_config(kv_offloading_size=1.0)
     vllm_config.model_config.is_hybrid = True
-    vllm_config.cache_config.enable_prefix_caching = False
+    vllm_config.model_config.hf_text_config.model_type = model_type
+    with pytest.raises(NotImplementedError, match=state_family):
+        configure_kv_offloading(vllm_config)
+
+
+def test_gdn_hybrid_offloading_warns_for_multi_block_chunks(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    vllm_config = _base_config(kv_offloading_size=1.0, enable_prefix_caching=True)
+    vllm_config.model_config.is_hybrid = True
+    vllm_config.model_config.hf_text_config.model_type = "qwen3_5"
+    vllm_config.parallel_config.distributed_executor_backend = "uni"
+    vllm_config.kv_transfer_config = SimpleNamespace(
+        kv_connector=None,
+        kv_connector_module_path=None,
+        kv_role=None,
+        kv_connector_extra_config={"blocks_per_chunk": 2},
+    )
+
+    configure_kv_offloading(vllm_config)
+
+    assert (
+        "blocks_per_chunk=2 restores state only at chunk-aligned prefixes"
+        in caplog.text
+    )
+
+
+def test_gdn_hybrid_offloading_requires_prefix_caching() -> None:
+    vllm_config = _base_config(kv_offloading_size=1.0)
+    vllm_config.model_config.is_hybrid = True
+    vllm_config.model_config.hf_text_config.model_type = "qwen3_5"
     with pytest.raises(NotImplementedError, match="--enable-prefix-caching"):
         configure_kv_offloading(vllm_config)
 
@@ -469,6 +509,7 @@ def test_mla_accepted_at_config_time() -> None:
 def test_hybrid_mla_rejected_at_config_time(use_mla, kv_lora_rank) -> None:
     vllm_config = _base_config(kv_offloading_size=1.0, enable_prefix_caching=True)
     vllm_config.model_config.is_hybrid = True
+    vllm_config.model_config.hf_text_config.model_type = "qwen3_5"
     vllm_config.model_config.use_mla = use_mla
     vllm_config.model_config.hf_text_config.kv_lora_rank = kv_lora_rank
     with pytest.raises(NotImplementedError, match="hybrid MLA"):
