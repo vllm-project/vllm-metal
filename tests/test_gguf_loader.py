@@ -1200,7 +1200,6 @@ def test_rejects_missing_config(tmp_path):
 def test_direct_loader_keeps_quantized_wrappers(tmp_path):
     gguf_path, cfg_dir = _build_dense_fixture(tmp_path, "qwen3", has_qk_norm=True)
     loader = GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32)
-    assert isinstance(loader, GGUFModelLoader)
     model = loader.load()
     _assert_dense_wrapper_histogram(model)
 

@@ -981,12 +981,15 @@ class TestMetalPlatform:
         """
         model_fields: dict[str, object] = {
             "model": "test-model",
+            "quantization": None,
             "is_moe": False,
             "multimodal_config": None,
             "disable_cascade_attn": False,
             "tokenizer": None,
             "max_model_len": 32768,
-            "hf_config": SimpleNamespace(model_type="qwen3"),
+            "hf_config": SimpleNamespace(
+                model_type="qwen3", architectures=["Qwen3ForCausalLM"]
+            ),
             "is_hybrid": False,
             "dtype": torch.float16,
             "enable_sleep_mode": False,

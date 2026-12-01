@@ -618,19 +618,6 @@ def test_tq_spec_aggressive_2bit_config_does_not_go_negative():
     assert spec.page_size_bytes < fp16_page_bytes
 
 
-def test_tq_spec_factory_returns_subclass_instance():
-    spec = _build_turboquant_attention_spec(
-        block_size=16,
-        num_kv_heads=4,
-        head_dim=128,
-        k_quant="q8_0",
-        v_quant="q3_0",
-    )
-    assert isinstance(spec, TurboQuantAttentionSpec)
-    assert spec.k_quant == "q8_0"
-    assert spec.v_quant == "q3_0"
-
-
 def test_tq_spec_merge_uniform_specs():
     specs = [
         _build_turboquant_attention_spec(

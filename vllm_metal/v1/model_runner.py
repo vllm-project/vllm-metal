@@ -1865,7 +1865,7 @@ class MetalModelRunner:
                 self._native_sampling_enabled
                 and not states_missing
                 and SamplingBatch.params_allow_native_random(
-                    decode_params, decode_output_lengths, allow_seed=True
+                    decode_params, decode_output_lengths
                 )
             ),
         )
@@ -3349,7 +3349,6 @@ class MetalModelRunner:
                 self._next_native_sample_key if self._native_sampling_enabled else None
             ),
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
-            allow_seed=True,
         )
         # Submit now: the token buffer is scheduled right after this step's
         # forward and ahead of the next step's encode, so the deferred
