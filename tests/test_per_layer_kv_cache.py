@@ -40,6 +40,7 @@ from vllm_metal.attention.runtime.sdpa import (
 )
 from vllm_metal.config import MetalConfig
 from vllm_metal.metal import get_ops
+from vllm_metal.metal.constants import KERNEL_HEAD_SIZES
 from vllm_metal.v1.cache_policy import WorkerCachePlanner
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
@@ -437,6 +438,50 @@ class TestUpstreamAttentionStorage:
         assert cache.key_caches[1].shape == (3, 16, 16, 256)
         assert cache.group_index_for_layer(1) == 1
         assert cache.block_size_for_layer(1) == 16
+
+    @pytest.mark.parametrize("head_size", [32, 48])
+    def test_rejects_head_size_without_kernel(self, head_size: int) -> None:
+        """Fail while binding the cache instead of on the first request."""
+        name = "layers.0.self_attn"
+        spec = FullAttentionSpec(
+            block_size=16, num_kv_heads=2, head_size=head_size, dtype=torch.bfloat16
+        )
+        config = config_from_vllm_groups([KVCacheGroupSpec([name], spec)], 2)
+        supported = ", ".join(str(size) for size in KERNEL_HEAD_SIZES)
+
+        with pytest.raises(
+            NotImplementedError,
+            match=(
+                rf"head_dim={head_size} \(layer 'layers\.0\.self_attn'\); "
+                rf"supported head_dim values: {supported}\."
+            ),
+        ):
+            MetalPagedKVCache.from_upstream(KVCacheStorage(config), [name])
+
+    def test_rejects_head_size_without_kernel_on_any_layer(self) -> None:
+        """Every bound layer is checked, not only the one setting the geometry."""
+        names = ("layers.0.self_attn", "layers.1.self_attn")
+        groups = [
+            KVCacheGroupSpec(
+                [name],
+                FullAttentionSpec(
+                    block_size=16,
+                    num_kv_heads=num_kv_heads,
+                    head_size=head_size,
+                    dtype=torch.bfloat16,
+                ),
+            )
+            # KV heads keep the groups' page sizes equal, as vLLM requires.
+            for name, num_kv_heads, head_size in zip(
+                names, (1, 8), (256, 32), strict=True
+            )
+        ]
+        config = config_from_vllm_groups(groups, 2)
+
+        with pytest.raises(
+            NotImplementedError, match=r"head_dim=32 \(layer 'layers\.1\.self_attn'\)"
+        ):
+            MetalPagedKVCache.from_upstream(KVCacheStorage(config), names)
 
     def test_cache_policy_binds_engine_layout_without_preallocation(
         self, monkeypatch
