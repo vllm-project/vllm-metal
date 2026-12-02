@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for MLX-native temperature/top-k/top-p sampling."""
 
+import math
+
 import mlx.core as mx
 import pytest
 import torch
@@ -34,6 +36,26 @@ def _masked_in_vocab_order(
         sorted_idx,
         sorted_desc,
         axis=-1,
+    )
+
+
+def _reference_filtered_logits(
+    logits: mx.array,
+    temperatures: list[float],
+    top_k: list[int],
+    top_p: list[float],
+    min_p: list[float],
+) -> torch.Tensor:
+    values = torch.tensor(logits.astype(mx.float32).tolist())
+    scales = torch.tensor([temperature or 1.0 for temperature in temperatures])
+    values /= scales[:, None]
+    probabilities = values.softmax(dim=-1)
+    threshold = torch.tensor(min_p)[:, None] * probabilities.amax(dim=-1, keepdim=True)
+    values.masked_fill_(probabilities < threshold, -float("inf"))
+    return apply_top_k_top_p(
+        values,
+        torch.tensor([k if k > 0 else values.shape[-1] for k in top_k]),
+        torch.tensor(top_p),
     )
 
 
@@ -245,6 +267,207 @@ class TestTopKTopPMaskParity:
             i for i, v in enumerate(masked_ref.tolist()[0]) if v != float("-inf")
         }
         assert kept == kept_ref == {0, 1, 2, 3}
+
+    def test_top_p_keeps_half_the_candidates_when_all_logits_tie(self) -> None:
+        """Over 1024 tied logits exercise the 4-pass radix fallback and
+        deterministic vocabulary-order tie writeback."""
+        logits = mx.full((2, 2000), 1.5, dtype=mx.float32)
+        masked = SamplingBatch._filter_candidate_logits(
+            logits, [0, 200], [0.5, 0.5], [0.0, 0.0]
+        )
+        mx.eval(masked)
+        rows = masked.tolist()
+        # Both rows keep the first 1000 tied tokens (top_k=200 keeps all 2000 ties).
+        for row in rows:
+            kept = [i for i, v in enumerate(row) if v != float("-inf")]
+            assert kept == list(range(1000))
+
+    def test_narrow_window_triggers_radix_fallback_and_matches_vllm(self) -> None:
+        """Distinct logits packed inside one distance bin (>1024 entries)
+        exercise the IEEE-754 radix fallback for both top-k and top-p."""
+        narrow = mx.concatenate(
+            [mx.linspace(5.0, 4.999, 1400), mx.linspace(-10.0, -20.0, 600)]
+        )[None, :]
+        masked = SamplingBatch._filter_candidate_logits(narrow, [1200], [0.5], [0.0])
+        mx.eval(masked)
+        ref = apply_top_k_top_p(
+            torch.tensor(narrow.tolist()),
+            torch.tensor([1200], dtype=torch.int32),
+            torch.tensor([0.5], dtype=torch.float32),
+        )
+        kept = [v != float("-inf") for v in masked.tolist()[0]]
+        assert kept == (ref[0] != float("-inf")).tolist()
+
+    @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+    def test_combined_filters_preserve_low_precision_candidate_values(
+        self, dtype
+    ) -> None:
+        logits = (
+            mx.random.normal((4, VOCAB_SIZE), key=mx.random.key(53)) * 2.5
+        ).astype(dtype)
+        temperatures = [0.0, 0.8, 1.2, 1.0]
+        top_k = [0, 25, 0, 12]
+        top_p = [1.0, 0.9, 0.85, 0.7]
+        min_p = [0.0, 0.05, 0.1, 0.02]
+        expected = _reference_filtered_logits(logits, temperatures, top_k, top_p, min_p)
+
+        masked = SamplingBatch._filter_candidate_logits(
+            logits, top_k, top_p, min_p, temperatures=temperatures
+        )
+        actual = torch.tensor(masked.tolist())
+
+        # Equal boundary logits may select different IDs across sort implementations.
+        torch.testing.assert_close(
+            actual.sort(dim=-1).values,
+            expected.sort(dim=-1).values,
+            rtol=1e-6,
+            atol=1e-6,
+        )
+        cutoff = expected.masked_fill(expected.isneginf(), float("inf")).amin(
+            dim=-1, keepdim=True
+        )
+        assert torch.equal(actual > cutoff, expected > cutoff)
+        assert mx.array_equal(masked[0], logits[0].astype(mx.float32)).item()
+
+    def test_qwen_sized_vocabulary_matches_upstream_candidate_mask(self) -> None:
+        logits = mx.random.normal((2, 151936), key=mx.random.key(31)) * 2.5
+        expected = _reference_filtered_logits(
+            logits, [1.0, 1.0], [50, 0], [0.95, 0.9], [0.0, 0.0]
+        )
+
+        actual = SamplingBatch._filter_candidate_logits(
+            logits, [50, 0], [0.95, 0.9], [0.0, 0.0]
+        )
+
+        assert actual.tolist() == expected.tolist()
+
+    @pytest.mark.parametrize(
+        ("logit_scale", "top_p"),
+        [(2.5, 0.9), (1e-4, 0.9), (1.0, 0.999999)],
+        ids=["wide", "nearly-tied", "near-one"],
+    )
+    def test_large_vocabulary_top_p_keeps_a_minimal_probability_prefix(
+        self, logit_scale, top_p
+    ) -> None:
+        logits = mx.random.normal((4, 151936), key=mx.random.key(123)) * logit_scale
+        values = torch.tensor(logits.tolist(), dtype=torch.float64)
+        probabilities = values.softmax(dim=-1)
+        tolerance = torch.finfo(torch.float32).eps
+
+        actual = SamplingBatch._filter_candidate_logits(
+            logits, [0] * 4, [top_p] * 4, [0.0] * 4
+        )
+        kept = torch.tensor(actual.tolist()).isfinite()
+        mass = (probabilities * kept).sum(dim=-1)
+        last_probability = probabilities.masked_fill(~kept, float("inf")).amin(dim=-1)
+
+        assert torch.all(mass >= top_p - tolerance)
+        assert torch.all(mass - last_probability <= top_p + tolerance)
+        assert torch.all(
+            values.masked_fill(kept, -float("inf")).amax(dim=-1)
+            <= values.masked_fill(~kept, float("inf")).amin(dim=-1)
+        )
+
+    @pytest.mark.parametrize("tail_logit", [-20.0, -26.0])
+    def test_top_p_keeps_required_mass_with_one_dominant_token_and_a_long_tail(
+        self, tail_logit
+    ) -> None:
+        vocab_size = 262144
+        top_p = 0.999999
+        logits = mx.concatenate(
+            [mx.array([0.0]), mx.full((vocab_size - 1,), tail_logit)]
+        )
+        tail_weight = math.exp(tail_logit)
+        total_weight = 1.0 + (vocab_size - 1) * tail_weight
+        tolerance = torch.finfo(torch.float32).eps
+
+        actual = SamplingBatch._filter_candidate_logits(
+            logits[None, :], [0], [top_p], [0.0]
+        )
+        kept = int(mx.sum(mx.isfinite(actual)).item())
+        kept_mass = (1.0 + (kept - 1) * tail_weight) / total_weight
+
+        assert actual[0, 0].item() == 0.0
+        assert kept_mass >= top_p - tolerance
+        assert kept_mass - tail_weight / total_weight <= top_p + tolerance
+
+    @pytest.mark.parametrize("tail_logit", [-14.0, -15.9])
+    def test_top_k_top_p_keeps_a_minimal_prefix_with_one_dominant_token(
+        self, tail_logit
+    ) -> None:
+        logits = mx.array([[0.0] + [tail_logit] * 999 + [-40.0] * 3096])
+        probabilities = torch.tensor(logits.tolist(), dtype=torch.float64)
+        probabilities[:, 1000:] = -torch.inf
+        probabilities = probabilities.softmax(dim=-1)
+        top_p = float(torch.tensor(0.999999))
+        tolerance = torch.finfo(torch.float32).eps
+
+        actual = SamplingBatch._filter_candidate_logits(logits, [1000], [top_p], [0.0])
+        kept = torch.tensor(actual.tolist()).isfinite()
+        kept_mass = probabilities[kept].sum()
+        last_probability = probabilities[kept].amin()
+
+        assert actual[0, 0].item() == 0.0
+        assert not kept[0, 1000:].any()
+        assert kept_mass >= top_p - tolerance
+        assert kept_mass - last_probability <= top_p + tolerance
+
+    def test_filter_reads_strided_logits_without_changing_the_source(self) -> None:
+        source = mx.random.normal((8, VOCAB_SIZE + 3), key=mx.random.key(71))
+        original = source.tolist()
+        logits = source[::2, 1:-2]
+        expected = _reference_filtered_logits(
+            logits, [1.0] * 4, [20, 0, 7, 1], [1.0, 0.9, 0.5, 1.0], [0.0] * 4
+        )
+
+        actual = SamplingBatch._filter_candidate_logits(
+            logits, [20, 0, 7, 1], [1.0, 0.9, 0.5, 1.0], [0.0] * 4
+        )
+
+        assert actual.tolist() == expected.tolist()
+        assert source.tolist() == original
+
+    def test_filter_handles_non_finite_and_fewer_finite_than_k(self) -> None:
+        """All -inf, all NaN, mixed NaN, +inf, and grammar-masked rows stay valid."""
+        logits = mx.array(
+            [
+                [-mx.inf] * 8,
+                [float("nan")] * 8,
+                [-mx.inf, 1.0, -mx.inf, 2.0, -mx.inf, -mx.inf, -mx.inf, -mx.inf],
+                [float("nan"), 3.0, 1.0, float("nan"), 2.0, -mx.inf, -mx.inf, -mx.inf],
+                [1.0, mx.inf, 2.0, mx.inf, 0.0, -1.0, -2.0, -3.0],
+            ],
+            dtype=mx.float32,
+        )
+        masked = SamplingBatch._filter_candidate_logits(
+            logits,
+            [4, 4, 4, 2, 3],
+            [0.9, 0.9, 1.0, 1.0, 0.9],
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        mx.eval(masked)
+        rows = masked.tolist()
+        assert all(v == float("-inf") for v in rows[0])
+        assert all(v != v for v in rows[1])  # all NaN left unmasked for gumbel_sample
+        assert {i for i, v in enumerate(rows[2]) if v != float("-inf")} == {1, 3}
+        assert {i for i, v in enumerate(rows[3]) if v != float("-inf")} == {1, 4}
+        assert {i for i, v in enumerate(rows[4]) if v != float("-inf")} == {1, 2, 3}
+
+    @pytest.mark.parametrize("top_k", [1, 2, 4])
+    @pytest.mark.parametrize("top_p", [1.0, 0.9])
+    def test_positive_infinity_preserves_upstream_top_k_mask(
+        self, top_k, top_p
+    ) -> None:
+        logits = [[float("inf"), 3.0, 2.0, 1.0]]
+        expected = apply_top_k_top_p(
+            torch.tensor(logits), torch.tensor([top_k]), torch.tensor([top_p])
+        )
+
+        actual = SamplingBatch._filter_candidate_logits(
+            mx.array(logits), [top_k], [top_p], [0.0]
+        )
+
+        assert actual.tolist() == expected.tolist()
 
     def test_log_space_min_p_matches_softmax_threshold_on_mixed_rows(self) -> None:
         """Log-space min_p keeps the exact same candidates as probability thresholding."""

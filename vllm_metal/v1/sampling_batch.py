@@ -15,6 +15,7 @@ import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplerOutput
 
+from vllm_metal.metal.sampling_filter import sampling_filter
 from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1.logits_processors import (
     BatchMinPLogitsProcessor,
@@ -351,6 +352,30 @@ class SamplingBatch:
         threshold = max_logits + mx.log(min_p_values)
         return mx.where(
             (min_p_values > 0) & (scaled_logits < threshold), -mx.inf, scaled_logits
+        )
+
+    @staticmethod
+    def _filter_candidate_logits(
+        logits: mx.array,
+        top_k: Sequence[int],
+        top_p: Sequence[float],
+        min_p: Sequence[float],
+        temperatures: Sequence[float] | None = None,
+    ) -> mx.array:
+        """Per-row temperature/top-k/min-p/top-p masking in vocabulary order.
+
+        Dispatches the shared Metal ``sampling_filter`` kernel without sorting
+        the vocabulary or materializing an intermediate float32 copy. Returns
+        lazy float32 logits in original vocabulary order with masked entries
+        set to ``-inf``.
+        """
+        temps = temperatures if temperatures is not None else [1.0] * len(top_k)
+        return sampling_filter(
+            logits,
+            mx.array(temps, dtype=mx.float32),
+            mx.array(top_k, dtype=mx.int32),
+            mx.array(top_p, dtype=mx.float32),
+            mx.array(min_p, dtype=mx.float32),
         )
 
     @staticmethod
