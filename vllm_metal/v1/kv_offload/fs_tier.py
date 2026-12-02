@@ -379,12 +379,12 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             # Reserve one block per distinct pending path across in-flight store
             # jobs. Membership checks only; skip when the disk cap is disabled.
             pending = (
-                path for job_paths in self._store_job_paths.values() for path in job_paths
+                path
+                for job_paths in self._store_job_paths.values()
+                for path in job_paths
             )
             reserved_blocks = self._count_unindexed_paths(pending, self._store_index)
-            self._evict_to(
-                self._max_store_bytes - reserved_blocks * self._block_size
-            )
+            self._evict_to(self._max_store_bytes - reserved_blocks * self._block_size)
         super().submit_store(job_metadata)
 
     def submit_load(self, job_metadata: TransferJob) -> None:
