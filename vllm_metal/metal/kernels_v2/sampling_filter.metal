@@ -1,67 +1,57 @@
 // SPDX-License-Identifier: Apache-2.0
-// Unified per-row temperature, top-k, min-p, and top-p logit filtering kernel
-// shared by MLX (mx.fast.metal_kernel) and PyTorch MPS (torch.mps.compile_shader).
-//
-// Semantics match upstream vLLM's apply_min_p + apply_top_k_top_p:
-//   1. Greedy rows (temperature <= 0) pass through untouched.
-//   2. Positive temperatures scale logits on the fly without an intermediate buffer.
-//   3. top-k masks by value (>= k-th largest valid logit), keeping all ties
-//      at the k-th value.
-//   4. min-p masks in log space (< row_max + log(min_p)).
-//   5. top-p keeps descending candidates while leading probability mass < p
-//      (always keeping at least the top-1 candidate), with deterministic
-//      vocabulary-order tie breaking when top-p cuts through a tie group.
-//
-// Algorithm (O(V) per row, zero full-vocab sort, zero global workspace):
-//   - Pass 1: 4-wide coalesced row max and valid-token count (no atomics).
-//   - Pass 2 (top-k): 256-bin uniform distance histogram over
-//     d = row_max - v (width 1/16, bin 0 accumulated in registers). When all
-//     elements in bins >= chosen_bin fit in SRAM (<= SF_CAND_CAP), gather
-//     (value, col) pairs and bitonic-sort in threadgroup memory (also solving
-//     top-p and exact tie cutoff_col in SRAM with zero extra global reads).
-//     Otherwise refine chosen_bin via exact 4-pass 256-bin IEEE-754 radix select.
-//   - Pass 3 (top-p): fused 256-bin uniform distance fixed-point mass histogram
-//     computing total mass Z and the cutoff bin in one sweep. If chosen_bin
-//     fits in SRAM, gather (no exp) and bitonic-sort; otherwise refine via exact
-//     4-pass IEEE-754 radix search in the same fixed-point mass units.
-//   - Pass 4: barrier-free 4-wide vectorized writeback of masked FP32 logits in
-//     original vocabulary order (in-place safe when in_row == out_row).
+// Shared MLX/MPS filter. Top-k retains boundary ties; top-p keeps the shortest
+// descending probability prefix, breaking cutoff ties by token ID.
+// Selection uses bounded histograms and candidate storage, without a vocab sort.
 
 // Histogram bins cover 1/16-logit intervals; large bins use radix selection.
 constexpr constant uint SF_HISTOGRAM_BINS = 256u;
 constexpr constant uint SF_LAST_BIN = SF_HISTOGRAM_BINS - 1u;
 constexpr constant float SF_LOGIT_BIN_SCALE = 16.0f;
-constexpr constant uint SF_CAND_CAP = 1024u;
+constexpr constant uint SF_CANDIDATE_CAPACITY = 1024u;
 // Split 64-bit sums retain small weights without floating-point atomic rounding.
 constexpr constant float SF_Q32_UNIT = 4294967296.0f;
+
+struct SamplingRowSummary {
+    float maximum;
+    uint valid_count;
+};
+
+struct SamplingTopK {
+    float minimum_logit;
+    // Zero means the selected candidates are not available in sorted scratch.
+    uint sorted_count;
+};
+
+struct SamplingCutoff {
+    float minimum_logit;
+    uint last_token_id;
+    // Counts apply only when the cutoff tie group exceeds candidate storage.
+    uint boundary_count;
+    uint kept_boundary_count;
+};
 
 template <uint TG_SIZE>
 struct SamplingFilterScratch {
     static constexpr constant uint NUM_SG = TG_SIZE / 32u;
-    atomic_uint hist[SF_HISTOGRAM_BINS];
-    atomic_uint mass_lo[SF_HISTOGRAM_BINS];
-    atomic_uint mass_hi[SF_HISTOGRAM_BINS];
-    float cand_val[SF_CAND_CAP];
-    uint cand_col[SF_CAND_CAP];
-    float sg_f[NUM_SG];
-    uint sg_u[NUM_SG];
-    ulong sg_mass[NUM_SG];
-    float row_max;
-    uint valid_count;
-    uint prefix;
-    uint remaining;
-    uint bucket_cnt;
-    uint mass_above_lo;
-    uint mass_above_hi;
+    atomic_uint counts[SF_HISTOGRAM_BINS];
+    atomic_uint mass_low[SF_HISTOGRAM_BINS];
+    atomic_uint mass_high[SF_HISTOGRAM_BINS];
+    float candidate_logits[SF_CANDIDATE_CAPACITY];
+    uint candidate_token_ids[SF_CANDIDATE_CAPACITY];
+    float group_maxima[NUM_SG];
+    uint group_values[NUM_SG];
+    ulong group_mass[NUM_SG];
+    SamplingRowSummary row;
+    uint radix_prefix;
+    uint rank_in_bin;
+    uint bin_count;
+    uint mass_above_low;
+    uint mass_above_high;
     ulong mass_budget;
-    float k_cutoff;
-    float p_cutoff;
-    uint cutoff_col;
-    uint tie_count;
-    uint keep_ties;
-    atomic_uint surv_cnt;
-    int chosen_bin;
-    uint above_cnt;
+    SamplingCutoff cutoff;
+    atomic_uint candidate_count;
+    int selected_bin;
+    uint count_above_bin;
 };
 
 // Monotonic IEEE-754 float -> uint32 mapping (NaN -> 0 < -inf < finite < +inf).
@@ -79,29 +69,29 @@ inline float sf_ordered_to_float(uint o) {
 }
 
 template <typename InPtr>
-inline float sf_load_scaled(InPtr row, uint col, float temp, bool do_scale) {
-    float v = float(row[col]);
-    return do_scale ? (v / temp) : v;
+inline float sf_load_scaled(InPtr row, uint col, float temperature, bool scale_logits) {
+    float logit = float(row[col]);
+    return scale_logits ? (logit / temperature) : logit;
 }
 
 template <typename InPtr>
-inline float4 sf_load4_scaled(InPtr row, uint base_col, float temp, bool do_scale) {
-    float4 v = float4(
+inline float4 sf_load4_scaled(InPtr row, uint base_col, float temperature, bool scale_logits) {
+    float4 logit = float4(
         float(row[base_col]),
         float(row[base_col + 1u]),
         float(row[base_col + 2u]),
         float(row[base_col + 3u])
     );
-    return do_scale ? (v / temp) : v;
+    return scale_logits ? (logit / temperature) : logit;
 }
 
 // Pad only the final partial vector; callers exclude -inf from selection.
 template <typename InPtr>
-inline float4 sf_load4_padded(InPtr row, uint col, uint vocab_size, float temp, bool do_scale) {
-    if (col + 3u < vocab_size) return sf_load4_scaled(row, col, temp, do_scale);
+inline float4 sf_load4_padded(InPtr row, uint col, uint vocab_size, float temperature, bool scale_logits) {
+    if (col + 3u < vocab_size) return sf_load4_scaled(row, col, temperature, scale_logits);
     float4 values = -INFINITY;
     for (uint lane = 0u; col + lane < vocab_size; ++lane) {
-        values[lane] = sf_load_scaled(row, col + lane, temp, do_scale);
+        values[lane] = sf_load_scaled(row, col + lane, temperature, scale_logits);
     }
     return values;
 }
@@ -139,12 +129,12 @@ inline ulong sf_top_p_budget(ulong total_mass, float top_p) {
 
 // Scan 16-bit limbs so each SIMD uint32 sum stays below its overflow limit.
 inline ulong sf_prefix_mass(ulong mass) {
-    ulong prefix = 0u;
+    ulong prefix_mass = 0u;
     for (uint shift = 0u; shift < 64u; shift += 16u) {
         uint part = uint(mass >> shift) & 0xFFFFu;
-        prefix += ulong(simd_prefix_exclusive_sum(part)) << shift;
+        prefix_mass += ulong(simd_prefix_exclusive_sum(part)) << shift;
     }
-    return prefix;
+    return prefix_mass;
 }
 
 inline void sf_atomic_add_u64(
@@ -174,9 +164,9 @@ inline bool sf_ge_u64(uint a_hi, uint a_lo, uint b_hi, uint b_lo) {
     return (a_hi > b_hi) || (a_hi == b_hi && a_lo >= b_lo);
 }
 
-// Monotonic distance bin for d = row_max - v >= 0: bin 255 is [0, 1/scale),
+// Monotonic distance bin for d = row_max - logit >= 0: bin 255 is [0, 1/scale),
 // bin 0 holds the tail d >= 255/scale.
-inline uint sf_d_bin(float d, float scale) {
+inline uint sf_logit_distance_bin(float d, float scale) {
     // Equal +inf logits belong to the highest bin, just like finite ties.
     if (isnan(d)) return SF_LAST_BIN;
     float f = d * scale;
@@ -187,38 +177,38 @@ inline uint sf_d_bin(float d, float scale) {
 
 // Only thread 0 selects a bin after the histogram writers synchronize.
 template <uint TG_SIZE>
-inline uint sf_select_count_bin(threadgroup SamplingFilterScratch<TG_SIZE>& smem, uint remaining) {
+inline uint sf_select_count_bin(threadgroup SamplingFilterScratch<TG_SIZE>& scratch, uint rank_in_bin) {
     uint above = 0u;
     for (int bin = int(SF_LAST_BIN); bin >= 0; --bin) {
-        uint count = atomic_load_explicit(&smem.hist[bin], memory_order_relaxed);
-        if (count >= remaining) {
-            smem.above_cnt = above;
-            smem.remaining = remaining;
-            smem.bucket_cnt = count;
+        uint count = atomic_load_explicit(&scratch.counts[bin], memory_order_relaxed);
+        if (count >= rank_in_bin) {
+            scratch.count_above_bin = above;
+            scratch.rank_in_bin = rank_in_bin;
+            scratch.bin_count = count;
             return uint(bin);
         }
         above += count;
-        remaining -= count;
+        rank_in_bin -= count;
     }
     return 0u;
 }
 
 template <uint TG_SIZE>
-inline uint sf_select_mass_bin(threadgroup SamplingFilterScratch<TG_SIZE>& smem) {
-    uint mass_hi = smem.mass_above_hi;
-    uint mass_lo = smem.mass_above_lo;
+inline uint sf_select_mass_bin(threadgroup SamplingFilterScratch<TG_SIZE>& scratch) {
+    uint mass_high = scratch.mass_above_high;
+    uint mass_low = scratch.mass_above_low;
     uint selected = 0u;
     for (int bin = int(SF_LAST_BIN); bin >= 0; --bin) {
-        uint count = atomic_load_explicit(&smem.hist[bin], memory_order_relaxed);
+        uint count = atomic_load_explicit(&scratch.counts[bin], memory_order_relaxed);
         if (count == 0u) continue;
         selected = uint(bin);
-        smem.mass_above_hi = mass_hi;
-        smem.mass_above_lo = mass_lo;
-        smem.bucket_cnt = count;
-        uint bin_hi = atomic_load_explicit(&smem.mass_hi[bin], memory_order_relaxed);
-        uint bin_lo = atomic_load_explicit(&smem.mass_lo[bin], memory_order_relaxed);
-        sf_add_u64(mass_hi, mass_lo, bin_hi, bin_lo, mass_hi, mass_lo);
-        if (sf_ge_u64(mass_hi, mass_lo, uint(smem.mass_budget >> 32u), uint(smem.mass_budget))) break;
+        scratch.mass_above_high = mass_high;
+        scratch.mass_above_low = mass_low;
+        scratch.bin_count = count;
+        uint bin_hi = atomic_load_explicit(&scratch.mass_high[bin], memory_order_relaxed);
+        uint bin_lo = atomic_load_explicit(&scratch.mass_low[bin], memory_order_relaxed);
+        sf_add_u64(mass_high, mass_low, bin_hi, bin_lo, mass_high, mass_low);
+        if (sf_ge_u64(mass_high, mass_low, uint(scratch.mass_budget >> 32u), uint(scratch.mass_budget))) break;
     }
     return selected;
 }
@@ -226,29 +216,29 @@ inline uint sf_select_mass_bin(threadgroup SamplingFilterScratch<TG_SIZE>& smem)
 // Gather a bounded bin range, optionally narrowed to a radix prefix.
 template <uint TG_SIZE, typename InPtr>
 inline uint sf_gather_candidates(
-    InPtr row, uint vocab_size, float temp, bool do_scale, float min_logit,
+    InPtr row, uint vocab_size, float temperature, bool scale_logits, float min_logit,
     uint first_bin, uint last_bin, uint radix_prefix, uint radix_mask,
-    uint tid, threadgroup SamplingFilterScratch<TG_SIZE>& smem
+    uint thread_index, threadgroup SamplingFilterScratch<TG_SIZE>& scratch
 ) {
-    if (tid == 0u) atomic_store_explicit(&smem.surv_cnt, 0u, memory_order_relaxed);
+    if (thread_index == 0u) atomic_store_explicit(&scratch.candidate_count, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint col = tid * 4u; col < vocab_size; col += TG_SIZE * 4u) {
-        float4 values = sf_load4_padded(row, col, vocab_size, temp, do_scale);
+    for (uint col = thread_index * 4u; col < vocab_size; col += TG_SIZE * 4u) {
+        float4 values = sf_load4_padded(row, col, vocab_size, temperature, scale_logits);
         for (uint lane = 0u; lane < 4u; ++lane) {
             float value = values[lane];
             if (isnan(value) || value <= -INFINITY || value < min_logit) continue;
-            uint bin = sf_d_bin(smem.row_max - value, SF_LOGIT_BIN_SCALE);
+            uint bin = sf_logit_distance_bin(scratch.row.maximum - value, SF_LOGIT_BIN_SCALE);
             if (bin < first_bin || bin > last_bin) continue;
             if ((sf_float_to_ordered(value) & radix_mask) != radix_prefix) continue;
-            uint index = atomic_fetch_add_explicit(&smem.surv_cnt, 1u, memory_order_relaxed);
-            if (index < SF_CAND_CAP) {
-                smem.cand_val[index] = value;
-                smem.cand_col[index] = col + lane;
+            uint index = atomic_fetch_add_explicit(&scratch.candidate_count, 1u, memory_order_relaxed);
+            if (index < SF_CANDIDATE_CAPACITY) {
+                scratch.candidate_logits[index] = value;
+                scratch.candidate_token_ids[index] = col + lane;
             }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return min(atomic_load_explicit(&smem.surv_cnt, memory_order_relaxed), SF_CAND_CAP);
+    return min(atomic_load_explicit(&scratch.candidate_count, memory_order_relaxed), SF_CANDIDATE_CAPACITY);
 }
 
 // Parallel bitonic sort of (vals, cols) descending by value, ties broken by ascending col.
@@ -257,11 +247,11 @@ inline void sf_bitonic_sort_desc(
     threadgroup float* vals,
     threadgroup uint* cols,
     uint n,
-    uint tid
+    uint thread_index
 ) {
     uint sort_n = 1u;
     while (sort_n < n) sort_n <<= 1u;
-    for (uint i = n + tid; i < sort_n; i += TG_SIZE) {
+    for (uint i = n + thread_index; i < sort_n; i += TG_SIZE) {
         vals[i] = -INFINITY;
         cols[i] = 0xFFFFFFFFu;
     }
@@ -269,7 +259,7 @@ inline void sf_bitonic_sort_desc(
 
     for (uint k = 2u; k <= sort_n; k <<= 1u) {
         for (uint j = k >> 1u; j > 0u; j >>= 1u) {
-            for (uint i = tid; i < sort_n; i += TG_SIZE) {
+            for (uint i = thread_index; i < sort_n; i += TG_SIZE) {
                 uint ixj = i ^ j;
                 if (ixj > i) {
                     float a = vals[i];
@@ -295,29 +285,29 @@ inline void sf_bitonic_sort_desc(
 // Candidates are sorted by score and then token ID. Scan their mass in parallel.
 template <uint TG_SIZE>
 inline void sf_select_sorted_top_p(
-    threadgroup SamplingFilterScratch<TG_SIZE>& smem,
+    threadgroup SamplingFilterScratch<TG_SIZE>& scratch,
     uint num_candidates,
     float row_max,
     float mass_scale,
     ulong mass_budget,
-    uint tid,
-    uint sg_id,
-    uint lane_id
+    uint thread_index,
+    uint simd_group,
+    uint simd_lane
 ) {
     constexpr uint NUM_SG = TG_SIZE / 32u;
     ulong mass_before = 0u;
     uint last_kept = 0u;
     for (uint base = 0u; base < num_candidates; base += TG_SIZE) {
-        uint index = base + tid;
-        float weight = index < num_candidates ? exp(smem.cand_val[index] - row_max) : 0.0f;
+        uint index = base + thread_index;
+        float weight = index < num_candidates ? exp(scratch.candidate_logits[index] - row_max) : 0.0f;
         ulong mass = sf_probability_mass(weight, mass_scale);
         ulong leading_mass = sf_prefix_mass(mass);
-        if (lane_id == 31u) smem.sg_mass[sg_id] = leading_mass + mass;
+        if (simd_lane == 31u) scratch.group_mass[simd_group] = leading_mass + mass;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         ulong chunk_mass = 0u;
         for (uint group = 0u; group < NUM_SG; ++group) {
-            if (group < sg_id) leading_mass += smem.sg_mass[group];
-            chunk_mass += smem.sg_mass[group];
+            if (group < simd_group) leading_mass += scratch.group_mass[group];
+            chunk_mass += scratch.group_mass[group];
         }
         if (index < num_candidates && (index == 0u || mass_before + leading_mass < mass_budget)) {
             last_kept = index;
@@ -326,510 +316,474 @@ inline void sf_select_sorted_top_p(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint group_last = simd_max(last_kept);
-    if (lane_id == 0u) smem.sg_u[sg_id] = group_last;
+    if (simd_lane == 0u) scratch.group_values[simd_group] = group_last;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
+    if (thread_index == 0u) {
         for (uint group = 0u; group < NUM_SG; ++group) {
-            last_kept = max(last_kept, smem.sg_u[group]);
+            last_kept = max(last_kept, scratch.group_values[group]);
         }
-        smem.p_cutoff = smem.cand_val[last_kept];
-        smem.cutoff_col = smem.cand_col[last_kept];
-        // Sorted candidates use cutoff_col; only the radix path needs tie counts.
-        smem.keep_ties = 0u;
-        smem.tie_count = 0u;
+        scratch.cutoff.minimum_logit = scratch.candidate_logits[last_kept];
+        scratch.cutoff.last_token_id = scratch.candidate_token_ids[last_kept];
+        // Sorted candidates use token IDs; radix selection uses tie counts.
+        scratch.cutoff.kept_boundary_count = 0u;
+        scratch.cutoff.boundary_count = 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 template <uint TG_SIZE, typename InPtr>
-inline void sampling_filter_row(
-    InPtr in_row,
-    device float* out_row,
-    uint vocab_size,
-    float temp,
-    int k_param,
-    float p_param,
-    float min_p_param,
-    bool in_place,
-    uint tid,
-    uint sg_id,
-    uint lane_id,
-    threadgroup SamplingFilterScratch<TG_SIZE>& smem
+inline void sf_copy_row(
+    InPtr input, device float* output, uint vocab_size,
+    float temperature, bool scale_logits, uint thread_index
+) {
+    const uint vector_end = vocab_size & ~3u;
+    for (uint col = thread_index * 4u; col < vector_end; col += TG_SIZE * 4u) {
+        float4 values = sf_load4_scaled(input, col, temperature, scale_logits);
+        output[col] = values.x;
+        output[col + 1u] = values.y;
+        output[col + 2u] = values.z;
+        output[col + 3u] = values.w;
+    }
+    for (uint col = vector_end + thread_index; col < vocab_size; col += TG_SIZE) {
+        output[col] = sf_load_scaled(input, col, temperature, scale_logits);
+    }
+}
+
+// All threads enter each stage; shared results are read after a group barrier.
+template <uint TG_SIZE, typename InPtr>
+inline SamplingRowSummary sf_reduce_row(
+    InPtr input_row, uint vocab_size, float temperature, bool scale_logits,
+    uint thread_index, uint simd_group, uint simd_lane,
+    threadgroup SamplingFilterScratch<TG_SIZE>& scratch
 ) {
     constexpr uint NUM_SG = TG_SIZE / 32u;
-
-    const bool is_greedy = (temp <= 0.0f);
-    const bool do_scale = (!is_greedy && temp != 1.0f);
-    const bool do_k = (!is_greedy && k_param > 0 && uint(k_param) < vocab_size);
-    bool do_p = (!is_greedy && p_param < 1.0f);
-    const bool do_min_p = (!is_greedy && min_p_param > 0.0f);
-
-    const uint vec4_end = vocab_size & ~3u;
-
-    if (is_greedy || (!do_k && !do_p && !do_min_p)) {
-        if (!in_place || do_scale) {
-            for (uint col = tid * 4u; col < vec4_end; col += TG_SIZE * 4u) {
-                float4 v4 = sf_load4_scaled(in_row, col, temp, do_scale);
-                out_row[col] = v4.x;
-                out_row[col + 1u] = v4.y;
-                out_row[col + 2u] = v4.z;
-                out_row[col + 3u] = v4.w;
-            }
-            for (uint col = vec4_end + tid; col < vocab_size; col += TG_SIZE) {
-                out_row[col] = sf_load_scaled(in_row, col, temp, do_scale);
-            }
-        }
-        return;
-    }
-
-    // Pass 1: 4-wide coalesced row max and valid-token count (no atomics).
+    const uint vector_end = vocab_size & ~3u;
     float local_max = -INFINITY;
-    uint local_valid = 0u;
-    for (uint col = tid * 4u; col < vec4_end; col += TG_SIZE * 4u) {
-        float4 v4 = sf_load4_scaled(in_row, col, temp, do_scale);
-        if (!isnan(v4.x) && v4.x > -INFINITY) { local_max = fmax(local_max, v4.x); local_valid += 1u; }
-        if (!isnan(v4.y) && v4.y > -INFINITY) { local_max = fmax(local_max, v4.y); local_valid += 1u; }
-        if (!isnan(v4.z) && v4.z > -INFINITY) { local_max = fmax(local_max, v4.z); local_valid += 1u; }
-        if (!isnan(v4.w) && v4.w > -INFINITY) { local_max = fmax(local_max, v4.w); local_valid += 1u; }
+    uint local_valid_count = 0u;
+    for (uint col = thread_index * 4u; col < vector_end; col += TG_SIZE * 4u) {
+        float4 vector_logits = sf_load4_scaled(input_row, col, temperature, scale_logits);
+        if (!isnan(vector_logits.x) && vector_logits.x > -INFINITY) { local_max = fmax(local_max, vector_logits.x); local_valid_count += 1u; }
+        if (!isnan(vector_logits.y) && vector_logits.y > -INFINITY) { local_max = fmax(local_max, vector_logits.y); local_valid_count += 1u; }
+        if (!isnan(vector_logits.z) && vector_logits.z > -INFINITY) { local_max = fmax(local_max, vector_logits.z); local_valid_count += 1u; }
+        if (!isnan(vector_logits.w) && vector_logits.w > -INFINITY) { local_max = fmax(local_max, vector_logits.w); local_valid_count += 1u; }
     }
-    for (uint col = vec4_end + tid; col < vocab_size; col += TG_SIZE) {
-        float v = sf_load_scaled(in_row, col, temp, do_scale);
-        if (!isnan(v) && v > -INFINITY) {
-            local_max = fmax(local_max, v);
-            local_valid += 1u;
+    for (uint col = vector_end + thread_index; col < vocab_size; col += TG_SIZE) {
+        float logit = sf_load_scaled(input_row, col, temperature, scale_logits);
+        if (!isnan(logit) && logit > -INFINITY) {
+            local_max = fmax(local_max, logit);
+            local_valid_count += 1u;
         }
     }
 
-    float sg_m = simd_max(local_max);
-    uint sg_c = simd_sum(local_valid);
-    if (lane_id == 0u) {
-        smem.sg_f[sg_id] = sg_m;
-        smem.sg_u[sg_id] = sg_c;
+    float group_maximum = simd_max(local_max);
+    uint group_valid_count = simd_sum(local_valid_count);
+    if (simd_lane == 0u) {
+        scratch.group_maxima[simd_group] = group_maximum;
+        scratch.group_values[simd_group] = group_valid_count;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float m = -INFINITY;
-        uint c = 0u;
-        for (uint s = 0u; s < NUM_SG; ++s) {
-            m = fmax(m, smem.sg_f[s]);
-            c += smem.sg_u[s];
+    if (thread_index == 0u) {
+        float maximum = -INFINITY;
+        uint valid_count = 0u;
+        for (uint group = 0u; group < NUM_SG; ++group) {
+            maximum = fmax(maximum, scratch.group_maxima[group]);
+            valid_count += scratch.group_values[group];
         }
-        smem.row_max = m;
-        smem.valid_count = c;
+        scratch.row.maximum = maximum;
+        scratch.row.valid_count = valid_count;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float row_max = smem.row_max;
-    const uint valid_count = smem.valid_count;
+    return scratch.row;
+}
 
-    // All -inf or all NaN: leave values unmasked (only scale/copy if needed).
-    if (valid_count == 0u) {
-        if (!in_place || do_scale) {
-            for (uint col = tid; col < vocab_size; col += TG_SIZE) {
-                out_row[col] = sf_load_scaled(in_row, col, temp, do_scale);
+template <uint TG_SIZE, typename InPtr>
+inline SamplingTopK sf_select_top_k(
+    InPtr input_row, uint vocab_size, float temperature, bool scale_logits,
+    int top_k, SamplingRowSummary row,
+    uint thread_index, uint simd_group, uint simd_lane,
+    threadgroup SamplingFilterScratch<TG_SIZE>& scratch
+) {
+    constexpr uint NUM_SG = TG_SIZE / 32u;
+    if (top_k <= 0 || uint(top_k) >= row.valid_count) return {-INFINITY, 0u};
+    if (top_k == 1) return {row.maximum, 0u};
+    const float row_max = row.maximum;
+    for (uint bin = thread_index; bin < SF_HISTOGRAM_BINS; bin += TG_SIZE) {
+        atomic_store_explicit(&scratch.counts[bin], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint local_tail_count = 0u;
+    for (uint col = thread_index * 4u; col < vocab_size; col += TG_SIZE * 4u) {
+        float4 vector_logits = sf_load4_padded(input_row, col, vocab_size, temperature, scale_logits);
+        float logits[4] = {vector_logits.x, vector_logits.y, vector_logits.z, vector_logits.w};
+        for (uint lane = 0u; lane < 4u; ++lane) {
+            float logit = logits[lane];
+            if (!isnan(logit) && logit > -INFINITY) {
+                uint bin = sf_logit_distance_bin(row_max - logit, SF_LOGIT_BIN_SCALE);
+                if (bin == 0u) {
+                    local_tail_count += 1u;
+                } else {
+                    atomic_fetch_add_explicit(&scratch.counts[bin], 1u, memory_order_relaxed);
+                }
             }
         }
-        return;
     }
+    uint group_tail_count = simd_sum(local_tail_count);
+    if (simd_lane == 0u && group_tail_count != 0u) {
+        atomic_fetch_add_explicit(&scratch.counts[0], group_tail_count, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float min_p_thresh = do_min_p ? (row_max + log(min_p_param)) : -INFINITY;
+    if (thread_index == 0u) {
+        scratch.selected_bin = int(sf_select_count_bin(scratch, uint(top_k)));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Upstream softmax is NaN for +inf rows, so top-p leaves top-k intact.
-    do_p = do_p && isfinite(row_max);
+    const uint selected_bin = uint(scratch.selected_bin);
+    const uint count_above_bin = scratch.count_above_bin;
+    const uint bin_count = scratch.bin_count;
+    const uint rank_in_bin = scratch.rank_in_bin;
+    const uint total_top_bins = count_above_bin + bin_count;
 
-    // Scale to the vocabulary bound without overflowing the summed fixed-point mass.
+    if (total_top_bins <= SF_CANDIDATE_CAPACITY) {
+        // Keep the sorted candidates for top-p, including all ties at the cutoff.
+        const uint candidate_count = sf_gather_candidates<TG_SIZE>(
+            input_row, vocab_size, temperature, scale_logits, -INFINITY,
+            selected_bin, SF_LAST_BIN, 0u, 0u, thread_index, scratch
+        );
+        sf_bitonic_sort_desc<TG_SIZE>(scratch.candidate_logits, scratch.candidate_token_ids, candidate_count, thread_index);
+
+        return {scratch.candidate_logits[uint(top_k) - 1u], candidate_count};
+    } else if (bin_count <= SF_CANDIDATE_CAPACITY) {
+        const uint candidate_count = sf_gather_candidates<TG_SIZE>(
+            input_row, vocab_size, temperature, scale_logits, -INFINITY,
+            selected_bin, selected_bin, 0u, 0u, thread_index, scratch
+        );
+        sf_bitonic_sort_desc<TG_SIZE>(scratch.candidate_logits, scratch.candidate_token_ids, candidate_count, thread_index);
+        return {scratch.candidate_logits[rank_in_bin - 1u], 0u};
+    } else {
+        // Exact 4-pass 256-bin IEEE-754 radix select restricted to selected_bin.
+        if (thread_index == 0u) {
+            scratch.radix_prefix = 0u;
+            scratch.rank_in_bin = rank_in_bin;
+            scratch.bin_count = bin_count;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            const uint radix_prefix = scratch.radix_prefix;
+            const uint remaining_rank = scratch.rank_in_bin;
+            const uint current_bin_count = scratch.bin_count;
+            const uint shift = 24u - pass * 8u;
+            const uint radix_mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
+
+            if (remaining_rank == 1u || remaining_rank == current_bin_count) {
+                const bool want_max = (remaining_rank == 1u);
+                uint local_extreme = want_max ? 0u : 0xFFFFFFFFu;
+                for (uint col = thread_index; col < vocab_size; col += TG_SIZE) {
+                    float logit = sf_load_scaled(input_row, col, temperature, scale_logits);
+                    if (!isnan(logit) && logit > -INFINITY && sf_logit_distance_bin(row_max - logit, SF_LOGIT_BIN_SCALE) == selected_bin) {
+                        uint ordered_logit = sf_float_to_ordered(logit);
+                        if ((ordered_logit & radix_mask) == radix_prefix) {
+                            local_extreme = want_max ? max(local_extreme, ordered_logit) : min(local_extreme, ordered_logit);
+                        }
+                    }
+                }
+                uint group_extreme = want_max ? simd_max(local_extreme) : simd_min(local_extreme);
+                if (simd_lane == 0u) scratch.group_values[simd_group] = group_extreme;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (thread_index == 0u) {
+                    uint extreme = want_max ? 0u : 0xFFFFFFFFu;
+                    for (uint group = 0u; group < NUM_SG; ++group) {
+                        extreme = want_max ? max(extreme, scratch.group_values[group]) : min(extreme, scratch.group_values[group]);
+                    }
+                    scratch.radix_prefix = extreme;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                break;
+            }
+
+            for (uint bin = thread_index; bin < SF_HISTOGRAM_BINS; bin += TG_SIZE) {
+                atomic_store_explicit(&scratch.counts[bin], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint col = thread_index; col < vocab_size; col += TG_SIZE) {
+                float logit = sf_load_scaled(input_row, col, temperature, scale_logits);
+                if (!isnan(logit) && logit > -INFINITY && sf_logit_distance_bin(row_max - logit, SF_LOGIT_BIN_SCALE) == selected_bin) {
+                    uint ordered_logit = sf_float_to_ordered(logit);
+                    if ((ordered_logit & radix_mask) == radix_prefix) {
+                        atomic_fetch_add_explicit(&scratch.counts[(ordered_logit >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (thread_index == 0u) {
+                scratch.radix_prefix = radix_prefix | (sf_select_count_bin(scratch, remaining_rank) << shift);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return {sf_ordered_to_float(scratch.radix_prefix), 0u};
+    }
+}
+
+template <uint TG_SIZE, typename InPtr>
+inline SamplingCutoff sf_select_top_p(
+    InPtr input_row, uint vocab_size, float temperature, bool scale_logits,
+    float row_max, float minimum_logit, float top_p, uint sorted_count,
+    uint thread_index, uint simd_group, uint simd_lane,
+    threadgroup SamplingFilterScratch<TG_SIZE>& scratch
+) {
+    // Bound the fixed-point sum by the vocabulary size.
     const float mass_scale = float(1u << clz(vocab_size));
+    if (sorted_count != 0u) {
+        if (thread_index == 0u) {
+            ulong total_mass = 0u;
+            uint num_candidates = 0u;
+            for (uint i = 0u; i < sorted_count; ++i) {
+                float value = scratch.candidate_logits[i];
+                if (value < minimum_logit) break;
+                total_mass += sf_probability_mass(exp(-(row_max - value)), mass_scale);
+                num_candidates = i + 1u;
+            }
+            scratch.bin_count = num_candidates;
+            scratch.mass_budget = sf_top_p_budget(total_mass, top_p);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sf_select_sorted_top_p<TG_SIZE>(
+            scratch, scratch.bin_count, row_max, mass_scale, scratch.mass_budget,
+            thread_index, simd_group, simd_lane
+        );
+        return scratch.cutoff;
+    }
 
-    // Pass 2: exact top-k cutoff (value threshold; keeps all ties at the k-th value).
-    float kth_val = -INFINITY;
-    bool top_p_already_solved = false;
+    // Bin 0 (distance >= 15.9375) accumulates in registers to avoid atomic contention.
+    for (uint bin = thread_index; bin < SF_HISTOGRAM_BINS; bin += TG_SIZE) {
+        atomic_store_explicit(&scratch.counts[bin], 0u, memory_order_relaxed);
+        atomic_store_explicit(&scratch.mass_low[bin], 0u, memory_order_relaxed);
+        atomic_store_explicit(&scratch.mass_high[bin], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (do_k && valid_count > uint(k_param)) {
-        if (k_param == 1) {
-            kth_val = row_max;
-        } else {
-            for (uint b = tid; b < SF_HISTOGRAM_BINS; b += TG_SIZE) {
-                atomic_store_explicit(&smem.hist[b], 0u, memory_order_relaxed);
+    uint local_tail_count = 0u;
+    float local_tail_mass = 0.0f;
+    for (uint col = thread_index * 4u; col < vocab_size; col += TG_SIZE * 4u) {
+        float4 vector_logits = sf_load4_padded(input_row, col, vocab_size, temperature, scale_logits);
+        float logits[4] = {vector_logits.x, vector_logits.y, vector_logits.z, vector_logits.w};
+        for (uint lane = 0u; lane < 4u; ++lane) {
+            float logit = logits[lane];
+            if (!isnan(logit) && logit >= minimum_logit && logit > -INFINITY) {
+                float distance = row_max - logit;
+                uint bin = sf_logit_distance_bin(distance, SF_LOGIT_BIN_SCALE);
+                if (bin == 0u) {
+                    local_tail_count += 1u;
+                    local_tail_mass += exp(-distance);
+                } else {
+                    float weight = exp(-distance);
+                    atomic_fetch_add_explicit(&scratch.counts[bin], 1u, memory_order_relaxed);
+                    uint q_hi, q_lo;
+                    sf_float_to_q32(weight * mass_scale, q_hi, q_lo);
+                    if ((q_hi | q_lo) != 0u) {
+                        sf_atomic_add_u64(&scratch.mass_low[bin], &scratch.mass_high[bin], q_hi, q_lo);
+                    }
+                }
+            }
+        }
+    }
+    uint group_tail_count = simd_sum(local_tail_count);
+    float group_tail_mass = simd_sum(local_tail_mass);
+    if (simd_lane == 0u) {
+        if (group_tail_count != 0u) {
+            atomic_fetch_add_explicit(&scratch.counts[0], group_tail_count, memory_order_relaxed);
+        }
+        if (group_tail_mass > 0.0f) {
+            uint m_hi, m_lo;
+            sf_float_to_q32(group_tail_mass * mass_scale, m_hi, m_lo);
+            if ((m_hi | m_lo) != 0u) {
+                sf_atomic_add_u64(&scratch.mass_low[0], &scratch.mass_high[0], m_hi, m_lo);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (thread_index == 0u) {
+        // Sum histogram mass before applying the top-p budget.
+        uint tot_hi = 0u;
+        uint tot_lo = 0u;
+        for (int bin = int(SF_HISTOGRAM_BINS) - 1; bin >= 0; --bin) {
+            uint b_hi = atomic_load_explicit(&scratch.mass_high[bin], memory_order_relaxed);
+            uint b_lo = atomic_load_explicit(&scratch.mass_low[bin], memory_order_relaxed);
+            sf_add_u64(tot_hi, tot_lo, b_hi, b_lo, tot_hi, tot_lo);
+        }
+        scratch.mass_budget = sf_top_p_budget(
+            (ulong(tot_hi) << 32u) | tot_lo, top_p
+        );
+        scratch.mass_above_high = 0u;
+        scratch.mass_above_low = 0u;
+        scratch.selected_bin = int(sf_select_mass_bin(scratch));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint selected_bin = uint(scratch.selected_bin);
+    const uint bin_count = scratch.bin_count;
+
+    bool sort_candidates = (bin_count <= SF_CANDIDATE_CAPACITY);
+    uint candidate_count = bin_count;
+
+    if (sort_candidates) {
+        // Gather the cutoff bin without recomputing the mass of earlier bins.
+        candidate_count = sf_gather_candidates<TG_SIZE>(
+            input_row, vocab_size, temperature, scale_logits, minimum_logit,
+            selected_bin, selected_bin, 0u, 0u, thread_index, scratch
+        );
+    } else {
+        // Exact 4-pass IEEE-754 256-bin radix refinement restricted to selected_bin.
+        if (thread_index == 0u) scratch.radix_prefix = 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            const uint radix_prefix = scratch.radix_prefix;
+            const uint shift = 24u - pass * 8u;
+            const uint radix_mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
+
+            for (uint bin = thread_index; bin < SF_HISTOGRAM_BINS; bin += TG_SIZE) {
+                atomic_store_explicit(&scratch.counts[bin], 0u, memory_order_relaxed);
+                atomic_store_explicit(&scratch.mass_low[bin], 0u, memory_order_relaxed);
+                atomic_store_explicit(&scratch.mass_high[bin], 0u, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            uint local_bin0 = 0u;
-            for (uint col = tid * 4u; col < vocab_size; col += TG_SIZE * 4u) {
-                float4 v4 = sf_load4_padded(in_row, col, vocab_size, temp, do_scale);
-                float vals[4] = {v4.x, v4.y, v4.z, v4.w};
-                for (uint m = 0u; m < 4u; ++m) {
-                    float v = vals[m];
-                    if (!isnan(v) && v > -INFINITY) {
-                        uint b = sf_d_bin(row_max - v, SF_LOGIT_BIN_SCALE);
-                        if (b == 0u) {
-                            local_bin0 += 1u;
-                        } else {
-                            atomic_fetch_add_explicit(&smem.hist[b], 1u, memory_order_relaxed);
+            for (uint col = thread_index; col < vocab_size; col += TG_SIZE) {
+                float logit = sf_load_scaled(input_row, col, temperature, scale_logits);
+                if (!isnan(logit) && logit >= minimum_logit && logit > -INFINITY) {
+                    float distance = row_max - logit;
+                    if (sf_logit_distance_bin(distance, SF_LOGIT_BIN_SCALE) == selected_bin) {
+                        uint ordered_logit = sf_float_to_ordered(logit);
+                        if ((ordered_logit & radix_mask) == radix_prefix) {
+                            uint bin = (ordered_logit >> shift) & 0xFFu;
+                            atomic_fetch_add_explicit(&scratch.counts[bin], 1u, memory_order_relaxed);
+                            uint q_hi, q_lo;
+                            sf_float_to_q32(exp(-distance) * mass_scale, q_hi, q_lo);
+                            if ((q_hi | q_lo) != 0u) {
+                                sf_atomic_add_u64(&scratch.mass_low[bin], &scratch.mass_high[bin], q_hi, q_lo);
+                            }
                         }
                     }
                 }
             }
-            uint sg_b0 = simd_sum(local_bin0);
-            if (lane_id == 0u && sg_b0 != 0u) {
-                atomic_fetch_add_explicit(&smem.hist[0], sg_b0, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (thread_index == 0u) {
+                scratch.radix_prefix = radix_prefix | (sf_select_mass_bin(scratch) << shift);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            if (tid == 0u) {
-                smem.chosen_bin = int(sf_select_count_bin(smem, uint(k_param)));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            const uint chosen_b = uint(smem.chosen_bin);
-            const uint above_cnt = smem.above_cnt;
-            const uint bcnt = smem.bucket_cnt;
-            const uint rem_in_bin = smem.remaining;
-            const uint total_top_bins = above_cnt + bcnt;
-
-            if (total_top_bins <= SF_CAND_CAP) {
-                // Fast path: all tokens in bins >= chosen_b fit in SRAM (includes every tie
-                // at kth_val because equal floats map to the same distance bin).
-                const uint n_gathered = sf_gather_candidates<TG_SIZE>(
-                    in_row, vocab_size, temp, do_scale, -INFINITY,
-                    chosen_b, SF_LAST_BIN, 0u, 0u, tid, smem
+            if (scratch.bin_count <= SF_CANDIDATE_CAPACITY && pass < 3u) {
+                const uint next_prefix = scratch.radix_prefix;
+                const uint next_mask = ~0u << shift;
+                candidate_count = sf_gather_candidates<TG_SIZE>(
+                    input_row, vocab_size, temperature, scale_logits, minimum_logit,
+                    selected_bin, selected_bin, next_prefix, next_mask, thread_index, scratch
                 );
-                sf_bitonic_sort_desc<TG_SIZE>(smem.cand_val, smem.cand_col, n_gathered, tid);
-
-                if (tid == 0u) {
-                    float kv = smem.cand_val[uint(k_param) - 1u];
-                    float lo_val = fmax(kv, min_p_thresh);
-                    smem.k_cutoff = kv;
-                    if (do_p) {
-                        // Solve top-p and exact tie cutoff_col directly in SRAM.
-                        ulong total_mass = 0u;
-                        uint num_candidates = 0u;
-                        for (uint i = 0u; i < n_gathered; ++i) {
-                            float v = smem.cand_val[i];
-                            if (v < lo_val) break;
-                            float d = row_max - v;
-                            total_mass += sf_probability_mass(exp(-d), mass_scale);
-                            num_candidates = i + 1u;
-                        }
-                        smem.bucket_cnt = num_candidates;
-                        smem.mass_budget = sf_top_p_budget(total_mass, p_param);
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                kth_val = smem.k_cutoff;
-                if (do_p) {
-                    sf_select_sorted_top_p<TG_SIZE>(
-                        smem, smem.bucket_cnt, row_max, mass_scale, smem.mass_budget,
-                        tid, sg_id, lane_id
-                    );
-                }
-                top_p_already_solved = do_p;
-            } else if (bcnt <= SF_CAND_CAP) {
-                const uint n_bin = sf_gather_candidates<TG_SIZE>(
-                    in_row, vocab_size, temp, do_scale, -INFINITY,
-                    chosen_b, chosen_b, 0u, 0u, tid, smem
-                );
-                sf_bitonic_sort_desc<TG_SIZE>(smem.cand_val, smem.cand_col, n_bin, tid);
-                kth_val = smem.cand_val[rem_in_bin - 1u];
-            } else {
-                // Exact 4-pass 256-bin IEEE-754 radix select restricted to chosen_b.
-                if (tid == 0u) {
-                    smem.prefix = 0u;
-                    smem.remaining = rem_in_bin;
-                    smem.bucket_cnt = bcnt;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                for (uint pass = 0u; pass < 4u; ++pass) {
-                    const uint pref = smem.prefix;
-                    const uint rem = smem.remaining;
-                    const uint cur_bcnt = smem.bucket_cnt;
-                    const uint shift = 24u - pass * 8u;
-                    const uint pref_mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
-
-                    if (rem == 1u || rem == cur_bcnt) {
-                        const bool want_max = (rem == 1u);
-                        uint local_ext = want_max ? 0u : 0xFFFFFFFFu;
-                        for (uint col = tid; col < vocab_size; col += TG_SIZE) {
-                            float v = sf_load_scaled(in_row, col, temp, do_scale);
-                            if (!isnan(v) && v > -INFINITY && sf_d_bin(row_max - v, SF_LOGIT_BIN_SCALE) == chosen_b) {
-                                uint o = sf_float_to_ordered(v);
-                                if ((o & pref_mask) == pref) {
-                                    local_ext = want_max ? max(local_ext, o) : min(local_ext, o);
-                                }
-                            }
-                        }
-                        uint sg_ext = want_max ? simd_max(local_ext) : simd_min(local_ext);
-                        if (lane_id == 0u) smem.sg_u[sg_id] = sg_ext;
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        if (tid == 0u) {
-                            uint ext = want_max ? 0u : 0xFFFFFFFFu;
-                            for (uint s = 0u; s < NUM_SG; ++s) {
-                                ext = want_max ? max(ext, smem.sg_u[s]) : min(ext, smem.sg_u[s]);
-                            }
-                            smem.prefix = ext;
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        break;
-                    }
-
-                    for (uint b = tid; b < SF_HISTOGRAM_BINS; b += TG_SIZE) {
-                        atomic_store_explicit(&smem.hist[b], 0u, memory_order_relaxed);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                    for (uint col = tid; col < vocab_size; col += TG_SIZE) {
-                        float v = sf_load_scaled(in_row, col, temp, do_scale);
-                        if (!isnan(v) && v > -INFINITY && sf_d_bin(row_max - v, SF_LOGIT_BIN_SCALE) == chosen_b) {
-                            uint o = sf_float_to_ordered(v);
-                            if ((o & pref_mask) == pref) {
-                                atomic_fetch_add_explicit(&smem.hist[(o >> shift) & 0xFFu], 1u, memory_order_relaxed);
-                            }
-                        }
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                    if (tid == 0u) {
-                        smem.prefix = pref | (sf_select_count_bin(smem, rem) << shift);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-                kth_val = sf_ordered_to_float(smem.prefix);
+                sort_candidates = true;
+                break;
             }
         }
     }
 
-    const float lo = fmax(kth_val, min_p_thresh);
-
-    if (!do_p) {
-        for (uint col = tid * 4u; col < vec4_end; col += TG_SIZE * 4u) {
-            float4 v4 = sf_load4_scaled(in_row, col, temp, do_scale);
-            out_row[col]      = (!isnan(v4.x) && v4.x >= lo && v4.x > -INFINITY) ? v4.x : -INFINITY;
-            out_row[col + 1u] = (!isnan(v4.y) && v4.y >= lo && v4.y > -INFINITY) ? v4.y : -INFINITY;
-            out_row[col + 2u] = (!isnan(v4.z) && v4.z >= lo && v4.z > -INFINITY) ? v4.z : -INFINITY;
-            out_row[col + 3u] = (!isnan(v4.w) && v4.w >= lo && v4.w > -INFINITY) ? v4.w : -INFINITY;
+    const ulong mass_above = (ulong(scratch.mass_above_high) << 32u) | scratch.mass_above_low;
+    const ulong remaining_mass = scratch.mass_budget - mass_above;
+    if (sort_candidates) {
+        sf_bitonic_sort_desc<TG_SIZE>(scratch.candidate_logits, scratch.candidate_token_ids, candidate_count, thread_index);
+        sf_select_sorted_top_p<TG_SIZE>(
+            scratch, candidate_count, row_max, mass_scale, remaining_mass, thread_index, simd_group, simd_lane
+        );
+    } else {
+        // All 4 radix passes ran: >SF_CANDIDATE_CAPACITY tokens share the exact boundary float.
+        if (thread_index == 0u) {
+            float cutoff = sf_ordered_to_float(scratch.radix_prefix);
+            uint boundary_count = scratch.bin_count;
+            uint tie_hi, tie_lo;
+            sf_float_to_q32(exp(cutoff - row_max) * mass_scale, tie_hi, tie_lo);
+            ulong tie_mass = (ulong(tie_hi) << 32u) | tie_lo;
+            uint kept_boundary_count = boundary_count;
+            if (tie_mass > 0u) {
+                ulong required = remaining_mass == 0u ? 0u : 1u + (remaining_mass - 1u) / tie_mass;
+                kept_boundary_count = uint(min(ulong(boundary_count), required));
+            }
+            if (mass_above == 0u && kept_boundary_count == 0u) kept_boundary_count = 1u;
+            scratch.cutoff.minimum_logit = cutoff;
+            scratch.cutoff.last_token_id = 0xFFFFFFFFu;
+            scratch.cutoff.kept_boundary_count = kept_boundary_count;
+            scratch.cutoff.boundary_count = boundary_count;
         }
-        for (uint col = vec4_end + tid; col < vocab_size; col += TG_SIZE) {
-            float v = sf_load_scaled(in_row, col, temp, do_scale);
-            out_row[col] = (!isnan(v) && v >= lo && v > -INFINITY) ? v : -INFINITY;
-        }
-        return;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    return scratch.cutoff;
+}
 
-    bool use_chunk_tie_mask = false;
+inline float sf_mask_logit(float value, uint token_id, SamplingCutoff cutoff) {
+    bool keep = !isnan(value) && value > -INFINITY && (
+        value > cutoff.minimum_logit ||
+        (value == cutoff.minimum_logit && token_id <= cutoff.last_token_id)
+    );
+    return keep ? value : -INFINITY;
+}
 
-    if (!top_p_already_solved) {
-        // Pass 3: fused Z + 256-bin uniform distance fixed-point mass histogram.
-        // Bin 0 (d >= 15.9375) accumulates in registers to avoid atomic contention.
-        for (uint b = tid; b < SF_HISTOGRAM_BINS; b += TG_SIZE) {
-            atomic_store_explicit(&smem.hist[b], 0u, memory_order_relaxed);
-            atomic_store_explicit(&smem.mass_lo[b], 0u, memory_order_relaxed);
-            atomic_store_explicit(&smem.mass_hi[b], 0u, memory_order_relaxed);
+template <uint TG_SIZE, typename InPtr>
+inline void sf_write_filtered_row(
+    InPtr input_row, device float* output_row, uint vocab_size,
+    float temperature, bool scale_logits, SamplingCutoff cutoff,
+    uint thread_index, uint simd_group, uint simd_lane,
+    threadgroup SamplingFilterScratch<TG_SIZE>& scratch
+) {
+    constexpr uint NUM_SG = TG_SIZE / 32u;
+    const uint vector_end = vocab_size & ~3u;
+    const float p_cutoff = cutoff.minimum_logit;
+    const uint keep_ties = cutoff.kept_boundary_count;
+    const uint tie_count = cutoff.boundary_count;
+
+    // Large tie groups need a prefix count to retain the first boundary tokens.
+    if (keep_ties >= tie_count) {
+        for (uint col = thread_index * 4u; col < vector_end; col += TG_SIZE * 4u) {
+            float4 vector_logits = sf_load4_scaled(input_row, col, temperature, scale_logits);
+            output_row[col] = sf_mask_logit(vector_logits.x, col, cutoff);
+            output_row[col + 1u] = sf_mask_logit(vector_logits.y, col + 1u, cutoff);
+            output_row[col + 2u] = sf_mask_logit(vector_logits.z, col + 2u, cutoff);
+            output_row[col + 3u] = sf_mask_logit(vector_logits.w, col + 3u, cutoff);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint local_b0_cnt = 0u;
-        float local_b0_mass = 0.0f;
-        for (uint col = tid * 4u; col < vocab_size; col += TG_SIZE * 4u) {
-            float4 v4 = sf_load4_padded(in_row, col, vocab_size, temp, do_scale);
-            float vals[4] = {v4.x, v4.y, v4.z, v4.w};
-            for (uint m = 0u; m < 4u; ++m) {
-                float v = vals[m];
-                if (!isnan(v) && v >= lo && v > -INFINITY) {
-                    float d = row_max - v;
-                    uint b = sf_d_bin(d, SF_LOGIT_BIN_SCALE);
-                    if (b == 0u) {
-                        local_b0_cnt += 1u;
-                        local_b0_mass += exp(-d);
-                    } else {
-                        float w = exp(-d);
-                        atomic_fetch_add_explicit(&smem.hist[b], 1u, memory_order_relaxed);
-                        uint q_hi, q_lo;
-                        sf_float_to_q32(w * mass_scale, q_hi, q_lo);
-                        if ((q_hi | q_lo) != 0u) {
-                            sf_atomic_add_u64(&smem.mass_lo[b], &smem.mass_hi[b], q_hi, q_lo);
-                        }
-                    }
-                }
-            }
-        }
-        uint sg_b0_c = simd_sum(local_b0_cnt);
-        float sg_b0_m = simd_sum(local_b0_mass);
-        if (lane_id == 0u) {
-            if (sg_b0_c != 0u) {
-                atomic_fetch_add_explicit(&smem.hist[0], sg_b0_c, memory_order_relaxed);
-            }
-            if (sg_b0_m > 0.0f) {
-                uint m_hi, m_lo;
-                sf_float_to_q32(sg_b0_m * mass_scale, m_hi, m_lo);
-                if ((m_hi | m_lo) != 0u) {
-                    sf_atomic_add_u64(&smem.mass_lo[0], &smem.mass_hi[0], m_hi, m_lo);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tid == 0u) {
-            // Sum histogram mass before applying the top-p budget.
-            uint tot_hi = 0u;
-            uint tot_lo = 0u;
-            for (int b = int(SF_HISTOGRAM_BINS) - 1; b >= 0; --b) {
-                uint b_hi = atomic_load_explicit(&smem.mass_hi[b], memory_order_relaxed);
-                uint b_lo = atomic_load_explicit(&smem.mass_lo[b], memory_order_relaxed);
-                sf_add_u64(tot_hi, tot_lo, b_hi, b_lo, tot_hi, tot_lo);
-            }
-            smem.mass_budget = sf_top_p_budget(
-                (ulong(tot_hi) << 32u) | tot_lo, p_param
-            );
-            smem.mass_above_hi = 0u;
-            smem.mass_above_lo = 0u;
-            smem.chosen_bin = int(sf_select_mass_bin(smem));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const uint chosen_b = uint(smem.chosen_bin);
-        const uint bcnt = smem.bucket_cnt;
-
-        bool use_sram_sort = (bcnt <= SF_CAND_CAP);
-        uint sram_n = bcnt;
-
-        if (use_sram_sort) {
-            // Gather the cutoff bin without recomputing the mass of earlier bins.
-            sram_n = sf_gather_candidates<TG_SIZE>(
-                in_row, vocab_size, temp, do_scale, lo,
-                chosen_b, chosen_b, 0u, 0u, tid, smem
-            );
-        } else {
-            // Exact 4-pass IEEE-754 256-bin radix refinement restricted to chosen_b.
-            if (tid == 0u) smem.prefix = 0u;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            for (uint pass = 0u; pass < 4u; ++pass) {
-                const uint pref = smem.prefix;
-                const uint shift = 24u - pass * 8u;
-                const uint pref_mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
-
-                for (uint b = tid; b < SF_HISTOGRAM_BINS; b += TG_SIZE) {
-                    atomic_store_explicit(&smem.hist[b], 0u, memory_order_relaxed);
-                    atomic_store_explicit(&smem.mass_lo[b], 0u, memory_order_relaxed);
-                    atomic_store_explicit(&smem.mass_hi[b], 0u, memory_order_relaxed);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                for (uint col = tid; col < vocab_size; col += TG_SIZE) {
-                    float v = sf_load_scaled(in_row, col, temp, do_scale);
-                    if (!isnan(v) && v >= lo && v > -INFINITY) {
-                        float d = row_max - v;
-                        if (sf_d_bin(d, SF_LOGIT_BIN_SCALE) == chosen_b) {
-                            uint o = sf_float_to_ordered(v);
-                            if ((o & pref_mask) == pref) {
-                                uint b = (o >> shift) & 0xFFu;
-                                atomic_fetch_add_explicit(&smem.hist[b], 1u, memory_order_relaxed);
-                                uint q_hi, q_lo;
-                                sf_float_to_q32(exp(-d) * mass_scale, q_hi, q_lo);
-                                if ((q_hi | q_lo) != 0u) {
-                                    sf_atomic_add_u64(&smem.mass_lo[b], &smem.mass_hi[b], q_hi, q_lo);
-                                }
-                            }
-                        }
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                if (tid == 0u) {
-                    smem.prefix = pref | (sf_select_mass_bin(smem) << shift);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                if (smem.bucket_cnt <= SF_CAND_CAP && pass < 3u) {
-                    const uint next_pref = smem.prefix;
-                    const uint next_mask = ~0u << shift;
-                    sram_n = sf_gather_candidates<TG_SIZE>(
-                        in_row, vocab_size, temp, do_scale, lo,
-                        chosen_b, chosen_b, next_pref, next_mask, tid, smem
-                    );
-                    use_sram_sort = true;
-                    break;
-                }
-            }
-        }
-
-        const ulong mass_above = (ulong(smem.mass_above_hi) << 32u) | smem.mass_above_lo;
-        const ulong remaining_mass = smem.mass_budget - mass_above;
-        if (use_sram_sort) {
-            sf_bitonic_sort_desc<TG_SIZE>(smem.cand_val, smem.cand_col, sram_n, tid);
-            sf_select_sorted_top_p<TG_SIZE>(
-                smem, sram_n, row_max, mass_scale, remaining_mass, tid, sg_id, lane_id
-            );
-        } else {
-            // All 4 radix passes ran: >SF_CAND_CAP tokens share the exact boundary float.
-            use_chunk_tie_mask = true;
-            if (tid == 0u) {
-                float cutoff = sf_ordered_to_float(smem.prefix);
-                uint t_ties = smem.bucket_cnt;
-                uint tie_hi, tie_lo;
-                sf_float_to_q32(exp(cutoff - row_max) * mass_scale, tie_hi, tie_lo);
-                ulong tie_mass = (ulong(tie_hi) << 32u) | tie_lo;
-                uint k_ties = t_ties;
-                if (tie_mass > 0u) {
-                    ulong required = remaining_mass == 0u ? 0u : 1u + (remaining_mass - 1u) / tie_mass;
-                    k_ties = uint(min(ulong(t_ties), required));
-                }
-                if (mass_above == 0u && k_ties == 0u) k_ties = 1u;
-                smem.p_cutoff = cutoff;
-                smem.cutoff_col = 0xFFFFFFFFu;
-                smem.keep_ties = k_ties;
-                smem.tie_count = t_ties;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
-
-    const float p_cutoff = smem.p_cutoff;
-    const uint cutoff_col = smem.cutoff_col;
-    const uint keep_ties = smem.keep_ties;
-    const uint tie_count = smem.tie_count;
-
-    // Pass 4: barrier-free 4-wide vectorized writeback for SRAM-solved rows (including
-    // boundary ties via `col <= cutoff_col`), falling back to chunk prefix-sum only
-    // when >SF_CAND_CAP tokens share the exact boundary float.
-    if (!use_chunk_tie_mask || keep_ties >= tie_count) {
-        for (uint col = tid * 4u; col < vec4_end; col += TG_SIZE * 4u) {
-            float4 v4 = sf_load4_scaled(in_row, col, temp, do_scale);
-            out_row[col]      = (!isnan(v4.x) && v4.x > -INFINITY && (v4.x > p_cutoff || (v4.x == p_cutoff && col <= cutoff_col))) ? v4.x : -INFINITY;
-            out_row[col + 1u] = (!isnan(v4.y) && v4.y > -INFINITY && (v4.y > p_cutoff || (v4.y == p_cutoff && (col + 1u) <= cutoff_col))) ? v4.y : -INFINITY;
-            out_row[col + 2u] = (!isnan(v4.z) && v4.z > -INFINITY && (v4.z > p_cutoff || (v4.z == p_cutoff && (col + 2u) <= cutoff_col))) ? v4.z : -INFINITY;
-            out_row[col + 3u] = (!isnan(v4.w) && v4.w > -INFINITY && (v4.w > p_cutoff || (v4.w == p_cutoff && (col + 3u) <= cutoff_col))) ? v4.w : -INFINITY;
-        }
-        for (uint col = vec4_end + tid; col < vocab_size; col += TG_SIZE) {
-            float v = sf_load_scaled(in_row, col, temp, do_scale);
-            out_row[col] = (!isnan(v) && v > -INFINITY && (v > p_cutoff || (v == p_cutoff && col <= cutoff_col))) ? v : -INFINITY;
+        for (uint col = vector_end + thread_index; col < vocab_size; col += TG_SIZE) {
+            float logit = sf_load_scaled(input_row, col, temperature, scale_logits);
+            output_row[col] = sf_mask_logit(logit, col, cutoff);
         }
     } else {
         uint ties_seen = 0u;
         for (uint base = 0u; base < vocab_size; base += TG_SIZE) {
-            uint col = base + tid;
-            float v = (col < vocab_size) ? sf_load_scaled(in_row, col, temp, do_scale) : -INFINITY;
-            bool is_tie = (col < vocab_size) && !isnan(v) && (v == p_cutoff);
+            uint col = base + thread_index;
+            float logit = (col < vocab_size) ? sf_load_scaled(input_row, col, temperature, scale_logits) : -INFINITY;
+            bool is_tie = (col < vocab_size) && !isnan(logit) && (logit == p_cutoff);
             uint lane_flag = is_tie ? 1u : 0u;
             uint lane_excl = simd_prefix_exclusive_sum(lane_flag);
             uint sg_tot = simd_sum(lane_flag);
-            if (lane_id == 0u) smem.sg_u[sg_id] = sg_tot;
+            if (simd_lane == 0u) scratch.group_values[simd_group] = sg_tot;
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             uint sg_offset = 0u;
             uint chunk_tot = 0u;
             for (uint s = 0u; s < NUM_SG; ++s) {
-                uint c = smem.sg_u[s];
-                if (s < sg_id) sg_offset += c;
+                uint c = scratch.group_values[s];
+                if (s < simd_group) sg_offset += c;
                 chunk_tot += c;
             }
             uint my_rank = ties_seen + sg_offset + lane_excl;
 
             if (col < vocab_size) {
-                bool keep = !isnan(v) && v > -INFINITY && (
-                    (v > p_cutoff) || (is_tie && my_rank < keep_ties)
+                bool keep = !isnan(logit) && logit > -INFINITY && (
+                    (logit > p_cutoff) || (is_tie && my_rank < keep_ties)
                 );
-                out_row[col] = keep ? v : -INFINITY;
+                output_row[col] = keep ? logit : -INFINITY;
             }
             ties_seen += chunk_tot;
             if (base + TG_SIZE < vocab_size) {
@@ -837,4 +791,52 @@ inline void sampling_filter_row(
             }
         }
     }
+}
+
+template <uint TG_SIZE, typename InPtr>
+inline void sampling_filter_row(
+    InPtr input, device float* output, uint vocab_size,
+    float temperature, int top_k, float top_p, float min_p, bool in_place,
+    uint thread_index, uint simd_group, uint simd_lane,
+    threadgroup SamplingFilterScratch<TG_SIZE>& scratch
+) {
+    const bool greedy = temperature <= 0.0f;
+    const bool scale_logits = !greedy && temperature != 1.0f;
+    const bool filter_top_k = top_k > 0 && uint(top_k) < vocab_size;
+    if (greedy || (!filter_top_k && top_p >= 1.0f && min_p <= 0.0f)) {
+        if (!in_place || scale_logits) {
+            sf_copy_row<TG_SIZE>(input, output, vocab_size, temperature, scale_logits, thread_index);
+        }
+        return;
+    }
+
+    SamplingRowSummary row = sf_reduce_row<TG_SIZE>(
+        input, vocab_size, temperature, scale_logits,
+        thread_index, simd_group, simd_lane, scratch
+    );
+    if (row.valid_count == 0u) {
+        if (!in_place || scale_logits) {
+            sf_copy_row<TG_SIZE>(input, output, vocab_size, temperature, scale_logits, thread_index);
+        }
+        return;
+    }
+
+    SamplingTopK selected = sf_select_top_k<TG_SIZE>(
+        input, vocab_size, temperature, scale_logits, top_k, row,
+        thread_index, simd_group, simd_lane, scratch
+    );
+    float min_p_cutoff = min_p > 0.0f ? row.maximum + log(min_p) : -INFINITY;
+    SamplingCutoff cutoff = {fmax(selected.minimum_logit, min_p_cutoff), 0xFFFFFFFFu, 0u, 0u};
+    // Upstream softmax is NaN for +inf rows, so top-p leaves top-k intact.
+    if (top_p < 1.0f && isfinite(row.maximum)) {
+        cutoff = sf_select_top_p<TG_SIZE>(
+            input, vocab_size, temperature, scale_logits,
+            row.maximum, cutoff.minimum_logit, top_p, selected.sorted_count,
+            thread_index, simd_group, simd_lane, scratch
+        );
+    }
+    sf_write_filtered_row<TG_SIZE>(
+        input, output, vocab_size, temperature, scale_logits, cutoff,
+        thread_index, simd_group, simd_lane, scratch
+    );
 }
