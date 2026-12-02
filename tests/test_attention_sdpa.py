@@ -831,21 +831,22 @@ class TestSDPAForward:
         """DeepSeek exposes ``num_kv_heads``, not ``num_key_value_heads``."""
         from mlx_lm.models.deepseek import DeepseekAttention, ModelArgs
 
+        n_heads, n_kv_heads, head_dim = 4, 2, 64
         args = ModelArgs(
             model_type="deepseek",
             vocab_size=32,
-            hidden_size=256,
+            hidden_size=n_heads * head_dim,
             intermediate_size=32,
             num_hidden_layers=1,
-            num_attention_heads=4,
-            num_key_value_heads=2,
+            num_attention_heads=n_heads,
+            num_key_value_heads=n_kv_heads,
         )
         inner = DeepseekAttention(args)
-        x = mx.zeros((1, 2, 256), dtype=mx.float16)
+        x = mx.zeros((_BATCH, _SEQ_LEN, args.hidden_size), dtype=mx.float16)
         cache = make_kv_cache(
             num_layers=1,
-            num_kv_heads=2,
-            head_dim=64,
+            num_kv_heads=n_kv_heads,
+            head_dim=head_dim,
             num_blocks=1,
             block_size=8,
             dtype=mx.float16,
@@ -877,28 +878,22 @@ class TestSDPAForward:
                 captured["scale"] = scale
                 return mx.zeros_like(_query)
 
-        with (
-            patch.object(sdpa_mod, "get_ops", return_value=_FakeOps()),
-            patch.object(
-                sdpa_mod,
-                "truncate_padded_output",
-                return_value=mx.zeros((1, 2, 256), dtype=mx.float16),
-            ),
-        ):
+        with patch.object(sdpa_mod, "get_ops", return_value=_FakeOps()):
             output, (keys, values) = sdpa_forward(
                 inner,
                 x,
-                _make_ctx(2),
+                _make_ctx(_SEQ_LEN),
                 cache,
                 layer_idx=0,
             )
 
         mx.eval(output, keys, values)
-        assert output.shape == (1, 2, 256)
-        assert keys.shape == (1, 2, 2, 64)
-        assert values.shape == (1, 2, 2, 64)
-        assert captured["num_kv_heads"] == 2
-        assert captured["scale"] == 0.125
+        kv_shape = (_BATCH, n_kv_heads, _SEQ_LEN, head_dim)
+        assert output.shape == x.shape
+        assert keys.shape == kv_shape
+        assert values.shape == kv_shape
+        assert captured["num_kv_heads"] == n_kv_heads
+        assert captured["scale"] == head_dim**-0.5
 
     @pytest.mark.parametrize("disabled", [False, True])
     def test_gqa_policy_reaches_primitive(

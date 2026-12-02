@@ -40,7 +40,6 @@ from vllm_metal.attention.runtime.sdpa import (
 )
 from vllm_metal.config import MetalConfig
 from vllm_metal.metal import get_ops
-from vllm_metal.metal.constants import KERNEL_HEAD_SIZES
 from vllm_metal.v1.cache_policy import WorkerCachePlanner
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
@@ -439,27 +438,8 @@ class TestUpstreamAttentionStorage:
         assert cache.group_index_for_layer(1) == 1
         assert cache.block_size_for_layer(1) == 16
 
-    @pytest.mark.parametrize("head_size", [32, 48])
-    def test_rejects_head_size_without_kernel(self, head_size: int) -> None:
-        """Fail while binding the cache instead of on the first request."""
-        name = "layers.0.self_attn"
-        spec = FullAttentionSpec(
-            block_size=16, num_kv_heads=2, head_size=head_size, dtype=torch.bfloat16
-        )
-        config = config_from_vllm_groups([KVCacheGroupSpec([name], spec)], 2)
-        supported = ", ".join(str(size) for size in KERNEL_HEAD_SIZES)
-
-        with pytest.raises(
-            NotImplementedError,
-            match=(
-                rf"head_dim={head_size} \(layer 'layers\.0\.self_attn'\); "
-                rf"supported head_dim values: {supported}\."
-            ),
-        ):
-            MetalPagedKVCache.from_upstream(KVCacheStorage(config), [name])
-
     def test_rejects_head_size_without_kernel_on_any_layer(self) -> None:
-        """Every bound layer is checked, not only the one setting the geometry."""
+        """Checks every layer's head size, not only the first layer's."""
         names = ("layers.0.self_attn", "layers.1.self_attn")
         groups = [
             KVCacheGroupSpec(

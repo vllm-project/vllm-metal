@@ -2642,52 +2642,34 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
       uint simd_tid [[simdgroup_index_in_threadgroup]],                        \
       uint simd_lid [[thread_index_in_simdgroup]]);
 
+// VLLM_METAL_KERNEL_HEAD_SIZES(X, ...) expands X(head_size, ...) for each of
+// KERNEL_HEAD_SIZES; the source builder defines it from the same list that
+// cache binding admits.
+#define instantiate_paged_attention_head(head_size, type, k_cache_type,        \
+                                         v_cache_type, block_size,             \
+                                         num_threads, num_simd_lanes,          \
+                                         partition_size)                       \
+  instantiate_paged_attention_inner(type, k_cache_type, v_cache_type,          \
+                                    head_size, block_size, num_threads,        \
+                                    num_simd_lanes, partition_size);
+
 #define instantiate_paged_attention_heads(                                     \
     type, k_cache_type, v_cache_type, block_size, num_threads,                 \
     num_simd_lanes, partition_size)                                            \
-  instantiate_paged_attention_inner(type, k_cache_type, v_cache_type, 64,      \
-                                    block_size, num_threads, num_simd_lanes,   \
-                                    partition_size);                           \
-  instantiate_paged_attention_inner(type, k_cache_type, v_cache_type, 80,      \
-                                    block_size, num_threads, num_simd_lanes,   \
-                                    partition_size);                           \
-  instantiate_paged_attention_inner(type, k_cache_type, v_cache_type, 96,      \
-                                    block_size, num_threads, num_simd_lanes,   \
-                                    partition_size);                           \
-  instantiate_paged_attention_inner(type, k_cache_type, v_cache_type, 112,     \
-                                    block_size, num_threads, num_simd_lanes,   \
-                                    partition_size);                           \
-  instantiate_paged_attention_inner(type, k_cache_type, v_cache_type, 128,     \
-                                    block_size, num_threads, num_simd_lanes,   \
-                                    partition_size);                           \
-  instantiate_paged_attention_inner(type, k_cache_type, v_cache_type, 192,     \
-                                    block_size, num_threads, num_simd_lanes,   \
-                                    partition_size);                           \
-  instantiate_paged_attention_inner(type, k_cache_type, v_cache_type, 256,     \
-                                    block_size, num_threads, num_simd_lanes,   \
-                                    partition_size);                           \
-  instantiate_paged_attention_inner(type, k_cache_type, v_cache_type, 512,     \
-                                    block_size, num_threads, num_simd_lanes,   \
-                                    partition_size);
+  VLLM_METAL_KERNEL_HEAD_SIZES(instantiate_paged_attention_head, type,         \
+                               k_cache_type, v_cache_type, block_size,         \
+                               num_threads, num_simd_lanes, partition_size)
+
+#define instantiate_paged_attention_v2_reduce_head(                            \
+    head_size, type, num_threads, num_simd_lanes, partition_size)              \
+  instantiate_paged_attention_v2_reduce_inner(type, head_size, num_threads,    \
+                                              num_simd_lanes, partition_size);
 
 #define instantiate_paged_attention_v2_reduce_heads(                           \
     type, num_threads, num_simd_lanes, partition_size)                         \
-  instantiate_paged_attention_v2_reduce_inner(type, 64, num_threads,           \
-                                              num_simd_lanes, partition_size); \
-  instantiate_paged_attention_v2_reduce_inner(type, 80, num_threads,           \
-                                              num_simd_lanes, partition_size); \
-  instantiate_paged_attention_v2_reduce_inner(type, 96, num_threads,           \
-                                              num_simd_lanes, partition_size); \
-  instantiate_paged_attention_v2_reduce_inner(type, 112, num_threads,          \
-                                              num_simd_lanes, partition_size); \
-  instantiate_paged_attention_v2_reduce_inner(type, 128, num_threads,          \
-                                              num_simd_lanes, partition_size); \
-  instantiate_paged_attention_v2_reduce_inner(type, 192, num_threads,          \
-                                              num_simd_lanes, partition_size); \
-  instantiate_paged_attention_v2_reduce_inner(type, 256, num_threads,          \
-                                              num_simd_lanes, partition_size); \
-  instantiate_paged_attention_v2_reduce_inner(type, 512, num_threads,          \
-                                              num_simd_lanes, partition_size);
+  VLLM_METAL_KERNEL_HEAD_SIZES(instantiate_paged_attention_v2_reduce_head,     \
+                               type, num_threads, num_simd_lanes,              \
+                               partition_size)
 
 #define instantiate_paged_attention_block_size(type, k_cache_type,             \
                                                v_cache_type, num_threads,      \
