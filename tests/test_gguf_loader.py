@@ -204,12 +204,13 @@ def _build_dense_fixture(
 
 
 def _file_quant_tensor(
-    gguf_path: str, name: str
+    gguf_path: str, name: str, rows: slice = slice(None)
 ) -> GGUFMLXQuantizedTensor | GGUFRawBlockTensor:
-    """Build the file's untransformed quantized tensor straight from its bytes."""
+    """Build the file's untransformed quantized tensor, or its ``rows``, from bytes."""
     tensor = next(t for t in gguf.GGUFReader(gguf_path).tensors if t.name == name)
-    logical = tuple(int(dim) for dim in reversed(tensor.shape))
-    data = tensor.data.reshape(-1)
+    selected = tensor.data[rows]
+    logical = (selected.shape[0], int(tensor.shape[0]))
+    data = selected.reshape(-1)
     if tensor.tensor_type in RAW_KERNEL_GGUF_TYPES:
         return GGUFRawBlockTensor.from_raw_blocks(data, logical, tensor.tensor_type)
     return GGUFMLXQuantizedTensor.from_raw_blocks(data, logical, tensor.tensor_type)
@@ -1454,6 +1455,12 @@ _QWEN35_PLAIN_TENSORS = frozenset(
     | {kind for kind in _QWEN35_LAYER_TENSORS if kind.endswith("norm.weight")}
     | {"output_norm.weight"}
 )
+# llama.cpp's Qwen3_5TextModel._SHARED_INPUT_MERGES: a Gated DeltaNet layer's merged
+# tensor -> its parts, in row order.
+_QWEN35_MERGED_GDN_INPUTS = {
+    "attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight"),
+    "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight"),
+}
 
 
 @dataclass(frozen=True)
@@ -1569,6 +1576,37 @@ def _hf_order_index(kind: str, geometry: _GDNGeometry) -> np.ndarray:
     return np.concatenate([np.arange(qk_rows), qk_rows + index])
 
 
+def _merge_gdn_inputs(values: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Stack each GDN layer's parts on rows under the merged name, as llama.cpp's
+    converter does after the V-head reorder (the loader ignores file order)."""
+    out = dict(values)
+    for name in values:
+        kind = _qwen35_kind(name)
+        for merged, parts in _QWEN35_MERGED_GDN_INPUTS.items():
+            if kind == parts[0]:
+                layer = name.removesuffix(kind)
+                out[layer + merged] = np.concatenate(
+                    [out.pop(layer + p) for p in parts]
+                )
+    return out
+
+
+def _qwen35_file_rows(
+    hf: dict[str, np.ndarray], layer: int, kind: str, *, merged: bool
+) -> tuple[str, slice]:
+    """The file tensor holding part ``kind`` of ``layer`` and its rows there."""
+    if not merged:
+        return f"blk.{layer}.{kind}", slice(None)
+    name, parts = next(
+        (name, parts)
+        for name, parts in _QWEN35_MERGED_GDN_INPUTS.items()
+        if kind in parts
+    )
+    start = sum(hf[f"blk.{layer}.{p}"].shape[0] for p in parts[: parts.index(kind)])
+    stop = start + hf[f"blk.{layer}.{kind}"].shape[0]
+    return f"blk.{layer}.{name}", slice(start, stop)
+
+
 def _qwen35_hf_value(rng: np.random.Generator, kind: str, shape: tuple) -> np.ndarray:
     # Scaled so every head's gate stays sensitive to its own A_log/dt_bias/a.
     if kind == "ssm_a":
@@ -1593,12 +1631,14 @@ def _build_qwen35_fixture(
     nextn_predict_layers: int | None = None,
     moe: bool = False,
     drop_unit_dims: bool = False,
+    merged_gdn_inputs: bool = False,
 ) -> tuple[str, str, dict[str, np.ndarray]]:
     """Write a tiny Qwen3.5 (MoE) config and the GGUF llama.cpp converts it to.
 
     ``drop_unit_dims`` writes a ``(1, n)`` tensor as ``(n,)``, as llama-quantize
-    does. Returns ``(gguf_path, config_dir, hf)``; ``hf`` maps each GGUF name to
-    the HF-layout source value it was converted from.
+    does; ``merged_gdn_inputs`` merges the GDN input projections, as llama.cpp's
+    Qwen3.5 converter does. Returns ``(gguf_path, config_dir, hf)``; ``hf`` maps
+    each unmerged GGUF name to the HF-layout source value it was converted from.
     """
     config = _qwen35_config(geometry, tie=tie, moe=moe)
     (tmp_path / "config.json").write_text(json.dumps(config))
@@ -1611,8 +1651,10 @@ def _build_qwen35_fixture(
     values = {
         name: _qwen35_llama_cpp_tensor(_qwen35_kind(name), value, geometry)
         for name, value in hf.items()
-        if name not in (inject or {})
     }
+    if merged_gdn_inputs:
+        values = _merge_gdn_inputs(values)
+    values = {name: v for name, v in values.items() if name not in (inject or {})}
     if drop_unit_dims:
         values = {
             name: v.reshape(-1) if v.ndim == 2 and v.shape[0] == 1 else v
@@ -1699,19 +1741,20 @@ def _gdn(model: nn.Module, layer: int) -> nn.Module:
 
 
 @pytest.mark.parametrize(
-    ("geometry", "moe", "drop_unit_dims"),
+    ("geometry", "moe", "drop_unit_dims", "merged"),
     [
-        pytest.param(_GDN_R1, False, False, id="r1"),
-        pytest.param(_GDN_R2, False, False, id="r2"),
-        pytest.param(_GDN_R3, False, False, id="r3"),
-        pytest.param(_GDN_R2, True, True, id="moe-llama_quantize"),
-        pytest.param(_GDN_R2, True, False, id="moe-convert_hf_to_gguf"),
+        pytest.param(_GDN_R1, False, False, False, id="r1"),
+        pytest.param(_GDN_R2, False, False, False, id="r2"),
+        pytest.param(_GDN_R3, False, False, False, id="r3"),
+        pytest.param(_GDN_R2, False, False, True, id="r2-merged"),
+        pytest.param(_GDN_R2, True, True, False, id="moe-llama_quantize"),
+        pytest.param(_GDN_R2, True, False, False, id="moe-convert_hf_to_gguf"),
     ],
 )
 def test_qwen35_loads_the_model_it_was_converted_from(
-    tmp_path, geometry, moe, drop_unit_dims
+    tmp_path, geometry, moe, drop_unit_dims, merged
 ):
-    # A plain file loads back to the exact source model, whatever the V-head ratio.
+    # A plain file, merged or not, loads back to the exact source model.
     gguf_path, cfg_dir, hf = _build_qwen35_fixture(
         tmp_path,
         geometry,
@@ -1719,6 +1762,7 @@ def test_qwen35_loads_the_model_it_was_converted_from(
         quant_type=QT.F32,
         moe=moe,
         drop_unit_dims=drop_unit_dims,
+        merged_gdn_inputs=merged,
     )
     tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
     expected = np.array(_qwen35_source_model(cfg_dir, hf)(tokens))
@@ -1734,12 +1778,19 @@ def test_qwen35_loads_the_model_it_was_converted_from(
 
 
 @pytest.mark.parametrize(
-    "geometry", [pytest.param(_GDN_R2, id="r2"), pytest.param(_GDN_R3, id="r3")]
+    ("geometry", "merged"),
+    [
+        pytest.param(_GDN_R2, False, id="r2"),
+        pytest.param(_GDN_R3, False, id="r3"),
+        pytest.param(_GDN_R2, True, id="r2-merged"),
+    ],
 )
 @pytest.mark.parametrize("quant_type", [QT.Q8_0, QT.Q6_K], ids=["affine", "raw_block"])
-def test_qwen35_quantized_v_head_rows_are_untiled(tmp_path, quant_type, geometry):
-    gguf_path, cfg_dir, _ = _build_qwen35_fixture(
-        tmp_path, geometry, quant_type=quant_type
+def test_qwen35_quantized_v_head_rows_are_untiled(
+    tmp_path, quant_type, geometry, merged
+):
+    gguf_path, cfg_dir, hf = _build_qwen35_fixture(
+        tmp_path, geometry, quant_type=quant_type, merged_gdn_inputs=merged
     )
     projections = {
         "attn_qkv.weight": "in_proj_qkv",
@@ -1748,7 +1799,9 @@ def test_qwen35_quantized_v_head_rows_are_untiled(tmp_path, quant_type, geometry
         "ssm_beta.weight": "in_proj_b",
     }
     raw = {
-        (i, kind): _file_quant_tensor(gguf_path, f"blk.{i}.{kind}")
+        (i, kind): _file_quant_tensor(
+            gguf_path, *_qwen35_file_rows(hf, i, kind, merged=merged)
+        )
         for i in _QWEN35_GDN_LAYERS
         for kind in projections
     }
@@ -1849,6 +1902,43 @@ def test_qwen35_rejects_oversized_source_before_transform(tmp_path, kind, source
         GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
 
 
+def test_qwen35_rejects_oversized_merged_tensor_before_unmerge(tmp_path):
+    # A row slice would drop the extra rows, so the merged shape is checked first.
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(
+        tmp_path,
+        _GDN_R2,
+        merged_gdn_inputs=True,
+        inject={"blk.0.attn_qkv_gate.weight": ("f", (1024, 256))},
+    )
+
+    with pytest.raises(GGUFLoadError) as excinfo:
+        GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+    assert str(excinfo.value) == (
+        "GGUF tensor 'blk.0.attn_qkv_gate.weight' shape (1024, 256) != expected "
+        "(768, 256), the rows of 'blk.0.attn_qkv.weight' (512) + "
+        "'blk.0.attn_gate.weight' (256)."
+    )
+
+
+def test_qwen35_rejects_part_stored_beside_its_merged_tensor(tmp_path):
+    # Otherwise whichever copy comes later in the file would win.
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(
+        tmp_path,
+        _GDN_R2,
+        merged_gdn_inputs=True,
+        inject={"blk.0.attn_gate.weight": ("q", (256, 256))},
+    )
+
+    with pytest.raises(GGUFLoadError) as excinfo:
+        GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+    assert str(excinfo.value) == (
+        "GGUF tensor 'blk.0.attn_gate.weight' is stored both on its own and merged "
+        "into 'blk.0.attn_qkv_gate.weight'."
+    )
+
+
 def test_qwen35_rejects_quantized_ssm_a(tmp_path):
     # ssm_a has no .weight suffix, so it must be plain like a bias.
     gguf_path, cfg_dir, _ = _build_qwen35_fixture(
@@ -1907,6 +1997,18 @@ def test_qwen35moe_rejects_fused_gate_up_experts(tmp_path):
 
     with pytest.raises(
         GGUFLoadError, match="Out-of-scope GGUF tensor 'blk.0.ffn_gate_up_exps.weight'"
+    ):
+        GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+
+def test_qwen35moe_rejects_merged_gdn_inputs(tmp_path):
+    # llama.cpp does not merge these for qwen35moe, so such a file fails closed.
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(
+        tmp_path, _GDN_R2, moe=True, merged_gdn_inputs=True
+    )
+
+    with pytest.raises(
+        GGUFLoadError, match="Unmapped GGUF tensor 'blk.0.attn_qkv_gate.weight'"
     ):
         GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
 
