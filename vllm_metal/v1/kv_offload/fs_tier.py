@@ -248,6 +248,19 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             pinned.update(paths)
         return pinned
 
+    @staticmethod
+    def _count_unindexed_paths(paths: Iterable[str], indexed: set[str] | dict) -> int:
+        """Count distinct paths not yet in the on-disk store index."""
+        count = 0
+        seen: set[str] = set()
+        for path in paths:
+            if path in seen:
+                continue
+            seen.add(path)
+            if path not in indexed:
+                count += 1
+        return count
+
     def _evict_to(self, target_bytes: int) -> None:
         """Delete oldest block files until the store is at or under target."""
         if not self._max_store_bytes or self._store_bytes <= target_bytes:
@@ -361,22 +374,16 @@ class MetalFileSystemTierManager(FileSystemTierManager):
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         paths = {self.file_mapper.get_file_name(key): key for key in job_metadata.keys}
-
-        # Reserve space for every path that is not accounted for yet. A path
-        # can be shared by completed or in-flight jobs, so counting only this
-        # job's paths can evict unrelated cached blocks and under-reserve when
-        # multiple new store jobs overlap.
-        inflight_paths = {
-            path for job_paths in self._store_job_paths.values() for path in job_paths
-        }
-        reserved_paths = (inflight_paths | set(paths)) - set(self._store_index)
         self._store_job_paths[job_metadata.job_id] = paths
-
-        # Make room first so all completed and in-flight stores stay within the
-        # cap once their writes are accounted for.
         if self._max_store_bytes:
+            # Reserve one block per distinct pending path across in-flight store
+            # jobs. Membership checks only; skip when the disk cap is disabled.
+            pending = (
+                path for job_paths in self._store_job_paths.values() for path in job_paths
+            )
+            reserved_blocks = self._count_unindexed_paths(pending, self._store_index)
             self._evict_to(
-                self._max_store_bytes - len(reserved_paths) * self._block_size
+                self._max_store_bytes - reserved_blocks * self._block_size
             )
         super().submit_store(job_metadata)
 
