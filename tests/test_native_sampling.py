@@ -23,19 +23,9 @@ def _masked_in_vocab_order(
     top_p: list[float],
     min_p: list[float] | None = None,
 ) -> mx.array:
-    """The native path's candidate mask, scattered back into vocab order.
-
-    Calls the production masking directly so these tests exercise what
-    sampling runs, and only rearranges its output for comparison with vLLM.
-    """
-    sorted_desc, sorted_idx = SamplingBatch._sorted_candidate_logits(
+    """Apply the production Metal sampling filter in vocabulary order."""
+    return SamplingBatch._filter_candidate_logits(
         logits, top_k, top_p, min_p if min_p is not None else [0.0] * len(top_k)
-    )
-    return mx.put_along_axis(
-        mx.full(logits.shape, -mx.inf, dtype=logits.dtype),
-        sorted_idx,
-        sorted_desc,
-        axis=-1,
     )
 
 
@@ -222,19 +212,13 @@ class TestTopKTopPMaskParity:
         logits = mx.array(
             [[3.0, 2.0, 2.0, 2.0, 1.0, 0.0], [5.0, 4.0, 3.0, 2.0, 1.0, 0.0]]
         )
-        sorted_desc, sorted_idx = SamplingBatch._sorted_candidate_logits(
+        masked = SamplingBatch._filter_candidate_logits(
             logits, [2, 4], [1.0, 1.0], [0.0, 0.0]
         )
-        mx.eval(sorted_desc, sorted_idx)
+        mx.eval(masked)
         kept_rows = [
-            {
-                int(t)
-                for t, v in zip(idx_row, val_row, strict=True)
-                if v != float("-inf")
-            }
-            for idx_row, val_row in zip(
-                sorted_idx.tolist(), sorted_desc.tolist(), strict=True
-            )
+            {i for i, v in enumerate(row) if v != float("-inf")}
+            for row in masked.tolist()
         ]
         assert kept_rows == [{0, 1, 2, 3}, {0, 1, 2, 3}]
 
@@ -246,17 +230,9 @@ class TestTopKTopPMaskParity:
         A candidate set capped at the row's own ``top_k`` would keep two.
         """
         logits = mx.array([[3.0, 2.0, 2.0, 2.0, 1.0, 0.0]])
-        sorted_desc, sorted_idx = SamplingBatch._sorted_candidate_logits(
-            logits, [2], [1.0], [0.0]
-        )
-        mx.eval(sorted_desc, sorted_idx)
-        kept = {
-            int(t)
-            for t, v in zip(
-                sorted_idx.tolist()[0], sorted_desc.tolist()[0], strict=True
-            )
-            if v != float("-inf")
-        }
+        masked = SamplingBatch._filter_candidate_logits(logits, [2], [1.0], [0.0])
+        mx.eval(masked)
+        kept = {i for i, v in enumerate(masked.tolist()[0]) if v != float("-inf")}
 
         masked_ref = apply_top_k_top_p(
             torch.tensor([[3.0, 2.0, 2.0, 2.0, 1.0, 0.0]]),
@@ -508,40 +484,37 @@ class TestTopKTopPMaskParity:
 
         assert actual.tolist() == [expected]
 
-    def test_min_p_only_batch_skips_argsort_and_matches_sorted_draws(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("top_k", "top_p", "min_p"),
+        [(0, 1.0, 0.05), (20, 1.0, 0.0), (0, 0.9, 0.0), (20, 0.95, 0.05)],
+    )
+    def test_native_filtered_draws_match_reference_without_argsort(
+        self, monkeypatch, top_k, top_p, min_p
     ) -> None:
-        """min_p-only batches mask directly in log space without sorting vocab."""
-        logits = mx.random.normal((4, VOCAB_SIZE), key=mx.random.key(37)) * 2.0
+        logits = mx.random.normal((2, VOCAB_SIZE), key=mx.random.key(37)) * 2.0
         params = [
-            _random_params(temperature=0.0, top_k=0, top_p=1.0, min_p=0.0),
-            _random_params(temperature=0.8, top_k=0, top_p=1.0, min_p=0.05),
-            _random_params(temperature=1.2, top_k=0, top_p=1.0, min_p=0.3),
-            _random_params(temperature=1.0, top_k=0, top_p=1.0, min_p=0.0),
+            _random_params(temperature=0.0),
+            _random_params(temperature=0.8, top_k=top_k, top_p=top_p, min_p=min_p),
         ]
         key = mx.random.key(99)
-
-        scales = mx.array([1.0, 0.8, 1.2, 1.0], dtype=mx.float32)
-        sorted_desc, sorted_idx = SamplingBatch._sorted_candidate_logits(
-            logits / scales[:, None],
-            [0, 0, 0, 0],
-            [1.0, 1.0, 1.0, 1.0],
-            [0.0, 0.05, 0.3, 0.0],
+        reference = _reference_filtered_logits(
+            logits, [0.0, 0.8], [0, top_k], [1.0, top_p], [0.0, min_p]
         )
         expected = get_ops().gumbel_sample(
-            sorted_desc,
-            mx.repeat(key.view(mx.int64), 4),
-            mx.arange(4, dtype=mx.int64),
-            mx.array([0.0, 1.0, 1.0, 1.0], dtype=mx.float32),
-            sorted_idx,
+            mx.array(reference.tolist()),
+            mx.repeat(key.view(mx.int64), 2),
+            mx.arange(2, dtype=mx.int64),
+            mx.array([0.0, 1.0]),
         )
 
-        def fail_argsort(*_args, **_kwargs):
-            raise AssertionError("min_p-only batch must not call mx.argsort")
-
-        monkeypatch.setattr(mx, "argsort", fail_argsort)
-        actual = SamplingBatch._native_random_tokens(logits, params, key)
-        mx.eval(actual, expected)
+        with monkeypatch.context() as patcher:
+            patcher.setattr(
+                mx,
+                "argsort",
+                lambda *_args, **_kwargs: pytest.fail("unexpected vocabulary sort"),
+            )
+            actual = SamplingBatch._native_random_tokens(logits, params, key)
+            mx.eval(actual)
 
         assert actual.tolist() == expected.tolist()
 
@@ -875,7 +848,6 @@ def _sampling_golden_cases():
 
 def test_mlx_sampler_matches_upstream_with_padding_and_reordering():
     """Padded MLX rows preserve upstream draws and original token-ID ties."""
-    from vllm_metal.metal import get_ops
 
     for logits, seeds, positions, temperatures, expected in _sampling_golden_cases():
         values = mx.array(logits.numpy())
@@ -923,7 +895,6 @@ def _check_mps_sampler_against_upstream():
 
 
 def test_broadcast_logits_use_per_row_candidate_ids():
-    from vllm_metal.metal import get_ops
 
     # The same strided scores select different token IDs in the two rows.
     scores = mx.array([[-9.0, 1.0, -9.0, 5.0, -9.0, 2.0]])[:, 1::2]

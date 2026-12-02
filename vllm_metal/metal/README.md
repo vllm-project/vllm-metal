@@ -35,10 +35,10 @@ Source builds require the `build` extra and the Xcode Metal toolchain.
 | **MLA** | `_build_mla_paged_attention_source` | `utils.metal` · `mla.metal` |
 | **NAX prefill** | `_build_nax_source` | `pagedattention_nax.metal` (optional; macOS 26.2 SDK or newer to build) |
 
-### 2. `mx.fast.metal_kernel` snippets: `attention/impls/gdn_lazy.py`
+### 2. `mx.fast.metal_kernel` snippets: `attention/impls/gdn_lazy.py` and `metal/sampling_filter.py`
 
-The lazy GDN decode and prefill paths compile the following shaders directly through
-MLX, via `_read_v2_metal_source`:
+The lazy GDN decode/prefill paths and the unified sampling filter compile the
+following shaders directly through MLX, via `_read_v2_metal_source`:
 
 | Shader | Compiled kernel name |
 |--------|----------------------|
@@ -47,6 +47,7 @@ MLX, via `_read_v2_metal_source`:
 | `gdn_recurrent_decode.metal` | `gdn_recurrent_decode_v2` |
 | `gdn_recurrent_prefill.metal` | `gdn_recurrent_prefill_v2` |
 | `gguf_raw_block.metal` | `gguf_raw_simd_{dequant,qmv,gather_qmv}` |
+| `sampling_filter.metal` | `sampling_filter` |
 
 Recurrent prefill uses one source with a compile-time `Packed` parameter. Within
 the existing lazy prefill eligibility checks, key head dimension 128 and value
@@ -75,6 +76,7 @@ pure decode retains its existing kernel. There is no separate packed user switch
 | `gdn_recurrent_decode.metal` | Lazy GDN decode: recurrent state update. |
 | `gdn_recurrent_prefill.metal` | Lazy GDN prefill: recurrent state updates over packed sequences. |
 | `gguf_raw_block.metal` | SIMD-cooperative GGUF Q2_K/Q3_K/Q6_K dequant, QMV, and MoE gather-QMV kernels. |
+| `sampling_filter.metal` | Shared O(V) per-row temperature, top-k, min-p, and top-p logit filtering kernel (no full-vocab sort). |
 
 ### D512 NAX prefill
 
