@@ -350,11 +350,15 @@ def test_gqa_reads_upstream_views_after_writes_and_block_copy(
     must make both writes visible through the strided K/V aliases.
     """
     import torch
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+    )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
+        KVCacheGroup,
         KVCacheTensor,
+        ManagerConfig,
     )
 
     from vllm_metal.attention.block_tables import build_block_tables
@@ -364,7 +368,7 @@ def test_gqa_reads_upstream_views_after_writes_and_block_copy(
     n = 2 * max(block_size, GQA_PARTITION_SIZE) + 1
     pages = _interleaved_table((n + 1 + block_size - 1) // block_size)
     num_blocks = max(pages) + 2
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=kv_heads,
         head_size=head,
@@ -375,7 +379,13 @@ def test_gqa_reads_upstream_views_after_writes_and_block_copy(
         KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_groups=[
-                KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=spec)
+                KVCacheGroup(
+                    kv_cache_specs=dict.fromkeys(["attn"], spec),
+                    manager_config=ManagerConfig(
+                        FullAttentionManager, FullAttentionManager.Params()
+                    ),
+                    block_size=spec.block_size,
+                )
             ],
             kv_cache_tensors=[
                 KVCacheTensor(

@@ -321,11 +321,15 @@ def test_lmcache_backend_rejected() -> None:
 def test_validate_metal_support_guards() -> None:
     """Only a single full-attention group reaches the offload path."""
     import torch
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         HiddenStateCacheSpec,
+        KVCacheGroup,
         MLAAttentionSpec,
-        SlidingWindowSpec,
     )
 
     from vllm_metal.v1.kv_offload.connector import validate_metal_support
@@ -336,17 +340,24 @@ def test_validate_metal_support_guards() -> None:
         "head_size": 64,
         "dtype": torch.float16,
     }
-    full = FullAttentionSpec(**dims)
+    full = AttentionSpec(**dims)
 
-    def check(spec, layer_names=("layer0",)):
-        group = SimpleNamespace(kv_cache_spec=spec, layer_names=layer_names)
+    def check(spec, layer_names=("layer0",), manager=None):
+        group = KVCacheGroup.from_layers(
+            {
+                name: (manager or FullAttentionManager.layer_config(spec))
+                for name in layer_names
+            }
+        )
         validate_metal_support(SimpleNamespace(kv_cache_groups=[group]))
 
     with pytest.raises(NotImplementedError, match="2 groups"):
-        group = SimpleNamespace(kv_cache_spec=full, layer_names=("layer0",))
+        group = KVCacheGroup.from_layers(
+            {"layer0": FullAttentionManager.layer_config(full)}
+        )
         validate_metal_support(SimpleNamespace(kv_cache_groups=[group, group]))
-    with pytest.raises(NotImplementedError, match="SlidingWindowSpec"):
-        check(SlidingWindowSpec(**dims, sliding_window=128))
+    with pytest.raises(NotImplementedError, match="SlidingWindowManager"):
+        check(full, manager=SlidingWindowManager.layer_config(full, sliding_window=128))
     # MLA keeps one latent head per token and offloads like full attention.
     check(MLAAttentionSpec(**{**dims, "num_kv_heads": 1}))
     with pytest.raises(NotImplementedError, match="HiddenStateCacheSpec"):

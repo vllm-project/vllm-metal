@@ -21,12 +21,12 @@ from vllm.v1.core.kv_cache_planning import (  # noqa: E402
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager  # noqa: E402
 from vllm.v1.executor.abstract import UniProcExecutor  # noqa: E402
 from vllm.v1.kv_cache_interface import (  # noqa: E402
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
-    SlidingWindowSpec,
 )
 
 from tests.stub_runner import make_cache_config, make_stub_runner  # noqa: E402
@@ -59,15 +59,14 @@ class TestKVCacheLayoutRpcs:
     """The engine core resolves one KV layout from every worker's list."""
 
     _MIXED_ATTENTION_SPECS = (
-        FullAttentionSpec(
+        AttentionSpec(
             block_size=32, num_kv_heads=4, head_size=512, dtype=torch.bfloat16
         ),
-        SlidingWindowSpec(
+        AttentionSpec(
             block_size=16,
             num_kv_heads=16,
             head_size=256,
             dtype=torch.bfloat16,
-            sliding_window=1024,
         ),
     )
 
@@ -83,7 +82,10 @@ class TestKVCacheLayoutRpcs:
         layout = resolve_kv_cache_layout(
             vllm_config,
             [worker.get_supported_kv_cache_layouts()],
-            self._MIXED_ATTENTION_SPECS,
+            [
+                FullAttentionManager.layer_config(spec)
+                for spec in self._MIXED_ATTENTION_SPECS
+            ],
         )
 
         assert layout is KVCacheLayout.LBNHC
@@ -103,7 +105,10 @@ class TestKVCacheLayoutRpcs:
             resolve_kv_cache_layout(
                 VllmConfig(),
                 [worker.get_supported_kv_cache_layouts()],
-                self._MIXED_ATTENTION_SPECS,
+                [
+                    FullAttentionManager.layer_config(spec)
+                    for spec in self._MIXED_ATTENTION_SPECS
+                ],
             )
 
     def test_initialize_from_config_records_resolved_layout(self) -> None:
@@ -719,9 +724,7 @@ class TestPagedAttentionPlanDiagnostics:
         config.model_config.max_model_len = 64
         config.kv_transfer_config = None
         # Draft-model KV binds into the target's shared storage.
-        config.speculative_config = SimpleNamespace(
-            method="draft_model", uses_draft_model=lambda: True
-        )
+        config.speculative_config = SimpleNamespace(method="draft_model")
         runner._draft_dims = DraftDims(1, 1, 64)
         drafter = DraftModelProposer(
             model=SimpleNamespace(),
@@ -758,7 +761,7 @@ class TestPagedAttentionPlanDiagnostics:
         )
 
         available_memory = worker.determine_available_memory()
-        groups = get_kv_cache_groups(config, worker.get_kv_cache_spec())
+        groups = get_kv_cache_groups(config, worker.get_kv_cache_layer_configs())
         kv_config = get_kv_cache_config_from_groups(config, groups, available_memory)
         kv_config.kv_cache_layout = config.cache_config.kv_cache_layout
         worker.initialize_from_config(kv_config)

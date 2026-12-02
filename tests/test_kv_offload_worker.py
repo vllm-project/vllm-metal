@@ -17,7 +17,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     TransferJob,
 )
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
+from vllm.v1.kv_offload.base import (
+    LookupResult,
+    ReqContext,
+    StoreTrigger,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 
 from tests.kv_offload_helpers import (
@@ -102,7 +107,7 @@ def test_mla_latent_cache_reads_loaded_rows() -> None:
     storage = make_storage(mla=True, head_dim=36)
     cache = MLAPagedLatentCache.from_upstream(storage, list(storage.tensors))
     worker = make_worker(storage)
-    block, block_size = 2, storage.config.kv_cache_groups[0].kv_cache_spec.block_size
+    block, block_size = 2, storage.config.kv_cache_groups[0].block_size
     slots = mx.arange(block * block_size, (block + 1) * block_size)
     for layer in range(cache.num_layers):
         rows = mx.random.normal((block_size, cache.latent_dim)) + layer
@@ -520,8 +525,8 @@ class TestConnectorRegistration:
         ctx = ReqContext(req_id="r-sleep")
         manager.on_new_request(ctx)
         key = make_offload_key(hashlib.sha256(b"slept").digest(), 0)
-        manager.prepare_store([key], ctx)
-        manager.complete_store([key], ctx)
+        manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
         before = manager.lookup(key, ctx)
         region = connector.connector_worker.worker.region
         free_pages = region.release_pages

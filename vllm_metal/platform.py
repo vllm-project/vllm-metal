@@ -74,9 +74,8 @@ def _apply_vision_sidecar_scheduler_policy(vllm_config: Any, model_config: Any) 
     # Same gate as upstream (vllm/platforms/cuda.py): only a prefix-LM
     # multimodal model needs its image block kept whole. vLLM derives the flag
     # for Gemma 4 from ``text_config.use_bidirectional_attention == "vision"``.
-    if (
-        getattr(model_config, "is_mm_prefix_lm", False)
-        and getattr(vllm_config.cache_config, "mamba_cache_mode", None) != "align"
+    if getattr(model_config, "is_mm_prefix_lm", False) and not (
+        model_config.is_hybrid and vllm_config.cache_config.enable_prefix_caching
     ):
         scheduler_config.disable_chunked_mm_input = True
         logger.info(
@@ -833,15 +832,12 @@ class MetalPlatform(Platform):
                         "(VLLM_METAL_GDN_LAZY_KERNELS=0 disables them)."
                     )
             if cache_config.enable_prefix_caching:
-                if (
-                    cache_config.mamba_cache_mode
-                    not in state_family.supported_cache_modes
-                ):
+                if "align" not in state_family.supported_cache_modes:
                     cls._disable_hybrid_prefix_caching(
                         vllm_config,
                         f"the {state_family.label!r} state family supports "
                         f"mamba_cache_mode {state_family.supported_cache_modes}, "
-                        f"not {cache_config.mamba_cache_mode!r}",
+                        "not 'align'",
                     )
                 # ngram+GDN is the one hybrid speculative configuration that
                 # keeps align-mode prefix caching: verification stages GDN
@@ -1324,7 +1320,6 @@ class MetalPlatform(Platform):
             reason,
         )
         cache_config.enable_prefix_caching = False
-        cache_config.mamba_cache_mode = "none"
         # Restore upstream's APC-off resolution; validate_mamba_block_size
         # (a pydantic after-validator, so it runs after this hook) rejects
         # any other value once prefix caching is off.
@@ -1534,7 +1529,7 @@ class MetalPlatform(Platform):
         # size, or the hybrid KV coordinator's divisibility asserts fail at
         # startup (mirrors upstream's own re-sync in
         # Platform.update_block_size_for_backend).
-        if cache_config.mamba_cache_mode == "align":
+        if cache_config.enable_prefix_caching:
             cache_config.mamba_block_size = cache_config.block_size
 
         # Pad mamba page size to exactly match the packed attention page.

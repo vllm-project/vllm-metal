@@ -286,13 +286,11 @@ class TestNemotronHPlanDecision:
             block_size=2048,
             page_size_padded=None,
             mamba_type=MambaAttentionBackendEnum.MAMBA2,
-            mamba_cache_mode="none",
         )
 
         spec = plan.state_cache_spec(
             mamba_block_size=2048,
             page_size_padded=None,
-            mamba_cache_mode="none",
         )
 
         assert spec == expected
@@ -326,7 +324,6 @@ class TestNemotronHPlanDecision:
         spec = plan.state_cache_spec(
             mamba_block_size=2048,
             page_size_padded=None,
-            mamba_cache_mode="none",
         )
 
         assert spec.shapes == expected
@@ -378,7 +375,7 @@ class TestNemotronHPlanRejection:
 
 
 class TestStateCacheSpec:
-    def test_spec_threads_geometry_family_and_mode(self) -> None:
+    def test_spec_threads_geometry_and_family(self) -> None:
         plan = make_gdn_hybrid_plan(
             4,
             [1, 3],
@@ -394,13 +391,11 @@ class TestStateCacheSpec:
             block_size=2048,
             page_size_padded=None,
             mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-            mamba_cache_mode="align",
         )
 
         spec = plan.state_cache_spec(
             mamba_block_size=2048,
             page_size_padded=None,
-            mamba_cache_mode="align",
         )
 
         assert spec == expected

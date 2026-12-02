@@ -23,8 +23,9 @@ from vllm.logger import init_logger
 from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     KVCacheSpec,
 )
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
@@ -106,12 +107,20 @@ class STTModelRunner:
         initialization, which expects at least one attention layer spec.
         """
         return {
-            "layers.0.self_attn": FullAttentionSpec(
+            "layers.0.self_attn": AttentionSpec(
                 block_size=self.cache_config.block_size,
                 num_kv_heads=1,
                 head_size=STT_SCHED_NOMINAL_HEAD_SIZE,
                 dtype=torch.float16,
             ),
+        }
+
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+        return {
+            name: FullAttentionManager.layer_config(spec)
+            for name, spec in self.get_kv_cache_spec().items()
         }
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:

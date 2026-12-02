@@ -49,7 +49,7 @@ def _scheduler_output(
         req_id: len(tokens) + 1
         for req_id, tokens in scheduled_spec_decode_tokens.items()
     }
-    return SchedulerOutput(
+    output = SchedulerOutput(
         scheduled_new_reqs=[],
         scheduled_cached_reqs=CachedRequestData.make_empty(),
         num_scheduled_tokens=num_scheduled,
@@ -58,8 +58,11 @@ def _scheduler_output(
         scheduled_encoder_inputs={},
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
-        num_invalid_spec_tokens=num_invalid_spec_tokens,
     )
+    if num_invalid_spec_tokens is not None:
+        # Legacy schedulers attach this field; rc0 no longer sends it.
+        output.num_invalid_spec_tokens = num_invalid_spec_tokens
+    return output
 
 
 def _gemma4_mtp_speculative_config() -> SimpleNamespace:
@@ -631,3 +634,13 @@ class TestSchedulerPaddedDrafts:
         assert segments[0].input_token_ids == (9,)
         assert segments[0].draft_token_ids == ()
         assert segments[0].bonus_row == 0
+
+
+def test_plain_scheduler_output_without_invalid_token_metadata():
+    """vLLM rc0 removed invalid-token counts, including for plain generation."""
+    output = _scheduler_output(
+        num_scheduled_tokens={"r0": 1}, scheduled_spec_decode_tokens={}
+    )
+    controller = SpeculativeDecodeController()
+    assert controller.active_spec_decode_tokens(output) == {}
+    controller.validate_supported(output, [], is_hybrid=False)

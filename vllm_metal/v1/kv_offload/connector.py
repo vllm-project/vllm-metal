@@ -17,7 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
     MLAAttentionSpec,
 )
@@ -35,16 +35,21 @@ def validate_metal_support(kv_cache_config: KVCacheConfig) -> None:
     elif any(name.startswith("draft_layers.") for name in groups[0].layer_names):
         # Draft-model spec decode registers its KV in the same group.
         got = "a draft model's KV; drop --speculative-config"
-    elif isinstance(groups[0].kv_cache_spec, MLAAttentionSpec) and (
-        type(groups[0].kv_cache_spec) is not MLAAttentionSpec
-    ):
-        # Subclasses such as HiddenStateCacheSpec do not hold attention KV.
-        got = type(groups[0].kv_cache_spec).__name__
-    elif isinstance(groups[0].kv_cache_spec, FullAttentionSpec):
-        # MLAAttentionSpec is a FullAttentionSpec: one latent row per token.
-        return
     else:
-        got = type(groups[0].kv_cache_spec).__name__
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+        specs = groups[0].distinct_specs
+        if groups[0].manager_cls is FullAttentionManager and all(
+            isinstance(spec, AttentionSpec)
+            and (
+                not isinstance(spec, MLAAttentionSpec) or type(spec) is MLAAttentionSpec
+            )
+            for spec in specs
+        ):
+            return
+        got = (
+            f"{groups[0].manager_cls.__name__} with {[type(s).__name__ for s in specs]}"
+        )
     raise NotImplementedError(
         "KV offloading on Metal supports a single full-attention KV cache "
         f"group; got {got}"

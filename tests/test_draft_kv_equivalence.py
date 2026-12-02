@@ -10,11 +10,13 @@ import torch
 from mlx.utils import tree_flatten
 from mlx_lm.models import llama, qwen3
 from mlx_lm.models.cache import make_prompt_cache
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheTensor,
+    ManagerConfig,
 )
 
 from tests.test_draft_model_proposer import _context, _request_state
@@ -25,13 +27,21 @@ from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 
 def _draft_kv_cache_config(num_blocks: int) -> KVCacheConfig:
     """The scheduler-visible config ``_draft_layer_specs`` registers."""
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float32
     )
     names = ["draft_layers.0.self_attn", "draft_layers.1.self_attn"]
     return KVCacheConfig(
         num_blocks=num_blocks,
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
+        kv_cache_groups=[
+            KVCacheGroup(
+                kv_cache_specs=dict.fromkeys(names, spec),
+                manager_config=ManagerConfig(
+                    FullAttentionManager, FullAttentionManager.Params()
+                ),
+                block_size=spec.block_size,
+            )
+        ],
         kv_cache_tensors=[
             KVCacheTensor(
                 size=2 * num_blocks * spec.page_size_bytes,

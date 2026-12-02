@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Literal
@@ -13,12 +12,12 @@ import torch
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    FullAttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     KVCacheSpec,
     MambaSpec,
+    ManagerConfig,
     MLAAttentionSpec,
-    SlidingWindowSpec,
 )
 
 import vllm_metal.envs as envs
@@ -48,6 +47,7 @@ from vllm_metal.config import (
 from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
+from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPTargetMetadata
 from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
 from vllm_metal.v1.model_adapter import ModelAdapter
@@ -62,8 +62,8 @@ logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, kw_only=True)
-class TurboQuantAttentionSpec(FullAttentionSpec):
-    """FullAttentionSpec for TurboQuant-compressed KV cache.
+class TurboQuantAttentionSpec(AttentionSpec):
+    """AttentionSpec for TurboQuant-compressed KV cache.
 
     Publishes the packed per-(head, token) byte count through the base
     spec's ``state_content_bytes`` field so vLLM's scheduler budgets
@@ -91,49 +91,6 @@ class TurboQuantAttentionSpec(FullAttentionSpec):
                     self.head_size, self.k_quant, self.v_quant
                 ),
             )
-
-    @classmethod
-    def merge(cls, specs: Sequence[FullAttentionSpec]) -> TurboQuantAttentionSpec:
-        # vLLM's uniformity probe treats AssertionError as "mixed spec type".
-        turbo_specs: list[TurboQuantAttentionSpec] = []
-        for spec in specs:
-            if not isinstance(spec, TurboQuantAttentionSpec):
-                raise AssertionError(
-                    "All attention layers in the same KV cache group must be "
-                    "TurboQuantAttentionSpec."
-                )
-            turbo_specs.append(spec)
-        if not turbo_specs:
-            raise ValueError("TurboQuantAttentionSpec.merge() requires specs")
-
-        k_set = {s.k_quant for s in turbo_specs}
-        v_set = {s.v_quant for s in turbo_specs}
-        if len(k_set) != 1 or len(v_set) != 1:
-            raise ValueError(
-                "All TurboQuant layers in the same cache group must share the "
-                "same (k_quant, v_quant); mixed-quant groups are not supported."
-            )
-        first = turbo_specs[0]
-        return cls(
-            block_size=first.block_size,
-            num_kv_heads=first.num_kv_heads,
-            head_size=first.head_size,
-            head_size_v=first.head_size_v,
-            dtype=first.dtype,
-            page_size_padded=first.page_size_padded,
-            sliding_window=cls.merge_window_sizes(
-                {s.sliding_window for s in turbo_specs if s.sliding_window is not None}
-            ),
-            attention_chunk_size=cls.merge_window_sizes(
-                {
-                    s.attention_chunk_size
-                    for s in turbo_specs
-                    if s.attention_chunk_size is not None
-                }
-            ),
-            k_quant=k_set.pop(),
-            v_quant=v_set.pop(),
-        )
 
 
 def turboquant_state_content_bytes(head_dim: int, k_quant: str, v_quant: str) -> int:
@@ -552,6 +509,46 @@ class ModelCachePolicy:
             specs.update(self._runner._drafter.kv_specs(block_size))
         return specs
 
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """Pair each physical layout with its scheduler allocation policy."""
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            MambaManager,
+            SlidingWindowManager,
+        )
+
+        full = ManagerConfig(FullAttentionManager, FullAttentionManager.Params())
+        windows = self._runner.sliding_window_per_layer
+        grouped = self._uses_grouped_attention()
+        configs = {}
+        block_draft_names = (
+            self._runner._drafter.layer_names
+            if isinstance(self._runner._drafter, BlockDraftProposer)
+            else ()
+        )
+        for name, spec in self.get_kv_cache_spec().items():
+            manager = full
+            if isinstance(spec, MambaSpec):
+                manager = ManagerConfig(
+                    MambaManager,
+                    MambaManager.Params(
+                        enable_prefix_caching=self._runner.cache_config.enable_prefix_caching,
+                    ),
+                )
+            elif grouped and windows is not None and name.startswith("layers."):
+                window = windows[int(name.split(".")[1])]
+                if window >= 0:
+                    manager = ManagerConfig(
+                        SlidingWindowManager,
+                        SlidingWindowManager.Params(sliding_window=window),
+                    )
+            configs[name] = KVCacheLayerConfig(
+                manager,
+                spec,
+                is_draft=name.startswith("draft_layers.") or name in block_draft_names,
+            )
+        return configs
+
     def _state_layer_spec(self, hybrid_plan: HybridRuntimePlan) -> MambaSpec:
         """Build the scheduler-visible spec shared by every state layer."""
         cache_config = self._runner.cache_config
@@ -561,7 +558,6 @@ class ModelCachePolicy:
         return hybrid_plan.state_cache_spec(
             mamba_block_size=mamba_block_size,
             page_size_padded=cache_config.mamba_page_size_padded,
-            mamba_cache_mode=cache_config.mamba_cache_mode,
         )
 
     def _attention_layer_spec(
@@ -601,7 +597,7 @@ class ModelCachePolicy:
                 head_dim=head_dim,
                 torch_dtype=torch_dtype,
             )
-        return FullAttentionSpec(
+        return AttentionSpec(
             block_size=block_size,
             num_kv_heads=num_kv_heads,
             head_size=head_dim,
@@ -615,14 +611,14 @@ class ModelCachePolicy:
 
         Draft models must be plain transformers (no sliding window / MLA /
         hybrid) -- enforced at startup by ``resolve_draft_dims`` -- so a
-        uniform ``FullAttentionSpec`` per layer under distinct synthetic names
+        uniform ``AttentionSpec`` per layer under distinct synthetic names
         is enough to let the scheduler size the draft's KV cache.
         """
         draft_dims = self._runner._draft_dims
         if draft_dims is None:
             return {}
         return {
-            f"draft_layers.{layer_idx}.self_attn": FullAttentionSpec(
+            f"draft_layers.{layer_idx}.self_attn": AttentionSpec(
                 block_size=block_size,
                 num_kv_heads=draft_dims.num_kv_heads,
                 head_size=draft_dims.head_dim,
@@ -638,18 +634,9 @@ class ModelCachePolicy:
         num_kv_heads: int,
         head_dim: int,
         torch_dtype: torch.dtype,
-    ) -> FullAttentionSpec | SlidingWindowSpec:
+    ) -> AttentionSpec:
         """Build the scheduler spec for one standard attention cache layer."""
-        sliding_windows = self._runner.sliding_window_per_layer
-        if sliding_windows is not None and sliding_windows[layer_idx] >= 0:
-            return SlidingWindowSpec(
-                block_size=block_size,
-                num_kv_heads=num_kv_heads,
-                head_size=head_dim,
-                dtype=torch_dtype,
-                sliding_window=sliding_windows[layer_idx],
-            )
-        return FullAttentionSpec(
+        return AttentionSpec(
             block_size=block_size,
             num_kv_heads=num_kv_heads,
             head_size=head_dim,
@@ -805,7 +792,9 @@ class ModelCachePolicy:
         return HybridPagedAttentionRuntime(
             hybrid_plan=self._hybrid_plan(),
             dtype=self._require_kv_cache_dtype(),
-            mamba_cache_mode=self._runner.cache_config.mamba_cache_mode,
+            mamba_cache_mode=(
+                "align" if self._runner.cache_config.enable_prefix_caching else "none"
+            ),
         )
 
     def _build_mla_backend(self) -> MLAPagedAttentionRuntime:
