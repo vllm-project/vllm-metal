@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import mlx.core as mx
 import mlx.nn as nn
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.outputs import DraftTokenIds
 
 from vllm_metal.attention.caches.storage import KVCacheStorage
@@ -117,7 +117,7 @@ class BlockDraftProposer(ABC):
     def kv_specs(self, block_size: int) -> dict[str, KVCacheSpec]:
         cfg = self.model.config
         return {
-            name: FullAttentionSpec(
+            name: AttentionSpec(
                 block_size=block_size,
                 num_kv_heads=cfg.num_key_value_heads,
                 head_size=cfg.head_dim,

@@ -13,6 +13,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 from vllm.logger import init_logger
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpec
 
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
@@ -93,8 +94,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             if any(name in attention_names for name in group.layer_names)
         )
         self._group_block_sizes = tuple(
-            config.kv_cache_groups[i].kv_cache_spec.block_size
-            for i in self._scheduler_group_indices
+            config.kv_cache_groups[i].block_size for i in self._scheduler_group_indices
         )
         self._state_group_indices = tuple(
             i
@@ -114,10 +114,14 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         )
         state_spec = self.storage.specs[state_names[0]]
         assert isinstance(state_spec, MambaSpec)
+        state_policy = config.kv_cache_groups[
+            self._state_group_indices[0]
+        ].manager_config.params
+        assert isinstance(state_policy, MambaManager.Params)
         self._state_manager = AlignStateManager(
             self._state_cache,
             state_spec.block_size,
-            mamba_cache_mode=state_spec.mamba_cache_mode,
+            mamba_cache_mode="align" if state_policy.enable_prefix_caching else "none",
         )
         logger.info(
             "Hybrid shared cache: %d blocks, %.2f GiB backing for KV and state",

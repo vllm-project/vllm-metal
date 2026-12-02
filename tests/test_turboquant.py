@@ -11,8 +11,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import FullAttentionSpec
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from tests.stub_runner import make_kv_cache, make_stub_runner
 from vllm_metal.attention.caches.turboquant import (
@@ -521,7 +520,7 @@ def test_turboquant_per_layer_shapes_raise_early() -> None:
 
 # --- TurboQuantAttentionSpec (replacement for head_size_v hack) ------------
 #
-# ``TurboQuantAttentionSpec`` subclasses ``FullAttentionSpec`` and derives the
+# ``TurboQuantAttentionSpec`` subclasses ``AttentionSpec`` and derives the
 # packed ``state_content_bytes`` in ``__post_init__`` so the scheduler sees the
 # true compressed page size (vLLM 0.28.0 computes ``page_size_bytes`` from that
 # field; ``real_page_size_bytes`` is now just upstream's alias) without
@@ -595,7 +594,7 @@ def test_tq_spec_head_size_stays_honest(
         v_quant=v_quant,
     )
     assert spec.head_size == head_dim
-    # head_size_v defaults to head_size via FullAttentionSpec.__post_init__.
+    # head_size_v defaults to head_size via AttentionSpec.__post_init__.
     assert spec.head_size_v == head_dim
     assert spec.page_size_bytes > 0
 
@@ -618,7 +617,7 @@ def test_tq_spec_aggressive_2bit_config_does_not_go_negative():
     assert spec.page_size_bytes < fp16_page_bytes
 
 
-def test_tq_spec_merge_uniform_specs():
+def test_tq_group_preserves_uniform_layouts():
     specs = [
         _build_turboquant_attention_spec(
             block_size=16,
@@ -629,19 +628,18 @@ def test_tq_spec_merge_uniform_specs():
         )
         for _ in range(3)
     ]
-    merged = TurboQuantAttentionSpec.merge(specs)
-    assert isinstance(merged, TurboQuantAttentionSpec)
-    assert merged.k_quant == "q8_0"
-    assert merged.v_quant == "q3_0"
-    assert merged.page_size_bytes == specs[0].page_size_bytes
+    group = KVCacheGroup.from_layers(
+        {
+            str(i): FullAttentionManager.layer_config(spec)
+            for i, spec in enumerate(specs)
+        }
+    )
+    assert group.distinct_specs == (specs[0],)
+    assert group.page_size_bytes == 3 * specs[0].page_size_bytes
 
 
 def test_tq_spec_resolves_to_full_attention_manager():
-    """TurboQuant specs must resolve to vLLM's full-attention manager.
-
-    vLLM 0.23 resolves ``FullAttentionSpec`` subclasses through
-    ``KVCacheSpecRegistry`` MRO fallback.
-    """
+    """The planner publishes a full-attention policy for packed layouts."""
     spec = _build_turboquant_attention_spec(
         block_size=16,
         num_kv_heads=4,
@@ -650,19 +648,31 @@ def test_tq_spec_resolves_to_full_attention_manager():
         v_quant="q3_0",
     )
 
-    assert KVCacheSpecRegistry.get_manager_class(spec) is FullAttentionManager
-    assert KVCacheSpecRegistry.get_uniform_type_base_spec(spec) is FullAttentionSpec
+    runner = make_stub_runner(
+        num_layers=1, num_kv_heads=4, head_dim=128, kv_cache_dtype=mx.float16
+    )
+    # Isolate the physical spec; the production planner must still choose policy.
+    runner._cache_policy.get_kv_cache_spec = lambda: {"layers.0.self_attn": spec}
+    layer = runner.get_kv_cache_layer_configs()["layers.0.self_attn"]
+    assert layer.manager_cls is FullAttentionManager
+    assert layer.spec is spec
 
 
-def test_tq_spec_merge_rejects_mixed_quant():
+def test_tq_group_keeps_each_layers_quant_layout():
     a = _build_turboquant_attention_spec(
         block_size=16, num_kv_heads=4, head_dim=128, k_quant="q8_0", v_quant="q3_0"
     )
     b = _build_turboquant_attention_spec(
         block_size=16, num_kv_heads=4, head_dim=128, k_quant="q4_0", v_quant="q3_0"
     )
-    with pytest.raises(ValueError, match=r"same \(k_quant, v_quant\)"):
-        TurboQuantAttentionSpec.merge([a, b])
+    group = KVCacheGroup.from_layers(
+        {
+            "a": FullAttentionManager.layer_config(a),
+            "b": FullAttentionManager.layer_config(b),
+        }
+    )
+    assert group.kv_cache_specs == {"a": a, "b": b}
+    assert group.page_size_bytes == a.page_size_bytes + b.page_size_bytes
 
 
 @pytest.mark.parametrize(

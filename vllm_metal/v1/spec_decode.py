@@ -98,8 +98,12 @@ class SpeculativeDecodeController:
         clipped by ``long_prefill_token_threshold``) is rejected at config
         time by :meth:`MetalPlatform.check_and_update_config`.
         """
+        # vLLM 0.34.1 removes invalid-token counts from the worker handoff.
+        # Preserve the legacy sentinel guard when older schedulers provide them.
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
-        invalid_counts = scheduler_output.num_invalid_spec_tokens or {}
+        invalid_counts = (
+            getattr(scheduler_output, "num_invalid_spec_tokens", None) or {}
+        )
         num_scheduled = scheduler_output.num_scheduled_tokens
         return {
             req_id: tuple(tokens)
@@ -134,7 +138,9 @@ class SpeculativeDecodeController:
             )
 
         spec_tokens = self.active_spec_decode_tokens(scheduler_output)
-        invalid_counts = scheduler_output.num_invalid_spec_tokens or {}
+        invalid_counts = (
+            getattr(scheduler_output, "num_invalid_spec_tokens", None) or {}
+        )
         if not spec_tokens and not invalid_counts:
             return
 

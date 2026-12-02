@@ -8,12 +8,14 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import AttentionConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheTensor,
     MambaSpec,
+    ManagerConfig,
 )
 
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
@@ -24,7 +26,7 @@ from vllm_metal.metal import get_ops
 
 
 def make_storage(num_blocks=4, *, with_state=True):
-    attention = FullAttentionSpec(
+    attention = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16
     )
     state = MambaSpec(
@@ -32,12 +34,25 @@ def make_storage(num_blocks=4, *, with_state=True):
         shapes=((2, 4), (1, 4, 32)),
         dtypes=(torch.float16, torch.float32),
         page_size_padded=attention.page_size_bytes,
-        mamba_cache_mode="align",
     )
     page = attention.page_size_bytes
-    groups = [KVCacheGroupSpec(layer_names=["a0", "a1"], kv_cache_spec=attention)]
+    groups = [
+        KVCacheGroup(
+            dict.fromkeys(["a0", "a1"], attention),
+            ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+            attention.block_size,
+        )
+    ]
     if with_state:
-        groups.append(KVCacheGroupSpec(layer_names=["s0", "s1"], kv_cache_spec=state))
+        groups.append(
+            KVCacheGroup(
+                dict.fromkeys(["s0", "s1"], state),
+                ManagerConfig(
+                    MambaManager, MambaManager.Params(enable_prefix_caching=True)
+                ),
+                state.block_size,
+            )
+        )
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_groups=groups,
@@ -321,3 +336,46 @@ def test_state_gathers_read_slots_past_32_bit_offsets():
     cache.copy_slots([high], [1], [0])
     mx.eval(*storage.buffers)
     assert (raw[1, :32] == 9).all() and (raw[1, 64:96] == 10).all()
+
+
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_hybrid_layer_configs_publish_prefix_caching_policy(prefix_caching):
+    from tests.stub_runner import (
+        make_cache_config,
+        make_gdn_hybrid_plan,
+        make_stub_runner,
+    )
+
+    plan = make_gdn_hybrid_plan(
+        2,
+        [0],
+        conv_kernel_dim=3,
+        conv_dim=8,
+        num_v_heads=1,
+        value_head_dim=4,
+        key_head_dim=4,
+    )
+    runner = make_stub_runner(
+        is_hybrid=True,
+        num_layers=2,
+        num_kv_heads=1,
+        head_dim=32,
+        kv_cache_dtype=mx.float16,
+        hybrid_runtime_plan=plan,
+        cache_config=make_cache_config(
+            block_size=16,
+            mamba_block_size=16 if prefix_caching else 2048,
+            enable_prefix_caching=prefix_caching,
+        ),
+    )
+    layers = runner.get_kv_cache_layer_configs()
+    attention = layers["layers.0.self_attn"]
+    state = layers[f"layers.1.{plan.family.layer_name}"]
+    assert attention.manager_cls is FullAttentionManager
+    assert state.manager_cls is MambaManager
+    assert state.manager_config.params.enable_prefix_caching is prefix_caching
+    assert isinstance(state.spec, MambaSpec)
+    group = KVCacheGroup.from_layers({"state": state})
+    assert group.max_allocated_blocks_per_request(runner.vllm_config) == (
+        2 if prefix_caching else 1
+    )

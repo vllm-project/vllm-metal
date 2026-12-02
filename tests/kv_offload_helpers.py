@@ -16,9 +16,11 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
+    AttentionSpec,
+    KVCacheGroup,
+    ManagerConfig,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.base import (
@@ -56,7 +58,7 @@ def make_storage(
     With ``mla``, one latent head of ``head_dim`` per token, as MLA binds it.
     """
     if mla:
-        spec: FullAttentionSpec = MLAAttentionSpec(
+        spec: AttentionSpec = MLAAttentionSpec(
             block_size=block_size, num_kv_heads=1, head_size=head_dim, dtype=dtype
         )
     elif turboquant:
@@ -69,7 +71,7 @@ def make_storage(
             v_quant=v_quant,
         )
     else:
-        spec = FullAttentionSpec(
+        spec = AttentionSpec(
             block_size=block_size,
             num_kv_heads=num_kv_heads,
             head_size=head_dim,
@@ -80,7 +82,15 @@ def make_storage(
     record_kv_cache_layout(vllm_config.cache_config, KV_CACHE_LAYOUT)
     config = get_kv_cache_config_from_groups(
         vllm_config,
-        [KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
+        [
+            KVCacheGroup(
+                kv_cache_specs=dict.fromkeys(names, spec),
+                manager_config=ManagerConfig(
+                    FullAttentionManager, FullAttentionManager.Params()
+                ),
+                block_size=spec.block_size,
+            )
+        ],
         spec.page_size_bytes * num_blocks * num_layers,
     )
     config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout

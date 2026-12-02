@@ -17,7 +17,8 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 from tests.stub_runner import make_cache_config, make_stub_runner
 from vllm_metal.config import MetalConfig
@@ -106,7 +107,7 @@ def _runner(model, *, mode="align", cache_dtype="auto"):
         cache_config=make_cache_config(
             block_size=BLOCK_SIZE,
             mamba_block_size=BLOCK_SIZE if mode == "align" else 128,
-            mamba_cache_mode=mode,
+            enable_prefix_caching=mode == "align",
             mamba_cache_dtype=cache_dtype,
         ),
         scheduler_config=SimpleNamespace(
@@ -143,9 +144,10 @@ def test_lfm3_scheduler_preserves_conv_sliding_and_full_attention():
     specs = runner.get_kv_cache_spec()
     assert isinstance(specs["layers.0.conv"], MambaSpec)
     assert specs["layers.0.conv"].shapes == ((6, 64),)
-    assert isinstance(specs["layers.1.self_attn"], FullAttentionSpec)
-    assert isinstance(specs["layers.2.self_attn"], SlidingWindowSpec)
-    assert specs["layers.2.self_attn"].sliding_window == 32
+    assert isinstance(specs["layers.1.self_attn"], AttentionSpec)
+    sliding = runner.get_kv_cache_layer_configs()["layers.2.self_attn"]
+    assert sliding.manager_cls is SlidingWindowManager
+    assert sliding.manager_config.params.sliding_window == 32
 
 
 @pytest.mark.parametrize("mode", ["none", "align"])
@@ -163,12 +165,13 @@ def test_scheduler_spec_bills_only_the_convolution_tail(lfm_model, mode):
         assert spec.shapes == ((2, 64),)
         assert spec.dtypes == (torch.bfloat16,)
         assert spec.mamba_type == MambaAttentionBackendEnum.SHORT_CONV
-        assert spec.mamba_cache_mode == mode
+        policy = runner.get_kv_cache_layer_configs()[f"layers.{index}.conv"]
+        assert policy.manager_config.params.enable_prefix_caching == (mode == "align")
         assert spec.block_size == (BLOCK_SIZE if mode == "align" else 128)
         assert spec.page_size_bytes == 256
     for index in ATTENTION_INDICES:
         spec = specs[f"layers.{index}.self_attn"]
-        assert isinstance(spec, FullAttentionSpec)
+        assert isinstance(spec, AttentionSpec)
         assert spec.page_size_bytes == 2048
     assert runner.get_cache_block_size_bytes() == 2 * 2048
 
@@ -183,7 +186,7 @@ def test_upstream_scheduler_groups_adopt_conv_names_and_shared_state_pools(lfm_m
         speculative_config=None,
         attention_config=AttentionConfig(),
     )
-    groups = get_kv_cache_groups(engine_config, runner.get_kv_cache_spec())
+    groups = get_kv_cache_groups(engine_config, runner.get_kv_cache_layer_configs())
     scheduler_cache = get_kv_cache_config_from_groups(
         engine_config,
         groups,
@@ -197,12 +200,14 @@ def test_upstream_scheduler_groups_adopt_conv_names_and_shared_state_pools(lfm_m
     expected_state_groups = tuple(
         i
         for i, group in enumerate(groups)
-        if isinstance(group.kv_cache_spec, MambaSpec)
+        if all(isinstance(spec, MambaSpec) for spec in group.kv_cache_specs.values())
     )
     expected_attention_groups = tuple(
         i
         for i, group in enumerate(groups)
-        if isinstance(group.kv_cache_spec, FullAttentionSpec)
+        if all(
+            isinstance(spec, AttentionSpec) for spec in group.kv_cache_specs.values()
+        )
     )
     assert len(expected_state_groups) == 2
     assert len(expected_attention_groups) == 1

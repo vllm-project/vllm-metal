@@ -9,7 +9,12 @@ from types import SimpleNamespace
 import numpy as np
 import psutil
 import pytest
-from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
+from vllm.v1.kv_offload.base import (
+    LookupResult,
+    ReqContext,
+    StoreTrigger,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import TransferJob
 
@@ -271,6 +276,7 @@ def _offloading_config(
             tokens_per_hash=tokens_per_block, blocks_per_chunk=blocks_per_chunk
         ),
         parallel=OffloadingParallelConfig(
+            local_world_size=1,
             rank=0,
             world_size=1,
             tp_size=1,
@@ -361,8 +367,11 @@ def test_reset_empties_the_host_pool_index() -> None:
         ctx = ReqContext(req_id="r-sleep")
         manager.on_new_request(ctx)
         key = make_offload_key(hashlib.sha256(b"slept").digest(), 0)
-        assert manager.prepare_store([key], ctx) is not None
-        manager.complete_store([key], ctx)
+        assert (
+            manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+            is not None
+        )
+        manager.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
         assert manager.lookup(key, ctx) is LookupResult.HIT
 
         manager.reset_cache()

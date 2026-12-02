@@ -25,10 +25,14 @@ import torch
 from mlx.utils import tree_flatten
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
+    AttentionSpec,
+    KVCacheGroup,
+    ManagerConfig,
 )
 
 import vllm_metal.attention.impls.sdpa as sdpa_mod
@@ -1142,23 +1146,35 @@ class TestSDPAForward:
 
     def test_mixed_batch_routes_slots_and_page_tables_by_layer_group(self) -> None:
         """Full and sliding layers consume their scheduler-group metadata."""
-        full = FullAttentionSpec(
+        full = AttentionSpec(
             block_size=64,
             num_kv_heads=_N_KV_HEADS,
             head_size=_HEAD_DIM,
             dtype=torch.float16,
         )
-        sliding = SlidingWindowSpec(
+        sliding = AttentionSpec(
             block_size=16,
             num_kv_heads=_N_KV_HEADS,
             head_size=_HEAD_DIM,
             dtype=torch.float16,
-            sliding_window=1024,
             page_size_padded=full.page_size_bytes,
         )
         groups = [
-            KVCacheGroupSpec(layer_names=["full"], kv_cache_spec=full),
-            KVCacheGroupSpec(layer_names=["sliding"], kv_cache_spec=sliding),
+            KVCacheGroup(
+                kv_cache_specs=dict.fromkeys(["full"], full),
+                manager_config=ManagerConfig(
+                    FullAttentionManager, FullAttentionManager.Params()
+                ),
+                block_size=full.block_size,
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    name: SlidingWindowManager.layer_config(
+                        sliding, sliding_window=1024
+                    )
+                    for name in ["sliding"]
+                }
+            ),
         ]
         vllm_config = VllmConfig()
         vllm_config.cache_config.kv_cache_layout = "LBNHC"
@@ -1652,18 +1668,17 @@ class TestBidirectionalDispatch:
         """Gemma 4's layer mix over upstream storage: one full-attention layer
         at block 32 beside one sliding layer (window 1024) at block 16."""
         torch_dtype = torch.float32 if dtype == mx.float32 else torch.float16
-        full = FullAttentionSpec(
+        full = AttentionSpec(
             block_size=32,
             num_kv_heads=_N_KV_HEADS,
             head_size=_HEAD_DIM,
             dtype=torch_dtype,
         )
-        sliding = SlidingWindowSpec(
+        sliding = AttentionSpec(
             block_size=16,
             num_kv_heads=_N_KV_HEADS,
             head_size=_HEAD_DIM,
             dtype=torch_dtype,
-            sliding_window=1024,
             page_size_padded=full.page_size_bytes,
         )
         vllm_config = VllmConfig()
@@ -1671,8 +1686,21 @@ class TestBidirectionalDispatch:
         config = get_kv_cache_config_from_groups(
             vllm_config,
             [
-                KVCacheGroupSpec(layer_names=["full"], kv_cache_spec=full),
-                KVCacheGroupSpec(layer_names=["sliding"], kv_cache_spec=sliding),
+                KVCacheGroup(
+                    kv_cache_specs=dict.fromkeys(["full"], full),
+                    manager_config=ManagerConfig(
+                        FullAttentionManager, FullAttentionManager.Params()
+                    ),
+                    block_size=full.block_size,
+                ),
+                KVCacheGroup.from_layers(
+                    {
+                        name: SlidingWindowManager.layer_config(
+                            sliding, sliding_window=1024
+                        )
+                        for name in ["sliding"]
+                    }
+                ),
             ],
             11 * full.page_size_bytes,
         )

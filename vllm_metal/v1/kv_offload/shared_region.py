@@ -43,9 +43,18 @@ class MetalSharedOffloadRegion(SharedOffloadRegion):
         rank: int | None,
         kv_bytes_per_chunk: int,
         cpu_page_size: int,
+        *,
+        num_segments: int = 1,
+        populate: bool = True,
+        populate_shard: tuple[int, int] | None = None,
     ) -> None:
         # Never call super().__init__: it opens /dev/shm and pre-faults every
         # page, which would commit the whole pool at startup.
+        # These upstream hints control file mapping and eager population.
+        # Metal uses one anonymous, demand-paged region in the uni executor.
+        if populate_shard not in (None, (0, 1)):
+            raise NotImplementedError("Metal offloading requires a single worker")
+        self.cpu_page_size = cpu_page_size
         self.page_size = mmap.PAGESIZE
         if num_chunks <= 0:
             raise ValueError(
@@ -59,6 +68,7 @@ class MetalSharedOffloadRegion(SharedOffloadRegion):
         self.num_chunks = num_chunks
         self._row_stride = kv_bytes_per_chunk
         self.total_size_bytes = num_chunks * kv_bytes_per_chunk
+        self._segments = [(None, 0, self.total_size_bytes)]
 
         self.rank = rank
         if rank is not None:

@@ -77,7 +77,7 @@ class TestUpdateBlockSizeForBackend:
         cache_config.user_specified_block_size = False
         cache_config.gpu_memory_utilization = 0.9
         cache_config.cache_dtype = "auto"
-        cache_config.mamba_cache_mode = "none"
+        cache_config.enable_prefix_caching = False
         cache_config.mamba_block_size = None
         cache_config.mamba_page_size_padded = None
         # MagicMock(spec=CacheConfig) does not synthesize default_factory fields.

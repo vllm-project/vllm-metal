@@ -32,10 +32,12 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_configs,
 )
 from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVCacheSpec,
-    SlidingWindowSpec,
 )
 from vllm.v1.worker.gpu.spec_decode import speculator_config
 from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramSpeculatorConfig
@@ -1720,7 +1722,6 @@ class TestMetalPlatform:
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 speculative_config=SimpleNamespace(
@@ -1755,7 +1756,6 @@ class TestMetalPlatform:
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=False,
-                    mamba_cache_mode="none",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 speculative_config=SimpleNamespace(
@@ -1788,7 +1788,6 @@ class TestMetalPlatform:
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=False,
-                    mamba_cache_mode="none",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 speculative_config=SimpleNamespace(
@@ -1821,7 +1820,6 @@ class TestMetalPlatform:
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 speculative_config=SimpleNamespace(
@@ -1837,7 +1835,7 @@ class TestMetalPlatform:
 
         cache_config = vllm_config.cache_config
         assert cache_config.enable_prefix_caching is True
-        assert cache_config.mamba_cache_mode == "align"
+        assert cache_config.enable_prefix_caching is True
         assert cache_config.mamba_block_size == 16
 
     @pytest.mark.parametrize(("block_size", "mamba_block_size"), [(16, 64), (32, 16)])
@@ -1859,7 +1857,6 @@ class TestMetalPlatform:
                     block_size=block_size,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_block_size=mamba_block_size,
                     mamba_ssm_cache_dtype="float32",
                 ),
@@ -1887,9 +1884,8 @@ class TestMetalPlatform:
         cache_config = vllm_config.cache_config
         assert (
             cache_config.enable_prefix_caching,
-            cache_config.mamba_cache_mode,
             cache_config.mamba_block_size,
-        ) == (False, "none", 4096)
+        ) == (False, 4096)
 
     def test_handshake_rerun_keeps_the_block_size_the_kv_cache_was_sized_with(
         self, tmp_path
@@ -1930,7 +1926,7 @@ class TestMetalPlatform:
         finally:
             reset_config()
 
-        assert cache_config.mamba_cache_mode == "align"
+        assert cache_config.enable_prefix_caching is True
         assert (cache_config.block_size, cache_config.mamba_block_size) == (
             allocated_block_size,
             allocated_block_size,
@@ -1955,9 +1951,8 @@ class TestMetalPlatform:
         cache_config = vllm_config.cache_config
         assert (
             cache_config.block_size,
-            cache_config.mamba_cache_mode,
             cache_config.mamba_block_size,
-        ) == (16, "none", CacheConfig.DEFAULT_BLOCK_SIZE)
+        ) == (16, CacheConfig.DEFAULT_BLOCK_SIZE)
 
     @pytest.mark.parametrize("model_type", ["nemotron_h", "granitemoehybrid"])
     def test_check_and_update_config_downgrades_prefix_caching_for_slot_keyed_families(
@@ -1971,7 +1966,6 @@ class TestMetalPlatform:
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 model_type=model_type,
@@ -1983,7 +1977,7 @@ class TestMetalPlatform:
 
         cache_config = vllm_config.cache_config
         assert cache_config.enable_prefix_caching is False
-        assert cache_config.mamba_cache_mode == "none"
+        assert cache_config.enable_prefix_caching is False
         assert cache_config.mamba_block_size == 32768
 
     def test_hybrid_family_lookup_uses_the_text_model_type(
@@ -1997,7 +1991,6 @@ class TestMetalPlatform:
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 model_type="falcon_h1",
@@ -2009,7 +2002,7 @@ class TestMetalPlatform:
             reset_config()
 
         assert vllm_config.cache_config.enable_prefix_caching is False
-        assert vllm_config.cache_config.mamba_cache_mode == "none"
+        assert vllm_config.cache_config.enable_prefix_caching is False
 
     def test_check_and_update_config_rejects_paged_hybrid_without_a_family(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2022,7 +2015,6 @@ class TestMetalPlatform:
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 model_type="falcon_h1",
@@ -2044,7 +2036,6 @@ class TestMetalPlatform:
                     block_size=None,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_ssm_cache_dtype="float32",
                 ),
             )
@@ -2054,7 +2045,7 @@ class TestMetalPlatform:
 
         cache_config = vllm_config.cache_config
         assert cache_config.enable_prefix_caching is True
-        assert cache_config.mamba_cache_mode == "align"
+        assert cache_config.enable_prefix_caching is True
 
     @pytest.mark.parametrize("dtype", ["auto", "float16", "bfloat16", "float32"])
     def test_check_and_update_config_preserves_upstream_state_dtype(
@@ -2492,7 +2483,7 @@ class TestMetalPlatform:
         *,
         max_num_batched_tokens: int,
         mm_processor_kwargs=None,
-        mamba_cache_mode: str = "none",
+        hybrid_prefix_caching: bool = False,
         is_mm_prefix_lm: bool = True,
     ):
         monkeypatch.setattr(
@@ -2528,7 +2519,8 @@ class TestMetalPlatform:
         return self._platform_config(
             model_config=model_config,
             cache_config=SimpleNamespace(
-                kv_cache_dtype_skip_layers=[], mamba_cache_mode=mamba_cache_mode
+                kv_cache_dtype_skip_layers=[],
+                enable_prefix_caching=hybrid_prefix_caching,
             ),
             scheduler_config=SimpleNamespace(
                 async_scheduling=False,
@@ -2537,16 +2529,23 @@ class TestMetalPlatform:
             ),
         )
 
-    def test_sidecar_mode_disables_chunked_mm_input(self, monkeypatch) -> None:
+    @pytest.mark.parametrize("prefix_caching", [False, True])
+    def test_sidecar_mode_disables_chunked_mm_input(
+        self, monkeypatch, prefix_caching
+    ) -> None:
         vllm_config = self._sidecar_config(monkeypatch, max_num_batched_tokens=1024)
+        vllm_config.cache_config.enable_prefix_caching = prefix_caching
         MetalPlatform.check_and_update_config(vllm_config)
         assert vllm_config.scheduler_config.disable_chunked_mm_input is True
 
     def test_sidecar_mode_leaves_align_mode_alone(self, monkeypatch) -> None:
         vllm_config = self._sidecar_config(
-            monkeypatch, max_num_batched_tokens=1024, mamba_cache_mode="align"
+            monkeypatch, max_num_batched_tokens=1024, hybrid_prefix_caching=True
         )
-        MetalPlatform.check_and_update_config(vllm_config)
+        from vllm_metal.platform import _apply_vision_sidecar_scheduler_policy
+
+        vllm_config.model_config.is_hybrid = True
+        _apply_vision_sidecar_scheduler_policy(vllm_config, vllm_config.model_config)
         assert vllm_config.scheduler_config.disable_chunked_mm_input is False
 
     def test_sidecar_mode_without_prefix_lm_leaves_the_flag_alone(
@@ -2701,7 +2700,7 @@ class TestAutoFitMaxModelLenChain:
             original_max_model_len=original_max_model_len,
             max_in_flight_tokens=self._MAX_BATCH_TOKENS,
         )
-        return runner.vllm_config, runner.get_kv_cache_spec()
+        return runner.vllm_config, runner.get_kv_cache_layer_configs()
 
     def test_reduced_length_reserves_the_null_block(self) -> None:
         """The fitted length must never need the whole pool: BlockPool keeps
@@ -2738,12 +2737,12 @@ class TestAutoFitMaxModelLenChain:
         full_groups = [
             group
             for group in config.kv_cache_groups
-            if type(group.kv_cache_spec) is FullAttentionSpec
+            if group.manager_cls is FullAttentionManager
         ]
         sliding_groups = [
             group
             for group in config.kv_cache_groups
-            if type(group.kv_cache_spec) is SlidingWindowSpec
+            if group.manager_cls is SlidingWindowManager
         ]
         assert len(sliding_groups) == 5
         assert len(full_groups) == 1

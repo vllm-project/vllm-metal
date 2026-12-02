@@ -66,7 +66,7 @@ def _hybrid_runner():
             block_size=BLOCK_SIZE,
             mamba_page_size_padded=None,
             mamba_block_size=MAMBA_BLOCK_SIZE,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=4),
     )
@@ -91,7 +91,7 @@ class TestHybridTurboQuantCachePolicy:
             num_kv_heads=1,
             head_dim=576,
             kv_cache_dtype=mx.float16,
-            cache_config=SimpleNamespace(mamba_cache_mode="none"),
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
         )
 
         with (
@@ -119,8 +119,11 @@ class TestHybridTurboQuantCachePolicy:
 
         assert per_block == len(SDPA_LAYERS) * TQ_PAGE
 
-    def test_upstream_uniformity_probe_handles_mixed_hybrid_specs(self) -> None:
-        from vllm.v1.core.kv_cache_planning import is_kv_cache_spec_uniform
+    def test_upstream_groups_separate_attention_and_state(self) -> None:
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            MambaManager,
+        )
 
         for sdpa_layers in ([3, 7], [0, 4]):
             runner = make_stub_runner(
@@ -142,7 +145,7 @@ class TestHybridTurboQuantCachePolicy:
                     block_size=BLOCK_SIZE,
                     mamba_page_size_padded=None,
                     mamba_block_size=MAMBA_BLOCK_SIZE,
-                    mamba_cache_mode="none",
+                    enable_prefix_caching=False,
                 ),
                 scheduler_config=SimpleNamespace(max_num_seqs=4),
             )
@@ -151,7 +154,22 @@ class TestHybridTurboQuantCachePolicy:
             ):
                 specs = runner._cache_policy.get_kv_cache_spec()
 
-            assert is_kv_cache_spec_uniform(specs) is False
+            cache = CacheConfig(enable_prefix_caching=False, block_size=BLOCK_SIZE)
+            cache.mamba_page_size_padded = TQ_PAGE
+            config = TestTurboQuantHybridAlignment()._vllm_config_with_cache(cache)
+            runner.cache_config = cache
+            with patch(
+                "vllm_metal.v1.cache_policy.get_config", return_value=_tq_config()
+            ):
+                configs = runner.get_kv_cache_layer_configs()
+            groups = get_kv_cache_groups(config, configs)
+            assert {group.manager_cls for group in groups} == {
+                FullAttentionManager,
+                MambaManager,
+            }
+            assert {name for group in groups for name in group.layer_names} == set(
+                specs
+            )
 
 
 class TestTurboQuantHybridAlignment:
@@ -175,7 +193,7 @@ class TestTurboQuantHybridAlignment:
             ),
             cache_config=SimpleNamespace(
                 block_size=block_size,
-                mamba_cache_mode="none",
+                enable_prefix_caching=False,
                 mamba_block_size=None,
                 mamba_page_size_padded=block_size * 2 * KV_HEADS * HEAD_DIM * 2,
             ),
@@ -186,8 +204,8 @@ class TestTurboQuantHybridAlignment:
         cache_config.mamba_block_size = MAMBA_BLOCK_SIZE
         record_kv_cache_layout(cache_config, KV_CACHE_LAYOUT)
         return SimpleNamespace(
-            # vLLM 0.29.0 annotates EAGLE groups from speculative_config.
             speculative_config=None,
+            num_reprefillable_tokens=0,
             attention_config=AttentionConfig(),
             model_config=SimpleNamespace(
                 is_hybrid=True,
@@ -253,7 +271,7 @@ class TestTurboQuantHybridAlignment:
         divisibility asserts fail at engine startup.
         """
         vllm_config = self._vllm_config(block_size=544)
-        vllm_config.cache_config.mamba_cache_mode = "align"
+        vllm_config.cache_config.enable_prefix_caching = True
         vllm_config.cache_config.mamba_block_size = 544
         monkeypatch.setattr("vllm_metal.platform.get_config", lambda: _tq_config())
         self._patch_model_cls(monkeypatch)
@@ -303,7 +321,6 @@ class TestTurboQuantHybridAlignment:
         self, monkeypatch
     ) -> None:
         cache_config = CacheConfig(enable_prefix_caching=False)
-        cache_config.mamba_cache_mode = "none"
         vllm_config = self._vllm_config_with_cache(cache_config)
         # An MLX model registers no attention layers for vLLM's backend lookup.
         vllm_config.compilation_config = CompilationConfig()
@@ -332,7 +349,6 @@ class TestTurboQuantHybridAlignment:
         self, cache_kwargs, hash_consumer, monkeypatch
     ) -> None:
         cache_config = CacheConfig(enable_prefix_caching=False, **cache_kwargs)
-        cache_config.mamba_cache_mode = "none"
         vllm_config = self._vllm_config_with_cache(cache_config)
         if hash_consumer:
             vllm_config.kv_transfer_config = SimpleNamespace()
@@ -345,7 +361,7 @@ class TestTurboQuantHybridAlignment:
         runner.cache_config = cache_config
 
         MetalPlatform.update_block_size_for_backend(vllm_config)
-        specs = runner._cache_policy.get_kv_cache_spec()
+        specs = runner._cache_policy.get_kv_cache_layer_configs()
         groups = get_kv_cache_groups(vllm_config, specs)
         scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
             KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=groups),
@@ -354,9 +370,9 @@ class TestTurboQuantHybridAlignment:
 
         expected_block = 64 * -(-self._MAMBA_PAGE // (64 * self._TQ_PAGE_1_TOKEN))
         assert cache_config.block_size == expected_block
-        assert {group.kv_cache_spec.page_size_bytes for group in groups} == {
-            cache_config.block_size * self._TQ_PAGE_1_TOKEN
-        }
+        assert {
+            spec.page_size_bytes for group in groups for spec in group.distinct_specs
+        } == {cache_config.block_size * self._TQ_PAGE_1_TOKEN}
         expected_scheduler = math.lcm(expected_block, runner.model_config.max_model_len)
         assert scheduler_block_size == expected_scheduler
         if cache_config.prefix_match_unit is not None:
@@ -368,7 +384,6 @@ class TestTurboQuantHybridAlignment:
         self, monkeypatch
     ) -> None:
         cache_config = CacheConfig(enable_prefix_caching=False, block_size=64)
-        cache_config.mamba_cache_mode = "none"
         vllm_config = self._vllm_config_with_cache(cache_config)
         monkeypatch.setattr("vllm_metal.platform.get_config", lambda: _tq_config())
         monkeypatch.setattr(
@@ -379,7 +394,7 @@ class TestTurboQuantHybridAlignment:
         runner.cache_config = cache_config
 
         MetalPlatform.update_block_size_for_backend(vllm_config)
-        specs = runner._cache_policy.get_kv_cache_spec()
+        specs = runner._cache_policy.get_kv_cache_layer_configs()
         groups = get_kv_cache_groups(vllm_config, specs)
         expected_group = next(
             index

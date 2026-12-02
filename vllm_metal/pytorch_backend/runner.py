@@ -47,4 +47,7 @@ class MPSModelRunner(GPUModelRunner):
         torch.mps.synchronize()
 
     def get_cache_block_size_bytes(self):
-        return sum(spec.page_size_bytes for spec in self.get_kv_cache_spec().values())
+        return sum(
+            layer.spec.page_size_bytes
+            for layer in self.get_kv_cache_layer_configs().values()
+        )

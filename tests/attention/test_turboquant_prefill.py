@@ -11,7 +11,12 @@ import pytest
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import (
+    KVCacheGroup,
+    MambaSpec,
+    ManagerConfig,
+)
 
 from tools.benchmark.tq_prefill_case import build_case
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
@@ -438,12 +443,29 @@ def test_hybrid_groups_keep_separate_plans_and_reuse_them_within_group(
         shapes=((2, 4), (1, 4, 32)),
         dtypes=(torch.float16, torch.float32),
         page_size_padded=attention.page_size_bytes,
-        mamba_cache_mode="align",
     )
     groups = [
-        KVCacheGroupSpec(layer_names=["a0", "a1"], kv_cache_spec=attention),
-        KVCacheGroupSpec(layer_names=["s0", "s1"], kv_cache_spec=state),
-        KVCacheGroupSpec(layer_names=["a2", "a3"], kv_cache_spec=attention),
+        KVCacheGroup(
+            kv_cache_specs=dict.fromkeys(["a0", "a1"], attention),
+            manager_config=ManagerConfig(
+                FullAttentionManager, FullAttentionManager.Params()
+            ),
+            block_size=attention.block_size,
+        ),
+        KVCacheGroup(
+            kv_cache_specs=dict.fromkeys(["s0", "s1"], state),
+            manager_config=ManagerConfig(
+                MambaManager, MambaManager.Params(enable_prefix_caching=True)
+            ),
+            block_size=state.block_size,
+        ),
+        KVCacheGroup(
+            kv_cache_specs=dict.fromkeys(["a2", "a3"], attention),
+            manager_config=ManagerConfig(
+                FullAttentionManager, FullAttentionManager.Params()
+            ),
+            block_size=attention.block_size,
+        ),
     ]
     pages = (257 + block_size - 1) // block_size
     count = 2 * pages + 3

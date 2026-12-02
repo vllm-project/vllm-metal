@@ -35,7 +35,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, KVCacheSpec
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -425,7 +425,7 @@ class MetalModelRunner:
         # The paged cache binds after planning.
         self._draft_dims: DraftDims | None = None
         spec = vllm_config.speculative_config
-        if spec is not None and spec.uses_draft_model():
+        if spec is not None and spec.method == "draft_model":
             self._draft_dims = resolve_draft_dims(spec, vllm_config.parallel_config)
         self.encoder_cache: EncoderCache | None = None
 
@@ -752,7 +752,7 @@ class MetalModelRunner:
             proposer = DFlashProposer if spec.method == "dflash" else DSparkProposer
             self._drafter = proposer.build(self)
             self._aux_capture = self._drafter.target_capture(self._forward_model)
-        elif spec is not None and spec.uses_draft_model():
+        elif spec is not None and spec.method == "draft_model":
             self._drafter = DraftModelProposer.build(
                 speculative_config=spec,
                 parallel_config=self.vllm_config.parallel_config,
@@ -998,6 +998,9 @@ class MetalModelRunner:
     @property
     def moe_expert_reserved_bytes(self) -> int:
         return 0 if self._expert_store is None else self._expert_store.reserved_bytes
+
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        return self._cache_policy.get_kv_cache_layer_configs()
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """Get KV cache specification.
@@ -1377,7 +1380,7 @@ class MetalModelRunner:
                 raise RuntimeError(
                     f"{spec.method} was not loaded and bound to scheduler KV"
                 )
-        elif spec.uses_draft_model():
+        elif spec.method == "draft_model":
             # Bound to the shared KV storage by _initialize_upstream_storage,
             # immediately before this call.
             pass

@@ -268,7 +268,10 @@ def test_capture_preserves_paged_writes_and_packed_row_order(family):
     import torch
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, ManagerConfig
 
     from vllm_metal.attention.context import (
         OffsetCache,
@@ -281,14 +284,22 @@ def test_capture_preserves_paged_writes_and_packed_row_order(family):
     models = [_model(family, head_dim=64) for _ in range(2)]
     models[1].load_weights(tree_flatten(models[0].parameters()))
     names = tuple(f"layers.{i}.self_attn" for i in range(6))
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16, num_kv_heads=2, head_size=64, dtype=torch.float32
     )
     config = VllmConfig()
     config.cache_config.kv_cache_layout = "LBNHC"
     kv_config = get_kv_cache_config_from_groups(
         config,
-        [KVCacheGroupSpec(layer_names=list(names), kv_cache_spec=spec)],
+        [
+            KVCacheGroup(
+                kv_cache_specs=dict.fromkeys(list(names), spec),
+                manager_config=ManagerConfig(
+                    FullAttentionManager, FullAttentionManager.Params()
+                ),
+                block_size=spec.block_size,
+            )
+        ],
         6 * 8 * spec.page_size_bytes,
     )
     kv_config.kv_cache_layout = "LBNHC"

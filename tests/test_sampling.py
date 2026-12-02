@@ -1237,7 +1237,7 @@ class TestV1SamplingBatch:
             data_parallel_rank=None,
             external_req_id="req-1",
         )
-        output_processor = OutputProcessor(tokenizer=None, log_stats=False)
+        output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
         output_processor.add_request(request, prompt=None)
 
         result = output_processor.process_outputs(

@@ -81,9 +81,7 @@ def test_granite_plan_matches_mlx_lm_state_and_upstream_spec() -> None:
         assert plan.geometry.state_shapes == tuple(
             state.shape[1:] for state in reference_cache[layer_idx].cache
         )
-    spec = plan.state_cache_spec(
-        mamba_block_size=16, page_size_padded=None, mamba_cache_mode="none"
-    )
+    spec = plan.state_cache_spec(mamba_block_size=16, page_size_padded=None)
     assert spec.shapes == expected_shapes
     assert spec.dtypes == dtypes
     assert spec.mamba_type == MambaAttentionBackendEnum.MAMBA2

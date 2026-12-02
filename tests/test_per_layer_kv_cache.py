@@ -21,11 +21,14 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_configs,
     get_kv_cache_groups,
 )
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
+    KVCacheGroup,
 )
 from vllm.v1.request import Request
 
@@ -106,9 +109,9 @@ def test_uniform_olmo3_geometry_uses_window_groups(monkeypatch) -> None:
         )
         is None
     )
-    specs = runner.get_kv_cache_spec()
-    assert sum(type(spec) is SlidingWindowSpec for spec in specs.values()) == 6
-    assert sum(type(spec) is FullAttentionSpec for spec in specs.values()) == 2
+    specs = runner.get_kv_cache_layer_configs()
+    assert sum(spec.manager_cls is SlidingWindowManager for spec in specs.values()) == 6
+    assert sum(spec.manager_cls is FullAttentionManager for spec in specs.values()) == 2
     assert runner.scheduler_memory_reporting_mode() == "paged_attention_layout_budget"
     budget = runner.get_cache_block_size_bytes() * 64
     grouped = get_kv_cache_configs(
@@ -137,9 +140,9 @@ def test_uniform_olmo3_respects_disabled_hybrid_manager(monkeypatch) -> None:
     monkeypatch.setattr(
         "vllm_metal.v1.cache_policy.get_config", lambda: MetalConfig(mlx_device="gpu")
     )
-    specs = runner.get_kv_cache_spec()
+    specs = runner.get_kv_cache_layer_configs()
 
-    assert all(type(spec) is FullAttentionSpec for spec in specs.values())
+    assert all(spec.manager_cls is FullAttentionManager for spec in specs.values())
     assert runner.scheduler_memory_reporting_mode() == "paged_attention_layout_budget"
 
 
@@ -148,7 +151,7 @@ def test_uniform_olmo3_window_groups_release_old_blocks(monkeypatch) -> None:
     monkeypatch.setattr(
         "vllm_metal.v1.cache_policy.get_config", lambda: MetalConfig(mlx_device="gpu")
     )
-    specs = runner.get_kv_cache_spec()
+    specs = runner.get_kv_cache_layer_configs()
     budget = runner.get_cache_block_size_bytes() * 64
     grouped = get_kv_cache_configs(
         runner.vllm_config,
@@ -176,7 +179,7 @@ def test_uniform_olmo3_window_groups_release_old_blocks(monkeypatch) -> None:
         strict=True,
     ):
         resident = sum(not block.is_null for block in blocks)
-        if isinstance(group.kv_cache_spec, SlidingWindowSpec):
+        if group.manager_cls is SlidingWindowManager:
             assert resident <= 5  # window plus the boundary block
         else:
             assert resident == 32
@@ -185,15 +188,19 @@ def test_uniform_olmo3_window_groups_release_old_blocks(monkeypatch) -> None:
 
 
 def config_from_vllm_groups(
-    groups: list[KVCacheGroupSpec],
+    groups: list[KVCacheGroup],
     num_blocks: int,
     vllm_config: VllmConfig | None = None,
 ) -> KVCacheConfig:
     if len(groups) == 1:
-        available = groups[0].kv_cache_spec.page_size_bytes * num_blocks
+        available = groups[0].page_size_bytes * num_blocks
     else:
         group_size = max(len(group.layer_names) for group in groups)
-        available = groups[0].kv_cache_spec.page_size_bytes * num_blocks * group_size
+        available = (
+            next(iter(groups[0].kv_cache_specs.values())).page_size_bytes
+            * num_blocks
+            * group_size
+        )
     engine_config = vllm_config or vllm_config_for_kv_grouping()
     config = get_kv_cache_config_from_groups(engine_config, groups, available)
     config.kv_cache_layout = engine_config.cache_config.kv_cache_layout
@@ -203,29 +210,25 @@ def config_from_vllm_groups(
 def merged_full_attention_config() -> tuple[KVCacheConfig, tuple[str, ...]]:
     names = tuple(f"layers.{index}.self_attn" for index in range(4))
     specs = {
-        names[0]: FullAttentionSpec(
-            block_size=16,
-            num_kv_heads=16,
-            head_size=256,
-            dtype=torch.bfloat16,
+        names[0]: FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=16, num_kv_heads=16, head_size=256, dtype=torch.bfloat16
+            )
         ),
-        names[1]: FullAttentionSpec(
-            block_size=16,
-            num_kv_heads=16,
-            head_size=256,
-            dtype=torch.bfloat16,
+        names[1]: FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=16, num_kv_heads=16, head_size=256, dtype=torch.bfloat16
+            )
         ),
-        names[2]: FullAttentionSpec(
-            block_size=16,
-            num_kv_heads=4,
-            head_size=512,
-            dtype=torch.bfloat16,
+        names[2]: FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=16, num_kv_heads=4, head_size=512, dtype=torch.bfloat16
+            )
         ),
-        names[3]: FullAttentionSpec(
-            block_size=16,
-            num_kv_heads=4,
-            head_size=512,
-            dtype=torch.bfloat16,
+        names[3]: FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=16, num_kv_heads=4, head_size=512, dtype=torch.bfloat16
+            )
         ),
     }
     groups = get_kv_cache_groups(vllm_config_for_kv_grouping(), specs)
@@ -322,7 +325,7 @@ class TestCachePolicyPerLayerBytes:
         with pytest.raises(
             NotImplementedError, match="Per-layer KV shapes with hybrid models"
         ):
-            runner.get_kv_cache_spec()
+            runner.get_kv_cache_layer_configs()
 
         with pytest.raises(
             NotImplementedError, match="Per-layer KV shapes with hybrid models"
@@ -358,7 +361,7 @@ class TestCachePolicyPerLayerBytes:
             NotImplementedError,
             match="TurboQuant with per-layer KV shapes is not yet supported",
         ):
-            runner.get_kv_cache_spec()
+            runner.get_kv_cache_layer_configs()
 
 
 class TestUpstreamAttentionStorage:
@@ -386,30 +389,26 @@ class TestUpstreamAttentionStorage:
     ) -> tuple[KVCacheConfig, tuple[str, ...]]:
         names = tuple(f"layers.{index}.self_attn" for index in range(4))
         specs = {
-            names[0]: FullAttentionSpec(
-                block_size=32,
-                num_kv_heads=4,
-                head_size=512,
-                dtype=torch.bfloat16,
+            names[0]: FullAttentionManager.layer_config(
+                AttentionSpec(
+                    block_size=32, num_kv_heads=4, head_size=512, dtype=torch.bfloat16
+                )
             ),
-            names[1]: SlidingWindowSpec(
-                block_size=16,
-                num_kv_heads=16,
-                head_size=256,
-                dtype=torch.bfloat16,
+            names[1]: SlidingWindowManager.layer_config(
+                AttentionSpec(
+                    block_size=16, num_kv_heads=16, head_size=256, dtype=torch.bfloat16
+                ),
                 sliding_window=1024,
             ),
-            names[2]: FullAttentionSpec(
-                block_size=32,
-                num_kv_heads=4,
-                head_size=512,
-                dtype=torch.bfloat16,
+            names[2]: FullAttentionManager.layer_config(
+                AttentionSpec(
+                    block_size=32, num_kv_heads=4, head_size=512, dtype=torch.bfloat16
+                )
             ),
-            names[3]: SlidingWindowSpec(
-                block_size=16,
-                num_kv_heads=16,
-                head_size=256,
-                dtype=torch.bfloat16,
+            names[3]: SlidingWindowManager.layer_config(
+                AttentionSpec(
+                    block_size=16, num_kv_heads=16, head_size=256, dtype=torch.bfloat16
+                ),
                 sliding_window=1024,
             ),
         }
@@ -551,7 +550,7 @@ class TestUpstreamAttentionStorage:
         if explicit:
             assert available == runner.cache_config.kv_cache_memory_bytes
 
-        specs = runner.get_kv_cache_spec()
+        specs = runner.get_kv_cache_layer_configs()
         config = get_kv_cache_configs(
             runner.vllm_config,
             [specs],
@@ -562,8 +561,8 @@ class TestUpstreamAttentionStorage:
 
         assert runner.paged_attention_runtime is None
         assert available // dense_block_bytes == reported_dense_blocks
-        assert type(specs["layers.0.self_attn"]) is SlidingWindowSpec
-        assert type(specs["layers.5.self_attn"]) is FullAttentionSpec
+        assert specs["layers.0.self_attn"].manager_cls is SlidingWindowManager
+        assert specs["layers.5.self_attn"].manager_cls is FullAttentionManager
         assert len(config.kv_cache_groups) == 6
         assert config.num_blocks > reported_dense_blocks
         # One tensor per group; the physical slots are what the layout derives.
@@ -623,7 +622,7 @@ class TestUpstreamAttentionStorage:
         )
 
         available = planner.determine_available_memory()
-        specs = runner.get_kv_cache_spec()
+        specs = runner.get_kv_cache_layer_configs()
         config = get_kv_cache_configs(
             runner.vllm_config,
             [specs],
@@ -633,7 +632,7 @@ class TestUpstreamAttentionStorage:
         config.kv_cache_layout = runner.cache_config.kv_cache_layout
         runner.initialize_kv_cache(config)
 
-        assert all(type(spec) is FullAttentionSpec for spec in specs.values())
+        assert all(spec.manager_cls is FullAttentionManager for spec in specs.values())
         assert runner._paged_scheduler_group_indices == (0,)
         assert runner.paged_attention_runtime is not None
         assert runner.paged_attention_runtime.num_blocks() == config.num_blocks
@@ -678,7 +677,7 @@ class TestUpstreamAttentionStorage:
         )
 
         available = planner.determine_available_memory()
-        specs = runner.get_kv_cache_spec()
+        specs = runner.get_kv_cache_layer_configs()
         config = get_kv_cache_configs(
             runner.vllm_config,
             [specs],
@@ -717,14 +716,18 @@ class TestUpstreamAttentionStorage:
         cache_block_size = 64
         head_size = 512
         groups = [
-            KVCacheGroupSpec(
-                layer_names=["full"],
-                kv_cache_spec=FullAttentionSpec(
-                    block_size=cache_block_size,
-                    num_kv_heads=1,
-                    head_size=head_size,
-                    dtype=torch.bfloat16,
-                ),
+            KVCacheGroup.from_layers(
+                {
+                    name: FullAttentionManager.layer_config(
+                        AttentionSpec(
+                            block_size=cache_block_size,
+                            num_kv_heads=1,
+                            head_size=head_size,
+                            dtype=torch.bfloat16,
+                        )
+                    )
+                    for name in ["full"]
+                }
             )
         ]
         config = config_from_vllm_groups(groups, 2)
