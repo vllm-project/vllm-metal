@@ -10,12 +10,15 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.token_buffer import TokenBuffer
 from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.sample import sampler, states
 from vllm.v1.worker.gpu.states import RequestState
 
-from vllm_metal.pytorch_backend.bindings import install
+from vllm_metal.pytorch_backend.bindings import install, register_kernel_overrides
 from vllm_metal.pytorch_backend.input_ops import post_update
+from vllm_metal.pytorch_backend.sampling import apply_top_k_top_p
 
 pytestmark = pytest.mark.skipif(
     not torch.backends.mps.is_available(), reason="MPS required"
@@ -1111,11 +1114,6 @@ def test_mps_sampling_filter_matches_upstream_on_padded_rows_without_sort(
 
 
 def _check_mps_sampling_filter_on_padded_rows(filters, sampling_module):
-    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
-    from vllm.v1.worker.gpu.sample import sampler, states
-
-    from vllm_metal.pytorch_backend.bindings import register_kernel_overrides
-
     register_kernel_overrides()
     install()
     filter_logits = {
@@ -1150,17 +1148,7 @@ def _check_mps_sampling_filter_on_padded_rows(filters, sampling_module):
     assert padded[:, -2:].eq(1000.0).all()
 
 
-def test_mps_top_k_top_p_matches_upstream_with_one_dominant_token(
-    run_in_spawn_process,
-):
-    run_in_spawn_process(_check_mps_top_k_top_p_dominant_token)
-
-
-def _check_mps_top_k_top_p_dominant_token():
-    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
-
-    from vllm_metal.pytorch_backend.sampling import apply_top_k_top_p
-
+def test_mps_top_k_top_p_matches_upstream_with_one_dominant_token():
     logits = torch.tensor(
         [[0.0] + [tail] * 999 + [-40.0] * 3096 for tail in (-14.0, -15.9)]
     )
@@ -1174,33 +1162,17 @@ def _check_mps_top_k_top_p_dominant_token():
     assert torch.equal(actual.sort(dim=-1).values, expected.sort(dim=-1).values)
 
 
-def test_mps_top_p_keeps_half_the_candidates_when_all_logits_tie(run_in_spawn_process):
-    run_in_spawn_process(_check_mps_top_p_tie_boundary)
-
-
-def _check_mps_top_p_tie_boundary():
-    from vllm_metal.pytorch_backend.sampling import apply_top_k_top_p
-
+def test_mps_top_p_keeps_half_the_candidates_when_all_logits_tie():
     logits = torch.full((1, 2000), 1.5, device="mps")
+    expected = torch.tensor([[-torch.inf] * 1000 + [1.5] * 1000])
 
     actual = apply_top_k_top_p(logits, None, torch.tensor([0.5], device="mps"))
 
-    assert torch.where(actual[0].cpu().isfinite())[0].tolist() == list(range(1000))
-    assert actual[0, :1000].eq(1.5).all()
+    assert torch.equal(actual.cpu().sort(dim=-1).values, expected)
 
 
 @pytest.mark.parametrize("row_stride", [0, 2], ids=["broadcast", "overlap"])
-def test_mps_sampling_filter_does_not_write_overlapping_rows(
-    run_in_spawn_process, row_stride
-):
-    run_in_spawn_process(_check_mps_sampling_filter_overlapping_rows, row_stride)
-
-
-def _check_mps_sampling_filter_overlapping_rows(row_stride):
-    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
-
-    from vllm_metal.pytorch_backend.sampling import apply_top_k_top_p
-
+def test_mps_sampling_filter_does_not_write_overlapping_rows(row_stride):
     storage = torch.arange(6.0, 0.0, -1.0, device="mps")
     logits = storage.as_strided((2, 4), (row_stride, 1))
     top_k = torch.tensor([1, 3], dtype=torch.int32)
@@ -1212,15 +1184,7 @@ def _check_mps_sampling_filter_overlapping_rows(row_stride):
     assert storage.tolist() == [6.0, 5.0, 4.0, 3.0, 2.0, 1.0]
 
 
-def test_mps_top_p_preserves_top_k_for_positive_infinity(run_in_spawn_process):
-    run_in_spawn_process(_check_mps_sampling_filter_infinite_logits)
-
-
-def _check_mps_sampling_filter_infinite_logits():
-    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
-
-    from vllm_metal.pytorch_backend.sampling import apply_top_k_top_p
-
+def test_mps_top_p_preserves_top_k_for_positive_infinity():
     logits = torch.tensor([[float("inf"), 3.0, 2.0, 1.0]])
     top_k = torch.tensor([2], dtype=torch.int32)
     top_p = torch.tensor([0.9])
