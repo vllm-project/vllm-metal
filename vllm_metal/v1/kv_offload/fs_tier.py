@@ -248,19 +248,6 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             pinned.update(paths)
         return pinned
 
-    @staticmethod
-    def _count_unindexed_paths(paths: Iterable[str], indexed: set[str] | dict) -> int:
-        """Count distinct paths not yet in the on-disk store index."""
-        count = 0
-        seen: set[str] = set()
-        for path in paths:
-            if path in seen:
-                continue
-            seen.add(path)
-            if path not in indexed:
-                count += 1
-        return count
-
     def _evict_to(self, target_bytes: int) -> None:
         """Delete oldest block files until the store is at or under target."""
         if not self._max_store_bytes or self._store_bytes <= target_bytes:
@@ -376,14 +363,11 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         paths = {self.file_mapper.get_file_name(key): key for key in job_metadata.keys}
         self._store_job_paths[job_metadata.job_id] = paths
         if self._max_store_bytes:
-            # Reserve one block per distinct pending path across in-flight store
-            # jobs. Membership checks only; skip when the disk cap is disabled.
-            pending = (
-                path
+            reserved_blocks = sum(
+                path not in self._store_index
                 for job_paths in self._store_job_paths.values()
                 for path in job_paths
             )
-            reserved_blocks = self._count_unindexed_paths(pending, self._store_index)
             self._evict_to(self._max_store_bytes - reserved_blocks * self._block_size)
         super().submit_store(job_metadata)
 
