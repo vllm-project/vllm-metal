@@ -163,6 +163,7 @@ class GGUFModelAdapter:
                 "ssm_conv1d.weight": _SqueezedUnitAxis(),
             },
             tiled_v_heads=True,
+            # llama.cpp's Qwen3_5TextModel._SHARED_INPUT_MERGES (conversion/qwen.py).
             merged_tensors={
                 "attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight"),
                 "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight"),
@@ -440,7 +441,7 @@ class GGUFModelAdapter:
         live: Mapping[str, mx.array],
         num_hidden_layers: int,
     ) -> dict[str, GGUFMergedParts]:
-        """Precompute each merged tensor's parts off the BUILT model.
+        """Map each merged tensor's parts onto the live MLX weights.
 
         A layer gets an entry only where every part is live, as llama.cpp merges
         only the layers that own them (the Gated DeltaNet ones).
