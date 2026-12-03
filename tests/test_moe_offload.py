@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,7 +58,12 @@ def _tiny_olmoe(seed: int) -> nn.Module:
 
 
 def _save_checkpoint(
-    model: nn.Module, model_dir: Path, *, per_expert: bool, drop: str = ""
+    model: nn.Module,
+    model_dir: Path,
+    *,
+    per_expert: bool,
+    drop: str = "",
+    custom_shards: bool = False,
 ) -> None:
     weights = {}
     for name, array in tree_flatten(model.parameters()):
@@ -70,7 +76,27 @@ def _save_checkpoint(
         else:
             weights[name] = array
     model_dir.mkdir()
-    mx.save_safetensors(str(model_dir / "model.safetensors"), weights)
+    if not custom_shards:
+        mx.save_safetensors(str(model_dir / "model.safetensors"), weights)
+        return
+    # Indexed shards that mlx-lm's ``model*.safetensors`` glob misses (#1420).
+    shards: dict[str, dict[str, mx.array]] = {
+        "layers.safetensors": {},
+        "outside.safetensors": {},
+    }
+    for name, array in weights.items():
+        shard = (
+            "layers.safetensors" if ".switch_mlp." in name else "outside.safetensors"
+        )
+        shards[shard][name] = array
+    for shard, shard_weights in shards.items():
+        mx.save_safetensors(str(model_dir / shard), shard_weights)
+    weight_map = {
+        name: shard for shard, shard_weights in shards.items() for name in shard_weights
+    }
+    (model_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map})
+    )
 
 
 def _expert_bytes(model: nn.Module) -> int:
@@ -118,6 +144,17 @@ def test_offloaded_forward_matches_resident_model(checkpoint, num_tokens) -> Non
     switch = twin.model.layers[0].mlp.switch_mlp
     assert isinstance(switch, OffloadedSwitchLayer)
     assert tree_flatten(switch.parameters()) == []
+
+
+def test_indexed_custom_shard_names_are_read(tmp_path) -> None:
+    """Shards named only by the index load without mlx-lm's compat view (#1420)."""
+    reference = _tiny_olmoe(seed=1)
+    model_dir = tmp_path / "custom_shards"
+    _save_checkpoint(reference, model_dir, per_expert=False, custom_shards=True)
+    twin, _ = _offloaded_twin(reference, model_dir, _expert_bytes(reference))
+    tokens = mx.random.randint(0, 128, (1, 4))
+
+    assert mx.array_equal(reference(tokens), twin(tokens))
 
 
 class _LetterStack(OffloadedExpertStack):

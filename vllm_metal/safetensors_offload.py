@@ -108,10 +108,18 @@ def find_expert_stacks(
     }
 
 
+def _shard_paths(model_dir: Path) -> list[Path]:
+    index_path = model_dir / "model.safetensors.index.json"
+    if not index_path.is_file():
+        return sorted(model_dir.glob("model*.safetensors"))
+    with index_path.open() as handle:
+        weight_map = json.load(handle)["weight_map"]
+    return [model_dir / name for name in sorted(set(weight_map.values()))]
+
+
 def _index_checkpoint(model_dir: Path) -> dict[str, TensorLocation]:
     index: dict[str, TensorLocation] = {}
-    # The shards mlx-lm loads.
-    for path in sorted(model_dir.glob("model*.safetensors")):
+    for path in _shard_paths(model_dir):
         with path.open("rb") as handle:
             (header_len,) = struct.unpack("<Q", handle.read(8))
             header = json.loads(handle.read(header_len))
