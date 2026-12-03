@@ -331,8 +331,8 @@ def test_forced_batched_kernels_with_ragged_tails(q, kv, head, block, dtype):
 
 @pytest.mark.parametrize("q,kv,head,block", GQA_GEOMETRIES)
 def test_automatic_batch_route_matches_reference(q, kv, head, block):
-    # 40 cores, two rows: 21 / 28 / 42 full partitions per row for Q32/24/16.
-    per_row = {32: 21, 24: 28, 16: 42}[q]
+    # 40 cores, two rows: 11 / 17 / 21 / 24 / 28 / 42 full partitions per row.
+    per_row = {64: 11, 40: 17, 32: 21, 28: 24, 24: 28, 16: 42}[q]
     full_tokens = GQA_PARTITION_SIZE * per_row
     lengths = [full_tokens + 1, full_tokens + 3]
     out, ref = _run_primitive(
