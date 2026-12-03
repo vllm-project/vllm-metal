@@ -1607,6 +1607,33 @@ def test_add_adapter_rejects_embedding_lora_for_a_different_vocab() -> None:
     assert manager.list_adapters() == set()
 
 
+def test_manager_allocates_slots_before_the_first_activation() -> None:
+    """KV cache sizing reads the memory in use after LoRA setup, so the first
+    activation, even of a linear-only adapter, must not allocate the slots."""
+    vocab = 1 << 18
+    model = _EmbeddingModel(vocab=vocab)
+    mx.eval(model.parameters())
+    manager = _embedding_manager(model)
+    mx.synchronize()
+    after_setup = mx.get_active_memory()
+    fc = peft_loader_mod.LoRALayerWeightsMLX(
+        module_name="model.fc",
+        rank=_RANK,
+        lora_a=mx.ones((_RANK, _HIDDEN)),
+        lora_b=mx.ones((_HIDDEN, _RANK)),
+        scaling=1.0,
+    )
+    adapter = peft_loader_mod.LoadedLoRA(
+        lora_id=1, rank=_RANK, weights={"model.fc": fc}
+    )
+    manager.add_adapter(adapter)
+    manager.activate_adapter(1)
+    mx.synchronize()
+
+    embedding_slot_bytes = (manager.lora_slots + 1) * _RANK * vocab * 4
+    assert mx.get_active_memory() - after_setup < embedding_slot_bytes // 4
+
+
 def test_embedding_lora_applies_through_embed_tokens_resolved_before_setup() -> None:
     """Multimodal adapters resolve ``embed_tokens`` at load, before LoRA setup
     wraps it, and embed image prefill tokens through that callable."""
