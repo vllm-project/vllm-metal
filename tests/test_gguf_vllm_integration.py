@@ -1037,6 +1037,9 @@ def test_remote_tag_selects_embedded_mtp_model_over_draft_sibling(
         "IQ3_XS",
         "IQ3_XXS",
         "IQ2_M",
+        "IQ2_S",
+        "IQ2_XS",
+        "IQ2_XXS",
     ],
 )
 def test_remote_tag_resolves_its_own_file(tmp_path, monkeypatch, tag) -> None:
@@ -1055,6 +1058,9 @@ def test_remote_tag_resolves_its_own_file(tmp_path, monkeypatch, tag) -> None:
         "model-IQ3_XS.gguf",
         "model-IQ3_XXS.gguf",
         "model-IQ2_M.gguf",
+        "model-IQ2_S.gguf",
+        "model-IQ2_XS.gguf",
+        "model-IQ2_XXS.gguf",
     ]
     monkeypatch.setattr(
         gguf_source,
