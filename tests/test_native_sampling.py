@@ -8,6 +8,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 from tests.stub_runner import make_stub_runner
+from vllm_metal.metal import get_ops
 from vllm_metal.v1.sampling_batch import SamplingBatch, native_sampling_key
 
 VOCAB_SIZE = 512
@@ -244,6 +245,82 @@ class TestTopKTopPMaskParity:
             i for i, v in enumerate(masked_ref.tolist()[0]) if v != float("-inf")
         }
         assert kept == kept_ref == {0, 1, 2, 3}
+
+    def test_log_space_min_p_matches_softmax_threshold_on_mixed_rows(self) -> None:
+        """Log-space min_p keeps the exact same candidates as probability thresholding."""
+        logits = mx.random.normal((4, VOCAB_SIZE), key=mx.random.key(31)) * 2.0
+        min_p = [0.0, 0.05, 0.5, 1.0]
+
+        masked = SamplingBatch._apply_min_p_mask(logits, min_p)
+        probs = mx.softmax(logits, axis=-1)
+        expected = mx.where(
+            probs
+            >= mx.array(min_p, dtype=mx.float32)[:, None]
+            * probs.max(axis=-1, keepdims=True),
+            logits,
+            -mx.inf,
+        )
+        mx.eval(masked, expected)
+
+        assert mx.array_equal(masked, expected).item()
+        assert mx.array_equal(masked[0], logits[0]).item()
+
+    @pytest.mark.parametrize(
+        ("logits", "min_p", "expected"),
+        [
+            pytest.param(
+                [0.0, -120.0, -200.0], 0.0, [0.0, -120.0, -200.0], id="disabled"
+            ),
+            pytest.param(
+                [0.0, -120.0, -200.0], 1e-50, [0.0, -120.0, -200.0], id="fp32-underflow"
+            ),
+            pytest.param([0.0, 0.0, -1.0], 1.0, [0.0, 0.0, -mx.inf], id="maximum-ties"),
+            pytest.param([-mx.inf, -mx.inf], 0.5, [-mx.inf, -mx.inf], id="all-masked"),
+        ],
+    )
+    def test_min_p_preserves_disabled_rows_and_boundary_candidates(
+        self, logits, min_p, expected
+    ) -> None:
+        actual = SamplingBatch._apply_min_p_mask(mx.array([logits]), [min_p])
+
+        assert actual.tolist() == [expected]
+
+    def test_min_p_only_batch_skips_argsort_and_matches_sorted_draws(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """min_p-only batches mask directly in log space without sorting vocab."""
+        logits = mx.random.normal((4, VOCAB_SIZE), key=mx.random.key(37)) * 2.0
+        params = [
+            _random_params(temperature=0.0, top_k=0, top_p=1.0, min_p=0.0),
+            _random_params(temperature=0.8, top_k=0, top_p=1.0, min_p=0.05),
+            _random_params(temperature=1.2, top_k=0, top_p=1.0, min_p=0.3),
+            _random_params(temperature=1.0, top_k=0, top_p=1.0, min_p=0.0),
+        ]
+        key = mx.random.key(99)
+
+        scales = mx.array([1.0, 0.8, 1.2, 1.0], dtype=mx.float32)
+        sorted_desc, sorted_idx = SamplingBatch._sorted_candidate_logits(
+            logits / scales[:, None],
+            [0, 0, 0, 0],
+            [1.0, 1.0, 1.0, 1.0],
+            [0.0, 0.05, 0.3, 0.0],
+        )
+        expected = get_ops().gumbel_sample(
+            sorted_desc,
+            mx.repeat(key.view(mx.int64), 4),
+            mx.arange(4, dtype=mx.int64),
+            mx.array([0.0, 1.0, 1.0, 1.0], dtype=mx.float32),
+            sorted_idx,
+        )
+
+        def fail_argsort(*_args, **_kwargs):
+            raise AssertionError("min_p-only batch must not call mx.argsort")
+
+        monkeypatch.setattr(mx, "argsort", fail_argsort)
+        actual = SamplingBatch._native_random_tokens(logits, params, key)
+        mx.eval(actual, expected)
+
+        assert actual.tolist() == expected.tolist()
 
 
 class TestMlxRandomTokens:

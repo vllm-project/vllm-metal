@@ -331,6 +331,29 @@ class SamplingBatch:
         )
 
     @staticmethod
+    def _apply_min_p_mask(
+        scaled_logits: mx.array,
+        min_p: Sequence[float],
+        *,
+        row_max: mx.array | None = None,
+    ) -> mx.array:
+        """Mask logits below ``max(row) + log(min_p)`` in log space.
+
+        Matches vLLM's ``min_p`` kernel without sorting or computing softmax.
+        Rows with ``min_p <= 0`` stay untouched.
+        """
+        max_logits = (
+            row_max
+            if row_max is not None
+            else mx.max(scaled_logits, axis=-1, keepdims=True)
+        )
+        min_p_values = mx.array(min_p, dtype=mx.float32)[:, None]
+        threshold = max_logits + mx.log(min_p_values)
+        return mx.where(
+            (min_p_values > 0) & (scaled_logits < threshold), -mx.inf, scaled_logits
+        )
+
+    @staticmethod
     def _sorted_candidate_logits(
         scaled_logits: mx.array,
         top_k: Sequence[int],
@@ -362,10 +385,9 @@ class SamplingBatch:
             kth_value = mx.take_along_axis(sorted_desc, kth_pos, axis=-1)
             sorted_desc = mx.where(sorted_desc < kth_value, -mx.inf, sorted_desc)
         if any(p > 0.0 for p in min_p):
-            min_p_col = mx.array(min_p, dtype=mx.float32)[:, None]
-            sorted_probs = mx.softmax(sorted_desc, axis=-1)
-            keep = sorted_probs >= min_p_col * sorted_probs[..., :1]
-            sorted_desc = mx.where(keep, sorted_desc, -mx.inf)
+            sorted_desc = SamplingBatch._apply_min_p_mask(
+                sorted_desc, min_p, row_max=sorted_desc[..., :1]
+            )
         if any(p < 1.0 for p in top_p):
             top_p_col = mx.array(top_p, dtype=mx.float32)[:, None]
             sorted_probs = mx.softmax(sorted_desc, axis=-1)
@@ -425,17 +447,23 @@ class SamplingBatch:
         )
         values = logits_2d.astype(mx.float32)
         token_ids = None
-        if any(
-            0 < k < logits_2d.shape[1] or p != 1.0 or m != 0.0
-            for k, p, m in zip(top_k, top_p, min_p, strict=True)
-        ):
+        needs_min_p = any(m > 0.0 for m in min_p)
+        needs_sort = any(
+            0 < k < logits_2d.shape[1] or p != 1.0
+            for k, p in zip(top_k, top_p, strict=True)
+        )
+        if needs_min_p or needs_sort:
             # Filters consume scaled logits. Preserve zero for the final greedy draw.
             scales = mx.array(
                 [t if t != 0 else 1.0 for t in temperatures], dtype=mx.float32
             )
-            values, token_ids = cls._sorted_candidate_logits(
-                values / scales[:, None], top_k, top_p, min_p
-            )
+            scaled = values / scales[:, None]
+            if needs_sort:
+                values, token_ids = cls._sorted_candidate_logits(
+                    scaled, top_k, top_p, min_p
+                )
+            else:
+                values = cls._apply_min_p_mask(scaled, min_p)
             temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
         return get_ops().gumbel_sample(
             values,
