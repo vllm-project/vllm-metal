@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -62,7 +63,7 @@ GGUFQuantTensor = GGUFMLXQuantizedTensor | GGUFRawBlockTensor
 
 @dataclass(frozen=True)
 class _FileTensor:
-    """One GGUF tensor, or one part of a merged one, as the reader lays it out."""
+    """One part of a merged GGUF tensor, laid out like the reader's tensors."""
 
     name: str
     tensor_type: gguf.GGMLQuantizationType
@@ -283,32 +284,24 @@ class GGUFModelLoader:
         return array
 
     @classmethod
-    def _unmerge_tensors(
-        cls, reader: Any, adapter: GGUFModelAdapter
-    ) -> list[_FileTensor]:
-        """Return the file's tensors with each merged tensor replaced by its parts.
+    def _unmerge_tensors(cls, reader: Any, adapter: GGUFModelAdapter) -> Iterator[Any]:
+        """Yield the file's tensors with each merged tensor replaced by its parts.
 
         llama.cpp stacks the parts' rows and no GGML block crosses a row, so each
         part is a row slice of the memory map, exact in any qtype.
         """
         names = {tensor.name for tensor in reader.tensors}
-        tensors: list[_FileTensor] = []
         for tensor in reader.tensors:
             merged_parts = adapter.merged_parts(tensor.name)
             if merged_parts is None:
-                tensors.append(
-                    _FileTensor(
-                        tensor.name, tensor.tensor_type, tensor.shape, tensor.data
-                    )
-                )
+                yield tensor
                 continue
             cls._validate_merged_tensor(tensor, merged_parts, names)
             for name, rows in merged_parts.row_slices():
                 data = tensor.data[rows]
                 shape = tensor.shape.copy()
                 shape[-1] = data.shape[0]
-                tensors.append(_FileTensor(name, tensor.tensor_type, shape, data))
-        return tensors
+                yield _FileTensor(name, tensor.tensor_type, shape, data)
 
     @classmethod
     def _validate_merged_tensor(
@@ -333,7 +326,7 @@ class GGUFModelLoader:
 
     def _partition(
         self,
-        tensors: list[_FileTensor],
+        tensors: Iterable[Any],
         model: nn.Module,
         tied: bool,
         adapter: GGUFModelAdapter,
