@@ -131,7 +131,8 @@ class MLXLoRAModelManager:
         # The slot buffers start as lazy zeros. Allocate them now, while the
         # model loads, so that KV cache sizing counts them as model memory;
         # otherwise the first activation allocates them out of the KV budget.
-        mx.eval([s for w in wrapped for s in (w.lora_a_stacked, w.lora_b_stacked)])
+        self._materialize_slots()
+        mx.synchronize()
         logger.info(
             "MLXLoRAModelManager wrapped %d modules (%d plain, %d quantized, "
             "%d embedding, %d in the multimodal encoder).",

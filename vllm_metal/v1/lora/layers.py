@@ -230,11 +230,9 @@ class MLXEmbeddingWithLoRA(_LoRASlots):
     PEFT's ``lora_embedding_A`` is ``(rank, vocab)`` and ``lora_embedding_B``
     is ``(hidden, rank)``: the slot layout with ``in = vocab``.
 
-    Inspect the embedding through ``base_layer``. For ``nn.QuantizedEmbedding``
-    its ``weight`` is the packed array, and the scales, biases and logical
-    ``num_embeddings``/``dims`` live there too. The wrapper forwards only what
-    mlx_lm and mlx-vlm text models read from ``embed_tokens``: ``as_linear``
-    for tied heads and ``weight`` for heads that multiply by it directly.
+    Inspect the embedding through ``base_layer``: for ``nn.QuantizedEmbedding``,
+    ``weight`` is packed and the scales and logical dims live there. Only the
+    ``as_linear`` and ``weight`` that mlx_lm/mlx-vlm heads read are forwarded.
     """
 
     _lora_name = "Embedding LoRA"

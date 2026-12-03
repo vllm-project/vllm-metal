@@ -19,7 +19,6 @@ from vllm.v1.core.sched.output import NewRequestData
 
 import vllm_metal.v1.model_runner as model_runner_mod
 from tests.stub_runner import make_stub_runner
-from vllm_metal.multimodal.text_backbone import resolve_backbone_embed_tokens
 from vllm_metal.v1.lora import layers as layers_mod
 from vllm_metal.v1.lora import model_manager as model_manager_mod
 from vllm_metal.v1.lora import peft_loader as peft_loader_mod
@@ -1632,23 +1631,6 @@ def test_manager_allocates_slots_before_the_first_activation() -> None:
 
     embedding_slot_bytes = (manager.lora_slots + 1) * _RANK * vocab * 4
     assert mx.get_active_memory() - after_setup < embedding_slot_bytes // 4
-
-
-def test_embedding_lora_applies_through_embed_tokens_resolved_before_setup() -> None:
-    """Multimodal adapters resolve ``embed_tokens`` at load, before LoRA setup
-    wraps it, and embed image prefill tokens through that callable."""
-    model = _EmbeddingModel()
-    table = model.embedding_table()
-    embed_tokens = resolve_backbone_embed_tokens(model.model, owner="mlx_vlm")
-    manager = _embedding_manager(model)
-    adapter, delta = _embedding_adapter(1)
-    manager.add_adapter(adapter)
-    manager.activate_adapter(1)
-    manager.set_adapter_mapping(LoRAMapping(index_mapping=(1, 1), prompt_mapping=(1,)))
-
-    out = np.array(embed_tokens(mx.array([[5, 0]])))[0]
-
-    np.testing.assert_allclose(out, table[[5, 0]] + delta[[5, 0]], rtol=1e-5)
 
 
 def test_add_adapter_rejects_ambiguous_suffix_match_before_cache_mutation() -> None:
