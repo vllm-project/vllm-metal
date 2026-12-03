@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +22,7 @@ import pytest
 from huggingface_hub import constants as hf_constants
 from mlx.utils import tree_flatten
 from mlx_lm import utils as mlx_lm_utils
+from mlx_lm.models import gemma4_text
 
 import vllm_metal.gguf.loader as gguf_loader
 from tests.gguf_kquant_fixtures import (
@@ -597,7 +598,8 @@ def test_resolve_arch_rejects_unsupported_gguf_archs(gguf_arch, config_model_typ
 
     assert str(unsupported.value) == (
         f"Architecture {gguf_arch!r} is not supported; the GGUF loader supports "
-        "['gemma3', 'llama', 'qwen2', 'qwen3', 'qwen35', 'qwen35moe', 'qwen3moe']."
+        "['gemma3', 'gemma4', 'llama', 'qwen2', 'qwen3', 'qwen35', 'qwen35moe', "
+        "'qwen3moe']."
     )
 
 
@@ -1962,7 +1964,7 @@ _GEMMA3_TEXT_CONFIG = {
 }
 
 # GGUF tensor (after ``blk.N.``) -> mlx-lm parameter (after ``layers.N.``).
-_GEMMA3_LAYER_TENSORS = {
+_GEMMA_LAYER_TENSORS = {
     "attn_norm.weight": "input_layernorm.weight",
     "attn_q.weight": "self_attn.q_proj.weight",
     "attn_k.weight": "self_attn.k_proj.weight",
@@ -1976,26 +1978,31 @@ _GEMMA3_LAYER_TENSORS = {
     "ffn_up.weight": "mlp.up_proj.weight",
     "ffn_down.weight": "mlp.down_proj.weight",
     "post_ffw_norm.weight": "post_feedforward_layernorm.weight",
+    "inp_gate.weight": "per_layer_input_gate.weight",
+    "proj.weight": "per_layer_projection.weight",
+    "post_norm.weight": "post_per_layer_input_norm.weight",
+    "layer_output_scale.weight": "layer_scalar",
 }
 # Gemma 3 ties its head, so llama.cpp writes no output.weight.
-_GEMMA3_GLOBAL_TENSORS = {
+_GEMMA_GLOBAL_TENSORS = {
     "token_embd.weight": "model.embed_tokens.weight",
     "output_norm.weight": "model.norm.weight",
+    "per_layer_token_embd.weight": "model.embed_tokens_per_layer.weight",
+    "per_layer_model_proj.weight": "model.per_layer_model_projection.weight",
+    "per_layer_proj_norm.weight": "model.per_layer_projection_norm.weight",
 }
-_GEMMA3_LIVE_TO_GGUF_LAYER = {
-    live: kind for kind, live in _GEMMA3_LAYER_TENSORS.items()
-}
-_GEMMA3_LIVE_TO_GGUF_GLOBAL = {
-    live: name for name, live in _GEMMA3_GLOBAL_TENSORS.items()
+_GEMMA_LIVE_TO_GGUF_LAYER = {live: kind for kind, live in _GEMMA_LAYER_TENSORS.items()}
+_GEMMA_LIVE_TO_GGUF_GLOBAL = {
+    live: name for name, live in _GEMMA_GLOBAL_TENSORS.items()
 }
 
 
-def _gemma3_gguf_name(param_path: str) -> str:
+def _gemma_gguf_name(param_path: str) -> str:
     """Live mlx-lm parameter path -> the GGUF tensor llama.cpp writes for it."""
     if not param_path.startswith("model.layers."):
-        return _GEMMA3_LIVE_TO_GGUF_GLOBAL[param_path]
+        return _GEMMA_LIVE_TO_GGUF_GLOBAL[param_path]
     _, _, layer, leaf = param_path.split(".", 3)
-    return f"blk.{layer}.{_GEMMA3_LIVE_TO_GGUF_LAYER[leaf]}"
+    return f"blk.{layer}.{_GEMMA_LIVE_TO_GGUF_LAYER[leaf]}"
 
 
 def _build_gemma3_fixture(
@@ -2017,7 +2024,7 @@ def _build_gemma3_fixture(
             value = 0.1 * value  # Gemma norms scale by 1 + weight
         elif len(shape) > 1 and "embed_tokens" not in path:
             value = value / np.sqrt(shape[1])
-        hf[_gemma3_gguf_name(path)] = value.astype(np.float32)
+        hf[_gemma_gguf_name(path)] = value.astype(np.float32)
     values = {
         name: value + 1 if name.endswith("norm.weight") else value
         for name, value in hf.items()
@@ -2036,7 +2043,7 @@ def _gemma3_source_model(cfg_dir: str, hf: dict[str, np.ndarray]) -> nn.Module:
     model, _ = mlx_lm_utils.load_model(Path(cfg_dir), lazy=True, strict=False)
     params = [path for path, _ in tree_flatten(model.parameters())]
     model.load_weights(
-        [(path, mx.array(hf[_gemma3_gguf_name(path)])) for path in params]
+        [(path, mx.array(hf[_gemma_gguf_name(path)])) for path in params]
     )
     model.eval()
     return model
@@ -2101,7 +2108,7 @@ def test_gemma3_quantized_file_loads_source_norms(tmp_path):
     assert len(norms) == 1 + 6 * _GEMMA3_TEXT_CONFIG["num_hidden_layers"]
     for path, value in norms:
         np.testing.assert_allclose(
-            np.array(value), hf[_gemma3_gguf_name(path)], rtol=0, atol=1e-6
+            np.array(value), hf[_gemma_gguf_name(path)], rtol=0, atol=1e-6
         )
 
 
@@ -2147,3 +2154,109 @@ def test_truncated_header_raises_gguf_load_error(tmp_path, cut):
 
     with pytest.raises(GGUFLoadError, match="Could not read GGUF file"):
         GGUFModelLoader(truncated, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+
+_GEMMA4_KV_WEIGHTS = ("attn_k.weight", "attn_v.weight", "attn_k_norm.weight")
+
+
+@pytest.fixture
+def gemma4_args() -> gemma4_text.ModelArgs:
+    return gemma4_text.ModelArgs(
+        hidden_size=64,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        head_dim=64,
+        global_head_dim=128,
+        vocab_size=256,
+        vocab_size_per_layer_input=256,
+        hidden_size_per_layer_input=16,
+        num_kv_shared_layers=2,
+        sliding_window_pattern=2,
+        sliding_window=4,
+    )
+
+
+def test_gemma4_adapter_preserves_owning_kv_and_skips_shared_weights(gemma4_args):
+    for model_type in ("gemma4", "gemma4_text", "gemma4_unified"):
+        assert (
+            GGUFModelAdapter.resolve_arch(
+                gguf_arch="gemma4",
+                config_model_type=model_type,
+            )
+            == "gemma4"
+        )
+
+    mapping_options = {
+        "gguf": gguf,
+        "arch": "gemma4",
+        "num_hidden_layers": gemma4_args.num_hidden_layers,
+        "nextn_predict_layers": 0,
+    }
+    adapter = GGUFModelAdapter.from_model(
+        gemma4_text.Model(gemma4_args), **mapping_options
+    )
+    for tensor in _GEMMA4_KV_WEIGHTS:
+        assert (
+            adapter.translate(f"blk.0.{tensor}")
+            == f"model.layers.0.{_GEMMA_LAYER_TENSORS[tensor]}"
+        )
+        assert adapter.translate(f"blk.3.{tensor}") is None
+
+    # A full K=V layer owns KV. An unexpected V tensor stays an error.
+    k_eq_v = replace(gemma4_args, attention_k_eq_v=True, num_kv_shared_layers=0)
+    adapter = GGUFModelAdapter.from_model(gemma4_text.Model(k_eq_v), **mapping_options)
+    assert (
+        adapter.translate("blk.1.attn_k.weight")
+        == "model.layers.1.self_attn.k_proj.weight"
+    )
+    with pytest.raises(
+        GGUFLoadError, match=r"Unmapped GGUF tensor 'blk\.1\.attn_v\.weight'"
+    ):
+        adapter.translate("blk.1.attn_v.weight")
+
+    for tensor in ("blk.0.ffn_gate_inp.weight", "blk.0.ffn_down_exps.weight"):
+        assert GGUFModelAdapter.is_out_of_scope_tensor(tensor, "gemma4")
+
+
+def test_gemma4_loader_round_trip_with_dead_kv_shared_tensors(tmp_path, gemma4_args):
+    config = asdict(gemma4_args)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    source = gemma4_text.Model(gemma4_args)
+    rng = np.random.default_rng(0)
+    source_weights = []
+    gguf_weights = {}
+    for path, param in tree_flatten(source.parameters()):
+        value = rng.standard_normal(param.shape, dtype=np.float32) * 0.25
+        if path.endswith("norm.weight"):
+            value += 1
+        source_weights.append((path, mx.array(value)))
+        gguf_weights[_gemma_gguf_name(path)] = value
+    source.load_weights(source_weights)
+
+    gguf_path = tmp_path / "gemma4.gguf"
+    _write_gguf(
+        gguf_path,
+        "gemma4",
+        {name: ("f", weight.shape) for name, weight in gguf_weights.items()},
+        values=gguf_weights,
+        inject={
+            "rope_freqs.weight": ("f", (gemma4_args.global_head_dim // 2,)),
+            **{
+                f"blk.2.{name}": ("f", gguf_weights[f"blk.0.{name}"].shape)
+                for name in _GEMMA4_KV_WEIGHTS
+            },
+        },
+    )
+
+    tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+    expected = np.array(source(tokens))
+    loaded = GGUFModelLoader(
+        gguf_path, config_dir=tmp_path, target_dtype=mx.float32
+    ).load()
+    np.testing.assert_allclose(
+        np.array(loaded(tokens)),
+        expected,
+        rtol=0,
+        atol=float(np.abs(expected).max()) * 1e-6,
+    )

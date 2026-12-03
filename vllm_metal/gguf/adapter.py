@@ -113,6 +113,8 @@ class GGUFArchSpec:
     appended_mtp_blocks: bool = False
     # token_embd cut to the tokenizer's tokens, so config vocab_size can exceed it.
     trimmed_vocab: bool = False
+    # Config flag marking an MoE variant that shares this arch and model_type.
+    moe_config_flag: str | None = None
 
 
 class GGUFModelAdapter:
@@ -167,6 +169,12 @@ class GGUFModelAdapter:
             },
             tiled_v_heads=True,
             appended_mtp_blocks=True,
+        ),
+        # llama.cpp adds ".weight" when naming mlx-lm's layer_scalar.
+        "gemma4": GGUFArchSpec(
+            config_model_types=frozenset({"gemma4_text", "gemma4_unified"}),
+            param_aliases={"layer_scalar": "layer_scalar.weight"},
+            moe_config_flag="enable_moe_block",
         ),
         "qwen3moe": GGUFArchSpec(
             config_model_types=frozenset({"qwen3_moe"}),
@@ -267,13 +275,25 @@ class GGUFModelAdapter:
         return arch
 
     @classmethod
-    def validate_config_model_type(cls, config_model_type: str) -> None:
-        """Reject a config family that :meth:`resolve_arch` rejects for every .gguf."""
+    def validate_config(cls, config: Mapping[str, Any]) -> None:
+        """Reject a config the loader rejects for every .gguf, before a download."""
+        config_model_type = str(config.get("model_type", ""))
         config_arch = cls._config_model_type_to_gguf_arch(config_model_type)
         if config_arch not in cls.SUPPORTED_ARCHS:
             raise GGUFLoadError(
                 f"Config model_type {config_model_type!r} is not supported; the "
                 f"GGUF loader supports {sorted(cls.SUPPORTED_ARCHS)}."
+            )
+        # The MoE files of a dense arch fail preflight on their expert tensors.
+        flag = cls._ARCH_SPECS[config_arch].moe_config_flag
+        text_config = config.get("text_config")
+        if flag is not None and (
+            config.get(flag)
+            or (isinstance(text_config, Mapping) and text_config.get(flag))
+        ):
+            raise GGUFLoadError(
+                f"Config {flag}=true marks an MoE {config_arch!r} checkpoint; the "
+                f"GGUF loader supports {config_arch!r} dense checkpoints only."
             )
 
     @classmethod
@@ -374,6 +394,18 @@ class GGUFModelAdapter:
                 gguf, arch_enum, num_hidden_layers, nextn_predict_layers
             ):
                 translation_map[name] = None
+        if arch == "gemma4":
+            # Some exports retain unused weights on layers that reuse earlier KV.
+            first_shared_layer = num_hidden_layers - model.args.num_kv_shared_layers
+            kv_tensors = (
+                gguf.MODEL_TENSOR.ATTN_K,
+                gguf.MODEL_TENSOR.ATTN_V,
+                gguf.MODEL_TENSOR.ATTN_K_NORM,
+            )
+            for bid in range(first_shared_layer, num_hidden_layers):
+                for kind in kv_tensors:
+                    name = gguf.TENSOR_NAMES[kind].format(bid=bid)
+                    translation_map.setdefault(f"{name}.weight", None)
         v_head_rows, v_head_columns = (
             cls._build_v_head_index(model) if spec.tiled_v_heads else ({}, {})
         )
