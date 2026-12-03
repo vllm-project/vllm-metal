@@ -1165,10 +1165,10 @@ class MetalPlatform(Platform):
     def _check_moe_expert_offload_config(
         cls, vllm_config: "VllmConfig", backend: str
     ) -> None:
-        """Expert offloading streams weights into mlx-lm's SwitchGLU layers of
-        one in-process generation model. Features that reshape those layers or
-        split the model are not covered, and the PyTorch MPS runner loads no
-        mlx-lm model.
+        """Expert offloading streams weights into mlx-lm's SwitchGLU and
+        SwitchMLP layers of one in-process generation model. Features that
+        reshape those layers or split the model are not covered, and the
+        PyTorch MPS runner loads no mlx-lm model.
         """
         if backend != "mlx":
             raise NotImplementedError(

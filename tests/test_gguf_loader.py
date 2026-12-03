@@ -39,6 +39,7 @@ from vllm_metal.gguf.raw_block import (
 )
 from vllm_metal.gguf.source import GGUFLoadSource
 from vllm_metal.gguf.wrappers import GGUFLinear
+from vllm_metal.moe_offload import OffloadedSwitchLayer
 
 QT = gguf.GGMLQuantizationType
 
@@ -725,13 +726,25 @@ def _qwen3moe_reference(gguf_path: str, cfg_dir: str) -> nn.Module:
         pytest.param(QT.Q8_0, QT.Q8_0, id="q8_0"),
         pytest.param(QT.Q4_K, QT.Q6_K, id="q4_k_m"),
         pytest.param(QT.Q2_K, QT.Q3_K, id="q2_k"),
+        pytest.param(QT.F16, QT.BF16, id="plain"),
     ],
 )
 # Raw experts use gather at 2 tokens (and 16 under =1), and dense at 40 (sorted).
 @pytest.mark.parametrize("fast_flag", ["0", "1"])
 @pytest.mark.parametrize("num_tokens", [2, 16, 40])
+# A 1-byte expert cache evicts on every call, so each one reads from the file.
+@pytest.mark.parametrize(
+    "expert_cache_bytes",
+    [pytest.param(0, id="resident"), pytest.param(1, id="offloaded")],
+)
 def test_qwen3moe_blocks_match_dequantized_source_model(
-    tmp_path, monkeypatch, fast_flag, expert_type, down_type, num_tokens
+    tmp_path,
+    monkeypatch,
+    fast_flag,
+    expert_type,
+    down_type,
+    num_tokens,
+    expert_cache_bytes,
 ):
     # Feed each MoE block the same input so routing is identical; whole-model
     # logits would compound the quantized attention's fp32 differences into
@@ -742,11 +755,20 @@ def test_qwen3moe_blocks_match_dequantized_source_model(
     )
     reference = _qwen3moe_reference(gguf_path, cfg_dir)
     model = GGUFModelLoader(
-        gguf_path, config_dir=cfg_dir, target_dtype=mx.float32
+        gguf_path,
+        config_dir=cfg_dir,
+        target_dtype=mx.float32,
+        expert_cache_bytes=expert_cache_bytes,
     ).load()
     x = mx.random.normal((1, num_tokens, _qwen3moe_config()["hidden_size"]))
 
-    assert _gguf_module_histogram(model).get("GGUFSwitchLinear") == 2 * 3
+    # Offloaded experts build their projections per call.
+    resident_quantized = expert_type != QT.F16 and not expert_cache_bytes
+    assert _gguf_module_histogram(model).get("GGUFSwitchLinear", 0) == (
+        2 * 3 if resident_quantized else 0
+    )
+    switch = model.model.layers[0].mlp.switch_mlp
+    assert isinstance(switch, OffloadedSwitchLayer) == bool(expert_cache_bytes)
     for layer, ref_layer in zip(
         model.model.layers, reference.model.layers, strict=True
     ):
@@ -757,6 +779,47 @@ def test_qwen3moe_blocks_match_dequantized_source_model(
             np.array(out), np.array(expected), rtol=0, atol=ref_max * 4e-5
         )
     _assert_forward_vocab_shape(model)
+
+
+def test_offload_reserve_counts_repacked_experts(tmp_path):
+    # Affine experts are repacked when read and outgrow their file bytes; the KV
+    # reserve must cover a layer of them as the resident model holds them.
+    gguf_path, cfg_dir = _build_qwen3moe_fixture(
+        tmp_path, expert_type=QT.Q4_K, down_type=QT.Q4_K
+    )
+    resident = GGUFModelLoader(
+        gguf_path, config_dir=cfg_dir, target_dtype=mx.float32
+    ).load()
+    switch = resident.model.layers[0].mlp.switch_mlp
+    layer_bytes = sum(
+        value.nbytes
+        for projection in ("gate_proj", "up_proj", "down_proj")
+        for value in vars(switch[projection].tensor).values()
+        if isinstance(value, mx.array)
+    )
+    cache_bytes = 1 << 20
+    loader = GGUFModelLoader(
+        gguf_path,
+        config_dir=cfg_dir,
+        target_dtype=mx.float32,
+        expert_cache_bytes=cache_bytes,
+    )
+    loader.load()
+
+    assert loader.expert_store is not None
+    assert loader.expert_store.reserved_bytes == cache_bytes + layer_bytes
+
+
+def test_expert_offloading_rejects_a_dense_gguf(tmp_path):
+    gguf_path, cfg_dir = _build_dense_fixture(tmp_path, "qwen3", has_qk_norm=True)
+
+    with pytest.raises(ValueError, match="SwitchGLU"):
+        GGUFModelLoader(
+            gguf_path,
+            config_dir=cfg_dir,
+            target_dtype=mx.float32,
+            expert_cache_bytes=1 << 20,
+        ).load()
 
 
 def test_qwen3moe_rejects_expert_shape_mismatch(tmp_path):
