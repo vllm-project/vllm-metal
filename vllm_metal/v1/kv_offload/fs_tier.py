@@ -382,10 +382,13 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     def submit_store(self, job_metadata: TransferJob) -> None:
         paths = {self.file_mapper.get_file_name(key): key for key in job_metadata.keys}
         self._store_job_paths[job_metadata.job_id] = paths
-        # Make room first so the store never crosses the cap. Deduped files
-        # over-reserve by their size for one step.
         if self._max_store_bytes:
-            self._evict_to(self._max_store_bytes - len(paths) * self._block_size)
+            reserved_blocks = sum(
+                path not in self._store_index
+                for job_paths in self._store_job_paths.values()
+                for path in job_paths
+            )
+            self._evict_to(self._max_store_bytes - reserved_blocks * self._block_size)
         super().submit_store(job_metadata)
 
     def submit_load(self, job_metadata: TransferJob) -> None:
