@@ -539,6 +539,41 @@ def test_peft_loader_without_lora_config_skips_validation(tmp_path: Path) -> Non
     assert loaded.lora_id == 1
 
 
+def test_peft_loader_reads_embedding_lora_and_skips_base_weight(
+    tmp_path: Path,
+) -> None:
+    """PEFT names embedding LoRA ``lora_embedding_A/B`` and saves the base
+    embedding next to it; only the LoRA pair is loaded, with its scaling."""
+    from safetensors.torch import save_file
+
+    config = {
+        "peft_type": "LORA",
+        "r": 2,
+        "lora_alpha": 8,
+        "target_modules": ["embed_tokens"],
+    }
+    (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+    a = torch.arange(10, dtype=torch.float32).reshape(2, 5)  # (rank, vocab)
+    b = torch.arange(6, dtype=torch.float32).reshape(3, 2)  # (hidden, rank)
+    prefix = "base_model.model.model.embed_tokens"
+    save_file(
+        {
+            f"{prefix}.base_layer.weight": torch.zeros(5, 3),
+            f"{prefix}.lora_embedding_A": a,
+            f"{prefix}.lora_embedding_B": b,
+        },
+        str(tmp_path / "adapter_model.safetensors"),
+    )
+
+    loaded = peft_loader_mod.load_peft_adapter(tmp_path, lora_id=1)
+
+    assert set(loaded.weights) == {"model.embed_tokens"}
+    weights = loaded.weights["model.embed_tokens"]
+    np.testing.assert_array_equal(np.array(weights.lora_a), a.numpy())
+    np.testing.assert_array_equal(np.array(weights.lora_b), b.numpy())
+    assert weights.scaling == pytest.approx(4.0)
+
+
 # Module-name resolver used by the model manager
 @pytest.mark.parametrize(
     "stored_key,lookup,expected_hit",
@@ -1461,119 +1496,88 @@ def test_add_adapter_accepts_lm_head_lora_it_places_or_is_told_to_skip(
     assert manager.add_adapter(_adapter_with_extra_module("lm_head"))
 
 
-_VOCAB, _HIDDEN, _RANK = 6, 4, 2
+_VOCAB, _HIDDEN, _RANK = 6, 32, 2
 
 
 class _EmbeddingModel(nn.Module):
-    """mlx_lm-shaped decoder: ``model.embed_tokens`` -> ``model.fc`` -> head.
+    """mlx_lm-shaped decoder: ``model.embed_tokens`` -> ``model.fc`` -> tied head
+    through ``embed_tokens.as_linear``."""
 
-    Without ``lm_head`` the head is tied through ``embed_tokens.as_linear``.
-    """
-
-    def __init__(self, *, tied: bool) -> None:
+    def __init__(self, *, quantized: bool = False, vocab: int = _VOCAB) -> None:
         super().__init__()
         rng = np.random.default_rng(1)
+        embed_tokens = nn.Embedding(vocab, _HIDDEN)
+        embed_tokens.weight = mx.array(
+            rng.standard_normal((vocab, _HIDDEN)).astype(np.float32)
+        )
         self.model = nn.Module()
-        self.model.embed_tokens = nn.Embedding(_VOCAB, _HIDDEN)
-        self.model.embed_tokens.weight = mx.array(
-            rng.standard_normal((_VOCAB, _HIDDEN)).astype(np.float32)
+        self.model.embed_tokens = (
+            nn.QuantizedEmbedding.from_embedding(embed_tokens, group_size=32, bits=8)
+            if quantized
+            else embed_tokens
         )
         self.model.fc = nn.Linear(_HIDDEN, _HIDDEN, bias=False)
         self.model.fc.weight = mx.zeros((_HIDDEN, _HIDDEN))
-        if not tied:
-            self.lm_head = nn.Linear(_HIDDEN, _VOCAB, bias=False)
-            self.lm_head.weight = mx.array(
-                rng.standard_normal((_VOCAB, _HIDDEN)).astype(np.float32)
-            )
 
     def __call__(self, ids: mx.array) -> mx.array:
         h = self.model.embed_tokens(ids)
         h = h + self.model.fc(h)
-        if "lm_head" in self:
-            return self.lm_head(h)
         return self.model.embed_tokens.as_linear(h)
 
+    def embedding_table(self) -> np.ndarray:
+        """Dequantized ``(vocab, hidden)`` table, read before LoRA wraps it."""
+        e = self.model.embed_tokens
+        if isinstance(e, nn.QuantizedEmbedding):
+            return np.array(
+                mx.dequantize(
+                    e.weight, e.scales, e.biases, group_size=e.group_size, bits=e.bits
+                )
+            )
+        return np.array(e.weight)
 
-class _WeightTiedModel(_EmbeddingModel):
-    """Tied head computed from ``embed_tokens.weight``, bypassing ``as_linear``."""
 
-    def __call__(self, ids: mx.array) -> mx.array:
-        h = self.model.embed_tokens(ids)
-        return h @ self.model.embed_tokens.weight.T
-
-
-def _write_embedding_adapter(
-    tmp_path: Path, seed: int, *, vocab: int = _VOCAB
-) -> tuple[Path, dict[str, np.ndarray]]:
-    """PEFT layout for ``target_modules=["embed_tokens", "lm_head"]``."""
-    from safetensors.numpy import save_file
-
-    rng = np.random.default_rng(seed)
-    tensors = {
-        "embed_a": rng.standard_normal((_RANK, vocab)).astype(np.float32),
-        "embed_b": rng.standard_normal((_HIDDEN, _RANK)).astype(np.float32),
-        "head_a": rng.standard_normal((_RANK, _HIDDEN)).astype(np.float32),
-        "head_b": rng.standard_normal((_VOCAB, _RANK)).astype(np.float32),
-    }
-    adapter_dir = tmp_path / f"adapter-{seed}"
-    adapter_dir.mkdir()
-    config = {
-        "peft_type": "LORA",
-        "r": _RANK,
-        "lora_alpha": 2 * _RANK,
-        "target_modules": ["embed_tokens", "lm_head"],
-    }
-    (adapter_dir / "adapter_config.json").write_text(json.dumps(config))
-    prefix = "base_model.model."
-    save_file(
-        {
-            # PEFT also saves the base embedding next to its LoRA; vLLM skips it.
-            f"{prefix}model.embed_tokens.base_layer.weight": np.zeros(
-                (vocab, _HIDDEN), dtype=np.float32
-            ),
-            f"{prefix}model.embed_tokens.lora_embedding_A": tensors["embed_a"],
-            f"{prefix}model.embed_tokens.lora_embedding_B": tensors["embed_b"],
-            f"{prefix}lm_head.lora_A.weight": tensors["head_a"],
-            f"{prefix}lm_head.lora_B.weight": tensors["head_b"],
-        },
-        str(adapter_dir / "adapter_model.safetensors"),
+def _embedding_adapter(
+    lora_id: int, *, vocab: int = _VOCAB
+) -> tuple[peft_loader_mod.LoadedLoRA, np.ndarray]:
+    """In-memory embedding LoRA and its scaled ``(vocab, hidden)`` delta table."""
+    rng = np.random.default_rng(lora_id)
+    a = rng.standard_normal((_RANK, vocab)).astype(np.float32)
+    b = rng.standard_normal((_HIDDEN, _RANK)).astype(np.float32)
+    scaling = 2.0
+    weights = peft_loader_mod.LoRALayerWeightsMLX(
+        module_name="model.embed_tokens",
+        rank=_RANK,
+        lora_a=mx.array(a),
+        lora_b=mx.array(b),
+        scaling=scaling,
     )
-    return adapter_dir, tensors
+    adapter = peft_loader_mod.LoadedLoRA(
+        lora_id=lora_id, rank=_RANK, weights={"model.embed_tokens": weights}
+    )
+    return adapter, scaling * a.T @ b.T
 
 
-def _embedding_manager(
-    model: nn.Module, *, target_modules: list[str] | None = None
-) -> model_manager_mod.MLXLoRAModelManager:
+def _embedding_manager(model: nn.Module) -> model_manager_mod.MLXLoRAModelManager:
     return model_manager_mod.MLXLoRAModelManager(
         model=model,
-        lora_config=_lora_config_stub(
-            max_loras=2, max_lora_rank=_RANK, target_modules=target_modules
-        ),
+        lora_config=_lora_config_stub(max_loras=2, max_lora_rank=_RANK),
         max_num_seqs=4,
         max_num_batched_tokens=4,
         dtype=mx.float32,
     )
 
 
-@pytest.mark.parametrize("tied", [True, False], ids=["tied", "untied"])
-def test_embedding_and_head_lora_apply_per_token(tmp_path: Path, tied: bool) -> None:
-    """``embed_tokens`` and ``lm_head`` each apply their own A/B, as in PEFT: the
-    tied head does not reuse the embedding LoRA, and an untied head stays a
-    wrapped linear. Each token gets its own adapter's deltas."""
-    model = _EmbeddingModel(tied=tied)
-    embed = np.array(model.model.embed_tokens.weight)
-    head = embed if tied else np.array(model.lm_head.weight)
+@pytest.mark.parametrize("quantized", [False, True], ids=["plain", "quantized"])
+def test_embedding_lora_applies_each_tokens_adapter(quantized: bool) -> None:
+    """The manager finds ``embed_tokens`` (MLX checkpoints quantize it), and each
+    token gets its own adapter's delta; the tied head stays the base projection."""
+    model = _EmbeddingModel(quantized=quantized)
+    table = model.embedding_table()
     manager = _embedding_manager(model)
-    expected_head_cls = (
-        layers_mod.MLXTiedLMHeadWithLoRA if tied else layers_mod.MLXLinearWithLoRA
-    )
-    assert isinstance(manager.modules["lm_head"], expected_head_cls)
-    adapters = {}
+    deltas = {}
     for lora_id in (1, 2):
-        adapter_dir, adapters[lora_id] = _write_embedding_adapter(tmp_path, lora_id)
-        manager.add_adapter(
-            peft_loader_mod.load_peft_adapter(adapter_dir, lora_id=lora_id)
-        )
+        adapter, deltas[lora_id] = _embedding_adapter(lora_id)
+        manager.add_adapter(adapter)
         manager.activate_adapter(lora_id)
     token_ids = [5, 0, 3, 5]
     index_mapping = (1, 1, 2, 0)
@@ -1581,102 +1585,24 @@ def test_embedding_and_head_lora_apply_per_token(tmp_path: Path, tied: bool) -> 
         LoRAMapping(index_mapping=index_mapping, prompt_mapping=index_mapping)
     )
 
-    out = np.array(model(mx.array([token_ids])))[0]
+    logits = np.array(model(mx.array([token_ids])))[0]
 
-    scaling = 2.0  # lora_alpha / r
-    for row, (tid, lora_id) in enumerate(zip(token_ids, index_mapping, strict=True)):
-        h = embed[tid]
-        if lora_id:
-            w = adapters[lora_id]
-            h = h + scaling * w["embed_a"][:, tid] @ w["embed_b"].T
-        logits = h @ head.T
-        if lora_id:
-            logits = logits + scaling * (h @ w["head_a"].T) @ w["head_b"].T
-        np.testing.assert_allclose(out[row], logits, rtol=1e-4, atol=1e-4)
-
-
-def test_embedding_lora_on_quantized_embedding_matches_dequantized_math() -> None:
-    """MLX checkpoints quantize ``embed_tokens``; both deltas still apply on top."""
-    rng = np.random.default_rng(2)
-    dense = nn.Embedding(8, 32)
-    dense.weight = mx.array(rng.standard_normal((8, 32)).astype(np.float32))
-    quantized = nn.QuantizedEmbedding.from_embedding(dense, group_size=32, bits=8)
-    weight = np.array(
-        mx.dequantize(
-            quantized.weight, quantized.scales, quantized.biases, group_size=32, bits=8
-        )
+    h = table[token_ids] + np.stack(
+        [
+            deltas[lora_id][tid] if lora_id else np.zeros(_HIDDEN)
+            for tid, lora_id in zip(token_ids, index_mapping, strict=True)
+        ]
     )
-    embedding = layers_mod.MLXEmbeddingWithLoRA(quantized, 1, _RANK, mx.float32)
-    head = layers_mod.MLXTiedLMHeadWithLoRA(quantized, 1, _RANK, mx.float32)
-    embedding.set_tied_head(head)
-    punica = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=3, max_batches=1, max_loras=1
-    )
-    embedding.set_mapping(punica)
-    head.set_mapping(punica)
-    lora = {
-        name: rng.standard_normal(shape).astype(np.float32)
-        for name, shape in {
-            "embed_a": (_RANK, 8),
-            "embed_b": (32, _RANK),
-            "head_a": (_RANK, 32),
-            "head_b": (8, _RANK),
-        }.items()
-    }
-    embedding.set_lora(0, mx.array(lora["embed_a"]), mx.array(lora["embed_b"]))
-    head.set_lora(0, mx.array(lora["head_a"]), mx.array(lora["head_b"]))
-    punica.update_metadata(
-        LoRAMapping(index_mapping=(7, 7, 7), prompt_mapping=(7,)),
-        lora_index_to_id=[7],
-    )
-    token_ids = [1, 5, 1]
-
-    h = embedding(mx.array([token_ids]))
-    logits = embedding.as_linear(h)
-
-    expected_h = weight[token_ids] + lora["embed_a"][:, token_ids].T @ lora["embed_b"].T
-    expected_logits = (
-        expected_h @ weight.T + (expected_h @ lora["head_a"].T) @ lora["head_b"].T
-    )
-    np.testing.assert_allclose(np.array(h)[0], expected_h, rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(
-        np.array(logits)[0], expected_logits, rtol=1e-4, atol=1e-3
-    )
+    np.testing.assert_allclose(logits, h @ table.T, rtol=1e-4, atol=1e-3)
 
 
-@pytest.mark.parametrize(
-    "model_cls,target_modules",
-    [
-        # The head never calls as_linear, so a tied head LoRA has no entry point.
-        (_WeightTiedModel, None),
-        # The tied head runs inside the embedding wrapper, excluded here.
-        (_EmbeddingModel, ["fc", "lm_head"]),
-    ],
-    ids=["head-bypasses-as-linear", "embedding-not-targeted"],
-)
-def test_add_adapter_rejects_tied_head_lora_without_wrapper(
-    tmp_path: Path,
-    model_cls: type[_EmbeddingModel],
-    target_modules: list[str] | None,
-) -> None:
-    manager = _embedding_manager(model_cls(tied=True), target_modules=target_modules)
-    assert "lm_head" not in manager.modules
-    adapter_dir, _ = _write_embedding_adapter(tmp_path, 1)
-
-    with pytest.raises(ValueError, match=r"\['lm_head'\].*cannot apply"):
-        manager.add_adapter(peft_loader_mod.load_peft_adapter(adapter_dir, lora_id=1))
-    assert manager.list_adapters() == set()
-
-
-def test_add_adapter_rejects_embedding_lora_for_a_different_vocab(
-    tmp_path: Path,
-) -> None:
+def test_add_adapter_rejects_embedding_lora_for_a_different_vocab() -> None:
     """Upstream refuses embedding LoRA sized for a resized vocabulary."""
-    manager = _embedding_manager(_EmbeddingModel(tied=True))
-    adapter_dir, _ = _write_embedding_adapter(tmp_path, 1, vocab=_VOCAB + 2)
+    manager = _embedding_manager(_EmbeddingModel())
+    adapter, _ = _embedding_adapter(1, vocab=_VOCAB + 2)
 
     with pytest.raises(ValueError, match="Embedding LoRA weight shape mismatch"):
-        manager.add_adapter(peft_loader_mod.load_peft_adapter(adapter_dir, lora_id=1))
+        manager.add_adapter(adapter)
     assert manager.list_adapters() == set()
 
 

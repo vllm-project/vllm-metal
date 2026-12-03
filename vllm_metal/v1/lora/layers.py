@@ -37,17 +37,6 @@ def can_wrap_qlora(module: Any) -> bool:
     )
 
 
-def can_wrap_embedding(module: Any) -> bool:
-    return isinstance(module, (nn.Embedding, nn.QuantizedEmbedding))
-
-
-def _embedding_dims(module: nn.Embedding | nn.QuantizedEmbedding) -> tuple[int, int]:
-    if isinstance(module, nn.QuantizedEmbedding):
-        return int(module.num_embeddings), int(module.dims)
-    num_embeddings, dims = module.weight.shape
-    return int(num_embeddings), int(dims)
-
-
 def _infer_qlora_dims(module: Any) -> tuple[int, int]:
     scales = getattr(module, "scales", None)
     if scales is None:
@@ -61,7 +50,9 @@ def _infer_qlora_dims(module: Any) -> tuple[int, int]:
     return in_dim, out_dim
 
 
-class _LoRALinearBase(nn.Module):
+class _LoRASlots(nn.Module):
+    """Per-slot LoRA A/B buffers: A is ``(rank, in)`` and B ``(out, rank)``."""
+
     _lora_name = "LoRA"
 
     def __init__(
@@ -82,20 +73,6 @@ class _LoRALinearBase(nn.Module):
         self.lora_b_stacked = mx.zeros((slots, output_size, max_lora_rank), dtype)
         # MLX tracks lists assigned through Module.__setattr__; ranks are metadata.
         object.__setattr__(self, "_lora_ranks", [0] * slots)
-        self.punica_wrapper: PunicaWrapperMLX | EncoderPunicaWrapperMLX | None = None
-
-    def set_mapping(
-        self, punica_wrapper: PunicaWrapperMLX | EncoderPunicaWrapperMLX
-    ) -> None:
-        self.punica_wrapper = punica_wrapper
-
-    @property
-    def weight(self) -> mx.array:
-        return self.base_layer.weight
-
-    @property
-    def bias(self) -> mx.array:
-        return self.base_layer.bias
 
     def prepare_lora_weights(
         self, slot: int, lora_a: mx.array, lora_b: mx.array
@@ -147,6 +124,23 @@ class _LoRALinearBase(nn.Module):
         self.lora_a_stacked[slot] = mx.zeros_like(self.lora_a_stacked[slot])
         self.lora_b_stacked[slot] = mx.zeros_like(self.lora_b_stacked[slot])
         self._lora_ranks[slot] = 0
+
+
+class _LoRALinearBase(_LoRASlots):
+    punica_wrapper: PunicaWrapperMLX | EncoderPunicaWrapperMLX | None = None
+
+    def set_mapping(
+        self, punica_wrapper: PunicaWrapperMLX | EncoderPunicaWrapperMLX
+    ) -> None:
+        self.punica_wrapper = punica_wrapper
+
+    @property
+    def weight(self) -> mx.array:
+        return self.base_layer.weight
+
+    @property
+    def bias(self) -> mx.array:
+        return self.base_layer.bias
 
     def _add_lora_linear(self, x: mx.array, y: mx.array) -> mx.array:
         """Add this layer's LoRA delta for input ``x`` to the base output ``y``."""
@@ -230,47 +224,20 @@ class MLXQuantizedLinearWithLoRA(_LoRALinearBase):
         return self._add_lora_linear(x, self.base_layer(x))
 
 
-class MLXTiedLMHeadWithLoRA(_LoRALinearBase):
-    """LoRA on the output head of a tied embedding, ``embedding.as_linear``.
-
-    The adapter's ``lm_head`` A/B apply here, separately from its
-    ``embed_tokens`` LoRA, as in PEFT and upstream vLLM; the base weight stays
-    shared with the embedding.
-    """
-
-    _lora_name = "LM head LoRA"
-
-    def __init__(
-        self,
-        base_layer: nn.Embedding | nn.QuantizedEmbedding,
-        max_loras: int,
-        max_lora_rank: int,
-        dtype: mx.Dtype,
-    ) -> None:
-        num_embeddings, dims = _embedding_dims(base_layer)
-        super().__init__(
-            base_layer,
-            dims,
-            num_embeddings,
-            max_loras,
-            max_lora_rank,
-            dtype,
-        )
-
-    def __call__(self, x: mx.array) -> mx.array:
-        return self._add_lora_linear(x, self.base_layer.as_linear(x))
-
-
-class MLXEmbeddingWithLoRA(_LoRALinearBase):
-    """LoRA on a token embedding: ``y = E[ids] + A.T[ids] @ B.T``.
+class MLXEmbeddingWithLoRA(_LoRASlots):
+    """LoRA on the text model's token embedding: ``E[ids] + A.T[ids] @ B.T``.
 
     PEFT's ``lora_embedding_A`` is ``(rank, vocab)`` and ``lora_embedding_B``
-    is ``(hidden, rank)``, the linear layout with ``in = vocab``.
+    is ``(hidden, rank)``: the slot layout with ``in = vocab``.
+
+    Inspect the embedding through ``base_layer``. For ``nn.QuantizedEmbedding``
+    its ``weight`` is the packed array, and the scales, biases and logical
+    ``num_embeddings``/``dims`` live there too. The wrapper forwards only what
+    mlx_lm and mlx-vlm text models read from ``embed_tokens``: ``as_linear``
+    for tied heads and ``weight`` for heads that multiply by it directly.
     """
 
     _lora_name = "Embedding LoRA"
-    # Only the text model's embedding is wrapped; encoders route per call.
-    punica_wrapper: PunicaWrapperMLX | None
 
     def __init__(
         self,
@@ -278,25 +245,30 @@ class MLXEmbeddingWithLoRA(_LoRALinearBase):
         max_loras: int,
         max_lora_rank: int,
         dtype: mx.Dtype,
+        punica_wrapper: PunicaWrapperMLX,
     ) -> None:
-        num_embeddings, dims = _embedding_dims(base_layer)
+        if isinstance(base_layer, nn.QuantizedEmbedding):
+            num_embeddings, dims = base_layer.num_embeddings, base_layer.dims
+        else:
+            num_embeddings, dims = base_layer.weight.shape
         super().__init__(
             base_layer,
-            num_embeddings,
-            dims,
+            int(num_embeddings),
+            int(dims),
             max_loras,
             max_lora_rank,
             dtype,
         )
-        # Not a child module, so the shared embedding weight is not listed twice.
-        object.__setattr__(self, "tied_head", None)
+        # Only the text model routes per token; encoders have no embedding LoRA.
+        self.punica_wrapper = punica_wrapper
 
-    def set_tied_head(self, head: MLXTiedLMHeadWithLoRA) -> None:
-        object.__setattr__(self, "tied_head", head)
+    @property
+    def weight(self) -> mx.array:
+        return self.base_layer.weight
 
     def __call__(self, x: mx.array) -> mx.array:
         y = self.base_layer(x)
-        if self.punica_wrapper is None or self.punica_wrapper.no_lora:
+        if self.punica_wrapper.no_lora:
             return y
         output = self.punica_wrapper.add_lora_embedding(
             y.reshape(-1, y.shape[-1]),
@@ -308,6 +280,4 @@ class MLXEmbeddingWithLoRA(_LoRALinearBase):
         return output.reshape(y.shape)
 
     def as_linear(self, x: mx.array) -> mx.array:
-        if self.tied_head is None:
-            return self.base_layer.as_linear(x)
-        return self.tied_head(x)
+        return self.base_layer.as_linear(x)
