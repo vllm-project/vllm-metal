@@ -605,7 +605,7 @@ static void dispatch_paged_attention_v2_reduce(
 }
 
 struct PagedAttentionMetadata {
-  const GqaDecodeLengthPlan& gqa_length_plan;
+  GqaDecodeLengthPlan gqa_length_plan;
   Dtype query_dtype;
   Dtype key_dtype;
   Dtype value_dtype;
@@ -1156,7 +1156,7 @@ static void dispatch_paged_attention_mixed(
     const PagedAttentionPlan& plan);
 
 // One call's route and encoding state, chosen before anything is encoded.
-// It refers to the caller's arrays and length plan: encode it while they live.
+// It refers to the caller's arrays: encode it while they live.
 struct PreparedPagedAttention {
   PagedAttentionMetadata metadata;
   PagedAttentionArrays arrays;
@@ -1321,7 +1321,6 @@ static void dispatch_paged_attention_mixed(
   // into GQA and tightens the bound to the plan's longest decode row.
   const bool prefix_plan =
       metadata.gqa_length_plan.num_requests == metadata.num_decode_requests;
-  const GqaDecodeLengthPlan no_length_plan;
   const PreparedPagedAttention decode = plan_paged_attention(
       arrays.out, arrays.query, arrays.key_cache, arrays.value_cache,
       metadata.num_kv_heads, metadata.scale, metadata.softcap,
@@ -1335,7 +1334,7 @@ static void dispatch_paged_attention_mixed(
       metadata.num_decode_requests, metadata.num_decode_tokens,
       metadata.max_decode_context_len,
       metadata.num_decode_tokens, metadata.gqa_disabled, /*force_gqa=*/false,
-      prefix_plan ? metadata.gqa_length_plan : no_length_plan);
+      prefix_plan ? metadata.gqa_length_plan : GqaDecodeLengthPlan{});
   const bool nax = plan.route == PagedAttentionRoute::MixedNaxSplit ||
       plan.route == PagedAttentionRoute::MixedNaxUnsplit;
   // The halves write disjoint rows of `out`; the prefill goes first. A
