@@ -1923,6 +1923,16 @@ def test_adapter_churn_does_not_accumulate_buffers_in_idle_encoder() -> None:
     alive, until Metal's live-buffer limit fails an allocation."""
     import gc
 
+    def live_bytes() -> int:
+        gc.collect()
+        mx.synchronize()
+        mx.clear_cache()
+        return mx.get_active_memory()
+
+    # Empty MLX's buffer cache before warmup so slot allocations do not borrow
+    # oversized cached buffers from earlier tests and later shrink to exact size.
+    live_bytes()
+
     language_model, encoder = _TwoLinearModel(), _TwoLinearModel()
     manager = model_manager_mod.MLXLoRAModelManager(
         model=language_model,
@@ -1949,17 +1959,11 @@ def test_adapter_churn_does_not_accumulate_buffers_in_idle_encoder() -> None:
                 )
                 mx.eval(language_model(x))  # text-only step: encoder idle
 
-    def live_bytes() -> int:
-        gc.collect()
-        mx.synchronize()
-        mx.clear_cache()
-        return mx.get_active_memory()
-
     churn(5)
     before = live_bytes()
     churn(100)
 
-    assert live_bytes() == before
+    assert live_bytes() <= before
 
 
 def test_manager_deactivation_clears_encoder_routing() -> None:
