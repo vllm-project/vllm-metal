@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import mlx.core as mx
 import pytest
 
-from tests.stub_draft_model import StubDraftModel
+from tests.stub_draft_model import VOCAB_SIZE, StubDraftModel
 from vllm_metal.attention.context import get_context
 from vllm_metal.v1 import draft_model_proposer as dmp
 from vllm_metal.v1.draft_model_proposer import (
@@ -43,6 +43,7 @@ def _proposer(model, **kwargs) -> DraftModelProposer:
         model=model,
         block_size=BLOCK_SIZE,
         max_model_len=32768,
+        vocab_size=VOCAB,
         num_layers=1,
         controller=None,
         extract_logits=lambda logits: logits,
@@ -224,6 +225,7 @@ def test_build_logs_the_ingest_layout(
             extract_logits=lambda value: value,
         ),
         max_model_len=4096,
+        vocab_size=VOCAB_SIZE,
         max_num_seqs=4,
         block_size=16,
         allow_deferred_zero_k_ingest=False,

@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     import torch
     from vllm.config.speculative import SpeculativeConfig
 
-    from vllm_metal.v1.draft_model_proposer import DraftModelProposer
     from vllm_metal.v1.model_runner import RequestState
     from vllm_metal.v1.sampling import Sampler
 
@@ -266,6 +265,8 @@ class SpeculativeDecodeController:
         logits: mx.array,
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
         decode_segments: Sequence[PagedDecodeSegment],
+        *,
+        vocab_size: int,
     ) -> list[list[int]]:
         """Verify scheduled draft tokens with greedy target logits."""
         if len(decode_reqs) != len(decode_segments):
@@ -286,7 +287,7 @@ class SpeculativeDecodeController:
         num_decode_rows = max(
             segment.start_row + segment.num_query_tokens for segment in decode_segments
         )
-        target_tokens = mx.argmax(logits[0, :num_decode_rows, :], axis=-1)
+        target_tokens = mx.argmax(logits[0, :num_decode_rows, :vocab_size], axis=-1)
         mx.eval(target_tokens)
         flat_target_tokens: list[int] = target_tokens.tolist()  # type: ignore[assignment]
 
@@ -320,7 +321,7 @@ class SpeculativeDecodeController:
         decode_reqs: Sequence[tuple[str, RequestState]],
         decode_segments: Sequence[PagedDecodeSegment],
         *,
-        drafter: DraftModelProposer,
+        draft_probs_by_req: Mapping[str, mx.array | None],
         sampler: Sampler,
         vocab_size: int,
         use_native_sampling: bool,
@@ -351,9 +352,7 @@ class SpeculativeDecodeController:
                 )
             if segment.bonus_row >= logits.shape[1]:
                 raise ValueError(f"Missing target verification rows for {req_id!r}")
-            if any(
-                not 0 <= token < logits.shape[-1] for token in segment.draft_token_ids
-            ):
+            if any(not 0 <= token < vocab_size for token in segment.draft_token_ids):
                 raise ValueError(
                     f"Draft token outside the target vocabulary for {req_id!r}"
                 )
@@ -398,9 +397,11 @@ class SpeculativeDecodeController:
             params = state.sampling_params
             draft_probs = None
             if segment.draft_token_ids:
-                draft_probs = drafter.draft_probs_for(
-                    segment, temperature=params.temperature
-                )
+                draft_probs = draft_probs_by_req.get(segment.req_id)
+                if draft_probs is None:
+                    raise ValueError(
+                        f"Missing draft probabilities for request {segment.req_id!r}."
+                    )
                 expected = (len(segment.draft_token_ids), target_probs.shape[-1])
                 if draft_probs.shape != expected:
                     raise ValueError(
@@ -453,7 +454,9 @@ class SpeculativeDecodeController:
         target = target_probs[prefix_len]
         draft = draft_probs[mx.minimum(prefix_len, width - 1)]
         residual = mx.maximum(target - draft, 0.0)
-        weights = mx.where(prefix_len == width, target, residual)
+        # Float32 rounding can leave the residual with no positive mass.
+        use_residual = (prefix_len < width) & mx.any(residual > 0)
+        weights = mx.where(use_residual, residual, target)
         # Categorical sampling normalizes the positive residual implicitly.
         token_id = mx.random.categorical(mx.log(weights), key=sample_key)
         return mx.stack((prefix_len.astype(token_id.dtype), token_id))

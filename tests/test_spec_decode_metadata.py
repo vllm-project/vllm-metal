@@ -519,6 +519,7 @@ class TestVerifyGreedySpecDecode:
             _logits([7, 8, 9]),
             [("r0", _request_state())],
             (segment,),
+            vocab_size=16,
         )
 
         assert output == [[7, 8, 9]]
@@ -538,6 +539,7 @@ class TestVerifyGreedySpecDecode:
             _logits([7, 5, 9]),
             [("r0", _request_state())],
             (segment,),
+            vocab_size=16,
         )
 
         assert output == [[7, 5]]
@@ -558,10 +560,12 @@ class TestVerifyGreedySpecDecode:
                 _logits([7, 9]),
                 [("r0", _request_state(temperature=0.7))],
                 (segment,),
+                vocab_size=16,
             )
 
 
 @pytest.mark.parametrize("use_native_sampling", [True, False], ids=["mlx", "torch"])
+@pytest.mark.parametrize("padded", [False, True], ids=["unpadded", "padded"])
 @pytest.mark.parametrize(
     ("second_draft", "expected"),
     [
@@ -570,7 +574,7 @@ class TestVerifyGreedySpecDecode:
     ],
 )
 def test_rejection_verification_emits_accepted_prefix_and_correction_or_bonus(
-    use_native_sampling: bool, second_draft: int, expected: list[int]
+    use_native_sampling: bool, padded: bool, second_draft: int, expected: list[int]
 ) -> None:
     controller = SpeculativeDecodeController()
     state = RequestState(
@@ -591,22 +595,79 @@ def test_rejection_verification_emits_accepted_prefix_and_correction_or_bonus(
     target_logits = mx.log(
         mx.array([[[0.0, 1.0, 0.0], [0.0, 0.625, 0.375], [1, 0, 0], [0, 1, 0]]])
     )
+    if padded:
+        target_logits = mx.pad(
+            target_logits, ((0, 0), (0, 0), (0, 1)), constant_values=100.0
+        )
     draft_probs = mx.array([[0.0, 1.0, 0.0], [0.125, 0.75, 0.125], [1, 0, 0]])
-    drafter = SimpleNamespace(
-        draft_probs_for=lambda segment, *, temperature: draft_probs
-    )
-
     output = controller.verify_rejection(
         target_logits,
         decode_reqs,
         segments,
-        drafter=drafter,
+        draft_probs_by_req={"r0": draft_probs},
         sampler=Sampler(),
         vocab_size=3,
         use_native_sampling=use_native_sampling,
     )
 
     assert output == [expected]
+
+
+def _verify_single_draft(
+    target_probs: list[float], draft_probs: list[float]
+) -> list[list[int]]:
+    """Verify draft token 1 with token 3 as the sole bonus candidate."""
+    controller = SpeculativeDecodeController()
+    state = RequestState(
+        token_ids=[0, 2],
+        prompt_len=1,
+        sampling_params=SamplingParams(temperature=1.0, seed=42),
+        generated_tokens=1,
+        block_ids=[[0]],
+    )
+    decode_reqs = [("r0", state)]
+    segments = controller.build_decode_segments(decode_reqs, {"r0": [1]}, {"r0": 1})
+    target_logits = mx.log(
+        mx.array([[target_probs, [0.0, 0.0, 0.0, 1.0]]], dtype=mx.float32)
+    )
+    return controller.verify_rejection(
+        target_logits,
+        decode_reqs,
+        segments,
+        draft_probs_by_req={"r0": mx.array([draft_probs], dtype=mx.float32)},
+        sampler=Sampler(),
+        vocab_size=4,
+        use_native_sampling=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("uniform_draw", "expected"),
+    [
+        pytest.param(0.375, [1, 3], id="below-threshold"),
+        pytest.param(0.75, [2], id="above-threshold"),
+    ],
+)
+def test_rejection_verification_uses_probabilistic_acceptance_threshold(
+    monkeypatch: pytest.MonkeyPatch, uniform_draw: float, expected: list[int]
+) -> None:
+    def fixed_uniform(*, shape: tuple[int, ...], key: mx.array | None) -> mx.array:
+        return mx.full(shape, uniform_draw, dtype=mx.float32)
+
+    monkeypatch.setattr(mx.random, "uniform", fixed_uniform)
+
+    # Token 1's acceptance threshold is 0.25 / 0.5. Only token 2 has residual mass.
+    output = _verify_single_draft([0.0, 0.25, 0.75, 0.0], [0.0, 0.5, 0.5, 0.0])
+
+    assert output == [expected]
+
+
+def test_rejection_verification_uses_target_when_residual_is_empty() -> None:
+    # Token 1 is always rejected. Its tiny draft mass rounds away in the
+    # float32 sum, leaving the target and draft equal on token 2.
+    output = _verify_single_draft([0.0, 0.0, 1.0, 0.0], [0.0, 2**-26, 1.0, 0.0])
+
+    assert output == [[2]]
 
 
 class TestSchedulerPaddedDrafts:

@@ -77,7 +77,11 @@ from vllm_metal.v1.proposer import (
     NoOwnKVProposer,
     validate_scheduler_blocks,
 )
-from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS, native_sampling_key
+from vllm_metal.v1.sampling_batch import (
+    GREEDY_TEMPERATURE_EPS,
+    native_sampling_key,
+    slice_logits_to_vocab,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -146,6 +150,7 @@ class DraftModelProposer(NoOwnKVProposer):
         model: Any,
         block_size: int,
         max_model_len: int,
+        vocab_size: int,
         num_layers: int,
         controller: SpeculativeDecodeController,
         extract_logits: Callable[[Any], mx.array],
@@ -159,6 +164,7 @@ class DraftModelProposer(NoOwnKVProposer):
         self._model = model
         self._block_size = block_size
         self._max_model_len = max_model_len
+        self._vocab_size = vocab_size
         self._min_speculative_tokens = min_speculative_tokens
         # RequestState survives preemption, but a reused ID gets a new state.
         # Weak references also release completed requests when a cleanup-only
@@ -223,6 +229,7 @@ class DraftModelProposer(NoOwnKVProposer):
         controller: SpeculativeDecodeController,
         model_adapter: ModelAdapter,
         max_model_len: int,
+        vocab_size: int,
         max_num_seqs: int,
         block_size: int,
         allow_deferred_zero_k_ingest: bool,
@@ -244,6 +251,7 @@ class DraftModelProposer(NoOwnKVProposer):
             model=model,
             block_size=block_size,
             max_model_len=max_model_len,
+            vocab_size=vocab_size,
             num_layers=dims.num_layers,
             controller=controller,
             min_speculative_tokens=min_speculative_tokens,
@@ -446,30 +454,23 @@ class DraftModelProposer(NoOwnKVProposer):
         if not drafting_plans:
             return None
 
+        first_logits = slice_logits_to_vocab(first_logits, self._vocab_size)
         drafting_indices = mx.array(
             [i for i, plan in enumerate(plans) if plan.is_drafting],
             dtype=mx.int32,
         )
-        logits_by_step: list[mx.array] = []
-        use_probabilistic = (
-            self._spec_config is not None
-            and self._spec_config.draft_sample_method == "probabilistic"
+        sampling_requests, sampled_rows = self._probabilistic_draft_rows(
+            drafting_plans, ctx.request_states
         )
-        sampling_requests: list[RequestState] | None
-        if use_probabilistic:
+        logits_by_step: list[mx.array] = []
+        if sampling_requests is not None:
             first_logits = mx.take(first_logits, drafting_indices, axis=0)
             logits_by_step.append(first_logits)
-            sampling_requests = [
-                ctx.request_states[plan.req_id] for plan in drafting_plans
-            ]
             first_tokens = self._sample_draft_tokens(
                 first_logits, sampling_requests, draft_index=0
             )
         else:
-            sampling_requests = None
-            first_tokens = self._sample_draft_tokens(
-                first_logits, sampling_requests, draft_index=0
-            )
+            first_tokens = self._sample_draft_tokens(first_logits, None, draft_index=0)
             first_tokens = mx.take(first_tokens, drafting_indices, axis=0)
         draft_cols = [first_tokens]
         # Steps 2..K: single-token decode per drafting row.
@@ -477,8 +478,9 @@ class DraftModelProposer(NoOwnKVProposer):
             logits = self._draft_step(
                 drafting_plans, draft_cols[-1], draft_index, self._offset_caches
             )
+            logits = slice_logits_to_vocab(logits, self._vocab_size)
 
-            if use_probabilistic:
+            if sampling_requests is not None:
                 logits_by_step.append(logits)
             draft_cols.append(
                 self._sample_draft_tokens(
@@ -487,15 +489,20 @@ class DraftModelProposer(NoOwnKVProposer):
             )
 
         drafts = mx.stack(draft_cols, axis=1)  # [num_drafting, K]
-        cached_logits = (
-            [
-                mx.stack([logits[i] for logits in logits_by_step])
-                for i in range(len(drafting_plans))
-            ]
-            if logits_by_step
-            else []
-        )
-        mx.eval(drafts, *cached_logits)
+        cached_logits_by_req: dict[str, mx.array] = {}
+        for sampled_row in sampled_rows:
+            if len(logits_by_step) == 1:
+                # A singleton stack preserves the row's view into the batch buffer.
+                # An array index makes take copy the row into its own buffer.
+                row_logits = mx.take(
+                    logits_by_step[0], mx.array([sampled_row], dtype=mx.int32), axis=0
+                )
+            else:
+                row_logits = mx.stack(
+                    [logits[sampled_row] for logits in logits_by_step]
+                )
+            cached_logits_by_req[drafting_plans[sampled_row].req_id] = row_logits
+        mx.eval(drafts, *cached_logits_by_req.values())
         rows: list[list[int]] = drafts.tolist()  # type: ignore[assignment]
 
         # Record the speculative KV this round's lookahead steps wrote, for
@@ -503,12 +510,10 @@ class DraftModelProposer(NoOwnKVProposer):
         # row[i-1] at position committed_len + i - 1 for i in 1..K-1, writing
         # its KV there; the K-th draft's KV is never written (no step feeds
         # it before verification).
-        for index, (plan, row) in enumerate(zip(drafting_plans, rows, strict=True)):
-            if cached_logits:
-                self._draft_logits_by_req[plan.req_id] = (
-                    tuple(row),
-                    cached_logits[index],
-                )
+        for plan, row in zip(drafting_plans, rows, strict=True):
+            cached_logits = cached_logits_by_req.get(plan.req_id)
+            if cached_logits is not None:
+                self._draft_logits_by_req[plan.req_id] = (tuple(row), cached_logits)
             writes: dict[int, tuple[int, int]] = {}
             for i in range(num_speculative_tokens - 1):
                 position = plan.committed_len + i
@@ -926,6 +931,28 @@ class DraftModelProposer(NoOwnKVProposer):
         logits = self._extract_logits(self._model(input_ids, cache=offset_caches))
         return mx.take(logits[0], indices, axis=0)
 
+    def _probabilistic_draft_rows(
+        self,
+        drafting_plans: Sequence[_DraftPlan],
+        request_states: Mapping[str, RequestState],
+    ) -> tuple[list[RequestState] | None, list[int]]:
+        """Return sampling requests and the rows that need draft probabilities."""
+        spec = self._spec_config
+        if (
+            spec is None
+            or spec.draft_sample_method != "probabilistic"
+            or spec.rejection_sample_method != "standard"
+        ):
+            return None, []
+
+        requests = [request_states[plan.req_id] for plan in drafting_plans]
+        sampled_rows = [
+            i
+            for i, state in enumerate(requests)
+            if state.sampling_params.temperature >= GREEDY_TEMPERATURE_EPS
+        ]
+        return (requests if sampled_rows else None), sampled_rows
+
     @staticmethod
     def _sample_draft_tokens(
         logits: mx.array,
@@ -933,11 +960,8 @@ class DraftModelProposer(NoOwnKVProposer):
         *,
         draft_index: int,
     ) -> mx.array:
-        """Select one draft token per row. Only probabilistic mode passes requests."""
-        if sampling_requests is None or all(
-            state.sampling_params.temperature < GREEDY_TEMPERATURE_EPS
-            for state in sampling_requests
-        ):
+        """Select one draft token per row, using batched argmax for greedy batches."""
+        if sampling_requests is None:
             return mx.argmax(logits, axis=-1)
 
         tokens = []

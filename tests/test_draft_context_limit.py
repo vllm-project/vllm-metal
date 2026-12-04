@@ -10,7 +10,7 @@ import mlx.core as mx
 import pytest
 from vllm import SamplingParams
 
-from tests.stub_draft_model import StubDraftModel
+from tests.stub_draft_model import VOCAB_SIZE, StubDraftModel
 from tests.stub_runner import adopt_draft_group, make_stub_runner
 from tests.test_draft_model_proposer import (
     _context,
@@ -233,6 +233,7 @@ def test_build_uses_reachable_scheduler_widths(
             extract_logits=lambda value: value,
         ),
         max_model_len=4096,
+        vocab_size=VOCAB_SIZE,
         max_num_seqs=max_num_seqs,
         block_size=16,
         allow_deferred_zero_k_ingest=False,

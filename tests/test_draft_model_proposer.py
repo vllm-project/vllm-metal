@@ -13,6 +13,7 @@ real scheduler.
 from __future__ import annotations
 
 import re
+from math import sqrt
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -69,6 +70,7 @@ def test_bind_paged_cache_initializes_backend(monkeypatch):
             extract_logits=lambda value: value,
         ),
         max_model_len=4096,
+        vocab_size=VOCAB_SIZE,
         max_num_seqs=4,
         block_size=BLOCK_SIZE,
         allow_deferred_zero_k_ingest=False,
@@ -99,6 +101,7 @@ def test_profile_warmup_clips_to_draft_context_limit() -> None:
         model=model,
         block_size=BLOCK_SIZE,
         max_model_len=2,
+        vocab_size=VOCAB_SIZE,
         num_layers=1,
         controller=SpeculativeDecodeController(),
         extract_logits=lambda output: output,
@@ -116,6 +119,7 @@ def test_profile_warmup_selects_max_sequence_rows():
         model=model,
         block_size=BLOCK_SIZE,
         max_model_len=4096,
+        vocab_size=VOCAB_SIZE,
         num_layers=1,
         controller=SpeculativeDecodeController(),
         extract_logits=lambda output: output,
@@ -217,6 +221,7 @@ def _proposer(
         model=model,
         block_size=BLOCK_SIZE,
         max_model_len=max_model_len,
+        vocab_size=VOCAB_SIZE,
         min_speculative_tokens=min_speculative_tokens,
         num_layers=1,
         controller=SpeculativeDecodeController(),
@@ -326,6 +331,7 @@ def test_propose_before_bind_paged_cache_raises() -> None:
         model=model,
         block_size=BLOCK_SIZE,
         max_model_len=4096,
+        vocab_size=VOCAB_SIZE,
         num_layers=1,
         controller=SpeculativeDecodeController(),
         extract_logits=lambda output: output,
@@ -346,6 +352,59 @@ def test_blocks_come_from_scheduler_assignment() -> None:
     assert drafts is not None
     used = model.block_tables[0][0]
     assert used[:2] == [1, 0]
+
+
+def test_probabilistic_drafts_use_the_cached_temperature_scaled_distribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logits = mx.log(mx.array([0.0, 3.0, 1.0, 0.0]))
+    vocab_size = logits.size
+
+    def model(input_ids: mx.array, *, cache: list[OffsetCache]) -> mx.array:
+        return mx.broadcast_to(logits, (*input_ids.shape, vocab_size))
+
+    def sample_at_quantile(logits: mx.array, *, key: mx.array | None) -> mx.array:
+        # At this draw, only the temperature-scaled distribution selects token 2.
+        return mx.sum(mx.cumsum(mx.softmax(logits)) <= 0.70)
+
+    monkeypatch.setattr(mx.random, "categorical", sample_at_quantile)
+    controller = SpeculativeDecodeController()
+    proposer = DraftModelProposer(
+        model=model,
+        block_size=BLOCK_SIZE,
+        max_model_len=BLOCK_SIZE,
+        vocab_size=vocab_size,
+        num_layers=1,
+        controller=controller,
+        extract_logits=lambda output: output,
+        spec_config=SimpleNamespace(
+            method="draft_model",
+            draft_sample_method="probabilistic",
+            rejection_sample_method="standard",
+        ),
+    )
+    adopt_draft_group(proposer, SCHEDULER_GROUP_INDEX, BLOCK_SIZE)
+    state = RequestState(
+        token_ids=[0, 1],
+        prompt_len=1,
+        sampling_params=SamplingParams(temperature=2.0),
+        generated_tokens=1,
+        block_ids=[[0]],
+    )
+    ctx = _context("r1", state, {"r1": state})
+
+    drafts = proposer.propose(ctx)
+
+    assert drafts is not None
+    assert drafts.draft_token_ids == [[2]]
+    scheduled = dict(zip(drafts.req_ids, drafts.draft_token_ids, strict=True))
+    (segment,) = controller.build_decode_segments(ctx.decode_reqs, scheduled, {})
+    probs = proposer.draft_probs_for(segment, temperature=2.0)
+    normalizer = 1.0 + sqrt(3.0)
+    assert probs.shape == (1, vocab_size)
+    assert probs.tolist()[0] == pytest.approx(
+        [0.0, sqrt(3.0) / normalizer, 1.0 / normalizer, 0.0]
+    )
 
 
 @pytest.mark.parametrize("k", [1, 3, 0])

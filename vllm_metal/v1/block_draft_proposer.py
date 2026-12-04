@@ -141,6 +141,11 @@ class BlockDraftProposer(ABC):
     ) -> bool:
         return False
 
+    def draft_probs_for(
+        self, segment: PagedDecodeSegment, *, temperature: float
+    ) -> mx.array | None:
+        return None
+
     def release_requests(self, req_ids: set[str]) -> None:
         for req_id in req_ids:
             self._valid_ends.pop(req_id, None)

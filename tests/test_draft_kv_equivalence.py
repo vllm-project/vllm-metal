@@ -75,6 +75,7 @@ def test_draft_kv_matches_native_after_rejection_and_recompute(
         model=paged,
         block_size=16,
         max_model_len=128,
+        vocab_size=args.vocab_size,
         num_layers=2,
         controller=SpeculativeDecodeController(),
         extract_logits=lambda logits: logits,

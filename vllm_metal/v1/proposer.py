@@ -7,9 +7,8 @@ polymorphic ``self.drafter``. Gemma4 MTP and draft-model speculative decoding
 are interchangeable implementations; the runner holds no per-method knowledge.
 
 The shared *verify* half stays in
-:class:`vllm_metal.v1.spec_decode.SpeculativeDecodeController`
-(``build_decode_segments`` + ``verify_greedy``); only the *propose* half is
-polymorphic here.
+:class:`vllm_metal.v1.spec_decode.SpeculativeDecodeController`. Proposers
+that sample drafts supply their distributions for rejection verification.
 """
 
 from __future__ import annotations
@@ -109,6 +108,15 @@ class MetalProposer(Protocol):
         """Return per-request draft tokens for the next step, or ``None``."""
         ...
 
+    def draft_probs_for(
+        self, segment: PagedDecodeSegment, *, temperature: float
+    ) -> mx.array | None:
+        """Return FP32 probabilities as [scheduled_drafts, vocab_size].
+
+        Return ``None`` if the proposer does not sample drafts.
+        """
+        ...
+
     def release_requests(self, req_ids: set[str]) -> None:
         """Clear per-request drafter state on eviction or preemption.
 
@@ -158,9 +166,13 @@ class NoOwnKVProposer:
     """Defaults for proposers that own no scheduler-visible KV layers.
 
     N-gram holds no KV, Gemma4 MTP shares the target's, and the draft-model
-    group comes from ``cache_policy._draft_layer_specs``. Inherit this instead
-    of restating the three no-op seam members.
+    group comes from ``cache_policy._draft_layer_specs``.
     """
+
+    def draft_probs_for(
+        self, segment: PagedDecodeSegment, *, temperature: float
+    ) -> mx.array | None:
+        return None
 
     def kv_specs(self, block_size: int) -> dict[str, KVCacheSpec]:
         return {}

@@ -760,6 +760,7 @@ class MetalModelRunner:
                 controller=self._spec_decode_controller,
                 model_adapter=self._model_adapter,
                 max_model_len=spec.draft_model_config.max_model_len,
+                vocab_size=self._vocab_size,
                 max_num_seqs=self.scheduler_config.max_num_seqs,
                 block_size=self.cache_config.block_size,
                 allow_deferred_zero_k_ingest=(
@@ -2033,12 +2034,10 @@ class MetalModelRunner:
                         logits,
                         spec_reqs,
                         spec_segments,
-                        decode_reqs=decode_reqs,
-                        allow_native_sampling=next_native_rng_key is not None,
                     )
                 else:
                     spec_token_ids = self._spec_decode_controller.verify_greedy(
-                        logits, spec_reqs, spec_segments
+                        logits, spec_reqs, spec_segments, vocab_size=vocab_size
                     )
                 for (decode_index, _, _), sampled_ids in zip(
                     spec_items,
@@ -2211,37 +2210,39 @@ class MetalModelRunner:
         logits: mx.array,
         spec_reqs: Sequence[tuple[str, RequestState]],
         spec_segments: Sequence[PagedDecodeSegment],
-        *,
-        decode_reqs: Sequence[tuple[str, RequestState]],
-        allow_native_sampling: bool,
     ) -> list[list[int]]:
         self._spec_decode_controller.validate_draft_sampling(
             spec_reqs, self.vllm_config.speculative_config
         )
         drafter = self._drafter
-        if not isinstance(drafter, DraftModelProposer):
-            raise RuntimeError(
-                "Random draft verification requires a draft model proposer."
+        if drafter is None:
+            raise RuntimeError("Random draft verification requires a proposer.")
+        draft_probs_by_req = {
+            segment.req_id: drafter.draft_probs_for(
+                segment, temperature=state.sampling_params.temperature
             )
+            for (_, state), segment in zip(spec_reqs, spec_segments, strict=True)
+            if segment.draft_token_ids
+        }
 
-        # Match the backend ordinary decode would use for this batch.
+        # The grammar mask is already applied, and structured-output requests
+        # are ineligible for random draft verification.
         use_native_sampling = (
-            allow_native_sampling
+            self._native_sampling_enabled
             and all(
                 state.generator is None or state.sampling_params.seed is not None
-                for _, state in decode_reqs
+                for _, state in spec_reqs
             )
             and SamplingBatch.params_allow_native_random(
-                [state.sampling_params for _, state in decode_reqs],
-                [len(state.token_ids) - state.prompt_len for _, state in decode_reqs],
-                allow_seed=True,
+                [state.sampling_params for _, state in spec_reqs],
+                [len(state.token_ids) - state.prompt_len for _, state in spec_reqs],
             )
         )
         return self._spec_decode_controller.verify_rejection(
             logits,
             spec_reqs,
             spec_segments,
-            drafter=drafter,
+            draft_probs_by_req=draft_probs_by_req,
             sampler=self._sampler,
             vocab_size=self._vocab_size,
             use_native_sampling=use_native_sampling,

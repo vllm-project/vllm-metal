@@ -727,6 +727,7 @@ class TestPagedAttentionPlanDiagnostics:
             model=SimpleNamespace(),
             block_size=16,
             max_model_len=runner.model_config.max_model_len,
+            vocab_size=runner._vocab_size,
             num_layers=1,
             controller=runner._spec_decode_controller,
             extract_logits=lambda output: output,

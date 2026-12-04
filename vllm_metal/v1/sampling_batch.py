@@ -294,14 +294,14 @@ class SamplingBatch:
         seeded row draws from :func:`native_sampling_key` instead of the shared
         step key.
 
-        Uses greedy argmax when the batch allows it. Otherwise the shared Metal
-        sampler draws from the first ``vocab_size`` logits to exclude padded
-        LM-head columns. The caller owns evaluation and RNG state.
+        Greedy argmax and the shared Metal sampler both use the first
+        ``vocab_size`` logits. The caller owns evaluation and RNG state.
         ``next_native_rng_key`` advances the engine counter only when an unseeded
         random row needs a draw.
         Raises on batches neither native path admits — the caller must not
         let those reach here.
         """
+        logits_2d = logits_2d[..., :vocab_size]
         if cls.params_allow_native_greedy(sampling_params_list, output_lengths):
             return mlx_greedy_tokens(logits_2d)
         random_eligible = cls.params_allow_native_random(
@@ -319,7 +319,7 @@ class SamplingBatch:
                 for sp in sampling_params_list
             )
             return cls._native_random_tokens(
-                logits_2d[..., :vocab_size],
+                logits_2d,
                 sampling_params_list,
                 next_native_rng_key() if needs_engine_key else None,
                 row_keys=row_keys,
@@ -793,6 +793,16 @@ def mlx_greedy_tokens(logits_2d: mx.array) -> mx.array:
     return mx.argmax(logits_2d, axis=-1)
 
 
+def slice_logits_to_vocab(logits: mx.array, vocab_size: int) -> mx.array:
+    """Exclude output-head padding from the sampling vocabulary."""
+    if not 0 < vocab_size <= logits.shape[-1]:
+        raise ValueError(
+            f"Vocabulary size {vocab_size} is invalid for logits "
+            f"with {logits.shape[-1]} columns."
+        )
+    return logits[..., :vocab_size]
+
+
 def compute_random_sampling_probs(
     logits_2d: mx.array,
     batch: SamplingBatch,
@@ -800,26 +810,24 @@ def compute_random_sampling_probs(
     *,
     use_native_sampling: bool,
 ) -> mx.array:
-    """Return the ordinary decode distributions in vocabulary order."""
+    """Return the decode distributions over the valid vocabulary."""
     if not batch.all_random:
         raise ValueError("Expected positive sampling temperatures for all rows.")
+    logits_2d = slice_logits_to_vocab(logits_2d, batch.vocab_size)
     if (
         use_native_sampling
         and not batch.needs_logprobs
         and batch.generators_are_seeded()
         and SamplingBatch.params_allow_native_random(
-            batch.sampling_params_list, batch.output_lengths, allow_seed=True
+            batch.sampling_params_list, batch.output_lengths
         )
     ):
         values, temperatures, token_ids = batch._prepare_native_random_logits(
-            logits_2d[..., : batch.vocab_size], batch.sampling_params_list
+            logits_2d, batch.sampling_params_list
         )
         probs = mx.softmax(values / temperatures[:, None], axis=-1)
         if token_ids is not None:
             probs = mx.put_along_axis(mx.zeros_like(probs), token_ids, probs, axis=-1)
-        padding = logits_2d.shape[-1] - probs.shape[-1]
-        if padding:
-            probs = mx.pad(probs, ((0, 0), (0, padding)))
         return probs
 
     mx.eval(logits_2d)
@@ -854,6 +862,7 @@ def sample_from_logits(
     The bridged tensor aliases ``logits_2d``, so a penalized call rewrites the
     caller's array; callers pass logits they do not read again.
     """
+    logits_2d = logits_2d[..., : batch.vocab_size]
     if batch.can_use_native_greedy() and not batch.needs_logprobs:
         tokens = mlx_greedy_tokens(logits_2d)
         mx.eval(tokens)
