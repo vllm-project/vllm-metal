@@ -13,7 +13,7 @@ from tests.gqa_test_utils import (
     _primitive,
     _run_primitive,
 )
-from tests.test_gqa_paged_decode import GQA_GEOMETRIES
+from tests.test_gqa_paged_decode import GQA_GEOMETRIES, GQA_SIMD_GROUPS_PER_CORE
 from vllm_metal.metal import get_ops
 
 
@@ -331,8 +331,8 @@ def test_forced_batched_kernels_with_ragged_tails(q, kv, head, block, dtype):
 
 @pytest.mark.parametrize("q,kv,head,block", GQA_GEOMETRIES)
 def test_automatic_batch_route_matches_reference(q, kv, head, block):
-    # 40 cores, two rows: 21 / 28 / 42 full partitions per row for Q32/24/16.
-    per_row = {32: 21, 24: 28, 16: 42}[q]
+    # 40 cores, two rows: the fewest full partitions per row that meet the budget.
+    per_row = -(-GQA_SIMD_GROUPS_PER_CORE * 40 // (2 * q))
     full_tokens = GQA_PARTITION_SIZE * per_row
     lengths = [full_tokens + 1, full_tokens + 3]
     out, ref = _run_primitive(

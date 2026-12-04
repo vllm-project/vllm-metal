@@ -45,9 +45,6 @@ struct GqaDecodeGeometry {
   int head_size;
   int block_size;
 };
-// The last four were measured on M5 with the unwindowed producer over a
-// window's worth of tokens (#1272), which is what a full-attention layer of
-// that length runs, so they are admitted for both layer types.
 constexpr std::array<GqaDecodeGeometry, 11> kGqaDecodeGeometries = {{
     {32, 8, 128, 16},
     {24, 8, 128, 16},

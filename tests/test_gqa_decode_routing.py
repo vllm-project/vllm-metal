@@ -631,28 +631,19 @@ def test_default_partition_executes_and_matches_oracle(q, kv, head, block, offse
     _assert_close(out, ref, mx.bfloat16)
 
 
-def _require_window_work(query_heads: int, window: int, requests: int) -> None:
-    """Positive windowed tests need the budget met over the visible span."""
-    cores = get_ops().detected_gpu_core_count()
-    if cores <= 0:
-        pytest.skip("GPU core count unavailable: GQA conservatively disabled")
-    work = query_heads * requests * (window // GQA_PARTITION_SIZE)
-    if work < GQA_SIMD_GROUPS_PER_CORE * cores:
-        pytest.skip("The visible span is below the GQA work budget on this GPU")
-
-
 def test_sliding_layer_takes_gqa_over_its_window() -> None:
     """One request: native plans its own window, counting only visible work."""
-    _require_window_work(NUM_QUERY_HEADS, 4096, 1)
-    out, ref = _run_primitive(
-        [32768 + 5],
-        mx.bfloat16,
-        interleaved=True,
-        seed=1272,
-        sliding_window=4096,
-        num_decode_requests=1,
-    )
-    assert _dispatch_family() == "gqa_decode"
+    # Budget 330 at 10 cores; 32 heads x 16 visible partitions = 512.
+    with _gpu_cores(10):
+        out, ref = _run_primitive(
+            [32768 + 5],
+            mx.bfloat16,
+            interleaved=True,
+            seed=1272,
+            sliding_window=4096,
+            num_decode_requests=1,
+        )
+        assert _dispatch_family() == "gqa_decode"
     _assert_close(out, ref, mx.bfloat16)
 
 
@@ -674,10 +665,6 @@ def test_sliding_model_geometries_take_gqa_on_both_layer_types(
     lengths = [window - 7, 2 * window + 3, 5000, window, 3 * window + 17, 4097]
     requests = 16
     lengths = (lengths * 3)[:requests]
-    visible = sum(min(n, window) // GQA_PARTITION_SIZE for n in lengths)
-    cores = get_ops().detected_gpu_core_count()
-    if cores <= 0 or q * visible < GQA_SIMD_GROUPS_PER_CORE * cores:
-        pytest.skip("The visible span is below the GQA work budget on this GPU")
     common = {
         "interleaved": True,
         "seed": 1273,
@@ -691,10 +678,14 @@ def test_sliding_model_geometries_take_gqa_on_both_layer_types(
         "gqa_lengths": lengths,
     }
     # One plan for the forward: the sliding layer counts only its window.
+    # Budget 330 at 10 cores; the 8-head rows see 8 x 61 visible partitions.
     for layer_window in (window, -1):
-        out, ref = _run_primitive(lengths, dtype, sliding_window=layer_window, **common)
-        assert _dispatch_family() == "gqa_decode"
-        assert get_ops().last_gqa_num_requests() == requests
+        with _gpu_cores(10):
+            out, ref = _run_primitive(
+                lengths, dtype, sliding_window=layer_window, **common
+            )
+            assert _dispatch_family() == "gqa_decode"
+            assert get_ops().last_gqa_num_requests() == requests
         _assert_close(out, ref, dtype)
 
 
