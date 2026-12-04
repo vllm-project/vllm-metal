@@ -26,6 +26,9 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
+from tests.attention.test_shared_cache_storage import (
+    make_storage as make_hybrid_storage,
+)
 from tests.kv_offload_helpers import (
     device_ptrs,
     gpu_block_bytes,
@@ -564,3 +567,24 @@ class TestConnectorRegistration:
         connector.release_host_pool()
 
         assert (before, at_release) == (LookupResult.HIT, [LookupResult.MISS])
+
+
+def test_hybrid_scheduler_warns_when_chunks_span_blocks(
+    tmp_path, monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """block_size counts tokens per chunk: 32 here is 2 blocks per chunk."""
+    monkeypatch.setattr(
+        "vllm_metal.platform.psutil.virtual_memory",
+        lambda: SimpleNamespace(total=64 * (1 << 30), available=48 * (1 << 30)),
+    )
+    vllm_config = _offloading_engine_config(tmp_path)
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_connector_extra_config["block_size"] = 32
+    storage = make_hybrid_storage(num_blocks=8)
+
+    scheduler = MetalOffloadingConnector(
+        vllm_config, KVConnectorRole.SCHEDULER, storage.config
+    )
+    scheduler.shutdown()
+
+    assert "other prompts restore nothing" in caplog.text

@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.logger import init_logger
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -29,6 +30,8 @@ from vllm_metal.v1.kv_offload.spec import MetalTieringOffloadingSpec
 
 if TYPE_CHECKING:
     from vllm_metal.v1.kv_offload.worker import MetalKVOffloadWorker
+
+logger = init_logger(__name__)
 
 
 def validate_metal_support(kv_cache_config: KVCacheConfig) -> None:
@@ -89,6 +92,7 @@ class MetalOffloadingConnector(OffloadingConnector):
         kv_cache_config: KVCacheConfig,
     ):
         # The worker builds the connector before it allocates the KV cache.
+        recurrent: tuple[MambaSpec, ...] = ()
         if role == KVConnectorRole.WORKER:
             validate_metal_support(kv_cache_config)
         else:
@@ -114,6 +118,15 @@ class MetalOffloadingConnector(OffloadingConnector):
         self._engine_id = kv_transfer_config.engine_id
         if role == KVConnectorRole.SCHEDULER:
             self._scheduler_connectors[self._engine_id] = self
+            # Upstream has resolved every form of blocks_per_chunk by now.
+            assert self.connector_scheduler is not None
+            if recurrent and self.connector_scheduler.config.blocks_per_chunk > 1:
+                logger.warning_once(
+                    "Hybrid KV offloading on Metal with blocks_per_chunk > 1 "
+                    "stores GDN state only when a prompt's last full block ends "
+                    "a chunk, so other prompts restore nothing. Use "
+                    "blocks_per_chunk=1."
+                )
 
     def register_kv_caches(self, kv_caches) -> None:
         from vllm_metal.attention.caches.storage import KVCacheStorage

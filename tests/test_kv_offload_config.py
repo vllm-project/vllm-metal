@@ -468,28 +468,6 @@ def test_non_gdn_hybrid_offloading_fails_before_prefix_cache_validation(
         configure_kv_offloading(vllm_config)
 
 
-def test_gdn_hybrid_offloading_warns_for_multi_block_chunks(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    vllm_config = _base_config(kv_offloading_size=1.0, enable_prefix_caching=True)
-    vllm_config.model_config.is_hybrid = True
-    vllm_config.model_config.hf_text_config.model_type = "qwen3_5"
-    vllm_config.parallel_config.distributed_executor_backend = "uni"
-    vllm_config.kv_transfer_config = SimpleNamespace(
-        kv_connector=None,
-        kv_connector_module_path=None,
-        kv_role=None,
-        kv_connector_extra_config={"blocks_per_chunk": 2},
-    )
-
-    configure_kv_offloading(vllm_config)
-
-    assert (
-        "blocks_per_chunk=2 restores state only at chunk-aligned prefixes"
-        in caplog.text
-    )
-
-
 def test_gdn_hybrid_offloading_requires_prefix_caching() -> None:
     vllm_config = _base_config(kv_offloading_size=1.0)
     vllm_config.model_config.is_hybrid = True
