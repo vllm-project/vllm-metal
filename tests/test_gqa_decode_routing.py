@@ -357,10 +357,10 @@ def test_tiled_key_ranges_preserve_packed_rows_with_translated_pages(
         2,
         inputs["block_size"],
         inputs["max_seq_len"],
-        1,
-        1,
-        inputs["max_decode_context_len"],
-        ops.gqa_decode_length_plan([131]),
+        0,
+        0,
+        0,
+        None,
     ) == (16, False)
     plain = bounded = inputs["query"]
     range_inputs = tuple(
