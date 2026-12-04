@@ -178,14 +178,6 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
                 "KV offloading on Metal supports only GDN hybrid state; "
                 f"the {state_family.label!r} state family is not supported."
             )
-        # Metal also detects MLA from the checkpoint's latent rank.
-        if (
-            model_config.use_mla
-            or getattr(model_config.hf_text_config, "kv_lora_rank", None) is not None
-        ):
-            raise NotImplementedError(
-                "KV offloading on Metal does not support hybrid MLA models."
-            )
         if not cache_config.enable_prefix_caching:
             raise NotImplementedError(
                 "Hybrid KV offloading on Metal requires --enable-prefix-caching."

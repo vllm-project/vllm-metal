@@ -18,7 +18,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.logger import init_logger
-from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -60,11 +59,8 @@ def validate_metal_support(kv_cache_config: KVCacheConfig) -> None:
         and len(kv_cache_config.prefix_cacheable_group_ids) == len(groups)
         and all(
             type(spec) is FullAttentionSpec
-            or (
-                isinstance(spec, MambaSpec)
-                and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
-                and spec.mamba_cache_mode == "align"
-            )
+            # configure_kv_offloading picks the state family before the load.
+            or (isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align")
             for spec in specs
         )
     ):
