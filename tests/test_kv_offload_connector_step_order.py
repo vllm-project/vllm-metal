@@ -299,23 +299,21 @@ def _mla_runtime():
 def _hybrid_runtime():
     from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 
-    return HybridPagedAttentionRuntime.__new__(HybridPagedAttentionRuntime)
+    # Skips building a hybrid plan; only the storage binding matters here.
+    runtime = HybridPagedAttentionRuntime.__new__(HybridPagedAttentionRuntime)
+    runtime._storage = None
+    return runtime
 
 
 @pytest.mark.parametrize(
-    ("runtime_factory", "storage_attribute"),
-    [
-        (_sdpa_runtime, "_storage"),
-        (_mla_runtime, "_storage"),
-        (_hybrid_runtime, "storage"),
-    ],
+    "runtime_factory", [_sdpa_runtime, _mla_runtime, _hybrid_runtime]
 )
 def test_register_hands_the_runtime_storage_to_the_connector(
-    spy_group, runtime_factory, storage_attribute
+    spy_group, runtime_factory
 ):
     runtime = runtime_factory()
     storage = object()
-    setattr(runtime, storage_attribute, storage)
+    runtime._storage = storage
     runner = make_stub_runner(model=SimpleNamespace())
     runner._paged_attention_runtime = runtime
 

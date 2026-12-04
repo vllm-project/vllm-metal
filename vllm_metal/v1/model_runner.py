@@ -1032,7 +1032,7 @@ class MetalModelRunner:
             ),
         ):
             try:
-                storage = getattr(runtime, "storage", None)
+                storage = runtime.storage
             except RuntimeError:
                 storage = None
         if storage is None:
