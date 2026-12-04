@@ -261,6 +261,7 @@ class TestModelLifecycle:
         lifecycle, runner = _make_lifecycle(
             model_config=_runner_model_config(
                 model="org/model",
+                hf_token="test-token",
                 revision=revision,
                 is_multimodal_model=backend == "vlm",
                 hf_config=SimpleNamespace(model_type="lfm3")
@@ -268,17 +269,17 @@ class TestModelLifecycle:
                 else None,
             )
         )
+        runner.vllm_config.load_config.download_dir = "/model-cache"
+        hub = {"token": "test-token", "cache_dir": "/model-cache"}
         runner._is_pooling = backend == "pooling"
         resolve_path = Mock(return_value="resolved/model")
         monkeypatch.setattr(model_lifecycle, "get_model_download_path", resolve_path)
         request = GenerationLoadRequest.from_runner(runner, _mode_adapter("native"))
         assert request.is_vlm is (backend == "vlm")
         if backend == "offload":
-            monkeypatch.setattr(
-                model_lifecycle,
-                "get_config",
-                lambda: SimpleNamespace(moe_expert_cache_bytes=4096),
-            )
+            runner.vllm_config.additional_config = {
+                "moe_expert_offload": {"cache_gb": 4096 / 2**30}
+            }
             install_experts = Mock(return_value=object())
             monkeypatch.setattr(model_lifecycle.ExpertStore, "install", install_experts)
         assert (
@@ -293,30 +294,43 @@ class TestModelLifecycle:
         )
         resolve_path.assert_called_once_with("org/model", revision=revision)
         if backend == "awq":
-            loader.assert_called_once_with("resolved/model", revision=revision)
+            loader.assert_called_once_with("resolved/model", revision=revision, **hub)
         else:
-            download.assert_called_once_with("resolved/model", revision=revision)
+            download.assert_called_once_with(
+                "resolved/model",
+                revision=revision,
+                **({} if backend in {"vlm", "lfm3"} else hub),
+            )
             selected_loader = loader if backend in {"vlm", "lfm3"} else weights_loader
             selected_loader.assert_called_once_with(
                 Path("cached-model"), lazy=backend == "offload"
             )
         if backend == "offload":
             install_experts.assert_called_once_with(
-                model, "resolved/model", revision, 4096
+                model, "cached-model", revision, 4096
             )
             assert runner._expert_store is install_experts.return_value
         if backend not in {"vlm", "lfm3"}:
-            detect_awq.assert_called_once_with("resolved/model", revision=revision)
+            detect_awq.assert_called_once_with(
+                "resolved/model", revision=revision, **hub
+            )
 
+    @pytest.mark.parametrize(
+        "shard", ["layers-0.safetensors", "model-part.safetensors"]
+    )
     def test_private_mlx_lm_compatible_model_path_adapts_indexed_custom_shards(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shard: str
     ) -> None:
         model_dir = tmp_path / "model"
         model_dir.mkdir()
         for name in ("config.json", "tokenizer.json", "tokenizer_config.json"):
             (model_dir / name).write_text("{}", encoding="utf-8")
 
-        for name in ("layers-0.safetensors", "outside.safetensors", "mtp.safetensors"):
+        for name in (
+            shard,
+            "outside.safetensors",
+            "mtp.safetensors",
+        ):
             (model_dir / name).write_text("", encoding="utf-8")
 
         (model_dir / "model.safetensors.index.json").write_text(
@@ -324,7 +338,7 @@ class TestModelLifecycle:
                 {
                     "weight_map": {
                         "a": "outside.safetensors",
-                        "b": "layers-0.safetensors",
+                        "b": shard,
                         "c": "mtp.safetensors",
                     }
                 }
@@ -332,15 +346,17 @@ class TestModelLifecycle:
             encoding="utf-8",
         )
 
-        with model_lifecycle._mlx_lm_compatible_model_path(str(model_dir)) as compat:
+        monkeypatch.chdir(tmp_path)
+        with model_lifecycle._mlx_lm_compatible_model_path("model") as compat:
             compat_path = Path(compat)
 
             assert compat_path != model_dir
-            assert (compat_path / "config.json").is_symlink()
+            assert (compat_path / "config.json").read_text() == "{}"
             assert (compat_path / "tokenizer.json").is_symlink()
             compat_shards = sorted(
                 p.name for p in compat_path.glob("model*.safetensors")
             )
+            assert all((compat_path / name).is_file() for name in compat_shards)
             assert compat_shards == [
                 "model-00001-of-00003.safetensors",
                 "model-00002-of-00003.safetensors",
@@ -646,7 +662,7 @@ class TestModelLifecycle:
 
         class _StubAWQLoader:
             @classmethod
-            def for_model(cls, _model_name: str, *, revision: str | None) -> None:
+            def for_model(cls, _model_name: str, **_kwargs: object) -> None:
                 return None
 
         def _load_text(
@@ -1049,11 +1065,11 @@ class TestModelLifecycle:
         class _StubAWQLoader:
             @classmethod
             def for_model(
-                cls, _model_name: str, *, revision: str | None
+                cls, _model_name: str, **_kwargs: object
             ) -> _StubAWQLoader | None:
                 return cls() if is_awq else None
 
-            def load(self, model_path: str, *, revision: str | None) -> object:
+            def load(self, model_path: str, **_kwargs: object) -> object:
                 awq_load_calls.append({"model_path": model_path})
                 return fake_model
 
@@ -1212,7 +1228,7 @@ class TestModelLifecycle:
 
         class _StubAWQLoader:
             @classmethod
-            def for_model(cls, _model_name: str, *, revision: str | None) -> None:
+            def for_model(cls, _model_name: str, **_kwargs: object) -> None:
                 return None
 
         monkeypatch.setitem(sys.modules, "gguf", None)

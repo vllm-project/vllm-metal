@@ -868,7 +868,6 @@ class TestV1SamplingBatch:
         for seed in range(40):
             logits = mx.array([[4.0, 2.0, 0.0, -2.0]], dtype=mx.float32)
             sp = SamplingParams(temperature=2.0, min_p=0.3, seed=seed)
-            assert not SamplingBatch.params_allow_native_random([sp])
             batch = SamplingBatch(
                 [sp],
                 [[1]],

@@ -14,6 +14,7 @@ import torch
 from vllm.config import (
     AuxOutputConfig,
     CacheConfig,
+    LoRAConfig,
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
@@ -220,6 +221,19 @@ class TestMetalPlatform:
                 enable_chunked_prefill=False,
             ),
         )
+
+    def test_moe_offload_budget_is_scoped_to_its_engine(self, monkeypatch) -> None:
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        first, second = (
+            self._detection_platform_config(model="llama", model_type="llama")
+            for _ in range(2)
+        )
+        first.model_config.runner_type = second.model_config.runner_type = "generate"
+        second.model_config.quantization = None
+        first.additional_config = {"moe_expert_offload": {"cache_gb": 0.125}}
+        second.lora_config = LoRAConfig()
+        MetalPlatform.check_and_update_config(first)
+        MetalPlatform.check_and_update_config(second)
 
     def test_device_name(self) -> None:
         """Test device name retrieval."""
@@ -967,12 +981,15 @@ class TestMetalPlatform:
         """
         model_fields: dict[str, object] = {
             "model": "test-model",
+            "quantization": None,
             "is_moe": False,
             "multimodal_config": None,
             "disable_cascade_attn": False,
             "tokenizer": None,
             "max_model_len": 32768,
-            "hf_config": SimpleNamespace(model_type="qwen3"),
+            "hf_config": SimpleNamespace(
+                model_type="qwen3", architectures=["Qwen3ForCausalLM"]
+            ),
             "is_hybrid": False,
             "dtype": torch.float16,
             "enable_sleep_mode": False,
@@ -2051,6 +2068,13 @@ class TestMetalPlatform:
         self._patch_stt_resolution(monkeypatch, is_stt=False)
         MetalPlatform.check_and_update_config(vllm_config)
         assert cache_config.mamba_ssm_cache_dtype == dtype
+
+    def test_sleep_mode_rejected_for_stt_before_startup(self, monkeypatch) -> None:
+        self._patch_stt_resolution(monkeypatch, is_stt=True)
+        config = self._detection_platform_config()
+        config.model_config.enable_sleep_mode = True
+        with pytest.raises(NotImplementedError, match="Sleep mode.*speech-to-text"):
+            MetalPlatform.check_and_update_config(config)
 
     def test_check_and_update_config_applies_stt_scheduler_policy(
         self, monkeypatch: pytest.MonkeyPatch

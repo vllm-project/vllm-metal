@@ -60,8 +60,8 @@ _SEQ_LEN = 4
 _HIDDEN = 8
 _N_HEADS = 2
 _N_KV_HEADS = 2
-_HEAD_DIM = 4  # small enough for fast unit tests
-_CACHE_HEAD_DIM = 8  # Gemma4-style: cache wider than layer head_dim
+_HEAD_DIM = 64  # smallest head size the paged kernel serves
+_CACHE_HEAD_DIM = 128  # Gemma4-style: cache wider than layer head_dim
 
 
 @pytest.fixture(autouse=True)
@@ -220,7 +220,7 @@ class TestPadQKVToCacheHeadDim:
         assert vp is v
 
     def test_pads_last_axis_with_zeros(self) -> None:
-        # Arrange — Gemma4 sliding layer: head_dim=4, cache_head_dim=8
+        # Arrange — Gemma4 sliding layer: head_dim=64, cache_head_dim=128
         shape = (_BATCH, _N_HEADS, _SEQ_LEN, _HEAD_DIM)
         q = mx.ones(shape)
         k = mx.ones(shape)
@@ -905,21 +905,22 @@ class TestSDPAForward:
         """DeepSeek exposes ``num_kv_heads``, not ``num_key_value_heads``."""
         from mlx_lm.models.deepseek import DeepseekAttention, ModelArgs
 
+        n_heads, n_kv_heads, head_dim = 4, 2, 64
         args = ModelArgs(
             model_type="deepseek",
             vocab_size=32,
-            hidden_size=16,
+            hidden_size=n_heads * head_dim,
             intermediate_size=32,
             num_hidden_layers=1,
-            num_attention_heads=4,
-            num_key_value_heads=2,
+            num_attention_heads=n_heads,
+            num_key_value_heads=n_kv_heads,
         )
         inner = DeepseekAttention(args)
-        x = mx.zeros((1, 2, 16), dtype=mx.float16)
+        x = mx.zeros((_BATCH, _SEQ_LEN, args.hidden_size), dtype=mx.float16)
         cache = make_kv_cache(
             num_layers=1,
-            num_kv_heads=2,
-            head_dim=4,
+            num_kv_heads=n_kv_heads,
+            head_dim=head_dim,
             num_blocks=1,
             block_size=8,
             dtype=mx.float16,
@@ -951,28 +952,22 @@ class TestSDPAForward:
                 captured["scale"] = scale
                 return mx.zeros_like(_query)
 
-        with (
-            patch.object(sdpa_mod, "get_ops", return_value=_FakeOps()),
-            patch.object(
-                sdpa_mod,
-                "truncate_padded_output",
-                return_value=mx.zeros((1, 2, 16), dtype=mx.float16),
-            ),
-        ):
+        with patch.object(sdpa_mod, "get_ops", return_value=_FakeOps()):
             output, (keys, values) = sdpa_forward(
                 inner,
                 x,
-                _make_ctx(2),
+                _make_ctx(_SEQ_LEN),
                 cache,
                 layer_idx=0,
             )
 
         mx.eval(output, keys, values)
-        assert output.shape == (1, 2, 16)
-        assert keys.shape == (1, 2, 2, 4)
-        assert values.shape == (1, 2, 2, 4)
-        assert captured["num_kv_heads"] == 2
-        assert captured["scale"] == 0.5
+        kv_shape = (_BATCH, n_kv_heads, _SEQ_LEN, head_dim)
+        assert output.shape == x.shape
+        assert keys.shape == kv_shape
+        assert values.shape == kv_shape
+        assert captured["num_kv_heads"] == n_kv_heads
+        assert captured["scale"] == head_dim**-0.5
 
     @pytest.mark.parametrize("disabled", [False, True])
     def test_gqa_policy_reaches_primitive(
@@ -1320,7 +1315,7 @@ class TestSDPAForward:
             ModelArgs(
                 model_type="stablelm",
                 vocab_size=32,
-                hidden_size=_HIDDEN,
+                hidden_size=_N_HEADS * _HEAD_DIM,
                 num_attention_heads=_N_HEADS,
                 num_hidden_layers=1,
                 num_key_value_heads=actual_kv_heads,
@@ -2070,7 +2065,7 @@ class TestPhiAttention:
         """is_sdpa accepts ``dense`` and the kernel sees head_dim**-0.5."""
         from mlx_lm.models.phi import ModelArgs, PhiAttention
 
-        n_heads, n_kv_heads, head_dim = 4, 2, 16
+        n_heads, n_kv_heads, head_dim = 4, 2, 64
         hidden = n_heads * head_dim
         inner = PhiAttention(
             ModelArgs(

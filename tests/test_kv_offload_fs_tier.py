@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 from vllm.v1.kv_offload.base import LookupResult, ReqContext
+from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.base import ScheduleEndContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs import io as upstream_io
@@ -224,6 +225,55 @@ def test_blocks_round_trip_through_disk(tmp_path: Path) -> None:
         tier.shutdown()
 
 
+def test_restart_restores_only_the_loaded_weights(tmp_path: Path) -> None:
+    q4, q8 = tmp_path / "q4.gguf", tmp_path / "q8.gguf"
+    q4.write_bytes(b"q4")
+    q8.write_bytes(b"q8")
+    alias = tmp_path / "alias.gguf"
+    alias.symlink_to(q4)
+    key = _key(b"same prompt")
+
+    def restart(weights: Path | None, expected: LookupResult) -> None:
+        tier = _tier(tmp_path, gguf_weights_path=str(weights) if weights else None)
+        try:
+            assert _lookup(tier, key, ReqContext(req_id="probe")) is expected
+            if expected is LookupResult.MISS:
+                _store_keys(tier, [key])
+        finally:
+            tier.shutdown()
+
+    for weights in (q4, q8, None):
+        restart(weights, LookupResult.MISS)
+    for weights in (alias, q8, None):
+        restart(weights, LookupResult.HIT)
+    q8.replace(q4)
+    restart(alias, LookupResult.MISS)
+    before = q4.stat()
+    q4.write_bytes(b"v2")
+    os.utime(q4, ns=(before.st_atime_ns, before.st_mtime_ns))
+    restart(q4, LookupResult.MISS)
+
+
+def test_legacy_block_is_evicted_without_being_restored(tmp_path: Path) -> None:
+    key = _key(b"legacy prefix")
+    store = prepare_root_dir(str(tmp_path / "kv-store"))
+    legacy_mapper = FileMapper.from_offloading_spec(
+        store, _fake_spec(BLOCK), parallel_agnostic=True
+    )
+    legacy = Path(legacy_mapper.get_file_name(key))
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(bytes(BLOCK))
+
+    tier = _tier(tmp_path, max_size_gib=BLOCK / (1 << 30))
+    try:
+        assert _lookup(tier, key, ReqContext(req_id="probe")) is LookupResult.MISS
+        _store_keys(tier, [key])
+        assert not legacy.exists()
+        assert Path(tier.file_mapper.get_file_name(key)).is_file()
+    finally:
+        tier.shutdown()
+
+
 def test_failed_load_overrides_cached_hit(tmp_path: Path) -> None:
     """Upstream's failed-load negative cache (vllm#49328) still works here."""
     pool = np.zeros((4, BLOCK), dtype=np.uint8)
@@ -307,6 +357,63 @@ def test_store_cap_evicts_oldest_before_a_store(tmp_path: Path) -> None:
         assert tier._store_bytes == 2 * BLOCK <= tier._max_store_bytes
         assert _lookup(tier, a, ReqContext(req_id="r-a")) is LookupResult.MISS
     finally:
+        tier.shutdown()
+
+
+def test_duplicate_store_does_not_evict_other_block(tmp_path: Path) -> None:
+    tier = _tier(tmp_path, max_size_gib=2.5 * BLOCK / (1 << 30))
+    try:
+        a, b = _key(b"A"), _key(b"B")
+        _store_keys(tier, [a, b])
+        _store_keys(tier, [b], first_job_id=200)
+
+        pa = tier.file_mapper.get_file_name(a)
+        pb = tier.file_mapper.get_file_name(b)
+        assert Path(pa).exists() and Path(pb).exists()
+        assert pa in tier._store_index and pb in tier._store_index
+        assert tier._store_bytes == 2 * BLOCK
+        assert _lookup(tier, a, ReqContext(req_id="duplicate-a")) is LookupResult.HIT
+        assert _lookup(tier, b, ReqContext(req_id="duplicate-b")) is LookupResult.HIT
+    finally:
+        tier.shutdown()
+
+
+def test_concurrent_store_reservations_count_each_new_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Overlapping stores reserve distinct paths together under the cap."""
+    tier = _tier(tmp_path, max_size_gib=2.5 * BLOCK / (1 << 30))
+    started = threading.Event()
+    release = threading.Event()
+    real_store = upstream_io._store_block
+
+    def hold_store(*args, **kwargs):
+        started.set()
+        assert release.wait(timeout=10), "store worker did not get released"
+        real_store(*args, **kwargs)
+
+    try:
+        a, b, c = _key(b"A"), _key(b"B"), _key(b"C")
+        _store_keys(tier, [a])
+
+        monkeypatch.setattr(upstream_io, "_HAS_FSIO_C", False)
+        monkeypatch.setattr(upstream_io, "_store_block", hold_store)
+
+        tier.submit_store(_job(200, [b], 0))
+        assert started.wait(timeout=10), "first store did not start"
+        tier.submit_store(_job(201, [c], 0))
+
+        # B and C together need two blocks. The second submission must make
+        # room for both reservations before either job is accounted.
+        pa = tier.file_mapper.get_file_name(a)
+        assert not Path(pa).exists()
+
+        release.set()
+        assert sorted(_finish(tier)) == [(200, True), (201, True)]
+        assert tier._store_bytes == 2 * BLOCK <= tier._max_store_bytes
+        assert all(Path(tier.file_mapper.get_file_name(key)).exists() for key in (b, c))
+    finally:
+        release.set()
         tier.shutdown()
 
 

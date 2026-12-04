@@ -278,7 +278,6 @@ def patch_sdpa_attention(
     block_size: int,
     *,
     cache_idx_map: dict[int, int] | None = None,
-    only_layers: list[int] | None = None,
 ) -> int:
     """Walk model layers and replace each attention module with a
     ``SDPAPagedAttentionWrapper``.
@@ -291,9 +290,6 @@ def patch_sdpa_attention(
             cache index.  Used for hybrid models so that a compact
             ``MetalPagedKVCache`` (SDPA layers only) is indexed correctly.
             When ``None``, ``layer_idx`` is used directly.
-        only_layers: If provided, only patch these layer indices and skip
-            the rest.  Used by hybrid runtime to avoid wrapping linear
-            attention layers that have no kernel implementation yet.
 
     Returns the number of patched layers.
     """
@@ -302,10 +298,10 @@ def patch_sdpa_attention(
     num_loops = find_num_loops(model)
     looped = num_loops > 1
     if looped:
-        if cache_idx_map is not None or only_layers is not None:
+        if cache_idx_map is not None:
             raise NotImplementedError(
                 "Looped models (num_loops > 1) need one KV cache layer per "
-                "loop of every layer; cache_idx_map / only_layers are unsupported."
+                "loop of every layer; cache_idx_map is unsupported."
             )
         num_layers = len(find_layers(model))
         if kv_cache.num_layers != num_loops * num_layers:
@@ -339,4 +335,4 @@ def patch_sdpa_attention(
             ),
         )
 
-    return walk_and_wrap(model, wrap_layer, only_layers=only_layers)
+    return walk_and_wrap(model, wrap_layer)

@@ -189,24 +189,12 @@ class TestMLAPagedAttentionWrapperFallback:
         )
 
         x = mx.zeros((1, 3, 64))
-        result = wrapper(x, mask=None, cache=None)
-
-        inner.assert_called_once_with(x, mask=None, cache=None)
-        assert result is sentinel
-
-    def test_passes_mask_and_cache_to_inner(self) -> None:
-        inner = MagicMock(return_value=mx.zeros((1, 2, 32)))
-        latent_cache = MagicMock(spec=MLAPagedLatentCache)
-        wrapper = MLAPagedAttentionWrapper(
-            inner, layer_idx=1, latent_cache=latent_cache
-        )
-        x = mx.zeros((1, 2, 32))
         mask = object()
         cache = object()
-
-        wrapper(x, mask=mask, cache=cache)
+        result = wrapper(x, mask=mask, cache=cache)
 
         inner.assert_called_once_with(x, mask=mask, cache=cache)
+        assert result is sentinel
 
 
 _HIDDEN = 32

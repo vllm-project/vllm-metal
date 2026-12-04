@@ -230,8 +230,6 @@ class SamplingBatch:
     def params_allow_native_random(
         sampling_params_list: Sequence[SamplingParams],
         output_lengths: Sequence[int] | None = None,
-        *,
-        allow_seed: bool = False,
     ) -> bool:
         """Whether the native MLX sampler supports *sampling_params_list*.
 
@@ -248,8 +246,7 @@ class SamplingBatch:
         return not SamplingBatch._min_tokens_pending(
             sampling_params_list, output_lengths
         ) and all(
-            (allow_seed or sp.seed is None)
-            and sp.frequency_penalty == 0.0
+            sp.frequency_penalty == 0.0
             and sp.presence_penalty == 0.0
             and sp.repetition_penalty == 1.0
             and sp.num_logprobs is None
@@ -289,14 +286,12 @@ class SamplingBatch:
         vocab_size: int,
         next_native_rng_key: Callable[[], mx.array] | None,
         output_lengths: Sequence[int],
-        allow_seed: bool = False,
     ) -> mx.array:
         """Build the lazy native token graph for an eligible batch.
 
-        ``output_lengths`` holds the tokens already generated per row. With
-        ``allow_seed`` each seeded row draws from :func:`native_sampling_key`
-        instead of the shared step key; without it, seeded rows are rejected
-        as a gate desync.
+        ``output_lengths`` holds the tokens already generated per row. Each
+        seeded row draws from :func:`native_sampling_key` instead of the shared
+        step key.
 
         Uses greedy argmax when the batch allows it. Otherwise the shared Metal
         sampler draws from the first ``vocab_size`` logits to exclude padded
@@ -309,7 +304,7 @@ class SamplingBatch:
         if cls.params_allow_native_greedy(sampling_params_list, output_lengths):
             return mlx_greedy_tokens(logits_2d)
         random_eligible = cls.params_allow_native_random(
-            sampling_params_list, output_lengths, allow_seed=allow_seed
+            sampling_params_list, output_lengths
         )
         if next_native_rng_key is not None and random_eligible:
             row_keys = None
@@ -333,6 +328,29 @@ class SamplingBatch:
             "Deferred sampling requires a native-greedy or native-random "
             f"eligible batch (native sample key {key_state}, random-eligible="
             f"{random_eligible}) — gate desync."
+        )
+
+    @staticmethod
+    def _apply_min_p_mask(
+        scaled_logits: mx.array,
+        min_p: Sequence[float],
+        *,
+        row_max: mx.array | None = None,
+    ) -> mx.array:
+        """Mask logits below ``max(row) + log(min_p)`` in log space.
+
+        Matches vLLM's ``min_p`` kernel without sorting or computing softmax.
+        Rows with ``min_p <= 0`` stay untouched.
+        """
+        max_logits = (
+            row_max
+            if row_max is not None
+            else mx.max(scaled_logits, axis=-1, keepdims=True)
+        )
+        min_p_values = mx.array(min_p, dtype=mx.float32)[:, None]
+        threshold = max_logits + mx.log(min_p_values)
+        return mx.where(
+            (min_p_values > 0) & (scaled_logits < threshold), -mx.inf, scaled_logits
         )
 
     @staticmethod
@@ -367,10 +385,9 @@ class SamplingBatch:
             kth_value = mx.take_along_axis(sorted_desc, kth_pos, axis=-1)
             sorted_desc = mx.where(sorted_desc < kth_value, -mx.inf, sorted_desc)
         if any(p > 0.0 for p in min_p):
-            min_p_col = mx.array(min_p, dtype=mx.float32)[:, None]
-            sorted_probs = mx.softmax(sorted_desc, axis=-1)
-            keep = sorted_probs >= min_p_col * sorted_probs[..., :1]
-            sorted_desc = mx.where(keep, sorted_desc, -mx.inf)
+            sorted_desc = SamplingBatch._apply_min_p_mask(
+                sorted_desc, min_p, row_max=sorted_desc[..., :1]
+            )
         if any(p < 1.0 for p in top_p):
             top_p_col = mx.array(top_p, dtype=mx.float32)[:, None]
             sorted_probs = mx.softmax(sorted_desc, axis=-1)
@@ -430,17 +447,23 @@ class SamplingBatch:
         )
         values = logits_2d.astype(mx.float32)
         token_ids = None
-        if any(
-            0 < k < logits_2d.shape[1] or p != 1.0 or m != 0.0
-            for k, p, m in zip(top_k, top_p, min_p, strict=True)
-        ):
+        needs_min_p = any(m > 0.0 for m in min_p)
+        needs_sort = any(
+            0 < k < logits_2d.shape[1] or p != 1.0
+            for k, p in zip(top_k, top_p, strict=True)
+        )
+        if needs_min_p or needs_sort:
             # Filters consume scaled logits. Preserve zero for the final greedy draw.
             scales = mx.array(
                 [t if t != 0 else 1.0 for t in temperatures], dtype=mx.float32
             )
-            values, token_ids = cls._sorted_candidate_logits(
-                values / scales[:, None], top_k, top_p, min_p
-            )
+            scaled = values / scales[:, None]
+            if needs_sort:
+                values, token_ids = cls._sorted_candidate_logits(
+                    scaled, top_k, top_p, min_p
+                )
+            else:
+                values = cls._apply_min_p_mask(scaled, min_p)
             temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
         return get_ops().gumbel_sample(
             values,
@@ -817,7 +840,7 @@ def sample_from_logits(
         and not batch.needs_logprobs
         and batch.generators_are_seeded()
         and SamplingBatch.params_allow_native_random(
-            batch.sampling_params_list, batch.output_lengths, allow_seed=True
+            batch.sampling_params_list, batch.output_lengths
         )
     ):
         tokens = SamplingBatch.native_sample_tokens(
@@ -826,7 +849,6 @@ def sample_from_logits(
             vocab_size=batch.vocab_size,
             next_native_rng_key=next_native_rng_key,
             output_lengths=batch.output_lengths,
-            allow_seed=True,
         )
         mx.eval(tokens)
         return _SamplingResult(tokens.tolist())
