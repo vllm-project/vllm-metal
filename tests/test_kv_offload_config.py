@@ -678,3 +678,125 @@ def test_default_pool_follows_the_kv_cache_dtype(cache_dtype, expected) -> None:
     from vllm_metal.v1.kv_offload.config import _kv_dtype_bytes
 
     assert _kv_dtype_bytes(cache_dtype, torch.float16) == expected
+
+
+def _attach_offloading_source(vllm_config: SimpleNamespace, source: str | None) -> None:
+    if source == "size":
+        vllm_config.cache_config.kv_offloading_size = 1.0
+    elif source is not None:
+        vllm_config.kv_transfer_config = SimpleNamespace(
+            kv_connector=source,
+            kv_connector_module_path=None,
+            kv_role="kv_both",
+            kv_connector_extra_config={},
+        )
+
+
+@pytest.mark.parametrize(
+    "source", [None, "size", "OffloadingConnector", "MetalOffloadingConnector"]
+)
+def test_diffusion_rejected_at_config_time(
+    monkeypatch: pytest.MonkeyPatch, source: str | None
+) -> None:
+    """Diffusion models use mixed sliding+full KV with canvas rollback and
+    must fail before weights load when KV offloading is configured."""
+    monkeypatch.setattr(MetalPlatform, "_serves_diffusion", False)
+    monkeypatch.setattr(MetalPlatform, "_diffusion_canvas_length", None)
+
+    vllm_config = _base_config()
+    vllm_config.model_config.is_diffusion = True
+    vllm_config.model_config.hf_config = SimpleNamespace(model_type="diffusion_gemma")
+    vllm_config.diffusion_config = SimpleNamespace(canvas_length=32)
+    _attach_offloading_source(vllm_config, source)
+
+    if source is None:
+        MetalPlatform.check_and_update_config(vllm_config)
+        assert vllm_config.kv_transfer_config is None
+    else:
+        with pytest.raises(NotImplementedError, match="diffusion"):
+            MetalPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [None, "NixlConnector", "size", "OffloadingConnector", "MetalOffloadingConnector"],
+)
+def test_stt_rejected_at_config_time(
+    monkeypatch: pytest.MonkeyPatch, source: str | None
+) -> None:
+    """STT runners own no paged KV cache; fail at config time before weights
+    load or default host-pool sizing runs."""
+    import vllm_metal.v1.kv_offload.config as config_module
+
+    monkeypatch.setattr(
+        "vllm_metal.stt.detection.is_stt_model",
+        lambda _model, *, revision: True,
+    )
+    monkeypatch.setattr(
+        config_module,
+        "default_host_pool_bytes",
+        lambda _cfg: pytest.fail("STT must fail before host-pool sizing"),
+    )
+
+    vllm_config = _base_config(enable_prefix_caching=True)
+    _attach_offloading_source(vllm_config, source)
+
+    if source in (None, "NixlConnector"):
+        MetalPlatform.check_and_update_config(vllm_config)
+        assert vllm_config.cache_config.enable_prefix_caching is False
+    else:
+        with pytest.raises(NotImplementedError, match="STT"):
+            MetalPlatform.check_and_update_config(vllm_config)
+
+
+def _mps_config() -> SimpleNamespace:
+    vllm_config = _base_config()
+    vllm_config.additional_config = {}
+    vllm_config.parallel_config.world_size = 1
+    vllm_config.compilation_config = SimpleNamespace(mode=None, cudagraph_mode=None)
+    vars(vllm_config.model_config).update(
+        get_head_size=lambda: 128,
+        is_encoder_decoder=False,
+        is_diffusion=False,
+        is_mm_prefix_lm=False,
+        is_moe=False,
+        has_inner_state=False,
+        dtype=torch.float16,
+        enforce_eager=False,
+    )
+    return vllm_config
+
+
+@pytest.mark.parametrize(
+    "source", [None, "size", "OffloadingConnector", "MetalOffloadingConnector"]
+)
+def test_mps_backend_rejects_kv_offloading_at_config_time(
+    monkeypatch: pytest.MonkeyPatch, source: str | None
+) -> None:
+    """--kv-offloading-size must fail inside check_and_update_config on MPS
+    rather than slipping past configure_mps and failing after worker spawn."""
+    monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+    monkeypatch.setattr(MetalPlatform, "_serves_omni", False)
+    monkeypatch.setattr(MetalPlatform, "_mps_speculative", False)
+
+    vllm_config = _mps_config()
+    _attach_offloading_source(vllm_config, source)
+
+    if source is None:
+        MetalPlatform.check_and_update_config(vllm_config)
+        assert (
+            vllm_config.parallel_config.worker_cls
+            == "vllm_metal.pytorch_backend.worker.MPSWorker"
+        )
+    else:
+        with pytest.raises(NotImplementedError, match="KV transfer"):
+            MetalPlatform.check_and_update_config(vllm_config)
+
+
+def test_configure_kv_offloading_rejects_non_mlx_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+    vllm_config = _base_config(kv_offloading_size=1.0)
+    with pytest.raises(NotImplementedError, match="MLX backend only"):
+        configure_kv_offloading(vllm_config)
