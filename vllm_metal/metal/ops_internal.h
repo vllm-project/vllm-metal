@@ -75,7 +75,6 @@ constexpr size_t kGqaMaxScratchBytes = 512 * 1024 * 1024;
 struct GqaDecodeLengthPlan {
   int num_requests = 0;
   int max_length = 0;
-  int64_t total_length = 0;
   int64_t full_partitions = 0;
   std::shared_ptr<const std::vector<int64_t>> partition_offsets;
   // Each row's context length, for counting a sliding layer's visible work.
@@ -83,7 +82,6 @@ struct GqaDecodeLengthPlan {
 
   bool operator==(const GqaDecodeLengthPlan& other) const {
     return num_requests == other.num_requests && max_length == other.max_length &&
-        total_length == other.total_length &&
         full_partitions == other.full_partitions &&
         same(partition_offsets, other.partition_offsets) &&
         same(lengths, other.lengths);
@@ -120,7 +118,6 @@ static GqaDecodeLengthPlan gqa_decode_length_plan(const Lengths& context_lens) {
     if (length <= 0) return {};
     ++plan.num_requests;
     plan.max_length = std::max(plan.max_length, length);
-    plan.total_length += length;
     plan.full_partitions += length / kGqaPartitionSize;
     lengths->push_back(length);
     if (offsets) {
