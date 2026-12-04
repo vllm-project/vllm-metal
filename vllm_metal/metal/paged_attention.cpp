@@ -566,8 +566,7 @@ static void dispatch_paged_attention_v2_reduce(
     const std::string& dt, bool use_sinks, const array* sinks,
     bool use_tq_fc, int partition_size = kPartitionSize,
     MTL::ComputePipelineState* rkernel = nullptr,
-    const array* partition_offsets = nullptr, int visible_window = -1,
-    bool concurrent = false) {
+    const array* partition_offsets = nullptr, int visible_window = -1) {
   if (rkernel == nullptr) {
     rkernel = paged_attention_v2_reduce_kernel(
         d, dt, head_size, partition_size, use_sinks, use_tq_fc,
@@ -580,8 +579,6 @@ static void dispatch_paged_attention_v2_reduce(
     throw std::invalid_argument(
         "paged attention reduction exceeds the device threadgroup memory limit");
   }
-  // The producer's partials are not hazard-tracked inside a concurrent scope.
-  if (concurrent) enc.barrier();
   enc.set_compute_pipeline_state(rkernel);
   enc.set_threadgroup_memory_length(reduce_shmem, 0);
   enc.set_output_array(out, 0);
@@ -937,19 +934,14 @@ struct PagedAttentionEncoding {
   std::string dt;
   std::string k_cache_dt;
   std::string v_cache_dt;
-  // Encoded inside the mixed split's concurrent scope, where MLX inserts no
-  // hazard barriers: a split-KV reduce must add its own.
-  bool concurrent = false;
 };
 
 // Split-KV scratch factory shared by the split paths below: partial output
 // + softmax (max, exp-sum) stats.  Tiny (~64 KB tmp_out @ conc=1/8K).
-// add_temporary keeps them alive until the command buffer completes. Outside
-// a concurrent scope, MLX inserts the barrier between the two dispatches from
-// input/output dependency tracking (set_output here -> set_input in the
-// reduce), mirroring MLX's own sdpa_vector_2pass. Inside one it tracks no
-// hazards, so the reduce adds an explicit barrier (see
-// PagedAttentionEncoding::concurrent).
+// add_temporary keeps them alive until the command buffer completes; MLX
+// auto-inserts a barrier between the two dispatches via input/output
+// dependency tracking (set_output here -> set_input in the reduce),
+// mirroring MLX's own sdpa_vector_2pass.
 static array make_paged_attention_temp(
     metal::CommandEncoder& enc, Shape shape, Dtype dtype) {
   array a(std::move(shape), dtype, nullptr, {});
@@ -1060,7 +1052,7 @@ static void dispatch_paged_attention_gqa_decode(
       metadata.num_heads, metadata.head_size,
       gqa_num_partitions, encoding.dt, /*use_sinks=*/false, nullptr,
       /*use_tq_fc=*/tq, plan.gqa_partition_size, gqa_rkernel,
-      plan.compact ? &*g_offsets : nullptr, window, encoding.concurrent);
+      plan.compact ? &*g_offsets : nullptr, window);
   return;
 }
 
@@ -1156,15 +1148,24 @@ static void dispatch_paged_attention_per_token(
       *encoding.device, enc, arrays.out, exp_sums, max_logits, tmp_out,
       arrays.seq_lens, arrays.cu_seqlens_q, plan.num_seqs, plan.total_q_tokens,
       metadata.num_heads, metadata.head_size, plan.max_num_partitions, encoding.dt,
-      kernel_plan.use_sinks, arrays.sinks, kernel_plan.use_tq, kPartitionSize,
-      nullptr, nullptr, /*visible_window=*/-1, encoding.concurrent);
+      kernel_plan.use_sinks, arrays.sinks, kernel_plan.use_tq);
 }
 
 static void dispatch_paged_attention_mixed(
     const PagedAttentionArrays& arrays, const PagedAttentionMetadata& metadata,
     const PagedAttentionPlan& plan);
 
-static void dispatch_paged_attention_v2_online(
+// One call's route and encoding state, chosen before anything is encoded.
+// It refers to the caller's arrays and length plan: encode it while they live.
+struct PreparedPagedAttention {
+  PagedAttentionMetadata metadata;
+  PagedAttentionArrays arrays;
+  PagedAttentionEncoding encoding;
+  PagedAttentionPlan plan;
+  MTL::ComputePipelineState* gqa_rkernel = nullptr;
+};
+
+static PreparedPagedAttention plan_paged_attention(
     array& out, const array& query,
     const array& key_cache, const array& value_cache,
     int num_kv_heads, float scale, float softcap,
@@ -1193,8 +1194,7 @@ static void dispatch_paged_attention_v2_online(
     int decode_only_rows = 0, bool gqa_disabled = false,
     bool force_gqa = false,
     const GqaDecodeLengthPlan& gqa_length_plan = {},
-    int nax_split_hint = -1, int nax_prefill_split_hint = -1,
-    bool concurrent = false) {
+    int nax_split_hint = -1, int nax_prefill_split_hint = -1) {
   int head_size = static_cast<int>(query.shape(2));
   PagedAttentionMetadata metadata{
       gqa_length_plan, query.dtype(), key_cache.dtype(), value_cache.dtype()};
@@ -1230,7 +1230,6 @@ static void dispatch_paged_attention_v2_online(
       key_scale_cache, value_scale_cache, key_zero_cache, v_centroids,
       sinks, mm_prefix_ranges, s};
   PagedAttentionEncoding encoding;
-  encoding.concurrent = concurrent;
   auto plan = select_paged_attention_route(
       metadata,
       [&]() {
@@ -1263,7 +1262,11 @@ static void dispatch_paged_attention_v2_online(
       plan.route = plan.fallback;
     }
   }
+  return {metadata, arrays, encoding, plan, gqa_rkernel};
+}
 
+static void encode_paged_attention(const PreparedPagedAttention& prepared) {
+  const auto& [metadata, arrays, encoding, plan, gqa_rkernel] = prepared;
   switch (plan.route) {
     case PagedAttentionRoute::MixedNaxSplit:
     case PagedAttentionRoute::MixedNaxUnsplit:
@@ -1274,9 +1277,11 @@ static void dispatch_paged_attention_v2_online(
     case PagedAttentionRoute::NaxUnsplit:
       record_paged_dispatch(PagedDispatch::NaxPrefill);
       dispatch_paged_attention_nax(
-          out, query, key_cache, value_cache, num_kv_heads, scale, softcap,
-          block_tables, seq_lens, cu_seqlens_q, block_size, max_seq_len, sliding_window,
-          0, s, sinks, plan.route == PagedAttentionRoute::NaxSplit);
+          arrays.out, arrays.query, arrays.key_cache, arrays.value_cache,
+          metadata.num_kv_heads, metadata.scale, metadata.softcap,
+          arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
+          metadata.block_size, metadata.max_seq_len, metadata.sliding_window,
+          0, arrays.s, arrays.sinks, plan.route == PagedAttentionRoute::NaxSplit);
       return;
     // TurboQuant stays excluded from the tiled kernel. Sink prefill can use it:
     // pagedattention_tiled.metal folds the sink into each row's denominator-only
@@ -1284,9 +1289,11 @@ static void dispatch_paged_attention_v2_online(
     case PagedAttentionRoute::Tiled:
       record_paged_dispatch(PagedDispatch::TiledPrefill);
       dispatch_paged_attention_tiled(
-          out, query, key_cache, value_cache, num_kv_heads, scale, softcap,
-          block_tables, seq_lens, cu_seqlens_q, block_size, max_seq_len,
-          sliding_window, 0, *plan.tile_config, s, sinks, mm_prefix_ranges);
+          arrays.out, arrays.query, arrays.key_cache, arrays.value_cache,
+          metadata.num_kv_heads, metadata.scale, metadata.softcap,
+          arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
+          metadata.block_size, metadata.max_seq_len, metadata.sliding_window,
+          0, *plan.tile_config, arrays.s, arrays.sinks, arrays.mm_prefix_ranges);
       return;
     case PagedAttentionRoute::GqaDecode:
       dispatch_paged_attention_gqa_decode(arrays, metadata, plan, encoding, gqa_rkernel);
@@ -1314,58 +1321,63 @@ static void dispatch_paged_attention_mixed(
   // into GQA and tightens the bound to the plan's longest decode row.
   const bool prefix_plan =
       metadata.gqa_length_plan.num_requests == metadata.num_decode_requests;
+  const GqaDecodeLengthPlan no_length_plan;
+  const PreparedPagedAttention decode = plan_paged_attention(
+      arrays.out, arrays.query, arrays.key_cache, arrays.value_cache,
+      metadata.num_kv_heads, metadata.scale, metadata.softcap,
+      arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
+      metadata.block_size,
+      prefix_plan ? metadata.gqa_length_plan.max_length : decode_max_seq_len,
+      metadata.sliding_window, metadata.window_seqlen_q, arrays.s,
+      arrays.key_scale_cache, arrays.value_scale_cache,
+      arrays.key_zero_cache, arrays.v_centroids,
+      metadata.use_turboquant, metadata.k_bits, metadata.v_bits, arrays.sinks, nullptr,
+      metadata.num_decode_requests, metadata.num_decode_tokens,
+      metadata.max_decode_context_len,
+      metadata.num_decode_tokens, metadata.gqa_disabled, /*force_gqa=*/false,
+      prefix_plan ? metadata.gqa_length_plan : no_length_plan);
   const bool nax = plan.route == PagedAttentionRoute::MixedNaxSplit ||
       plan.route == PagedAttentionRoute::MixedNaxUnsplit;
-  // Both halves write disjoint rows of `out`, so they are independent on
-  // every GPU. MLX's hazard tracking only sees the shared buffer and would
-  // serialize them; encode them in one concurrent scope instead. A split-KV
-  // reduce inside it adds its own barrier.
-  auto& enc = metal::get_command_encoder(arrays.s);
-  {
-    metal::CommandEncoder::ConcurrentContext scope(enc);
-    // Decode rows lead the batch, so the first prefill sequence starts at
-    // q-block cu_seqlens_q[D] / BQ + D with D = num_decode_requests.
-    if (nax) {
-      dispatch_paged_attention_nax(
-          arrays.out, arrays.query, arrays.key_cache, arrays.value_cache,
-          metadata.num_kv_heads, metadata.scale, metadata.softcap,
-          arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
-          metadata.block_size, metadata.max_seq_len, metadata.sliding_window,
-          metadata.num_decode_tokens / kernels::kNaxBQ + metadata.num_decode_requests,
-          arrays.s, arrays.sinks,
-          plan.route == PagedAttentionRoute::MixedNaxSplit);
-    } else {
-      const int q_block_offset =
-          metadata.num_decode_tokens / plan.tile_config->BQ + metadata.num_decode_requests;
-      dispatch_paged_attention_tiled(
-          arrays.out, arrays.query, arrays.key_cache, arrays.value_cache,
-          metadata.num_kv_heads, metadata.scale, metadata.softcap,
-          arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
-          metadata.block_size, metadata.max_seq_len, metadata.sliding_window,
-          q_block_offset, *plan.tile_config, arrays.s, arrays.sinks,
-          arrays.mm_prefix_ranges);
-    }
-    // The decode dispatch's own diagnostics clear the NAX pipeline record.
-    const int nax_split = g_last_nax_split.load(std::memory_order_relaxed);
-    const int nax_heads_per_tg = g_last_nax_heads_per_tg.load(std::memory_order_relaxed);
-    dispatch_paged_attention_v2_online(
+  // The halves write disjoint rows of `out`; the prefill goes first. A
+  // two-pass decode then overlaps it under MLX's own hazard tracking: its
+  // first pass writes only scratch, and MLX places one barrier before the
+  // reduce, which reads that scratch and writes `out`. A one-pass decode
+  // writes `out` itself, which MLX tracks per buffer and would serialize
+  // behind the prefill, so only those two kernels share a concurrent scope,
+  // as MLX's concatenate does for disjoint slices. Nothing in the scope
+  // depends on anything else in it.
+  std::optional<metal::CommandEncoder::ConcurrentContext> scope;
+  if (decode.plan.route == PagedAttentionRoute::PerToken)
+    scope.emplace(metal::get_command_encoder(arrays.s));
+  // Decode rows lead the batch, so the first prefill sequence starts at
+  // q-block cu_seqlens_q[D] / BQ + D with D = num_decode_requests.
+  if (nax) {
+    dispatch_paged_attention_nax(
         arrays.out, arrays.query, arrays.key_cache, arrays.value_cache,
         metadata.num_kv_heads, metadata.scale, metadata.softcap,
         arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
-        metadata.block_size,
-        prefix_plan ? metadata.gqa_length_plan.max_length : decode_max_seq_len,
-        metadata.sliding_window, metadata.window_seqlen_q, arrays.s,
-        arrays.key_scale_cache, arrays.value_scale_cache,
-        arrays.key_zero_cache, arrays.v_centroids,
-        metadata.use_turboquant, metadata.k_bits, metadata.v_bits, arrays.sinks, nullptr,
-        metadata.num_decode_requests, metadata.num_decode_tokens,
-        metadata.max_decode_context_len,
-        metadata.num_decode_tokens, metadata.gqa_disabled, /*force_gqa=*/false,
-        prefix_plan ? metadata.gqa_length_plan : GqaDecodeLengthPlan{},
-        -1, -1, /*concurrent=*/true);
-    g_last_nax_split.store(nax_split, std::memory_order_relaxed);
-    g_last_nax_heads_per_tg.store(nax_heads_per_tg, std::memory_order_relaxed);
+        metadata.block_size, metadata.max_seq_len, metadata.sliding_window,
+        metadata.num_decode_tokens / kernels::kNaxBQ + metadata.num_decode_requests,
+        arrays.s, arrays.sinks,
+        plan.route == PagedAttentionRoute::MixedNaxSplit);
+  } else {
+    const int q_block_offset =
+        metadata.num_decode_tokens / plan.tile_config->BQ + metadata.num_decode_requests;
+    dispatch_paged_attention_tiled(
+        arrays.out, arrays.query, arrays.key_cache, arrays.value_cache,
+        metadata.num_kv_heads, metadata.scale, metadata.softcap,
+        arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
+        metadata.block_size, metadata.max_seq_len, metadata.sliding_window,
+        q_block_offset, *plan.tile_config, arrays.s, arrays.sinks,
+        arrays.mm_prefix_ranges);
   }
+  // The decode dispatch's own diagnostics clear the NAX pipeline record.
+  const int nax_split = g_last_nax_split.load(std::memory_order_relaxed);
+  const int nax_heads_per_tg = g_last_nax_heads_per_tg.load(std::memory_order_relaxed);
+  encode_paged_attention(decode);
+  scope.reset();
+  g_last_nax_split.store(nax_split, std::memory_order_relaxed);
+  g_last_nax_heads_per_tg.store(nax_heads_per_tg, std::memory_order_relaxed);
   // Keep the decode prefix's GQA selection visible in the diagnostics.
   const int decode_partition = g_last_gqa_partition.load(std::memory_order_relaxed);
   const int decode_requests = g_last_gqa_requests.load(std::memory_order_relaxed);
@@ -1430,7 +1442,7 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
     const array* vc = use_turboquant_ ? &inputs[9] : nullptr;
     const array* sk = use_sinks_ ? &inputs[6] : nullptr;
     const array* mp = use_mm_prefix_ ? &inputs[use_sinks_ ? 7 : 6] : nullptr;
-    dispatch_paged_attention_v2_online(
+    encode_paged_attention(plan_paged_attention(
         out,
         inputs[0],               // query
         inputs[1], inputs[2],    // key_cache, value_cache
@@ -1441,7 +1453,7 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
         ks, vs, kz, vc, use_turboquant_, k_bits_, v_bits_, sk, mp,
         num_decode_requests_, num_decode_tokens_, max_decode_context_len_,
         0, gqa_disabled_, force_gqa_, gqa_length_plan_,
-        nax_split_hint_, nax_prefill_split_hint_);
+        nax_split_hint_, nax_prefill_split_hint_));
   }
 
   const char* name() const override { return "PagedAttention"; }
@@ -1571,7 +1583,7 @@ array paged_attention_primitive_fn(
     }
   }
   if (mm_prefix_ranges != nullptr) {
-    // Every routing condition of dispatch_paged_attention_v2_online that
+    // Every routing condition of select_paged_attention_route that
     // would bypass the tiled kernel is rejected here, eagerly, so a caller
     // gets a ValueError instead of a silently causal image block.
     if (use_turboquant) {
