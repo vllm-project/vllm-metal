@@ -38,10 +38,7 @@ from vllm_metal.attention.impls.sdpa_wrapper import SDPAPagedAttentionWrapper
 from vllm_metal.attention.runtime.sdpa import (
     SDPAPagedAttentionRuntime,
 )
-from vllm_metal.config import (
-    PAGED_ATTENTION_MIN_BLOCKS,
-    MetalConfig,
-)
+from vllm_metal.config import MetalConfig
 from vllm_metal.metal import get_ops
 from vllm_metal.v1.cache_policy import WorkerCachePlanner
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
@@ -441,6 +438,31 @@ class TestUpstreamAttentionStorage:
         assert cache.group_index_for_layer(1) == 1
         assert cache.block_size_for_layer(1) == 16
 
+    def test_rejects_head_size_without_kernel_on_any_layer(self) -> None:
+        """Checks every layer's head size, not only the first layer's."""
+        names = ("layers.0.self_attn", "layers.1.self_attn")
+        groups = [
+            KVCacheGroupSpec(
+                [name],
+                FullAttentionSpec(
+                    block_size=16,
+                    num_kv_heads=num_kv_heads,
+                    head_size=head_size,
+                    dtype=torch.bfloat16,
+                ),
+            )
+            # KV heads keep the groups' page sizes equal, as vLLM requires.
+            for name, num_kv_heads, head_size in zip(
+                names, (1, 8), (256, 32), strict=True
+            )
+        ]
+        config = config_from_vllm_groups(groups, 2)
+
+        with pytest.raises(
+            NotImplementedError, match=r"head_dim=32 \(layer 'layers\.1\.self_attn'\)"
+        ):
+            MetalPagedKVCache.from_upstream(KVCacheStorage(config), names)
+
     def test_cache_policy_binds_engine_layout_without_preallocation(
         self, monkeypatch
     ) -> None:
@@ -618,10 +640,11 @@ class TestUpstreamAttentionStorage:
         planner = WorkerCachePlanner(worker)
         monkeypatch.setattr(runner, "profile_run", lambda: 0)
         monkeypatch.setattr(planner, "get_model_memory_usage", lambda: 0)
+        budget_blocks = 16
         monkeypatch.setattr(
             planner,
             "_metal_limit_bytes",
-            lambda: dense_block_bytes * PAGED_ATTENTION_MIN_BLOCKS,
+            lambda: dense_block_bytes * budget_blocks,
         )
 
         available = planner.determine_available_memory()

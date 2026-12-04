@@ -209,7 +209,14 @@ class TestGdnPlanRejection:
 class TestStateFamilyFactory:
     @pytest.mark.parametrize(
         "model_type",
-        ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_next"],
+        [
+            "prism_hadamard_qwen35",
+            "qwen3_5",
+            "qwen3_5_text",
+            "qwen3_5_moe",
+            "qwen3_5_moe_text",
+            "qwen3_next",
+        ],
     )
     def test_routes_gdn_model_types_to_the_gdn_family(self, model_type: str) -> None:
         plan = build_hybrid_runtime_plan(
@@ -519,7 +526,7 @@ class TestHybridPatchModel:
             ModelArgs(**{**NEMOTRON_H_TINY_ARGS, "hybrid_override_pattern": "M-*M"})
         )
         runtime = _make_nemotron_runtime()
-        initialize_hybrid_runtime(runtime, 2, num_kv_heads=2, head_dim=8)
+        initialize_hybrid_runtime(runtime, 2, num_kv_heads=2)
 
         patched = runtime.patch_model(model)
 
@@ -537,11 +544,11 @@ class TestHybridPatchModel:
             ModelArgs(**{**NEMOTRON_H_TINY_ARGS, "hybrid_override_pattern": "M-*M"})
         )
         runtime_a = _make_nemotron_runtime()
-        initialize_hybrid_runtime(runtime_a, 2, num_kv_heads=2, head_dim=8)
+        initialize_hybrid_runtime(runtime_a, 2, num_kv_heads=2)
         runtime_a.patch_model(model)
         wrapper_before = model.layers[3].mixer
         runtime_b = _make_nemotron_runtime()
-        initialize_hybrid_runtime(runtime_b, 2, num_kv_heads=2, head_dim=8)
+        initialize_hybrid_runtime(runtime_b, 2, num_kv_heads=2)
 
         patched = runtime_b.patch_model(model)
 
@@ -557,7 +564,7 @@ class TestHybridPatchModel:
             ),
             dtype=mx.bfloat16,
         )
-        initialize_hybrid_runtime(runtime, 2, num_kv_heads=2, head_dim=8)
+        initialize_hybrid_runtime(runtime, 2, num_kv_heads=2)
         model = Model(
             ModelArgs(**{**NEMOTRON_H_TINY_ARGS, "hybrid_override_pattern": "M-*M"})
         )

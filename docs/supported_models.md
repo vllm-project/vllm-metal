@@ -57,6 +57,7 @@ unsupported; leave `--video-pruning-rate` unset.
 | --- | --- | --- | --- | --- | --- |
 | Qwen3-VL | 🔵 | | native multimodal paged generation | image and video input | `mlx-community/Qwen3-VL-4B-Instruct-4bit` |
 | Qwen3.5 / 3.6 (dense and MoE) | 🔵 | | native multimodal paged generation | image and video input; FP8 and GGUF checkpoints stay text-only | `mlx-community/Qwen3.5-4B-MLX-4bit` |
+| Ternary-Bonsai 2 / 2.5 (PrismML) | 🔵 | | native multimodal paged generation | image input; `--language-model-only` supported; MLX packs only | `prism-ml/Ternary-Bonsai-2-2B-mlx-2bit` |
 | PaddleOCR-VL | 🔵 | | native multimodal paged generation | image input, no video | `PaddlePaddle/PaddleOCR-VL-1.6` |
 | LFM2-VL / LFM2.5-VL | 🔵 | 🔵 | native multimodal paged generation on the ShortConv text tower | image input, no video; one tile grid plus thumbnail per image; needs a checkpoint packaged for Transformers, which the MLX conversions are not | `LiquidAI/LFM2.5-VL-1.6B` |
 | LFM3-VL | 🔵 | | native multimodal paged generation on the LFM3 text tower | image input, no video; the image processor comes from mlx-vlm | `LiquidAI/LFM3-VL-2B-MLX-4bit` |
@@ -131,13 +132,15 @@ vllm-metal's GGUF engine integration sets `quantization=gguf` from the file
 (vLLM 0.24 moved its in-tree GGUF support to the CUDA/ROCm-only
 [vllm-gguf-plugin](https://github.com/vllm-project/vllm-gguf-plugin)). Dense
 `qwen2`/`qwen3`/`llama`/`mistral`, Qwen3 MoE (`qwen3moe`), and text-only
-Qwen3.5 (`qwen35`) and Gemma 3 (`gemma3`) checkpoints load from a local `.gguf`
-(including llama.cpp's Q4_K_M and Q5_K_M exports) or a remote `repo_id:quant`
-reference and stay quantized in memory. See
+Qwen3.5 (`qwen35`), Qwen3.5 MoE (`qwen35moe`), Gemma 3 (`gemma3`) and dense
+Gemma 4 (`gemma4`) checkpoints load from a local `.gguf` (including llama.cpp's
+Q4_K_M and Q5_K_M exports) or a remote `repo_id:quant` reference and stay
+quantized in memory. See
 [GGUF](gguf.md) for the supported qtypes, exclusions, and serve examples.
 Verified end-to-end on Qwen3-0.6B, Llama-3.2-1B-Instruct, and
 Mistral-7B-Instruct-v0.3 in Q8_0 and Q4_K_M, on Qwen3.5-0.8B Q8_0, 4B
-Q5_K_M, and 9B Q4_K_M, and on Gemma 3 4B Q4_K_M
+Q5_K_M, and 9B Q4_K_M, on Gemma 3 4B Q4_K_M, on Qwen3.6-35B-A3B Q4_K_M, and on
+Gemma 4 E2B Q4_0 and BF16 and 12B Q4_0
 ([#415](https://github.com/vllm-project/vllm-metal/issues/415),
 [#761](https://github.com/vllm-project/vllm-metal/issues/761)).
 
@@ -196,6 +199,7 @@ and TurboQuant are not validated.
 | OLMoE | ✅ | | MHA + full-projection QK norm (paged) | ✅ | `mlx-community/OLMoE-1B-7B-0125-Instruct-4bit` |
 | OLMo 3 | 🔵 | | MHA + per-layer sliding window (paged) | ✅ | `mlx-community/Olmo-3-7B-Instruct-4bit` |
 | Muse Glimmer | 🔵 | | GQA + per-layer sliding window, gated attention with QK norm (paged) | ✅ | `mlx-community/Muse-Glimmer-30B-4bit` |
+| Nanbeige 4.2 | 🔵 | | GQA, weight-tied looped decoder (paged) | ✅ | `mlx-community/Nanbeige4.2-3B-OptiQ-4bit` |
 
 **Hunyuan on MPS:** use `--generation-config vllm` to override the checkpoint’s unsupported `repetition_penalty=1.05` default.
 

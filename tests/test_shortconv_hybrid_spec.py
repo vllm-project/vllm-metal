@@ -37,7 +37,7 @@ def lfm_model(request):
         "vocab_size": 32,
         "hidden_size": 64,
         "num_hidden_layers": 6,
-        "num_attention_heads": 2,
+        "num_attention_heads": 1,
         "num_key_value_heads": 1,
         "max_position_embeddings": 128,
         "norm_eps": 1e-5,
@@ -169,8 +169,8 @@ def test_scheduler_spec_bills_only_the_convolution_tail(lfm_model, mode):
     for index in ATTENTION_INDICES:
         spec = specs[f"layers.{index}.self_attn"]
         assert isinstance(spec, FullAttentionSpec)
-        assert spec.page_size_bytes == 2048
-    assert runner.get_cache_block_size_bytes() == 2 * 2048
+        assert spec.page_size_bytes == 4096
+    assert runner.get_cache_block_size_bytes() == 2 * 4096
 
 
 def test_upstream_scheduler_groups_adopt_conv_names_and_shared_state_pools(lfm_model):

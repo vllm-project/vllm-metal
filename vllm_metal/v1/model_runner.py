@@ -1015,23 +1015,30 @@ class MetalModelRunner:
         """Hand the runtime's KV storage to the KV connector, and build its driver.
 
         Called by the worker after ``initialize_kv_cache`` when a KV connector
-        is configured. Only the SDPA and MLA runtimes' ``KVCacheStorage`` is
-        registered. Hybrid caches have no layout the connector can address.
+        is configured. Paged runtimes register the upstream ``KVCacheStorage``
+        that contains their attention and recurrent pages.
         """
         from vllm_metal.attention.runtime.mla import MLAPagedAttentionRuntime
         from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 
         runtime = self._paged_attention_runtime
         storage = None
-        if isinstance(runtime, (SDPAPagedAttentionRuntime, MLAPagedAttentionRuntime)):
+        if isinstance(
+            runtime,
+            (
+                SDPAPagedAttentionRuntime,
+                MLAPagedAttentionRuntime,
+                HybridPagedAttentionRuntime,
+            ),
+        ):
             try:
                 storage = runtime.storage
             except RuntimeError:
                 storage = None
         if storage is None:
             raise NotImplementedError(
-                "KV offloading on Metal requires the SDPA or MLA paged attention "
-                "runtime with storage bound from the KV cache config; "
+                "KV offloading on Metal requires paged attention with storage "
+                "bound from the KV cache config; "
                 f"{type(runtime).__name__} provides none."
             )
         # MRv2's driver registers the caches it is given. The Metal connector
@@ -1577,7 +1584,11 @@ class MetalModelRunner:
             self._paged_group_block_sizes,
             merge_verify_windows=self.merge_verify_windows,
             tq_prefill_workspace_bytes=self.tq_prefill_workspace_bytes,
-            all_rows_consumed=needs_prompt_logprob_rows,
+            # LoRA routing covers every packed row, so pruning rows (Gemma 4
+            # YOCO) would leave the adapter layers with fewer rows than routes.
+            all_rows_consumed=(
+                needs_prompt_logprob_rows or self._lora.step_uses_adapter
+            ),
         )
         try:
             ctx = get_context()
@@ -1624,7 +1635,7 @@ class MetalModelRunner:
                 )
 
             # ---- forward (lazy graph + async submit) ----
-            offset_caches = [OffsetCache(0) for _ in range(self.num_layers)]
+            offset_caches = [OffsetCache(0, index=i) for i in range(self.num_layers)]
             # On a pipeline-eligible step with a pending deferred sample, the
             # decode inputs are the previous step's lazy tokens (device
             # gather) — the host list still ends in placeholders there.
@@ -1861,7 +1872,7 @@ class MetalModelRunner:
                 self._native_sampling_enabled
                 and not states_missing
                 and SamplingBatch.params_allow_native_random(
-                    decode_params, decode_output_lengths, allow_seed=True
+                    decode_params, decode_output_lengths
                 )
             ),
         )
@@ -1992,11 +2003,11 @@ class MetalModelRunner:
 
         # ---- sample tokens ----
         vocab_size = self._vocab_size
+        # Draft rows use the greedy verifier below. Only plain decode rows
+        # and completed prefills can use the native sampling key.
         next_native_rng_key = (
             self._next_native_sample_key
             if self._native_sampling_enabled
-            and self.vllm_config.speculative_config is None
-            and self._drafter is None
             and grammar_output is None
             and not scheduler_output.has_structured_output_requests
             else None
@@ -3345,7 +3356,6 @@ class MetalModelRunner:
                 self._next_native_sample_key if self._native_sampling_enabled else None
             ),
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
-            allow_seed=True,
         )
         # Submit now: the token buffer is scheduled right after this step's
         # forward and ahead of the next step's encode, so the deferred

@@ -69,11 +69,13 @@ The pool takes memory only as chunks are stored. Level 1 sleep frees it (see
 
 ## Limits
 
-Only uniform full-attention models are supported (GQA, MHA, MQA, and MLA),
-for example Qwen3 dense models or MiniCPM3. Refused at startup:
+Supported layouts are uniform full attention (GQA, MHA, MQA, and MLA),
+and full attention with aligned Gated DeltaNet (GDN) state. Hybrid GDN
+offloading requires prefix caching. The longest reusable prefix ends at a
+boundary where the attention pages and all recurrent checkpoints are present.
+Refused at startup:
 
-- Sliding-window models, and models whose KV cache splits into more than one
-  group (hybrid models).
+- Sliding-window models and other hybrid layouts.
 - Draft-model speculative decoding.
 - Pooling and speech-to-text models.
 - Pipeline and data parallelism, and any executor other than `uni`.
@@ -87,6 +89,11 @@ Block files are named by content hash. With the default
 `--prefix-caching-hash-algo sha256` (or `sha256_cbor`) the hash seed is fixed,
 so a restarted server finds the blocks written before. Stores are not shared
 with vLLM on other platforms.
+
+When restarting with a different GGUF quantization, you can keep the same
+tokenizer and disk directory. Each weight file has its own KV blocks.
+After upgrading from the old layout, the first request for each prefix
+recomputes its blocks. Old files still count toward the disk cap and can be evicted.
 
 With `xxhash` or `xxhash_cbor` the seed is random per process, so a restarted
 server cannot find earlier blocks unless `PYTHONHASHSEED` is set; the server
@@ -104,12 +111,14 @@ the tier would publish nothing.
 ## Operational notes
 
 - **Disk cap.** When a store would cross the cap, the least recently stored or
-  restored blocks are deleted first. Files with a load or store in flight are
+  restored blocks are deleted first. Files from prior hybrid layouts count
+  toward the cap. Files with a load or store in flight are
   never deleted. The cap is per process, so give each server its own
   `root_dir`. A Time Machine local snapshot can hold deleted block files until
   macOS reclaims the space, which it does when the disk runs low.
-- **Changed weights.** The store is keyed by model name and dtype, not by
-  weights. Delete `root_dir` after replacing a checkpoint under the same name.
+- **Changed weights.** GGUF cache identity uses the resolved file path and
+  filesystem metadata, including the change time. For other checkpoints, use
+  a fresh `root_dir` when replacing weights under the same model name.
 - **Permissions.** The store directory is created `0700`, which keeps other
   users out of the block files. Prompt content can be recovered from them.
 - **Backups.** Blocks go under a `.noindex` directory so Spotlight skips them.

@@ -14,6 +14,7 @@ import torch
 from vllm.config import (
     AuxOutputConfig,
     CacheConfig,
+    LoRAConfig,
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
@@ -221,6 +222,19 @@ class TestMetalPlatform:
             ),
         )
 
+    def test_moe_offload_budget_is_scoped_to_its_engine(self, monkeypatch) -> None:
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        first, second = (
+            self._detection_platform_config(model="llama", model_type="llama")
+            for _ in range(2)
+        )
+        first.model_config.runner_type = second.model_config.runner_type = "generate"
+        second.model_config.quantization = None
+        first.additional_config = {"moe_expert_offload": {"cache_gb": 0.125}}
+        second.lora_config = LoRAConfig()
+        MetalPlatform.check_and_update_config(first)
+        MetalPlatform.check_and_update_config(second)
+
     def test_device_name(self) -> None:
         """Test device name retrieval."""
         name = MetalPlatform.get_device_name()
@@ -392,6 +406,28 @@ class TestMetalPlatform:
                 temperature=0, prompt_logprobs=1, prompt_logprob_start=start
             ),
         )
+
+    def test_validate_request_rejects_full_vocab_logprobs_on_mlx(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The MLX runner raises on logprobs=-1, which would kill the engine."""
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+
+        with pytest.raises(
+            VLLMValidationError,
+            match=re.escape("logprobs=-1 is not supported on the MLX backend."),
+        ) as exc_info:
+            MetalPlatform.validate_request(
+                {}, SamplingParams(temperature=0, logprobs=-1)
+            )
+        assert exc_info.value.parameter == "logprobs"
+
+    def test_validate_request_allows_full_vocab_logprobs_on_mps(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+
+        MetalPlatform.validate_request({}, SamplingParams(temperature=0, logprobs=-1))
 
     @pytest.mark.parametrize(
         ("pooling_params", "parameter", "message"),
@@ -826,7 +862,9 @@ class TestMetalPlatform:
         )
 
     @pytest.mark.parametrize("backend", ["mlx", "mps"])
-    @pytest.mark.parametrize("flag", ["enable_trace_replay", "return_sampling_mask"])
+    @pytest.mark.parametrize(
+        "flag", ["enable_trace_replay", "return_sampling_mask", "enable_prompt_embeds"]
+    )
     def test_metal_rejects_unsupported_replay(
         self, monkeypatch: pytest.MonkeyPatch, backend: str, flag: str
     ) -> None:
@@ -943,12 +981,15 @@ class TestMetalPlatform:
         """
         model_fields: dict[str, object] = {
             "model": "test-model",
+            "quantization": None,
             "is_moe": False,
             "multimodal_config": None,
             "disable_cascade_attn": False,
             "tokenizer": None,
             "max_model_len": 32768,
-            "hf_config": SimpleNamespace(model_type="qwen3"),
+            "hf_config": SimpleNamespace(
+                model_type="qwen3", architectures=["Qwen3ForCausalLM"]
+            ),
             "is_hybrid": False,
             "dtype": torch.float16,
             "enable_sleep_mode": False,
@@ -2027,6 +2068,13 @@ class TestMetalPlatform:
         self._patch_stt_resolution(monkeypatch, is_stt=False)
         MetalPlatform.check_and_update_config(vllm_config)
         assert cache_config.mamba_ssm_cache_dtype == dtype
+
+    def test_sleep_mode_rejected_for_stt_before_startup(self, monkeypatch) -> None:
+        self._patch_stt_resolution(monkeypatch, is_stt=True)
+        config = self._detection_platform_config()
+        config.model_config.enable_sleep_mode = True
+        with pytest.raises(NotImplementedError, match="Sleep mode.*speech-to-text"):
+            MetalPlatform.check_and_update_config(config)
 
     def test_check_and_update_config_applies_stt_scheduler_policy(
         self, monkeypatch: pytest.MonkeyPatch

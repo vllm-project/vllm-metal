@@ -15,6 +15,7 @@ from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_KEY,
     DSPARK_DRAFT_QUANTIZATION_Q4,
     get_config,
+    moe_expert_cache_bytes,
 )
 
 if TYPE_CHECKING:
@@ -359,6 +360,12 @@ class MetalPlatform(Platform):
                 "prompt_logprob_start is not supported on the MLX backend.",
                 parameter="prompt_logprob_start",
             )
+        # vLLM admits logprobs=-1 when --max-logprobs is -1 or >= the vocab size.
+        if params.logprobs == -1 and envs.VLLM_METAL_BACKEND == "mlx":
+            raise VLLMValidationError(
+                "logprobs=-1 is not supported on the MLX backend.",
+                parameter="logprobs",
+            )
 
         unsupported_controls = [
             name
@@ -405,11 +412,6 @@ class MetalPlatform(Platform):
         # Upstream's diffusion sampler applies top_k/top_p to the canvas; the
         # Metal one does not, so refuse them rather than ignore them.
         if cls._serves_diffusion:
-            if params.logprobs == -1:
-                raise VLLMValidationError(
-                    "logprobs=-1 is not supported for diffusion models on Metal.",
-                    parameter="logprobs",
-                )
             for name, enabled in (
                 ("prompt_logprobs", params.prompt_logprobs is not None),
                 ("top_k", params.top_k > 0),
@@ -591,7 +593,12 @@ class MetalPlatform(Platform):
             )
         unsupported = [
             name
-            for name in ("enable_trace_replay", "return_sampling_mask")
+            for name in (
+                "enable_trace_replay",
+                "return_sampling_mask",
+                # MLX ignores the embeds; MPS hits MRv2's Triton overlay kernel.
+                "enable_prompt_embeds",
+            )
             if getattr(model_config, name, False)
         ]
         if unsupported:
@@ -629,8 +636,6 @@ class MetalPlatform(Platform):
                 f"k_quant={config.k_quant}, v_quant={config.v_quant}"
             )
 
-        config.apply_moe_expert_offload(add)
-
         logger.debug("Metal config: %s", config)
 
         speculative_config = vllm_config.speculative_config
@@ -650,7 +655,7 @@ class MetalPlatform(Platform):
 
         if model_config is not None and model_config.enable_sleep_mode:
             cls._check_sleep_mode_config(vllm_config, backend)
-        if config.moe_expert_cache_bytes:
+        if moe_expert_cache_bytes(add):
             cls._check_moe_expert_offload_config(vllm_config, backend)
 
         # Set worker class for Metal
@@ -1090,6 +1095,10 @@ class MetalPlatform(Platform):
                 )
 
         if serves_stt_model:
+            if model_config.enable_sleep_mode:
+                raise NotImplementedError(
+                    "Sleep mode is not supported for speech-to-text models on Metal."
+                )
             # STT checkpoints use a dedicated STTModelRunner with no pipeline-
             # split path. Reject PP here, with the other config-time PP guards,
             # before any worker spawns.

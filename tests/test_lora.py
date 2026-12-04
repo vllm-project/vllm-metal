@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 import torch
@@ -22,12 +25,6 @@ from vllm_metal.v1.lora import peft_loader as peft_loader_mod
 from vllm_metal.v1.lora import punica_wrapper as punica_mod
 from vllm_metal.v1.lora import runtime as runtime_mod
 from vllm_metal.v1.lora import worker_manager as worker_manager_mod
-
-mx = pytest.importorskip("mlx.core")
-nn = pytest.importorskip("mlx.nn")
-pytest.importorskip("vllm.lora.peft_helper")
-pytest.importorskip("vllm.lora.utils")
-pytest.importorskip("safetensors")
 
 
 # PunicaWrapperMLX.add_lora_linear
@@ -457,7 +454,6 @@ def test_peft_loader_rejects_unsupported_configs(
     err_match: str,
 ) -> None:
     """When called with a LoRAConfig, the loader must surface PEFTHelper's validation."""
-    pytest.importorskip("safetensors.numpy")
     adapter_dir = _write_peft_adapter(tmp_path)
     # Patch the adapter_config.json with the unsupported feature.
     cfg_path = adapter_dir / "adapter_config.json"
@@ -477,8 +473,6 @@ def test_peft_loader_rejects_unsupported_configs(
 def test_peft_loader_rejects_partial_adapter(tmp_path: Path) -> None:
     """Adapter file with only lora_A (or only lora_B) for a module must fail Explicitly."""
     from safetensors.numpy import save_file
-
-    pytest.importorskip("safetensors.numpy")
 
     config = {
         "peft_type": "LORA",
@@ -501,7 +495,6 @@ def test_peft_loader_rejects_partial_adapter(tmp_path: Path) -> None:
 
 def test_peft_loader_without_lora_config_skips_validation(tmp_path: Path) -> None:
     """Backwards-compat: loader without a config still loads even oversized ranks."""
-    pytest.importorskip("safetensors.numpy")
     adapter_dir = _write_peft_adapter(tmp_path)
     cfg_path = adapter_dir / "adapter_config.json"
     cfg = json.loads(cfg_path.read_text())
@@ -1357,6 +1350,84 @@ def test_add_adapter_rejects_zero_module_match_before_cache_mutation() -> None:
     assert all(sid is None for sid in manager.lora_index_to_id)
 
 
+def _adapter_with_extra_module(extra: str) -> peft_loader_mod.LoadedLoRA:
+    adapter = _make_adapter(
+        lora_id=1,
+        fc1_a=np.zeros((1, 2), dtype=np.float32),
+        fc1_b=np.zeros((2, 1), dtype=np.float32),
+    )
+    adapter.weights[extra] = dataclasses.replace(
+        adapter.weights["fc1"], module_name=extra
+    )
+    return adapter
+
+
+@pytest.mark.parametrize("extra", ["lm_head", "model.embed_tokens"])
+def test_add_adapter_rejects_embedding_lora_metal_cannot_apply(extra: str) -> None:
+    """Serving the adapter without its lm_head / embed_tokens deltas would
+    return wrong outputs with no error, so the load must fail instead."""
+    manager = model_manager_mod.MLXLoRAModelManager(
+        model=_TwoLinearModel(),
+        lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1),
+        max_num_seqs=1,
+        max_num_batched_tokens=2,
+        dtype=mx.float32,
+    )
+    with pytest.raises(ValueError, match=rf"\['{extra}'\].*cannot apply"):
+        manager.add_adapter(_adapter_with_extra_module(extra))
+    assert manager.list_adapters() == set()
+
+
+def test_add_adapter_rejects_moe_expert_lora_metal_cannot_apply() -> None:
+    """Metal does not wrap mlx_lm SwitchLinear experts, so an adapter with
+    expert LoRA would serve without those deltas; the load must fail instead."""
+    adapter = _adapter_with_extra_module("model.layers.0.mlp.experts.0.gate_proj")
+    for name in (
+        "model.layers.0.mlp.experts.1.gate_proj",
+        "model.layers.1.mlp.experts.0.gate_proj",
+    ):
+        adapter.weights[name] = dataclasses.replace(
+            adapter.weights["fc1"], module_name=name
+        )
+    manager = model_manager_mod.MLXLoRAModelManager(
+        model=_TwoLinearModel(),
+        lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1),
+        max_num_seqs=1,
+        max_num_batched_tokens=2,
+        dtype=mx.float32,
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"\['model\.layers\.\*\.mlp\.experts\.\*\.gate_proj'\].*cannot apply",
+    ):
+        manager.add_adapter(adapter)
+    assert manager.list_adapters() == set()
+
+
+@pytest.mark.parametrize(
+    "target_modules",
+    [
+        None,  # an untied head is a wrapped linear, so its LoRA applies
+        ["fc1"],  # head excluded at deployment; upstream drops it too
+    ],
+)
+def test_add_adapter_accepts_lm_head_lora_it_places_or_is_told_to_skip(
+    target_modules: list[str] | None,
+) -> None:
+    model = _TwoLinearModel()
+    model.lm_head = nn.Linear(2, 2, bias=False)
+    manager = model_manager_mod.MLXLoRAModelManager(
+        model=model,
+        lora_config=_lora_config_stub(
+            max_loras=1, max_lora_rank=1, target_modules=target_modules
+        ),
+        max_num_seqs=1,
+        max_num_batched_tokens=2,
+        dtype=mx.float32,
+    )
+    assert manager.add_adapter(_adapter_with_extra_module("lm_head"))
+
+
 def test_add_adapter_rejects_ambiguous_suffix_match_before_cache_mutation() -> None:
     """If two adapter keys both suffix-match a wrapped module, fail loudly."""
     model = _TwoLinearModel()
@@ -1576,7 +1647,10 @@ def test_worker_manager_add_adapter_load_inplace_replaces_weights(
     np.testing.assert_array_equal(_active_fc1_lora_b(manager, 7), [5.0, 0.0])
 
 
-def test_worker_manager_failed_reload_preserves_inactive_adapter(monkeypatch) -> None:
+@pytest.mark.parametrize("request_id", [7, 8], ids=["reload", "new-adapter"])
+def test_worker_manager_failed_activation_preserves_inactive_adapter(
+    monkeypatch, request_id: int
+) -> None:
     """Rejected activation must not replace a cached adapter's working weights."""
     model = _TwoLinearModel()
     manager = worker_manager_mod.MetalWorkerLoRAManager(
@@ -1598,14 +1672,17 @@ def test_worker_manager_failed_reload_preserves_inactive_adapter(monkeypatch) ->
     manager.add_adapter(_stub_lora_request(7))
     manager.add_adapter(_stub_lora_request(1))
     manager.pin_adapter(1)
-    state[7] = _make_adapter(
-        7,
+    state[request_id] = _make_adapter(
+        request_id,
         fc1_a=np.array([[1.0, 0.0]], dtype=np.float32),
         fc1_b=np.array([[5.0], [0.0]], dtype=np.float32),
     )
 
     with pytest.raises(RuntimeError, match="All resident LoRA slots are pinned"):
-        manager.add_adapter(_stub_lora_request(7, load_inplace=True))
+        manager.add_adapter(
+            _stub_lora_request(request_id, load_inplace=request_id == 7)
+        )
+    assert manager.list_adapters() == {1, 7}
 
     manager.remove_adapter(1)
     manager.set_active_adapters(
@@ -1878,6 +1955,16 @@ def test_adapter_churn_does_not_accumulate_buffers_in_idle_encoder() -> None:
     alive, until Metal's live-buffer limit fails an allocation."""
     import gc
 
+    def live_bytes() -> int:
+        gc.collect()
+        mx.synchronize()
+        mx.clear_cache()
+        return mx.get_active_memory()
+
+    # Empty MLX's buffer cache before warmup so slot allocations do not borrow
+    # oversized cached buffers from earlier tests and later shrink to exact size.
+    live_bytes()
+
     language_model, encoder = _TwoLinearModel(), _TwoLinearModel()
     manager = model_manager_mod.MLXLoRAModelManager(
         model=language_model,
@@ -1904,17 +1991,11 @@ def test_adapter_churn_does_not_accumulate_buffers_in_idle_encoder() -> None:
                 )
                 mx.eval(language_model(x))  # text-only step: encoder idle
 
-    def live_bytes() -> int:
-        gc.collect()
-        mx.synchronize()
-        mx.clear_cache()
-        return mx.get_active_memory()
-
     churn(5)
     before = live_bytes()
     churn(100)
 
-    assert live_bytes() == before
+    assert live_bytes() <= before
 
 
 def test_manager_deactivation_clears_encoder_routing() -> None:

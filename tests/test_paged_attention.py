@@ -32,10 +32,6 @@ from vllm_metal.attention.impls.sdpa_wrapper import SDPAPagedAttentionWrapper
 
 
 class TestOffsetCache:
-    def test_offset_property(self):
-        c = OffsetCache(42)
-        assert c.offset == 42
-
     def test_make_mask_single_token(self):
         c = OffsetCache(10)
         assert c.make_mask(1) is None

@@ -19,7 +19,11 @@ import re
 from pathlib import Path
 from types import ModuleType
 
-from vllm_metal.metal.constants import PA_WINDOW_ROWS, PARTITION_SIZE
+from vllm_metal.metal.constants import (
+    KERNEL_HEAD_SIZES,
+    PA_WINDOW_ROWS,
+    PARTITION_SIZE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +93,8 @@ def _build_v2_paged_attention_source() -> str:
     parts = [
         f"#define VLLM_METAL_PARTITION_SIZE {PARTITION_SIZE}",
         f"#define VLLM_METAL_PA_WINDOW_ROWS {PA_WINDOW_ROWS}",
+        "#define VLLM_METAL_KERNEL_HEAD_SIZES(X, ...) "
+        + " ".join(f"X({size}, __VA_ARGS__)" for size in KERNEL_HEAD_SIZES),
         _read_metal_source(_KERNELS_V2_DIR / "float8.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "utils.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "turboquant.metal"),
@@ -256,8 +262,9 @@ def _load_native_module() -> ModuleType:
         if stale:
             raise RuntimeError(
                 f"Prebuilt Metal artifacts are stale vs the current sources "
-                f"({', '.join(p.name for p in stale)}): a kernel source was "
-                f"edited without rebuilding. Set VLLM_METAL_BUILD_FROM_SOURCE=1 "
+                f"({', '.join(p.name for p in stale)}): something they were built "
+                f"from has changed (e.g. a kernel edit, a branch switch or pull, "
+                f"or an MLX/nanobind upgrade). Set VLLM_METAL_BUILD_FROM_SOURCE=1 "
                 f"to build from source, or run `python -m vllm_metal.metal.build` "
                 f"to refresh the prebuilt artifacts."
             )
