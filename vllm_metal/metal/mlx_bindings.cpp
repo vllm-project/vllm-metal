@@ -39,9 +39,10 @@ static int gqa_decode_plan_for_shape(int num_heads, int num_kv_heads,
 static int gqa_decode_batch_plan_for_shape(
     int num_heads, int num_kv_heads, int head_size,
     const std::vector<int>& context_lens, int gpu_cores, int block_size,
-    int max_seq_len = 0) {
+    int max_seq_len = 0, int sliding_window = -1) {
   return gqa_decode_plan_for_lengths(num_heads, num_kv_heads, head_size,
-      gqa_decode_length_plan(context_lens), gpu_cores, block_size, max_seq_len);
+      gqa_decode_length_plan(context_lens), gpu_cores, block_size, max_seq_len,
+      sliding_window);
 }
 
 static void check_gqa_test_reducer_size(int max_seq_len) {
@@ -158,8 +159,9 @@ NB_MODULE(_paged_ops, m) {
   m.def("gqa_decode_batch_partition_size", &gqa_decode_batch_plan_for_shape,
         nb::arg("num_heads"), nb::arg("num_kv_heads"), nb::arg("head_size"),
         nb::arg("context_lens"), nb::arg("gpu_cores"), nb::arg("block_size") = 16,
-        nb::arg("max_seq_len") = 0,
-        "GQA partition from per-request KV lengths, or zero. max_seq_len "
+        nb::arg("max_seq_len") = 0, nb::arg("sliding_window") = -1,
+        "GQA partition from per-request KV lengths, or zero. A positive "
+        "sliding_window plans a sliding layer over its visible span. max_seq_len "
         "optionally supplies the dispatch bound; compact scratch uses actual "
         "lengths. Dispatch separately checks features and compiled reducer "
         "resources.");
@@ -326,8 +328,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("block_size"), nb::arg("max_seq_len"),
         nb::arg("gqa_length_plan") = nb::none(), nb::arg("sliding_window") = -1,
         "Force the GQA producer for one decode token per request. A positive "
-        "sliding_window runs the windowed producer, which default routing does "
-        "not select yet.");
+        "sliding_window runs the windowed producer.");
 
   m.def("_gqa_turboquant_paged_attention_for_test",
         [](const array& q, const array& k, const array& v,
