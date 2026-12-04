@@ -364,6 +364,7 @@ def test_automatic_batch_route_matches_reference(q, kv, head, block):
         {"num_decode_tokens": 0},
         {"num_decode_tokens": 3},
         {"softcap": 2.0},
+        # Full rows meet the budget (32 x 85 = 2720); the window leaves 32 x 8 = 256.
         {"sliding_window": 1024},
     ],
 )

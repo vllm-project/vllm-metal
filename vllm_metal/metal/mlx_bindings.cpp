@@ -328,8 +328,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("block_size"), nb::arg("max_seq_len"),
         nb::arg("gqa_length_plan") = nb::none(), nb::arg("sliding_window") = -1,
         "Force the GQA producer for one decode token per request. A positive "
-        "sliding_window runs the windowed producer, which default routing does "
-        "not select yet.");
+        "sliding_window runs the windowed producer.");
 
   m.def("_gqa_turboquant_paged_attention_for_test",
         [](const array& q, const array& k, const array& v,

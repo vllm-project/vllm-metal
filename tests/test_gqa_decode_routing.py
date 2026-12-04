@@ -442,14 +442,17 @@ def test_spec_window_does_not_switch_kernel_family() -> None:
     ],
 )
 def test_special_attention_features_use_fallback(feature):
-    out, ref = _run_primitive(
-        [32768],
-        mx.float16,
-        interleaved=True,
-        seed=10,
-        **feature,
-    )
-    _assert_fallback()
+    # Budget 330 at 10 cores, below the TurboQuant window's 32 x 16 = 512,
+    # so that case falls back only because TurboQuant has no windowed producer.
+    with _gpu_cores(10):
+        out, ref = _run_primitive(
+            [32768],
+            mx.float16,
+            interleaved=True,
+            seed=10,
+            **feature,
+        )
+        _assert_fallback()
     _assert_close(out, ref, mx.float16)
 
 
