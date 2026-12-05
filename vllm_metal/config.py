@@ -100,6 +100,29 @@ def moe_expert_cache_bytes(additional_config: Any) -> int:
     return int(cache_gb * 2**30)
 
 
+def apply_turboquant_config(config: MetalConfig, additional_config: Any) -> bool:
+    """Apply ``{"turboquant": true, "k_quant": ..., "v_quant": ...}`` from
+    --additional-config to ``config``. Returns whether TurboQuant was enabled."""
+    if not isinstance(additional_config, dict):
+        return False
+    turboquant = additional_config.get("turboquant", False)
+    if not isinstance(turboquant, bool):
+        raise ValueError(f"turboquant must be true or false, got {turboquant!r}")
+    if not turboquant:
+        quant_keys = [k for k in ("k_quant", "v_quant") if k in additional_config]
+        if quant_keys:
+            raise ValueError(
+                f"turboquant must be true to set {' and '.join(quant_keys)}, e.g. "
+                '--additional-config \'{"turboquant": true, "k_quant": "q4_0"}\''
+            )
+        return False
+    config.turboquant = True
+    config.k_quant = additional_config.get("k_quant", "q8_0")
+    config.v_quant = additional_config.get("v_quant", "q3_0")
+    config._validate_turboquant()
+    return True
+
+
 # Global config instance
 _config: MetalConfig | None = None
 
