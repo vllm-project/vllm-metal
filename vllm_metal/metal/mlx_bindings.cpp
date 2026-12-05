@@ -190,19 +190,6 @@ NB_MODULE(_paged_ops, m) {
     return config;
   }, "Read-only test metadata from the native dispatch table and planner. "
      "Does not create pipelines, override policy or inspect hardware.");
-  m.def("paged_attention_capabilities", []() {
-    nb::dict caps;
-    caps["gqa_decode"] = true;
-    caps["gqa_disable"] = true;
-    caps["decode_routing_metadata"] = true;
-    caps["gqa_length_plan"] = true;
-    caps["gqa_mixed_decode_plan"] = true;
-    caps["nax_split_hint"] = true;
-    caps["nax_prefill_split_hint"] = true;
-    return caps;
-  }, "Capabilities of the public paged attention interface. Private test "
-     "kernels do not imply an enabled production route.");
-
   m.def("tile_config",
         [](int head_size) -> nb::object {
           auto cfg = kernels::select_tile_config(head_size);
