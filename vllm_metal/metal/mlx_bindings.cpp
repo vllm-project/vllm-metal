@@ -271,6 +271,10 @@ NB_MODULE(_paged_ops, m) {
         "[num_tokens, num_kv_heads, head_size]; caches are "
         "[num_blocks, block_size, num_kv_heads, head_size].");
 
+  m.def("sampling_filter", &sampling_filter_primitive_fn,
+        nb::arg("logits"), nb::arg("temperatures"), nb::arg("top_k"),
+        nb::arg("top_p"), nb::arg("min_p"),
+        "Return filtered float32 logits in vocabulary order without changing the input.");
   m.def("gumbel_sample", &gumbel_sample_primitive_fn,
         nb::arg("logits"), nb::arg("seeds"), nb::arg("positions"),
         nb::arg("temperatures"), nb::arg("token_ids") = nb::none(),

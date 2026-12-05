@@ -15,6 +15,7 @@ import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplerOutput
 
+from vllm_metal.metal import get_ops
 from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1.logits_processors import (
     BatchMinPLogitsProcessor,
@@ -334,19 +335,13 @@ class SamplingBatch:
     def _apply_min_p_mask(
         scaled_logits: mx.array,
         min_p: Sequence[float],
-        *,
-        row_max: mx.array | None = None,
     ) -> mx.array:
         """Mask logits below ``max(row) + log(min_p)`` in log space.
 
         Matches vLLM's ``min_p`` kernel without sorting or computing softmax.
         Rows with ``min_p <= 0`` stay untouched.
         """
-        max_logits = (
-            row_max
-            if row_max is not None
-            else mx.max(scaled_logits, axis=-1, keepdims=True)
-        )
+        max_logits = mx.max(scaled_logits, axis=-1, keepdims=True)
         min_p_values = mx.array(min_p, dtype=mx.float32)[:, None]
         threshold = max_logits + mx.log(min_p_values)
         return mx.where(
@@ -354,46 +349,28 @@ class SamplingBatch:
         )
 
     @staticmethod
-    def _sorted_candidate_logits(
-        scaled_logits: mx.array,
+    def _filter_candidate_logits(
+        logits: mx.array,
         top_k: Sequence[int],
         top_p: Sequence[float],
         min_p: Sequence[float],
-    ) -> tuple[mx.array, mx.array]:
-        """Per-row top-k/min-p/top-p masking in descending-sorted order.
+        temperatures: Sequence[float] | None = None,
+    ) -> mx.array:
+        """Per-row temperature/top-k/min-p/top-p masking in vocabulary order.
 
-        ``top_k``/``top_p``/``min_p`` hold one host value per row
-        (``top_k <= 0`` means no top-k), so the graph stays lazy: nothing
-        here evaluates an array. Returns ``(sorted_logits, sorted_token_ids)``:
-        every row's candidate logits in descending order with masked positions
-        at ``-inf``, and the vocab ids at those positions.
-
-        The whole vocabulary is sorted, not just the ``max(top_k)`` largest
-        logits: top-k masks by value, so a row whose k-th largest logit is
-        tied keeps every token sharing that value, and a candidate set cut to
-        ``max(top_k)`` would drop the ones past it.
+        Dispatches the shared Metal ``sampling_filter`` kernel without sorting
+        the vocabulary or materializing an intermediate float32 copy. Returns
+        lazy float32 logits in original vocabulary order with masked entries
+        set to ``-inf``.
         """
-        vocab_size = int(scaled_logits.shape[-1])
-        effective_k = [k if 0 < k < vocab_size else vocab_size for k in top_k]
-        sorted_idx = mx.argsort(scaled_logits, axis=-1)[..., ::-1]
-        sorted_desc = mx.take_along_axis(scaled_logits, sorted_idx, axis=-1)
-
-        if any(k < vocab_size for k in effective_k):
-            # Value threshold (not rank) so boundary ties survive like vLLM's
-            # top-k mask keeps every logit >= the k-th largest.
-            kth_pos = mx.array([k - 1 for k in effective_k], dtype=mx.int32)[:, None]
-            kth_value = mx.take_along_axis(sorted_desc, kth_pos, axis=-1)
-            sorted_desc = mx.where(sorted_desc < kth_value, -mx.inf, sorted_desc)
-        if any(p > 0.0 for p in min_p):
-            sorted_desc = SamplingBatch._apply_min_p_mask(
-                sorted_desc, min_p, row_max=sorted_desc[..., :1]
-            )
-        if any(p < 1.0 for p in top_p):
-            top_p_col = mx.array(top_p, dtype=mx.float32)[:, None]
-            sorted_probs = mx.softmax(sorted_desc, axis=-1)
-            leading_mass = mx.cumsum(sorted_probs, axis=-1) - sorted_probs
-            sorted_desc = mx.where(leading_mass < top_p_col, sorted_desc, -mx.inf)
-        return sorted_desc, sorted_idx
+        temps = temperatures if temperatures is not None else [1.0] * len(top_k)
+        return get_ops().sampling_filter(
+            logits,
+            mx.array(temps, dtype=mx.float32),
+            mx.array(top_k, dtype=mx.int32),
+            mx.array(top_p, dtype=mx.float32),
+            mx.array(min_p, dtype=mx.float32),
+        )
 
     @classmethod
     def _native_random_tokens(
@@ -445,32 +422,31 @@ class SamplingBatch:
         positions = mx.array(
             [0 if k is not None else i for i, k in enumerate(row_keys)], dtype=mx.int64
         )
-        values = logits_2d.astype(mx.float32)
-        token_ids = None
         needs_min_p = any(m > 0.0 for m in min_p)
-        needs_sort = any(
+        needs_filter = any(
             0 < k < logits_2d.shape[1] or p != 1.0
             for k, p in zip(top_k, top_p, strict=True)
         )
-        if needs_min_p or needs_sort:
+        if needs_filter:
+            values = cls._filter_candidate_logits(
+                logits_2d, top_k, top_p, min_p, temperatures=temperatures
+            )
+            temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
+        elif needs_min_p:
             # Filters consume scaled logits. Preserve zero for the final greedy draw.
             scales = mx.array(
                 [t if t != 0 else 1.0 for t in temperatures], dtype=mx.float32
             )
-            scaled = values / scales[:, None]
-            if needs_sort:
-                values, token_ids = cls._sorted_candidate_logits(
-                    scaled, top_k, top_p, min_p
-                )
-            else:
-                values = cls._apply_min_p_mask(scaled, min_p)
+            scaled = logits_2d.astype(mx.float32) / scales[:, None]
+            values = cls._apply_min_p_mask(scaled, min_p)
             temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
+        else:
+            values = logits_2d.astype(mx.float32)
         return get_ops().gumbel_sample(
             values,
             seeds,
             positions,
             mx.array(temperatures, dtype=mx.float32),
-            token_ids,
         )
 
     def _make_temperature(self) -> torch.Tensor | None:
