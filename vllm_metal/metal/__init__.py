@@ -23,6 +23,7 @@ from vllm_metal.metal.constants import (
     KERNEL_HEAD_SIZES,
     PA_WINDOW_ROWS,
     PARTITION_SIZE,
+    TQ_KERNEL_HEAD_SIZES,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,13 +90,14 @@ def _read_v2_metal_source(filename: str) -> str:
 
 
 def _build_v2_paged_attention_source() -> str:
-    """Concatenate float8 + utils + turboquant + v2 paged_attention (online softmax)."""
+    """Concatenate utils + turboquant + v2 paged_attention (online softmax)."""
     parts = [
         f"#define VLLM_METAL_PARTITION_SIZE {PARTITION_SIZE}",
         f"#define VLLM_METAL_PA_WINDOW_ROWS {PA_WINDOW_ROWS}",
         "#define VLLM_METAL_KERNEL_HEAD_SIZES(X, ...) "
         + " ".join(f"X({size}, __VA_ARGS__)" for size in KERNEL_HEAD_SIZES),
-        _read_metal_source(_KERNELS_V2_DIR / "float8.metal"),
+        "#define VLLM_METAL_TQ_HEAD_SIZES(X, ...) "
+        + " ".join(f"X({size}, __VA_ARGS__)" for size in TQ_KERNEL_HEAD_SIZES),
         _read_metal_source(_KERNELS_V2_DIR / "utils.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "turboquant.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "reshape_and_cache.metal"),
