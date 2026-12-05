@@ -115,6 +115,7 @@ class MetalPlatform(Platform):
     _serves_diffusion: ClassVar[bool] = False
     # Its served canvas_length, recorded by _check_diffusion_config.
     _diffusion_canvas_length: ClassVar[int | None] = None
+    _serves_stt: ClassVar[bool] = False
     _serves_omni: ClassVar[bool] = False
     _mps_speculative: ClassVar[bool] = False
 
@@ -360,10 +361,13 @@ class MetalPlatform(Platform):
                 "prompt_logprob_start is not supported on the MLX backend.",
                 parameter="prompt_logprob_start",
             )
-        # vLLM admits logprobs=-1 when --max-logprobs is -1 or >= the vocab size.
-        if params.logprobs == -1 and envs.VLLM_METAL_BACKEND == "mlx":
+        if (
+            params.logprobs == -1
+            and envs.VLLM_METAL_BACKEND == "mlx"
+            and (cls._serves_diffusion or cls._serves_stt)
+        ):
             raise VLLMValidationError(
-                "logprobs=-1 is not supported on the MLX backend.",
+                "logprobs=-1 is not supported for MLX speech-to-text or diffusion models.",
                 parameter="logprobs",
             )
 
@@ -1039,7 +1043,7 @@ class MetalPlatform(Platform):
             if model_config is not None
             else None
         )
-        serves_stt_model = resolved_model is not None and is_stt_model(
+        cls._serves_stt = resolved_model is not None and is_stt_model(
             resolved_model, revision=model_config.revision
         )
 
@@ -1051,7 +1055,7 @@ class MetalPlatform(Platform):
 
             if backend == "mlx":
                 # The STT runner owns the audio input of STT checkpoints.
-                if not serves_stt_model:
+                if not cls._serves_stt:
                     DefaultModelAdapter().normalize_model_config(
                         model_config,
                         speculative_config=vllm_config.speculative_config,
@@ -1094,7 +1098,7 @@ class MetalPlatform(Platform):
                     "(the multimodal tensor-IPC path is DP=1 only)."
                 )
 
-        if serves_stt_model:
+        if cls._serves_stt:
             if model_config.enable_sleep_mode:
                 raise NotImplementedError(
                     "Sleep mode is not supported for speech-to-text models on Metal."

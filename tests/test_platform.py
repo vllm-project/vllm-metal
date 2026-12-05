@@ -407,25 +407,29 @@ class TestMetalPlatform:
             ),
         )
 
-    def test_validate_request_rejects_full_vocab_logprobs_on_mlx(
+    def test_validate_request_rejects_full_vocab_logprobs_for_stt(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The MLX runner raises on logprobs=-1, which would kill the engine."""
         monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        self._patch_stt_resolution(monkeypatch, is_stt=True)
+        MetalPlatform.check_and_update_config(self._detection_platform_config())
 
         with pytest.raises(
             VLLMValidationError,
-            match=re.escape("logprobs=-1 is not supported on the MLX backend."),
+            match="speech-to-text",
         ) as exc_info:
             MetalPlatform.validate_request(
                 {}, SamplingParams(temperature=0, logprobs=-1)
             )
         assert exc_info.value.parameter == "logprobs"
 
-    def test_validate_request_allows_full_vocab_logprobs_on_mps(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("backend", ["mlx", "mps"])
+    def test_validate_request_allows_full_vocab_logprobs_for_generation(
+        self, monkeypatch: pytest.MonkeyPatch, backend: str
     ) -> None:
-        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+        monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
+        monkeypatch.setattr(MetalPlatform, "_serves_diffusion", False)
+        monkeypatch.setattr(MetalPlatform, "_serves_stt", False)
 
         MetalPlatform.validate_request({}, SamplingParams(temperature=0, logprobs=-1))
 

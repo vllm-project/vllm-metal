@@ -9,7 +9,10 @@
 #     _aiter_raw_fused_sample) is omitted; it never triggers on Metal.
 #   * zip() calls carry an explicit strict=False (default semantics) to
 #     satisfy the repo linter; imports regrouped by the repo formatter.
+#   * specific-token gathering also accepts tensor indices from mixed batches.
 """A layer that samples the next tokens from the model's outputs."""
+
+from collections.abc import Mapping
 
 import torch
 import torch.nn as nn
@@ -161,7 +164,7 @@ class Sampler(nn.Module):
     def gather_specific_token_logprobs(
         self,
         logprobs: torch.Tensor,
-        logprob_token_ids: dict[int, list[int]],
+        logprob_token_ids: Mapping[int, list[int] | torch.Tensor],
         sampled: torch.Tensor,
     ) -> LogprobsTensors | None:
         """Gather logprobs for specific token IDs requested per request.
