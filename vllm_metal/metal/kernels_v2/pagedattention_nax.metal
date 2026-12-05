@@ -726,15 +726,13 @@ instantiate_paged_attention_nax_all(bfloat16_t);
 instantiate_paged_attention_nax_d512(half);
 instantiate_paged_attention_nax_d512(bfloat16_t);
 
-// Grouped prefill for supported long-prefix work. Keep guarded tails.
-// Fixed-layout ablation: only the full-tile bounds checks differ between
-// these two function-constant specializations. Tail tiles remain guarded.
-constant bool nax_gqa_skip_bounds [[function_constant(42)]];
-
-template <typename T, int BLOCK_SIZE, int GROUP_SIZE,
-          int HEADS_PER_TG = GROUP_SIZE>
+// Grouped prefill: BQ=16 query rows shared across HEADS_PER_TG query heads of
+// one KV head, so all SIMD-groups in the threadgroup share each 32-token KV
+// tile in L1 while keeping 16-row query granularity. Full 16-row tiles run
+// unguarded; partial Q/KV boundary tiles stay guarded.
+template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int HEADS_PER_TG>
 [[kernel, max_total_threads_per_threadgroup(32 * HEADS_PER_TG)]]
-void paged_attention_nax_grouped_full(
+void paged_attention_nax_grouped(
     device T *out [[buffer(2)]],
     device const T *q [[buffer(3)]],
     device const T *k_cache [[buffer(4)]],
@@ -753,31 +751,30 @@ void paged_attention_nax_grouped_full(
     device const int *cu_seqlens_q [[buffer(19)]],
     const constant int &num_seqs [[buffer(20)]],
     const constant int &sliding_window [[buffer(21)]],
+    const constant int &q_block_offset [[buffer(30)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     uint3 tgpg [[threadgroups_per_grid]],
     uint sg_idx [[simdgroup_index_in_threadgroup]])
 {
-  constexpr int HEAD_SIZE = 256;
   constexpr int BQ = 16;
   constexpr int TILE_KV = 32;
   constexpr int TD = HEAD_SIZE / 16;
-  static_assert(GROUP_SIZE == 6,
-                "unsupported grouped NAX head ratio");
-  static_assert(BLOCK_SIZE == 16,
-                "unsupported grouped NAX block size");
+  static_assert(HEAD_SIZE % 16 == 0, "HEAD_SIZE must be a multiple of 16");
+  static_assert(BLOCK_SIZE % 8 == 0,
+                "an 8-token fragment half must never cross a block boundary");
+  static_assert(HEADS_PER_TG >= 2,
+                "grouped NAX requires at least two heads per threadgroup");
 
-  static_assert(HEADS_PER_TG > 0 && GROUP_SIZE % HEADS_PER_TG == 0,
-                "threadgroups must partition the original KV-head group");
-  // The group width may be smaller than the model's GQA ratio. Each SG
-  // still owns one head; smaller groups partition one KV head without
-  // changing the per-head attention calculation or the buffer ABI.
-  const int kv_head_idx = int(tgp.x) / (GROUP_SIZE / HEADS_PER_TG);
+  // Host dispatches grid.x = num_heads / HEADS_PER_TG with (num_heads /
+  // num_kv_heads) % HEADS_PER_TG == 0, so every SIMD-group in a threadgroup
+  // maps to the same kv_head_idx regardless of the model's GQA ratio.
   const int head_idx = int(tgp.x) * HEADS_PER_TG + int(sg_idx);
-  const int q_block_global_idx = int(tgp.y);
+  const int num_heads = int(tgpg.x) * HEADS_PER_TG;
+  const int kv_head_idx = head_idx / (num_heads / num_kv_heads);
+  const int q_block_global_idx = int(tgp.y) + q_block_offset;
   const long kv_token_stride = long(num_kv_heads) * kv_head_stride;
 
   // Varlen: map global q-block -> (sequence, block-within-sequence).
-  // The host and this search must use the same BQ.
   int seq_idx;
   {
     int lo = 0, hi = num_seqs;
@@ -797,15 +794,12 @@ void paged_attention_nax_grouped_full(
 
   const int seq_len = context_lens[seq_idx];
   const int context_len = seq_len - cur_batch_query_len;
-
   const int valid_q = min(BQ, cur_batch_query_len - q_pos_start);
 
   const short2 sc = nax_coord();
   const short fm = sc.y;
   const short fn = sc.x;
 
-  // All bases and lane offsets keep vec4 fragment loads aligned. Row-half
-  // guards preserve those wide loads at partial-tile boundaries.
   using T4 = metal::vec<T, 4>;
 
   const device T *q_base = q
@@ -820,7 +814,6 @@ void paged_attention_nax_grouped_full(
   }
   const long bt_row = long(seq_idx) * max_num_blocks_per_seq;
 
-  // Sinks enter the initial denominator-only softmax state.
   float max_score[2];
   float sum_score[2] = {0.0f, 0.0f};
   if (nax_use_sinks) {
@@ -838,7 +831,6 @@ void paged_attention_nax_grouped_full(
   const float scale_log2 = scale * M_LOG2E_F;
   const int min_q_abs = context_len + q_pos_start;
 
-  // Sliding window: tiles before every row's window are fully masked -> skip.
   int kb_start = 0;
   if (sliding_window >= 0) {
     kb_start = max(0, (context_len + q_pos_start + 1 - sliding_window)
@@ -852,19 +844,11 @@ void paged_attention_nax_grouped_full(
   const int kb_full_end = valid_q == BQ
       ? max(kb_start, min(kb_end, seq_len / TILE_KV)) : kb_start;
   for (int kb = kb_start; kb < kb_full_end; kb++) {
-    if (nax_gqa_skip_bounds) {
-      nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, false, HEAD_SIZE>(
-          kb * TILE_KV, q_row, q_ok, k_cache, v_cache, block_tables, bt_row,
-          kv_block_stride, kv_token_stride, kv_head_idx, kv_head_stride,
-          seq_len, fm, fn, valid_q, min_q_abs, min_q_abs, scale_log2,
-          softcapping, sliding_window, Otile, max_score, sum_score);
-    } else {
-      nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, true, HEAD_SIZE>(
-          kb * TILE_KV, q_row, q_ok, k_cache, v_cache, block_tables, bt_row,
-          kv_block_stride, kv_token_stride, kv_head_idx, kv_head_stride,
-          seq_len, fm, fn, valid_q, min_q_abs, min_q_abs, scale_log2,
-          softcapping, sliding_window, Otile, max_score, sum_score);
-    }
+    nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, false, HEAD_SIZE>(
+        kb * TILE_KV, q_row, q_ok, k_cache, v_cache, block_tables, bt_row,
+        kv_block_stride, kv_token_stride, kv_head_idx, kv_head_stride,
+        seq_len, fm, fn, valid_q, min_q_abs, min_q_abs, scale_log2,
+        softcapping, sliding_window, Otile, max_score, sum_score);
   }
   for (int kb = kb_full_end; kb < kb_end; kb++) {
     nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, true, HEAD_SIZE>(
@@ -874,7 +858,6 @@ void paged_attention_nax_grouped_full(
         softcapping, sliding_window, Otile, max_score, sum_score);
   }
 
-  // Normalize and store valid rows only.
   threadgroup_barrier(mem_flags::mem_none);
   device T *out_base = out
       + long(q_seq_start + q_pos_start) * q_stride
@@ -882,7 +865,6 @@ void paged_attention_nax_grouped_full(
 #pragma clang loop unroll(full)
   for (short i = 0; i < 2; i++) {
     if (q_ok[i]) {
-      // Match tiled attention's zero-denominator guard for fully masked rows.
       const float rcp = 1.0f / (sum_score[i] + 1e-6f);
       device T *out_row = out_base + (fm + i * 8) * q_stride + fn;
 #pragma clang loop unroll(full)
@@ -898,12 +880,12 @@ void paged_attention_nax_grouped_full(
   }
 }
 
-#define instantiate_paged_attention_nax_grouped_full(                             \
-    type, block_size, width, suffix)                                           \
+#define instantiate_paged_attention_nax_grouped(                             \
+    type, head_size, block_size, width)                                      \
   template [[host_name("paged_attention_nax_" #type                          \
-                       "_hs256_bs" #block_size "_gqa6" #suffix)]]         \
-  [[kernel]] void paged_attention_nax_grouped_full<                               \
-      type, block_size, 6, width>(                                        \
+                       "_hs" #head_size "_bs" #block_size "_h" #width)]]     \
+  [[kernel]] void paged_attention_nax_grouped<                               \
+      type, head_size, block_size, width>(                                   \
       device type *out [[buffer(2)]],                                        \
       device const type *q [[buffer(3)]],                                    \
       device const type *k_cache [[buffer(4)]],                              \
@@ -922,9 +904,23 @@ void paged_attention_nax_grouped_full(
       device const int *cu_seqlens_q [[buffer(19)]],                         \
       const constant int &num_seqs [[buffer(20)]],                           \
       const constant int &sliding_window [[buffer(21)]],                     \
+      const constant int &q_block_offset [[buffer(30)]],                     \
       uint3 tgp [[threadgroup_position_in_grid]],                            \
       uint3 tgpg [[threadgroups_per_grid]],                                  \
       uint sg_idx [[simdgroup_index_in_threadgroup]]);
 
-instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 6, _full);
-instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 3, _sub_full);
+#define instantiate_paged_attention_nax_grouped_widths(type, hs, bs) \
+  instantiate_paged_attention_nax_grouped(type, hs, bs, 2);          \
+  instantiate_paged_attention_nax_grouped(type, hs, bs, 3);          \
+  instantiate_paged_attention_nax_grouped(type, hs, bs, 4);
+
+#define instantiate_paged_attention_nax_grouped_all(type)        \
+  instantiate_paged_attention_nax_grouped_widths(type, 128, 8);  \
+  instantiate_paged_attention_nax_grouped_widths(type, 128, 16); \
+  instantiate_paged_attention_nax_grouped_widths(type, 128, 32); \
+  instantiate_paged_attention_nax_grouped_widths(type, 256, 8);  \
+  instantiate_paged_attention_nax_grouped_widths(type, 256, 16); \
+  instantiate_paged_attention_nax_grouped_widths(type, 256, 32);
+
+instantiate_paged_attention_nax_grouped_all(half);
+instantiate_paged_attention_nax_grouped_all(bfloat16_t);
