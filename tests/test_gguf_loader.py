@@ -1646,28 +1646,33 @@ def _build_qwen35_fixture(
 
 
 def _merge_gdn_input_rows(gguf_path: str) -> str:
-    """Copy the file with each GDN layer's input parts joined on rows under the
-    merged name, as llama.cpp's Qwen3.5 converter stores them."""
+    """Write the fixture's packed GDN rows in llama.cpp's merged layout."""
     reader = gguf.GGUFReader(gguf_path)
-    tensors = {tensor.name: tensor for tensor in reader.tensors}
-    merged_of = {
-        part: (merged, parts)
-        for merged, parts in _QWEN35_MERGED_GDN_INPUTS.items()
-        for part in parts
+    tensors_by_name = {
+        tensor.name: (tensor.data, tensor.tensor_type) for tensor in reader.tensors
     }
+
+    for layer_index in _QWEN35_GDN_LAYERS:
+        layer_prefix = f"blk.{layer_index}."
+        for merged_name, part_names in _QWEN35_MERGED_GDN_INPUTS.items():
+            first_part_name, second_part_name = part_names
+            first_rows, quantization_type = tensors_by_name.pop(
+                layer_prefix + first_part_name
+            )
+            second_rows, _ = tensors_by_name.pop(layer_prefix + second_part_name)
+            merged_rows = np.concatenate((first_rows, second_rows), axis=0)
+            tensors_by_name[layer_prefix + merged_name] = (
+                merged_rows,
+                quantization_type,
+            )
+
     merged_path = str(Path(gguf_path).with_name("merged.gguf"))
-    arch = reader.fields["general.architecture"].contents()
-    writer = gguf.GGUFWriter(merged_path, arch)
-    for name, tensor in tensors.items():
-        kind = _qwen35_kind(name)
-        if kind not in merged_of:
-            writer.add_tensor(name, tensor.data, raw_dtype=tensor.tensor_type)
-            continue
-        merged, parts = merged_of[kind]
-        if kind == parts[0]:
-            layer = name.removesuffix(kind)
-            rows = np.concatenate([tensors[layer + part].data for part in parts])
-            writer.add_tensor(layer + merged, rows, raw_dtype=tensor.tensor_type)
+    architecture = reader.fields["general.architecture"].contents()
+    writer = gguf.GGUFWriter(merged_path, architecture)
+
+    for tensor_name, (tensor_data, quantization_type) in tensors_by_name.items():
+        writer.add_tensor(tensor_name, tensor_data, raw_dtype=quantization_type)
+
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
