@@ -25,12 +25,10 @@ inline float to_float(half a) { return float(a); }
 inline float to_float(bfloat16_t a) { return float(a); }
 inline float2 to_float(float2 a) { return a; }
 inline float2 to_float(half2 a) { return float2(a); }
-inline float2 to_float(bfloat2 a) { return float2(float(a.x), float(a.y)); }
+inline float2 to_float(bfloat2 a) { return float2(a); }
 inline float4 to_float(float4 a) { return a; }
 inline float4 to_float(half4 a) { return float4(a); }
-inline float4 to_float(bfloat4 a) {
-  return float4(float(a.x), float(a.y), float(a.z), float(a.w));
-}
+inline float4 to_float(bfloat4 a) { return float4(a); }
 
 template <typename V>
 inline auto mul_acc(V a, V b) {
@@ -154,7 +152,7 @@ inline int find_seq_idx(const device int32_t *cu_seqlens_q,
 }
 
 // ========================================== Function constants
-// NOTE: TurboQuant helpers (Char8_, Vec<char>, is_char, tq_load_k_vec, etc.)
+// NOTE: TurboQuant helpers (is_char, is_uchar, tq_load_k_vec, etc.)
 // are in turboquant.metal, concatenated before this file by the build system.
 
 constant bool use_partitioning [[function_constant(10)]];
