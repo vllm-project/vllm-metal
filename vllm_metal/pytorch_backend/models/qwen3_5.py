@@ -12,7 +12,7 @@ from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
 from vllm.utils.torch_utils import _resolve_layer_name
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_metal.pytorch_backend.mps_ops import gdn_linear_attention
+from vllm_metal.pytorch_backend.mps_ops import _load_gdn_library, gdn_linear_attention
 
 
 def _gating(a_log, dt_bias, a, b):
@@ -35,6 +35,52 @@ def _split_qkv(layer, qkv):
     return q * layer.head_k_dim**-0.5, k, v
 
 
+@cache
+def _conv_kernel(dtype):
+    library = _load_gdn_library()
+    name = (
+        "gdn_conv1d_update_fp16" if dtype == torch.float16 else "gdn_conv1d_update_bf16"
+    )
+    return library, getattr(library, name)
+
+
+def _decode_conv(x, state, weight, bias, activation, slots, out):
+    if x.shape[0] != slots.numel():
+        raise ValueError("GDN single-token decode needs one state slot per token")
+    if x.numel() == 0:
+        return
+    if (
+        bias is None
+        and activation in ("silu", "swish")
+        and weight.shape == (x.shape[1], 4)
+        and state.shape[1:] == (x.shape[1], 3)
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and x.dtype == state.dtype == weight.dtype == out.dtype
+        and weight.is_contiguous()
+        and x.stride(1) == out.stride(1) == 1
+    ):
+        _, kernel = _conv_kernel(x.dtype)
+        kernel(
+            x,
+            state,
+            weight,
+            slots,
+            out,
+            (*state.stride(), x.stride(0), out.stride(0)),
+            threads=(x.shape[1], x.shape[0], 1),
+            group_size=(min(256, x.shape[1]), 1, 1),
+        )
+        return
+
+    live = slots != PAD_SLOT_ID
+    idx = slots[live].long()
+    gathered = state[idx]
+    out[live] = causal_conv1d_update_torch(
+        x[live][..., None], gathered, weight, bias, activation
+    )[..., 0]
+    state[idx] = gathered
+
+
 def _gdn_core(layer, mixed_qkv, b, a, out, md):
     conv = layer.kv_cache[0]
     if not is_conv_state_dim_first():
@@ -50,19 +96,19 @@ def _gdn_core(layer, mixed_qkv, b, a, out, md):
     # their Q/K/V or touching output/state, so they cannot affect live rows.
     x = torch.empty_like(mixed_qkv[:num_tokens])
 
+    device_slots = (
+        slots[:num_requests].to(device=x.device, dtype=torch.int32).contiguous()
+    )
     if nd > 0:
-        idx = slots[:nd].long()
-        live = idx != PAD_SLOT_ID
-        idx = idx[live]
-        conv_state = conv[idx]
-        x[:ndt][live] = causal_conv1d_update_torch(
-            mixed_qkv[:ndt][live][..., None],
-            conv_state,
+        _decode_conv(
+            mixed_qkv[:ndt],
+            conv,
             weight,
             layer.conv1d.bias,
             layer.activation,
-        )[..., 0]
-        conv[idx] = conv_state
+            device_slots[:nd],
+            x[:ndt],
+        )
 
     if npf > 0:
         lo, hi = ndt, ndt + npt
@@ -97,7 +143,7 @@ def _gdn_core(layer, mixed_qkv, b, a, out, md):
         beta,
         ssm,
         loc[: num_requests + 1].to(device=x.device, dtype=torch.int32),
-        slots[:num_requests].to(device=x.device, dtype=torch.int32),
+        device_slots,
         out[:num_tokens],
         initial,
     )
