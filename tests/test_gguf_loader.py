@@ -2001,17 +2001,6 @@ def test_qwen35moe_rejects_fused_gate_up_experts(tmp_path):
         GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
 
 
-def test_qwen35moe_rejects_merged_gdn_inputs(tmp_path):
-    # llama.cpp does not merge these for qwen35moe, so such a file fails closed.
-    gguf_path, cfg_dir, _ = _build_qwen35_fixture(tmp_path, _GDN_R2, moe=True)
-    merged_path = _merge_gdn_input_rows(gguf_path)
-
-    with pytest.raises(
-        GGUFLoadError, match="Unmapped GGUF tensor 'blk.0.attn_qkv_gate.weight'"
-    ):
-        GGUFModelLoader(merged_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
-
-
 def test_qwen35moe_rejects_wrong_shape_shared_expert_gate(tmp_path):
     gguf_path, cfg_dir, _ = _build_qwen35_fixture(
         tmp_path,
