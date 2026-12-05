@@ -39,37 +39,6 @@ _native_module: ModuleType | None = None
 _ops_module: ModuleType | None = None
 
 
-def paged_attention_capabilities(ops: ModuleType) -> dict[str, bool]:
-    """Normalize public native capabilities.
-
-    Callers cache this for a forward, rather than probing every layer. Kernel
-    availability is distinct from automatic routing and disable support. The
-    structured query is part of the required extension ABI; unstamped
-    artifacts that predate it still load, so a missing binding raises a
-    rebuild error rather than a bare AttributeError.
-    """
-    query = getattr(ops, "paged_attention_capabilities", None)
-    if query is None:
-        raise RuntimeError(
-            "The loaded native extension does not export "
-            "paged_attention_capabilities; rebuild the vllm-metal native "
-            "extension."
-        )
-    values = query()
-    return {
-        key: bool(values.get(key, False))
-        for key in (
-            "gqa_decode",
-            "gqa_disable",
-            "decode_routing_metadata",
-            "gqa_length_plan",
-            "gqa_mixed_decode_plan",
-            "nax_split_hint",
-            "nax_prefill_split_hint",
-        )
-    }
-
-
 @functools.cache
 def _read_metal_source(path: Path) -> str:
     """Read a .metal file and strip local #include directives.
