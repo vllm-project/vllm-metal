@@ -127,12 +127,6 @@ class TestPagedPrefixCacheHit:
                 "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
                 return_value=mx.array(fake_token),
             ),
-            patch(
-                "vllm_metal.attention.context.prepare_unified",
-            ),
-            patch(
-                "vllm_metal.attention.context.clear_context",
-            ),
         ):
             new_req = _make_new_req("req-1", prompt, num_computed_tokens=num_computed)
             sched_out = _make_scheduler_output([new_req])
@@ -169,12 +163,6 @@ class TestPagedPrefixCacheHit:
                 "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
                 return_value=mx.array(0),
             ),
-            patch(
-                "vllm_metal.attention.context.prepare_unified",
-            ),
-            patch(
-                "vllm_metal.attention.context.clear_context",
-            ),
         ):
             new_req = _make_new_req("req-1", prompt, num_computed_tokens=num_computed)
             sched_out = _make_scheduler_output([new_req])
@@ -204,12 +192,6 @@ class TestPagedPrefixCacheHit:
             patch(
                 "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
                 return_value=mx.array(0),
-            ),
-            patch(
-                "vllm_metal.attention.context.prepare_unified",
-            ),
-            patch(
-                "vllm_metal.attention.context.clear_context",
             ),
         ):
             new_req = _make_new_req("req-1", prompt, num_computed_tokens=num_computed)
@@ -253,12 +235,6 @@ class TestSamplingMetadataWithPenalties:
             patch(
                 "vllm_metal.v1.sampling_batch.sample_from_logits",
                 spy_sample,
-            ),
-            patch(
-                "vllm_metal.attention.context.prepare_unified",
-            ),
-            patch(
-                "vllm_metal.attention.context.clear_context",
             ),
         ):
             runner._sampler = MagicMock()
