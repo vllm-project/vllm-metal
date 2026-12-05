@@ -74,6 +74,10 @@ class _LoRASlots(nn.Module):
         # MLX tracks lists assigned through Module.__setattr__; ranks are metadata.
         object.__setattr__(self, "_lora_ranks", [0] * slots)
 
+    @property
+    def weight(self) -> mx.array:
+        return self.base_layer.weight
+
     def prepare_lora_weights(
         self, slot: int, lora_a: mx.array, lora_b: mx.array
     ) -> tuple[mx.array, mx.array]:
@@ -135,15 +139,11 @@ class _LoRALinearBase(_LoRASlots):
         self.punica_wrapper = punica_wrapper
 
     @property
-    def weight(self) -> mx.array:
-        return self.base_layer.weight
-
-    @property
     def bias(self) -> mx.array:
         return self.base_layer.bias
 
-    def _add_lora_linear(self, x: mx.array, y: mx.array) -> mx.array:
-        """Add this layer's LoRA delta for input ``x`` to the base output ``y``."""
+    def __call__(self, x: mx.array) -> mx.array:
+        y = self.base_layer(x)
         if self.punica_wrapper is None or self.punica_wrapper.no_lora:
             return y
 
@@ -179,16 +179,13 @@ class MLXLinearWithLoRA(_LoRALinearBase):
             dtype,
         )
 
-    @_LoRALinearBase.weight.setter
+    @_LoRASlots.weight.setter
     def weight(self, value: mx.array) -> None:
         self.base_layer.weight = value
 
     @_LoRALinearBase.bias.setter
     def bias(self, value: mx.array) -> None:
         self.base_layer.bias = value
-
-    def __call__(self, x: mx.array) -> mx.array:
-        return self._add_lora_linear(x, self.base_layer(x))
 
 
 class MLXQuantizedLinearWithLoRA(_LoRALinearBase):
@@ -218,10 +215,6 @@ class MLXQuantizedLinearWithLoRA(_LoRALinearBase):
     @property
     def out_features(self) -> int:
         return self.output_size
-
-    def __call__(self, x: mx.array) -> mx.array:
-        # Quantized base forward — runs at the layer's native precision.
-        return self._add_lora_linear(x, self.base_layer(x))
 
 
 class MLXEmbeddingWithLoRA(_LoRASlots):
@@ -259,10 +252,6 @@ class MLXEmbeddingWithLoRA(_LoRASlots):
         )
         # Only the text model routes per token; encoders have no embedding LoRA.
         self.punica_wrapper = punica_wrapper
-
-    @property
-    def weight(self) -> mx.array:
-        return self.base_layer.weight
 
     def __call__(self, x: mx.array) -> mx.array:
         y = self.base_layer(x)

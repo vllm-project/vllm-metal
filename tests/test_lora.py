@@ -1596,6 +1596,17 @@ def test_embedding_lora_applies_each_tokens_adapter(quantized: bool) -> None:
     np.testing.assert_allclose(logits, h @ table.T, rtol=1e-4, atol=1e-3)
 
 
+def test_embedding_wrapper_exposes_the_base_weight_read_only() -> None:
+    """Some mlx_lm heads (e.g. llama4_text) read ``embed_tokens.weight``."""
+    model = _EmbeddingModel()
+    base = model.model.embed_tokens
+    _embedding_manager(model)
+    wrapper = model.model.embed_tokens
+
+    assert wrapper.weight is base.weight
+    assert type(wrapper).weight.fset is None
+
+
 def test_add_adapter_rejects_embedding_lora_for_a_different_vocab() -> None:
     """Upstream refuses embedding LoRA sized for a resized vocabulary."""
     manager = _embedding_manager(_EmbeddingModel())
