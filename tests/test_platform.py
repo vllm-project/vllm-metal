@@ -1358,6 +1358,22 @@ class TestMetalPlatform:
         finally:
             reset_config()
 
+    def test_check_and_update_config_rejects_lora_stt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """STT models use a dedicated runner with no LoRA path; reject LoRA."""
+        self._patch_stt_resolution(monkeypatch, is_stt=True)
+        reset_config()
+        try:
+            vllm_config = self._dp_vllm_config(
+                parallel={"data_parallel_size": 1},
+                lora_config=SimpleNamespace(),
+            )
+            with pytest.raises(NotImplementedError, match="LoRA.*speech-to-text"):
+                MetalPlatform.check_and_update_config(vllm_config)
+        finally:
+            reset_config()
+
     def test_register_dp_hook_is_idempotent(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
