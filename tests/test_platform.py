@@ -433,7 +433,10 @@ class TestMetalPlatform:
 
         MetalPlatform.validate_request({}, SamplingParams(temperature=0, logprobs=-1))
 
-    def test_mlx_logprobs_limit_cannot_exceed_the_vocabulary(self, tmp_path) -> None:
+    def test_mlx_logprobs_limit_cannot_exceed_the_vocabulary(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
         vocab = TINY_QWEN3_CONFIG["vocab_size"]
         (tmp_path / "config.json").write_text(json.dumps(TINY_QWEN3_CONFIG))
         config = EngineArgs(
