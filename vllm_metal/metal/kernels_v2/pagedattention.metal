@@ -17,414 +17,57 @@ using namespace metal;
 // Shared normalization contract for split-KV producers and their reducer.
 constant constexpr float kPagedAttentionSoftmaxEpsilon = 1e-6f;
 
-// ========================================== Generic vector types
-// NOTE: Vec<T, VEC_SIZE> is declared in utils.metal.
-// Specializations for char are in turboquant.metal.
+// ========================================== FP32 vector accumulators
+// Vec<T, VEC_SIZE> and Vec8<T> are defined in utils.metal.
 
-// A vector type to store FP32 accumulators.
-template <typename T> struct FloatVec {};
-
-// Template vector operations.
-template <typename Acc, typename A, typename B> inline Acc mul(A a, B b);
-
-template <typename T> inline float sum(T v);
-
-template <typename T> inline float dot(T a, T b) {
-  return sum(mul<T, T, T>(a, b));
+inline float to_float(float a) { return a; }
+inline float to_float(half a) { return float(a); }
+inline float to_float(bfloat16_t a) { return float(a); }
+inline float2 to_float(float2 a) { return a; }
+inline float2 to_float(half2 a) { return float2(a); }
+inline float2 to_float(bfloat2 a) { return float2(float(a.x), float(a.y)); }
+inline float4 to_float(float4 a) { return a; }
+inline float4 to_float(half4 a) { return float4(a); }
+inline float4 to_float(bfloat4 a) {
+  return float4(float(a.x), float(a.y), float(a.z), float(a.w));
 }
 
-template <typename A, typename T> inline float dot(T a, T b) {
-  return sum(mul<A, T, T>(a, b));
+template <typename V>
+inline auto mul_acc(V a, V b) {
+  return to_float(a) * to_float(b);
+}
+template <typename T>
+inline Vec8<float> mul_acc(Vec8<T> a, Vec8<T> b) {
+  return {mul_acc(a.x, b.x), mul_acc(a.y, b.y)};
 }
 
-// FP32 vector data types.
-struct Float8_ {
-  float4 x;
-  float4 y;
-};
-
-template <> struct Vec<float, 1> {
-  using Type = float;
-};
-template <> struct Vec<float, 2> {
-  using Type = float2;
-};
-template <> struct Vec<float, 4> {
-  using Type = float4;
-};
-template <> struct Vec<float, 8> {
-  using Type = Float8_;
-};
-
-template <> struct FloatVec<float> {
-  using Type = float;
-};
-template <> struct FloatVec<float2> {
-  using Type = float2;
-};
-template <> struct FloatVec<float4> {
-  using Type = float4;
-};
-template <> struct FloatVec<Float8_> {
-  using Type = Float8_;
-};
-
-template <> inline float mul(float a, float b) { return a * b; }
-
-template <> inline float2 mul(float2 a, float2 b) { return a * b; }
-
-template <> inline float4 mul(float4 a, float4 b) { return a * b; }
-
-template <> inline Float8_ mul(Float8_ a, Float8_ b) {
-  Float8_ c;
-  c.x = a.x * b.x;
-  c.y = a.y * b.y;
-  return c;
+inline float fma_acc(float a, float b, float c) { return fma(a, b, c); }
+inline float2 fma_acc(float2 a, float2 b, float2 c) { return fma(a, b, c); }
+inline float4 fma_acc(float4 a, float4 b, float4 c) { return fma(a, b, c); }
+template <typename V>
+inline auto fma_acc(V a, V b, decltype(to_float(a)) c) {
+  return to_float(a) * to_float(b) + c;
+}
+template <typename T>
+inline Vec8<float> fma_acc(Vec8<T> a, Vec8<T> b, Vec8<float> c) {
+  return {fma_acc(a.x, b.x, c.x), fma_acc(a.y, b.y, c.y)};
 }
 
-template <> inline float sum(float a) { return a; }
-
-template <> inline float sum(float2 a) { return a.x + a.y; }
-
-template <> inline float sum(float4 a) { return a.x + a.y + a.z + a.w; }
-
-template <> inline float sum(Float8_ a) { return sum(a.x) + sum(a.y); }
-
-inline Float8_ fma(Float8_ a, Float8_ b, Float8_ c) {
-  Float8_ res;
-  res.x = fma(a.x, b.x, c.x);
-  res.y = fma(a.y, b.y, c.y);
-  return res;
-}
-
-inline void from_float(thread float &dst, float src) { dst = src; }
-inline void from_float(thread float2 &dst, float2 src) { dst = src; }
-inline void from_float(thread float4 &dst, float4 src) { dst = src; }
-inline void from_float(thread Float8_ &dst, Float8_ src) { dst = src; }
-
-// BF16 vector data types.
-struct Bfloat2_ {
-  bfloat16_t x;
-  bfloat16_t y;
-};
-
-struct Bfloat4_ {
-  Bfloat2_ x;
-  Bfloat2_ y;
-};
-
-struct Bfloat8_ {
-  Bfloat4_ x;
-  Bfloat4_ y;
-};
-
-template <> struct Vec<bfloat16_t, 1> {
-  using Type = bfloat16_t;
-};
-template <> struct Vec<bfloat16_t, 2> {
-  using Type = Bfloat2_;
-};
-template <> struct Vec<bfloat16_t, 4> {
-  using Type = Bfloat4_;
-};
-template <> struct Vec<bfloat16_t, 8> {
-  using Type = Bfloat8_;
-};
-
-template <> struct FloatVec<bfloat16_t> {
-  using Type = float;
-};
-template <> struct FloatVec<Bfloat2_> {
-  using Type = float2;
-};
-template <> struct FloatVec<Bfloat4_> {
-  using Type = float4;
-};
-template <> struct FloatVec<Bfloat8_> {
-  using Type = Float8_;
-};
-
-template <> inline float mul(bfloat16_t a, bfloat16_t b) {
-  return (float)a * (float)b;
-}
-template <> inline bfloat16_t mul(bfloat16_t a, bfloat16_t b) { return a * b; }
-
-template <> inline float2 mul(Bfloat2_ a, Bfloat2_ b) {
-  float2 a_f((float)a.x, (float)a.y);
-  float2 b_f((float)b.x, (float)b.y);
-  return a_f * b_f;
-}
-template <> inline Bfloat2_ mul(Bfloat2_ a, Bfloat2_ b) {
-  Bfloat2_ c;
-  c.x = a.x * b.x;
-  c.y = a.y * b.y;
-  return c;
-}
-
-template <> inline float4 mul(Bfloat4_ a, Bfloat4_ b) {
-  float2 x = mul<float2, Bfloat2_, Bfloat2_>(a.x, b.x);
-  float2 y = mul<float2, Bfloat2_, Bfloat2_>(a.y, b.y);
-  float4 c;
-  c.x = x.x;
-  c.y = x.y;
-  c.z = y.x;
-  c.w = y.y;
-  return c;
-}
-template <> inline Bfloat4_ mul(Bfloat4_ a, Bfloat4_ b) {
-  Bfloat4_ c;
-  c.x = mul<Bfloat2_, Bfloat2_, Bfloat2_>(a.x, b.x);
-  c.y = mul<Bfloat2_, Bfloat2_, Bfloat2_>(a.y, b.y);
-  return c;
-}
-
-template <> inline Float8_ mul(Bfloat8_ a, Bfloat8_ b) {
-  Float8_ c;
-  c.x = mul<float4, Bfloat4_, Bfloat4_>(a.x, b.x);
-  c.y = mul<float4, Bfloat4_, Bfloat4_>(a.y, b.y);
-  return c;
-}
-template <> inline Bfloat8_ mul(Bfloat8_ a, Bfloat8_ b) {
-  Bfloat8_ c;
-  c.x = mul<Bfloat4_, Bfloat4_, Bfloat4_>(a.x, b.x);
-  c.y = mul<Bfloat4_, Bfloat4_, Bfloat4_>(a.y, b.y);
-  return c;
-}
-
-template <> inline float sum(bfloat16_t a) { return (float)a; }
-
-template <> inline float sum(Bfloat2_ a) { return (float)a.x + (float)a.y; }
-
-template <> inline float sum(Bfloat4_ a) { return sum(a.x) + sum(a.y); }
-
-template <> inline float sum(Bfloat8_ a) { return sum(a.x) + sum(a.y); }
-
-inline float fma(bfloat16_t a, bfloat16_t b, float c) {
-  return (float)a * (float)b + c;
-}
-inline bfloat16_t fma(bfloat16_t a, bfloat16_t b, bfloat16_t c) {
-  return a * b + c;
-}
-
-inline float2 fma(Bfloat2_ a, Bfloat2_ b, float2 c) {
-  float2 a_f((float)a.x, (float)a.y);
-  float2 b_f((float)b.x, (float)b.y);
-  return a_f * b_f + c;
-}
-inline Bfloat2_ fma(Bfloat2_ a, Bfloat2_ b, Bfloat2_ c) {
-  Bfloat2_ res;
-  res.x = a.x * b.x + c.x;
-  res.y = a.y * b.y + c.y;
-  return res;
-}
-
-inline float4 fma(Bfloat4_ a, Bfloat4_ b, float4 c) {
-  float4 res;
-  res.x = fma(a.x.x, b.x.x, c.x);
-  res.y = fma(a.x.y, b.x.y, c.y);
-  res.z = fma(a.y.x, b.y.x, c.z);
-  res.w = fma(a.y.y, b.y.y, c.w);
-  return res;
-}
-inline Bfloat4_ fma(Bfloat4_ a, Bfloat4_ b, Bfloat4_ c) {
-  Bfloat4_ res;
-  res.x = fma(a.x, b.x, c.x);
-  res.y = fma(a.y, b.y, c.y);
-  return res;
-}
-
-inline Float8_ fma(Bfloat8_ a, Bfloat8_ b, Float8_ c) {
-  float4 x = fma(a.x, b.x, c.x);
-  float4 y = fma(a.y, b.y, c.y);
-  Float8_ res;
-  res.x = x;
-  res.y = y;
-  return res;
-}
-inline Bfloat8_ fma(Bfloat8_ a, Bfloat8_ b, Bfloat8_ c) {
-  Bfloat8_ res;
-  res.x = fma(a.x, b.x, c.x);
-  res.y = fma(a.y, b.y, c.y);
-  return res;
-}
-
-inline void from_float(thread bfloat16_t &dst, float src) {
-  dst = static_cast<bfloat16_t>(src);
-}
-inline void from_float(thread Bfloat2_ &dst, float2 src) {
-  dst.x = static_cast<bfloat16_t>(src.x);
-  dst.y = static_cast<bfloat16_t>(src.y);
-}
-inline void from_float(thread Bfloat4_ &dst, float4 src) {
-  dst.x.x = static_cast<bfloat16_t>(src.x);
-  dst.x.y = static_cast<bfloat16_t>(src.y);
-  dst.y.x = static_cast<bfloat16_t>(src.z);
-  dst.y.y = static_cast<bfloat16_t>(src.w);
-}
-inline void from_float(thread Bfloat8_ &dst, Float8_ src) {
-  Bfloat4_ x;
-  Bfloat4_ y;
-  from_float(x, src.x);
-  from_float(y, src.y);
-  dst.x = x;
-  dst.y = y;
-}
-
-
-// uint8 (uchar) vector data types for TurboQuant unsigned/packed K caches.
-struct Uchar8_ {
-  uchar4 x;
-  uchar4 y;
-};
-
-template <> struct Vec<uchar, 1> {
-  using Type = uchar;
-};
-template <> struct Vec<uchar, 2> {
-  using Type = uchar2;
-};
-template <> struct Vec<uchar, 4> {
-  using Type = uchar4;
-};
-template <> struct Vec<uchar, 8> {
-  using Type = Uchar8_;
-};
-
-// FP16 vector data types.
-struct Half8_ {
-  half4 x;
-  half4 y;
-};
-
-template <> struct Vec<half, 1> {
-  using Type = half;
-};
-template <> struct Vec<half, 2> {
-  using Type = half2;
-};
-template <> struct Vec<half, 4> {
-  using Type = half4;
-};
-template <> struct Vec<half, 8> {
-  using Type = Half8_;
-};
-
-template <> struct FloatVec<half> {
-  using Type = float;
-};
-template <> struct FloatVec<half2> {
-  using Type = float2;
-};
-template <> struct FloatVec<half4> {
-  using Type = float4;
-};
-template <> struct FloatVec<Half8_> {
-  using Type = Float8_;
-};
-
-template <> inline float mul(half a, half b) { return (float)a * (float)b; }
-template <> inline half mul(half a, half b) { return a * b; }
-
-template <> inline float2 mul(half2 a, half2 b) {
-  return (float2)a * (float2)b;
-}
-template <> inline half2 mul(half2 a, half2 b) { return a * b; }
-
-template <> inline float4 mul(half4 a, half4 b) {
-  return (float4)a * (float4)b;
-}
-template <> inline half4 mul(half4 a, half4 b) { return a * b; }
-
-template <> inline Float8_ mul(Half8_ a, Half8_ b) {
-  float4 x = mul<float4, half4, half4>(a.x, b.x);
-  float4 y = mul<float4, half4, half4>(a.y, b.y);
-  Float8_ c;
-  c.x = x;
-  c.y = y;
-  return c;
-}
-template <> inline Half8_ mul(Half8_ a, Half8_ b) {
-  Half8_ c;
-  c.x = mul<half4, half4, half4>(a.x, b.x);
-  c.y = mul<half4, half4, half4>(a.y, b.y);
-  return c;
-}
-
-template <> inline float sum(half a) { return (float)a; }
-
-template <> inline float sum(half2 a) { return (float)a.x + (float)a.y; }
-
-template <> inline float sum(half4 a) { return a.x + a.y + a.z + a.w; }
-
-template <> inline float sum(Half8_ a) { return sum(a.x) + sum(a.y); }
-
-inline float fma(half a, half b, float c) { return (float)a * (float)b + c; }
-
-inline float2 fma(half2 a, half2 b, float2 c) {
-  return (float2)a * (float2)b + c;
-}
-
-inline float4 fma(half4 a, half4 b, float4 c) {
-  return (float4)a * (float4)b + c;
-}
-
-inline Float8_ fma(Half8_ a, Half8_ b, Float8_ c) {
-  float4 x = fma(a.x, b.x, c.x);
-  float4 y = fma(a.y, b.y, c.y);
-  Float8_ res;
-  res.x = x;
-  res.y = y;
-  return res;
-}
-inline Half8_ fma(Half8_ a, Half8_ b, Half8_ c) {
-  Half8_ res;
-  res.x = fma(a.x, b.x, c.x);
-  res.y = fma(a.y, b.y, c.y);
-  return res;
-}
-
-inline void from_float(thread half &dst, float src) {
-  dst = static_cast<half>(src);
-}
-inline void from_float(thread half2 &dst, float2 src) {
-  dst.x = static_cast<half>(src.x);
-  dst.y = static_cast<half>(src.y);
-}
-inline void from_float(thread half4 &dst, float4 src) {
-  dst.x = static_cast<half>(src.x);
-  dst.y = static_cast<half>(src.y);
-  dst.z = static_cast<half>(src.z);
-  dst.w = static_cast<half>(src.w);
-}
-inline void from_float(thread Half8_ &dst, Float8_ src) {
-  half4 x;
-  half4 y;
-  from_float(x, src.x);
-  from_float(y, src.y);
-  dst.x = x;
-  dst.y = y;
-}
-
-// General case: not uchar
-template <typename T> inline constexpr bool is_uchar() { return false; }
-
-// Specialization: T is uchar
-template <> inline constexpr bool is_uchar<uchar>() { return true; }
+inline float sum(float a) { return a; }
+inline float sum(float2 a) { return a.x + a.y; }
+inline float sum(float4 a) { return a.x + a.y + a.z + a.w; }
+inline float sum(Vec8<float> a) { return sum(a.x) + sum(a.y); }
 
 // ========================================== Dot product utilities
 
-// TODO(EricLBuehler): optimize with vectorization
 template <int THREAD_GROUP_SIZE, typename Vec, int N>
 inline float qk_dot_(const threadgroup Vec (&q)[N], const thread Vec (&k)[N]) {
-  // Compute the parallel products for Q*K^T (treat vector lanes separately).
-  using A_vec = typename FloatVec<Vec>::Type;
-  A_vec qk_vec = mul<A_vec, Vec, Vec>(q[0], k[0]);
+  auto qk_vec = mul_acc(q[0], k[0]);
 #pragma unroll
   for (int ii = 1; ii < N; ++ii) {
-    qk_vec = fma(q[ii], k[ii], qk_vec);
+    qk_vec = fma_acc(q[ii], k[ii], qk_vec);
   }
 
-  // Finalize the reduction across lanes.
   float qk = sum(qk_vec);
 #pragma unroll
   for (int mask = THREAD_GROUP_SIZE / 2; mask >= 1; mask /= 2) {
@@ -1231,7 +874,7 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
       // Per row this is the same mul-then-fma chain in the same j order as
       // Qk_dot, so scores stay bitwise identical; the register relief keeps
       // window threadgroups (and plain decode) off the occupancy cliff.
-      using A_vec = typename FloatVec<K_vec>::Type;
+      using A_vec = typename Vec<float, VEC_SIZE>::Type;
       A_vec qk_accs[PA_WINDOW_ROWS];
 
 #pragma unroll
@@ -1263,9 +906,9 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
               q_rows_window + r * Q_VECS_PER_ROW +
               thread_group_offset * NUM_VECS_PER_THREAD;
           if (j == 0) {
-            qk_accs[r] = mul<A_vec, Q_vec, K_vec>(q_row[0], k_vec_j);
+            qk_accs[r] = mul_acc(q_row[0], k_vec_j);
           } else {
-            qk_accs[r] = fma(q_row[j], k_vec_j, qk_accs[r]);
+            qk_accs[r] = fma_acc(q_row[j], k_vec_j, qk_accs[r]);
           }
         }
       }
@@ -2114,7 +1757,7 @@ inline void gqa_tq_unpack(thread uint *idx, const device uchar *row, int d0,
   } else {
 #pragma unroll
     for (int i = 0; i < SLICE; i++) {
-      idx[i] = unpack_k_bits(row, d0 + i, bits);
+      idx[i] = unpack_bits(row, d0 + i, bits);
     }
   }
 }
