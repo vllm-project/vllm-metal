@@ -259,7 +259,8 @@ def _apply_qk_norms(
 def _norm_then_scale_queries(
     q_norm: Callable[[mx.array], mx.array], scale: float, queries: mx.array
 ) -> mx.array:
-    """Normalize, then scale in fp32 and cast back (Muse Glimmer, before RoPE).
+    """Normalize, then scale in fp32 and cast back (Muse Glimmer and Spark,
+    before RoPE).
 
     vLLM and mlx-vlm apply Glimmer's query scale in this order.
     """
@@ -312,7 +313,8 @@ def prepare_sdpa_qkv(
         - ``queries``, ``keys``, ``values``: ``(B, H, L, head_dim)`` tensors
           ready for the Metal kernel.
         - ``gate``: optional gate tensor for gated attention (Qwen3.5
-          Qwen3Next style, or Muse Glimmer's ``gate_proj``), else ``None``.
+          Qwen3Next style, Muse Glimmer's ``gate_proj``, or the last slice of
+          Muse Spark's ``qkvg_proj``), else ``None``.
         - ``kv_for_sharing``: the post-norm+RoPE ``(keys, values)`` pair so
           the caller can forward them to the next YOCO layer.
 
@@ -334,13 +336,16 @@ def prepare_sdpa_qkv(
     if attention_contract.post_norm_query_scale:
         # From here on, q_norm also applies the query scale.
         q_norm = functools.partial(
-            _norm_then_scale_queries, q_norm, inner.qk_scale_factor
+            _norm_then_scale_queries,
+            q_norm,
+            getattr(inner, attention_contract.query_scale_attr),
         )
     if shared_kv is not None and read_existing_kv:
         raise ValueError("shared_kv and read_existing_kv are mutually exclusive")
 
     gate: mx.array | None = None
-    packed_qkv = _has_packed_qkv_sdpa_contract(inner)
+    packed_qkvg = hasattr(inner, "qkvg_proj")
+    packed_qkv = packed_qkvg or _has_packed_qkv_sdpa_contract(inner)
     if read_existing_kv and packed_qkv:
         raise NotImplementedError(
             "read_existing_kv requires split Q/K/V projections so Q can be "
@@ -365,7 +370,19 @@ def prepare_sdpa_qkv(
             "neither 'head_dim' nor 'k_proj' attribute present"
         )
 
-    if packed_qkv:
+    if packed_qkvg:
+        # Muse Spark: Q, K, V and the output gate from one projection.
+        q_width = n_heads * head_dim
+        kv_width = n_kv_heads * head_dim
+        queries, keys, values, gate = mx.split(
+            inner.qkvg_proj(x),
+            [q_width, q_width + kv_width, q_width + 2 * kv_width],
+            axis=-1,
+        )
+        queries = queries.reshape(B, L, n_heads, head_dim)
+        keys = keys.reshape(B, L, n_kv_heads, head_dim)
+        values = values.reshape(B, L, n_kv_heads, head_dim)
+    elif packed_qkv:
         qkv = inner.qkv_proj(x)
         q_width = n_heads * head_dim
         kv_width = n_kv_heads * head_dim
@@ -455,7 +472,7 @@ def prepare_sdpa_qkv(
         if norm_placement is QKNormPlacement.AFTER_ROPE:
             queries, keys = _apply_qk_norms(queries, keys, q_norm, k_norm)
 
-    if attention_contract.sigmoid_output_gate:
+    if attention_contract.sigmoid_output_gate and not packed_qkvg:
         gate = inner.gate_proj(x)
 
     kv_for_sharing = (keys, values)
@@ -1195,7 +1212,14 @@ def sdpa_forward(
     if out.dtype != attention_output_dtype:
         out = out.astype(attention_output_dtype)
     if gate is not None:
-        if attention_contract.sigmoid_output_gate == "per_head":
+        if attention_contract.sigmoid_output_gate == "rms_normed":
+            # fp32 math rounded once, as mlx-lm's rms_norm_sigmoid_gate does.
+            heads = mx.unflatten(out, -1, (n_heads, actual_head_dim))
+            gates = mx.unflatten(gate, -1, (n_heads, actual_head_dim))
+            normed = mx.fast.rms_norm(heads.astype(mx.float32), None, inner.eps)
+            gated = normed * mx.sigmoid(gates.astype(mx.float32))
+            out = gated.astype(out.dtype).flatten(-2)
+        elif attention_contract.sigmoid_output_gate == "per_head":
             # Packed leading axes are (1, T); only split/rejoin the head channels.
             out = mx.unflatten(out, -1, (n_heads, actual_head_dim))
             out = (out * mx.sigmoid(gate)[..., None]).flatten(-2)

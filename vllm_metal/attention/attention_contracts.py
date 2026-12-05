@@ -30,12 +30,24 @@ class AttentionContract:
     scaleless_qk_norm: bool = False
     shared_qk_norm: bool = False
     post_norm_query_scale: bool = False
-    sigmoid_output_gate: Literal["elementwise", "per_head"] | None = None
+    # Module attribute holding the post-norm query scale.
+    query_scale_attr: str = "qk_scale_factor"
+    # "rms_normed" (Muse Spark): each output head is RMS-normed before its
+    # elementwise sigmoid gate.
+    sigmoid_output_gate: Literal["elementwise", "per_head", "rms_normed"] | None = None
     # Module attribute holding learned per-head attention sinks, if any.
     sinks_attr: str = "sinks"
 
 
 DEFAULT_ATTENTION_CONTRACT = AttentionContract()
+# Muse Spark: one ``qkvg_proj`` yields Q, K, V and the output gate. Its
+# weightless Q/K norm and post-norm query scale match Glimmer's.
+_MUSE_SPARK_CONTRACT = AttentionContract(
+    scaleless_qk_norm=True,
+    post_norm_query_scale=True,
+    query_scale_attr="query_scale",
+    sigmoid_output_gate="rms_normed",
+)
 _ATTENTION_CONTRACTS: dict[str, AttentionContract] = {
     "mlx_vlm.models.lfm3.language": AttentionContract(sigmoid_output_gate="per_head"),
     "mlx_lm.models.hunyuan_v1_dense": AttentionContract(
@@ -66,6 +78,9 @@ _ATTENTION_CONTRACTS: dict[str, AttentionContract] = {
         post_norm_query_scale=True,
         sigmoid_output_gate="elementwise",
     ),
+    "mlx_lm.models.muse_spark": _MUSE_SPARK_CONTRACT,
+    # Text-only serving loads Muse Spark through mlx-vlm.
+    "mlx_vlm.models.muse_spark.language": _MUSE_SPARK_CONTRACT,
     # VLLM_METAL_MULTIMODAL_MODE=multimodal-native loads mlx-vlm's port.
     "mlx_vlm.models.muse_glimmer.language": AttentionContract(
         shared_qk_norm=True,
