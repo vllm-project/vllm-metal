@@ -129,7 +129,10 @@ def _build_rope_source() -> str:
 
 
 def _build_sampling_source() -> str:
-    return _read_v2_metal_source("sampling.metal")
+    return "\n".join(
+        _read_v2_metal_source(name)
+        for name in ("sampling.metal", "sampling_filter.metal")
+    )
 
 
 def _build_normalization_source() -> str:

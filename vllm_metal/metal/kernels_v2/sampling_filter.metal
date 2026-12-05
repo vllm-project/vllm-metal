@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <metal_stdlib>
+using namespace metal;
+
 // Shared MLX/MPS filter. Top-k retains boundary ties; top-p keeps the shortest
 // descending probability prefix, breaking cutoff ties by token ID.
 // Selection uses bounded histograms and candidate storage, without a vocab sort.
@@ -8,6 +11,7 @@ constexpr constant uint SF_HISTOGRAM_BINS = 256u;
 constexpr constant uint SF_LAST_BIN = SF_HISTOGRAM_BINS - 1u;
 constexpr constant float SF_LOGIT_BIN_SCALE = 16.0f;
 constexpr constant uint SF_CANDIDATE_CAPACITY = 1024u;
+constexpr constant uint SF_THREADGROUP_SIZE = 512u;
 // Split 64-bit sums retain small weights without floating-point atomic rounding.
 constexpr constant float SF_Q32_UNIT = 4294967296.0f;
 
@@ -851,5 +855,67 @@ inline void sampling_filter_row(
     sf_write_filtered_row<TG_SIZE>(
         input, output, vocab_size, temperature, scale_logits, cutoff,
         thread_index, simd_group, simd_lane, scratch
+    );
+}
+
+#define SAMPLING_FILTER_ARGS(T) \
+    const device T* logits [[buffer(0)]], \
+    const device float* temperatures [[buffer(1)]], \
+    const device int* top_k [[buffer(2)]], \
+    const device float* top_p [[buffer(3)]], \
+    const device float* min_p [[buffer(4)]], \
+    device float* output [[buffer(5)]], \
+    constant uint& vocab_size [[buffer(6)]], \
+    uint row [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]], \
+    uint simd_group [[simdgroup_index_in_threadgroup]], \
+    uint simd_lane [[thread_index_in_simdgroup]]
+
+template <typename T>
+kernel void sampling_filter(SAMPLING_FILTER_ARGS(T)) {
+    threadgroup SamplingFilterScratch<SF_THREADGROUP_SIZE> scratch;
+    const ulong offset = ulong(row) * vocab_size;
+    sampling_filter_row<SF_THREADGROUP_SIZE>(
+        logits + offset, output + offset, vocab_size,
+        temperatures[row], top_k[row], top_p[row], min_p[row], false,
+        tid, simd_group, simd_lane, scratch
+    );
+}
+
+template [[host_name("sampling_filter_half")]] kernel void sampling_filter<half>(SAMPLING_FILTER_ARGS(half));
+template [[host_name("sampling_filter_bfloat16_t")]] kernel void sampling_filter<bfloat>(SAMPLING_FILTER_ARGS(bfloat));
+template [[host_name("sampling_filter_float")]] kernel void sampling_filter<float>(SAMPLING_FILTER_ARGS(float));
+#undef SAMPLING_FILTER_ARGS
+
+kernel void mps_sampling_filter(
+    device float* logits [[buffer(0)]],
+    const device int* top_k [[buffer(1)]],
+    const device float* top_p [[buffer(2)]],
+    constant long& vocab_size [[buffer(3)]],
+    constant long& row_stride [[buffer(4)]],
+    constant long& has_k [[buffer(5)]],
+    constant long& has_p [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane_id [[thread_index_in_simdgroup]]
+) {
+    threadgroup SamplingFilterScratch<SF_THREADGROUP_SIZE> smem;
+    device float* row_ptr = logits + uint64_t(row) * uint64_t(row_stride);
+    int k_val = has_k ? top_k[row] : 0;
+    float p_val = has_p ? top_p[row] : 1.0f;
+    sampling_filter_row<SF_THREADGROUP_SIZE>(
+        row_ptr,
+        row_ptr,
+        uint(vocab_size),
+        1.0f,
+        k_val,
+        p_val,
+        0.0f,
+        true,
+        tid,
+        sg_id,
+        lane_id,
+        smem
     );
 }

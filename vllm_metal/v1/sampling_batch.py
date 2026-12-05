@@ -15,7 +15,7 @@ import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplerOutput
 
-from vllm_metal.metal.sampling_filter import sampling_filter
+from vllm_metal.metal import get_ops
 from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1.logits_processors import (
     BatchMinPLogitsProcessor,
@@ -364,7 +364,7 @@ class SamplingBatch:
         set to ``-inf``.
         """
         temps = temperatures if temperatures is not None else [1.0] * len(top_k)
-        return sampling_filter(
+        return get_ops().sampling_filter(
             logits,
             mx.array(temps, dtype=mx.float32),
             mx.array(top_k, dtype=mx.int32),

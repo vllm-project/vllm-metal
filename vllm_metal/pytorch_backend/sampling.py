@@ -17,57 +17,26 @@ import torch
 from vllm.utils.math_utils import cdiv
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
-from vllm_metal.metal import _read_v2_metal_source
+from vllm_metal import envs
+from vllm_metal.metal.build import prepare_metallib
 
 # Upstream's vocabulary block; the shader reduces one block per threadgroup.
 _BLOCK_SIZE = 1024
-# Shared threadgroup width matching vllm_metal/metal/sampling_filter.py.
+# Shared threadgroup width matching sampling_filter.metal.
 _FILTER_THREADGROUP_SIZE = 512
 
-_MPS_FILTER_ENTRY = f"""
-kernel void mps_sampling_filter(
-    device float* logits [[buffer(0)]],
-    const device int* top_k [[buffer(1)]],
-    const device float* top_p [[buffer(2)]],
-    constant uint& vocab_size [[buffer(3)]],
-    constant uint& row_stride [[buffer(4)]],
-    constant int& has_k [[buffer(5)]],
-    constant int& has_p [[buffer(6)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg_id [[simdgroup_index_in_threadgroup]],
-    uint lane_id [[thread_index_in_simdgroup]]
-) {{
-    threadgroup SamplingFilterScratch<{_FILTER_THREADGROUP_SIZE}u> smem;
-    device float* row_ptr = logits + uint64_t(row) * uint64_t(row_stride);
-    int k_val = has_k ? top_k[row] : 0;
-    float p_val = has_p ? top_p[row] : 1.0f;
-    sampling_filter_row<{_FILTER_THREADGROUP_SIZE}u>(
-        row_ptr,
-        row_ptr,
-        vocab_size,
-        1.0f,
-        k_val,
-        p_val,
-        0.0f,
-        true,
-        tid,
-        sg_id,
-        lane_id,
-        smem
-    );
-}}
-"""
+
+@cache
+def _sampling_library():
+    path = prepare_metallib(
+        "sampling_kern", build_from_source=envs.VLLM_METAL_BUILD_FROM_SOURCE
+    )
+    return torch.mps.load_metallib(path)
 
 
 @cache
 def _sampling_filter_kernel():
-    source = (
-        "#include <metal_stdlib>\nusing namespace metal;\n"
-        + _read_v2_metal_source("sampling_filter.metal")
-        + _MPS_FILTER_ENTRY
-    )
-    library = torch.mps.compile_shader(source)
+    library = _sampling_library()
     unused_k = torch.empty(1, dtype=torch.int32, device="mps")
     unused_p = torch.empty(1, dtype=torch.float32, device="mps")
     return library, library.mps_sampling_filter, unused_k, unused_p
@@ -136,13 +105,7 @@ def apply_top_k_top_p(
 
 @cache
 def _gumbel_kernel():
-    from vllm_metal import envs
-    from vllm_metal.metal.build import prepare_metallib
-
-    path = prepare_metallib(
-        "sampling_kern", build_from_source=envs.VLLM_METAL_BUILD_FROM_SOURCE
-    )
-    library = torch.mps.load_metallib(path)
+    library = _sampling_library()
     # The shared shader accepts an optional candidate-to-vocabulary map.
     unused_ids = torch.empty(1, dtype=torch.int32, device="mps")
     return library, library.gumbel_sample, unused_ids
