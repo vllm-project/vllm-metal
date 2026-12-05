@@ -20,6 +20,7 @@ from vllm.sampling_params import SamplingParams
 from vllm_metal.stt.audio import load_audio
 from vllm_metal.stt.detection import is_stt_model
 from vllm_metal.stt.loader import load_model
+from vllm_metal.stt.qwen3_asr.adapter import Qwen3ASRRuntimeAdapter
 from vllm_metal.stt.qwen3_asr.config import (
     Qwen3ASRAudioConfig,
     Qwen3ASRConfig,
@@ -630,40 +631,34 @@ class TestModelLoad:
     def test_encode_dummy_mel(self) -> None:
         """Should encode a dummy mel spectrogram."""
         model = load_model(self._MODEL_PATH)
-        mel = mx.random.normal((128, 300))
+        audio_config = model.config.audio_config
+        chunk_size = audio_config.n_window * 2
+        num_chunks = 3
+        mel = mx.zeros((audio_config.num_mel_bins, num_chunks * chunk_size))
+
         embeddings = model.encode(mel)
         mx.eval(embeddings)
-        chunk_size = model.config.audio_config.n_window * 2
-        expected = (300 // chunk_size) * Qwen3ASRAudioConfig.cnn_output_length(
-            chunk_size
-        )
-        assert embeddings.shape == (expected, 1024)
+
+        expected_frames = num_chunks * audio_config.cnn_output_length(chunk_size)
+        assert embeddings.shape == (expected_frames, audio_config.output_dim)
 
     def test_greedy_decode(self) -> None:
-        """Should encode + decode a real audio file using WhisperFeatureExtractor."""
+        """Transcribe a real audio file through the runtime adapter."""
         audio_path = os.environ.get("QWEN3_ASR_AUDIO_PATH")
         if not audio_path or not Path(audio_path).exists():
             pytest.skip("QWEN3_ASR_AUDIO_PATH not set or file not found")
 
         model = load_model(self._MODEL_PATH)
-        transcriber = Qwen3ASRTranscriber(model, model_path=self._MODEL_PATH)
-
-        # Use WhisperFeatureExtractor (same as real pipeline)
+        adapter = Qwen3ASRRuntimeAdapter(model, model_path=self._MODEL_PATH)
         feature_extractor = WhisperFeatureExtractor(
-            feature_size=128, sampling_rate=16000
+            feature_size=model.config.audio_config.num_mel_bins, sampling_rate=16000
         )
         audio = load_audio(audio_path)
         audio_np = np.array(audio.tolist(), dtype=np.float32)
         features = feature_extractor(audio_np, sampling_rate=16000, return_tensors="np")
-        mel = mx.array(features["input_features"][0])  # (128, time)
-
-        # Encode
-        audio_emb = model.encode(mel)
-        mx.eval(audio_emb)
-
-        # Build prompt
-        n_audio = audio_emb.shape[0]
-        tokenizer = transcriber.tokenizer
+        audio_embeddings = adapter.extract_audio_features(features["input_features"])
+        num_audio_tokens = audio_embeddings.shape[0]
+        tokenizer = adapter.transcriber.tokenizer
         audio_start_token_id = tokenizer.convert_tokens_to_ids(
             tokenizer.audio_bos_token
         )
@@ -673,7 +668,7 @@ class TestModelLoad:
             tokenizer.encode("<|im_start|>", add_special_tokens=False)
             + tokenizer.encode("user\n", add_special_tokens=False)
             + [audio_start_token_id]
-            + [audio_token_id] * n_audio
+            + [audio_token_id] * num_audio_tokens
             + [audio_end_token_id]
             + tokenizer.encode("\n", add_special_tokens=False)
             + tokenizer.encode("<|im_end|>", add_special_tokens=False)
@@ -682,14 +677,11 @@ class TestModelLoad:
             + tokenizer.encode("assistant\n", add_special_tokens=False)
         )
 
-        # Decode
-        tokens = transcriber.decode_tokens(
-            audio_emb, prompt, STTSampling.from_request(None, Sampler()), max_tokens=100
+        sampling = STTSampling.from_request(
+            SamplingParams(temperature=0.0, max_tokens=100), Sampler()
         )
-        assert isinstance(tokens, list)
-        assert len(tokens) > 0
+        transcript_tokens = adapter.decode_tokens(audio_embeddings, prompt, sampling)
 
-        # Decode to text
-        text = transcriber.tokenizer.decode(tokens, skip_special_tokens=True)
-        assert isinstance(text, str)
-        assert len(text.strip()) > 0
+        assert transcript_tokens[-1] == adapter.eot_token
+        transcript = tokenizer.decode(transcript_tokens[:-1], skip_special_tokens=True)
+        assert transcript.strip()
