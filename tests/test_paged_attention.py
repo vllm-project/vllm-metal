@@ -18,7 +18,8 @@ from mlx_lm.models.rope_utils import (
     SuScaledRoPE,
     YarnRoPE,
 )
-from mlx_vlm.models.qwen3_5.language import Qwen3_5RotaryEmbedding
+from mlx_vlm.models.qwen3_5.config import TextConfig as Qwen3_5TextConfig
+from mlx_vlm.models.qwen3_5.language import Qwen3_5Attention, Qwen3_5RotaryEmbedding
 from mlx_vlm.models.qwen3_vl.language import Qwen3VLRotaryEmbedding
 
 from vllm_metal.attention.context import (
@@ -29,6 +30,36 @@ from vllm_metal.attention.context import (
     prepare_unified,
 )
 from vllm_metal.attention.impls.sdpa_wrapper import SDPAPagedAttentionWrapper
+
+
+def _tiny_qwen35_attention() -> Qwen3_5Attention:
+    """A random-weight mlx-vlm Qwen3.5 full-attention layer with partial M-RoPE."""
+    mx.random.seed(0)
+    return Qwen3_5Attention(
+        Qwen3_5TextConfig(
+            model_type="qwen3_5_text",
+            hidden_size=32,
+            intermediate_size=64,
+            linear_num_value_heads=2,
+            linear_num_key_heads=1,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            linear_conv_kernel_dim=4,
+            num_hidden_layers=4,
+            num_attention_heads=2,
+            rms_norm_eps=1e-6,
+            vocab_size=64,
+            num_key_value_heads=1,
+            max_position_embeddings=128,
+            head_dim=16,
+            rope_parameters={
+                "type": "default",
+                "mrope_section": [2, 1, 1],
+                "rope_theta": 10000,
+                "partial_rotary_factor": 0.5,
+            },
+        )
+    )
 
 
 class TestOffsetCache:
@@ -143,6 +174,30 @@ class TestSDPAPagedAttentionWrapper:
         assert out is x
         assert inner.calls[0]["position_embeddings"] is position_embeddings
         assert inner.calls[0]["kwargs"] == {}
+
+    @pytest.mark.parametrize("precomputed_rope", [False, True])
+    def test_forwards_qwen35_position_inputs_without_context(self, precomputed_rope):
+        inner = _tiny_qwen35_attention()
+        wrapper = SDPAPagedAttentionWrapper(
+            inner, layer_idx=0, kv_cache=object(), block_size=16
+        )
+        x = mx.random.normal((1, 3, 32), key=mx.random.key(2))
+        position_ids = mx.broadcast_to(mx.arange(3)[None, None, :], (3, 1, 3))
+        position_embeddings = (
+            inner.rotary_emb(x, position_ids) if precomputed_rope else None
+        )
+        expected = inner(
+            x,
+            cache=None,
+            position_ids=position_ids,
+            position_embeddings=position_embeddings,
+        )
+
+        out = wrapper(
+            x, None, None, position_ids, position_embeddings=position_embeddings
+        )
+
+        assert mx.allclose(out, expected).item()
 
 
 class TestPrepare:
