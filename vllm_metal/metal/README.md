@@ -30,7 +30,7 @@ Source builds require the `build` extra and the Xcode Metal toolchain.
 
 | Library | Source builder | Concatenated sources (in order) |
 |---------|----------------|----------------------------------|
-| **v2 paged attention** | `_build_v2_paged_attention_source` | `#define VLLM_METAL_PARTITION_SIZE` · `#define VLLM_METAL_PA_WINDOW_ROWS` · `#define VLLM_METAL_KERNEL_HEAD_SIZES` · `float8.metal` · `utils.metal` · `turboquant.metal` · `reshape_and_cache.metal` · `pagedattention.metal` · `pagedattention_tiled.metal` |
+| **v2 paged attention** | `_build_v2_paged_attention_source` | `#define VLLM_METAL_PARTITION_SIZE` · `#define VLLM_METAL_PA_WINDOW_ROWS` · `#define VLLM_METAL_KERNEL_HEAD_SIZES` · `#define VLLM_METAL_TQ_HEAD_SIZES` · `utils.metal` · `turboquant.metal` · `reshape_and_cache.metal` · `pagedattention.metal` · `pagedattention_tiled.metal` |
 | **GDN state operations** | `_build_gdn_source` | `utils.metal` · `gdn_linear_attention.metal` · `gdn_state_scatter.metal` |
 | **MLA** | `_build_mla_paged_attention_source` | `utils.metal` · `mla.metal` |
 | **NAX prefill** | `_build_nax_source` | `pagedattention_nax.metal` (optional; macOS 26.2 SDK or newer to build) |
@@ -60,8 +60,7 @@ pure decode retains its existing kernel. There is no separate packed user switch
 
 | File | Role |
 |------|------|
-| `float8.metal` | FP8 E4M3 encode/decode helpers. Concatenated before `utils.metal`. |
-| `utils.metal` | Generic vector types and shared helpers; includes `float8.metal`. Adapted from Apple MLX. |
+| `utils.metal` | Generic vector types and `bfloat16_t` helpers. Adapted from Apple MLX. |
 | `reshape_and_cache.metal` | Scatter projected K/V into the paged cache through an MLX Primitive. |
 | `pagedattention.metal` | Per-token paged-attention kernel with online softmax and sink support. Adapted from Apple MLX + vLLM. |
 | `pagedattention_tiled.metal` | Tiled Flash-Attention-style kernel using simdgroup 8×8 MMA; shares the paged-attention library. |

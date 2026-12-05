@@ -890,8 +890,6 @@ struct PagedAttentionKernelPlan {
   std::string kernel_name;
   std::string hash_name;
   bool use_partitioning;
-  bool use_alibi;
-  bool use_fp8;
   bool use_sinks;
   bool use_tq;
   int k_bits;
@@ -916,7 +914,7 @@ static PagedAttentionKernelPlan make_paged_attention_kernel_plan(
       + "_vb" + std::to_string(v_bits)
       + "_wq" + std::to_string(window_q)
       + "_sk" + (use_sinks ? "1" : "0");
-  return {std::move(kname), std::move(hash_name), partition, false, false,
+  return {std::move(kname), std::move(hash_name), partition,
           use_sinks, use_turboquant, k_bits, v_bits, window_q};
 }
 
@@ -1078,8 +1076,6 @@ static void dispatch_paged_attention_per_token(
   auto* kernel = encoding.device->get_kernel(
       kernel_plan.kernel_name, encoding.library, kernel_plan.hash_name,
       {{&kernel_plan.use_partitioning, MTL::DataType::DataTypeBool, NS::UInteger(10)},
-       {&kernel_plan.use_alibi,        MTL::DataType::DataTypeBool, NS::UInteger(20)},
-       {&kernel_plan.use_fp8,          MTL::DataType::DataTypeBool, NS::UInteger(30)},
        {&kernel_plan.use_sinks,        MTL::DataType::DataTypeBool, NS::UInteger(40)},
        {&kernel_plan.use_tq,           MTL::DataType::DataTypeBool, NS::UInteger(50)},
        {&kernel_plan.k_bits,           MTL::DataType::DataTypeInt,  NS::UInteger(60)},
@@ -1940,8 +1936,6 @@ std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
 
 struct ReshapeAndCachePlan {
   std::string kernel_name;
-  std::string hash_name;
-  bool use_fp8;
   int grid_x;
   int threads_x;
 };
@@ -1952,11 +1946,7 @@ static ReshapeAndCachePlan make_reshape_and_cache_plan(
   auto kv_dt = dtype_to_metal(dtype);
   auto cache_dt = dtype_to_metal(cache_dtype);
   std::string kname = kernels::reshape_and_cache_name(kv_dt, cache_dt);
-  // rac_use_fp8_scales (fc 100) = false: non-quantized cache, so the
-  // k_scale/v_scale buffers (5,6) are absent from the signature.
-  std::string hash_name = kname + "_fp8_0";
-  return {std::move(kname), std::move(hash_name), false,
-          num_tokens, std::min(num_kv_heads * head_size, 256)};
+  return {std::move(kname), num_tokens, std::min(num_kv_heads * head_size, 256)};
 }
 
 class ReshapeAndCachePrimitive : public Primitive {
@@ -1993,9 +1983,7 @@ class ReshapeAndCachePrimitive : public Primitive {
         key.dtype(), inputs[2].dtype(), num_tokens, num_kv_heads, head_size);
 
     auto* lib = d.get_library("paged_attention_v2_kern");
-    auto* kernel = d.get_kernel(
-        plan.kernel_name, lib, plan.hash_name,
-        {{&plan.use_fp8, MTL::DataType::DataTypeBool, NS::UInteger(100)}});
+    auto* kernel = d.get_kernel(plan.kernel_name, lib);
 
     int32_t key_stride_i   = static_cast<int32_t>(num_kv_heads * head_size);
     int32_t value_stride_i = key_stride_i;
