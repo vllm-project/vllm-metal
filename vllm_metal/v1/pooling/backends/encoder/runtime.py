@@ -33,8 +33,11 @@ _ENCODER_POOLING_TYPES = (None, "CLS", "LAST", "MEAN")
 
 
 class EncoderEmbeddingPooler:
-    def __init__(self, config: PoolingConfigView) -> None:
+    def __init__(
+        self, config: PoolingConfigView, *, supports_multimodal: bool = False
+    ) -> None:
         self.config = config
+        self._supports_multimodal = supports_multimodal
 
     def supported_tasks(self) -> tuple[PoolingTask, ...]:
         if self._supports_embed():
@@ -77,7 +80,7 @@ class EncoderEmbeddingPooler:
 
     def _supports_embed(self) -> bool:
         return (
-            self.config.is_text_only
+            (self.config.is_text_only or self._supports_multimodal)
             and self.config.task in (None, EMBED_TASK)
             and self.config.sequence_pooling_type in _ENCODER_POOLING_TYPES
             and self.config.embed_activation_allowed
@@ -172,6 +175,7 @@ class MetalEncoderPoolingBackend:
                     req_id=new_req.req_id,
                     token_ids=tuple(new_req.prompt_token_ids or ()),
                     pooling_params=pooling_params,
+                    mm_features=tuple(new_req.mm_features or ()),
                 )
             )
         return tuple(requests)

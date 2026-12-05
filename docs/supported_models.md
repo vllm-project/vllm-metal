@@ -46,7 +46,7 @@ and `/v1/systemone` usage.
 | d3 (Decision 3.0) | 🔵 | | `pooling` / `classify` + `/v1/systemone` (text-only) | `vllm-sr/d3-nano` |
 | BGE-M3 | 🔵 | | `pooling` / `embed`, `token_classify` (encoder) | `BAAI/bge-m3` |
 | Multilingual E5 Base | 🔵 | | `pooling` / `embed` (encoder) | `intfloat/multilingual-e5-base` |
-| EmbeddingGemma 2 | 🔵 | | `pooling` / `embed` (text encoder, `--language-model-only`) | `google/embeddinggemma-2` |
+| EmbeddingGemma 2 | 🔵 | | `pooling` / `embed` (text, image, audio, video) | `google/embeddinggemma-2` |
 
 ## Multimodal Language Models
 
