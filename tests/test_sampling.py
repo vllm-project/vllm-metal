@@ -976,36 +976,46 @@ class TestV1SamplingBatch:
 
         assert metadata.max_num_logprobs == 5
 
-    def test_sampling_metadata_rejects_full_vocab_logprobs(self) -> None:
-        batch = SamplingBatch(
-            [SamplingParams(temperature=0.0, logprobs=-1)],
-            [[1, 2, 3]],
-            [[]],
-            vocab_size=VOCAB_SIZE,
+    @pytest.mark.parametrize(
+        "mode", ["raw_logprobs", "processed_logprobs", "raw_logits", "processed_logits"]
+    )
+    @pytest.mark.parametrize("specific", [False, True], ids=["topk", "specific_ids"])
+    def test_full_vocab_scores_in_a_mixed_batch(
+        self, mode: str, specific: bool
+    ) -> None:
+        # Column 4 is padding. Token 0 wins on raw logits but is disallowed in row 0.
+        logits = mx.array([[4.0, 1.0, 3.0, 2.0, 20.0], [0.0, 3.0, 2.0, 1.0, 20.0]])
+        other = (
+            SamplingParams(temperature=0, logprob_token_ids=[3, 0])
+            if specific
+            else SamplingParams(temperature=0, logprobs=2)
         )
-
-        with pytest.raises(
-            NotImplementedError,
-            match="Metal runner does not support logprobs=-1 yet",
-        ):
-            batch.make_sampling_metadata()
-
-    def test_sampling_metadata_rejects_mixed_full_vocab_logprobs(self) -> None:
         batch = SamplingBatch(
             [
-                SamplingParams(temperature=0.0, logprobs=-1),
-                SamplingParams(temperature=0.0, logprobs=2),
+                SamplingParams(temperature=0, logprobs=-1, allowed_token_ids=[1, 2, 3]),
+                other,
             ],
-            [[1, 2, 3], [4, 5]],
+            [[1], [1]],
             [[], []],
-            vocab_size=VOCAB_SIZE,
+            vocab_size=4,
         )
 
-        with pytest.raises(
-            NotImplementedError,
-            match="Metal runner does not support logprobs=-1 yet",
-        ):
-            batch.make_sampling_metadata()
+        result = sample_from_logits(logits, batch, Sampler(logprobs_mode=mode))
+
+        assert result.token_ids == [2, 1]
+        rows = result.logprobs
+        assert rows is not None
+        expected = torch.tensor([4.0, 1.0, 3.0, 2.0])
+        if mode.startswith("processed"):
+            expected[0] = -torch.inf
+        if mode.endswith("logprobs"):
+            expected = expected.log_softmax(dim=0)
+        ids = [2, *expected.argsort(descending=True).tolist()]
+        assert rows.logprob_token_ids[0].tolist() == ids
+        np.testing.assert_allclose(rows.logprobs[0], expected[ids].numpy(), atol=1e-6)
+        assert rows.sampled_token_ranks[0] == ids[1:].index(2) + 1
+        expected_other = [1, 3, 0] if specific else [1, 1, 2]
+        assert rows.logprob_token_ids[1, :3].tolist() == expected_other
 
     def test_sample_from_logits_returns_logprobs_for_greedy_request(self) -> None:
         logits = mx.array([[0.0, 1.0, 4.0, 2.0]], dtype=mx.float32)
@@ -1079,7 +1089,6 @@ class TestV1SamplingBatch:
         )
 
         topk_ids = [[2, 3], [0, 2]]
-        assert batch.mixes_topk_and_specific_logprobs
         metadata = batch.make_sampling_metadata()
         assert metadata.max_num_logprobs == -1
         assert metadata.logprob_token_ids is None
@@ -1165,7 +1174,6 @@ class TestV1SamplingBatch:
             vocab_size=4,
         )
 
-        assert not batch.mixes_topk_and_specific_logprobs
         metadata = batch.make_sampling_metadata()
 
         assert metadata.max_num_logprobs is None

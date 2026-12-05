@@ -105,18 +105,6 @@ class SamplingBatch:
         )
 
     @property
-    def max_num_logprobs(self) -> int | None:
-        """Return the batch-wide sample-logprobs request, if any."""
-        requested = [
-            sampling_params.logprobs
-            for sampling_params in self.sampling_params_list
-            if sampling_params.logprobs is not None
-        ]
-        if any(num_logprobs == -1 for num_logprobs in requested):
-            raise NotImplementedError("Metal runner does not support logprobs=-1 yet")
-        return max(requested) if requested else None
-
-    @property
     def needs_logprobs(self) -> bool:
         return any(
             sampling_params.num_logprobs is not None
@@ -605,44 +593,28 @@ class SamplingBatch:
         matching vLLM, which prefers the specific IDs over ``logprobs``.
         """
         token_ids_by_row: dict[int, list[int]] = {}
-        for i, sampling_params in enumerate(self.sampling_params_list):
-            if sampling_params.logprob_token_ids:
-                token_ids_by_row[i] = list(sampling_params.logprob_token_ids)
-        topk_requests = [
-            (i, sampling_params.logprobs)
-            for i, sampling_params in enumerate(self.sampling_params_list)
-            if i not in token_ids_by_row and sampling_params.logprobs is not None
-        ]
+        topk_requests = []
+        for i, params in enumerate(self.sampling_params_list):
+            if params.logprob_token_ids:
+                token_ids_by_row[i] = params.logprob_token_ids
+            elif params.logprobs is not None:
+                k = self.vocab_size if params.logprobs == -1 else params.logprobs
+                topk_requests.append((i, k))
         return token_ids_by_row, topk_requests
-
-    @property
-    def mixes_topk_and_specific_logprobs(self) -> bool:
-        """Whether rows asking for top-k logprobs share the batch with rows
-        asking for specific token IDs.
-
-        Such a batch needs :meth:`gather_mixed_logprobs` after sampling.
-        """
-        token_ids_by_row, topk_requests = self._split_logprob_requests()
-        return bool(token_ids_by_row) and any(
-            num_logprobs > 0 for _, num_logprobs in topk_requests
-        )
 
     def _make_logprob_args(self) -> tuple[int | None, dict[int, list[int]] | None]:
         """Build mutually exclusive logprob arguments for vLLM's sampler.
 
         vLLM's compatibility sampler treats any ``logprob_token_ids`` mapping
-        as a batch-wide override of ``max_num_logprobs``. A batch that
-        :attr:`mixes_topk_and_specific_logprobs` asks for the full-vocab
-        logprobs (``-1``) instead; :meth:`gather_mixed_logprobs` then picks
-        each row's token IDs from them, so top-k rows rank the values
-        ``--logprobs-mode`` selects.
+        as a batch-wide override. Mixed batches use its internal ``-1`` mode
+        to get scores before gathering each row's requested IDs.
         """
-        max_num_logprobs = self.max_num_logprobs
-        if self.mixes_topk_and_specific_logprobs:
-            return -1, None
         token_ids_by_row, topk_requests = self._split_logprob_requests()
+        max_topk = max((k for _, k in topk_requests), default=None)
         if not token_ids_by_row:
-            return max_num_logprobs, None
+            return max_topk, None
+        if max_topk:
+            return -1, None
         for i, _ in topk_requests:
             token_ids_by_row[i] = []
         return None, token_ids_by_row
@@ -664,11 +636,12 @@ class SamplingBatch:
             )
         logprobs = output.logprobs_tensors.logprobs
         sampled = output.sampled_token_ids[:, 0]
-        token_ids_by_row, topk_requests = self._split_logprob_requests()
+        specific_ids, topk_requests = self._split_logprob_requests()
         max_topk = max(num_logprobs for _, num_logprobs in topk_requests)
         topk_token_ids = torch.topk(logprobs, max_topk, dim=-1).indices
+        token_ids_by_row: dict[int, list[int] | torch.Tensor] = dict(specific_ids)
         for i, num_logprobs in topk_requests:
-            token_ids_by_row[i] = topk_token_ids[i, :num_logprobs].tolist()
+            token_ids_by_row[i] = topk_token_ids[i, :num_logprobs]
         tensors = sampler.gather_specific_token_logprobs(
             logprobs, token_ids_by_row, sampled.long()
         )
@@ -853,6 +826,8 @@ def sample_from_logits(
         mx.eval(tokens)
         return _SamplingResult(tokens.tolist())
 
+    # A padded LM head can have columns with no corresponding token ID.
+    logits_2d = logits_2d[:, : batch.vocab_size]
     mx.eval(logits_2d)
     logits_torch = mlx_to_torch(
         logits_2d.astype(mx.float32), device=SamplingBatch.SAMPLER_DEVICE
@@ -861,7 +836,7 @@ def sample_from_logits(
     output = sampler.forward(logits_torch, metadata)
     logprobs_tensors = (
         batch.gather_mixed_logprobs(sampler, output)
-        if batch.mixes_topk_and_specific_logprobs
+        if metadata.max_num_logprobs == -1
         else output.logprobs_tensors
     )
     logprobs = logprobs_tensors.tolists() if logprobs_tensors is not None else None

@@ -71,6 +71,21 @@ Exporting either `PYTORCH_MPS_LOW_WATERMARK_RATIO` or
 
 The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler config so an image block stays inside one prefill step wherever the scheduler allows (the image-block rows need their whole block in the batch). A block that still ends up split falls back to causal attention for that request, with a `falling back to causal attention` warning; see [Supported Models](supported_models.md).
 
+## Full-vocabulary output logprobs
+
+For autoregressive generation on MLX, start the server with
+`--max-logprobs -1` to allow scores for every token in the model vocabulary.
+On `/v1/completions`, send `"logprobs": -1`. On `/v1/chat/completions`,
+send `"logprobs": true` and `"top_logprobs": -1`. Offline, use
+`LLM(..., max_logprobs=-1)` and `SamplingParams(logprobs=-1)`.
+
+Each generated token adds a full vocabulary of scores to the response.
+Set `return_tokens_as_token_ids` to `true` on completions to distinguish
+token IDs that decode to the same text.
+Use a positive count for the highest-scoring tokens or `logprob_token_ids`
+for specific IDs. MLX speech-to-text and diffusion runners do not support
+full-vocabulary output logprobs.
+
 ## Speculative Decoding
 
 Pass `--speculative-config` with a JSON object to enable speculative decoding.
