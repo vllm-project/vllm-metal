@@ -14,7 +14,6 @@ import vllm_metal.envs as envs
 from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_KEY,
     DSPARK_DRAFT_QUANTIZATION_Q4,
-    apply_turboquant_config,
     get_config,
     moe_expert_cache_bytes,
 )
@@ -625,7 +624,7 @@ class MetalPlatform(Platform):
                     f"{DSPARK_DRAFT_QUANTIZATION_KEY} requires method='dspark'"
                 )
 
-        if apply_turboquant_config(config, add):
+        if config.apply_turboquant(add):
             logger.info(
                 f"TurboQuant enabled via --additional-config: "
                 f"k_quant={config.k_quant}, v_quant={config.v_quant}"

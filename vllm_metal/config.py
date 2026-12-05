@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configuration for vLLM Metal plugin via environment variables."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
 import vllm_metal.envs as envs
@@ -50,20 +50,45 @@ class MetalConfig:
         self._validate_turboquant()
 
     def _validate_turboquant(self) -> None:
-        """Validate TurboQuant configuration."""
-        if self.turboquant:
-            if self.k_quant not in TURBOQUANT_VALID_K_QUANTS:
-                available = ", ".join(sorted(TURBOQUANT_VALID_K_QUANTS))
+        """Validate enabled TurboQuant formats."""
+        if not self.turboquant:
+            return
+        for field, quant_type, supported_types in (
+            ("k_quant", self.k_quant, TURBOQUANT_VALID_K_QUANTS),
+            ("v_quant", self.v_quant, TURBOQUANT_VALID_V_QUANTS),
+        ):
+            if not isinstance(quant_type, str) or quant_type not in supported_types:
+                available = ", ".join(sorted(supported_types))
                 raise ValueError(
-                    f"Invalid k_quant={self.k_quant!r}. "
+                    f"Invalid {field}={quant_type!r}. "
                     f"Available quantization types: {available}"
                 )
-            if self.v_quant not in TURBOQUANT_VALID_V_QUANTS:
-                available = ", ".join(sorted(TURBOQUANT_VALID_V_QUANTS))
+
+    def apply_turboquant(self, additional_config: object) -> bool:
+        """Apply valid TurboQuant options and report whether they enable it."""
+        if not isinstance(additional_config, dict):
+            return False
+        turboquant = additional_config.get("turboquant", False)
+        if not isinstance(turboquant, bool):
+            raise ValueError(f"turboquant must be true or false, got {turboquant!r}")
+        if not turboquant:
+            quant_keys = [k for k in ("k_quant", "v_quant") if k in additional_config]
+            if quant_keys:
                 raise ValueError(
-                    f"Invalid v_quant={self.v_quant!r}. "
-                    f"Available quantization types: {available}"
+                    f"turboquant must be true to set {' and '.join(quant_keys)}, e.g. "
+                    '--additional-config \'{"turboquant": true, "k_quant": "q4_0"}\''
                 )
+            return False
+        validated = replace(
+            self,
+            turboquant=True,
+            k_quant=additional_config.get("k_quant", "q8_0"),
+            v_quant=additional_config.get("v_quant", "q3_0"),
+        )
+        self.turboquant = validated.turboquant
+        self.k_quant = validated.k_quant
+        self.v_quant = validated.v_quant
+        return True
 
     @classmethod
     def from_env(cls) -> "MetalConfig":
@@ -98,29 +123,6 @@ def moe_expert_cache_bytes(additional_config: Any) -> int:
             f"moe_expert_offload.cache_gb must be positive, got {cache_gb!r}"
         )
     return int(cache_gb * 2**30)
-
-
-def apply_turboquant_config(config: MetalConfig, additional_config: Any) -> bool:
-    """Apply ``{"turboquant": true, "k_quant": ..., "v_quant": ...}`` from
-    --additional-config to ``config``. Returns whether TurboQuant was enabled."""
-    if not isinstance(additional_config, dict):
-        return False
-    turboquant = additional_config.get("turboquant", False)
-    if not isinstance(turboquant, bool):
-        raise ValueError(f"turboquant must be true or false, got {turboquant!r}")
-    if not turboquant:
-        quant_keys = [k for k in ("k_quant", "v_quant") if k in additional_config]
-        if quant_keys:
-            raise ValueError(
-                f"turboquant must be true to set {' and '.join(quant_keys)}, e.g. "
-                '--additional-config \'{"turboquant": true, "k_quant": "q4_0"}\''
-            )
-        return False
-    config.turboquant = True
-    config.k_quant = additional_config.get("k_quant", "q8_0")
-    config.v_quant = additional_config.get("v_quant", "q3_0")
-    config._validate_turboquant()
-    return True
 
 
 # Global config instance
