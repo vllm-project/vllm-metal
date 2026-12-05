@@ -155,24 +155,6 @@ class TestCNNOutputLengths:
         # 3 -> 2 -> 1 -> 1 after 3x stride-2
         assert Qwen3ASRAudioConfig.cnn_output_length(3) == 1
 
-    def test_feat_extract_full_chunks(self) -> None:
-        """Full chunks of 100 frames each produce 13 frames per chunk."""
-        cfg = Qwen3ASRAudioConfig()
-        assert cfg.feat_extract_output_length(100) == 13
-        assert cfg.feat_extract_output_length(200) == 26
-        assert cfg.feat_extract_output_length(300) == 39
-
-    def test_feat_extract_with_remainder(self) -> None:
-        """Partial chunk adds its CNN output to full chunks."""
-        # 150 = 1 full chunk (13) + 50 remainder
-        cfg = Qwen3ASRAudioConfig()
-        remainder_out = Qwen3ASRAudioConfig.cnn_output_length(50)
-        assert cfg.feat_extract_output_length(150) == 13 + remainder_out
-
-    def test_feat_extract_3000_frames(self) -> None:
-        """30 seconds at 16kHz/hop160 = 3000 frames → 30 * 13 = 390."""
-        assert Qwen3ASRAudioConfig().feat_extract_output_length(3000) == 390
-
 
 class TestAudioEncoderShapes:
     """Tests for AudioEncoder output dimensions."""
@@ -614,45 +596,6 @@ class TestGreedyDecodeStopping:
         assert model.decode_step.call_count == 2
 
 
-class TestPostProcessOutput:
-    """Tests for Qwen3ASRTranscriber.post_process_output."""
-
-    def test_strips_asr_text_tag(self) -> None:
-        text = "language english<asr_text>Hello world"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_no_tag_passthrough(self) -> None:
-        text = "Hello world"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_empty_string(self) -> None:
-        assert Qwen3ASRTranscriber.post_process_output("") == ""
-
-
-class TestPostProcessOutputTruncation:
-    """Tests for special token truncation in post_process_output."""
-
-    def test_truncates_at_im_end(self) -> None:
-        text = "language english<asr_text>Hello world<|im_end|>"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_truncates_at_endoftext(self) -> None:
-        text = "language english<asr_text>Hello world<|endoftext|>"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_truncates_at_im_start(self) -> None:
-        text = "language english<asr_text>Hello world<|im_start|>system"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_multiple_asr_text_uses_last(self) -> None:
-        text = "language english<asr_text>wrong<asr_text>Hello world<|im_end|>"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_strips_whitespace(self) -> None:
-        text = "language english<asr_text>  Hello world  <|im_end|>"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-
 class TestConfigDetection:
     """Tests for is_stt_model with Qwen3-ASR config."""
 
@@ -690,7 +633,10 @@ class TestModelLoad:
         mel = mx.random.normal((128, 300))
         embeddings = model.encode(mel)
         mx.eval(embeddings)
-        expected = model.config.audio_config.feat_extract_output_length(300)
+        chunk_size = model.config.audio_config.n_window * 2
+        expected = (300 // chunk_size) * Qwen3ASRAudioConfig.cnn_output_length(
+            chunk_size
+        )
         assert embeddings.shape == (expected, 1024)
 
     def test_greedy_decode(self) -> None:
@@ -745,6 +691,5 @@ class TestModelLoad:
 
         # Decode to text
         text = transcriber.tokenizer.decode(tokens, skip_special_tokens=True)
-        text = Qwen3ASRTranscriber.post_process_output(text)
         assert isinstance(text, str)
-        assert len(text) > 0
+        assert len(text.strip()) > 0
