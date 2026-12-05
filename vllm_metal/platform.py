@@ -1099,6 +1099,11 @@ class MetalPlatform(Platform):
                 raise NotImplementedError(
                     "Sleep mode is not supported for speech-to-text models on Metal."
                 )
+            # STTModelRunner has no LoRA interface; reject before workers spawn.
+            if vllm_config.lora_config is not None:
+                raise NotImplementedError(
+                    "LoRA is not supported for speech-to-text models on Metal."
+                )
             # STT checkpoints use a dedicated STTModelRunner with no pipeline-
             # split path. Reject PP here, with the other config-time PP guards,
             # before any worker spawns.
