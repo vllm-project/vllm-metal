@@ -106,8 +106,8 @@ def run_child(model, enable_spec, prefix_caching, queue, canonical_prompts=None)
     verify_stats: list[dict] = []
     orig = sd_mod.SpeculativeDecodeController.verify_greedy
 
-    def spy(self, logits, decode_reqs, decode_segments):
-        out = orig(self, logits, decode_reqs, decode_segments)
+    def spy(self, logits, decode_reqs, decode_segments, *, vocab_size):
+        out = orig(self, logits, decode_reqs, decode_segments, vocab_size=vocab_size)
         for segment, ids in zip(decode_segments, out, strict=True):
             verify_stats.append(
                 {

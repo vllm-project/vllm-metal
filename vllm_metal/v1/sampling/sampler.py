@@ -253,7 +253,7 @@ class Sampler(nn.Module):
             return torch.ops._C.greedy_argmax(logits)
         return logits.argmax(dim=-1).view(-1)
 
-    def apply_random_logits_processors(
+    def prepare_sampling_logits(
         self, logits: torch.Tensor, sampling_metadata: SamplingMetadata
     ) -> torch.Tensor:
         """Apply temperature and random-only processors before top-k/top-p."""
@@ -294,7 +294,7 @@ class Sampler(nn.Module):
                         processed_logprobs = self.compute_logprobs(logits)
                 return greedy_sampled, processed_logprobs
 
-        logits = self.apply_random_logits_processors(logits, sampling_metadata)
+        logits = self.prepare_sampling_logits(logits, sampling_metadata)
         # Apply top_k and/or top_p.
         random_sampled, processed_logprobs = self.topk_topp_sampler(
             logits,

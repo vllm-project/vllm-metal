@@ -742,6 +742,50 @@ class SamplingBatch:
             logprob_token_ids=logprob_token_ids,
         )
 
+    def sampling_probabilities(
+        self,
+        logits_2d: mx.array,
+        sampler: Sampler,
+        *,
+        use_native_sampling: bool,
+    ) -> mx.array:
+        """Return the decode distributions over the valid vocabulary.
+
+        Use native sampling when enabled and supported by every row.
+        """
+        if not self.all_random:
+            raise ValueError("Expected positive sampling temperatures for all rows.")
+        logits_2d = slice_logits_to_vocab(logits_2d, self.vocab_size)
+        if (
+            use_native_sampling
+            and not self.needs_logprobs
+            and self.generators_are_seeded()
+            and self.params_allow_native_random(
+                self.sampling_params_list, self.output_lengths
+            )
+        ):
+            values, temperatures, token_ids = self._prepare_native_random_logits(
+                logits_2d, self.sampling_params_list
+            )
+            probs = mx.softmax(values / temperatures[:, None], axis=-1)
+            if token_ids is not None:
+                probs = mx.put_along_axis(
+                    mx.zeros_like(probs), token_ids, probs, axis=-1
+                )
+            return probs
+
+        mx.eval(logits_2d)
+        logits = mlx_to_torch(
+            logits_2d.astype(mx.float32), device=self.SAMPLER_DEVICE
+        ).clone()
+        metadata = self.make_sampling_metadata()
+        logits = sampler.apply_logits_processors(
+            logits, metadata, predict_bonus_token=False
+        )
+        logits = sampler.prepare_sampling_logits(logits, metadata)
+        logits = apply_top_k_top_p(logits, metadata.top_k, metadata.top_p)
+        return torch_to_mlx(logits.softmax(dim=-1, dtype=torch.float32))
+
 
 # ---------------------------------------------------------------------------
 # Pure sampling functions
@@ -801,46 +845,6 @@ def slice_logits_to_vocab(logits: mx.array, vocab_size: int) -> mx.array:
             f"with {logits.shape[-1]} columns."
         )
     return logits[..., :vocab_size]
-
-
-def compute_random_sampling_probs(
-    logits_2d: mx.array,
-    batch: SamplingBatch,
-    sampler: Sampler,
-    *,
-    use_native_sampling: bool,
-) -> mx.array:
-    """Return the decode distributions over the valid vocabulary."""
-    if not batch.all_random:
-        raise ValueError("Expected positive sampling temperatures for all rows.")
-    logits_2d = slice_logits_to_vocab(logits_2d, batch.vocab_size)
-    if (
-        use_native_sampling
-        and not batch.needs_logprobs
-        and batch.generators_are_seeded()
-        and SamplingBatch.params_allow_native_random(
-            batch.sampling_params_list, batch.output_lengths
-        )
-    ):
-        values, temperatures, token_ids = batch._prepare_native_random_logits(
-            logits_2d, batch.sampling_params_list
-        )
-        probs = mx.softmax(values / temperatures[:, None], axis=-1)
-        if token_ids is not None:
-            probs = mx.put_along_axis(mx.zeros_like(probs), token_ids, probs, axis=-1)
-        return probs
-
-    mx.eval(logits_2d)
-    logits = mlx_to_torch(
-        logits_2d.astype(mx.float32), device=batch.SAMPLER_DEVICE
-    ).clone()
-    metadata = batch.make_sampling_metadata()
-    logits = sampler.apply_logits_processors(
-        logits, metadata, predict_bonus_token=False
-    )
-    logits = sampler.apply_random_logits_processors(logits, metadata)
-    logits = apply_top_k_top_p(logits, metadata.top_k, metadata.top_p)
-    return torch_to_mlx(logits.softmax(dim=-1, dtype=torch.float32))
 
 
 def sample_from_logits(

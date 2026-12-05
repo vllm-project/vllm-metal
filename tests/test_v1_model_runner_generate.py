@@ -1687,36 +1687,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert output.sampled_token_ids == [[7, 9]]
         assert req_state.token_ids == [1, 6, 7, 9]
 
-    def test_rejects_non_greedy_spec_decode_verification(self) -> None:
-        runner = self._make_runner()
-        req_state = self._make_state([1, 6], temperature=0.7)
-        decode_reqs = [("r0", req_state)]
-        segment = mr.PagedDecodeSegment(
-            req_id="r0",
-            input_token_ids=(6, 7),
-            start_row=0,
-            num_query_tokens=2,
-            draft_token_ids=(7,),
-            cache_start_pos=1,
-            block_ids=((0,),),
-        )
-        scheduler_output = self._make_scheduler_output(
-            {"r0": 2},
-            {"r0": [7]},
-        )
-        self._install_paged_state(
-            runner,
-            decode_reqs,
-            (segment,),
-            self._make_logits([7, 9]),
-            scheduler_output,
-        )
-
-        with pytest.raises(NotImplementedError, match="greedy sampling"):
-            runner.sample_tokens(grammar_output=None)
-
-        assert req_state.token_ids == [1, 6]
-
 
 class TestV1MetalModelRunnerExecuteModel:
     def _make_runner(self) -> mr.MetalModelRunner:

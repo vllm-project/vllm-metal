@@ -500,9 +500,7 @@ def test_ineligible_request_ingests_but_never_drafts(temperature, max_tokens) ->
 
 
 def test_intermediate_prefill_chunk_ingests_without_drafting() -> None:
-    """An intermediate (not-yet-final) prefill chunk must ingest its
-    scheduled slice so the draft cache's committed KV stays in sync, but must not
-    produce draft tokens (mirrors non-greedy: keep pace, never draft)."""
+    """Keep draft KV in sync on intermediate prefills without drafting."""
     model = StubDraftModel()
     proposer = _proposer(model)
     prefill = PrefillRequest(

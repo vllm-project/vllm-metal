@@ -14,7 +14,6 @@ from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.sampling_batch import (
     GREEDY_TEMPERATURE_EPS,
     SamplingBatch,
-    compute_random_sampling_probs,
     native_sampling_key,
 )
 
@@ -34,6 +33,9 @@ class _PagedDecodeStateLike(Protocol):
 class _SpecDecodeRequestStateLike(Protocol):
     sampling_params: Any
     generated_tokens: int
+    token_ids: list[int]
+    prompt_len: int
+    generator: torch.Generator | None
 
 
 class _SpecDecodePrefillLike(Protocol):
@@ -260,6 +262,53 @@ class SpeculativeDecodeController:
 
         return tuple(segments)
 
+    def verify(
+        self,
+        logits: mx.array,
+        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        decode_segments: Sequence[PagedDecodeSegment],
+        *,
+        draft_probs_by_req: Mapping[str, mx.array | None],
+        sampler: Sampler,
+        vocab_size: int,
+        use_native_sampling: bool,
+    ) -> list[list[int]]:
+        """Verify scheduled drafts and return results in request order."""
+        if len(decode_reqs) != len(decode_segments):
+            raise ValueError("decode_reqs and decode_segments must have equal length")
+
+        greedy_indices: list[int] = []
+        sampled_indices: list[int] = []
+        for index, (_, state) in enumerate(decode_reqs):
+            if state.sampling_params.temperature >= GREEDY_TEMPERATURE_EPS:
+                sampled_indices.append(index)
+            else:
+                greedy_indices.append(index)
+
+        verified: list[list[int]] = [[] for _ in decode_reqs]
+        for sampled, indices in ((False, greedy_indices), (True, sampled_indices)):
+            if not indices:
+                continue
+            requests = [decode_reqs[index] for index in indices]
+            segments = [decode_segments[index] for index in indices]
+            if sampled:
+                tokens = self.verify_sampled_drafts(
+                    logits,
+                    requests,
+                    segments,
+                    draft_probs_by_req=draft_probs_by_req,
+                    sampler=sampler,
+                    vocab_size=vocab_size,
+                    use_native_sampling=use_native_sampling,
+                )
+            else:
+                tokens = self.verify_greedy(
+                    logits, requests, segments, vocab_size=vocab_size
+                )
+            for index, token_ids in zip(indices, tokens, strict=True):
+                verified[index] = token_ids
+        return verified
+
     def verify_greedy(
         self,
         logits: mx.array,
@@ -315,10 +364,10 @@ class SpeculativeDecodeController:
 
         return sampled_token_ids
 
-    def verify_rejection(
+    def verify_sampled_drafts(
         self,
         logits: mx.array,
-        decode_reqs: Sequence[tuple[str, RequestState]],
+        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
         decode_segments: Sequence[PagedDecodeSegment],
         *,
         draft_probs_by_req: Mapping[str, mx.array | None],
@@ -329,8 +378,7 @@ class SpeculativeDecodeController:
         """Verify random proposals using the ordinary decode distributions.
 
         Each request returns its accepted draft prefix and one correction or
-        bonus token. The caller supplies the ordinary decode sampling backend
-        policy and handles greedy requests separately.
+        bonus token.
         """
         if len(decode_reqs) != len(decode_segments):
             raise ValueError("decode_reqs and decode_segments must have equal length")
@@ -383,9 +431,8 @@ class SpeculativeDecodeController:
             vocab_size=vocab_size,
             generators=generators,
         )
-        target_probs = compute_random_sampling_probs(
+        target_probs = sampling_batch.sampling_probabilities(
             mx.concatenate(target_rows, axis=0),
-            sampling_batch,
             sampler,
             use_native_sampling=use_native_sampling,
         )

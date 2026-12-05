@@ -600,7 +600,7 @@ def test_rejection_verification_emits_accepted_prefix_and_correction_or_bonus(
             target_logits, ((0, 0), (0, 0), (0, 1)), constant_values=100.0
         )
     draft_probs = mx.array([[0.0, 1.0, 0.0], [0.125, 0.75, 0.125], [1, 0, 0]])
-    output = controller.verify_rejection(
+    output = controller.verify_sampled_drafts(
         target_logits,
         decode_reqs,
         segments,
@@ -630,7 +630,7 @@ def _verify_single_draft(
     target_logits = mx.log(
         mx.array([[target_probs, [0.0, 0.0, 0.0, 1.0]]], dtype=mx.float32)
     )
-    return controller.verify_rejection(
+    return controller.verify_sampled_drafts(
         target_logits,
         decode_reqs,
         segments,

@@ -2008,43 +2008,34 @@ class MetalModelRunner:
         decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
         decode_logprobs_rows: list[LogprobsLists | None] = [None for _ in decode_reqs]
         if has_scheduled_drafts:
-            greedy_items = []
-            rejection_items = []
+            spec_items = []
             plain_items = []
             for i, (req, segment) in enumerate(
                 zip(decode_reqs, decode_segments, strict=True)
             ):
-                if not segment.draft_token_ids:
+                if segment.draft_token_ids:
+                    spec_items.append((i, req, segment))
+                else:
                     plain_items.append((i, req, segment))
-                elif req[1].sampling_params.temperature >= GREEDY_TEMPERATURE_EPS:
-                    rejection_items.append((i, req, segment))
-                else:
-                    greedy_items.append((i, req, segment))
 
-            for use_rejection, spec_items in (
-                (False, greedy_items),
-                (True, rejection_items),
+            spec_reqs = [req for _, req, _ in spec_items]
+            spec_segments = [segment for _, _, segment in spec_items]
+            draft_probs_by_req = self._get_draft_probabilities(spec_reqs, spec_segments)
+            spec_token_ids = self._spec_decode_controller.verify(
+                logits,
+                spec_reqs,
+                spec_segments,
+                draft_probs_by_req=draft_probs_by_req,
+                sampler=self._sampler,
+                vocab_size=vocab_size,
+                use_native_sampling=self._native_sampling_enabled,
+            )
+            for (decode_index, _, _), sampled_ids in zip(
+                spec_items,
+                spec_token_ids,
+                strict=True,
             ):
-                if not spec_items:
-                    continue
-                spec_reqs = [req for _, req, _ in spec_items]
-                spec_segments = [segment for _, _, segment in spec_items]
-                if use_rejection:
-                    spec_token_ids = self._verify_random_drafts(
-                        logits,
-                        spec_reqs,
-                        spec_segments,
-                    )
-                else:
-                    spec_token_ids = self._spec_decode_controller.verify_greedy(
-                        logits, spec_reqs, spec_segments, vocab_size=vocab_size
-                    )
-                for (decode_index, _, _), sampled_ids in zip(
-                    spec_items,
-                    spec_token_ids,
-                    strict=True,
-                ):
-                    decode_token_ids[decode_index] = sampled_ids
+                decode_token_ids[decode_index] = sampled_ids
 
             if plain_items:
                 plain_logits = mx.stack(
@@ -2205,48 +2196,22 @@ class MetalModelRunner:
 
         return batch, scheduler_output
 
-    def _verify_random_drafts(
+    def _get_draft_probabilities(
         self,
-        logits: mx.array,
         spec_reqs: Sequence[tuple[str, RequestState]],
         spec_segments: Sequence[PagedDecodeSegment],
-    ) -> list[list[int]]:
-        self._spec_decode_controller.validate_draft_sampling(
-            spec_reqs, self.vllm_config.speculative_config
-        )
+    ) -> dict[str, mx.array | None]:
         drafter = self._drafter
-        if drafter is None:
-            raise RuntimeError("Random draft verification requires a proposer.")
-        draft_probs_by_req = {
-            segment.req_id: drafter.draft_probs_for(
-                segment, temperature=state.sampling_params.temperature
-            )
-            for (_, state), segment in zip(spec_reqs, spec_segments, strict=True)
-            if segment.draft_token_ids
-        }
-
-        # The grammar mask is already applied, and structured-output requests
-        # are ineligible for random draft verification.
-        use_native_sampling = (
-            self._native_sampling_enabled
-            and all(
-                state.generator is None or state.sampling_params.seed is not None
-                for _, state in spec_reqs
-            )
-            and SamplingBatch.params_allow_native_random(
-                [state.sampling_params for _, state in spec_reqs],
-                [len(state.token_ids) - state.prompt_len for _, state in spec_reqs],
-            )
-        )
-        return self._spec_decode_controller.verify_rejection(
-            logits,
-            spec_reqs,
-            spec_segments,
-            draft_probs_by_req=draft_probs_by_req,
-            sampler=self._sampler,
-            vocab_size=self._vocab_size,
-            use_native_sampling=use_native_sampling,
-        )
+        draft_probs_by_req: dict[str, mx.array | None] = {}
+        for (_, state), segment in zip(spec_reqs, spec_segments, strict=True):
+            temperature = state.sampling_params.temperature
+            if temperature >= GREEDY_TEMPERATURE_EPS:
+                if drafter is None:
+                    raise RuntimeError("Random draft verification requires a proposer.")
+                draft_probs_by_req[segment.req_id] = drafter.draft_probs_for(
+                    segment, temperature=temperature
+                )
+        return draft_probs_by_req
 
     def _hybrid_draft_caps(
         self,
