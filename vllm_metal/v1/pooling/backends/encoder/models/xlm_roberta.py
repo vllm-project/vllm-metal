@@ -31,6 +31,7 @@ def supports_xlm_roberta_encoder(model_config: Any) -> bool:
 
 def load_xlm_roberta_backend(
     model_config: Any,
+    download_dir: str | None = None,
 ) -> LoadedEncoderBackend:
     hf_config = model_config.hf_config
     config = hf_config.to_dict()
@@ -49,7 +50,7 @@ def load_xlm_roberta_backend(
 
     args = ModelConfig.from_dict(config)
     model = Model(args)
-    load_encoder_checkpoint(model, model_config)
+    load_encoder_checkpoint(model, model_config, download_dir)
 
     encoder = MLXVLMEncoderAdapter(model)
     pooling_backend = MetalEncoderPoolingBackend(

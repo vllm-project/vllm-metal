@@ -126,9 +126,10 @@ def supports_bge_m3_encoder(model_config: Any) -> bool:
 
 def load_bge_m3_backend(
     model_config: Any,
+    download_dir: str | None = None,
 ) -> LoadedEncoderBackend:
-    loaded_backbone = load_xlm_roberta_backend(model_config)
-    model_path = encoder_model_path(model_config)
+    loaded_backbone = load_xlm_roberta_backend(model_config, download_dir)
+    model_path = encoder_model_path(model_config, download_dir)
     config = PoolingConfigView(model_config)
     sparse_linear = load_sparse_linear(
         model_path,

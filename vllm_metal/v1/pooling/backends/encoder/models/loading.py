@@ -14,10 +14,14 @@ from vllm.model_executor.model_loader.weight_utils import download_weights_from_
 from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE, torch_to_mlx
 
 
-def load_encoder_checkpoint(model: Any, model_config: Any) -> None:
+def load_encoder_checkpoint(
+    model: Any, model_config: Any, download_dir: str | None
+) -> None:
     """Load and materialize checkpoint weights in an encoder model."""
     target_dtype = TORCH_TO_MLX_DTYPE[model_config.dtype]
-    weights = model.sanitize(load_encoder_weights(encoder_model_path(model_config)))
+    weights = model.sanitize(
+        load_encoder_weights(encoder_model_path(model_config, download_dir))
+    )
     weights = {
         name: value.astype(target_dtype)
         if mx.issubdtype(value.dtype, mx.floating)
@@ -28,7 +32,7 @@ def load_encoder_checkpoint(model: Any, model_config: Any) -> None:
     mx.eval(model.parameters())
 
 
-def encoder_model_path(model_config: Any) -> Path:
+def encoder_model_path(model_config: Any, download_dir: str | None) -> Path:
     model_path = Path(model_config.model)
     if model_path.exists():
         return model_path
@@ -36,6 +40,7 @@ def encoder_model_path(model_config: Any) -> Path:
         snapshot_download(
             repo_id=str(model_config.model),
             revision=model_config.revision,
+            cache_dir=download_dir,
             allow_patterns=["config.json", "sparse_linear.pt"],
         )
     )
@@ -43,7 +48,7 @@ def encoder_model_path(model_config: Any) -> Path:
     return Path(
         download_weights_from_hf(
             str(model_config.model),
-            cache_dir=None,
+            cache_dir=download_dir,
             allow_patterns=["*.safetensors", "pytorch_model*.bin"],
             revision=snapshot.name,
         )
