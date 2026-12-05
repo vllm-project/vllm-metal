@@ -33,6 +33,30 @@ GREEDY_TEMPERATURE_EPS = 1e-5
 _EMPTY_LOGITSPROCS = LogitsProcessors()
 
 
+class _PaddedLogprobs(LogprobsLists):
+    """Keep padding out of request slices. vLLM reads every column for `-1`."""
+
+    widths: list[int]
+
+    @classmethod
+    def from_rows(cls, rows: LogprobsLists, widths: list[int]) -> LogprobsLists:
+        batch_width = rows.logprobs.shape[1]
+        if all(width == batch_width for width in widths):
+            return rows
+        padded = cls(*rows)
+        padded.widths = widths
+        return padded
+
+    def slice_request(self, req_idx: int, num_positions: int) -> LogprobsLists:
+        row = super().slice_request(req_idx, num_positions)
+        width = self.widths[req_idx]
+        return LogprobsLists(
+            row.logprob_token_ids[:, :width],
+            row.logprobs[:, :width],
+            row.sampled_token_ranks,
+        )
+
+
 @dataclass(frozen=True)
 class _SamplingResult:
     """Sampled token ids plus optional vLLM logprobs rows."""
@@ -111,6 +135,10 @@ class SamplingBatch:
             for sampling_params in self.sampling_params_list
         )
 
+    def logprob_count(self, params: SamplingParams) -> int | None:
+        count = params.num_logprobs
+        return self.vocab_size if count == -1 else count
+
     @staticmethod
     def merge_logprobs_rows(
         rows: Sequence[LogprobsLists | None],
@@ -155,11 +183,14 @@ class SamplingBatch:
             logprob_rows.append(logprobs.astype(np.float32, copy=False))
             rank_rows.append(row.sampled_token_ranks.astype(np.int32, copy=False))
 
-        return LogprobsLists(
+        merged = LogprobsLists(
             logprob_token_ids=np.concatenate(token_rows, axis=0),
             logprobs=np.concatenate(logprob_rows, axis=0),
             sampled_token_ranks=np.concatenate(rank_rows, axis=0),
             cu_num_generated_tokens=None,
+        )
+        return _PaddedLogprobs.from_rows(
+            merged, [0 if row is None else row.logprobs.shape[1] for row in rows]
         )
 
     @property
@@ -597,8 +628,7 @@ class SamplingBatch:
         for i, params in enumerate(self.sampling_params_list):
             if params.logprob_token_ids:
                 token_ids_by_row[i] = params.logprob_token_ids
-            elif params.logprobs is not None:
-                k = self.vocab_size if params.logprobs == -1 else params.logprobs
+            elif (k := self.logprob_count(params)) is not None:
                 topk_requests.append((i, k))
         return token_ids_by_row, topk_requests
 
@@ -845,7 +875,11 @@ def sample_from_logits(
         if metadata.max_num_logprobs == -1
         else output.logprobs_tensors
     )
-    logprobs = logprobs_tensors.tolists() if logprobs_tensors is not None else None
+    logprobs = None
+    if logprobs_tensors is not None:
+        counts = (batch.logprob_count(params) for params in batch.sampling_params_list)
+        widths = [0 if count is None else count + 1 for count in counts]
+        logprobs = _PaddedLogprobs.from_rows(logprobs_tensors.tolists(), widths)
     return _SamplingResult(output.sampled_token_ids[:, 0].tolist(), logprobs)
 
 

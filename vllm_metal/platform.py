@@ -544,6 +544,19 @@ class MetalPlatform(Platform):
         cls._dp_ray_hook_registered = True
 
     @classmethod
+    def apply_config_platform_defaults(cls, vllm_config: "VllmConfig") -> None:
+        model = vllm_config.model_config
+        if (
+            envs.VLLM_METAL_BACKEND == "mlx"
+            and model is not None
+            and model.runner_type == "generate"
+            and model.max_logprobs > 0
+        ):
+            # vLLM validates both prompt and sample counts against this limit.
+            if vocab_size := model.get_vocab_size():
+                model.max_logprobs = min(model.max_logprobs, vocab_size)
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
         """Check and update vLLM configuration for Metal compatibility.
 

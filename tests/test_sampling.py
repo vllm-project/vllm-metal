@@ -1017,6 +1017,31 @@ class TestV1SamplingBatch:
         expected_other = [1, 3, 0] if specific else [1, 1, 2]
         assert rows.logprob_token_ids[1, :3].tolist() == expected_other
 
+    def test_full_vocab_row_ends_at_the_vocabulary_with_repeated_peer_ids(self) -> None:
+        ids = [2, 1, 2, 1, 2]
+        batch = SamplingBatch(
+            [
+                SamplingParams(temperature=0, logprobs=-1),
+                SamplingParams(temperature=0, logprob_token_ids=ids),
+            ],
+            [[0], [0]],
+            [[], []],
+            vocab_size=3,
+        )
+        logits = mx.array([[3.0, 2.0, 1.0], [3.0, 2.0, 1.0]])
+        result = sample_from_logits(logits, batch, Sampler())
+        assert result.logprobs is not None
+        output = _ExecutionBatch()
+        for i, sampled in enumerate(result.token_ids):
+            output.add_output(str(i), [sampled], result.logprobs.slice_request(i, 1))
+        rows = output.to_model_runner_output().logprobs
+        assert rows is not None
+        full = rows.slice_request(0, 1)
+        assert full.logprob_token_ids.tolist() == [[0, 0, 1, 2]]
+        expected = torch.tensor([3.0, 2.0, 1.0]).log_softmax(0)
+        np.testing.assert_allclose(full.logprobs[0], expected[[0, 0, 1, 2]])
+        assert rows.slice_request(1, 1).logprob_token_ids.tolist() == [[0, *ids]]
+
     def test_sample_from_logits_returns_logprobs_for_greedy_request(self) -> None:
         logits = mx.array([[0.0, 1.0, 4.0, 2.0]], dtype=mx.float32)
         batch = SamplingBatch(

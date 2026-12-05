@@ -433,6 +433,23 @@ class TestMetalPlatform:
 
         MetalPlatform.validate_request({}, SamplingParams(temperature=0, logprobs=-1))
 
+    def test_mlx_logprobs_limit_cannot_exceed_the_vocabulary(self, tmp_path) -> None:
+        vocab = TINY_QWEN3_CONFIG["vocab_size"]
+        (tmp_path / "config.json").write_text(json.dumps(TINY_QWEN3_CONFIG))
+        config = EngineArgs(
+            model=str(tmp_path), skip_tokenizer_init=True, max_logprobs=vocab + 1
+        ).create_engine_config()
+        for name in ("logprobs", "prompt_logprobs"):
+            for count in (-1, vocab):
+                SamplingParams(**{name: count}).verify(
+                    config.model_config, None, None, None
+                )
+            with pytest.raises(VLLMValidationError) as exc:
+                SamplingParams(**{name: vocab + 1}).verify(
+                    config.model_config, None, None, None
+                )
+            assert exc.value.parameter == name
+
     @pytest.mark.parametrize(
         ("pooling_params", "parameter", "message"),
         [

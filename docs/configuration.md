@@ -82,9 +82,9 @@ send `"logprobs": true` and `"top_logprobs": -1`. Offline, use
 Each generated token adds a full vocabulary of scores to the response.
 Set `return_tokens_as_token_ids` to `true` on completions to distinguish
 token IDs that decode to the same text.
-Use a positive count for the highest-scoring tokens or `logprob_token_ids`
-for specific IDs. MLX speech-to-text and diffusion runners do not support
-full-vocabulary output logprobs.
+For fewer scores, request the top K or pass `logprob_token_ids` for specific IDs.
+K cannot exceed the vocabulary size or a positive `--max-logprobs` limit.
+MLX speech-to-text and diffusion runners do not support full-vocabulary output logprobs.
 
 ## Speculative Decoding
 
