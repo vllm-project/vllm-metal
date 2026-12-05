@@ -60,7 +60,7 @@ pure decode retains its existing kernel. There is no separate packed user switch
 
 | File | Role |
 |------|------|
-| `utils.metal` | Generic vector types and `bfloat16_t` helpers. Adapted from Apple MLX. |
+| `utils.metal` | Native `bfloat16_t` typedef and generic `Vec<T, N>` / `Vec8<T>` types. Adapted from Apple MLX. |
 | `reshape_and_cache.metal` | Scatter projected K/V into the paged cache through an MLX Primitive. |
 | `pagedattention.metal` | Per-token paged-attention kernel with online softmax and sink support. Adapted from Apple MLX + vLLM. |
 | `pagedattention_tiled.metal` | Tiled Flash-Attention-style kernel using simdgroup 8×8 MMA; shares the paged-attention library. |
