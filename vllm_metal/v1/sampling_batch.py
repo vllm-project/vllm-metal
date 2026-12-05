@@ -281,14 +281,14 @@ class SamplingBatch:
         seeded row draws from :func:`native_sampling_key` instead of the shared
         step key.
 
-        Uses greedy argmax when the batch allows it. Otherwise the shared Metal
-        sampler draws from the first ``vocab_size`` logits to exclude padded
-        LM-head columns. The caller owns evaluation and RNG state.
+        Both greedy and random draws use the model vocabulary. The caller
+        owns evaluation and RNG state.
         ``next_native_rng_key`` advances the engine counter only when an unseeded
         random row needs a draw.
         Raises on batches neither native path admits — the caller must not
         let those reach here.
         """
+        logits_2d = trim_vocab_padding(logits_2d, vocab_size)
         if cls.params_allow_native_greedy(sampling_params_list, output_lengths):
             return mlx_greedy_tokens(logits_2d)
         random_eligible = cls.params_allow_native_random(
@@ -306,7 +306,7 @@ class SamplingBatch:
                 for sp in sampling_params_list
             )
             return cls._native_random_tokens(
-                logits_2d[..., :vocab_size],
+                logits_2d,
                 sampling_params_list,
                 next_native_rng_key() if needs_engine_key else None,
                 row_keys=row_keys,
@@ -773,6 +773,13 @@ def native_sampling_key(
     return mx.random.key(int.from_bytes(digest, "little"))
 
 
+def trim_vocab_padding(logits: mx.array, vocab_size: int) -> mx.array:
+    """Drop LM-head columns that have no token ID."""
+    if logits.shape[-1] > vocab_size:
+        return logits[..., :vocab_size]
+    return logits
+
+
 def mlx_greedy_tokens(logits_2d: mx.array) -> mx.array:
     """Lazy native-greedy token ids for pre-sliced 2D logits.
 
@@ -801,6 +808,7 @@ def sample_from_logits(
     The bridged tensor aliases ``logits_2d``, so a penalized call rewrites the
     caller's array; callers pass logits they do not read again.
     """
+    logits_2d = trim_vocab_padding(logits_2d, batch.vocab_size)
     if batch.can_use_native_greedy() and not batch.needs_logprobs:
         tokens = mlx_greedy_tokens(logits_2d)
         mx.eval(tokens)
@@ -826,8 +834,6 @@ def sample_from_logits(
         mx.eval(tokens)
         return _SamplingResult(tokens.tolist())
 
-    # A padded LM head can have columns with no corresponding token ID.
-    logits_2d = logits_2d[:, : batch.vocab_size]
     mx.eval(logits_2d)
     logits_torch = mlx_to_torch(
         logits_2d.astype(mx.float32), device=SamplingBatch.SAMPLER_DEVICE
