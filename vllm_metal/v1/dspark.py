@@ -45,13 +45,13 @@ from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_Q4,
     DSPARK_Q4_GROUP_SIZE,
 )
-from vllm_metal.v1.dflash import (
-    DFlashConfig,
-    DFlashModel,
+from vllm_metal.v1.dflash import DFlashConfig, DFlashModel
+from vllm_metal.v1.draft_checkpoint import (
+    COMMON_DRAFT_OPTIONS,
     default_rope_theta,
+    load_draft_weights,
     speculators_layout,
 )
-from vllm_metal.v1.draft_checkpoint import COMMON_DRAFT_OPTIONS, load_draft_weights
 
 _DSPARK_OPTIONS = {
     **COMMON_DRAFT_OPTIONS,

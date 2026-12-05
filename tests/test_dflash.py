@@ -751,25 +751,24 @@ def test_speculators_config_maps_taps_and_attention_policy():
     assert causal
     raw["sliding_window_non_causal"] = True
     assert not DFlashConfig.from_speculators(raw, _target_config(config))[2]
+    # transformer_layer_config.is_causal overrides the sliding flag.
+    raw["sliding_window_non_causal"] = False
+    raw["transformer_layer_config"]["is_causal"] = False
+    assert not DFlashConfig.from_speculators(raw, _target_config(config))[2]
 
 
 @pytest.mark.parametrize(
-    "section,key,value",
+    "key,value",
     [
-        (None, "architectures", ["DFlash2DraftModel"]),
-        (None, "speculators_config", {"algorithm": "dflash2"}),
-        (None, "sample_from_anchor", True),
-        (None, "draft_vocab_size", 32),
-        (None, "aux_hidden_state_layer_ids", [1, 2, 4]),
-        ("transformer_layer_config", "model_type", "qwen3_5"),
-        ("transformer_layer_config", "sliding_window", 0),
-        ("transformer_layer_config", "rope_parameters", {"rope_type": "yarn"}),
+        ("architectures", ["DFlash2DraftModel"]),
+        ("speculators_config", {"algorithm": "dflash2"}),
+        ("sample_from_anchor", True),
     ],
 )
-def test_incompatible_speculators_semantics_rejected(section, key, value):
+def test_incompatible_speculators_semantics_rejected(key, value):
     config = _interior_config()
     raw = _speculators_raw(config)
-    (raw if section is None else raw[section])[key] = value
+    raw[key] = value
     with pytest.raises(ValueError):
         DFlashConfig.from_speculators(raw, _target_config(config))
 

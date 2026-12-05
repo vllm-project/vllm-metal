@@ -24,7 +24,7 @@
 Extracted from the MIT-licensed loader in dflash.py.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -48,6 +48,101 @@ COMMON_DRAFT_OPTIONS: Mapping[str, Any] = {
     "output_multiplier": 1.0,
     "final_logit_softcapping": None,
 }
+
+
+def default_rope_theta(raw: Mapping[str, Any], name: str) -> Any:
+    """Return rope_theta from a config that may nest it in rope_parameters."""
+    rope = raw.get("rope_parameters")
+    if rope is None:
+        rope = {}
+    if not isinstance(rope, dict) or set(rope) - {"rope_type", "rope_theta"}:
+        raise ValueError(f"{name} requires full default RoPE")
+    if rope.get("rope_type", "default") != "default":
+        raise ValueError(f"{name} requires full default RoPE")
+    if (
+        "rope_theta" in raw
+        and "rope_theta" in rope
+        and raw["rope_theta"] != rope["rope_theta"]
+    ):
+        raise ValueError(f"Conflicting {name} rope_theta values")
+    return rope.get("rope_theta", raw.get("rope_theta"))
+
+
+def speculators_layout(
+    raw: Mapping[str, Any],
+    target: Mapping[str, Any],
+    *,
+    algorithm: str,
+    architectures: Sequence[str],
+    options: Mapping[str, Any],
+    name: str,
+) -> tuple[dict[str, Any], tuple[int | None, ...], bool]:
+    """Validate the Qwen3 Speculators layout shared by DFlash and DSpark.
+
+    Returns the top-level fields merged with the transformer backbone and target
+    geometry, each layer's block-anchored prefix window, and whether sliding
+    layers are causal inside a block.
+    """
+    backbone = raw.get("transformer_layer_config")
+    metadata = raw.get("speculators_config")
+    if (
+        raw.get("architectures") not in [[arch] for arch in architectures]
+        or not isinstance(backbone, Mapping)
+        or backbone.get("model_type") != "qwen3"
+        or not isinstance(metadata, Mapping)
+        or metadata.get("algorithm") != algorithm
+    ):
+        raise ValueError(f"Expected a Qwen3 Speculators {name} checkpoint")
+    if raw.get("draft_vocab_size") != backbone.get("vocab_size"):
+        raise ValueError(f"Speculators {name} requires the full target vocabulary")
+    if raw.get("target_hidden_size") not in (None, backbone.get("hidden_size")):
+        raise ValueError(f"Speculators {name} requires matching target hidden size")
+    for source in (raw, backbone):
+        for option, expected in options.items():
+            if option not in {"use_sliding_window", "sliding_window"} and (
+                source.get(option, expected) != expected
+            ):
+                raise ValueError(f"Unsupported {name} {option}: {source[option]!r}")
+    layers = backbone.get("layer_types")
+    if (
+        not isinstance(layers, list)
+        or len(layers) != backbone.get("num_hidden_layers")
+        or any(kind not in ("full_attention", "sliding_attention") for kind in layers)
+    ):
+        raise ValueError(f"Speculators {name} requires explicit attention layer types")
+    sliding = "sliding_attention" in layers
+    window = backbone.get("sliding_window")
+    if sliding and (type(window) is not int or window < 1):
+        raise ValueError(f"Speculators {name} requires a positive sliding window")
+    if backbone.get("use_sliding_window", sliding) is not sliding:
+        raise ValueError(f"Conflicting Speculators {name} sliding-window settings")
+    non_causal = raw.get("sliding_window_non_causal", False)
+    if type(non_causal) is not bool:
+        raise ValueError(f"{name} sliding_window_non_causal must be a boolean")
+    # Speculators' transformer_layer_config.is_causal overrides the sliding flag.
+    if backbone.get("is_causal") is False:
+        non_causal = True
+    taps = raw.get("aux_hidden_state_layer_ids")
+    count = target.get("num_hidden_layers")
+    if (
+        type(count) is not int
+        or not isinstance(taps, list)
+        or not taps
+        or any(type(i) is not int or not 1 <= i < count for i in taps)
+    ):
+        raise ValueError(
+            f"Speculators {name} requires interior target hidden-state taps"
+        )
+    # Speculators uses hidden-state tuple indices directly, unlike the decoder
+    # indices of z-lab and DeepSpec checkpoints.
+    merged = {
+        **raw,
+        **backbone,
+        "num_target_layers": count,
+        "target_layer_ids": [i - 1 for i in taps],
+    }
+    windows = tuple(window if kind == "sliding_attention" else None for kind in layers)
+    return merged, windows, not non_causal
 
 
 def load_draft_weights(
