@@ -1462,6 +1462,14 @@ _QWEN35_PLAIN_TENSORS = frozenset(
 )
 
 
+# llama.cpp's Qwen3_5TextModel._SHARED_INPUT_MERGES: a Gated DeltaNet layer's merged
+# tensor -> its parts, in row order.
+_QWEN35_MERGED_GDN_INPUTS = {
+    "attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight"),
+    "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight"),
+}
+
+
 @dataclass(frozen=True)
 class _GDNGeometry:
     num_k_heads: int
@@ -1643,6 +1651,41 @@ def _build_qwen35_fixture(
     return str(gguf_path), str(tmp_path), hf
 
 
+def _merge_gdn_input_rows(gguf_path: str) -> str:
+    """Write the fixture's packed GDN rows in llama.cpp's merged layout."""
+    reader = gguf.GGUFReader(gguf_path)
+    tensors_by_name = {
+        tensor.name: (tensor.data, tensor.tensor_type) for tensor in reader.tensors
+    }
+
+    for layer_index in _QWEN35_GDN_LAYERS:
+        layer_prefix = f"blk.{layer_index}."
+        for merged_name, part_names in _QWEN35_MERGED_GDN_INPUTS.items():
+            first_part_name, second_part_name = part_names
+            first_rows, quantization_type = tensors_by_name.pop(
+                layer_prefix + first_part_name
+            )
+            second_rows, _ = tensors_by_name.pop(layer_prefix + second_part_name)
+            merged_rows = np.concatenate((first_rows, second_rows), axis=0)
+            tensors_by_name[layer_prefix + merged_name] = (
+                merged_rows,
+                quantization_type,
+            )
+
+    merged_path = str(Path(gguf_path).with_name("merged.gguf"))
+    architecture = reader.fields["general.architecture"].contents()
+    writer = gguf.GGUFWriter(merged_path, architecture)
+
+    for tensor_name, (tensor_data, quantization_type) in tensors_by_name.items():
+        writer.add_tensor(tensor_name, tensor_data, raw_dtype=quantization_type)
+
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    return merged_path
+
+
 def _qwen35_mtp_block(bid: int, *, moe: bool = False) -> dict:
     """The MTP layer llama.cpp appends, as small plain tensors under real names."""
     ffn = (
@@ -1777,6 +1820,26 @@ def test_qwen35_quantized_v_head_rows_are_untiled(tmp_path, quant_type, geometry
 
 
 @pytest.mark.parametrize(
+    "quant_type", [QT.F32, QT.Q8_0, QT.Q6_K], ids=["plain", "affine", "raw_block"]
+)
+def test_qwen35_merged_gdn_inputs_load_like_the_unmerged_file(tmp_path, quant_type):
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(
+        tmp_path, _GDN_R2, quant_type=quant_type
+    )
+    merged_path = _merge_gdn_input_rows(gguf_path)
+    tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+
+    unmerged = GGUFModelLoader(
+        gguf_path, config_dir=cfg_dir, target_dtype=mx.float32
+    ).load()
+    merged = GGUFModelLoader(
+        merged_path, config_dir=cfg_dir, target_dtype=mx.float32
+    ).load()
+
+    np.testing.assert_array_equal(np.array(merged(tokens)), np.array(unmerged(tokens)))
+
+
+@pytest.mark.parametrize(
     "geometry", [pytest.param(_GDN_R2, id="r2"), pytest.param(_GDN_R3, id="r3")]
 )
 @pytest.mark.parametrize(
@@ -1853,6 +1916,38 @@ def test_qwen35_rejects_oversized_source_before_transform(tmp_path, kind, source
         GGUFLoadError, match=rf"'blk\.0\.{kind}' shape \({source_shape[0]},"
     ):
         GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+
+def test_qwen35_rejects_oversized_merged_tensor_before_unmerge(tmp_path):
+    # A row slice would drop the extra rows, so the merged shape is checked first.
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(
+        tmp_path, _GDN_R2, inject={"blk.0.attn_gate.weight": ("q", (512, 256))}
+    )
+    merged_path = _merge_gdn_input_rows(gguf_path)
+
+    with pytest.raises(GGUFLoadError) as excinfo:
+        GGUFModelLoader(merged_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+    assert str(excinfo.value) == (
+        "GGUF tensor 'blk.0.attn_qkv_gate.weight' shape (1024, 256) != expected "
+        "(768, 256), the rows of 'blk.0.attn_qkv.weight' (512) + "
+        "'blk.0.attn_gate.weight' (256)."
+    )
+
+
+def test_qwen35_rejects_part_stored_beside_its_merged_tensor(tmp_path):
+    # Otherwise whichever copy comes later in the file would win.
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(
+        tmp_path, _GDN_R2, inject={"blk.0.attn_qkv_gate.weight": ("q", (768, 256))}
+    )
+
+    with pytest.raises(GGUFLoadError) as excinfo:
+        GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+    assert str(excinfo.value) == (
+        "GGUF tensor 'blk.0.attn_qkv.weight' is stored both on its own and merged "
+        "into 'blk.0.attn_qkv_gate.weight'."
+    )
 
 
 def test_qwen35_rejects_quantized_ssm_a(tmp_path):

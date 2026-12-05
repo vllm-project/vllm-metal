@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +22,7 @@ from mlx_lm.utils import load_config, load_model
 from vllm_metal.compat import ensure_mlx_lm_gemma3_config_only_sanitize
 from vllm_metal.gguf.adapter import (
     GGUFLoadError,
+    GGUFMergedParts,
     GGUFModelAdapter,
     GGUFPlainTransform,
 )
@@ -57,6 +59,16 @@ _CONFIG_ALLOW_PATTERNS = ("config.json", "generation_config.json")
 
 GGUFWrapper = GGUFLinear | GGUFEmbedding | GGUFSwitchLinear
 GGUFQuantTensor = GGUFMLXQuantizedTensor | GGUFRawBlockTensor
+
+
+@dataclass(frozen=True)
+class _FileTensor:
+    """One part of a merged GGUF tensor, laid out like the reader's tensors."""
+
+    name: str
+    tensor_type: gguf.GGMLQuantizationType
+    shape: np.ndarray
+    data: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -145,8 +157,11 @@ class GGUFModelLoader:
             nextn_predict_layers=self._nextn_predict_layers(reader, arch),
         )
 
+        # Replace each tensor llama.cpp merged with its parts, as in an unmerged file.
+        tensors = self._unmerge_tensors(reader, adapter)
+
         # Split tensors into wrapper installs, plain weights, and side biases.
-        partition = self._partition(reader, text_model, tied, adapter)
+        partition = self._partition(tensors, text_model, tied, adapter)
         installed = self._install_quant_modules(
             text_model, partition.quant, partition.biases
         )
@@ -268,9 +283,50 @@ class GGUFModelLoader:
             return array.astype(self._target_dtype)
         return array
 
+    @classmethod
+    def _unmerge_tensors(cls, reader: Any, adapter: GGUFModelAdapter) -> Iterator[Any]:
+        """Yield the file's tensors with each merged tensor replaced by its parts.
+
+        llama.cpp stacks the parts' rows and no GGML block crosses a row, so each
+        part is a row slice of the memory map, exact in any qtype.
+        """
+        names = {tensor.name for tensor in reader.tensors}
+        for tensor in reader.tensors:
+            merged_parts = adapter.merged_parts(tensor.name)
+            if merged_parts is None:
+                yield tensor
+                continue
+            cls._validate_merged_tensor(tensor, merged_parts, names)
+            for name, rows in merged_parts.row_slices():
+                data = tensor.data[rows]
+                shape = tensor.shape.copy()
+                shape[-1] = data.shape[0]
+                yield _FileTensor(name, tensor.tensor_type, shape, data)
+
+    @classmethod
+    def _validate_merged_tensor(
+        cls, tensor: Any, merged_parts: GGUFMergedParts, names: set[str]
+    ) -> None:
+        """Check a merged tensor against its parts before a slice could mask it."""
+        for name, _ in merged_parts.parts:
+            if name in names:
+                raise GGUFLoadError(
+                    f"GGUF tensor {name!r} is stored both on its own and merged into "
+                    f"{tensor.name!r}."
+                )
+        actual = cls._logical_shape(tensor)
+        if actual != merged_parts.shape:
+            stacked = " + ".join(
+                f"{name!r} ({rows})" for name, rows in merged_parts.parts
+            )
+            raise GGUFLoadError(
+                f"GGUF tensor {tensor.name!r} shape {actual} != expected "
+                f"{merged_parts.shape}, the rows of {stacked}."
+            )
+
     def _partition(
         self,
-        reader: Any,
+        tensors: Iterable[Any],
         model: nn.Module,
         tied: bool,
         adapter: GGUFModelAdapter,
@@ -286,7 +342,7 @@ class GGUFModelLoader:
         # mlx-lm's per-parameter dtype policy (qwen3_5 keeps A_log float32), as
         # mlx_lm.convert applies it.
         cast_predicate = getattr(model, "cast_predicate", lambda _: True)
-        for tensor in reader.tensors:
+        for tensor in tensors:
             name = tensor.name
             translated = adapter.translate(name)
             if translated is None:
