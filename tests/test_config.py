@@ -6,6 +6,7 @@ import pytest
 import vllm_metal.envs as envs
 from vllm_metal.config import (
     MetalConfig,
+    apply_turboquant_config,
     get_config,
     reset_config,
 )
@@ -90,6 +91,37 @@ class TestMetalConfig:
                 k_quant="q8_0",
                 v_quant="fp16",
             )
+
+    def test_turboquant_additional_config_applied(self) -> None:
+        config = MetalConfig(mlx_device="gpu")
+        assert apply_turboquant_config(config, {"turboquant": True, "k_quant": "q4_0"})
+        assert (config.turboquant, config.k_quant, config.v_quant) == (
+            True,
+            "q4_0",
+            "q3_0",
+        )
+
+    @pytest.mark.parametrize("value", ["false", "true", 1, None])
+    def test_turboquant_non_bool_rejected(self, value: object) -> None:
+        """A JSON string such as "false" must not enable TurboQuant."""
+        config = MetalConfig(mlx_device="gpu")
+        with pytest.raises(ValueError, match="turboquant must be true or false"):
+            apply_turboquant_config(config, {"turboquant": value})
+        assert config.turboquant is False
+
+    @pytest.mark.parametrize(
+        "additional_config",
+        [
+            {"k_quant": "q4_0"},
+            {"turboquant": False, "v_quant": "q4_0"},
+        ],
+    )
+    def test_turboquant_quant_keys_require_turboquant(
+        self, additional_config: dict
+    ) -> None:
+        """k_quant/v_quant without turboquant would be silently ignored."""
+        with pytest.raises(ValueError, match="turboquant must be true to set"):
+            apply_turboquant_config(MetalConfig(mlx_device="gpu"), additional_config)
 
     def test_text_only_multimodal_mode_is_accepted(self, monkeypatch) -> None:
         monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", "text-only")

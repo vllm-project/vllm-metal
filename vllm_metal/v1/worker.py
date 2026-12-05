@@ -43,7 +43,7 @@ from vllm.v1.outputs import (
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
-from vllm_metal.config import get_config
+from vllm_metal.config import apply_turboquant_config, get_config
 from vllm_metal.distributed import PipelineGroup
 from vllm_metal.platform import MetalPlatform
 from vllm_metal.utils import set_wired_limit
@@ -113,12 +113,7 @@ class MetalWorker(WorkerBase):
         # Apply TurboQuant config from --additional-config (needed because worker
         # runs in a separate process and doesn't inherit the config singleton
         # state set in MetalPlatform.check_and_update_config).
-        add = vllm_config.additional_config
-        if isinstance(add, dict) and add.get("turboquant"):
-            self.metal_config.turboquant = True
-            self.metal_config.k_quant = add.get("k_quant", "q8_0")
-            self.metal_config.v_quant = add.get("v_quant", "q3_0")
-            self.metal_config._validate_turboquant()
+        apply_turboquant_config(self.metal_config, vllm_config.additional_config)
 
         # Disable custom all reduce (not supported on Metal)
         self.parallel_config.disable_custom_all_reduce = True
