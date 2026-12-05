@@ -282,24 +282,25 @@ inline void sf_bitonic_sort_desc(
     }
 }
 
-// Candidates are sorted by score and then token ID. Scan their mass in parallel.
 template <uint TG_SIZE>
-inline void sf_select_sorted_top_p(
+struct SamplingCandidateMass {
+    ulong prefix[(SF_CANDIDATE_CAPACITY + TG_SIZE - 1u) / TG_SIZE];
+    ulong total;
+};
+
+// Keep at most two prefixes per thread so total mass and cutoff share one scan.
+template <uint TG_SIZE>
+inline SamplingCandidateMass<TG_SIZE> sf_scan_candidate_mass(
     threadgroup SamplingFilterScratch<TG_SIZE>& scratch,
-    uint num_candidates,
-    float row_max,
-    float mass_scale,
-    ulong mass_budget,
-    uint thread_index,
-    uint simd_group,
-    uint simd_lane
+    uint num_candidates, float minimum_logit, float row_max, float mass_scale,
+    uint thread_index, uint simd_group, uint simd_lane
 ) {
     constexpr uint NUM_SG = TG_SIZE / 32u;
-    ulong mass_before = 0u;
-    uint last_kept = 0u;
+    SamplingCandidateMass<TG_SIZE> result = {};
     for (uint base = 0u; base < num_candidates; base += TG_SIZE) {
         uint index = base + thread_index;
-        float weight = index < num_candidates ? exp(scratch.candidate_logits[index] - row_max) : 0.0f;
+        float value = index < num_candidates ? scratch.candidate_logits[index] : -INFINITY;
+        float weight = value >= minimum_logit ? exp(value - row_max) : 0.0f;
         ulong mass = sf_probability_mass(weight, mass_scale);
         ulong leading_mass = sf_prefix_mass(mass);
         if (simd_lane == 31u) scratch.group_mass[simd_group] = leading_mass + mass;
@@ -309,11 +310,27 @@ inline void sf_select_sorted_top_p(
             if (group < simd_group) leading_mass += scratch.group_mass[group];
             chunk_mass += scratch.group_mass[group];
         }
-        if (index < num_candidates && (index == 0u || mass_before + leading_mass < mass_budget)) {
+        result.prefix[base / TG_SIZE] = result.total + leading_mass;
+        result.total += chunk_mass;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return result;
+}
+
+template <uint TG_SIZE>
+inline void sf_select_sorted_top_p(
+    threadgroup SamplingFilterScratch<TG_SIZE>& scratch,
+    uint num_candidates, float minimum_logit,
+    const thread SamplingCandidateMass<TG_SIZE>& mass, ulong mass_budget,
+    uint thread_index, uint simd_group, uint simd_lane
+) {
+    constexpr uint NUM_SG = TG_SIZE / 32u;
+    uint last_kept = 0u;
+    for (uint index = thread_index; index < num_candidates; index += TG_SIZE) {
+        if (scratch.candidate_logits[index] >= minimum_logit &&
+            (index == 0u || mass.prefix[index / TG_SIZE] < mass_budget)) {
             last_kept = index;
         }
-        mass_before += chunk_mass;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint group_last = simd_max(last_kept);
     if (simd_lane == 0u) scratch.group_values[simd_group] = group_last;
@@ -539,21 +556,12 @@ inline SamplingCutoff sf_select_top_p(
     // Bound the fixed-point sum by the vocabulary size.
     const float mass_scale = float(1u << clz(vocab_size));
     if (sorted_count != 0u) {
-        if (thread_index == 0u) {
-            ulong total_mass = 0u;
-            uint num_candidates = 0u;
-            for (uint i = 0u; i < sorted_count; ++i) {
-                float value = scratch.candidate_logits[i];
-                if (value < minimum_logit) break;
-                total_mass += sf_probability_mass(exp(-(row_max - value)), mass_scale);
-                num_candidates = i + 1u;
-            }
-            scratch.bin_count = num_candidates;
-            scratch.mass_budget = sf_top_p_budget(total_mass, top_p);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mass = sf_scan_candidate_mass<TG_SIZE>(
+            scratch, sorted_count, minimum_logit, row_max, mass_scale,
+            thread_index, simd_group, simd_lane
+        );
         sf_select_sorted_top_p<TG_SIZE>(
-            scratch, scratch.bin_count, row_max, mass_scale, scratch.mass_budget,
+            scratch, sorted_count, minimum_logit, mass, sf_top_p_budget(mass.total, top_p),
             thread_index, simd_group, simd_lane
         );
         return scratch.cutoff;
@@ -697,8 +705,13 @@ inline SamplingCutoff sf_select_top_p(
     const ulong remaining_mass = scratch.mass_budget - mass_above;
     if (sort_candidates) {
         sf_bitonic_sort_desc<TG_SIZE>(scratch.candidate_logits, scratch.candidate_token_ids, candidate_count, thread_index);
+        auto mass = sf_scan_candidate_mass<TG_SIZE>(
+            scratch, candidate_count, minimum_logit, row_max, mass_scale,
+            thread_index, simd_group, simd_lane
+        );
         sf_select_sorted_top_p<TG_SIZE>(
-            scratch, candidate_count, row_max, mass_scale, remaining_mass, thread_index, simd_group, simd_lane
+            scratch, candidate_count, minimum_logit, mass, remaining_mass,
+            thread_index, simd_group, simd_lane
         );
     } else {
         // All 4 radix passes ran: >SF_CANDIDATE_CAPACITY tokens share the exact boundary float.

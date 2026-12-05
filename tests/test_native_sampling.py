@@ -339,23 +339,26 @@ class TestTopKTopPMaskParity:
         assert kept_mass - tail_weight / total_weight <= top_p + tolerance
 
     @pytest.mark.parametrize("tail_logit", [-14.0, -15.9])
+    @pytest.mark.parametrize("top_k", [511, 512, 513, 1024])
     def test_top_k_top_p_keeps_a_minimal_prefix_with_one_dominant_token(
-        self, tail_logit
+        self, tail_logit, top_k
     ) -> None:
-        logits = mx.array([[0.0] + [tail_logit] * 999 + [-40.0] * 3096])
+        logits = mx.array(
+            [[0.0] + [tail_logit] * (top_k - 1) + [-40.0] * (4096 - top_k)]
+        )
         probabilities = torch.tensor(logits.tolist(), dtype=torch.float64)
-        probabilities[:, 1000:] = -torch.inf
+        probabilities[:, top_k:] = -torch.inf
         probabilities = probabilities.softmax(dim=-1)
         top_p = float(torch.tensor(0.999999))
         tolerance = torch.finfo(torch.float32).eps
 
-        actual = SamplingBatch._filter_candidate_logits(logits, [1000], [top_p], [0.0])
+        actual = SamplingBatch._filter_candidate_logits(logits, [top_k], [top_p], [0.0])
         kept = torch.tensor(actual.tolist()).isfinite()
         kept_mass = probabilities[kept].sum()
         last_probability = probabilities[kept].amin()
 
         assert actual[0, 0].item() == 0.0
-        assert not kept[0, 1000:].any()
+        assert not kept[0, top_k:].any()
         assert kept_mass >= top_p - tolerance
         assert kept_mass - last_probability <= top_p + tolerance
 
