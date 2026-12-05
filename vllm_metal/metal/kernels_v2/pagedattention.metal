@@ -717,7 +717,7 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
     const constant int &kv_block_stride [[buffer(16)]],
     const constant int &kv_head_stride [[buffer(17)]],
     const device float *sinks
-    [[buffer(18), function_constant(use_sinks)]], // [num_heads]
+    [[buffer(18), function_constant(use_sinks)]], // [num_heads] or [num_q_tokens, num_heads]
     device const int32_t *cu_seqlens_q [[buffer(19)]],  // [num_seqs + 1]
     const constant int &num_seqs [[buffer(20)]],
     const constant int &sliding_window [[buffer(21)]],  // -1 = disabled
@@ -1884,7 +1884,7 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
     device uint32_t *context_lens [[buffer(4)]],
     const constant int &max_num_partitions [[buffer(5)]],
     const device float *sinks
-    [[buffer(6), function_constant(use_sinks)]], // [num_heads]
+    [[buffer(6), function_constant(use_sinks)]], // [num_heads] or [num_q_tokens, num_heads]
     device const int32_t *cu_seqlens_q [[buffer(7)]],  // [num_seqs + 1]
     const constant int &num_seqs [[buffer(8)]],
     const device int64_t *partition_offsets

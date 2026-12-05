@@ -439,6 +439,7 @@ def test_spec_window_does_not_switch_kernel_family() -> None:
         {"sliding_window": 1024},
         {"sliding_window": 4096, "turboquant": True},
         {"sink_value": 12.0},
+        {"bias_value": 12.0},
     ],
 )
 def test_special_attention_features_use_fallback(feature):

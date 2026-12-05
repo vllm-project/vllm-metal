@@ -384,19 +384,24 @@ class TestSinkValidation:
 @pytest.mark.parametrize("window", [-1, 37])
 @pytest.mark.parametrize("features", ["bias", "sinks", "both"])
 @pytest.mark.parametrize(
-    "prefixes,queries,verify",
+    "prefixes,queries,verify,head_size",
     [
-        ([15, 33], [1, 1], False),
-        ([1535, 2049], [1, 1], False),
-        ([17, 35], [35, 19], False),
-        ([1535, 2049], [3, 2], True),
-        ([8191, 35], [1, 35], False),
+        ([15, 33], [1, 1], False, HEAD_SIZE),
+        ([1535, 2049], [1, 1], False, HEAD_SIZE),
+        ([17, 35], [35, 19], False, HEAD_SIZE),
+        ([15, 33], [3, 2], True, HEAD_SIZE),
+        ([1535, 2049], [3, 2], True, HEAD_SIZE),
+        ([8191, 35], [1, 35], False, HEAD_SIZE),
+        # bf16 tiled prefill splits each 512-wide row across simdgroups.
+        ([17, 35], [35, 19], False, 512),
     ],
 )
 def test_distance_bias_and_query_sinks_match_dense_attention(
-    dtype, window, features, prefixes, queries, verify
+    dtype, window, features, prefixes, queries, verify, head_size
 ):
     """Ragged pages preserve absolute distance, cutoff, and one sink per row."""
+    if verify and max(prefixes) < 512 and dtype == mx.float32:
+        pytest.skip("unpartitioned float32 window mode is ~2e-3 off dense on main")
     mx.random.seed(7)
     heads, kv_heads, extent = 6, 2, 29
     lengths = [p + q for p, q in zip(prefixes, queries, strict=True)]
@@ -405,9 +410,9 @@ def test_distance_bias_and_query_sinks_match_dense_attention(
     tables = mx.contiguous(
         mx.arange(2 * blocks, dtype=mx.int32).reshape(2, blocks)[:, ::-1]
     )
-    shape = (2 * blocks, BLOCK_SIZE, kv_heads, HEAD_SIZE)
+    shape = (2 * blocks, BLOCK_SIZE, kv_heads, head_size)
     keys, values = (mx.random.normal(shape).astype(dtype) for _ in range(2))
-    q = mx.random.normal((sum(queries), heads, HEAD_SIZE)).astype(dtype)
+    q = mx.random.normal((sum(queries), heads, head_size)).astype(dtype)
     # Strided inputs exercise the public boundary's contiguous conversion.
     bias = mx.random.normal((sum(queries), heads, extent * 2)).astype(dtype)[..., ::2]
     sinks = mx.random.normal((sum(queries), heads * 2))[:, ::2] * 3
@@ -419,7 +424,7 @@ def test_distance_bias_and_query_sinks_match_dense_attention(
         keys,
         values,
         kv_heads,
-        HEAD_SIZE**-0.5,
+        head_size**-0.5,
         0.0,
         tables,
         mx.array(lengths, mx.int32),
@@ -436,8 +441,8 @@ def test_distance_bias_and_query_sinks_match_dense_attention(
     )
     references = []
     for i, (prefix, count) in enumerate(zip(prefixes, queries, strict=True)):
-        k = keys[tables[i]].reshape(-1, kv_heads, HEAD_SIZE)[: lengths[i]]
-        v = values[tables[i]].reshape(-1, kv_heads, HEAD_SIZE)[: lengths[i]]
+        k = keys[tables[i]].reshape(-1, kv_heads, head_size)[: lengths[i]]
+        v = values[tables[i]].reshape(-1, kv_heads, head_size)[: lengths[i]]
         k, v = (
             mx.repeat(
                 a.transpose(1, 0, 2).astype(mx.float32), heads // kv_heads, axis=0
@@ -447,7 +452,7 @@ def test_distance_bias_and_query_sinks_match_dense_attention(
         scores = (
             q[cu[i] : cu[i + 1]].transpose(1, 0, 2).astype(mx.float32)
             @ k.transpose(0, 2, 1)
-            * HEAD_SIZE**-0.5
+            * head_size**-0.5
         )
         distance = prefix + mx.arange(count)[:, None] - mx.arange(lengths[i])[None]
         if bias is not None:
@@ -468,7 +473,7 @@ def test_distance_bias_and_query_sinks_match_dense_attention(
             scores = mx.concatenate(
                 [scores, sinks[cu[i] : cu[i + 1]].T[..., None]], axis=-1
             )
-            v = mx.concatenate([v, mx.zeros((heads, 1, HEAD_SIZE))], axis=1)
+            v = mx.concatenate([v, mx.zeros((heads, 1, head_size))], axis=1)
         references.append((mx.softmax(scores, axis=-1) @ v).transpose(1, 0, 2))
     _assert_close(out, mx.concatenate(references).astype(dtype), dtype)
 

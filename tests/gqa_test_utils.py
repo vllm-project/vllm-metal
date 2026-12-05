@@ -243,6 +243,7 @@ def _run_primitive(
     softcap: float = 0.0,
     sliding_window: int = -1,
     sink_value: float | None = None,
+    bias_value: float | None = None,
     turboquant: bool = False,
     native_reference: bool = False,
     force_gqa: bool = False,
@@ -282,6 +283,11 @@ def _run_primitive(
         None
         if sink_value is None
         else mx.full((num_query_heads,), sink_value, dtype=mx.float32)
+    )
+    relative_bias = (
+        None
+        if bias_value is None
+        else mx.full((sum(query_lens), num_query_heads, 32), bias_value, dtype=dtype)
     )
     mx.eval(key_cache, value_cache, query, block_tables, kv_lens_arr, cu_seqlens_q)
 
@@ -355,10 +361,11 @@ def _run_primitive(
             gqa_disabled=gqa_disabled,
             gqa_length_plan=length_plan,
             sinks=sinks,
+            relative_bias=relative_bias,
             **quant_kwargs,
         )
     mx.eval(out)
-    if sinks is None and not native_reference:
+    if sinks is None and relative_bias is None and not native_reference:
         ref = _grouped_paged_reference(
             query=query,
             key_cache=key_ref,
@@ -374,11 +381,21 @@ def _run_primitive(
         assert query_lens == [1] and softcap == 0 and sliding_window < 0
         flat_k = key_cache[block_tables[0]].reshape(-1, num_kv_heads, head_size)
         flat_v = value_cache[block_tables[0]].reshape(-1, num_kv_heads, head_size)
+        # The decode row is the last key, so bias[d] scores key max_kv_len - 1 - d.
+        mask = (
+            None
+            if relative_bias is None
+            else mx.pad(
+                relative_bias[0, :, None, ::-1],
+                [(0, 0), (0, 0), (max_kv_len - relative_bias.shape[-1], 0)],
+            )
+        )
         ref = mx.fast.scaled_dot_product_attention(
             query.transpose(1, 0, 2)[None],
             flat_k[:max_kv_len].transpose(1, 0, 2)[None],
             flat_v[:max_kv_len].transpose(1, 0, 2)[None],
             scale=scale,
+            mask=mask,
             sinks=None if sinks is None else sinks.astype(dtype),
         ).reshape(out.shape)
     mx.eval(ref)

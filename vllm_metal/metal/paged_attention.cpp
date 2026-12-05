@@ -1116,9 +1116,10 @@ static void dispatch_paged_attention_per_token(
     if (metadata.use_turboquant) bind_turboquant_buffers(enc, arrays);
   };
 
-  // Sink logits (slot 18); bound only when the kernel was specialized with
-  // use_sinks, since the argument is declared under that function constant.
-  auto bind_sinks = [&]() {
+  // Relative bias (slot 30) and sink logits (slot 18); each is bound only when
+  // the kernel was specialized for it, since its argument is declared under
+  // that function constant.
+  auto bind_score_terms = [&]() {
     if (arrays.relative_bias) enc.set_input_array(*arrays.relative_bias, 30);
     if (!kernel_plan.use_sinks) return;
     enc.set_input_array(*arrays.sinks, 18);
@@ -1137,7 +1138,7 @@ static void dispatch_paged_attention_per_token(
         metadata.block_size, metadata.sliding_window);
     enc.set_bytes(metadata.scale, 9);
     bind_turboquant();
-    bind_sinks();
+    bind_score_terms();
     enc.dispatch_threadgroups(
         MTL::Size::Make(metadata.num_heads, plan.grid_y, grid_z),
         MTL::Size::Make(num_threads, 1, 1));
@@ -1169,7 +1170,7 @@ static void dispatch_paged_attention_per_token(
   // The partitioned kernel does not fold the sink itself (the reduce does, so
   // it is counted once rather than once per partition), but slot 18 is still a
   // declared argument under function constant 40, so it must be bound here.
-  bind_sinks();
+  bind_score_terms();
   enc.dispatch_threadgroups(
       MTL::Size::Make(metadata.num_heads, plan.grid_y, grid_z),
       MTL::Size::Make(num_threads, 1, 1));
