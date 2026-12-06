@@ -133,13 +133,12 @@ class MetalLoRARuntime:
             return False
         added = self._manager.add_adapter(lora_request)
         if added:
-            cached = lora_request
-            # Clear load_inplace after the reload runs so prepare_step() does
-            # not re-read weights from disk on every forward step.
             if lora_request.load_inplace:
-                cached = copy.copy(lora_request)
-                cached.load_inplace = False
-            self._requests_by_id[lora_request.lora_int_id] = cached
+                # load_inplace is a one-shot reload. Cache a copy without it so
+                # prepare_step() does not reload from disk on every step.
+                lora_request = copy.copy(lora_request)
+                lora_request.load_inplace = False
+            self._requests_by_id[lora_request.lora_int_id] = lora_request
         return added
 
     def remove_adapter(self, lora_id: int) -> bool:
