@@ -59,6 +59,7 @@ from vllm_metal.attention.runtime.hybrid_plan import (
     HybridRuntimePlan,
     RecurrentStateGeometry,
     StateFamilyPlan,
+    StateFamilySpec,
 )
 
 STATE_DTYPES = (torch.float16, torch.float32)
@@ -257,6 +258,101 @@ class TestMultiFamilyPlanCarriers:
                 geometry=geometry,
                 state_dtypes=(torch.float16, torch.float32),
             )
+
+
+class _FakeFamilyWrapper(nn.Module):
+    def __init__(self, inner, layer_idx, cache_idx, state_cache) -> None:
+        super().__init__()
+        self.inner = inner
+        self.layer_idx = layer_idx
+        self.cache_idx = cache_idx
+        self.state_cache = state_cache
+
+    def rebind_state_cache(self, state_cache, *, cache_idx: int) -> None:
+        self.state_cache = state_cache
+        self.cache_idx = cache_idx
+
+
+class _KindModule(nn.Module):
+    def __init__(self, kind: str) -> None:
+        super().__init__()
+        self.kind = kind
+
+
+class _AttrLayer(nn.Module):
+    def __init__(self, attr: str, module: nn.Module) -> None:
+        super().__init__()
+        setattr(self, attr, module)
+
+
+class _TwoStateLayerModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.layers = [
+            _AttrLayer("linear_attn", _KindModule("a")),
+            _AttrLayer("conv", _KindModule("b")),
+        ]
+
+
+def _fake_multi_family_plan() -> HybridRuntimePlan:
+    geometry = RecurrentStateGeometry(
+        conv_kernel_dim=3,
+        conv_dim=4,
+        num_v_heads=1,
+        value_head_dim=4,
+        key_head_dim=32,
+    )
+
+    def family(label: str, layer_name: str) -> StateFamilySpec:
+        return StateFamilySpec(
+            label=label,
+            wrapper_cls=_FakeFamilyWrapper,
+            is_state_module=lambda module: getattr(module, "kind", None) == label,
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+            supported_cache_modes=("none",),
+            layer_name=layer_name,
+        )
+
+    first = family("a", "linear_attn")
+    second = family("b", "conv")
+    return HybridRuntimePlan(
+        layers=HybridLayerPlan(layer_roles=(STATE_LAYER, STATE_LAYER)),
+        family=first,
+        geometry=geometry,
+        state_dtypes=(torch.float16, torch.float32),
+        state_families=(
+            StateFamilyPlan(first, (0,), geometry, (torch.float16, torch.float32)),
+            StateFamilyPlan(second, (1,), geometry, (torch.float16, torch.float32)),
+        ),
+    )
+
+
+def test_multi_family_patch_routes_each_layer_to_its_family_cache() -> None:
+    runtime = HybridPagedAttentionRuntime(
+        hybrid_plan=_fake_multi_family_plan(), dtype=mx.float32
+    )
+    runtime._cache = SimpleNamespace(block_size=4)
+    first_cache, second_cache = object(), object()
+
+    class _Unit:
+        def __init__(self, cache) -> None:
+            self.cache = cache
+
+    class _Coordinator:
+        def unit_for_layer(self, layer_idx: int) -> _Unit:
+            return _Unit(first_cache if layer_idx == 0 else second_cache)
+
+    runtime._state = _Coordinator()
+    model = _TwoStateLayerModel()
+
+    assert runtime.patch_model(model) == 2
+
+    assert isinstance(model.layers[0].linear_attn, _FakeFamilyWrapper)
+    assert model.layers[0].linear_attn.state_cache is first_cache
+    assert model.layers[0].linear_attn.cache_idx == 0
+    assert isinstance(model.layers[1].conv, _FakeFamilyWrapper)
+    assert model.layers[1].conv.state_cache is second_cache
+    assert model.layers[1].conv.cache_idx == 0
 
 
 class TestGdnPlanDecision:

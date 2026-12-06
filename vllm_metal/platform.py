@@ -802,7 +802,7 @@ class MetalPlatform(Platform):
             )
             if vllm_config.speculative_config is not None:
                 spec_method = vllm_config.speculative_config.method
-                if spec_method != "ngram" or state_family.label != "gdn":
+                if spec_method != "ngram" or not state_family.supports_spec_verify:
                     # The verify-span staging and acceptance rollback live in
                     # the GDN state wrapper only; other hybrid state families
                     # (mamba2, KDA, shortconv) would silently corrupt their
