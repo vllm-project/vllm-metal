@@ -110,10 +110,95 @@ def test_packed_gdn_matches_recurrence(heads, dtype, prefill):
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize(
+    "dtype,layout,width,bias",
+    [
+        (torch.bfloat16, "SD", 4, False),
+        (torch.float16, "DS", 4, False),
+        (torch.bfloat16, "DS", 3, True),
+    ],
+    ids=["bf16-sd", "fp16-ds", "biased-width3"],
+)
 @requires_mps
 @torch.inference_mode()
-def test_qwen_core_carries_state_in_one_launch(monkeypatch, dtype):
+def test_decode_conv_preserves_paged_state_and_narrow_rounding(
+    monkeypatch, dtype, layout, width, bias
+):
+    from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
+        causal_conv1d_update_torch,
+    )
+
+    from vllm_metal.pytorch_backend.models import qwen3_5
+
+    channels, tail = 67, width - 1
+
+    # Dyadic inputs keep the fp32 dot products exact, including cancellation.
+    def samples(*shape):
+        return torch.randint(-128, 129, shape).to(dtype) / 64
+
+    def state_view(buffer):
+        active = buffer[1:, 3 : 3 + channels * tail]
+        if layout == "DS":
+            return active.view(-1, channels, tail)
+        return active.view(-1, tail, channels).transpose(1, 2)
+
+    backing = samples(5, channels * tail + 11)
+    state = state_view(backing)
+    tokens = samples(4, channels + 8)
+    x = tokens[1:, 2 : 2 + channels]
+    weight = samples(channels, width)
+    bias = samples(channels).to("mps") if bias else None
+    slots = torch.tensor([3, -1, 1], dtype=torch.int32)
+    live = slots >= 0
+    active_slots = slots[live].long()
+
+    # For BF16, SiLU(round(-2.8984375)) differs from round(SiLU(-2.8984375)).
+    if bias is None:
+        weight[0].zero_()
+        weight[0, -2:] = torch.tensor([0.625, 1.0])
+        state[:, 0, -1] = -4.9375
+        x[:, 0] = 0.1875
+
+    previous = state[active_slots].to("mps")
+    w = weight.to("mps")
+    expected = torch.full_like(tokens, 19)
+    expected[1:, 2 : 2 + channels][live] = (
+        causal_conv1d_update_torch(
+            x[live].to("mps").unsqueeze(-1), previous, w, bias, "silu"
+        )
+        .squeeze(-1)
+        .cpu()
+    )
+    device_backing = backing.to("mps")
+    out = torch.full_like(tokens, 19, device="mps")
+    if width == 4 and bias is None:
+        monkeypatch.setattr(
+            qwen3_5,
+            "causal_conv1d_update_torch",
+            Mock(side_effect=AssertionError("expected native four-tap decode")),
+        )
+    qwen3_5._decode_conv(
+        tokens.to("mps")[1:, 2 : 2 + channels],
+        state_view(device_backing),
+        w,
+        bias,
+        "silu",
+        slots.to("mps"),
+        out[1:, 2 : 2 + channels],
+    )
+    # Keep exact comparisons over whole buffers, including PAD, offset and gaps.
+    state[active_slots] = torch.cat((state[active_slots, :, 1:], x[live, :, None]), -1)
+    torch.testing.assert_close(device_backing.cpu(), backing, rtol=0, atol=0)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "dtype,layout", [(torch.float16, "DS"), (torch.bfloat16, "SD")]
+)
+@requires_mps
+@torch.inference_mode()
+def test_qwen_core_carries_state_in_one_launch(monkeypatch, dtype, layout):
+    from vllm.model_executor.layers.mamba import mamba_utils
     from vllm.model_executor.layers.mamba.abstract import MambaBase
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
     from vllm.v1.kv_cache_interface import (
@@ -125,6 +210,7 @@ def test_qwen_core_carries_state_in_one_launch(monkeypatch, dtype):
 
     from vllm_metal.pytorch_backend.models import qwen3_5
 
+    monkeypatch.setattr(mamba_utils, "get_conv_state_layout", lambda: layout)
     hk, hv, dk, dv, width = 2, 4, 32, 8, 4
     channels = 2 * hk * dk + hv * dv
     conv_shape, state_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
@@ -252,6 +338,10 @@ def test_qwen_core_carries_state_in_one_launch(monkeypatch, dtype):
             atol=1e-2,
             rtol=1e-2,
         )
+        saved_tail = layer.kv_cache[0][r + 1].cpu()
+        torch.testing.assert_close(
+            saved_tail, (tail.T if layout == "DS" else tail).to(dtype), atol=0, rtol=0
+        )
         torch.testing.assert_close(
             layer.kv_cache[1][r + 1].cpu(), state, atol=1e-3, rtol=1e-3
         )
@@ -306,9 +396,11 @@ def gdn_library(monkeypatch):
         "_load_mps_module",
         Mock(side_effect=AssertionError("GDN must not load the custom extension")),
     )
+    mps_ops._load_gdn_library.cache_clear()
     mps_ops._gdn_kernel.cache_clear()
     yield kernel, load
     mps_ops._gdn_kernel.cache_clear()
+    mps_ops._load_gdn_library.cache_clear()
 
 
 @pytest.mark.parametrize(

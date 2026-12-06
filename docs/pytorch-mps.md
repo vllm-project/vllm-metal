@@ -57,7 +57,13 @@ stride directly. Fresh sequences initialize their state inside the kernel;
 resumed sequences keep it, and PAD/empty rows leave state and output untouched.
 Normalization, log-gate conversion to decay, and recurrence remain FP32. The
 kernel writes output directly in the model dtype without an FP32 output scratch
-or copy back. Convolution still uses upstream Torch.
+or copy back.
+
+For single-token decode, a four-tap FP16/BF16 depthwise convolution with
+SiLU and no bias runs in one Metal dispatch. It reads the paged history in
+place, rounds the convolution to the model dtype before SiLU, and writes back
+the three most recent inputs. PAD rows leave history and output untouched.
+Prefill and other convolution configurations use upstream Torch.
 
 ## Adding Omni models
 

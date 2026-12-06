@@ -108,9 +108,10 @@ def _build_v2_paged_attention_source() -> str:
 
 
 def _build_gdn_source() -> str:
-    """GDN linear attention kernel source."""
+    """GDN convolution, linear attention, and state scatter kernel source."""
     parts = [
         _read_metal_source(_KERNELS_V2_DIR / "utils.metal"),
+        _read_metal_source(_KERNELS_V2_DIR / "gdn_conv1d_update.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "gdn_linear_attention.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "gdn_state_scatter.metal"),
     ]
