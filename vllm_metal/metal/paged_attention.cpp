@@ -153,10 +153,13 @@ bool gqa_decode_geometry_supported(int num_heads, int num_kv_heads,
 
 bool gqa_decode_kernel_supported(
     int num_heads, int num_kv_heads, int head_size, int block_size) {
+  // Exactly the (head_size, block_size) pairs pagedattention.metal compiles.
+  const bool compiled = head_size == 128
+      ? (block_size == 8 || block_size == 16 || block_size == 32)
+      : head_size == 256 && (block_size == 16 || block_size == 32);
   return num_kv_heads > 0 && num_heads >= num_kv_heads &&
       num_heads % num_kv_heads == 0 && num_heads / num_kv_heads <= 32 &&
-      (head_size == 64 || head_size == 128 || head_size == 256) &&
-      (block_size == 8 || block_size == 16 || block_size == 32);
+      compiled;
 }
 
 std::string gqa_decode_kernel_name(
@@ -1883,7 +1886,8 @@ array paged_attention_primitive_fn(
         throw std::invalid_argument(
             "2-D sinks and relative_bias decode require GQA decode "
             "(gqa_disabled=False, softcap<=0, positive max_seq_len, head_size "
-            "in {64, 128, 256}, block_size in {8, 16, 32}, and GQA group <= 32)");
+            "128 with block_size in {8, 16, 32} or head_size 256 with "
+            "block_size in {16, 32}, and GQA group <= 32)");
       }
     }
   }
