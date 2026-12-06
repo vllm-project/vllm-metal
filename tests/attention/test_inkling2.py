@@ -151,6 +151,11 @@ def test_looped_packed_prefill_and_decode_preserve_request_histories(models):
         assert ops.last_paged_dispatch() == "tiled_prefill"
         _assert_logits_close(actual, mx.concatenate(expected, axis=1))
 
+        seen_moe_shapes: list[tuple[int, ...]] = []
+        orig_mlp = paged.model.layers[0].mlp.inner
+        paged.model.layers[0].mlp.inner = lambda x, *a, **kw: (
+            seen_moe_shapes.append(x.shape) or orig_mlp(x, *a, **kw)
+        )
         offsets = [6, 3]
         for step in range(8):
             inputs = [[12 + step], [30 + step]]
@@ -168,6 +173,7 @@ def test_looped_packed_prefill_and_decode_preserve_request_histories(models):
             assert ops.last_paged_fallback_reason() == ""
             _assert_logits_close(actual, mx.concatenate(expected, axis=1))
             offsets = [offset + 1 for offset in offsets]
+        assert seen_moe_shapes[0] == (2, 1, 128)
     finally:
         ops._set_paged_dispatch_diagnostics(previous)
 

@@ -336,6 +336,23 @@ class _Convolution(nn.Module):
         return mx.concatenate(outputs, axis=1)
 
 
+class _TokenRowsMoE(nn.Module):
+    """Give the MoE vLLM's packed tokens as independent one-token rows."""
+
+    def __init__(self, inner):
+        super().__init__()
+        self.inner = inner
+
+    def __call__(self, x, *args, **kwargs):
+        if get_context() is None:
+            return self.inner(x, *args, **kwargs)
+        # A packed step is one sequence [1, T, D]. Routing and experts are
+        # per token, so [T, 1, D] is the same computation while keeping
+        # mlx-vlm off its 2-8 token speculative-verify MoE branches.
+        out = self.inner(x.reshape(-1, 1, x.shape[-1]), *args, **kwargs)
+        return out.reshape(x.shape)
+
+
 class _Backbone(nn.Module):
     def __init__(self, inner, plan):
         super().__init__()
@@ -522,6 +539,7 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
             layer.self_attn = _Attention(attn, self)
             layer.attn_sconv = _Convolution(layer.attn_sconv, self)
             layer.mlp_sconv = _Convolution(layer.mlp_sconv, self)
+            layer.mlp = _TokenRowsMoE(layer.mlp)
         text.model = _Backbone(text.model, self.plan)
         return len(self.plan.layer_indices)
 
