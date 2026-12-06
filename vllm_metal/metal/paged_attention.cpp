@@ -258,13 +258,6 @@ static GqaDecodeAdmission admit_gqa_decode_lengths(
         return {PagedFallbackReason::BelowWorkBudget};
       }
       psize = kGqaPartitionSize;
-    } else if (length <= kGqaPartitionSize) {
-      psize = kGqaPartitionSize;
-    } else if (length <= kPartitionSize &&
-               int64_t(requests) * num_heads <= gpu_cores) {
-      // Up to one simdgroup per GPU core and 512 tokens: 1-pass avoids a
-      // second kernel launch over the same span per-token decode runs unsplit.
-      psize = kPartitionSize;
     } else if (meets_p256_budget) {
       psize = kGqaPartitionSize;
     } else {
