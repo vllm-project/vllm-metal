@@ -42,7 +42,7 @@ def _diagnostics_and_cores():
         ([65536] * 10, 256),  # Batch size alone must not veto long GQA decode.
         ([1279] * 10, 128),
         ([1280] * 10, 256),
-        ([255] * 128, 256),  # Single-partition batch runs 1-pass direct output.
+        ([255] * 128, 128),  # Rows shorter than P256 add no work toward its budget.
         ([511] * 40, 128),  # Partial tails do not count as a second full P256.
         ([256] * 64, 256),
         ([], 0),
