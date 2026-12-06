@@ -78,6 +78,18 @@ class SDPAPagedAttentionWrapper(nn.Module):
                 f"{type(inner).__module__}.{type(inner).__name__} scales "
                 "queries by position but no llama4_scaling was given"
             )
+        if (
+            getattr(inner, contract.sinks_attr, None) is not None
+            and kv_cache.turboquant
+        ):
+            # The kernel rejects this pair too, but only on the first request,
+            # which kills EngineCore after the server has reported healthy.
+            raise NotImplementedError(
+                "TurboQuant does not support attention sinks, which "
+                f"{type(inner).__module__}.{type(inner).__name__} (layer "
+                f"{layer_idx}) uses. Drop turboquant from --additional-config "
+                "to serve this model."
+            )
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_mk_layer_idx", layer_idx)
         object.__setattr__(self, "_mk_kv_cache", kv_cache)
