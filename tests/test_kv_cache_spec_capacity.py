@@ -177,6 +177,50 @@ def test_hybrid_mamba_spec_reserves_one_state_block_per_request() -> None:
     assert cdiv(prompt_tokens, spec.block_size) == 1
 
 
+def test_hybrid_state_layers_use_the_owning_family_spec() -> None:
+    """Per-layer emission must equal the family plan's resolved state spec."""
+    plan = make_gdn_hybrid_plan(
+        2,
+        [1],
+        conv_kernel_dim=4,
+        conv_dim=64,
+        num_v_heads=1,
+        value_head_dim=64,
+        key_head_dim=64,
+    )
+    cache_config = SimpleNamespace(
+        block_size=544,
+        mamba_page_size_padded=None,
+        mamba_block_size=2048,
+        mamba_cache_mode="none",
+    )
+    runner = make_stub_runner(
+        model_config=SimpleNamespace(
+            runner_type="generate",
+            get_head_size=lambda: 128,
+            max_model_len=2048,
+            is_hybrid=True,
+        ),
+        num_layers=2,
+        hybrid_runtime_plan=plan,
+        num_kv_heads=1,
+        head_dim=128,
+        kv_cache_dtype=mx.float16,
+        cache_config=cache_config,
+    )
+
+    specs = runner._cache_policy.get_kv_cache_spec()
+
+    family_plan = plan.family_for_layer(0)
+    assert family_plan is not None
+    expected = family_plan.state_cache_spec(
+        mamba_block_size=cache_config.mamba_block_size,
+        page_size_padded=cache_config.mamba_page_size_padded,
+        mamba_cache_mode=cache_config.mamba_cache_mode,
+    )
+    assert specs["layers.0.linear_attn"] == expected
+
+
 def test_bailing_hybrid_emits_mla_and_kda_specs() -> None:
     runner = make_stub_runner(
         model_args={"model_type": "bailing_hybrid", "kv_lora_rank": 512},

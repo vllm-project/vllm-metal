@@ -72,6 +72,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
     def initialize_from_config(self, config: KVCacheConfig) -> None:
         """Use the upstream allocation for both KV and recurrent state."""
         self._storage = KVCacheStorage(config)
+        self._validate_state_specs(config)
         layer_plan = self._hybrid_plan.layers
         attention_names = [
             f"layers.{i}.self_attn" for i in layer_plan.attention_indices
@@ -131,6 +132,38 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             config.num_blocks,
             self.storage.nbytes / (1 << 30),
         )
+
+    def _validate_state_specs(self, config: KVCacheConfig) -> None:
+        """Check each family's resolved upstream spec against its plan."""
+        storage = self.storage
+        for family_plan in self._hybrid_plan.state_families:
+            family = family_plan.family
+            for layer_idx in family_plan.layers:
+                name = f"layers.{layer_idx}.{family.layer_name}"
+                spec = storage.specs.get(name)
+                if spec is None:
+                    raise RuntimeError(
+                        f"state layer {name!r} is missing from the resolved cache "
+                        "config"
+                    )
+                if spec.shapes != family_plan.geometry.state_shapes:
+                    raise ValueError(
+                        f"state layer {name!r} resolved shapes {spec.shapes}, but "
+                        f"the {family.label!r} plan expects "
+                        f"{family_plan.geometry.state_shapes}"
+                    )
+                if spec.dtypes != family_plan.state_dtypes:
+                    raise ValueError(
+                        f"state layer {name!r} resolved dtypes {spec.dtypes}, but "
+                        f"the {family.label!r} plan expects "
+                        f"{family_plan.state_dtypes}"
+                    )
+                if spec.mamba_type != family.mamba_type:
+                    raise ValueError(
+                        f"state layer {name!r} resolved mamba type "
+                        f"{spec.mamba_type}, but the {family.label!r} plan expects "
+                        f"{family.mamba_type}"
+                    )
 
     def kv_scheduler_group_indices(self) -> tuple[int, ...]:
         """Return scheduler KV groups consumed by attention layers."""

@@ -41,16 +41,24 @@ from vllm_metal.attention.impls.mamba2 import Mamba2PagedStateWrapper
 from vllm_metal.attention.impls.mla import MLAPagedAttentionWrapper
 from vllm_metal.attention.impls.sdpa_wrapper import SDPAPagedAttentionWrapper
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
-from vllm_metal.attention.runtime.families.gdn import build_gdn_hybrid_plan
+from vllm_metal.attention.runtime.families.gdn import (
+    GDN_FAMILY,
+    build_gdn_hybrid_plan,
+)
 from vllm_metal.attention.runtime.families.nemotron_h import (
     build_nemotron_h_hybrid_plan,
 )
+from vllm_metal.attention.runtime.families.shortconv import SHORTCONV_FAMILY
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import (
     ATTENTION_LAYER,
     STATE_LAYER,
     STATELESS_LAYER,
+    ConvStateGeometry,
+    HybridLayerPlan,
     HybridRuntimePlan,
+    RecurrentStateGeometry,
+    StateFamilyPlan,
 )
 
 STATE_DTYPES = (torch.float16, torch.float32)
@@ -142,6 +150,113 @@ def _make_runtime(state_dtypes=STATE_DTYPES) -> HybridPagedAttentionRuntime:
         hybrid_plan=_make_tiny_plan(state_dtypes),
         dtype=mx.float32,
     )
+
+
+def _multi_family_plan() -> HybridRuntimePlan:
+    """A GDN layer and a ShortConv layer assigned to distinct families."""
+    gdn_geometry = RecurrentStateGeometry(
+        conv_kernel_dim=3,
+        conv_dim=4,
+        num_v_heads=1,
+        value_head_dim=4,
+        key_head_dim=32,
+    )
+    gdn = StateFamilyPlan(
+        family=GDN_FAMILY,
+        layers=(0,),
+        geometry=gdn_geometry,
+        state_dtypes=(torch.float16, torch.float32),
+    )
+    conv = StateFamilyPlan(
+        family=SHORTCONV_FAMILY,
+        layers=(1,),
+        geometry=ConvStateGeometry(conv_kernel_dim=2, conv_dim=4),
+        state_dtypes=(torch.float16,),
+    )
+    return HybridRuntimePlan(
+        layers=HybridLayerPlan(layer_roles=(STATE_LAYER, STATE_LAYER, ATTENTION_LAYER)),
+        family=GDN_FAMILY,
+        geometry=gdn_geometry,
+        state_dtypes=(torch.float16, torch.float32),
+        state_families=(gdn, conv),
+    )
+
+
+class TestMultiFamilyPlanCarriers:
+    def test_single_family_is_synthesized_from_the_legacy_fields(self) -> None:
+        plan = _make_tiny_plan()
+
+        assert len(plan.state_families) == 1
+        family_plan = plan.state_families[0]
+        assert family_plan.family is plan.family
+        assert family_plan.layers == plan.layers.state_indices
+        assert family_plan.state_dtypes == plan.state_dtypes
+
+    def test_family_for_layer_returns_family_local_indices(self) -> None:
+        plan = _multi_family_plan()
+
+        gdn = plan.family_for_layer(0)
+        conv = plan.family_for_layer(1)
+        assert gdn is not None and gdn.family is GDN_FAMILY
+        assert conv is not None and conv.family is SHORTCONV_FAMILY
+        assert gdn.local_index(0) == 0
+        assert conv.local_index(1) == 0
+        assert plan.family_for_layer(2) is None
+        assert plan.is_multi_family
+
+    def test_state_cache_spec_rejects_multi_family(self) -> None:
+        with pytest.raises(ValueError, match="exactly one state family"):
+            _multi_family_plan().state_cache_spec(
+                mamba_block_size=16,
+                page_size_padded=None,
+                mamba_cache_mode="none",
+            )
+
+    def test_supports_cache_mode_intersects_families(self) -> None:
+        assert _multi_family_plan().supports_cache_mode("align")
+        assert not _multi_family_plan().supports_cache_mode("unknown")
+
+    def test_rejects_unassigned_state_layer(self) -> None:
+        geometry = RecurrentStateGeometry(
+            conv_kernel_dim=3,
+            conv_dim=4,
+            num_v_heads=1,
+            value_head_dim=4,
+            key_head_dim=32,
+        )
+        with pytest.raises(ValueError, match="partition"):
+            HybridRuntimePlan(
+                layers=HybridLayerPlan(
+                    layer_roles=(STATE_LAYER, STATE_LAYER, ATTENTION_LAYER)
+                ),
+                family=GDN_FAMILY,
+                geometry=geometry,
+                state_dtypes=(torch.float16, torch.float32),
+                state_families=(
+                    StateFamilyPlan(
+                        family=GDN_FAMILY,
+                        layers=(0,),
+                        geometry=geometry,
+                        state_dtypes=(torch.float16, torch.float32),
+                    ),
+                ),
+            )
+
+    def test_rejects_component_count_mismatch(self) -> None:
+        geometry = RecurrentStateGeometry(
+            conv_kernel_dim=3,
+            conv_dim=4,
+            num_v_heads=1,
+            value_head_dim=4,
+            key_head_dim=32,
+        )
+        with pytest.raises(ValueError, match="components"):
+            HybridRuntimePlan(
+                layers=HybridLayerPlan(layer_roles=(STATE_LAYER, ATTENTION_LAYER)),
+                family=SHORTCONV_FAMILY,
+                geometry=geometry,
+                state_dtypes=(torch.float16, torch.float32),
+            )
 
 
 class TestGdnPlanDecision:
