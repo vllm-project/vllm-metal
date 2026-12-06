@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.lora.layers import LoRAMapping
+from vllm.lora.request import LoRARequest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import NewRequestData
 
@@ -1861,6 +1862,64 @@ def test_worker_manager_add_adapter_load_inplace_replaces_weights(
         manager.set_active_adapters(set(), None)
     assert manager.add_adapter(_stub_lora_request(7, load_inplace=True)) is True
     np.testing.assert_array_equal(_active_fc1_lora_b(manager, 7), [5.0, 0.0])
+
+
+def test_runtime_prepare_step_does_not_reload_load_inplace_adapter(
+    monkeypatch,
+) -> None:
+    """Caching a load_inplace=True request must clear the flag so later steps do
+    not re-read safetensors or pick up unrequested on-disk changes."""
+    rt = runtime_mod.MetalLoRARuntime()
+    rt._manager = _make_worker_manager()
+    v1 = _make_adapter(
+        7,
+        fc1_a=np.array([[1.0, 0.0]], dtype=np.float32),
+        fc1_b=np.array([[3.0], [0.0]], dtype=np.float32),
+    )
+    v2 = _make_adapter(
+        7,
+        fc1_a=np.array([[1.0, 0.0]], dtype=np.float32),
+        fc1_b=np.array([[5.0], [0.0]], dtype=np.float32),
+    )
+    state: dict[int, peft_loader_mod.LoadedLoRA] = {7: v1}
+    load_calls = 0
+    monkeypatch.setattr("vllm.lora.utils.get_adapter_absolute_path", lambda p: p)
+
+    def _counting_load(
+        path,
+        *,
+        lora_id,
+        max_position_embeddings,
+        lora_config,
+        weights_mapper,
+    ):
+        nonlocal load_calls
+        load_calls += 1
+        return state[lora_id]
+
+    monkeypatch.setattr(worker_manager_mod, "load_peft_adapter", _counting_load)
+
+    req = LoRARequest(
+        lora_name="a", lora_int_id=7, lora_path="/fake/adapter-7", load_inplace=True
+    )
+    assert rt.add_adapter(req) is True
+    assert req.load_inplace is True  # caller's request is not mutated
+    assert load_calls == 1
+
+    # Simulate an unrequested overwrite on disk after add_adapter returned.
+    state[7] = v2
+    rt.prepare_step([(7, 3)])
+    rt.prepare_step([(7, 1)])
+    rt.prepare_step([(7, 1)])
+    assert load_calls == 1
+    np.testing.assert_array_equal(_active_fc1_lora_b(rt._manager, 7), [3.0, 0.0])
+
+    # A second explicit load_inplace=True add still replaces weights once.
+    assert rt.add_adapter(req) is True
+    assert load_calls == 2
+    np.testing.assert_array_equal(_active_fc1_lora_b(rt._manager, 7), [5.0, 0.0])
+    rt.prepare_step([(7, 1)])
+    assert load_calls == 2
 
 
 @pytest.mark.parametrize("request_id", [7, 8], ids=["reload", "new-adapter"])

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -132,7 +133,13 @@ class MetalLoRARuntime:
             return False
         added = self._manager.add_adapter(lora_request)
         if added:
-            self._requests_by_id[lora_request.lora_int_id] = lora_request
+            cached = lora_request
+            # Clear load_inplace after the reload runs so prepare_step() does
+            # not re-read weights from disk on every forward step.
+            if lora_request.load_inplace:
+                cached = copy.copy(lora_request)
+                cached.load_inplace = False
+            self._requests_by_id[lora_request.lora_int_id] = cached
         return added
 
     def remove_adapter(self, lora_id: int) -> bool:
