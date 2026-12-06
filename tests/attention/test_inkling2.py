@@ -258,8 +258,16 @@ def test_copied_prefix_preserves_every_visit_and_convolution_stream(models):
 
 
 def test_cache_specs_reject_unsupported_block_size_or_dtype():
-    plan = Inkling2Plan((0,), (-1,), (2,), (64,), 128, 4)
+    plan = Inkling2Plan((0,), (-1,), (4,), (2,), (128,), 128, 4)
     with pytest.raises(ValueError, match="native kernel block size"):
         plan.cache_specs(64, torch.bfloat16)
     with pytest.raises(ValueError, match="float16 or bfloat16"):
         plan.cache_specs(16, torch.float32)
+    with pytest.raises(ValueError, match="Unsupported Inkling GQA geometry"):
+        Inkling2Plan((0,), (-1,), (4,), (2,), (64,), 128, 4).cache_specs(
+            16, torch.bfloat16
+        )
+    with pytest.raises(ValueError, match="Unsupported Inkling GQA geometry"):
+        Inkling2Plan((0,), (-1,), (4,), (2,), (256,), 128, 4).cache_specs(
+            8, torch.bfloat16
+        )

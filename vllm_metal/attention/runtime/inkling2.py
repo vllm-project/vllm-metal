@@ -27,6 +27,7 @@ class Inkling2Plan:
 
     layer_indices: tuple[int, ...]
     windows: tuple[int, ...]
+    q_heads: tuple[int, ...]
     kv_heads: tuple[int, ...]
     head_dims: tuple[int, ...]
     hidden_size: int
@@ -39,6 +40,10 @@ class Inkling2Plan:
         return cls(
             indices,
             tuple(config.sliding_window_size if local else -1 for local in sliding),
+            tuple(
+                config.swa_num_attention_heads if local else config.num_attention_heads
+                for local in sliding
+            ),
             tuple(
                 config.swa_num_key_value_heads if local else config.num_key_value_heads
                 for local in sliding
@@ -71,6 +76,24 @@ class Inkling2Plan:
             )
         specs = {}
         for visit, window in enumerate(self.windows):
+            q_h = self.q_heads[visit]
+            kv_h = self.kv_heads[visit]
+            hd = self.head_dims[visit]
+            compiled_gqa = (hd == 128 and block_size in (8, 16, 32)) or (
+                hd == 256 and block_size in (16, 32)
+            )
+            if (
+                kv_h <= 0
+                or q_h < kv_h
+                or q_h % kv_h != 0
+                or q_h // kv_h > 32
+                or not compiled_gqa
+            ):
+                raise ValueError(
+                    f"Unsupported Inkling GQA geometry at visit {visit}: "
+                    f"q_heads={q_h}, kv_heads={kv_h}, head_dim={hd}, "
+                    f"block_size={block_size}"
+                )
             attention = {
                 "block_size": block_size,
                 "num_kv_heads": self.kv_heads[visit],
