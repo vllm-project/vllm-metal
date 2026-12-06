@@ -7,8 +7,8 @@ through a cache in unified memory. This serves MoE models that do not fit in
 memory when fully loaded.
 
 Each step stacks the selected expert weights and remaps the router's indices
-to their positions in the stack. The layer uses mlx-lm's `SwitchGLU` with the
-checkpoint's projection weights and quantization settings.
+to their positions in the stack. The layer uses mlx-lm's `SwitchGLU` or
+`SwitchMLP` with the checkpoint's projection weights and quantization settings.
 
 ## Quick Start
 
@@ -42,12 +42,15 @@ waits for its routing before it reads experts, and misses read from the SSD.
 
 ## Supported checkpoints
 
-- mlx-lm text models whose experts are mlx-lm `SwitchGLU` layers, in two
+- mlx-lm text models whose experts are mlx-lm `SwitchGLU` or `SwitchMLP` layers, in two
   safetensors layouts: experts stacked under `<block>.switch_mlp` (mlx-community
   conversions such as Qwen3-30B-A3B) and one tensor per expert under
   `<block>.experts.<j>` (OLMoE and Qwen1.5-MoE conversions).
+- [GGUF](gguf.md) MoE checkpoints (Qwen3 MoE), with quantized or F16/BF16/F32
+  experts. Each expert is read from the `.gguf` file, and outputs match the
+  resident model up to kernel rounding.
 - Shared experts, attention and embeddings stay resident.
 
-Not supported: the MPS backend, GGUF, AWQ and multimodal checkpoints,
+Not supported: the MPS backend, AWQ and multimodal checkpoints,
 pipeline parallelism, LoRA, speculative decoding, and checkpoints that name
 expert projections differently (Mixtral's `w1`/`w2`/`w3`).
