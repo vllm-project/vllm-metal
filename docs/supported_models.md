@@ -185,6 +185,7 @@ and refuses image, video and audio input.
 | GLM-4.5 | Not verified | | GQA (paged) | Not verified | — |
 | MiniCPM3-4B | ✅ | | MLA (paged latent cache) | ✅ | `mlx-community/MiniCPM3-4B-4bit` |
 | MiniCPM4 | ✅ | | GQA (paged) | ✅ | `openbmb/MiniCPM4-0.5B-mlx` (needs `--trust-remote-code`) |
+| MiniCPM5 MoE | 🔵 | | GQA + gated attention, MoE (paged) | Not verified | `openbmb/MiniCPM5-15B-A2.5B-MLX` |
 | GLM-4.7-Flash | 🔵 | | MLA (paged latent cache) | ✅ | `mlx-community/GLM-4.7-Flash-4bit` |
 | DeepSeek-R1-Distill-Qwen | ✅ | | GQA (paged) | ✅ | `mlx-community/DeepSeek-R1-Distill-Qwen-7B-3bit` |
 | Phi-4-mini | ✅ | | GQA packed qkv (paged) | ✅ | `microsoft/Phi-4-mini-instruct` |

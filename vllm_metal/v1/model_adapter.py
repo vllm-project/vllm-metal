@@ -445,6 +445,10 @@ _LFM2_VL_ARCHITECTURES: frozenset[str] = frozenset({"Lfm2VlForConditionalGenerat
 # d1 checkpoints also declare ``lfm3_vl`` but add decision heads, so match the
 # generative architecture only.
 _LFM3_VL_ARCHITECTURES: frozenset[str] = frozenset({"Lfm3VlForConditionalGeneration"})
+# Text-only models whose definitions exist only in mlx-vlm at the pinned mlx-lm.
+_MLX_VLM_TEXT_MODEL_TYPES: frozenset[str] = frozenset(
+    {"lfm3", "inkling2_loop", "minicpm5_moe"}
+)
 # Families ``build_multimodal_adapter`` has a native adapter for.
 _NativeMultimodalFamily = Literal[
     "qwen3_vl", "paddleocr_vl", "lfm3_audio", "lfm3_vl", "lfm2_vl"
@@ -473,10 +477,8 @@ class DefaultModelAdapter(ModelAdapter):
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
     ) -> Literal["mlx-lm", "mlx-vlm"]:
-        if is_multimodal or getattr(hf_config, "model_type", None) in (
-            "lfm3",
-            "inkling2_loop",
-        ):
+        model_type = getattr(hf_config, "model_type", None)
+        if is_multimodal or model_type in _MLX_VLM_TEXT_MODEL_TYPES:
             return "mlx-vlm"
         return "mlx-lm"
 
