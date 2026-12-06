@@ -392,7 +392,7 @@ class TestSinkValidation:
     "prefixes,queries,head_size,block_size",
     [
         ([15, 33], [1, 1], HEAD_SIZE, BLOCK_SIZE),
-        ([15, 33], [1, 1], 64, 8),
+        ([15, 33], [1, 1], HEAD_SIZE, 8),
         ([1535, 2049], [1, 1], HEAD_SIZE, BLOCK_SIZE),
         ([17, 35], [35, 19], HEAD_SIZE, BLOCK_SIZE),
         ([191, 35], [1, 35], HEAD_SIZE, BLOCK_SIZE),

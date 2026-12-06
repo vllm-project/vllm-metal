@@ -2640,8 +2640,9 @@ instantiate_paged_attention_tq_v2(float, char, uchar, 32);
 instantiate_paged_attention_tq_v2(bfloat16_t, char, uchar, 32);
 instantiate_paged_attention_tq_v2(half, char, uchar, 32);
 
-// Compile only the dispatch domain: head128/256 with block16, plus the
-// head256 block32 view used by the 16q/2kv hybrid geometry, in FP16/BF16.
+// Compile only the dispatch domain, in FP16/BF16: head128 at every native
+// block size (Inkling's distance-bias decode), head256 with block16, and the
+// head256 block32 view used by the 16q/2kv hybrid geometry.
 // Partition sizing and 1-pass vs 2-pass output are runtime/function-constant
 // parameters, so one compiled kernel serves every partition width.
 #define instantiate_gqa_decode_inner(type, head_size, block_size)            \
@@ -2679,15 +2680,12 @@ instantiate_paged_attention_tq_v2(half, char, uchar, 32);
       uint sg [[simdgroup_index_in_threadgroup]],                            \
       uint lane [[thread_index_in_simdgroup]]);
 
-#define instantiate_gqa_decode_blocks(type, head_size)                       \
-  instantiate_gqa_decode_inner(type, head_size, 8);                          \
-  instantiate_gqa_decode_inner(type, head_size, 16);                         \
-  instantiate_gqa_decode_inner(type, head_size, 32);
-
 #define instantiate_gqa_decode(type)                                         \
-  instantiate_gqa_decode_blocks(type, 64);                                   \
-  instantiate_gqa_decode_blocks(type, 128);                                  \
-  instantiate_gqa_decode_blocks(type, 256);
+  instantiate_gqa_decode_inner(type, 128, 8);                                \
+  instantiate_gqa_decode_inner(type, 128, 16);                               \
+  instantiate_gqa_decode_inner(type, 128, 32);                               \
+  instantiate_gqa_decode_inner(type, 256, 16);                               \
+  instantiate_gqa_decode_inner(type, 256, 32);
 
 instantiate_gqa_decode(bfloat16_t);
 instantiate_gqa_decode(half);
