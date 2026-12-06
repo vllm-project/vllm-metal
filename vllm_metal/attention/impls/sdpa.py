@@ -924,7 +924,7 @@ def sdpa_forward(
             float32_cache = kernel_k_cache.dtype == mx.float32
             if kind == "sliding" and ctx.bidi_window_at_block_start:
                 recompute_after_kernel = True
-            elif image_block_path(ops, float32_cache=float32_cache) == "kernel":
+            elif image_block_path(float32_cache=float32_cache) == "kernel":
                 mm_prefix_ranges = _mm_prefix_rows(ctx)
                 if mm_prefix_ranges is not None and not ctx.bidi_logged:
                     ctx.bidi_logged = True
@@ -934,8 +934,6 @@ def sdpa_forward(
                     )
             else:
                 recompute_after_kernel = True
-    # Only the kernel path passes the ranges, so ops that predate the keyword
-    # still run the kernel for text rows and leave image rows to the recompute.
     mm_kwargs = (
         {} if mm_prefix_ranges is None else {"mm_prefix_ranges": mm_prefix_ranges}
     )

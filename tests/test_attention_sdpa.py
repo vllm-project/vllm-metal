@@ -671,13 +671,9 @@ class _PagedOpsCapsOff:
 
 
 class _PagedRoutingOpsSpy:
-    def __init__(self, *, supports_mm_prefix: bool = True) -> None:
+    def __init__(self) -> None:
         self.calls: list[SimpleNamespace] = []
-        self._supports_mm_prefix = supports_mm_prefix
         self.length_plans: list[tuple[int, ...]] = []
-
-    def supports_mm_prefix(self) -> bool:
-        return self._supports_mm_prefix
 
     def paged_attention_capabilities(self) -> dict[str, bool]:
         return {
@@ -767,31 +763,6 @@ class _TurboQuantRoutingOpsSpy(_PagedRoutingOpsSpy):
         out = super().paged_attention_primitive(*args, **kwargs)
         self.calls[-1].use_turboquant = use_turboquant
         return out
-
-
-class _PreMmPrefixOps(_PagedOpsCapsOff):
-    """Old native signature: reports no new capability and rejects new keywords."""
-
-    def __init__(self) -> None:
-        self._spy = _PagedRoutingOpsSpy()
-        self.calls = self._spy.calls
-
-    def reshape_and_cache(self, *args):
-        return self._spy.reshape_and_cache(*args)
-
-    def paged_attention_primitive(
-        self,
-        *args,
-        window_seqlen_q=1,
-        sinks=None,
-        num_decode_requests=-1,
-    ):
-        return self._spy.paged_attention_primitive(
-            *args,
-            window_seqlen_q=window_seqlen_q,
-            sinks=sinks,
-            num_decode_requests=num_decode_requests,
-        )
 
 
 class TestSDPAForward:
@@ -1683,7 +1654,6 @@ class TestBidirectionalDispatch:
         layer_idx: int,
         *,
         path: str | None = None,
-        supports: bool = True,
         repeat: int = 1,
         dtype: mx.Dtype = mx.float16,
         ops: object | None = None,
@@ -1708,7 +1678,7 @@ class TestBidirectionalDispatch:
         keys = mx.ones((_BATCH, _N_KV_HEADS, 3, _HEAD_DIM))
         values = mx.ones((_BATCH, _N_KV_HEADS, 3, _HEAD_DIM))
         bidi = MagicMock(side_effect=lambda out, *a, **k: out)
-        spy = ops or _PagedRoutingOpsSpy(supports_mm_prefix=supports)
+        spy = ops or _PagedRoutingOpsSpy()
         env = {k: v for k, v in os.environ.items() if k != "VLLM_METAL_MM_PREFIX_PATH"}
         if path is not None:
             env["VLLM_METAL_MM_PREFIX_PATH"] = path
@@ -1789,31 +1759,9 @@ class TestBidirectionalDispatch:
         assert spy.calls[-1].mm_prefix_ranges is None
         assert ctx.mm_prefix_rows_built is False
 
-    def test_unsupported_ops_fall_back_to_recompute(self) -> None:
-        bidi, spy, _ = self._run(
-            frozenset({"sliding"}), [None, [(0, 2)]], 1, supports=False
-        )
-        assert bidi.call_count == 1
-        assert spy.calls[-1].mm_prefix_ranges is None
-
-    @pytest.mark.parametrize("disable_env", [None, "0", "1"])
-    def test_ops_predating_mm_prefix_serve_the_recompute(
-        self, monkeypatch, disable_env
-    ) -> None:
-        # No probe and no keyword: the image rows still reach the recompute.
-        if disable_env is None:
-            monkeypatch.delenv("VLLM_METAL_DISABLE_GQA_DECODE", raising=False)
-        else:
-            monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", disable_env)
-        bidi, spy, _ = self._run(
-            frozenset({"sliding"}), [None, [(0, 2)]], 1, ops=_PreMmPrefixOps()
-        )
-        assert bidi.call_count == 1
-        assert spy.calls[-1].gqa_disabled is False
-
     def test_unknown_gqa_native_cannot_silently_ignore_disable(self, monkeypatch):
         monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", "1")
-        ops = _PreMmPrefixOps()
+        ops = _PagedRoutingOpsSpy()
         # A GQA build without disable support must fail, not drop the switch.
         monkeypatch.setattr(
             ops,

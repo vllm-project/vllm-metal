@@ -231,10 +231,6 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("enabled"),
         "Runtime kill-switch for the NAX prefill kernel (tests / A-B runs).");
 
-  m.def("supports_mm_prefix", []() { return true; },
-        "True when paged_attention_primitive accepts mm_prefix_ranges "
-        "(Gemma 4 vision image-block attention in the tiled prefill kernel).");
-
   m.def("tq_encode", &tq_encode_primitive_fn,
         nb::arg("key"), nb::arg("value"),
         nb::arg("key_cache"), nb::arg("value_cache"),
