@@ -31,13 +31,23 @@ from vllm_metal.attention.impls.sdpa_wrapper import (
 from vllm_metal.attention.patching import DEFAULT_ATTN_ATTR_NAMES, walk_and_wrap
 from vllm_metal.attention.runtime.base import PagedAttentionRuntimeBase
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
-from vllm_metal.attention.state import AlignStateManager
+from vllm_metal.attention.state import (
+    AlignStateManager,
+    StateCoordinator,
+    StateFamilyUnit,
+    get_state_coordinator,
+)
 
 logger = init_logger(__name__)
 
 
 class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
     """Execute attention and state layers through their registered wrappers."""
+
+    # Class-level defaults keep ``__new__``-built test doubles working.
+    _state: StateCoordinator | None = None
+    _state_cache: PagedStateCache | None = None
+    _state_manager: AlignStateManager | None = None
 
     def __init__(
         self,
@@ -50,15 +60,21 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         self._hybrid_plan = hybrid_plan
         self._dtype = dtype
         state_family = self._hybrid_plan.family
-        if mamba_cache_mode not in state_family.supported_cache_modes:
+        supported_modes = tuple(
+            mode
+            for mode in ("none", "align")
+            if self._hybrid_plan.supports_cache_mode(mode)
+        )
+        if mamba_cache_mode not in supported_modes:
             raise NotImplementedError(
                 f"hybrid paged attention does not support mamba_cache_mode="
                 f"{mamba_cache_mode!r} for the {state_family.label!r} state "
-                f"family (supported: {state_family.supported_cache_modes})"
+                f"family (supported: {supported_modes})"
             )
         self._cache = None
-        self._state_cache: PagedStateCache | None = None
-        self._state_manager: AlignStateManager | None = None
+        self._state = None
+        self._state_cache = None
+        self._state_manager = None
         self._scheduler_group_indices: tuple[int, ...] = ()
         self._group_block_sizes: tuple[int, ...] = ()
         self._storage: KVCacheStorage | None = None
@@ -78,8 +94,9 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             f"layers.{i}.self_attn" for i in layer_plan.attention_indices
         ]
         state_names = [
-            f"layers.{i}.{self._hybrid_plan.family.layer_name}"
-            for i in layer_plan.state_indices
+            f"layers.{i}.{family_plan.family.layer_name}"
+            for family_plan in self._hybrid_plan.state_families
+            for i in family_plan.layers
         ]
         attention_specs = [self.storage.specs[name] for name in attention_names]
         mla_layers = [isinstance(spec, MLAAttentionSpec) for spec in attention_specs]
@@ -109,24 +126,43 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             for i, group in enumerate(config.kv_cache_groups)
             if any(name in state_names for name in group.layer_names)
         )
-        group_ordinals = [
-            next(
-                ordinal
-                for ordinal, group_id in enumerate(self._state_group_indices)
-                if name in config.kv_cache_groups[group_id].layer_names
+        units: list[StateFamilyUnit] = []
+        for family_plan in self._hybrid_plan.state_families:
+            family_names = [
+                f"layers.{i}.{family_plan.family.layer_name}"
+                for i in family_plan.layers
+            ]
+            group_ordinals = [
+                next(
+                    ordinal
+                    for ordinal, group_id in enumerate(self._state_group_indices)
+                    if name in config.kv_cache_groups[group_id].layer_names
+                )
+                for name in family_names
+            ]
+            cache = PagedStateCache(
+                self.storage.state_views(family_names), group_ordinals
             )
-            for name in state_names
-        ]
-        self._state_cache = PagedStateCache(
-            self.storage.state_views(state_names), group_ordinals
-        )
-        state_spec = self.storage.specs[state_names[0]]
-        assert isinstance(state_spec, MambaSpec)
-        self._state_manager = AlignStateManager(
-            self._state_cache,
-            state_spec.block_size,
-            mamba_cache_mode=state_spec.mamba_cache_mode,
-        )
+            state_spec = self.storage.specs[family_names[0]]
+            assert isinstance(state_spec, MambaSpec)
+            manager = AlignStateManager(
+                cache,
+                state_spec.block_size,
+                mamba_cache_mode=state_spec.mamba_cache_mode,
+            )
+            units.append(
+                StateFamilyUnit(
+                    plan=family_plan,
+                    cache=cache,
+                    manager=manager,
+                    block_size=state_spec.block_size,
+                )
+            )
+        if units:
+            self._state = get_state_coordinator(tuple(units))
+        if len(units) == 1:
+            self._state_cache = units[0].cache
+            self._state_manager = units[0].manager
         logger.info(
             "Hybrid shared cache: %d blocks, %.2f GiB backing for KV and state",
             config.num_blocks,
@@ -177,24 +213,29 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
 
     def patch_model(self, model: nn.Module) -> int:
         attention_cache = self._require_initialized("patch_model")
-        state_cache = self.state_cache
+        state = self._require_state()
         layer_plan = self._hybrid_plan.layers
-        state_family = self._hybrid_plan.family
 
         def wrap_layer(layer_idx: int, attn: Any) -> Any:
             if layer_plan.is_state_layer(layer_idx):
-                cache_idx = layer_plan.state_cache_index(layer_idx)
-                if isinstance(attn, state_family.wrapper_cls):
+                family_plan = self._hybrid_plan.family_for_layer(layer_idx)
+                if family_plan is None:
+                    raise RuntimeError(
+                        f"Hybrid patch_model: layer {layer_idx} is a state layer "
+                        "but the plan assigns it to no family."
+                    )
+                family = family_plan.family
+                cache_idx = family_plan.local_index(layer_idx)
+                state_cache = state.unit_for_layer(layer_idx).cache
+                if isinstance(attn, family.wrapper_cls):
                     attn.rebind_state_cache(state_cache, cache_idx=cache_idx)
                     return attn
-                if state_family.is_state_module(attn):
-                    return state_family.wrapper_cls(
-                        attn, layer_idx, cache_idx, state_cache
-                    )
+                if family.is_state_module(attn):
+                    return family.wrapper_cls(attn, layer_idx, cache_idx, state_cache)
                 raise RuntimeError(
                     f"Hybrid patch_model: layer {layer_idx} is a state layer in "
                     f"the hybrid plan but {type(attn).__name__} is not a "
-                    f"{state_family.label!r} state module."
+                    f"{family.label!r} state module."
                 )
             cache_idx = layer_plan.attention_cache_index(layer_idx)
             if isinstance(attention_cache, MLAPagedLatentCache):
@@ -229,25 +270,40 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             )
 
         # Stateless layers keep their module; only plan-owned layers are probed.
+        state_attr_names = tuple(
+            dict.fromkeys(
+                family_plan.family.layer_name
+                for family_plan in self._hybrid_plan.state_families
+            )
+        )
         return walk_and_wrap(
             model,
             wrap_layer,
             only_layers=[*layer_plan.attention_indices, *layer_plan.state_indices],
-            attr_names=(*DEFAULT_ATTN_ATTR_NAMES, self._hybrid_plan.family.layer_name),
+            attr_names=(*DEFAULT_ATTN_ATTR_NAMES, *state_attr_names),
         )
 
     @property
     def kv_cache(self) -> MetalPagedKVCache | MLAPagedLatentCache:
         return self._require_initialized("kv_cache")
 
+    def _require_state(self) -> StateCoordinator:
+        if self._state is None:
+            raise RuntimeError("state coordinator accessed before initialize()")
+        return self._state
+
     @property
     def state_cache(self) -> PagedStateCache:
+        if self._state is not None:
+            return self._state.state_cache
         if self._state_cache is None:
             raise RuntimeError("state_cache accessed before initialize()")
         return self._state_cache
 
     @property
     def state_manager(self) -> AlignStateManager:
+        if self._state is not None:
+            return self._state.state_manager
         if self._state_manager is None:
             raise RuntimeError("state_manager accessed before initialize()")
         return self._state_manager
@@ -258,15 +314,17 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
     @property
     def state_checkpoint_stride(self) -> int | None:
         """Stride of align-mode state checkpoints; None for per-request states."""
+        if self._state is not None:
+            return self._state.checkpoint_stride
         return self.state_manager.checkpoint_stride
 
     def zero_blocks(self, block_ids: Sequence[int]) -> None:
-        self.state_cache.apply_pending_states(block_ids)
+        self._require_state().apply_pending_states(block_ids)
         self.storage.zero_blocks(block_ids)
 
     def copy_blocks(self, block_copies: Sequence[tuple[int, int]]) -> None:
         """Apply scheduler CoW copies to attention KV and align-mode state."""
-        self.state_cache.apply_pending_states(
+        self._require_state().apply_pending_states(
             [slot for pair in block_copies for slot in pair]
         )
         self.storage.copy_blocks(block_copies)
@@ -279,7 +337,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         state_block_ids: list[list[list[int]]] | None = None,
         step_positions: list[tuple[int, int]] | None = None,
     ) -> None:
-        self.state_manager.populate_step_context(
+        self._require_state().populate_step_context(
             req_ids=req_ids,
             ctx=ctx,
             state_block_ids=state_block_ids,
@@ -289,16 +347,16 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
     def extend_forward_eval_outputs(self, outputs: list[mx.array]) -> None:
         self.storage.depend(outputs)
         outputs.extend(self.storage.buffers)
-        self.state_manager.extend_forward_eval_outputs(outputs)
+        self._require_state().extend_forward_eval_outputs(outputs)
 
     def release_requests(self, req_ids: set[str]) -> None:
-        self.state_manager.release_requests(req_ids)
+        self._require_state().release_requests(req_ids)
 
     def materialize_pending_state(self) -> None:
-        self.state_manager.materialize_pending_state()
+        self._require_state().materialize_pending_state()
 
     def release_kv_memory(self) -> None:
-        self.state_manager.discard_pending_state()
+        self._require_state().discard_pending_state()
         self.storage.release()
 
     def restore_kv_memory(self) -> None:
