@@ -526,6 +526,14 @@ constant int v_bits [[function_constant(70)]];  // V quantization bit width (def
 // 80/81/90 in turboquant.metal, 110 below).
 constant bool use_mm_prefix [[function_constant(120)]];
 constant bool use_compact_scratch [[function_constant(130)]];
+// Optional defaults preserve the shared shader ABI for other launchers.
+constant int relative_bias_extent_fc [[function_constant(140)]];
+constant int relative_bias_extent = is_function_constant_defined(relative_bias_extent_fc)
+    ? relative_bias_extent_fc : 0;
+constant bool use_relative_bias = relative_bias_extent > 0;
+constant bool query_sinks_fc [[function_constant(141)]];
+constant bool use_query_sinks = is_function_constant_defined(query_sinks_fc)
+    ? query_sinks_fc : false;
 // Reduce only: set by the GQA launcher for visible windows and runtime
 // partition sizes. Other launchers leave these unset and keep whole-context
 // PARTITION_SIZE splits.
@@ -1661,7 +1669,7 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
     device uint32_t *context_lens [[buffer(4)]],
     const constant int &max_num_partitions [[buffer(5)]],
     const device float *sinks
-    [[buffer(6), function_constant(use_sinks)]], // [num_heads]
+    [[buffer(6), function_constant(use_sinks)]], // [num_heads] or [num_q_tokens, num_heads]
     device const int32_t *cu_seqlens_q [[buffer(7)]],  // [num_seqs + 1]
     const constant int &num_seqs [[buffer(8)]],
     const device int64_t *partition_offsets
@@ -1796,7 +1804,10 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   // Include the sink in the global max before rescaling. max_logits are
   // stored in log2 space by paged_attention; lift the raw sink to match.
   if (use_sinks) {
-    max_logit = max(max_logit, sinks[head_idx] * M_LOG2E_F);
+    max_logit = max(
+        max_logit,
+        sinks[(use_query_sinks ? int64_t(q_token_idx) * num_heads : 0) + head_idx] *
+            M_LOG2E_F);
   }
 
   // Load rescaled exp sums to shared memory.
@@ -1817,7 +1828,10 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
 
   // Include the sink in the global exp sum (sinks lifted to log2 space).
   if (use_sinks) {
-    global_exp_sum += exp2(sinks[head_idx] * M_LOG2E_F - max_logit);
+    global_exp_sum += exp2(
+        sinks[(use_query_sinks ? int64_t(q_token_idx) * num_heads : 0) + head_idx] *
+            M_LOG2E_F -
+        max_logit);
   }
 
   const float inv_global_exp_sum =
@@ -1947,6 +1961,10 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     const constant int &sliding_window [[buffer(19)]],  // -1 = disabled
     const constant int &partition_size
     [[buffer(20), function_constant(use_partitioning)]],
+    const device float *sinks
+    [[buffer(21), function_constant(use_sinks)]],
+    device const T *relative_bias
+    [[buffer(30), function_constant(use_relative_bias)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint3 tg_per_grid [[threadgroups_per_grid]],
     uint3 tptg [[threads_per_threadgroup]],
@@ -2002,6 +2020,11 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
 
   device const uint32_t *bt =
       block_tables + seq_idx * max_num_blocks_per_seq;
+  device const T *rb_head = use_relative_bias
+      ? relative_bias +
+            (static_cast<int64_t>(seq_idx) * num_heads + head_idx) *
+                relative_bias_extent
+      : nullptr;
 
   // Online softmax in log2 space (v2_reduce contract): folding log2(e) into
   // the scale turns every exp into a 1-instruction exp2 on Apple GPUs.
@@ -2049,10 +2072,21 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
         d2 += qv[i] * float(k2[i]);
         d3 += qv[i] * float(k3[i]);
       }
-      const float s0 = simd_sum(d0) * log2e_scale;
-      const float s1 = simd_sum(d1) * log2e_scale;
-      const float s2 = simd_sum(d2) * log2e_scale;
-      const float s3 = simd_sum(d3) * log2e_scale;
+      float s0 = simd_sum(d0) * log2e_scale;
+      float s1 = simd_sum(d1) * log2e_scale;
+      float s2 = simd_sum(d2) * log2e_scale;
+      float s3 = simd_sum(d3) * log2e_scale;
+      if (use_relative_bias) {
+        const int dist0 = context_len - 1 - t;
+        if (dist0 < relative_bias_extent)
+          s0 += float(rb_head[dist0]) * M_LOG2E_F;
+        if (dist0 - 1 < relative_bias_extent)
+          s1 += float(rb_head[dist0 - 1]) * M_LOG2E_F;
+        if (dist0 - 2 < relative_bias_extent)
+          s2 += float(rb_head[dist0 - 2]) * M_LOG2E_F;
+        if (dist0 - 3 < relative_bias_extent)
+          s3 += float(rb_head[dist0 - 3]) * M_LOG2E_F;
+      }
       // Joint max is the same online-softmax identity as four serial
       // updates. exp2(-FLT_MAX - s) == 0 under -fno-fast-math, so the
       // first-iteration rescale needs no guard.
@@ -2082,7 +2116,12 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
       for (int i = 0; i < SLICE; i++) {
         dot += qv[i] * float(krow[i]);
       }
-      const float s = simd_sum(dot) * log2e_scale;
+      float s = simd_sum(dot) * log2e_scale;
+      if (use_relative_bias) {
+        const int dist = context_len - 1 - t;
+        if (dist < relative_bias_extent)
+          s += float(rb_head[dist]) * M_LOG2E_F;
+      }
       const float m_new = max(m, s);
       const float alpha = exp2(m - m_new);
       const float p = exp2(s - m_new);
@@ -2096,8 +2135,22 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     }
   }
 
-  const float inv_l = 1.f / (l + kPagedAttentionSoftmaxEpsilon);
   if (!use_partitioning) {
+    if (use_sinks) {
+      const int64_t sink_idx =
+          (use_query_sinks ? static_cast<int64_t>(seq_idx) * num_heads : 0) +
+          head_idx;
+      const float sink_val = sinks[sink_idx] * M_LOG2E_F;
+      const float m_new = max(m, sink_val);
+      const float alpha = (m == -FLT_MAX) ? 0.f : exp2(m - m_new);
+#pragma unroll
+      for (int i = 0; i < SLICE; i++) {
+        acc[i] *= alpha;
+      }
+      l = l * alpha + exp2(sink_val - m_new);
+      m = m_new;
+    }
+    const float inv_l = 1.f / (l + kPagedAttentionSoftmaxEpsilon);
     device T *out_ptr =
         out + (static_cast<int64_t>(seq_idx) * num_heads + head_idx) * HEAD_SIZE +
         lane * SLICE;
@@ -2107,6 +2160,8 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     }
     return;
   }
+
+  const float inv_l = 1.f / (l + kPagedAttentionSoftmaxEpsilon);
 
   const int64_t pidx = (use_compact_scratch
       ? paged_attention_compact_offset(seq_idx, head_idx, num_heads, partition_offsets)
@@ -2614,16 +2669,25 @@ instantiate_paged_attention_tq_v2(half, char, uchar, 32);
       const constant int &sliding_window [[buffer(19)]],                     \
       const constant int &partition_size                                     \
       [[buffer(20), function_constant(use_partitioning)]],                   \
+      const device float *sinks                                              \
+      [[buffer(21), function_constant(use_sinks)]],                          \
+      device const type *relative_bias                                       \
+      [[buffer(30), function_constant(use_relative_bias)]],                  \
       uint3 tg_pos [[threadgroup_position_in_grid]],                         \
       uint3 tg_per_grid [[threadgroups_per_grid]],                           \
       uint3 tptg [[threads_per_threadgroup]],                                \
       uint sg [[simdgroup_index_in_threadgroup]],                            \
       uint lane [[thread_index_in_simdgroup]]);
 
+#define instantiate_gqa_decode_blocks(type, head_size)                       \
+  instantiate_gqa_decode_inner(type, head_size, 8);                          \
+  instantiate_gqa_decode_inner(type, head_size, 16);                         \
+  instantiate_gqa_decode_inner(type, head_size, 32);
+
 #define instantiate_gqa_decode(type)                                         \
-  instantiate_gqa_decode_inner(type, 128, 16);                               \
-  instantiate_gqa_decode_inner(type, 256, 16);                               \
-  instantiate_gqa_decode_inner(type, 256, 32);
+  instantiate_gqa_decode_blocks(type, 64);                                   \
+  instantiate_gqa_decode_blocks(type, 128);                                  \
+  instantiate_gqa_decode_blocks(type, 256);
 
 instantiate_gqa_decode(bfloat16_t);
 instantiate_gqa_decode(half);

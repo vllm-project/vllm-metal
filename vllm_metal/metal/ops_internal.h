@@ -42,7 +42,6 @@ enum class PagedFallbackReason {
   Disabled,
   UnmarkedDecodeRows,
   UnsupportedDtype,
-  AttentionSinks,
   LogitSoftcap,
   ZeroSlidingWindow,
   TurboQuantSlidingWindow,
@@ -157,6 +156,8 @@ static GqaDecodeLengthPlan gqa_decode_length_plan(const Lengths& context_lens) {
 
 bool gqa_decode_geometry_supported(int num_heads, int num_kv_heads,
                                    int head_size, int block_size);
+bool gqa_decode_kernel_supported(int num_heads, int num_kv_heads,
+                                 int head_size, int block_size);
 std::string gqa_decode_kernel_name(
     const std::string& dtype, int head_size, int block_size);
 std::string gqa_decode_tq_kernel_name(
@@ -190,7 +191,8 @@ array paged_attention_primitive_fn(
     bool force_gqa = false,
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
     int nax_split_hint = -1, int nax_prefill_split_hint = -1,
-    int forced_gqa_partition_size = 0);
+    int forced_gqa_partition_size = 0,
+    const array* relative_bias = nullptr);
 std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
     const array& key, const array& value,
     const array& key_cache, const array& value_cache,
