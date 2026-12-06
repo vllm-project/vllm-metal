@@ -78,9 +78,9 @@ constexpr std::array<GqaDecodeGeometry, 11> kGqaDecodeGeometries = {{
     {32, 16, 128, 16},
 }};
 
-// One size: a query head walks its partition serially, so partitions are the
-// producer's only parallelism over context length, and 256 fills the GPU
-// sooner than the 512-token split-KV partition.
+// A query head walks its partition serially, so partitions are the producer's
+// only parallelism over context length: 128 tokens below the work budget, 256
+// at it. A span that fits in one partition runs in a single pass.
 constexpr int kGqaMinPartitionSize = 128;
 constexpr int kGqaPartitionSize = 256;
 constexpr int64_t kGqaSimdGroupsPerCore = 33;
