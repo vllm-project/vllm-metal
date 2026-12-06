@@ -526,11 +526,15 @@ constant int v_bits [[function_constant(70)]];  // V quantization bit width (def
 // 80/81/90 in turboquant.metal, 110 below).
 constant bool use_mm_prefix [[function_constant(120)]];
 constant bool use_compact_scratch [[function_constant(130)]];
-// Reduce only: set by the windowed GQA launcher, which also binds the window.
-// Other launchers leave it unset and keep partitions over the whole context.
+// Reduce only: set by the GQA launcher for visible windows and runtime
+// partition sizes. Other launchers leave these unset and keep whole-context
+// PARTITION_SIZE splits.
 constant bool use_visible_window_fc [[function_constant(150)]];
 constant bool use_visible_window = is_function_constant_defined(use_visible_window_fc)
     ? use_visible_window_fc : false;
+constant bool use_runtime_partition_fc [[function_constant(151)]];
+constant bool use_runtime_partition = is_function_constant_defined(use_runtime_partition_fc)
+    ? use_runtime_partition_fc : false;
 // Window mode: 0 = per-token (grid.y is a query token; today's decode path).
 // > 0 = the number of PA_WINDOW_ROWS-row sub-windows per segment: grid.y is
 // a (segment, sub-window) pair and the threadgroup owns up to
@@ -1665,6 +1669,8 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
     // Partitions tile only the last visible_window tokens (windowed GQA).
     const constant int &visible_window
     [[buffer(10), function_constant(use_visible_window)]],
+    const constant int &runtime_partition_size
+    [[buffer(11), function_constant(use_runtime_partition)]],
     threadgroup char *shared_mem [[threadgroup(0)]],
     uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
     uint3 threadgroups_per_grid [[threadgroups_per_grid]],
@@ -1684,7 +1690,9 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   const int effective_context_len = (int)context_len - q_len + q_pos_in_seq + 1;
   const int partitioned_len = use_visible_window
       ? MIN(effective_context_len, visible_window) : effective_context_len;
-  const int num_partitions = DIVIDE_ROUND_UP(partitioned_len, PARTITION_SIZE);
+  const int psize =
+      use_runtime_partition ? runtime_partition_size : PARTITION_SIZE;
+  const int num_partitions = DIVIDE_ROUND_UP(partitioned_len, psize);
   const int64_t out_offset = paged_attention_reduce_offset(
       q_token_idx, head_idx, num_heads, 1, HEAD_SIZE);
   const int64_t stats_offset = use_compact_scratch
@@ -1920,10 +1928,11 @@ inline uint32_t gqa_broadcast_page_id(device const uint32_t *bt, int page,
 // [context_len - sliding_window, context_len), so keys left of the window are
 // never read; the first partition may start inside a page. The reduce is
 // passed the same window, so it counts the same partitions.
-template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
+template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
 [[kernel]] void paged_attention_gqa_decode(
-    device float *exp_sums [[buffer(0)]], device float *max_logits [[buffer(1)]],
-    device T *tmp_out [[buffer(2)]], device const T *q [[buffer(3)]],
+    device float *exp_sums [[buffer(0), function_constant(use_partitioning)]],
+    device float *max_logits [[buffer(1), function_constant(use_partitioning)]],
+    device T *out [[buffer(2)]], device const T *q [[buffer(3)]],
     device const T *k_cache [[buffer(4)]], device const T *v_cache [[buffer(5)]],
     const constant int &num_kv_heads [[buffer(8)]],
     const constant float &scale [[buffer(9)]],
@@ -1936,14 +1945,14 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
     const device int64_t *partition_offsets
     [[buffer(18), function_constant(use_compact_scratch)]],
     const constant int &sliding_window [[buffer(19)]],  // -1 = disabled
+    const constant int &partition_size
+    [[buffer(20), function_constant(use_partitioning)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint3 tg_per_grid [[threadgroups_per_grid]],
     uint3 tptg [[threads_per_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   static_assert(HEAD_SIZE % 32 == 0, "one lane-strided slice per lane");
-  static_assert(PARTITION_SIZE % BLOCK_SIZE == 0,
-                "unwindowed partitions start on a page boundary");
   constexpr int SLICE = HEAD_SIZE / 32;  // elements per lane
   const int partition_idx = tg_pos.x;
   const int kv_head_idx = tg_pos.y;
@@ -1951,14 +1960,29 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
   const int context_len = static_cast<int>(context_lens[seq_idx]);
   const int window_start =
       sliding_window > 0 ? max(context_len - sliding_window, 0) : 0;
-  const int t0 = window_start + partition_idx * PARTITION_SIZE;
+  const int t0 = use_partitioning
+      ? window_start + partition_idx * partition_size
+      : window_start;
   if (t0 >= context_len) {
+    if (!use_partitioning) {
+      const int group = tptg.x / 32;
+      const int head_idx = kv_head_idx * group + static_cast<int>(sg);
+      const int num_heads = num_kv_heads * group;
+      device T *out_ptr =
+          out + (static_cast<int64_t>(seq_idx) * num_heads + head_idx) * HEAD_SIZE +
+          lane * SLICE;
+#pragma unroll
+      for (int i = 0; i < SLICE; i++) {
+        out_ptr[i] = T(0.f);
+      }
+    }
     // The reduce reads only the partitions that cover the visible span, so
     // stats for later partitions are never consumed (same early-out as the
     // partitioned per-token kernel).
     return;
   }
-  const int t_end = min(t0 + PARTITION_SIZE, context_len);
+  const int t_end =
+      use_partitioning ? min(t0 + partition_size, context_len) : context_len;
 
   const int group = tptg.x / 32;  // query heads per kv head (GQA group)
   const int head_idx = kv_head_idx * group + static_cast<int>(sg);
@@ -2072,6 +2096,18 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
     }
   }
 
+  const float inv_l = 1.f / (l + kPagedAttentionSoftmaxEpsilon);
+  if (!use_partitioning) {
+    device T *out_ptr =
+        out + (static_cast<int64_t>(seq_idx) * num_heads + head_idx) * HEAD_SIZE +
+        lane * SLICE;
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+      out_ptr[i] = T(acc[i] * inv_l);
+    }
+    return;
+  }
+
   const int64_t pidx = (use_compact_scratch
       ? paged_attention_compact_offset(seq_idx, head_idx, num_heads, partition_offsets)
       : (static_cast<int64_t>(seq_idx) * num_heads + head_idx) *
@@ -2080,8 +2116,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
     max_logits[pidx] = m;
     exp_sums[pidx] = l;
   }
-  device T *out_ptr = tmp_out + pidx * HEAD_SIZE + lane * SLICE;
-  const float inv_l = 1.f / (l + kPagedAttentionSoftmaxEpsilon);
+  device T *out_ptr = out + pidx * HEAD_SIZE + lane * SLICE;
 #pragma unroll
   for (int i = 0; i < SLICE; i++) {
     out_ptr[i] = T(acc[i] * inv_l);
@@ -2167,8 +2202,7 @@ inline void gqa_tq_load_v(thread float *v, const device uchar *v_row, int d0,
 // to tmp_out is rotated and the TurboQuant reduce (use_turboquant = true)
 // applies the single inverse FWHT after merging partitions, as it does for
 // the split-KV TurboQuant path. k_bits / v_bits are function constants 60/70.
-template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
-          int PARTITION_SIZE>
+template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE>
 [[kernel]] void paged_attention_gqa_decode_tq(
     device float *exp_sums [[buffer(0)]], device float *max_logits [[buffer(1)]],
     device T *tmp_out [[buffer(2)]], device const T *q [[buffer(3)]],
@@ -2184,6 +2218,7 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
     const constant int &kv_head_stride [[buffer(17)]],
     const device int64_t *partition_offsets
     [[buffer(18), function_constant(use_compact_scratch)]],
+    const constant int &partition_size [[buffer(20)]],
     const device half *key_scale_cache [[buffer(22)]],
     const device half *value_scale_cache [[buffer(23)]],
     const constant int &v_block_stride [[buffer(24)]],
@@ -2198,8 +2233,6 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   static_assert(HEAD_SIZE % 32 == 0, "one lane-strided slice per lane");
-  static_assert(PARTITION_SIZE % BLOCK_SIZE == 0,
-                "partition start is page-aligned");
   constexpr int SLICE = HEAD_SIZE / 32;  // elements per lane
   constexpr int SCALE_GROUP_SIZE = 32;
   static_assert(SCALE_GROUP_SIZE % SLICE == 0,
@@ -2208,11 +2241,11 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
   const int kv_head_idx = tg_pos.y;
   const int seq_idx = tg_pos.z;
   const int context_len = static_cast<int>(context_lens[seq_idx]);
-  const int t0 = partition_idx * PARTITION_SIZE;
+  const int t0 = partition_idx * partition_size;
   if (t0 >= context_len) {
     return;
   }
-  const int t_end = min(t0 + PARTITION_SIZE, context_len);
+  const int t_end = min(t0 + partition_size, context_len);
 
   const int group = tptg.x / 32;
   const int head_idx = kv_head_idx * group + static_cast<int>(sg);
@@ -2423,6 +2456,8 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
       [[buffer(9), function_constant(use_compact_scratch)]],                   \
       const constant int &visible_window                                       \
       [[buffer(10), function_constant(use_visible_window)]],                   \
+      const constant int &runtime_partition_size                               \
+      [[buffer(11), function_constant(use_runtime_partition)]],                \
       threadgroup char *shared_mem [[threadgroup(0)]],                         \
       uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],     \
       uint3 threadgroups_per_grid [[threadgroups_per_grid]],                   \
@@ -2552,15 +2587,17 @@ instantiate_paged_attention_tq_v2(half, char, uchar, 32);
 
 // Compile only the dispatch domain: head128/256 with block16, plus the
 // head256 block32 view used by the 16q/2kv hybrid geometry, in FP16/BF16.
-#define instantiate_gqa_decode_inner(type, head_size, block_size,            \
-                                     partition_size)                         \
+// Partition sizing and 1-pass vs 2-pass output are runtime/function-constant
+// parameters, so one compiled kernel serves every partition width.
+#define instantiate_gqa_decode_inner(type, head_size, block_size)            \
   template [[host_name("paged_attention_gqa_decode_" #type "_hs" #head_size  \
-                       "_bs" #block_size "_ps" #partition_size)]]            \
-  [[kernel]] void paged_attention_gqa_decode<type, head_size, block_size,    \
-                                             partition_size>(                \
-      device float *exp_sums [[buffer(0)]],                                  \
-      device float *max_logits [[buffer(1)]], device type *tmp_out           \
-      [[buffer(2)]],                                                         \
+                       "_bs" #block_size)]]                                  \
+  [[kernel]] void paged_attention_gqa_decode<type, head_size, block_size>(   \
+      device float *exp_sums                                                 \
+      [[buffer(0), function_constant(use_partitioning)]],                    \
+      device float *max_logits                                               \
+      [[buffer(1), function_constant(use_partitioning)]],                    \
+      device type *out [[buffer(2)]],                                        \
       device const type *q [[buffer(3)]],                                    \
       device const type *k_cache [[buffer(4)]],                              \
       device const type *v_cache [[buffer(5)]],                              \
@@ -2572,35 +2609,35 @@ instantiate_paged_attention_tq_v2(half, char, uchar, 32);
       const constant int &q_stride [[buffer(15)]],                           \
       const constant int &kv_block_stride [[buffer(16)]],                    \
       const constant int &kv_head_stride [[buffer(17)]],                     \
-      const device int64_t *partition_offsets                               \
-      [[buffer(18), function_constant(use_compact_scratch)]],                 \
+      const device int64_t *partition_offsets                                \
+      [[buffer(18), function_constant(use_compact_scratch)]],                \
       const constant int &sliding_window [[buffer(19)]],                     \
+      const constant int &partition_size                                     \
+      [[buffer(20), function_constant(use_partitioning)]],                   \
       uint3 tg_pos [[threadgroup_position_in_grid]],                         \
       uint3 tg_per_grid [[threadgroups_per_grid]],                           \
       uint3 tptg [[threads_per_threadgroup]],                                \
       uint sg [[simdgroup_index_in_threadgroup]],                            \
       uint lane [[thread_index_in_simdgroup]]);
 
-#define instantiate_gqa_decode(type, partition_size)                         \
-  instantiate_gqa_decode_inner(type, 128, 16, partition_size);               \
-  instantiate_gqa_decode_inner(type, 256, 16, partition_size);               \
-  instantiate_gqa_decode_inner(type, 256, 32, partition_size);
+#define instantiate_gqa_decode(type)                                         \
+  instantiate_gqa_decode_inner(type, 128, 16);                               \
+  instantiate_gqa_decode_inner(type, 256, 16);                               \
+  instantiate_gqa_decode_inner(type, 256, 32);
 
-// One GQA partition size with matching reducers (kGqaPartitionSize).
-// Established per-token and split-KV kernels remain at their original size.
-instantiate_gqa_decode(bfloat16_t, 256);
-instantiate_gqa_decode(half, 256);
+instantiate_gqa_decode(bfloat16_t);
+instantiate_gqa_decode(half);
 
 // TurboQuant producers for the same geometry domain. K is signed int8 (q8_0,
 // int8) or unsigned/packed uint8 (uint8 and sub-8-bit types); V is packed
 // uint8. Bit widths are function constants, so one pipeline serves each type.
 #define instantiate_gqa_decode_tq_inner(type, k_cache_type, head_size,         \
-                                        block_size, partition_size)            \
+                                        block_size)                            \
   template [[host_name("paged_attention_gqa_decode_tq_" #type                  \
                        "_cache_" #k_cache_type "_hs" #head_size                \
-                       "_bs" #block_size "_ps" #partition_size)]]              \
+                       "_bs" #block_size)]]                                    \
   [[kernel]] void paged_attention_gqa_decode_tq<type, k_cache_type, head_size, \
-                                                block_size, partition_size>(   \
+                                                block_size>(                   \
       device float *exp_sums [[buffer(0)]],                                    \
       device float *max_logits [[buffer(1)]], device type *tmp_out             \
       [[buffer(2)]],                                                           \
@@ -2615,8 +2652,9 @@ instantiate_gqa_decode(half, 256);
       const constant int &q_stride [[buffer(15)]],                             \
       const constant int &kv_block_stride [[buffer(16)]],                      \
       const constant int &kv_head_stride [[buffer(17)]],                       \
-      const device int64_t *partition_offsets                                 \
-      [[buffer(18), function_constant(use_compact_scratch)]],                   \
+      const device int64_t *partition_offsets                                  \
+      [[buffer(18), function_constant(use_compact_scratch)]],                  \
+      const constant int &partition_size [[buffer(20)]],                       \
       const device half *key_scale_cache [[buffer(22)]],                       \
       const device half *value_scale_cache [[buffer(23)]],                     \
       const constant int &v_block_stride [[buffer(24)]],                       \
@@ -2631,23 +2669,14 @@ instantiate_gqa_decode(half, 256);
       uint sg [[simdgroup_index_in_threadgroup]],                              \
       uint lane [[thread_index_in_simdgroup]]);
 
-#define instantiate_gqa_decode_tq_cache(type, k_cache_type, partition_size)    \
-  instantiate_gqa_decode_tq_inner(type, k_cache_type, 128, 16, partition_size); \
-  instantiate_gqa_decode_tq_inner(type, k_cache_type, 256, 16, partition_size); \
-  instantiate_gqa_decode_tq_inner(type, k_cache_type, 256, 32, partition_size);
+#define instantiate_gqa_decode_tq_cache(type, k_cache_type)                    \
+  instantiate_gqa_decode_tq_inner(type, k_cache_type, 128, 16);                \
+  instantiate_gqa_decode_tq_inner(type, k_cache_type, 256, 16);                \
+  instantiate_gqa_decode_tq_inner(type, k_cache_type, 256, 32);
 
-#define instantiate_gqa_decode_tq(type, partition_size)                        \
-  instantiate_gqa_decode_tq_cache(type, char, partition_size);                 \
-  instantiate_gqa_decode_tq_cache(type, uchar, partition_size);
+#define instantiate_gqa_decode_tq(type)                                        \
+  instantiate_gqa_decode_tq_cache(type, char);                                 \
+  instantiate_gqa_decode_tq_cache(type, uchar);
 
-instantiate_gqa_decode_tq(bfloat16_t, 256);
-instantiate_gqa_decode_tq(half, 256);
-
-#define instantiate_gqa_small_reduce(type, partition_size)                    \
-  instantiate_paged_attention_v2_reduce_inner(type, 128, 256, 32,            \
-                                              partition_size);              \
-  instantiate_paged_attention_v2_reduce_inner(type, 256, 256, 32,            \
-                                              partition_size);
-
-instantiate_gqa_small_reduce(bfloat16_t, 256);
-instantiate_gqa_small_reduce(half, 256);
+instantiate_gqa_decode_tq(bfloat16_t);
+instantiate_gqa_decode_tq(half);
