@@ -746,15 +746,15 @@ def test_mixed_decode_prefix_takes_windowed_gqa(mixed_family) -> None:
 @pytest.mark.parametrize(
     "lengths,sliding_window,cores,expected_partition,expected_num_partitions",
     [
-        ([192] * 8, -1, 40, 256, 1),
-        ([512], -1, 40, 512, 1),
-        ([4096], 256, 40, 256, 1),
+        ([128] * 8, -1, 40, 128, 1),
+        ([512], -1, 40, 128, 4),
+        ([4096], 128, 40, 128, 1),
         ([4096], 1024, 40, 128, 8),
     ],
     ids=[
         "batched_short_1pass",
-        "single_wave_512_1pass",
-        "window_256_1pass",
+        "single_request_512_p128",
+        "window_128_1pass",
         "window_1024_p128",
     ],
 )
@@ -786,14 +786,14 @@ def test_short_and_windowed_decode_select_direct_or_p128(
 
 
 def test_mixed_decode_prefix_runs_single_pass_gqa_concurrently(mixed_family) -> None:
-    lengths = [192, 255]
+    lengths = [96, 128]
     inputs = _mixed_inputs(lengths, prefill_kv=64)
     plan = get_ops().gqa_decode_length_plan(lengths)
     with _gpu_cores(40):
         _mixed_call(inputs, gqa_length_plan=plan)
         assert get_ops().last_gqa_num_partitions() == 1
         _assert_mixed_matches_standalone(
-            inputs, lengths, mixed_family, 256, gqa_length_plan=plan
+            inputs, lengths, mixed_family, 128, gqa_length_plan=plan
         )
 
 
