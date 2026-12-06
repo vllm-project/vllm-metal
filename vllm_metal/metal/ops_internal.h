@@ -33,6 +33,26 @@ enum class PagedDispatch {
   TiledPrefill, MixedPrefillDecode, MixedNaxPrefillDecode,
   NaxGqa6Prefill, Count
 };
+// Process-wide test diagnostic naming why a non-NAX/non-Tiled batch ran
+// `paged_attention` instead of `GqaDecode`.
+enum class PagedFallbackReason {
+  None,
+  SpecVerifyWindow,
+  NonTiledPrefill,
+  Disabled,
+  UnmarkedDecodeRows,
+  UnsupportedDtype,
+  AttentionSinks,
+  LogitSoftcap,
+  ZeroSlidingWindow,
+  TurboQuantSlidingWindow,
+  UnsupportedGeometry,
+  MissingLengthPlan,
+  UnknownGpuCores,
+  BelowWorkBudget,
+  ScratchLimit,
+  ReducerThreadgroupMemory,
+};
 using hardware::detected_gpu_core_count;
 using hardware::gpu_core_count;
 // One measured dispatch table, also exposed read-only to numerical/routing
@@ -96,6 +116,7 @@ struct GqaDecodeLengthPlan {
 };
 
 extern std::atomic<PagedDispatch> g_last_dispatch;
+extern std::atomic<PagedFallbackReason> g_last_fallback_reason;
 extern std::atomic<int> g_last_gqa_partition;
 extern std::atomic<int> g_last_gqa_requests;
 extern std::atomic<bool> g_dispatch_diagnostics_enabled;
