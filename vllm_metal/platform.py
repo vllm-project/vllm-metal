@@ -624,13 +624,7 @@ class MetalPlatform(Platform):
                     f"{DSPARK_DRAFT_QUANTIZATION_KEY} requires method='dspark'"
                 )
 
-        # Apply TurboQuant config from --additional-config
-        # Example: --additional-config '{"turboquant": true, "k_quant": "q4_0"}'
-        if isinstance(add, dict) and add.get("turboquant"):
-            config.turboquant = True
-            config.k_quant = add.get("k_quant", "q8_0")
-            config.v_quant = add.get("v_quant", "q3_0")
-            config._validate_turboquant()
+        if config.apply_turboquant(add):
             logger.info(
                 f"TurboQuant enabled via --additional-config: "
                 f"k_quant={config.k_quant}, v_quant={config.v_quant}"
@@ -1095,6 +1089,15 @@ class MetalPlatform(Platform):
                 )
 
         if serves_stt_model:
+            if model_config.enable_sleep_mode:
+                raise NotImplementedError(
+                    "Sleep mode is not supported for speech-to-text models on Metal."
+                )
+            # STTModelRunner has no LoRA interface; reject before workers spawn.
+            if vllm_config.lora_config is not None:
+                raise NotImplementedError(
+                    "LoRA is not supported for speech-to-text models on Metal."
+                )
             # STT checkpoints use a dedicated STTModelRunner with no pipeline-
             # split path. Reject PP here, with the other config-time PP guards,
             # before any worker spawns.

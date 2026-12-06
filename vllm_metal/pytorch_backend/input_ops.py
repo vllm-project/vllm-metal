@@ -133,17 +133,15 @@ def post_update(
             lengths = (cu[1:] - cu[:-1])[keep]
             cu = torch.cat((cu.new_zeros(1), lengths.cumsum(0)))
     slots = mapping.long()
-    valid = slots >= 0
-    slots = slots.clamp_min(0)
     if draft_tokens is not None:
         draft_tokens_out[slots] = draft_tokens.to(draft_tokens_out.dtype)
-    active = valid & (count > 0)
+    active = count > 0
     old_total = total[slots].long()
     ids = tokens.gather(1, (count.long() - 1).clamp_min(0)[:, None]).flatten()
     # Each request occupies one output row.
     last[slots, 0] = torch.where(active, ids, last[slots, 0])
     for i in range(tokens.shape[1]):
-        write = valid & (count > i)
+        write = count > i
         # Only unused columns get a safe index; real writes must fit the row.
         write_pos = torch.where(write, old_total + i, 0)
         all_ids[slots, write_pos] = torch.where(
@@ -155,7 +153,7 @@ def post_update(
             bins[slots, tokens[:, i].clamp_min(0)] += write.to(bins.dtype)
     total[slots] = (old_total + torch.where(active, count, 0)).to(total.dtype)
     delta = -rejected if cu is None else cu[1:] - cu[:-1] - rejected
-    computed[slots] += torch.where(valid, delta, 0).to(computed.dtype)
+    computed[slots] += delta.to(computed.dtype)
 
 
 def post_update_num_computed_tokens(mapping, computed, cu):

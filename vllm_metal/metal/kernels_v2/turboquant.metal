@@ -8,8 +8,6 @@
 // Copyright contributors to the vLLM project
 // Licensed under the Apache License 2.0
 
-#pragma once
-
 // NOTE: This header is included by pagedattention.metal which already has:
 //   #include <metal_stdlib>
 //   #include <metal_simdgroup>
@@ -174,7 +172,7 @@ inline float tq_dequant_v_centroid(uchar index, float scale, const device float*
 // The primary template returns 1.f and is never called for TQ-enabled kernels
 // (runtime guard in MetalPagedKVCache enforces valid sizes), but must exist
 // to satisfy the compiler for non-TQ specializations of other head sizes.
-template<int HEAD_SIZE> inline float get_fwht_sign(uint idx) { return 1.f; }
+template<int HEAD_SIZE> inline float get_fwht_sign(uint) { return 1.f; }
 template<> inline float get_fwht_sign<64>(uint idx)  { return FWHT_SIGNS_64[idx]; }
 template<> inline float get_fwht_sign<128>(uint idx) { return FWHT_SIGNS_128[idx]; }
 template<> inline float get_fwht_sign<256>(uint idx) { return FWHT_SIGNS_256[idx]; }
@@ -557,10 +555,9 @@ template <typename T, int HEAD_SIZE>
     const int block_idx = int(slot / block_size);
     const int block_off = int(slot % block_size);
 
-    constexpr int head_dim     = HEAD_SIZE;
-    constexpr int scale_groups = HEAD_SIZE / SG_SIZE;
-    const int     k_packed     = (head_dim * tq_enc_k_bits + 7) / 8;
-    const int     v_packed     = (head_dim * tq_enc_v_bits + 7) / 8;
+    constexpr int head_dim = HEAD_SIZE;
+    const int     k_packed = (head_dim * tq_enc_k_bits + 7) / 8;
+    const int     v_packed = (head_dim * tq_enc_v_bits + 7) / 8;
 
     // -------- Source element (one per thread) --------
     const int64_t src_base =

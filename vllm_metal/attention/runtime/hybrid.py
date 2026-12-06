@@ -61,10 +61,17 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         self._state_manager: AlignStateManager | None = None
         self._scheduler_group_indices: tuple[int, ...] = ()
         self._group_block_sizes: tuple[int, ...] = ()
+        self._storage: KVCacheStorage | None = None
+
+    @property
+    def storage(self) -> KVCacheStorage:
+        if self._storage is None:
+            raise RuntimeError("Shared KV storage has not been initialized")
+        return self._storage
 
     def initialize_from_config(self, config: KVCacheConfig) -> None:
         """Use the upstream allocation for both KV and recurrent state."""
-        self.storage = KVCacheStorage(config)
+        self._storage = KVCacheStorage(config)
         layer_plan = self._hybrid_plan.layers
         attention_names = [
             f"layers.{i}.self_attn" for i in layer_plan.attention_indices

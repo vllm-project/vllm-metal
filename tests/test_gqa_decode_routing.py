@@ -431,17 +431,28 @@ def test_spec_window_does_not_switch_kernel_family() -> None:
 
 
 @pytest.mark.parametrize(
-    "feature", [{"softcap": 2.0}, {"sliding_window": 4096}, {"sink_value": 12.0}]
+    "feature",
+    [
+        {"softcap": 2.0},
+        # 32 heads x 4 full P256 partitions of a 1024-token window stay below
+        # the work budget on any GPU with more than three cores.
+        {"sliding_window": 1024},
+        {"sliding_window": 4096, "turboquant": True},
+        {"sink_value": 12.0},
+    ],
 )
 def test_special_attention_features_use_fallback(feature):
-    out, ref = _run_primitive(
-        [32768],
-        mx.float16,
-        interleaved=True,
-        seed=10,
-        **feature,
-    )
-    _assert_fallback()
+    # Budget 330 at 10 cores, below the TurboQuant window's 32 x 16 = 512,
+    # so that case falls back only because TurboQuant has no windowed producer.
+    with _gpu_cores(10):
+        out, ref = _run_primitive(
+            [32768],
+            mx.float16,
+            interleaved=True,
+            seed=10,
+            **feature,
+        )
+        _assert_fallback()
     _assert_close(out, ref, mx.float16)
 
 
@@ -538,6 +549,7 @@ _ADMISSION_AT_CORE_COUNT = {
     32: {20: 5376, 40: 10752},
     24: {40: 14080, 86: 30464},
     16: {40: 21248, 80: 42240, 86: 45568},
+    8: {20: 21248, 40: 42240},
 }
 
 
@@ -620,3 +632,108 @@ def test_default_partition_executes_and_matches_oracle(q, kv, head, block, offse
         _assert_fallback()
     assert ops.last_gqa_partition_size() == expected
     _assert_close(out, ref, mx.bfloat16)
+
+
+def test_sliding_layer_takes_gqa_over_its_window() -> None:
+    """One request: native plans its own window, counting only visible work."""
+    # Budget 330 at 10 cores; 32 heads x 16 visible partitions = 512.
+    with _gpu_cores(10):
+        out, ref = _run_primitive(
+            [32768 + 5],
+            mx.bfloat16,
+            interleaved=True,
+            seed=1272,
+            sliding_window=4096,
+            num_decode_requests=1,
+        )
+        assert _dispatch_family() == "gqa_decode"
+    _assert_close(out, ref, mx.bfloat16)
+
+
+# Sliding-layer geometries (#1272), admitted for both layer types.
+SLIDING_MODEL_GEOMETRIES = (
+    (8, 4, 256, 16),
+    (8, 2, 256, 16),
+    (16, 8, 256, 16),
+    (32, 16, 128, 16),
+)
+
+
+@pytest.mark.parametrize("q,kv,head,block_size", SLIDING_MODEL_GEOMETRIES)
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_sliding_model_geometries_take_gqa_on_both_layer_types(
+    q, kv, head, block_size, dtype
+) -> None:
+    window = 1024
+    lengths = [window - 7, 2 * window + 3, 5000, window, 3 * window + 17, 4097]
+    requests = 16
+    lengths = (lengths * 3)[:requests]
+    common = {
+        "interleaved": True,
+        "seed": 1273,
+        "num_query_heads": q,
+        "num_kv_heads": kv,
+        "head_size": head,
+        "block_size": block_size,
+        "num_decode_requests": requests,
+        "num_decode_tokens": requests,
+        "max_decode_context_len": max(lengths),
+        "gqa_lengths": lengths,
+    }
+    # One plan for the forward: the sliding layer counts only its window.
+    # Budget 330 at 10 cores; the 8-head rows see 8 x 61 visible partitions.
+    for layer_window in (window, -1):
+        with _gpu_cores(10):
+            out, ref = _run_primitive(
+                lengths, dtype, sliding_window=layer_window, **common
+            )
+            assert _dispatch_family() == "gqa_decode"
+            assert get_ops().last_gqa_num_requests() == requests
+        _assert_close(out, ref, dtype)
+
+
+def test_windowed_work_counts_only_the_visible_span() -> None:
+    ops = get_ops()
+
+    def partition(requests: int, window: int = 1024) -> int:
+        return ops.gqa_decode_batch_partition_size(
+            16, 8, 256, [100000] * requests, 10, 16, sliding_window=window
+        )
+
+    # 16 heads x 4 full P256 partitions per request against 33 x 10.
+    assert partition(5) == 0
+    assert partition(6) == GQA_PARTITION_SIZE
+    # The same plan on a full-attention layer counts whole contexts.
+    assert ops.gqa_decode_batch_partition_size(16, 8, 256, [100000] * 1, 10, 16) == (
+        GQA_PARTITION_SIZE
+    )
+    # A sliding layer of a full-attention geometry also counts only its window.
+    assert (
+        ops.gqa_decode_batch_partition_size(
+            32, 8, 128, [100000] * 2, 10, 16, sliding_window=1024
+        )
+        == 0
+    )
+
+
+def test_mixed_decode_prefix_takes_windowed_gqa(mixed_family) -> None:
+    """A sliding layer's decode prefix takes GQA from the forward's plan."""
+    window, lengths = 1024, [3000, 1500, 4100, 1024, 2600, 5000, 999, 3333]
+    inputs = _mixed_inputs(lengths, prefill_kv=40, geometry=(16, 8, 256, 16))
+    inputs["sliding_window"] = window
+    ops = get_ops()
+    plan = ops.gqa_decode_length_plan(lengths)
+    # 16 heads x 31 visible P256 partitions = 496; whole contexts hold 81.
+    with _gpu_cores(8):  # budget 264
+        mixed = _mixed_call(inputs, gqa_length_plan=plan)
+        assert _dispatch_family() == mixed_family
+        assert ops.last_gqa_partition_size() > 0
+        assert ops.last_gqa_num_requests() == len(lengths)
+    # Budget 660: met by whole contexts (1296) but not by the visible span, so
+    # the prefix stays on the windowed per-token kernel.
+    with _gpu_cores(20):
+        established = _mixed_call(inputs, gqa_length_plan=plan)
+        assert ops.last_gqa_partition_size() == 0
+    rows = len(lengths)
+    _assert_close(mixed[:rows], established[:rows], mx.bfloat16)
+    assert mx.array_equal(mixed[rows:], established[rows:]).item()

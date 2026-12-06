@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for the raw-block GGUF tensor and its K-quant, IQ3_XXS and IQ2_S kernels.
+"""Tests for the raw-block GGUF tensor and its K-quant, IQ3_XXS and IQ2 kernels.
 
 K-quant fixtures are built as raw blocks field-by-field because gguf-py
 cannot quantize K-quants; ``gguf.quants.dequantize`` stays the authoritative
@@ -24,6 +24,8 @@ _RAW_QTYPES = [
     GGMLQuantizationType.Q6_K,
     GGMLQuantizationType.IQ3_XXS,
     GGMLQuantizationType.IQ2_S,
+    GGMLQuantizationType.IQ2_XS,
+    GGMLQuantizationType.IQ2_XXS,
 ]
 _FAST_QTYPES = (
     GGMLQuantizationType.Q2_K,
@@ -56,7 +58,12 @@ def _make_raw_tensor(
     cols: int = 512,
     qtype: gguf.GGMLQuantizationType = GGMLQuantizationType.Q6_K,
 ) -> tuple:
-    if qtype in (GGMLQuantizationType.IQ3_XXS, GGMLQuantizationType.IQ2_S):
+    if qtype in (
+        GGMLQuantizationType.IQ3_XXS,
+        GGMLQuantizationType.IQ2_S,
+        GGMLQuantizationType.IQ2_XS,
+        GGMLQuantizationType.IQ2_XXS,
+    ):
         raw = build_iq_grid_blocks(rows, cols, qtype)
     else:
         raw = build_kquant_blocks(rows, cols, qtype)
@@ -73,6 +80,8 @@ def _make_raw_tensor(
         (GGMLQuantizationType.Q6_K, 6, 210),
         (GGMLQuantizationType.IQ3_XXS, 3, 98),
         (GGMLQuantizationType.IQ2_S, 2, 82),
+        (GGMLQuantizationType.IQ2_XS, 2, 74),
+        (GGMLQuantizationType.IQ2_XXS, 2, 66),
     ],
 )
 def test_contract_matches_logical_shape(qtype, bits, block_bytes):
