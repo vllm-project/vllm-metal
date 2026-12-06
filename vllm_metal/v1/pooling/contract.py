@@ -8,6 +8,7 @@ from typing import Any, Literal, Protocol, TypeAlias
 
 import mlx.core as mx
 import torch
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.pooling_params import PoolingParams
 from vllm.tasks import PoolingTask
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -26,6 +27,7 @@ class PoolingCapabilities:
     requires_paged_attention: bool
     uses_kv_cache: bool
     supports_chunked_requests: bool
+    supports_multimodal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +48,7 @@ class EncoderPoolingRequest:
     req_id: str
     token_ids: tuple[int, ...]
     pooling_params: PoolingParams
+    mm_features: tuple[MultiModalFeatureSpec, ...] = ()
 
 
 class PoolingBackend(Protocol):
