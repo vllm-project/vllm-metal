@@ -123,6 +123,9 @@ def test_dispatch_diagnostics_require_opt_in(force_gqa) -> None:
         if force_gqa:
             assert ops.last_paged_dispatch() == "gqa_decode"
             assert ops.last_gqa_partition_size() == GQA_PARTITION_SIZE
+        elif ops.detected_gpu_core_count() > 0:
+            assert ops.last_paged_dispatch() == "gqa_decode"
+            assert ops.last_gqa_partition_size() == 128
         else:
             _assert_fallback()
             assert ops.last_gqa_partition_size() == 0
@@ -160,7 +163,64 @@ def test_gqa_kernel_numerics_without_core_detection(dtype, length, q, kv, head, 
     )
     assert _dispatch_family() == "gqa_decode"
     assert get_ops().last_gqa_partition_size() == GQA_PARTITION_SIZE
+    assert get_ops().last_gqa_num_partitions() == (
+        1 if length == GQA_PARTITION_SIZE else 3
+    )
     _assert_close(out, ref, dtype)
+
+
+@pytest.mark.parametrize("partition_size", [64, 128, 512])
+@pytest.mark.parametrize("sliding_window", [-1, 384])
+def test_gqa_runtime_partition_sizes_match_reference(
+    partition_size: int, sliding_window: int
+) -> None:
+    ops = get_ops()
+    lengths = [193, 641]
+    plan = ops.gqa_decode_length_plan(lengths)
+    max_len = max(lengths)
+    blocks = (max_len + 15) // 16
+    mx.random.seed(51)
+    q = mx.random.normal((2, 32, 128)).astype(mx.bfloat16)
+    k = mx.random.normal((2 * blocks, 16, 8, 128)).astype(mx.bfloat16)
+    v = mx.random.normal((2 * blocks, 16, 8, 128)).astype(mx.bfloat16)
+    tables = mx.arange(2 * blocks, dtype=mx.int32).reshape(2, blocks)
+    seq_lens = mx.array(lengths, dtype=mx.int32)
+    out = ops._gqa_paged_attention_for_test(
+        q,
+        k,
+        v,
+        128**-0.5,
+        tables,
+        seq_lens,
+        16,
+        max_len,
+        gqa_length_plan=plan,
+        sliding_window=sliding_window,
+        partition_size=partition_size,
+    )
+    ref = ops.paged_attention_primitive(
+        q,
+        k,
+        v,
+        8,
+        128**-0.5,
+        0.0,
+        tables,
+        seq_lens,
+        mx.arange(3, dtype=mx.int32),
+        16,
+        max_len,
+        sliding_window,
+        num_decode_requests=2,
+        num_decode_tokens=2,
+        max_decode_context_len=max_len,
+        gqa_disabled=True,
+    )
+    mx.eval(out, ref)
+    assert ops.last_gqa_partition_size() == partition_size
+    vis = min(max_len, sliding_window) if sliding_window > 0 else max_len
+    assert ops.last_gqa_num_partitions() == (vis + partition_size - 1) // partition_size
+    _assert_close(out, ref, mx.bfloat16)
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
@@ -290,11 +350,16 @@ def test_force_gqa_is_local_to_lazy_primitive():
             max_decode_context_len=513,
         ),
     ]
-    for part, out in zip([256, 0], outputs, strict=True):
-        mx.eval(out)
-        assert ops.last_gqa_partition_size() == part
-        assert np.allclose(np.array(out), 2, atol=2e-3)
-    _assert_fallback()
+    original = ops.detected_gpu_core_count()
+    ops._override_detected_gpu_core_count_for_test(40)
+    try:
+        for part, out in zip([256, 128], outputs, strict=True):
+            mx.eval(out)
+            assert ops.last_gqa_partition_size() == part
+            assert np.allclose(np.array(out), 2, atol=2e-3)
+    finally:
+        ops._override_detected_gpu_core_count_for_test(-1)
+        assert ops.detected_gpu_core_count() == original
 
 
 def test_forced_gqa_rejects_oversized_reducer():
