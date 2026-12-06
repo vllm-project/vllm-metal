@@ -13,28 +13,33 @@ from vllm_metal.attention.nax_split import (
 )
 
 
-@pytest.fixture(params=[(144, 3, 0), (1328, 6, 1)], ids=["h3", "h6"])
+@pytest.fixture(
+    params=[
+        pytest.param((144, 31360, (24, 4, 256, 16), 784, 2, 0), id="gqa6-h2"),
+        pytest.param((784, 31360, (24, 4, 256, 16), 784, 3, 1), id="gqa6-h3"),
+        pytest.param((2048, 0, (16, 2, 256, 32), 1056, 4, 1), id="gqa8-h4"),
+    ]
+)
 def grouped_prefill_inputs(nax_prefill, request):
-    """Exercise both native widths with shuffled, interleaved 784-token pages."""
+    """Exercise compiled grouped widths with shuffled, interleaved subpages."""
     import os
 
     if os.environ.get("VLLM_METAL_NAX_GQA_PREFILL", "1") != "1":
         pytest.skip("Grouped layout coverage requires GQA prefill enabled")
     ops = nax_prefill
-    query_tokens, width, hint = request.param
-    prefix = 31360
-    # Fix host planning to cover both widths on every NAX-capable test host.
-    # This override is not a measurement of a 40-core GPU.
+    query_tokens, prefix, geometry, cache_block, width, hint = request.param
     ops._override_detected_gpu_core_count_for_test(40)
     try:
         inputs = _mixed_inputs(
             [1],
             prefill_kv=prefix + query_tokens,
-            geometry=(24, 4, 256, 16),
-            cache_block=784,
+            geometry=geometry,
+            cache_block=cache_block,
         )
         inputs.update(
-            query=mx.random.normal((query_tokens, 24, 256)).astype(mx.bfloat16),
+            query=mx.random.normal((query_tokens, geometry[0], geometry[2])).astype(
+                mx.bfloat16
+            ),
             block_tables=inputs["block_tables"][-1:],
             seq_lens=mx.array([prefix + query_tokens], mx.int32),
             cu_seqlens_q=mx.array([0, query_tokens], mx.int32),
@@ -51,19 +56,25 @@ def grouped_prefill_inputs(nax_prefill, request):
 def test_nax_grouped_translated_pages_match_compact_cache(grouped_prefill_inputs):
     """Each selected width must execute and preserve logical-page attention."""
     ops, inputs, width, hint = grouped_prefill_inputs
-    assert inputs["key_cache"].shape[1] == 784 and inputs["block_size"] == 16
+    head_size = inputs["query"].shape[2]
+    kv_heads, page = inputs["num_kv_heads"], inputs["block_size"]
+    assert inputs["key_cache"].shape[1] > page
     translated = _mixed_call(inputs, nax_split_hint=hint)
-    assert ops.last_paged_dispatch() == "nax_gqa6_prefill"
+    assert ops.last_paged_dispatch() == "nax_grouped_prefill"
     assert ops.last_nax_heads_per_threadgroup() == width
 
     # Independent contiguous kernel-page storage removes physical-page and
     # interleaved-head strides while preserving logical tokens/block IDs.
     compact = inputs | {
-        "key_cache": mx.contiguous(inputs["key_cache"]).reshape(-1, 16, 4, 256),
-        "value_cache": mx.contiguous(inputs["value_cache"]).reshape(-1, 16, 4, 256),
+        "key_cache": mx.contiguous(inputs["key_cache"]).reshape(
+            -1, page, kv_heads, head_size
+        ),
+        "value_cache": mx.contiguous(inputs["value_cache"]).reshape(
+            -1, page, kv_heads, head_size
+        ),
     }
     direct = _mixed_call(compact, nax_split_hint=hint)
-    assert ops.last_paged_dispatch() == "nax_gqa6_prefill"
+    assert ops.last_paged_dispatch() == "nax_grouped_prefill"
     assert ops.last_nax_heads_per_threadgroup() == width
     assert mx.array_equal(translated, direct)
 
@@ -79,6 +90,81 @@ def test_nax_grouped_translated_pages_match_compact_cache(grouped_prefill_inputs
     ops._set_paged_dispatch_diagnostics(False)
     assert ops.last_nax_heads_per_threadgroup() == 0
     ops._set_paged_dispatch_diagnostics(True)
+
+
+def test_all_grouped_specializations_execute(nax_prefill):
+    """Load and execute every compiled (dtype, head_size, block_size, width) kernel."""
+    import os
+
+    if os.environ.get("VLLM_METAL_NAX_GQA_PREFILL", "1") != "1":
+        pytest.skip("Grouped layout coverage requires GQA prefill enabled")
+    ops = nax_prefill
+    seq_lens = mx.array([16], mx.int32)
+    cu = mx.array([0, 16], mx.int32)
+    try:
+        for dtype in (mx.float16, mx.bfloat16):
+            for hs in (128, 256):
+                for bs in (8, 16, 32):
+                    num_blocks = 16 // bs
+                    bt_cur = mx.arange(num_blocks, dtype=mx.int32)[None, :]
+                    for hq, hkv, cores, width in (
+                        (2, 1, 40, 2),
+                        (3, 1, 40, 3),
+                        (16, 4, 1, 4),
+                    ):
+                        q = (mx.random.normal((16, hq, hs)) * 0.25).astype(dtype)
+                        k = (mx.random.normal((num_blocks, bs, hkv, hs)) * 0.25).astype(
+                            dtype
+                        )
+                        v = (mx.random.normal((num_blocks, bs, hkv, hs)) * 0.25).astype(
+                            dtype
+                        )
+                        ops._override_detected_gpu_core_count_for_test(cores)
+                        out = ops.paged_attention_primitive(
+                            q,
+                            k,
+                            v,
+                            hkv,
+                            hs**-0.5,
+                            0.0,
+                            bt_cur,
+                            seq_lens,
+                            cu,
+                            bs,
+                            16,
+                            -1,
+                        )
+                        mx.eval(out)
+                        assert ops.last_paged_dispatch() == "nax_grouped_prefill"
+                        assert ops.last_nax_heads_per_threadgroup() == width
+                        ops._override_detected_gpu_core_count_for_test(0)
+                        q_ref = mx.array(np.array(q.astype(mx.float32)), dtype)
+                        ref = ops.paged_attention_primitive(
+                            q_ref,
+                            k,
+                            v,
+                            hkv,
+                            hs**-0.5,
+                            0.0,
+                            bt_cur,
+                            seq_lens,
+                            cu,
+                            bs,
+                            16,
+                            -1,
+                            nax_split_hint=1,
+                        )
+                        mx.eval(ref)
+                        assert ops.last_paged_dispatch() == "nax_prefill"
+                        assert mx.all(mx.isfinite(out)) and mx.allclose(
+                            out.astype(mx.float32),
+                            ref.astype(mx.float32),
+                            rtol=1e-2,
+                            atol=1e-2,
+                        )
+    finally:
+        mx.synchronize()
+        ops._override_detected_gpu_core_count_for_test(-1)
 
 
 def _work(seqs):
@@ -305,92 +391,3 @@ def test_native_prefill_hint_only_applies_after_decode_separation(
             assert mx.array_equal(fallback, actual).item()
     else:
         assert mx.array_equal(actual, whole).item()
-
-
-def test_nax_trace_reports_executed_layout(grouped_prefill_inputs):
-    """Trace fields describe the encoded layout without changing its output."""
-    ops, inputs, width, hint = grouped_prefill_inputs
-    query_tokens = inputs["query"].shape[0]
-    ops._take_nax_prefill_dispatch_trace()
-    plain = _mixed_call(inputs, nax_split_hint=hint)
-    inputs["query"] = mx.array(
-        np.array(inputs["query"].astype(mx.float32)), dtype=mx.bfloat16
-    )
-    try:
-        ops._start_nax_prefill_dispatch_trace()
-        observed = _mixed_call(inputs, nax_split_hint=hint)
-        trace = ops._take_nax_prefill_dispatch_trace()
-        assert mx.array_equal(plain, observed)
-        assert not trace["overflow"] and trace["dropped_events"] == 0
-        assert trace["dispatch_count"] == len(trace["events"]) == 1
-        event = trace["events"][0]
-        suffix = "_gqa6_sub_full" if width == 3 else "_gqa6_full"
-        assert event["function"].endswith(suffix)
-        assert event["HEADS_PER_TG"] == width and event["threads"] == width * 32
-        assert (event["gridx"], event["gridy"], event["BQ"]) == (
-            24 // width,
-            query_tokens // 16 + 1,
-            16,
-        )
-        assert event["max_seq_len"] == 31360 + query_tokens
-        assert event["q_block_offset"] == 0 and event["key_page_tokens"] == 784
-        assert event["key_block_stride"] == 16 * event["key_stride1"]
-        assert event["key_head_stride"] == event["key_stride2"] == 512
-    finally:
-        ops._take_nax_prefill_dispatch_trace()
-
-
-def test_nax_trace_overflow_restart_and_drain(nax_prefill):
-    """Bound the real API, reset active traces, and clear every drained counter."""
-    ops = nax_prefill
-    empty = ops._take_nax_prefill_dispatch_trace()
-    capacity = empty["capacity"]
-    assert capacity == 8192
-    inputs = _mixed_inputs([1], prefill_kv=2, geometry=(8, 2, 128, 16))
-
-    def encode(index):
-        # Each fresh lazy node must encode; re-evaluating one output would not.
-        inputs["query"] = mx.array(
-            np.full((3, 8, 128), (index % 7) / 8, dtype=np.float32), mx.bfloat16
-        )
-        _mixed_call(inputs, nax_split_hint=0)
-
-    def assert_empty(trace):
-        assert trace["capacity"] == capacity
-        assert (
-            trace["events"],
-            trace["overflow"],
-            trace["dropped_events"],
-            trace["dispatch_count"],
-            trace["append_time_ns"],
-        ) == ([], False, 0, 0, 0)
-
-    try:
-        ops._start_nax_prefill_dispatch_trace()
-        encode(0)
-        ops._start_nax_prefill_dispatch_trace()
-        ops._start_nax_prefill_dispatch_trace()
-        assert_empty(ops._take_nax_prefill_dispatch_trace())
-
-        ops._start_nax_prefill_dispatch_trace()
-        for index in range(capacity + 3):
-            encode(index)
-        trace = ops._take_nax_prefill_dispatch_trace()
-        assert len(trace["events"]) == capacity
-        assert trace["dispatch_count"] == capacity + 3
-        assert trace["overflow"] and trace["dropped_events"] == 3
-        assert [event["event_index"] for event in trace["events"]] == list(
-            range(capacity)
-        )
-        assert_empty(ops._take_nax_prefill_dispatch_trace())
-        encode(1)
-        assert_empty(ops._take_nax_prefill_dispatch_trace())
-
-        ops._start_nax_prefill_dispatch_trace()
-        encode(2)
-        trace = ops._take_nax_prefill_dispatch_trace()
-        assert trace["dispatch_count"] == len(trace["events"]) == 1
-        assert not trace["overflow"] and trace["dropped_events"] == 0
-        assert_empty(ops._take_nax_prefill_dispatch_trace())
-    finally:
-        ops._take_nax_prefill_dispatch_trace()
