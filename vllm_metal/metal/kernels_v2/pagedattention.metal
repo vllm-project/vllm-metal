@@ -1934,9 +1934,9 @@ inline uint32_t gqa_broadcast_page_id(device const uint32_t *bt, int page,
 // Partials are written in the exact contract paged_attention_v2_reduce
 // consumes: log2-space running (max, exp-sum) stats plus the
 // epsilon-normalised partial at tmp_out[token, head, partition, :], so the
-// existing reduce pass merges them unchanged.  Engaged only for pure-decode
-// batches without FP8/sinks/softcap (dispatch gate in paged_attention.cpp);
-// everything else keeps the established paths.
+// existing reduce pass merges them unchanged.  Handles pure decode and the
+// decode prefix of mixed batches (including 1-D/2-D sinks and relative_bias);
+// dispatch admission lives in paged_attention.cpp.
 //
 // With sliding_window > 0, partitions tile only the visible span
 // [context_len - sliding_window, context_len), so keys left of the window are
