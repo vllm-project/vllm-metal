@@ -215,7 +215,8 @@ tiled prefill read KV pages directly and apply the learned distance bias and
 query-dependent sink. MLX-VLM supplies the model and weight loader. Cache block
 sizes 8, 16, and 32 with FP16 or BF16 KV caches are supported. Images,
 speculative decoding (including DSpark), LoRA, pipeline parallelism, KV
-transfer, and TurboQuant are unsupported.
+transfer, and TurboQuant are unsupported. Decode runs only on GQA decode, so
+the server refuses to start with `VLLM_METAL_DISABLE_GQA_DECODE=1`.
 
 LFM3-Audio accepts waveform input through the offline API and audio chat
 requests, resampled to 16 kHz mono. Clips must be nonempty and at most

@@ -540,6 +540,20 @@ class TestModelLifecycle:
 
         assert runner._is_vlm is False
 
+    def test_inkling_rejects_gqa_decode_kill_switch_at_load(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Inkling has no per-token decode kernel, so the GQA kill switch must
+        fail at load instead of at the first decode step."""
+        monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", "1")
+        _stub_generation_model(
+            monkeypatch, config=_text_config(model_type="inkling2_loop_text")
+        )
+        lifecycle, _ = _make_lifecycle()
+
+        with pytest.raises(NotImplementedError, match="VLLM_METAL_DISABLE_GQA_DECODE"):
+            lifecycle.load()
+
     def test_load_keeps_qwen35_mlx_quant_dense_wrapper_as_vlm(
         self,
         monkeypatch: pytest.MonkeyPatch,
