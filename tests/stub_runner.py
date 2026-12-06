@@ -85,24 +85,29 @@ def initialize_hybrid_runtime(
         head_size=head_dim,
         dtype=MLX_TO_TORCH_DTYPE[runtime._dtype],
     )
-    state = plan.state_cache_spec(
-        mamba_block_size=block_size if mamba_cache_mode == "align" else 4096,
-        page_size_padded=None,
-        mamba_cache_mode=mamba_cache_mode,
+    mamba_block_size = block_size if mamba_cache_mode == "align" else 4096
+    state_specs = [
+        family_plan.state_cache_spec(
+            mamba_block_size=mamba_block_size,
+            page_size_padded=None,
+            mamba_cache_mode=mamba_cache_mode,
+        )
+        for family_plan in plan.state_families
+    ]
+    page = max(
+        [attention.page_size_bytes, *(spec.page_size_bytes for spec in state_specs)]
     )
-    page = max(attention.page_size_bytes, state.page_size_bytes)
     page = (page + 15) // 16 * 16
-    attention, state = (
-        replace(attention, page_size_padded=page),
-        replace(state, page_size_padded=page),
-    )
+    attention = replace(attention, page_size_padded=page)
     specs = {f"layers.{i}.self_attn": attention for i in plan.layers.attention_indices}
-    specs.update(
-        {
-            f"layers.{i}.{plan.family.layer_name}": state
-            for i in plan.layers.state_indices
-        }
-    )
+    for family_plan, state_spec in zip(plan.state_families, state_specs, strict=True):
+        padded = replace(state_spec, page_size_padded=page)
+        specs.update(
+            {
+                f"layers.{i}.{family_plan.family.layer_name}": padded
+                for i in family_plan.layers
+            }
+        )
     config = _grouping_config(block_size, num_blocks)
     groups = get_kv_cache_groups(config, specs)
     cache = get_kv_cache_config_from_groups(

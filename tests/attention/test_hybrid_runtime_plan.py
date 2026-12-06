@@ -355,6 +355,28 @@ def test_multi_family_patch_routes_each_layer_to_its_family_cache() -> None:
     assert model.layers[1].conv.cache_idx == 0
 
 
+def test_multi_family_initialize_builds_one_cache_per_family() -> None:
+    runtime = HybridPagedAttentionRuntime(
+        hybrid_plan=_multi_family_plan(), dtype=mx.float16
+    )
+
+    initialize_hybrid_runtime(runtime, 8)
+
+    assert len(runtime._state.units) == 2
+    gdn = runtime._state.unit_for_layer(0)
+    conv = runtime._state.unit_for_layer(1)
+    assert gdn.plan.family.label == "gdn"
+    assert conv.plan.family.label == "shortconv"
+    assert len(gdn.cache.conv_states) == 1
+    assert len(gdn.cache.recurrent_states) == 1
+    assert len(conv.cache.conv_states) == 1
+    assert conv.cache.recurrent_states == []
+    with pytest.raises(RuntimeError, match="multi-family"):
+        _ = runtime.state_cache
+    with pytest.raises(RuntimeError, match="multi-family"):
+        _ = runtime.state_manager
+
+
 class TestGdnPlanDecision:
     def test_topology_follows_the_interval_rule(self) -> None:
         plan = build_gdn_hybrid_plan(GDN_ARGS, 8, STATE_DTYPES)
