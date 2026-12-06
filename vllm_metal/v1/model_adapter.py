@@ -809,10 +809,31 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
     def supports_intermediate_forward(self, model: Any) -> bool:
         """Whether :meth:`intermediate_forward` can run *model*.
 
-        A capability probe for the runner to resolve once at load time; the
-        full-logits forward is the working default whenever it is ``False``.
+        A capability probe for the runner to resolve once at load time, before
+        a paged context is installed; the full-logits forward is the working
+        default whenever it is ``False``. A callable body is not enough: some
+        take extra required arguments or return a tuple (mlx-vlm's MiniCPM5),
+        so run it on one token.
         """
-        return self._transformer_body(model) is not None
+        if self._transformer_body(model) is None:
+            return False
+        try:
+            hidden_states = self._forward_target_hidden_states(
+                model, mx.zeros((1, 1), dtype=mx.int32), cache=None
+            )
+            supported = isinstance(hidden_states, mx.array)
+            if supported:
+                mx.eval(hidden_states)
+        except Exception:
+            supported = False
+
+        if not supported:
+            logger.info(
+                "Metal: %s transformer body cannot run without its output head; "
+                "intermediate prefill chunks use the full forward.",
+                type(model).__name__,
+            )
+        return supported
 
     def intermediate_forward(
         self,
