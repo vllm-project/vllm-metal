@@ -12,7 +12,7 @@ import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models import olmoe
 
-from vllm_metal.config import MetalConfig
+from vllm_metal.config import moe_expert_cache_bytes
 from vllm_metal.moe_offload import ExpertStore, OffloadedSwitchGLU
 
 NUM_EXPERTS = 8
@@ -33,10 +33,16 @@ def _tiny_olmoe(seed: int) -> nn.Module:
             "vocab_size": 128,
             "num_experts": NUM_EXPERTS,
             "num_experts_per_tok": TOP_K,
+            "mlp_bias": True,
             "tie_word_embeddings": False,
         }
     )
     model = olmoe.Model(args)
+    for layer in model.model.layers:
+        projection = layer.mlp.switch_mlp.down_proj
+        projection.bias = mx.broadcast_to(
+            mx.arange(NUM_EXPERTS, dtype=mx.float32)[:, None], projection.bias.shape
+        )
     nn.quantize(model, group_size=32, bits=4)
     mx.eval(model.parameters())
     return model
@@ -86,13 +92,15 @@ def test_offloaded_forward_matches_resident_model(checkpoint, num_tokens) -> Non
     """Both SwitchGLU paths (sorted gather from 64 routed slots) stay bit-exact."""
     reference, model_dir = checkpoint
     # Room for two experts: every layer call evicts, so misses are exercised.
-    twin, store = _offloaded_twin(reference, model_dir, 2 * _expert_bytes(reference))
+    cache_bytes = 2 * _expert_bytes(reference)
+    twin, store = _offloaded_twin(reference, model_dir, cache_bytes)
     tokens = mx.random.randint(0, 128, (1, num_tokens))
 
     expected = reference(tokens)
     actual = twin(tokens)
 
     assert mx.array_equal(expected, actual)
+    assert store.bytes <= cache_bytes
     assert store.misses > 0
     switch = twin.model.layers[0].mlp.switch_mlp
     assert isinstance(switch, OffloadedSwitchGLU)
@@ -104,24 +112,62 @@ def test_cache_honours_its_byte_budget_and_counts_hits(checkpoint) -> None:
     _, store = _offloaded_twin(reference, model_dir, 3 * _expert_bytes(reference))
     path = "model.layers.0.mlp.switch_mlp"
 
-    store.get(path, [0, 1, 2])
-    store.get(path, [2, 3])
-    assert store.bytes <= 3 * _expert_bytes(reference)
-    assert (store.hits, store.misses) == (1, 4)
+    store.get(path, [0, 1, 2, 3])
+    assert store.bytes == 3 * _expert_bytes(reference)
+    store.get(path, [2, 4])
+    assert (store.hits, store.misses) == (1, 5)
 
     # Expert 0 was the least recently used, so only it needs reading again.
-    store.get(path, [1, 3])
+    store.get(path, [3, 4])
     store.get(path, [0])
-    assert (store.hits, store.misses) == (3, 5)
+    assert (store.hits, store.misses) == (3, 6)
 
 
-def test_reserve_covers_the_cache_and_one_stacked_layer(checkpoint) -> None:
+def test_expert_larger_than_cache_is_returned_and_read_again(checkpoint) -> None:
     reference, model_dir = checkpoint
-    cache_bytes = 2 * _expert_bytes(reference)
+    _, store = _offloaded_twin(reference, model_dir, _expert_bytes(reference) - 1)
+    path = "model.layers.0.mlp.switch_mlp"
 
-    _, store = _offloaded_twin(reference, model_dir, cache_bytes)
+    expected = reference.model.layers[0].mlp.switch_mlp.up_proj.weight[1]
+    for _ in range(2):
+        (entry,) = store.get(path, [1])
+        assert mx.array_equal(entry["up_proj"]["weight"], expected)
+        assert store.bytes == 0
+    assert (store.hits, store.misses) == (0, 2)
 
-    assert store.reserved_bytes == cache_bytes + NUM_EXPERTS * _expert_bytes(reference)
+
+def test_short_checkpoint_read_can_be_retried(checkpoint) -> None:
+    reference, model_dir = checkpoint
+    _, store = _offloaded_twin(reference, model_dir, _expert_bytes(reference))
+    path = "model.layers.0.mlp.switch_mlp"
+    shard = model_dir / "model.safetensors"
+    data = shard.read_bytes()
+    shard.write_bytes(b"")
+    with pytest.raises(ValueError):
+        store.get(path, [1])
+
+    shard.write_bytes(data)
+    (entry,) = store.get(path, [1])
+    assert mx.array_equal(
+        entry["up_proj"]["weight"],
+        reference.model.layers[0].mlp.switch_mlp.up_proj.weight[1],
+    )
+    assert (store.hits, store.misses) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    ("cache_experts", "reserved_experts"),
+    [(2, 2 * NUM_EXPERTS), (NUM_EXPERTS + 2, 2 * NUM_EXPERTS + 2)],
+)
+def test_reserve_covers_inputs_and_one_stacked_layer(
+    checkpoint, cache_experts, reserved_experts
+) -> None:
+    reference, model_dir = checkpoint
+    expert_bytes = _expert_bytes(reference)
+
+    _, store = _offloaded_twin(reference, model_dir, cache_experts * expert_bytes)
+
+    assert store.reserved_bytes == reserved_experts * expert_bytes
 
 
 @pytest.mark.parametrize(
@@ -145,25 +191,41 @@ def test_dense_model_is_rejected(tmp_path) -> None:
         ExpertStore.install(nn.Linear(4, 4), str(tmp_path), None, 1 << 20)
 
 
+def test_shutdown_closes_expert_checkpoint(tmp_path) -> None:
+    import psutil
+
+    from vllm_metal.v1.worker import MetalWorker
+
+    reference = _tiny_olmoe(seed=1)
+    directory = tmp_path / "checkpoint"
+    _save_checkpoint(reference, directory, per_expert=False)
+    model, store = _offloaded_twin(reference, directory, 4096)
+    mx.eval(model(mx.array([[1, 2]])))
+    shard = str((directory / "model.safetensors").resolve())
+    worker = object.__new__(MetalWorker)
+    worker.model_runner = SimpleNamespace(model=model, _expert_store=store)
+    worker._metal_profiler = None
+    assert shard in {file.path for file in psutil.Process().open_files()}
+    worker.shutdown()
+    assert shard not in {file.path for file in psutil.Process().open_files()}
+
+
 class TestConfig:
     def test_cache_gb_sets_the_byte_budget(self) -> None:
-        config = MetalConfig(mlx_device="gpu")
-        config.apply_moe_expert_offload({"moe_expert_offload": {"cache_gb": 1.5}})
-        assert config.moe_expert_cache_bytes == int(1.5 * 2**30)
+        assert moe_expert_cache_bytes({"moe_expert_offload": {"cache_gb": 1.5}}) == int(
+            1.5 * 2**30
+        )
 
     def test_absent_key_keeps_offloading_off(self) -> None:
-        config = MetalConfig(mlx_device="gpu")
-        config.apply_moe_expert_offload({"turboquant": True})
-        assert config.moe_expert_cache_bytes == 0
+        assert moe_expert_cache_bytes({"turboquant": True}) == 0
 
     @pytest.mark.parametrize(
         "options",
         [True, {}, {"cache_gb": 0}, {"cache_gb": "2"}, {"cache_gb": 2, "x": 1}],
     )
     def test_invalid_options_are_rejected(self, options) -> None:
-        config = MetalConfig(mlx_device="gpu")
         with pytest.raises(ValueError, match="moe_expert_offload"):
-            config.apply_moe_expert_offload({"moe_expert_offload": options})
+            moe_expert_cache_bytes({"moe_expert_offload": options})
 
 
 class TestPlatformGuards:

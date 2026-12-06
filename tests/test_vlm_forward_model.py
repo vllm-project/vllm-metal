@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from tests.stub_runner import make_stub_runner
 
 
@@ -35,22 +37,11 @@ class TestForwardModelProperty:
 
 
 class TestValidatePagedAttentionSupport:
-    def test_delegates_to_model_adapter(self) -> None:
-        calls: list[tuple[dict[str, int], int]] = []
-
-        class RecordingAdapter:
-            def require_uniform_kv_heads(
-                self, args: dict[str, int], num_kv_heads: int
-            ) -> None:
-                calls.append((args, num_kv_heads))
-
-        model_args = {"num_global_key_value_heads": 8}
+    def test_rejects_mismatched_kv_heads_without_per_layer_cache(self) -> None:
         runner = make_stub_runner(
-            model_args=model_args,
+            model_args={"num_global_key_value_heads": 4},
             num_kv_heads=8,
-            _model_adapter=RecordingAdapter(),
         )
 
-        runner.validate_paged_attention_support()
-
-        assert calls == [(model_args, 8)]
+        with pytest.raises(ValueError, match="variable KV head count"):
+            runner.validate_paged_attention_support()

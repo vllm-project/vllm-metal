@@ -62,7 +62,7 @@ def initialize_hybrid_runtime(
     *,
     block_size=4,
     num_kv_heads=1,
-    head_dim=4,
+    head_dim=64,
     mamba_cache_mode="none",
     mla=False,
 ):
@@ -184,6 +184,7 @@ def make_stub_runner(
 
     defaults: dict[str, Any] = {
         "vllm_config": SimpleNamespace(
+            additional_config={},
             speculative_config=None,
             lora_config=None,
             load_config=SimpleNamespace(download_dir=None, ignore_patterns=[]),

@@ -20,6 +20,7 @@ from vllm_metal.attention.caches.turboquant import (
     V_QUANT_PARAMS,
     packed_dim,
 )
+from vllm_metal.metal.constants import KERNEL_HEAD_SIZES
 
 
 class MetalPagedKVCache:
@@ -58,6 +59,15 @@ class MetalPagedKVCache:
         cache._upstream_block_sizes = [spec.block_size for spec in specs]
         keys, values, key_scales, value_scales, zeros = [], [], [], [], []
         for name, spec in zip(names, specs, strict=True):
+            # Without a compiled kernel, the first request would fail to load
+            # one and take down EngineCore.
+            if spec.head_size not in KERNEL_HEAD_SIZES:
+                supported = ", ".join(str(size) for size in KERNEL_HEAD_SIZES)
+                raise NotImplementedError(
+                    "Metal paged attention does not support "
+                    f"head_dim={spec.head_size} (layer {name!r}); "
+                    f"supported head_dim values: {supported}."
+                )
             kv = storage.tensors[name].transpose(1, 2)
             if turboquant:
                 # K, V and all scales occupy the upstream content dimension.

@@ -110,16 +110,8 @@ class MetalWorker(WorkerBase):
         )
         self.metal_config = get_config()
 
-        # Apply TurboQuant config from --additional-config (needed because worker
-        # runs in a separate process and doesn't inherit the config singleton
-        # state set in MetalPlatform.check_and_update_config).
-        add = vllm_config.additional_config
-        if isinstance(add, dict) and add.get("turboquant"):
-            self.metal_config.turboquant = True
-            self.metal_config.k_quant = add.get("k_quant", "q8_0")
-            self.metal_config.v_quant = add.get("v_quant", "q3_0")
-            self.metal_config._validate_turboquant()
-        self.metal_config.apply_moe_expert_offload(add)
+        # Spawned workers do not inherit the platform process's config singleton.
+        self.metal_config.apply_turboquant(vllm_config.additional_config)
 
         # Disable custom all reduce (not supported on Metal)
         self.parallel_config.disable_custom_all_reduce = True
@@ -496,6 +488,9 @@ class MetalWorker(WorkerBase):
             self._metal_profiler = None
 
         if hasattr(self, "model_runner") and self.model_runner is not None:
+            expert_store = getattr(self.model_runner, "_expert_store", None)
+            if expert_store is not None:
+                expert_store.close()
             del self.model_runner
             self.model_runner = None
 

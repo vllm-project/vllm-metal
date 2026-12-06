@@ -33,11 +33,8 @@ from vllm_metal.stt.whisper.transcriber import WhisperTranscriber
 class TestValidateLanguage:
     """Tests for Whisper language validation."""
 
-    def test_none_defaults_to_en(self) -> None:
-        assert WhisperTranscriber.validate_language(None) == "en"
-
-    def test_none_with_no_default(self) -> None:
-        assert WhisperTranscriber.validate_language(None, default=None) is None
+    def test_omitted_language_keeps_auto_detection(self) -> None:
+        assert WhisperTranscriber.validate_language(None) is None
 
     def test_officially_supported(self) -> None:
         assert WhisperTranscriber.validate_language("en") == "en"
