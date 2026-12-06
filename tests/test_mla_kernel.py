@@ -719,3 +719,111 @@ def test_mla_rejects_mixed_dtypes_single_pass() -> None:
             scale=0.125,
         )
         mx.eval(out)
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("heads_per_tg", [1, 2], ids=["g1", "g2"])
+def test_mla_non_contiguous_queries_match_contiguous(
+    dtype: mx.Dtype, heads_per_tg: int
+) -> None:
+    """Head-major views from transpose().reshape() must match contiguous token-major Q."""
+    num_seqs, num_heads, block_size = 4, 4, 16
+    mx.random.seed(0)
+    q_nope_hm = mx.random.normal((1, num_heads, num_seqs, _KV_LORA_RANK)).astype(dtype)
+    q_pe_hm = mx.random.normal((1, num_heads, num_seqs, _QK_ROPE_HEAD_DIM)).astype(
+        dtype
+    )
+    latent_cache = mx.random.normal((num_seqs, block_size, _LATENT_DIM)).astype(dtype)
+    block_tables = mx.arange(num_seqs, dtype=mx.int32).reshape(num_seqs, 1)
+    context_lens = mx.array([12, 10, 14, 8], dtype=mx.uint32)
+    cu_seqlens_q = mx.arange(num_seqs + 1, dtype=mx.int32)
+    mx.eval(q_nope_hm, q_pe_hm, latent_cache, block_tables, context_lens, cu_seqlens_q)
+
+    # Exact layout produced by MLAPagedAttentionWrapper._kernel_fast_path_single_pass.
+    q_nope_view = q_nope_hm.transpose(0, 2, 1, 3).reshape(
+        num_seqs, num_heads, _KV_LORA_RANK
+    )
+    q_pe_view = q_pe_hm.transpose(0, 2, 1, 3).reshape(
+        num_seqs, num_heads, _QK_ROPE_HEAD_DIM
+    )
+    expected = metal_mla_paged_attention(
+        q_nope=mx.contiguous(q_nope_view),
+        q_pe=mx.contiguous(q_pe_view),
+        latent_cache=latent_cache,
+        block_tables=block_tables,
+        context_lens=context_lens,
+        cu_seqlens_q=cu_seqlens_q,
+        scale=0.125,
+        heads_per_tg=heads_per_tg,
+    )
+    actual = metal_mla_paged_attention(
+        q_nope=q_nope_view,
+        q_pe=q_pe_view,
+        latent_cache=latent_cache,
+        block_tables=block_tables,
+        context_lens=context_lens,
+        cu_seqlens_q=cu_seqlens_q,
+        scale=0.125,
+        heads_per_tg=heads_per_tg,
+    )
+    mx.eval(expected, actual)
+    np.testing.assert_array_equal(
+        np.array(actual.astype(mx.float32)), np.array(expected.astype(mx.float32))
+    )
+
+
+def test_mla_rejects_non_contiguous_latent_cache() -> None:
+    """Padded/strided latent_cache views must raise rather than copy or misread blocks."""
+    raw = mx.zeros((2, 16, _LATENT_DIM + 16), dtype=mx.float16)
+    strided_cache = raw[:, :, :_LATENT_DIM]
+    q_nope = mx.zeros((2, 4, _KV_LORA_RANK), dtype=mx.float16)
+    q_pe = mx.zeros((2, 4, _QK_ROPE_HEAD_DIM), dtype=mx.float16)
+    block_tables = mx.array([[0], [1]], dtype=mx.int32)
+    context_lens = mx.array([4, 4], dtype=mx.uint32)
+    cu_seqlens_q = mx.array([0, 1, 2], dtype=mx.int32)
+
+    with pytest.raises(RuntimeError, match="row-contiguous"):
+        out = metal_mla_paged_attention(
+            q_nope=q_nope,
+            q_pe=q_pe,
+            latent_cache=strided_cache,
+            block_tables=block_tables,
+            context_lens=context_lens,
+            cu_seqlens_q=cu_seqlens_q,
+            scale=0.125,
+        )
+        mx.eval(out)
+
+
+def test_mla_rejects_mismatched_q_tokens_and_metadata_dtype() -> None:
+    """Reject multi-token Q (which would read context_lens OOB) and bad metadata dtypes."""
+    q_nope = mx.zeros((2, 4, _KV_LORA_RANK), dtype=mx.float16)
+    q_pe = mx.zeros((2, 4, _QK_ROPE_HEAD_DIM), dtype=mx.float16)
+    latent_cache = mx.zeros((2, 16, _LATENT_DIM), dtype=mx.float16)
+    block_tables = mx.zeros((1, 1), dtype=mx.int32)
+    context_lens = mx.array([4], dtype=mx.uint32)
+    cu_seqlens_q = mx.array([0, 2], dtype=mx.int32)
+
+    with pytest.raises(RuntimeError, match="total_q_tokens == num_seqs"):
+        out = metal_mla_paged_attention(
+            q_nope=q_nope,
+            q_pe=q_pe,
+            latent_cache=latent_cache,
+            block_tables=block_tables,
+            context_lens=context_lens,
+            cu_seqlens_q=cu_seqlens_q,
+            scale=0.125,
+        )
+        mx.eval(out)
+
+    with pytest.raises(RuntimeError, match="metadata buffers"):
+        out = metal_mla_paged_attention(
+            q_nope=q_nope[:1],
+            q_pe=q_pe[:1],
+            latent_cache=latent_cache,
+            block_tables=block_tables.astype(mx.int64),
+            context_lens=context_lens,
+            cu_seqlens_q=mx.array([0, 1], dtype=mx.int32),
+            scale=0.125,
+        )
+        mx.eval(out)
