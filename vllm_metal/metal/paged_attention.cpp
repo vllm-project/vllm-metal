@@ -364,7 +364,9 @@ static void dispatch_paged_attention_nax(
                           num_kv_heads, softcap, block_tables, seq_lens,
                           cu_seqlens_q, block_size, sliding_window);
   enc.set_bytes(scale, 9);
-  enc.set_bytes(q_block_offset, 30);
+  if (cfg.HEADS_PER_TG == 1) {
+    enc.set_bytes(q_block_offset, 30);
+  }
   if (plan.use_sinks) {
     enc.set_input_array(*sinks, 18);
   }

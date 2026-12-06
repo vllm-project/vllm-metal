@@ -92,6 +92,81 @@ def test_nax_grouped_translated_pages_match_compact_cache(grouped_prefill_inputs
     ops._set_paged_dispatch_diagnostics(True)
 
 
+def test_all_grouped_specializations_execute(nax_prefill):
+    """Load and execute every compiled (dtype, head_size, block_size, width) kernel."""
+    import os
+
+    if os.environ.get("VLLM_METAL_NAX_GQA_PREFILL", "1") != "1":
+        pytest.skip("Grouped layout coverage requires GQA prefill enabled")
+    ops = nax_prefill
+    seq_lens = mx.array([16], mx.int32)
+    cu = mx.array([0, 16], mx.int32)
+    try:
+        for dtype in (mx.float16, mx.bfloat16):
+            for hs in (128, 256):
+                for bs in (8, 16, 32):
+                    num_blocks = 16 // bs
+                    bt_cur = mx.arange(num_blocks, dtype=mx.int32)[None, :]
+                    for hq, hkv, cores, width in (
+                        (2, 1, 40, 2),
+                        (3, 1, 40, 3),
+                        (16, 4, 1, 4),
+                    ):
+                        q = (mx.random.normal((16, hq, hs)) * 0.25).astype(dtype)
+                        k = (mx.random.normal((num_blocks, bs, hkv, hs)) * 0.25).astype(
+                            dtype
+                        )
+                        v = (mx.random.normal((num_blocks, bs, hkv, hs)) * 0.25).astype(
+                            dtype
+                        )
+                        ops._override_detected_gpu_core_count_for_test(cores)
+                        out = ops.paged_attention_primitive(
+                            q,
+                            k,
+                            v,
+                            hkv,
+                            hs**-0.5,
+                            0.0,
+                            bt_cur,
+                            seq_lens,
+                            cu,
+                            bs,
+                            16,
+                            -1,
+                        )
+                        mx.eval(out)
+                        assert ops.last_paged_dispatch() == "nax_grouped_prefill"
+                        assert ops.last_nax_heads_per_threadgroup() == width
+                        ops._override_detected_gpu_core_count_for_test(0)
+                        q_ref = mx.array(np.array(q.astype(mx.float32)), dtype)
+                        ref = ops.paged_attention_primitive(
+                            q_ref,
+                            k,
+                            v,
+                            hkv,
+                            hs**-0.5,
+                            0.0,
+                            bt_cur,
+                            seq_lens,
+                            cu,
+                            bs,
+                            16,
+                            -1,
+                            nax_split_hint=1,
+                        )
+                        mx.eval(ref)
+                        assert ops.last_paged_dispatch() == "nax_prefill"
+                        assert mx.all(mx.isfinite(out)) and mx.allclose(
+                            out.astype(mx.float32),
+                            ref.astype(mx.float32),
+                            rtol=1e-2,
+                            atol=1e-2,
+                        )
+    finally:
+        mx.synchronize()
+        ops._override_detected_gpu_core_count_for_test(-1)
+
+
 def _work(seqs):
     """seqs: (query tokens, cached context tokens) per sequence."""
     cu, kv = [0], []
