@@ -185,10 +185,12 @@ class _Attention(nn.Module):
             k = attn.k_sconv(k, key_input, conv)
             v = attn.v_sconv(v, value_input, conv)
         q, k, v, r = (t[0] for t in attn._prepare_heads(x, k, v))
-        if not attn.is_sliding and cfg.log_scaling_n_floor is not None:
-            tau = 1 + cfg.log_scaling_alpha * mx.log(
-                mx.maximum(runtime.positions() / cfg.log_scaling_n_floor, 1)
-            )
+        tau = (
+            None
+            if attn.is_sliding or cfg.log_scaling_n_floor is None
+            else runtime.log_scale(cfg.log_scaling_n_floor, cfg.log_scaling_alpha)
+        )
+        if tau is not None:
             q = (q.astype(mx.float32) * tau[:, None, None]).astype(x.dtype)
             r = (r.astype(mx.float32) * tau[:, None, None]).astype(x.dtype)
         group_index = runtime._groups[runtime.plan.attention_name(visit)]
@@ -259,27 +261,33 @@ class _Convolution(nn.Module):
         name = runtime.plan.conv_name(cache.visit, stream)
         index = runtime.conv_indices[name]
         views = runtime.conv_views
+        cache_view = views[index]
+        _, _, (block_stride, *_), _, cache_dtype = views.descriptors[index]
         tail = self.inner.kernel_size - 1
+        num_reqs, history_ids, page_coords, valid, write_ids, runs = runtime.conv_plan(
+            name
+        )
+
+        # Gather every request's pre-step history before scattering this step's
+        # packed inputs through the scheduler's slot_mapping.
+        states = gather_cache_rows(
+            cache_view, history_ids, block_stride, page_coords
+        ).astype(mx.float32)
+        states = states.reshape(num_reqs, tail, x.shape[-1])
+        if valid is not None:
+            states = mx.where(valid, states, 0)
+        views[index] = get_ops().gdn_state_scatter(
+            mx.depends(cache_view, [states]),
+            x[0].astype(cache_dtype),
+            write_ids,
+            paged=True,
+        )
+
         outputs = []
-        count, history_ids, valid, write_ids = runtime.decode_rows(name)
-        if count:
-            # Leading one-token requests run as one batch: one history gather,
-            # one upstream call and one scatter, whatever the batch size.
-            state = gather_cache_rows(
-                views[index], history_ids, views.descriptors[index][2][0]
-            ).astype(mx.float32)
-            state = state.reshape(count, tail, -1)
-            if valid is not None:
-                state = mx.where(valid, state, 0)
+        for req_lo, req_hi, tok_lo, tok_hi, seg_len in runs:
+            batch = req_hi - req_lo
             native_cache = ArraysCache(4)
-            native_cache[stream] = state
-            inputs = x[:, :count]
-            views[index] = get_ops().gdn_state_scatter(
-                views[index],
-                inputs[0].astype(views[index].dtype),
-                write_ids,
-                paged=True,
-            )
+            native_cache[stream] = states[req_lo:req_hi]
             extra = (
                 {}
                 if dynamic
@@ -287,53 +295,19 @@ class _Convolution(nn.Module):
                     "residual": (
                         None
                         if residual is None
-                        else residual[:, :count].reshape(count, 1, -1)
+                        else residual[:, tok_lo:tok_hi].reshape(batch, seg_len, -1)
                     ),
                     "output_dtype": output_dtype,
                 }
             )
             batched = self.inner(
-                inputs.reshape(count, 1, -1),
-                *(arg[:, :count].reshape(count, 1, -1) for arg in dynamic),
+                x[:, tok_lo:tok_hi].reshape(batch, seg_len, -1),
+                *(arg[:, tok_lo:tok_hi].reshape(batch, seg_len, -1) for arg in dynamic),
                 cache=native_cache,
                 **extra,
             )
-            outputs.append(batched.reshape(1, count, -1))
-        segments = list(runtime.segments())
-        for request, (lo, hi) in enumerate(segments[count:], start=count):
-            offset = runtime.context.offsets[request]
-            history = runtime.slots(name, request, max(0, offset - tail), offset)
-            state = gather_cache_rows(
-                views[index], history, views.descriptors[index][2][0]
-            ).astype(mx.float32)
-            if offset < tail:
-                state = mx.concatenate(
-                    [mx.zeros((tail - offset, x.shape[-1]), mx.float32), state]
-                )
-            native_cache = ArraysCache(4)
-            native_cache[stream] = state[None]
-            inputs = x[:, lo:hi]
-            slots = runtime.slots(name, request, offset, offset + hi - lo)
-            views[index] = get_ops().gdn_state_scatter(
-                views[index], inputs[0].astype(views[index].dtype), slots, paged=True
-            )
-            extra = (
-                {}
-                if dynamic
-                else {
-                    "residual": None if residual is None else residual[:, lo:hi],
-                    "output_dtype": output_dtype,
-                }
-            )
-            outputs.append(
-                self.inner(
-                    inputs,
-                    *(arg[:, lo:hi] for arg in dynamic),
-                    cache=native_cache,
-                    **extra,
-                )
-            )
-        return mx.concatenate(outputs, axis=1)
+            outputs.append(batched.reshape(1, batch * seg_len, -1))
+        return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
 
 
 class _Backbone(nn.Module):
@@ -419,20 +393,29 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
             self._memo[key] = build()
         return self._memo[key]
 
-    def positions(self) -> mx.array:
-        """One-based absolute position of every packed token."""
-        return self._per_forward("positions", self._build_positions)
-
-    def _build_positions(self):
-        offsets = self.context.offsets
-        return mx.array(
-            [
-                offset + 1 + i
-                for offset, (lo, hi) in zip(offsets, self.segments(), strict=True)
-                for i in range(hi - lo)
-            ],
-            dtype=mx.int32,
+    def log_scale(self, n_floor: int, alpha: float) -> mx.array | None:
+        """Per-token attention query/relative log scale, or None up to n_floor."""
+        return self._per_forward(
+            ("log_scale", n_floor, alpha),
+            lambda: self._build_log_scale(n_floor, alpha),
         )
+
+    def _build_log_scale(self, n_floor: int, alpha: float) -> mx.array | None:
+        segments = [
+            (offset, hi - lo)
+            for offset, (lo, hi) in zip(
+                self.context.offsets, self.segments(), strict=True
+            )
+        ]
+        if all(offset + length <= n_floor for offset, length in segments):
+            return None
+        positions = mx.concatenate(
+            [
+                mx.arange(offset + 1, offset + 1 + length, dtype=mx.int32)
+                for offset, length in segments
+            ]
+        )
+        return 1 + alpha * mx.log(mx.maximum(positions / n_floor, 1))
 
     def decode_routing_kwargs(self, length: int) -> dict[str, Any]:
         """Decode routing metadata and shared GQA length plan for this forward."""
@@ -460,57 +443,48 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
                 )
         return kwargs
 
-    def decode_rows(self, name: str):
-        """Count, history slots, history mask and write slots of the leading
-        one-token requests in ``name``'s KV group."""
+    def conv_plan(self, name: str):
+        """Per-forward gather coords, history mask, write slots, and length runs."""
         group = self._groups[name]
-        return self._per_forward(("decode", group), lambda: self._build_rows(group))
+        return self._per_forward(("conv", group), lambda: self._build_conv_plan(group))
 
-    def _build_rows(self, group_index: int):
+    def _build_conv_plan(self, group_index: int):
         ctx = self.context
-        count = 0
-        for lo, hi in self.segments():
-            if hi - lo != 1:
-                break
-            count += 1
-        if not count:
-            return 0, None, None, None
         group = ctx.kv_groups[group_index]
         block_size = group.block_size
         tail = self.plan.conv_kernel_size - 1
-        history, valid, write = [], [], []
-        for request in range(count):
+        segments = list(self.segments())
+        num_reqs = len(segments)
+
+        flat_ids, block_ids, row_ids, valid = [], [], [], []
+        for request in range(num_reqs):
             table, offset = group.block_tables[request], ctx.offsets[request]
             for position in range(offset - tail, offset):
                 valid.append(position >= 0)
                 # Rows before the sequence start read position 0 and are masked.
-                position = max(position, 0)
-                history.append(
-                    table[position // block_size] * block_size + position % block_size
-                )
-            write.append(table[offset // block_size] * block_size + offset % block_size)
-        mask = None if all(valid) else mx.array(valid).reshape(count, tail, 1)
-        return (
-            count,
-            mx.array(history, dtype=mx.int32),
-            mask,
-            mx.array(write, dtype=mx.int32),
-        )
+                clamped = max(position, 0)
+                block, row = table[clamped // block_size], clamped % block_size
+                block_ids.append(block)
+                row_ids.append(row)
+                flat_ids.append(block * block_size + row)
 
-    def slots(self, name: str, request: int, start: int, end: int):
-        group = self.context.kv_groups[self._groups[name]]
-        block_size = group.block_size
-        first = start // block_size
-        table = group.block_tables[request][
-            first : (end + block_size - 1) // block_size
-        ]
-        positions = mx.arange(start, end, dtype=mx.int32)
-        if start == end:
-            return positions
-        blocks = mx.array(table, dtype=mx.int32)
+        runs: list[tuple[int, int, int, int, int]] = []
+        for req_idx, (lo, hi) in enumerate(segments):
+            seg_len = hi - lo
+            if runs and runs[-1][4] == seg_len:
+                req_lo, _, tok_lo, _, _ = runs[-1]
+                runs[-1] = (req_lo, req_idx + 1, tok_lo, hi, seg_len)
+            else:
+                runs.append((req_idx, req_idx + 1, lo, hi, seg_len))
+
+        mask = None if all(valid) else mx.array(valid).reshape(num_reqs, tail, 1)
         return (
-            blocks[positions // block_size - first] * block_size
-            + positions % block_size
+            num_reqs,
+            mx.array(flat_ids, dtype=mx.int32),
+            (mx.array(block_ids, dtype=mx.int32), mx.array(row_ids, dtype=mx.int32)),
+            mask,
+            mx.array(group.slot_mapping, dtype=mx.int32),
+            tuple(runs),
         )
 
     def patch_model(self, model):
