@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Typed carriers for the hybrid paged runtime.
 
-``HybridLayerPlan`` owns layer topology, ``RecurrentStateGeometry`` owns
-state dimensions and ``StateFamilySpec`` owns per-family policy; a family
-owner in ``families/`` builds all three into one ``HybridRuntimePlan``.
+``HybridLayerPlan`` owns layer topology, ``StateFamilyPlan`` owns one family's
+layers, geometry and dtypes, and ``StateFamilySpec`` owns per-family policy; a
+family owner in ``families/`` builds them into one ``HybridRuntimePlan``.
 """
 
 from __future__ import annotations
@@ -89,7 +89,12 @@ class HybridLayerPlan:
         return self.attention_indices.index(layer_idx)
 
     def state_cache_index(self, layer_idx: int) -> int:
-        """Return the compact state ordinal owned by a state layer."""
+        """Return the compact state ordinal owned by a state layer.
+
+        This is the union ordinal across every state layer, kept for the
+        single-family path. Multi-family callers use
+        ``HybridRuntimePlan.family_for_layer(...).local_index(...)``.
+        """
         return self.state_indices.index(layer_idx)
 
 
@@ -136,24 +141,24 @@ class StateFamilySpec:
     mamba_type: MambaAttentionBackendEnum
     supported_cache_modes: tuple[str, ...]
     layer_name: str
+    # Number of state tensors the family binds per layer.
+    component_count: int = 2
+    # Whether the family implements verify-span staging and rollback.
+    supports_spec_verify: bool = False
 
 
 @dataclass(frozen=True, slots=True)
-class HybridRuntimePlan:
-    """Everything the hybrid runtime and cache sizing need for one model."""
+class StateFamilyPlan:
+    """One family's layers and the geometry/dtypes that size their state."""
 
-    layers: HybridLayerPlan
     family: StateFamilySpec
+    layers: tuple[int, ...]
     geometry: StateGeometry
     state_dtypes: tuple[torch.dtype, ...]
 
-    def __post_init__(self) -> None:
-        if len(self.state_dtypes) != len(self.geometry.state_shapes):
-            raise ValueError(
-                f"{self.family.label} state geometry has "
-                f"{len(self.geometry.state_shapes)} tensors, but upstream resolved "
-                f"{len(self.state_dtypes)} state dtypes"
-            )
+    def local_index(self, layer_idx: int) -> int:
+        """Return the family-local compact state ordinal for ``layer_idx``."""
+        return self.layers.index(layer_idx)
 
     def state_cache_spec(
         self,
@@ -162,12 +167,147 @@ class HybridRuntimePlan:
         page_size_padded: int | None,
         mamba_cache_mode: str,
     ) -> MambaSpec:
-        """Build the scheduler-visible state spec for one state layer."""
+        """Build the scheduler-visible state spec for one family layer."""
         return MambaSpec(
             shapes=self.geometry.state_shapes,
             dtypes=self.state_dtypes,
             block_size=mamba_block_size,
             page_size_padded=page_size_padded,
             mamba_type=self.family.mamba_type,
+            mamba_cache_mode=mamba_cache_mode,
+        )
+
+
+def _validate_family_plan(plan: StateFamilyPlan) -> None:
+    if not plan.family.layer_name:
+        raise ValueError(f"state family {plan.family.label!r} requires a layer_name")
+    if not plan.layers:
+        raise ValueError(f"state family {plan.family.label!r} owns no layers")
+    if list(plan.layers) != sorted(plan.layers) or len(set(plan.layers)) != len(
+        plan.layers
+    ):
+        raise ValueError(
+            f"state family {plan.family.label!r} layers must be strictly ascending"
+        )
+    if len(plan.state_dtypes) != len(plan.geometry.state_shapes):
+        raise ValueError(
+            f"{plan.family.label} state geometry has "
+            f"{len(plan.geometry.state_shapes)} tensors, but {len(plan.state_dtypes)} "
+            "state dtypes were resolved"
+        )
+    if len(plan.geometry.state_shapes) != plan.family.component_count:
+        raise ValueError(
+            f"{plan.family.label} state family declares "
+            f"{plan.family.component_count} components, but its geometry has "
+            f"{len(plan.geometry.state_shapes)} state tensors"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HybridRuntimePlan:
+    """Everything the hybrid runtime and cache sizing need for one model.
+
+    The singular ``family``/``geometry``/``state_dtypes`` fields remain the
+    primary family for backward compatibility. ``state_families`` is the
+    authoritative list and is synthesized from the singular fields when a
+    single family builds the plan without passing it.
+    """
+
+    layers: HybridLayerPlan
+    family: StateFamilySpec
+    geometry: StateGeometry
+    state_dtypes: tuple[torch.dtype, ...]
+    state_families: tuple[StateFamilyPlan, ...] | None = None
+
+    def __post_init__(self) -> None:
+        families = self.state_families
+        if families is None:
+            if self.layers.state_indices:
+                families = (
+                    StateFamilyPlan(
+                        family=self.family,
+                        layers=self.layers.state_indices,
+                        geometry=self.geometry,
+                        state_dtypes=self.state_dtypes,
+                    ),
+                )
+            else:
+                families = ()
+            object.__setattr__(self, "state_families", families)
+        elif not families:
+            raise ValueError("state_families must not be empty")
+
+        primary = families[0]
+        if (primary.family, primary.geometry, primary.state_dtypes) != (
+            self.family,
+            self.geometry,
+            self.state_dtypes,
+        ):
+            raise ValueError(
+                "HybridRuntimePlan primary family must match the singular "
+                "family/geometry/state_dtypes fields"
+            )
+
+        assigned: list[int] = []
+        labels: set[str] = set()
+        for plan in families:
+            _validate_family_plan(plan)
+            if plan.family.label in labels:
+                raise ValueError(
+                    f"duplicate state family {plan.family.label!r} in one plan"
+                )
+            labels.add(plan.family.label)
+            for layer_idx in plan.layers:
+                if not self.layers.is_state_layer(layer_idx):
+                    raise ValueError(
+                        f"state family {plan.family.label!r} owns layer {layer_idx}, "
+                        "which is not a state layer in the hybrid plan"
+                    )
+            assigned.extend(plan.layers)
+
+        if sorted(assigned) != list(self.layers.state_indices):
+            raise ValueError(
+                "state family layer assignments must partition the model's state "
+                f"layers; assigned {sorted(assigned)}, expected "
+                f"{list(self.layers.state_indices)}"
+            )
+
+    @property
+    def is_multi_family(self) -> bool:
+        return len(self.state_families) > 1
+
+    def family_for_layer(self, layer_idx: int) -> StateFamilyPlan | None:
+        """Return the family owning ``layer_idx``, or None for non-state layers."""
+        for plan in self.state_families:
+            if layer_idx in plan.layers:
+                return plan
+        return None
+
+    def supports_cache_mode(self, mode: str) -> bool:
+        """Return whether every state family supports ``mode``."""
+        return bool(self.state_families) and all(
+            mode in plan.family.supported_cache_modes for plan in self.state_families
+        )
+
+    def state_cache_spec(
+        self,
+        *,
+        mamba_block_size: int,
+        page_size_padded: int | None,
+        mamba_cache_mode: str,
+    ) -> MambaSpec:
+        """Build the shared state spec for a single-family plan.
+
+        Multi-family plans must ask each ``StateFamilyPlan`` directly, because
+        their shapes, dtypes and mamba types differ.
+        """
+        if len(self.state_families) != 1:
+            raise ValueError(
+                "state_cache_spec requires exactly one state family; use "
+                "StateFamilyPlan.state_cache_spec for multi-family plans"
+            )
+        return self.state_families[0].state_cache_spec(
+            mamba_block_size=mamba_block_size,
+            page_size_padded=page_size_padded,
             mamba_cache_mode=mamba_cache_mode,
         )

@@ -28,6 +28,8 @@ SHORTCONV_FAMILY = StateFamilySpec(
     mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
     supported_cache_modes=("none", "align"),
     layer_name="conv",
+    # ShortConv keeps only the pre-conv tail; there is no recurrent SSM pool.
+    component_count=1,
 )
 
 

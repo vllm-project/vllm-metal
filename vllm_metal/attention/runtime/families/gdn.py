@@ -117,6 +117,8 @@ GDN_FAMILY = StateFamilySpec(
     # Scheduler-side mamba caching strategies the GDN state path implements.
     supported_cache_modes=("none", "align"),
     layer_name="linear_attn",
+    # Verify-span staging and acceptance rollback live in gdn_spec.
+    supports_spec_verify=True,
 )
 
 
