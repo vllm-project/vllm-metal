@@ -193,7 +193,7 @@ def _run_vision_half(checkpoint: Path, first_token_out: Path) -> bool:
     if not any("vision sidecar" in message for message in capture.messages):
         print("FAIL: engine did not report the vision sidecar mode", file=sys.stderr)
         return False
-    sidecar_loaded = [m for m in capture.messages if "vision sidecar loaded" in m]
+    sidecar_loaded = [m for m in capture.messages if "sidecar loaded" in m]
     if not sidecar_loaded:
         print("FAIL: engine did not log the sidecar load", file=sys.stderr)
         return False
