@@ -857,9 +857,10 @@ class TestSinglePassRouting:
         "num_heads,batch_size,expected_g",
         [
             (1, 1, 1),  # odd num_heads → fall back to G=1
-            (16, 1, 1),  # B=1 small H → G=1 (better single-TG utilization)
-            (16, 8, 2),  # B*H ≳ 30 → G=2 wins
-            (32, 1, 2),  # B=1 but H≥32 → G=2 saturates GPU
+            (16, 1, 2),  # even num_heads → G=2 even at B=1
+            (20, 1, 2),  # GLM-4.7-Flash H=20 at B=1 → G=2
+            (16, 8, 2),
+            (32, 1, 2),
         ],
     )
     def test_pick_heads_per_tg(

@@ -364,17 +364,12 @@ class MLAPagedAttentionWrapper(nn.Module):
     @staticmethod
     def _pick_heads_per_tg(num_heads: int, batch_size: int) -> int:
         """Pick HEADS_PER_TG (G) for the single-pass kernel. G=2 packs 2
-        query heads into one threadgroup so each K/V load is reused for
-        2 dot products; G=1 keeps the wider NUM_THREADS=1024 layout for
-        cells too small to saturate the GPU. Bench on M5 Max (RFC #360)
-        shows G=2 wins once B*H ≳ 30 launched threadgroups; B=1 with
-        small H stays on G=1. Falls back to G=1 when num_heads is odd
+        query heads into one threadgroup (NUM_THREADS=512) so each K/V load
+        is reused across 2 dot products and avoids the 1024-thread register
+        pressure of G=1; falls back to G=1 only when num_heads is odd
         (kernel requires num_heads % G == 0)."""
-        if num_heads % 2 != 0:
-            return 1
-        if batch_size == 1 and num_heads < 32:
-            return 1
-        return 2
+        del batch_size
+        return 2 if num_heads % 2 == 0 else 1
 
     def _kernel_fast_path_single_pass(
         self,

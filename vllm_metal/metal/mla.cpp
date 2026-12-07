@@ -133,18 +133,17 @@ static MlaAttentionPlan make_mla_attention_plan(
                       std::to_string(spec.partition_size);
   bool use_partitioning = false;
   std::string hash_name = kname + "_part" + (use_partitioning ? "1" : "0");
-  // Threadgroup memory:
-  //   max_scores[G * BN] + sum_exp_scores[G * BN] + outputs[BD * BD]
-  // The outputs buffer must be sized for the maximum write offset
-  // `lane*BD + sg`, which reaches (BD-1)*BD + (BN-1). Using BD*BD always
-  // (rather than BN*BD) gives enough room across all G; on G=1 (BN=BD=32)
-  // they coincide.
-  // For G=1, NT=1024: 2*32 + 32*32 = 1088 fp32 ≈ 4.3 KB.
-  // For G=2, NT=512:  2*2*16 + 32*32 = 1088 fp32 ≈ 4.3 KB.
+  // Threadgroup memory mirrors Phase C in kernels_v2/mla.metal:
+  //   max_scores[G * BN] + sum_exp_scores[G * BN] +
+  //   outputs[MERGE_CHUNK * BD * (BN + 1)]
+  // For G=1 (NT=1024, BN=32, MERGE_CHUNK=1): (64 + 1*32*33) * 4 = 4,480 B.
+  // For G=2 (NT=512,  BN=16, MERGE_CHUNK=4): (64 + 4*32*17) * 4 = 8,960 B.
   const int BD = 32;
   const int BN = spec.num_threads / BD;
-  size_t shmem =
-      static_cast<size_t>((2 * heads_per_tg * BN + BD * BD) * sizeof(float));
+  const int out_stride = BN + 1;
+  const int merge_chunk = (BN == 16) ? 4 : 1;
+  size_t shmem = static_cast<size_t>(
+      (2 * heads_per_tg * BN + merge_chunk * BD * out_stride) * sizeof(float));
   return {std::move(kname), std::move(hash_name), use_partitioning, shmem,
           num_heads / heads_per_tg, total_q_tokens, spec.num_threads};
 }

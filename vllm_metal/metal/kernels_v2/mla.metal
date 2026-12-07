@@ -76,14 +76,12 @@ constant bool mla_use_partitioning [[function_constant(10)]];
 //   q_pe_local   : HEADS_PER_TG * QK_ROPE_HEAD_DIM / BD   fp32
 //   v_local      : HEADS_PER_TG * KV_LORA_RANK / BD       fp32   (V acc)
 // Threadgroup memory:
-//   max_scores[HEADS_PER_TG * BN]      fp32
-//   sum_exp_scores[HEADS_PER_TG * BN]  fp32
-//   outputs[BD * BD]                   fp32  (transpose buffer for cross-
-//                                             simdgroup O reduce, reused
-//                                             across heads. Sized for the
-//                                             write index `lane*BD + sg`,
-//                                             which reaches (BD-1)*BD +
-//                                             (BN-1) for any BN ≤ BD.)
+//   max_scores[HEADS_PER_TG * BN]                  fp32
+//   sum_exp_scores[HEADS_PER_TG * BN]              fp32
+//   outputs[MERGE_CHUNK * BD * (BN + 1)]           fp32  (padded transpose
+//                                                         buffer for cross-
+//                                                         simdgroup O reduce,
+//                                                         reused across heads)
 
 template <typename T, int KV_LORA_RANK, int QK_ROPE_HEAD_DIM, int BLOCK_SIZE,
           int HEADS_PER_TG, int NUM_THREADS, int NUM_SIMD_LANES,
@@ -281,7 +279,11 @@ template <typename T, int KV_LORA_RANK, int QK_ROPE_HEAD_DIM, int BLOCK_SIZE,
   // must cover NUM_PASSES = BD/BN slices to reach full coverage. NUM_PASSES=1
   // for the BN=BD=32 default.
   constexpr int NUM_PASSES = BD / BN;
+  constexpr int OUT_STRIDE = BN + 1;
+  constexpr int MERGE_CHUNK = (BN == 16) ? 4 : 1;
   static_assert(BD % BN == 0, "BD must be divisible by BN");
+  static_assert(V_PER_THREAD % MERGE_CHUNK == 0,
+                "V_PER_THREAD must be divisible by MERGE_CHUNK");
 #pragma unroll
   for (int h = 0; h < HEADS_PER_TG; h++) {
     const float my_simdgroup_max =
@@ -295,41 +297,41 @@ template <typename T, int KV_LORA_RANK, int QK_ROPE_HEAD_DIM, int BLOCK_SIZE,
     const float inv_global = (global_sum > 0.0f) ? (1.0f / global_sum) : 0.0f;
 
     // Transpose-via-shmem merge across simdgroups.
-    //   write: outputs[lane * BD + sg] = v_local[i]
-    //          → entry at offset (lane * BD + sg) holds simdgroup-sg lane-lane's
-    //            partial for dim (lane * V_PER_THREAD + i). Only sg in [0, BN)
-    //            is written, so the BN-wide dim of `outputs` is sparse when
-    //            BN<BD.
-    //   read:  outputs[(p * BN + sg) * BD + lane]
-    //          → simdgroup sg's lane `l` picks up source-lane (p*BN+sg)
-    //            simdgroup-l's partial; simd_sum across lanes-of-reader sums
-    //            across source-simdgroups for that fixed source-lane. Only
-    //            lanes l < BN have valid data in shmem; lanes l >= BN must
-    //            contribute 0 to the simd_sum.
-    // After simd_sum, simdgroup `sg` holds final values for dim slice
-    // [(p * BN + sg) * V_PER_THREAD, (p * BN + sg + 1) * V_PER_THREAD).
-    // We write to device memory immediately rather than buffering
-    // NUM_PASSES * V_PER_THREAD floats per thread — the v_final[] register
-    // array would push larger HEADS_PER_TG variants over the per-thread
-    // register budget.
+    // Padded row stride (OUT_STRIDE = BN + 1) eliminates 32-way bank conflicts
+    // on writes, and hoisting the dim loop outside `p` writes each v_local
+    // element once across all NUM_PASSES passes. On G=2 (BN=16), MERGE_CHUNK=4
+    // batches four dims per barrier pair in 8.75 KB of threadgroup memory,
+    // cutting Phase C barriers from 128 to 15 while keeping reduction order
+    // bit-identical.
     const int head_idx = head_idx_base + h;
     device T *out_base = USE_PARTITIONING
         ? (out +
-           ((q_token_idx * num_heads + head_idx) * max_num_partitions +
+           ((int64_t)(q_token_idx * num_heads + head_idx) * max_num_partitions +
             partition_idx) * KV_LORA_RANK)
-        : (out + (q_token_idx * num_heads + head_idx) * KV_LORA_RANK);
+        : (out + (int64_t)(q_token_idx * num_heads + head_idx) * KV_LORA_RANK);
 #pragma unroll
-    for (int p = 0; p < NUM_PASSES; p++) {
+    for (int ic = 0; ic < V_PER_THREAD; ic += MERGE_CHUNK) {
 #pragma unroll
-      for (int i = 0; i < V_PER_THREAD; i++) {
-        outputs[lane * BD + sg] = v_local[h * V_PER_THREAD + i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float other =
-            (lane < BN) ? outputs[(p * BN + sg) * BD + lane] : 0.0f;
-        const float final_val = simd_sum(other * rescale) * inv_global;
-        if (lane == 0) {
-          out_base[(p * BN + sg) * V_PER_THREAD + i] = T(final_val);
+      for (int c = 0; c < MERGE_CHUNK; c++) {
+        outputs[(c * BD + lane) * OUT_STRIDE + sg] =
+            v_local[h * V_PER_THREAD + ic + c];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (int p = 0; p < NUM_PASSES; p++) {
+        const int dst_row = p * BN + sg;
+#pragma unroll
+        for (int c = 0; c < MERGE_CHUNK; c++) {
+          const float other =
+              (lane < BN) ? outputs[(c * BD + dst_row) * OUT_STRIDE + lane]
+                          : 0.0f;
+          const float final_val = simd_sum(other * rescale) * inv_global;
+          if (lane == 0) {
+            out_base[dst_row * V_PER_THREAD + ic + c] = T(final_val);
+          }
         }
+      }
+      if (h < HEADS_PER_TG - 1 || ic + MERGE_CHUNK < V_PER_THREAD) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
     }
