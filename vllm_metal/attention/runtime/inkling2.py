@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -134,6 +134,16 @@ class _ConvContext:
     def advance(self, count: int) -> None:
         # Absolute positions come from the scheduler, once per forward.
         pass
+
+
+class _ConvRun(NamedTuple):
+    """Adjacent requests sharing segment ``length``."""
+
+    req_start: int
+    req_end: int
+    tok_start: int
+    tok_end: int
+    length: int
 
 
 # Match the upstream FP32 dot and rounding without constructing a Q-by-K mask.
@@ -272,9 +282,9 @@ class _ConvolutionBase(nn.Module):
         )
         return states, runs
 
-    def _cache(self, states: mx.array, req_lo: int, req_hi: int) -> ArraysCache:
+    def _cache(self, states: mx.array, run: _ConvRun) -> ArraysCache:
         native_cache = ArraysCache(4)
-        native_cache[self.inner.conv_idx] = states[req_lo:req_hi]
+        native_cache[self.inner.conv_idx] = states[run.req_start : run.req_end]
         return native_cache
 
 
@@ -286,19 +296,21 @@ class _StaticConvolution(_ConvolutionBase):
             )
         states, runs = self._prepare_runs(x, cache.visit)
         outputs = []
-        for req_lo, req_hi, tok_lo, tok_hi, seg_len in runs:
-            batch = req_hi - req_lo
+        for run in runs:
+            batch = run.req_end - run.req_start
             outputs.append(
                 self.inner(
-                    x[:, tok_lo:tok_hi].reshape(batch, seg_len, -1),
-                    cache=self._cache(states, req_lo, req_hi),
+                    x[:, run.tok_start : run.tok_end].reshape(batch, run.length, -1),
+                    cache=self._cache(states, run),
                     residual=(
                         None
                         if residual is None
-                        else residual[:, tok_lo:tok_hi].reshape(batch, seg_len, -1)
+                        else residual[:, run.tok_start : run.tok_end].reshape(
+                            batch, run.length, -1
+                        )
                     ),
                     output_dtype=output_dtype,
-                ).reshape(1, batch * seg_len, -1)
+                ).reshape(1, batch * run.length, -1)
             )
         return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
 
@@ -309,14 +321,16 @@ class _DynamicConvolution(_ConvolutionBase):
             return self.inner(x, dynamic_input, cache=cache, mask=mask)
         states, runs = self._prepare_runs(x, cache.visit)
         outputs = []
-        for req_lo, req_hi, tok_lo, tok_hi, seg_len in runs:
-            batch = req_hi - req_lo
+        for run in runs:
+            batch = run.req_end - run.req_start
             outputs.append(
                 self.inner(
-                    x[:, tok_lo:tok_hi].reshape(batch, seg_len, -1),
-                    dynamic_input[:, tok_lo:tok_hi].reshape(batch, seg_len, -1),
-                    cache=self._cache(states, req_lo, req_hi),
-                ).reshape(1, batch * seg_len, -1)
+                    x[:, run.tok_start : run.tok_end].reshape(batch, run.length, -1),
+                    dynamic_input[:, run.tok_start : run.tok_end].reshape(
+                        batch, run.length, -1
+                    ),
+                    cache=self._cache(states, run),
+                ).reshape(1, batch * run.length, -1)
             )
         return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
 
@@ -469,14 +483,16 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
                 block_ids.append(block)
                 row_ids.append(row)
 
-        runs: list[tuple[int, int, int, int, int]] = []
+        runs: list[_ConvRun] = []
         for req_idx, (lo, hi) in enumerate(segments):
-            seg_len = hi - lo
-            if runs and runs[-1][4] == seg_len:
-                req_lo, _, tok_lo, _, _ = runs[-1]
-                runs[-1] = (req_lo, req_idx + 1, tok_lo, hi, seg_len)
+            length = hi - lo
+            if runs and runs[-1].length == length:
+                prev = runs[-1]
+                runs[-1] = _ConvRun(
+                    prev.req_start, req_idx + 1, prev.tok_start, hi, length
+                )
             else:
-                runs.append((req_idx, req_idx + 1, lo, hi, seg_len))
+                runs.append(_ConvRun(req_idx, req_idx + 1, lo, hi, length))
 
         mask = None if all(valid) else mx.array(valid).reshape(num_reqs, tail, 1)
         return (
