@@ -7,7 +7,6 @@ import mlx.core as mx
 import numpy as np
 import pytest
 import torch
-from torch._inductor.exc import InductorError
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
@@ -24,7 +23,6 @@ from vllm_metal.v1.model_runner import (
     _ExecutionBatch,
 )
 from vllm_metal.v1.sampling import Sampler, SamplingMetadata
-from vllm_metal.v1.sampling.ops import logprobs as logprob_ops
 from vllm_metal.v1.sampling.torch_utils import make_tensor_with_pad
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
@@ -1512,44 +1510,9 @@ def test_vllm_metal_no_longer_imports_removed_v1_sampling_modules() -> None:
     assert offenders == []
 
 
-def test_logprob_ranks_fall_back_when_the_kernel_cannot_compile(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A missing or broken C++ toolchain must not fail logprobs requests."""
-    calls = 0
-
-    def no_compiler(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-        nonlocal calls
-        calls += 1
-        raise InductorError(RuntimeError("No working C++ compiler found"), None)
-
-    monkeypatch.setattr(logprob_ops, "_compiled_count_greater_than", no_compiler)
-    monkeypatch.setattr(logprob_ops, "_use_compiled", True)
+def test_gather_logprobs_runs_eagerly_without_torch_compile() -> None:
     logprobs = torch.log_softmax(torch.tensor([[0.0, 3.0, 1.0, 2.0]]), dim=-1)
-    with caplog.at_level("WARNING", logger=logprob_ops.__name__):
-        for _ in range(2):
-            result = Sampler.gather_logprobs(logprobs, 2, torch.tensor([3]))
-            assert result.selected_token_ranks.tolist() == [2]
-            assert result.logprob_token_ids.tolist() == [[3, 1, 3]]
-    assert calls == 1
-    assert len(caplog.records) == 1
-
-
-def test_logprob_ranks_do_not_hide_kernel_runtime_errors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Only compile failures fall back; other errors still reach the caller."""
-    calls = 0
-
-    def failing_kernel(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-        nonlocal calls
-        calls += 1
-        raise RuntimeError("kernel failed")
-
-    monkeypatch.setattr(logprob_ops, "_compiled_count_greater_than", failing_kernel)
-    monkeypatch.setattr(logprob_ops, "_use_compiled", True)
-    logprobs = torch.log_softmax(torch.tensor([[0.0, 3.0, 1.0, 2.0]]), dim=-1)
-    for _ in range(2):
-        with pytest.raises(RuntimeError, match="kernel failed"):
-            Sampler.gather_logprobs(logprobs, 2, torch.tensor([3]))
-    assert calls == 2
+    with torch.compiler.set_stance("fail_on_recompile"):
+        result = Sampler.gather_logprobs(logprobs, 2, torch.tensor([3]))
+    assert result.selected_token_ranks.tolist() == [2]
+    assert result.logprob_token_ids.tolist() == [[3, 1, 3]]
