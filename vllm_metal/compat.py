@@ -379,21 +379,6 @@ def _cached_tokenizer_json_path(
 
     try:
         cached = cached_file(path_or_repo_id, "tokenizer.json", **cached_kwargs)
-    except TypeError:
-        # Older transformers releases have a narrower cached_file signature.
-        fallback_kwargs = {
-            key: value
-            for key, value in cached_kwargs.items()
-            if not key.startswith("_") and key != "token"
-        }
-        try:
-            cached = cached_file(
-                path_or_repo_id,
-                "tokenizer.json",
-                **fallback_kwargs,
-            )
-        except Exception:
-            return None
     except Exception:
         return None
 

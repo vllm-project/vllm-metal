@@ -319,16 +319,20 @@ def test_lmcache_backend_rejected() -> None:
 
 
 def test_validate_metal_support_guards() -> None:
-    """Only a single full-attention group reaches the offload path."""
+    """Dense attention and full attention with aligned GDN reach offload."""
     import torch
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.core.single_type_kv_cache_manager import (
         FullAttentionManager,
+        MambaManager,
         SlidingWindowManager,
     )
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
         HiddenStateCacheSpec,
+        KVCacheConfig,
         KVCacheGroup,
+        MambaSpec,
         MLAAttentionSpec,
     )
 
@@ -351,11 +355,46 @@ def test_validate_metal_support_guards() -> None:
         )
         validate_metal_support(SimpleNamespace(kv_cache_groups=[group]))
 
-    with pytest.raises(NotImplementedError, match="2 groups"):
-        group = KVCacheGroup.from_layers(
-            {"layer0": FullAttentionManager.layer_config(full)}
+    attention = KVCacheGroup.from_layers(
+        {"attention": FullAttentionManager.layer_config(full)}
+    )
+    gdn = MambaSpec(
+        block_size=16,
+        shapes=((2, 16), (4, 16, 16)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    state = KVCacheGroup.from_layers(
+        {"state": MambaManager.layer_config(gdn, enable_prefix_caching=True)}
+    )
+    validate_metal_support(KVCacheConfig(2, [], [attention, state]))
+    # Without prefix caching a Mamba page is a mutable per-request slot,
+    # not a checkpoint that can be restored by its prefix hash.
+    uncheckpointed = KVCacheGroup.from_layers(
+        {"state": MambaManager.layer_config(gdn, enable_prefix_caching=False)}
+    )
+    with pytest.raises(NotImplementedError, match="aligned GDN"):
+        validate_metal_support(KVCacheConfig(2, [], [attention, uncheckpointed]))
+    with pytest.raises(NotImplementedError, match="aligned GDN"):
+        validate_metal_support(KVCacheConfig(2, [], [attention, attention]))
+    with pytest.raises(NotImplementedError, match="aligned GDN"):
+        validate_metal_support(
+            KVCacheConfig(
+                2,
+                [],
+                [
+                    attention,
+                    KVCacheGroup.from_layers(
+                        {
+                            "state": MambaManager.layer_config(
+                                gdn, enable_prefix_caching=True
+                            )
+                        },
+                        enable_kv_transfer=False,
+                    ),
+                ],
+            )
         )
-        validate_metal_support(SimpleNamespace(kv_cache_groups=[group, group]))
     with pytest.raises(NotImplementedError, match="SlidingWindowManager"):
         check(full, manager=SlidingWindowManager.layer_config(full, sliding_window=128))
     # MLA keeps one latent head per token and offloads like full attention.
@@ -440,14 +479,29 @@ def test_pooling_rejected_at_config_time() -> None:
         MetalPlatform.check_and_update_config(vllm_config)
 
 
-@pytest.mark.parametrize("use_mla", [False, True])
-def test_hybrid_rejected_at_config_time(use_mla: bool) -> None:
-    """Hybrids fail before the weights load: Qwen3.5 (use_mla=False), and Ling
-    and Kimi Linear (use_mla=True), which the old use_mla check refused here."""
+@pytest.mark.parametrize(
+    ("model_type", "state_family"),
+    [
+        ("lfm2", "shortconv"),
+        ("granitemoehybrid", "granite"),
+        ("nemotron_h", "nemotron_h"),
+    ],
+)
+def test_non_gdn_hybrid_offloading_fails_before_prefix_cache_validation(
+    model_type: str, state_family: str
+) -> None:
     vllm_config = _base_config(kv_offloading_size=1.0)
-    vllm_config.model_config.use_mla = use_mla
     vllm_config.model_config.is_hybrid = True
-    with pytest.raises(NotImplementedError, match="single full-attention KV cache"):
+    vllm_config.model_config.hf_text_config.model_type = model_type
+    with pytest.raises(NotImplementedError, match=state_family):
+        configure_kv_offloading(vllm_config)
+
+
+def test_gdn_hybrid_offloading_requires_prefix_caching() -> None:
+    vllm_config = _base_config(kv_offloading_size=1.0)
+    vllm_config.model_config.is_hybrid = True
+    vllm_config.model_config.hf_text_config.model_type = "qwen3_5"
+    with pytest.raises(NotImplementedError, match="--enable-prefix-caching"):
         configure_kv_offloading(vllm_config)
 
 

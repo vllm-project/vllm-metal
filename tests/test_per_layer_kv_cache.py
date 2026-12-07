@@ -437,6 +437,34 @@ class TestUpstreamAttentionStorage:
         assert cache.group_index_for_layer(1) == 1
         assert cache.block_size_for_layer(1) == 16
 
+    def test_rejects_head_size_without_kernel_on_any_layer(self) -> None:
+        """Checks every layer's head size, not only the first layer's."""
+        names = ("layers.0.self_attn", "layers.1.self_attn")
+        groups = [
+            KVCacheGroup.from_layers(
+                {
+                    name: FullAttentionManager.layer_config(
+                        AttentionSpec(
+                            block_size=16,
+                            num_kv_heads=num_kv_heads,
+                            head_size=head_size,
+                            dtype=torch.bfloat16,
+                        )
+                    )
+                }
+            )
+            # KV heads keep the groups' page sizes equal, as vLLM requires.
+            for name, num_kv_heads, head_size in zip(
+                names, (1, 8), (256, 32), strict=True
+            )
+        ]
+        config = config_from_vllm_groups(groups, 2)
+
+        with pytest.raises(
+            NotImplementedError, match=r"head_dim=32 \(layer 'layers\.1\.self_attn'\)"
+        ):
+            MetalPagedKVCache.from_upstream(KVCacheStorage(config), names)
+
     def test_cache_policy_binds_engine_layout_without_preallocation(
         self, monkeypatch
     ) -> None:

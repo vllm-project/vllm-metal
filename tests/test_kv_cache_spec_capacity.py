@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import mlx.core as mx
 import torch
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_planning import get_uniform_page_size
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
 from tests.stub_runner import (
@@ -26,7 +25,9 @@ POOL_BLOCKS = 1000
 def _engine_blocks(specs: dict, metal_per_block: int) -> int:
     """Replicate vLLM's sizing: available_memory // page_size // group_size."""
     available = POOL_BLOCKS * metal_per_block
-    return available // get_uniform_page_size(list(specs.values())) // len(specs)
+    page_sizes = {spec.page_size_bytes for spec in specs.values()}
+    assert len(page_sizes) == 1
+    return available // page_sizes.pop() // len(specs)
 
 
 def _policy(

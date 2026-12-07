@@ -521,7 +521,7 @@ class TestHybridPatchModel:
             ModelArgs(**{**NEMOTRON_H_TINY_ARGS, "hybrid_override_pattern": "M-*M"})
         )
         runtime = _make_nemotron_runtime()
-        initialize_hybrid_runtime(runtime, 2, num_kv_heads=2, head_dim=8)
+        initialize_hybrid_runtime(runtime, 2, num_kv_heads=2)
 
         patched = runtime.patch_model(model)
 
@@ -539,11 +539,11 @@ class TestHybridPatchModel:
             ModelArgs(**{**NEMOTRON_H_TINY_ARGS, "hybrid_override_pattern": "M-*M"})
         )
         runtime_a = _make_nemotron_runtime()
-        initialize_hybrid_runtime(runtime_a, 2, num_kv_heads=2, head_dim=8)
+        initialize_hybrid_runtime(runtime_a, 2, num_kv_heads=2)
         runtime_a.patch_model(model)
         wrapper_before = model.layers[3].mixer
         runtime_b = _make_nemotron_runtime()
-        initialize_hybrid_runtime(runtime_b, 2, num_kv_heads=2, head_dim=8)
+        initialize_hybrid_runtime(runtime_b, 2, num_kv_heads=2)
 
         patched = runtime_b.patch_model(model)
 
@@ -559,7 +559,7 @@ class TestHybridPatchModel:
             ),
             dtype=mx.bfloat16,
         )
-        initialize_hybrid_runtime(runtime, 2, num_kv_heads=2, head_dim=8)
+        initialize_hybrid_runtime(runtime, 2, num_kv_heads=2)
         model = Model(
             ModelArgs(**{**NEMOTRON_H_TINY_ARGS, "hybrid_override_pattern": "M-*M"})
         )

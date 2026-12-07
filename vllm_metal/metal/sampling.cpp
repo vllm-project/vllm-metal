@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// MLX graph adapter for the same Gumbel-max shader used by PyTorch MPS.
+// MLX graph adapters for sampling shaders shared with PyTorch MPS.
 #include "ops_internal.h"
 
 constexpr int64_t kSamplingBlockSize = 1024;
+// Must match SF_THREADGROUP_SIZE in sampling_filter.metal.
+constexpr int kSamplingFilterThreadgroupSize = 512;
 
 class GumbelSamplePrimitive : public Primitive {
  public:
@@ -75,4 +77,54 @@ array gumbel_sample_primitive_fn(
   // Candidate order may differ from vocabulary order. Break ties by token ID.
   auto winning_ids = where(equal(scores, best, s), ids, array(INT64_MAX), s);
   return min(winning_ids, 1, false, s);
+}
+
+// MLX keeps the input logits available to other graph consumers.
+class SamplingFilterPrimitive : public Primitive {
+ public:
+  using Primitive::Primitive;
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("SamplingFilterPrimitive only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    auto& output = outputs[0];
+    output.set_data(allocator::malloc(output.nbytes()));
+    auto s = stream();
+    auto& device = metal::device(s.device);
+    auto* library = device.get_library("sampling_kern");
+    auto name = "sampling_filter_" + dtype_to_metal(inputs[0].dtype());
+    auto* kernel = device.get_kernel(name, library, name, {});
+    auto& encoder = metal::get_command_encoder(s);
+    encoder.set_compute_pipeline_state(kernel);
+    for (int i = 0; i < 5; ++i) encoder.set_input_array(inputs[i], i);
+    encoder.set_output_array(output, 5);
+    uint32_t vocab_size = static_cast<uint32_t>(inputs[0].shape(1));
+    encoder.set_bytes(vocab_size, 6);
+    encoder.dispatch_threadgroups(
+        MTL::Size::Make(inputs[0].shape(0), 1, 1),
+        MTL::Size::Make(kSamplingFilterThreadgroupSize, 1, 1));
+  }
+
+  const char* name() const override { return "SamplingFilterPrimitive"; }
+  bool is_equivalent(const Primitive&) const override { return true; }
+};
+
+array sampling_filter_primitive_fn(
+    const array& logits, const array& temperatures, const array& top_k,
+    const array& top_p, const array& min_p) {
+  if (logits.ndim() != 2 || logits.shape(0) == 0 || logits.shape(1) == 0 ||
+      (logits.dtype() != float32 && logits.dtype() != float16 && logits.dtype() != bfloat16))
+    throw std::invalid_argument("sampling_filter: expected nonempty fp16/bf16/fp32 [rows, vocab] logits");
+  for (const auto* value : {&temperatures, &top_k, &top_p, &min_p})
+    if (value->ndim() != 1 || value->shape(0) != logits.shape(0))
+      throw std::invalid_argument("sampling_filter: one temperature, top-k, top-p and min-p per row required");
+  if (temperatures.dtype() != float32 || top_k.dtype() != int32 ||
+      top_p.dtype() != float32 || min_p.dtype() != float32)
+    throw std::invalid_argument("sampling_filter: expected int32 top-k and float32 temperature/top-p/min-p");
+  auto s = default_stream(Device::gpu);
+  return array(logits.shape(), float32, std::make_shared<SamplingFilterPrimitive>(s),
+      {contiguous(logits), contiguous(temperatures), contiguous(top_k),
+       contiguous(top_p), contiguous(min_p)});
 }

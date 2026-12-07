@@ -26,6 +26,7 @@ from vllm.v1.executor.abstract import UniProcExecutor  # noqa: E402
 from vllm.v1.kv_cache_interface import (  # noqa: E402
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheLayout,
 )
 
@@ -922,7 +923,18 @@ class TestKVConnectorLifecycle:
                 vllm_config, KVConnectorRole.WORKER, kv_cache_config
             ),
         )
-        group = SimpleNamespace(kv_cache_spec=None, layer_names=["layer0"])
+        group = KVCacheGroup.from_layers(
+            {
+                "layer0": FullAttentionManager.layer_config(
+                    AttentionSpec(
+                        block_size=16,
+                        num_kv_heads=1,
+                        head_size=64,
+                        dtype=torch.float16,
+                    )
+                )
+            }
+        )
         kv_cache_config = SimpleNamespace(
             kv_cache_layout=None, kv_cache_groups=[group, group]
         )

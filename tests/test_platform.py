@@ -237,6 +237,28 @@ class TestMetalPlatform:
         MetalPlatform.check_and_update_config(first)
         MetalPlatform.check_and_update_config(second)
 
+    @pytest.mark.parametrize(
+        "additional_config,message",
+        [
+            ({"turboquant": "false"}, "turboquant must be true or false"),
+            ({"k_quant": "q4_0"}, "turboquant must be true to set k_quant"),
+            ({"turboquant": True, "v_quant": []}, "Invalid v_quant"),
+        ],
+    )
+    def test_startup_rejects_invalid_turboquant_config(
+        self, monkeypatch, additional_config: dict[str, object], message: str
+    ) -> None:
+        config = self._platform_config()
+        config.additional_config = additional_config
+        monkeypatch.setattr(
+            vm_config, "_config", vm_config.MetalConfig(mlx_device="gpu")
+        )
+
+        with pytest.raises(ValueError, match=message):
+            MetalPlatform.check_and_update_config(config)
+
+        assert vm_config.get_config() == vm_config.MetalConfig(mlx_device="gpu")
+
     def test_device_name(self) -> None:
         """Test device name retrieval."""
         name = MetalPlatform.get_device_name()
@@ -1360,6 +1382,22 @@ class TestMetalPlatform:
         finally:
             reset_config()
 
+    def test_check_and_update_config_rejects_lora_stt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """STT models use a dedicated runner with no LoRA path; reject LoRA."""
+        self._patch_stt_resolution(monkeypatch, is_stt=True)
+        reset_config()
+        try:
+            vllm_config = self._dp_vllm_config(
+                parallel={"data_parallel_size": 1},
+                lora_config=SimpleNamespace(),
+            )
+            with pytest.raises(NotImplementedError, match="LoRA.*speech-to-text"):
+                MetalPlatform.check_and_update_config(vllm_config)
+        finally:
+            reset_config()
+
     def test_register_dp_hook_is_idempotent(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2059,6 +2097,13 @@ class TestMetalPlatform:
         self._patch_stt_resolution(monkeypatch, is_stt=False)
         MetalPlatform.check_and_update_config(vllm_config)
         assert cache_config.mamba_ssm_cache_dtype == dtype
+
+    def test_sleep_mode_rejected_for_stt_before_startup(self, monkeypatch) -> None:
+        self._patch_stt_resolution(monkeypatch, is_stt=True)
+        config = self._detection_platform_config()
+        config.model_config.enable_sleep_mode = True
+        with pytest.raises(NotImplementedError, match="Sleep mode.*speech-to-text"):
+            MetalPlatform.check_and_update_config(config)
 
     def test_check_and_update_config_applies_stt_scheduler_policy(
         self, monkeypatch: pytest.MonkeyPatch

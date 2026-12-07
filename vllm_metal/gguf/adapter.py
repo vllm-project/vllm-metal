@@ -5,8 +5,8 @@
 allowlist, the out-of-scope tensor markers, the global-tensor name overrides, the
 skip set, architecture normalization and enum resolution, the per-tensor
 translation from a GGUF name to a live MLX-LM module-parameter path, and the
-per-arch weight-layout policy (which tensors llama.cpp stores in another row,
-column or value layout, and how to undo it).
+per-arch weight-layout policy (which tensors llama.cpp stores merged or in another
+row, column or value layout, and how to undo it).
 
 The name map combines two sources (see ``codex/GGUF_PR3_DESIGN.md`` §6): a small
 static override for the global tensors whose MLX target may be absent from a tied
@@ -16,7 +16,7 @@ skeleton (``output`` -> ``lm_head``), and a live-derived map built by inverting
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
@@ -109,16 +109,42 @@ class GGUFArchSpec:
     rope_permuted_qk: bool = False
     # Gated DeltaNet V heads tiled across the K heads instead of grouped.
     tiled_v_heads: bool = False
+    # Per-layer tensor llama.cpp merges from others -> those tensors, in row order.
+    merged_tensors: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     # MTP blocks appended after the decoder, which mlx-lm has no module for.
     appended_mtp_blocks: bool = False
     # token_embd cut to the tokenizer's tokens, so config vocab_size can exceed it.
     trimmed_vocab: bool = False
+    # Config flag marking an MoE variant that shares this arch and model_type.
+    moe_config_flag: str | None = None
+
+
+@dataclass(frozen=True)
+class GGUFMergedParts:
+    """The tensors llama.cpp stacked into one merged GGUF tensor."""
+
+    # Each part's GGUF name and row count, in row order.
+    parts: tuple[tuple[str, int], ...]
+    in_features: int
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        """The merged tensor's logical ``(rows, in)``."""
+        return (sum(rows for _, rows in self.parts), self.in_features)
+
+    def row_slices(self) -> Iterator[tuple[str, slice]]:
+        """Each part's GGUF name and its rows in the merged tensor."""
+        start = 0
+        for name, rows in self.parts:
+            yield name, slice(start, start + rows)
+            start += rows
 
 
 class GGUFModelAdapter:
     """Own GGUF name/scope policy: translate tensor names to live MLX-LM
     parameter paths, and the per-arch weight-layout policy (which tensors need
-    llama.cpp's row, column or value layout undone, and the index or transform)."""
+    llama.cpp's merge, row, column or value layout undone, and the parts, index
+    or transform)."""
 
     # Archs this loader is verified against, each with every rule it needs. The
     # scope guard is an allowlist (default-deny), so an untested arch is never
@@ -139,6 +165,11 @@ class GGUFModelAdapter:
                 "ssm_conv1d.weight": _SqueezedUnitAxis(),
             },
             tiled_v_heads=True,
+            # llama.cpp's Qwen3_5TextModel._SHARED_INPUT_MERGES (conversion/qwen.py).
+            merged_tensors={
+                "attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight"),
+                "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight"),
+            },
             appended_mtp_blocks=True,
         ),
         "gemma3": GGUFArchSpec(
@@ -167,6 +198,12 @@ class GGUFModelAdapter:
             },
             tiled_v_heads=True,
             appended_mtp_blocks=True,
+        ),
+        # llama.cpp adds ".weight" when naming mlx-lm's layer_scalar.
+        "gemma4": GGUFArchSpec(
+            config_model_types=frozenset({"gemma4_text", "gemma4_unified"}),
+            param_aliases={"layer_scalar": "layer_scalar.weight"},
+            moe_config_flag="enable_moe_block",
         ),
         "qwen3moe": GGUFArchSpec(
             config_model_types=frozenset({"qwen3_moe"}),
@@ -215,11 +252,13 @@ class GGUFModelAdapter:
         permute_index: dict[str, mx.array] | None = None,
         column_index: dict[str, mx.array] | None = None,
         plain_transforms: dict[str, GGUFPlainTransform] | None = None,
+        merged_parts: dict[str, GGUFMergedParts] | None = None,
     ) -> None:
         self._translation_map = translation_map
         self._permute_index = permute_index or {}
         self._column_index = column_index or {}
         self._plain_transforms = plain_transforms or {}
+        self._merged_parts = merged_parts or {}
 
     def translate(self, gguf_name: str) -> str | None:
         """Return the live MLX-LM parameter path for a GGUF tensor name."""
@@ -242,6 +281,10 @@ class GGUFModelAdapter:
     def plain_transform(self, gguf_name: str) -> GGUFPlainTransform | None:
         """How llama.cpp changed a plain tensor's layout or values, or ``None``."""
         return self._plain_transforms.get(gguf_name)
+
+    def merged_parts(self, gguf_name: str) -> GGUFMergedParts | None:
+        """The parts llama.cpp stacked into a merged tensor, or ``None``."""
+        return self._merged_parts.get(gguf_name)
 
     @classmethod
     def resolve_arch(cls, *, gguf_arch: str, config_model_type: str) -> str:
@@ -267,13 +310,25 @@ class GGUFModelAdapter:
         return arch
 
     @classmethod
-    def validate_config_model_type(cls, config_model_type: str) -> None:
-        """Reject a config family that :meth:`resolve_arch` rejects for every .gguf."""
+    def validate_config(cls, config: Mapping[str, Any]) -> None:
+        """Reject a config the loader rejects for every .gguf, before a download."""
+        config_model_type = str(config.get("model_type", ""))
         config_arch = cls._config_model_type_to_gguf_arch(config_model_type)
         if config_arch not in cls.SUPPORTED_ARCHS:
             raise GGUFLoadError(
                 f"Config model_type {config_model_type!r} is not supported; the "
                 f"GGUF loader supports {sorted(cls.SUPPORTED_ARCHS)}."
+            )
+        # The MoE files of a dense arch fail preflight on their expert tensors.
+        flag = cls._ARCH_SPECS[config_arch].moe_config_flag
+        text_config = config.get("text_config")
+        if flag is not None and (
+            config.get(flag)
+            or (isinstance(text_config, Mapping) and text_config.get(flag))
+        ):
+            raise GGUFLoadError(
+                f"Config {flag}=true marks an MoE {config_arch!r} checkpoint; the "
+                f"GGUF loader supports {config_arch!r} dense checkpoints only."
             )
 
     @classmethod
@@ -374,6 +429,18 @@ class GGUFModelAdapter:
                 gguf, arch_enum, num_hidden_layers, nextn_predict_layers
             ):
                 translation_map[name] = None
+        if arch == "gemma4":
+            # Some exports retain unused weights on layers that reuse earlier KV.
+            first_shared_layer = num_hidden_layers - model.args.num_kv_shared_layers
+            kv_tensors = (
+                gguf.MODEL_TENSOR.ATTN_K,
+                gguf.MODEL_TENSOR.ATTN_V,
+                gguf.MODEL_TENSOR.ATTN_K_NORM,
+            )
+            for bid in range(first_shared_layer, num_hidden_layers):
+                for kind in kv_tensors:
+                    name = gguf.TENSOR_NAMES[kind].format(bid=bid)
+                    translation_map.setdefault(f"{name}.weight", None)
         v_head_rows, v_head_columns = (
             cls._build_v_head_index(model) if spec.tiled_v_heads else ({}, {})
         )
@@ -394,7 +461,38 @@ class GGUFModelAdapter:
                     for tensor, transform in spec.layer_transforms.items()
                 },
             },
+            merged_parts=cls._build_merged_parts(
+                spec, reverse, dict(params), num_hidden_layers
+            ),
         )
+
+    @staticmethod
+    def _build_merged_parts(
+        spec: GGUFArchSpec,
+        reverse: Mapping[str, str],
+        live: Mapping[str, mx.array],
+        num_hidden_layers: int,
+    ) -> dict[str, GGUFMergedParts]:
+        """Map each merged tensor's parts onto the live MLX weights.
+
+        A layer gets an entry only where every part is live, as llama.cpp merges
+        only the layers that own them (the Gated DeltaNet ones).
+        """
+        merged_parts: dict[str, GGUFMergedParts] = {}
+        for i in range(num_hidden_layers):
+            for merged, parts in spec.merged_tensors.items():
+                names = [f"blk.{i}.{part}" for part in parts]
+                if not all(name in reverse for name in names):
+                    continue
+                shapes = [live[reverse[name]].shape for name in names]
+                merged_parts[f"blk.{i}.{merged}"] = GGUFMergedParts(
+                    parts=tuple(
+                        (name, shape[0])
+                        for name, shape in zip(names, shapes, strict=True)
+                    ),
+                    in_features=shapes[0][1],
+                )
+        return merged_parts
 
     @classmethod
     def _build_permute_index(

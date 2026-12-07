@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +22,7 @@ import pytest
 from huggingface_hub import constants as hf_constants
 from mlx.utils import tree_flatten
 from mlx_lm import utils as mlx_lm_utils
+from mlx_lm.models import gemma4_text
 
 import vllm_metal.gguf.loader as gguf_loader
 from tests.gguf_kquant_fixtures import (
@@ -38,6 +39,7 @@ from vllm_metal.gguf.raw_block import (
 )
 from vllm_metal.gguf.source import GGUFLoadSource
 from vllm_metal.gguf.wrappers import GGUFLinear
+from vllm_metal.moe_offload import OffloadedSwitchLayer
 
 QT = gguf.GGMLQuantizationType
 
@@ -152,7 +154,7 @@ def _write_gguf(
                 raw = raw.reshape(*shape[:-1], -1)
             elif raw_dtype in (QT.IQ4_NL, QT.IQ4_XS):
                 raw = build_iq4_blocks(shape[0], shape[-1], raw_dtype)
-            elif raw_dtype in (QT.IQ3_S, QT.IQ3_XXS, QT.IQ2_S):
+            elif raw_dtype in (QT.IQ3_S, QT.IQ3_XXS, QT.IQ2_S, QT.IQ2_XS, QT.IQ2_XXS):
                 raw = build_iq_grid_blocks(shape[0], shape[-1], raw_dtype)
             else:
                 quant_input = data.reshape(1, -1) if data.ndim == 1 else data
@@ -493,6 +495,8 @@ def _write_minimal_tokenizer(config_dir: str, vocab_size: int) -> None:
         QT.Q6_K,
         QT.IQ3_XXS,
         QT.IQ2_S,
+        QT.IQ2_XS,
+        QT.IQ2_XXS,
     ],
 )
 def test_quantized_llama_qk_are_row_unpermuted(tmp_path, quant_type):
@@ -597,7 +601,8 @@ def test_resolve_arch_rejects_unsupported_gguf_archs(gguf_arch, config_model_typ
 
     assert str(unsupported.value) == (
         f"Architecture {gguf_arch!r} is not supported; the GGUF loader supports "
-        "['gemma3', 'llama', 'qwen2', 'qwen3', 'qwen35', 'qwen35moe', 'qwen3moe']."
+        "['gemma3', 'gemma4', 'llama', 'qwen2', 'qwen3', 'qwen35', 'qwen35moe', "
+        "'qwen3moe']."
     )
 
 
@@ -721,13 +726,25 @@ def _qwen3moe_reference(gguf_path: str, cfg_dir: str) -> nn.Module:
         pytest.param(QT.Q8_0, QT.Q8_0, id="q8_0"),
         pytest.param(QT.Q4_K, QT.Q6_K, id="q4_k_m"),
         pytest.param(QT.Q2_K, QT.Q3_K, id="q2_k"),
+        pytest.param(QT.F16, QT.BF16, id="plain"),
     ],
 )
 # Raw experts use gather at 2 tokens (and 16 under =1), and dense at 40 (sorted).
 @pytest.mark.parametrize("fast_flag", ["0", "1"])
 @pytest.mark.parametrize("num_tokens", [2, 16, 40])
+# A 1-byte expert cache evicts on every call, so each one reads from the file.
+@pytest.mark.parametrize(
+    "expert_cache_bytes",
+    [pytest.param(0, id="resident"), pytest.param(1, id="offloaded")],
+)
 def test_qwen3moe_blocks_match_dequantized_source_model(
-    tmp_path, monkeypatch, fast_flag, expert_type, down_type, num_tokens
+    tmp_path,
+    monkeypatch,
+    fast_flag,
+    expert_type,
+    down_type,
+    num_tokens,
+    expert_cache_bytes,
 ):
     # Feed each MoE block the same input so routing is identical; whole-model
     # logits would compound the quantized attention's fp32 differences into
@@ -738,11 +755,20 @@ def test_qwen3moe_blocks_match_dequantized_source_model(
     )
     reference = _qwen3moe_reference(gguf_path, cfg_dir)
     model = GGUFModelLoader(
-        gguf_path, config_dir=cfg_dir, target_dtype=mx.float32
+        gguf_path,
+        config_dir=cfg_dir,
+        target_dtype=mx.float32,
+        expert_cache_bytes=expert_cache_bytes,
     ).load()
     x = mx.random.normal((1, num_tokens, _qwen3moe_config()["hidden_size"]))
 
-    assert _gguf_module_histogram(model).get("GGUFSwitchLinear") == 2 * 3
+    # Offloaded experts build their projections per call.
+    resident_quantized = expert_type != QT.F16 and not expert_cache_bytes
+    assert _gguf_module_histogram(model).get("GGUFSwitchLinear", 0) == (
+        2 * 3 if resident_quantized else 0
+    )
+    switch = model.model.layers[0].mlp.switch_mlp
+    assert isinstance(switch, OffloadedSwitchLayer) == bool(expert_cache_bytes)
     for layer, ref_layer in zip(
         model.model.layers, reference.model.layers, strict=True
     ):
@@ -753,6 +779,47 @@ def test_qwen3moe_blocks_match_dequantized_source_model(
             np.array(out), np.array(expected), rtol=0, atol=ref_max * 4e-5
         )
     _assert_forward_vocab_shape(model)
+
+
+def test_offload_reserve_counts_repacked_experts(tmp_path):
+    # Affine experts are repacked when read and outgrow their file bytes; the KV
+    # reserve must cover a layer of them as the resident model holds them.
+    gguf_path, cfg_dir = _build_qwen3moe_fixture(
+        tmp_path, expert_type=QT.Q4_K, down_type=QT.Q4_K
+    )
+    resident = GGUFModelLoader(
+        gguf_path, config_dir=cfg_dir, target_dtype=mx.float32
+    ).load()
+    switch = resident.model.layers[0].mlp.switch_mlp
+    layer_bytes = sum(
+        value.nbytes
+        for projection in ("gate_proj", "up_proj", "down_proj")
+        for value in vars(switch[projection].tensor).values()
+        if isinstance(value, mx.array)
+    )
+    cache_bytes = 1 << 20
+    loader = GGUFModelLoader(
+        gguf_path,
+        config_dir=cfg_dir,
+        target_dtype=mx.float32,
+        expert_cache_bytes=cache_bytes,
+    )
+    loader.load()
+
+    assert loader.expert_store is not None
+    assert loader.expert_store.reserved_bytes == cache_bytes + layer_bytes
+
+
+def test_expert_offloading_rejects_a_dense_gguf(tmp_path):
+    gguf_path, cfg_dir = _build_dense_fixture(tmp_path, "qwen3", has_qk_norm=True)
+
+    with pytest.raises(ValueError, match="SwitchGLU"):
+        GGUFModelLoader(
+            gguf_path,
+            config_dir=cfg_dir,
+            target_dtype=mx.float32,
+            expert_cache_bytes=1 << 20,
+        ).load()
 
 
 def test_qwen3moe_rejects_expert_shape_mismatch(tmp_path):
@@ -1301,8 +1368,8 @@ def test_rejects_unsupported_kquant_weight_at_preflight(tmp_path):
 
     assert str(excinfo.value) == (
         "Unsupported qtype TQ2_0 on mapped weight 'blk.0.ffn_gate.weight'; "
-        "only Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ3_XXS/IQ4_NL/"
-        "IQ3_S/IQ2_S/IQ4_XS "
+        "only Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/"
+        "IQ3_XXS/IQ4_NL/IQ3_S/IQ2_S/IQ4_XS "
         "(and plain F32/F16/BF16) are supported."
     )
 
@@ -1322,11 +1389,13 @@ def test_rejects_unsupported_kquant_weight_at_preflight(tmp_path):
         pytest.param(QT.Q4_K, QT.IQ3_S, id="q4_k-iq3_s-embd"),
         pytest.param(QT.IQ3_XXS, QT.IQ3_S, id="iq3_xxs-iq3_s-embd"),
         pytest.param(QT.IQ2_S, QT.IQ3_S, id="iq2_s-iq3_s-embd"),
+        pytest.param(QT.IQ2_XS, QT.IQ3_S, id="iq2_xs-iq3_s-embd"),
+        pytest.param(QT.IQ2_XXS, QT.IQ3_S, id="iq2_xxs-iq3_s-embd"),
     ],
 )
 def test_loads_llama_cpp_qtype_mixes(tmp_path, body_type, embd_type):
     # llama.cpp mixes qtypes inside one file: Q6_K, Q8_0, Q5_0/Q5_1, IQ4_NL or
-    # IQ3_S embeddings next to a K-quant, Q4_0, IQ4_XS, IQ3_XXS or IQ2_S body.
+    # IQ3_S embeddings next to a K-quant, Q4_0, IQ4_XS, IQ3_XXS or IQ2 body.
     gguf_path, cfg_dir = _build_dense_fixture(
         tmp_path,
         "qwen3",
@@ -1454,6 +1523,14 @@ _QWEN35_PLAIN_TENSORS = frozenset(
     | {kind for kind in _QWEN35_LAYER_TENSORS if kind.endswith("norm.weight")}
     | {"output_norm.weight"}
 )
+
+
+# llama.cpp's Qwen3_5TextModel._SHARED_INPUT_MERGES: a Gated DeltaNet layer's merged
+# tensor -> its parts, in row order.
+_QWEN35_MERGED_GDN_INPUTS = {
+    "attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight"),
+    "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight"),
+}
 
 
 @dataclass(frozen=True)
@@ -1637,6 +1714,41 @@ def _build_qwen35_fixture(
     return str(gguf_path), str(tmp_path), hf
 
 
+def _merge_gdn_input_rows(gguf_path: str) -> str:
+    """Write the fixture's packed GDN rows in llama.cpp's merged layout."""
+    reader = gguf.GGUFReader(gguf_path)
+    tensors_by_name = {
+        tensor.name: (tensor.data, tensor.tensor_type) for tensor in reader.tensors
+    }
+
+    for layer_index in _QWEN35_GDN_LAYERS:
+        layer_prefix = f"blk.{layer_index}."
+        for merged_name, part_names in _QWEN35_MERGED_GDN_INPUTS.items():
+            first_part_name, second_part_name = part_names
+            first_rows, quantization_type = tensors_by_name.pop(
+                layer_prefix + first_part_name
+            )
+            second_rows, _ = tensors_by_name.pop(layer_prefix + second_part_name)
+            merged_rows = np.concatenate((first_rows, second_rows), axis=0)
+            tensors_by_name[layer_prefix + merged_name] = (
+                merged_rows,
+                quantization_type,
+            )
+
+    merged_path = str(Path(gguf_path).with_name("merged.gguf"))
+    architecture = reader.fields["general.architecture"].contents()
+    writer = gguf.GGUFWriter(merged_path, architecture)
+
+    for tensor_name, (tensor_data, quantization_type) in tensors_by_name.items():
+        writer.add_tensor(tensor_name, tensor_data, raw_dtype=quantization_type)
+
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    return merged_path
+
+
 def _qwen35_mtp_block(bid: int, *, moe: bool = False) -> dict:
     """The MTP layer llama.cpp appends, as small plain tensors under real names."""
     ffn = (
@@ -1771,6 +1883,26 @@ def test_qwen35_quantized_v_head_rows_are_untiled(tmp_path, quant_type, geometry
 
 
 @pytest.mark.parametrize(
+    "quant_type", [QT.F32, QT.Q8_0, QT.Q6_K], ids=["plain", "affine", "raw_block"]
+)
+def test_qwen35_merged_gdn_inputs_load_like_the_unmerged_file(tmp_path, quant_type):
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(
+        tmp_path, _GDN_R2, quant_type=quant_type
+    )
+    merged_path = _merge_gdn_input_rows(gguf_path)
+    tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+
+    unmerged = GGUFModelLoader(
+        gguf_path, config_dir=cfg_dir, target_dtype=mx.float32
+    ).load()
+    merged = GGUFModelLoader(
+        merged_path, config_dir=cfg_dir, target_dtype=mx.float32
+    ).load()
+
+    np.testing.assert_array_equal(np.array(merged(tokens)), np.array(unmerged(tokens)))
+
+
+@pytest.mark.parametrize(
     "geometry", [pytest.param(_GDN_R2, id="r2"), pytest.param(_GDN_R3, id="r3")]
 )
 @pytest.mark.parametrize(
@@ -1847,6 +1979,38 @@ def test_qwen35_rejects_oversized_source_before_transform(tmp_path, kind, source
         GGUFLoadError, match=rf"'blk\.0\.{kind}' shape \({source_shape[0]},"
     ):
         GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+
+def test_qwen35_rejects_oversized_merged_tensor_before_unmerge(tmp_path):
+    # A row slice would drop the extra rows, so the merged shape is checked first.
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(
+        tmp_path, _GDN_R2, inject={"blk.0.attn_gate.weight": ("q", (512, 256))}
+    )
+    merged_path = _merge_gdn_input_rows(gguf_path)
+
+    with pytest.raises(GGUFLoadError) as excinfo:
+        GGUFModelLoader(merged_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+    assert str(excinfo.value) == (
+        "GGUF tensor 'blk.0.attn_qkv_gate.weight' shape (1024, 256) != expected "
+        "(768, 256), the rows of 'blk.0.attn_qkv.weight' (512) + "
+        "'blk.0.attn_gate.weight' (256)."
+    )
+
+
+def test_qwen35_rejects_part_stored_beside_its_merged_tensor(tmp_path):
+    # Otherwise whichever copy comes later in the file would win.
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(
+        tmp_path, _GDN_R2, inject={"blk.0.attn_qkv_gate.weight": ("q", (768, 256))}
+    )
+
+    with pytest.raises(GGUFLoadError) as excinfo:
+        GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+    assert str(excinfo.value) == (
+        "GGUF tensor 'blk.0.attn_qkv.weight' is stored both on its own and merged "
+        "into 'blk.0.attn_qkv_gate.weight'."
+    )
 
 
 def test_qwen35_rejects_quantized_ssm_a(tmp_path):
@@ -1962,7 +2126,7 @@ _GEMMA3_TEXT_CONFIG = {
 }
 
 # GGUF tensor (after ``blk.N.``) -> mlx-lm parameter (after ``layers.N.``).
-_GEMMA3_LAYER_TENSORS = {
+_GEMMA_LAYER_TENSORS = {
     "attn_norm.weight": "input_layernorm.weight",
     "attn_q.weight": "self_attn.q_proj.weight",
     "attn_k.weight": "self_attn.k_proj.weight",
@@ -1976,26 +2140,31 @@ _GEMMA3_LAYER_TENSORS = {
     "ffn_up.weight": "mlp.up_proj.weight",
     "ffn_down.weight": "mlp.down_proj.weight",
     "post_ffw_norm.weight": "post_feedforward_layernorm.weight",
+    "inp_gate.weight": "per_layer_input_gate.weight",
+    "proj.weight": "per_layer_projection.weight",
+    "post_norm.weight": "post_per_layer_input_norm.weight",
+    "layer_output_scale.weight": "layer_scalar",
 }
 # Gemma 3 ties its head, so llama.cpp writes no output.weight.
-_GEMMA3_GLOBAL_TENSORS = {
+_GEMMA_GLOBAL_TENSORS = {
     "token_embd.weight": "model.embed_tokens.weight",
     "output_norm.weight": "model.norm.weight",
+    "per_layer_token_embd.weight": "model.embed_tokens_per_layer.weight",
+    "per_layer_model_proj.weight": "model.per_layer_model_projection.weight",
+    "per_layer_proj_norm.weight": "model.per_layer_projection_norm.weight",
 }
-_GEMMA3_LIVE_TO_GGUF_LAYER = {
-    live: kind for kind, live in _GEMMA3_LAYER_TENSORS.items()
-}
-_GEMMA3_LIVE_TO_GGUF_GLOBAL = {
-    live: name for name, live in _GEMMA3_GLOBAL_TENSORS.items()
+_GEMMA_LIVE_TO_GGUF_LAYER = {live: kind for kind, live in _GEMMA_LAYER_TENSORS.items()}
+_GEMMA_LIVE_TO_GGUF_GLOBAL = {
+    live: name for name, live in _GEMMA_GLOBAL_TENSORS.items()
 }
 
 
-def _gemma3_gguf_name(param_path: str) -> str:
+def _gemma_gguf_name(param_path: str) -> str:
     """Live mlx-lm parameter path -> the GGUF tensor llama.cpp writes for it."""
     if not param_path.startswith("model.layers."):
-        return _GEMMA3_LIVE_TO_GGUF_GLOBAL[param_path]
+        return _GEMMA_LIVE_TO_GGUF_GLOBAL[param_path]
     _, _, layer, leaf = param_path.split(".", 3)
-    return f"blk.{layer}.{_GEMMA3_LIVE_TO_GGUF_LAYER[leaf]}"
+    return f"blk.{layer}.{_GEMMA_LIVE_TO_GGUF_LAYER[leaf]}"
 
 
 def _build_gemma3_fixture(
@@ -2017,7 +2186,7 @@ def _build_gemma3_fixture(
             value = 0.1 * value  # Gemma norms scale by 1 + weight
         elif len(shape) > 1 and "embed_tokens" not in path:
             value = value / np.sqrt(shape[1])
-        hf[_gemma3_gguf_name(path)] = value.astype(np.float32)
+        hf[_gemma_gguf_name(path)] = value.astype(np.float32)
     values = {
         name: value + 1 if name.endswith("norm.weight") else value
         for name, value in hf.items()
@@ -2036,7 +2205,7 @@ def _gemma3_source_model(cfg_dir: str, hf: dict[str, np.ndarray]) -> nn.Module:
     model, _ = mlx_lm_utils.load_model(Path(cfg_dir), lazy=True, strict=False)
     params = [path for path, _ in tree_flatten(model.parameters())]
     model.load_weights(
-        [(path, mx.array(hf[_gemma3_gguf_name(path)])) for path in params]
+        [(path, mx.array(hf[_gemma_gguf_name(path)])) for path in params]
     )
     model.eval()
     return model
@@ -2101,7 +2270,7 @@ def test_gemma3_quantized_file_loads_source_norms(tmp_path):
     assert len(norms) == 1 + 6 * _GEMMA3_TEXT_CONFIG["num_hidden_layers"]
     for path, value in norms:
         np.testing.assert_allclose(
-            np.array(value), hf[_gemma3_gguf_name(path)], rtol=0, atol=1e-6
+            np.array(value), hf[_gemma_gguf_name(path)], rtol=0, atol=1e-6
         )
 
 
@@ -2147,3 +2316,109 @@ def test_truncated_header_raises_gguf_load_error(tmp_path, cut):
 
     with pytest.raises(GGUFLoadError, match="Could not read GGUF file"):
         GGUFModelLoader(truncated, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+
+_GEMMA4_KV_WEIGHTS = ("attn_k.weight", "attn_v.weight", "attn_k_norm.weight")
+
+
+@pytest.fixture
+def gemma4_args() -> gemma4_text.ModelArgs:
+    return gemma4_text.ModelArgs(
+        hidden_size=64,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        head_dim=64,
+        global_head_dim=128,
+        vocab_size=256,
+        vocab_size_per_layer_input=256,
+        hidden_size_per_layer_input=16,
+        num_kv_shared_layers=2,
+        sliding_window_pattern=2,
+        sliding_window=4,
+    )
+
+
+def test_gemma4_adapter_preserves_owning_kv_and_skips_shared_weights(gemma4_args):
+    for model_type in ("gemma4", "gemma4_text", "gemma4_unified"):
+        assert (
+            GGUFModelAdapter.resolve_arch(
+                gguf_arch="gemma4",
+                config_model_type=model_type,
+            )
+            == "gemma4"
+        )
+
+    mapping_options = {
+        "gguf": gguf,
+        "arch": "gemma4",
+        "num_hidden_layers": gemma4_args.num_hidden_layers,
+        "nextn_predict_layers": 0,
+    }
+    adapter = GGUFModelAdapter.from_model(
+        gemma4_text.Model(gemma4_args), **mapping_options
+    )
+    for tensor in _GEMMA4_KV_WEIGHTS:
+        assert (
+            adapter.translate(f"blk.0.{tensor}")
+            == f"model.layers.0.{_GEMMA_LAYER_TENSORS[tensor]}"
+        )
+        assert adapter.translate(f"blk.3.{tensor}") is None
+
+    # A full K=V layer owns KV. An unexpected V tensor stays an error.
+    k_eq_v = replace(gemma4_args, attention_k_eq_v=True, num_kv_shared_layers=0)
+    adapter = GGUFModelAdapter.from_model(gemma4_text.Model(k_eq_v), **mapping_options)
+    assert (
+        adapter.translate("blk.1.attn_k.weight")
+        == "model.layers.1.self_attn.k_proj.weight"
+    )
+    with pytest.raises(
+        GGUFLoadError, match=r"Unmapped GGUF tensor 'blk\.1\.attn_v\.weight'"
+    ):
+        adapter.translate("blk.1.attn_v.weight")
+
+    for tensor in ("blk.0.ffn_gate_inp.weight", "blk.0.ffn_down_exps.weight"):
+        assert GGUFModelAdapter.is_out_of_scope_tensor(tensor, "gemma4")
+
+
+def test_gemma4_loader_round_trip_with_dead_kv_shared_tensors(tmp_path, gemma4_args):
+    config = asdict(gemma4_args)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    source = gemma4_text.Model(gemma4_args)
+    rng = np.random.default_rng(0)
+    source_weights = []
+    gguf_weights = {}
+    for path, param in tree_flatten(source.parameters()):
+        value = rng.standard_normal(param.shape, dtype=np.float32) * 0.25
+        if path.endswith("norm.weight"):
+            value += 1
+        source_weights.append((path, mx.array(value)))
+        gguf_weights[_gemma_gguf_name(path)] = value
+    source.load_weights(source_weights)
+
+    gguf_path = tmp_path / "gemma4.gguf"
+    _write_gguf(
+        gguf_path,
+        "gemma4",
+        {name: ("f", weight.shape) for name, weight in gguf_weights.items()},
+        values=gguf_weights,
+        inject={
+            "rope_freqs.weight": ("f", (gemma4_args.global_head_dim // 2,)),
+            **{
+                f"blk.2.{name}": ("f", gguf_weights[f"blk.0.{name}"].shape)
+                for name in _GEMMA4_KV_WEIGHTS
+            },
+        },
+    )
+
+    tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+    expected = np.array(source(tokens))
+    loaded = GGUFModelLoader(
+        gguf_path, config_dir=tmp_path, target_dtype=mx.float32
+    ).load()
+    np.testing.assert_allclose(
+        np.array(loaded(tokens)),
+        expected,
+        rtol=0,
+        atol=float(np.abs(expected).max()) * 1e-6,
+    )

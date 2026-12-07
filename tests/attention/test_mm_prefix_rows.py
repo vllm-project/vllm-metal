@@ -3,20 +3,14 @@
 
 from __future__ import annotations
 
-import logging
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 import torch
 from vllm.v1.attention.backends.utils import fill_mm_prefix_query_ranges
 
-import vllm_metal.attention.impls.mm_prefix as mm_prefix_module
 from vllm_metal.attention.impls.mm_prefix import (
-    MM_PREFIX_PATHS,
     build_mm_prefix_rows,
     image_block_path,
-    resolve_mm_prefix_path,
 )
 
 
@@ -101,68 +95,25 @@ def test_decode_rows_and_text_segments_stay_minus_one() -> None:
 
 
 @pytest.mark.parametrize(
-    ("value", "supported", "expected"),
+    ("path", "float32_cache", "expected"),
     [
-        (None, True, "kernel"),
-        (None, False, "recompute"),
-        ("kernel", True, "kernel"),
-        ("kernel", False, "recompute"),
-        ("recompute", True, "recompute"),
+        ("kernel", False, "kernel"),
+        ("kernel", True, "recompute"),
         ("recompute", False, "recompute"),
+        ("recompute", True, "recompute"),
     ],
 )
-def test_resolve_mm_prefix_path(value, supported, expected) -> None:
-    assert resolve_mm_prefix_path(value, supported) == expected
+def test_image_block_path_respects_setting_and_cache_dtype(
+    monkeypatch, path, float32_cache, expected
+) -> None:
+    monkeypatch.setenv("VLLM_METAL_MM_PREFIX_PATH", path)
 
-
-def _fallback_warnings(caplog, calls) -> int:
-    metal_logger = logging.getLogger("vllm_metal")
-    mm_prefix_module._warn_kernel_path_unavailable.cache_clear()
-    metal_logger.addHandler(caplog.handler)
-    propagate = metal_logger.propagate
-    # Count each record once, whether or not vLLM has configured logging.
-    metal_logger.propagate = False
-    try:
-        for value, supported in calls:
-            resolve_mm_prefix_path(value, supported)
-    finally:
-        metal_logger.propagate = propagate
-        metal_logger.removeHandler(caplog.handler)
-    return caplog.text.count("predate mm_prefix")
-
-
-def test_kernel_fallback_warns_once(caplog) -> None:
-    calls = [(None, False), ("kernel", False), (None, False)]
-    assert _fallback_warnings(caplog, calls) == 1
-
-
-def test_no_warning_when_the_kernel_runs_or_recompute_is_chosen(caplog) -> None:
-    calls = [(None, True), ("kernel", True), ("recompute", False)]
-    assert _fallback_warnings(caplog, calls) == 0
-
-
-def test_unknown_path_is_rejected() -> None:
-    assert MM_PREFIX_PATHS == ("kernel", "recompute")
-    with pytest.raises(ValueError, match="VLLM_METAL_MM_PREFIX_PATH"):
-        resolve_mm_prefix_path("kernle", True)
-
-
-@pytest.mark.parametrize(
-    ("supported", "float32_cache", "expected"),
-    [(True, False, "kernel"), (True, True, "recompute"), (False, False, "recompute")],
-)
-def test_image_block_path(monkeypatch, supported, float32_cache, expected) -> None:
-    monkeypatch.delenv("VLLM_METAL_MM_PREFIX_PATH", raising=False)
-    monkeypatch.setattr(mm_prefix_module, "_warn_kernel_path_unavailable", lambda: None)
-    ops = SimpleNamespace(supports_mm_prefix=lambda: supported)
-
-    assert image_block_path(ops, float32_cache=float32_cache) == expected
+    assert image_block_path(float32_cache) == expected
 
 
 def test_image_block_path_rejects_a_bad_value_for_a_float32_cache(monkeypatch) -> None:
-    """The float32 rule applies after the value is checked, not instead of it."""
+    """Validate the setting before applying the float32 recompute rule."""
     monkeypatch.setenv("VLLM_METAL_MM_PREFIX_PATH", "kernle")
-    ops = SimpleNamespace(supports_mm_prefix=lambda: True)
 
     with pytest.raises(ValueError, match="VLLM_METAL_MM_PREFIX_PATH"):
-        image_block_path(ops, float32_cache=True)
+        image_block_path(float32_cache=True)

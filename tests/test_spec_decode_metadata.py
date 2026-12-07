@@ -43,13 +43,12 @@ def _scheduler_output(
     *,
     scheduled_spec_decode_tokens: dict[str, list[int]],
     num_scheduled_tokens: dict[str, int] | None = None,
-    num_invalid_spec_tokens: dict[str, int] | None = None,
 ) -> SchedulerOutput:
     num_scheduled = num_scheduled_tokens or {
         req_id: len(tokens) + 1
         for req_id, tokens in scheduled_spec_decode_tokens.items()
     }
-    output = SchedulerOutput(
+    return SchedulerOutput(
         scheduled_new_reqs=[],
         scheduled_cached_reqs=CachedRequestData.make_empty(),
         num_scheduled_tokens=num_scheduled,
@@ -59,10 +58,6 @@ def _scheduler_output(
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
     )
-    if num_invalid_spec_tokens is not None:
-        # Legacy schedulers attach this field; rc0 no longer sends it.
-        output.num_invalid_spec_tokens = num_invalid_spec_tokens
-    return output
 
 
 def _gemma4_mtp_speculative_config() -> SimpleNamespace:
@@ -331,33 +326,10 @@ class TestSpecDecodePolicy:
                 speculative_config=SimpleNamespace(method="ngram"),
             )
 
-    def test_hybrid_rejects_scheduler_invalid_spec_tokens(self) -> None:
-        with pytest.raises(NotImplementedError, match="scheduler-invalid"):
-            SpeculativeDecodeController().validate_supported(
-                _scheduler_output(
-                    scheduled_spec_decode_tokens={"r0": [-1]},
-                    num_invalid_spec_tokens={"r0": 1},
-                ),
-                [("r0", _request_state())],
-                is_hybrid=True,
-                speculative_config=SimpleNamespace(method="ngram"),
-            )
-
     def test_rejects_invalid_draft_token_sentinel(self) -> None:
         with pytest.raises(NotImplementedError, match="invalid draft-token"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [7, -1]}),
-                [("r0", _request_state())],
-                is_hybrid=False,
-            )
-
-    def test_rejects_scheduler_invalid_spec_tokens(self) -> None:
-        with pytest.raises(NotImplementedError, match="scheduler-invalid"):
-            SpeculativeDecodeController().validate_supported(
-                _scheduler_output(
-                    scheduled_spec_decode_tokens={"r0": [-1]},
-                    num_invalid_spec_tokens={"r0": 1},
-                ),
                 [("r0", _request_state())],
                 is_hybrid=False,
             )
@@ -575,16 +547,14 @@ class TestSchedulerPaddedDrafts:
         assert active == {}
 
     @pytest.mark.parametrize(
-        ("spec_tokens", "num_scheduled", "invalid_counts"),
+        ("spec_tokens", "num_scheduled"),
         [
-            ([7, 8], None, None),
-            ([-1, -1], None, {"r0": 2}),
-            ([-2, -2], None, None),
-            ([-1, -1], {"r0": 5}, None),
+            ([7, 8], None),
+            ([-2, -2], None),
+            ([-1, -1], {"r0": 5}),
         ],
         ids=[
             "real_drafts",
-            "grammar_rejected",
             "foreign_sentinel",
             "mismatched_accounting",
         ],
@@ -593,12 +563,10 @@ class TestSchedulerPaddedDrafts:
         self,
         spec_tokens: list[int],
         num_scheduled: dict[str, int] | None,
-        invalid_counts: dict[str, int] | None,
     ) -> None:
         scheduler_output = _scheduler_output(
             scheduled_spec_decode_tokens={"r0": spec_tokens},
             num_scheduled_tokens=num_scheduled,
-            num_invalid_spec_tokens=invalid_counts,
         )
 
         active = SpeculativeDecodeController.active_spec_decode_tokens(scheduler_output)

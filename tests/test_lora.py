@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.lora.layers import LoRAMapping
+from vllm.lora.request import LoRARequest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import NewRequestData
 
@@ -240,6 +241,39 @@ def test_punica_rejects_routing_row_count_mismatch() -> None:
             mx.ones((1, 1, 1), dtype=mx.float32),
             scale=1.0,
         )
+
+
+@pytest.mark.parametrize(
+    "index_mapping",
+    [(11, 11, 22, 0), (11, 22, 11, 0)],
+    ids=["contiguous", "fragmented"],
+)
+def test_punica_add_lora_embedding_looks_up_each_tokens_adapter(
+    index_mapping: tuple[int, ...],
+) -> None:
+    """Each token adds column ``id`` of its own adapter's A, then that adapter's B."""
+    rng = np.random.default_rng(0)
+    a = rng.standard_normal((2, 2, 5)).astype(np.float32)  # (slots, rank, vocab)
+    b = rng.standard_normal((2, 3, 2)).astype(np.float32)  # (slots, hidden, rank)
+    token_ids = np.array([4, 1, 1, 3], dtype=np.int32)
+    wrapper = punica_mod.PunicaWrapperMLX(
+        max_num_batched_tokens=4, max_batches=4, max_loras=2
+    )
+    wrapper.update_metadata(
+        LoRAMapping(index_mapping=index_mapping, prompt_mapping=index_mapping),
+        lora_index_to_id=[11, 22],
+    )
+
+    out = wrapper.add_lora_embedding(
+        mx.zeros((4, 3)), mx.array(token_ids), mx.array(a), mx.array(b)
+    )
+
+    slot_of = {11: 0, 22: 1}
+    expected = [
+        a[slot_of[lid], :, tid] @ b[slot_of[lid]].T if lid else np.zeros(3)
+        for lid, tid in zip(index_mapping, token_ids, strict=True)
+    ]
+    np.testing.assert_allclose(np.array(out), np.stack(expected), rtol=1e-5)
 
 
 # MLXLinearWithLoRA wrapper
@@ -504,6 +538,41 @@ def test_peft_loader_without_lora_config_skips_validation(tmp_path: Path) -> Non
     # No lora_config -> loader does not run validate_legal, so this succeeds.
     loaded = peft_loader_mod.load_peft_adapter(adapter_dir, lora_id=1)
     assert loaded.lora_id == 1
+
+
+def test_peft_loader_reads_embedding_lora_and_skips_base_weight(
+    tmp_path: Path,
+) -> None:
+    """PEFT names embedding LoRA ``lora_embedding_A/B`` and saves the base
+    embedding next to it; only the LoRA pair is loaded, with its scaling."""
+    from safetensors.torch import save_file
+
+    config = {
+        "peft_type": "LORA",
+        "r": 2,
+        "lora_alpha": 8,
+        "target_modules": ["embed_tokens"],
+    }
+    (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+    a = torch.arange(10, dtype=torch.float32).reshape(2, 5)  # (rank, vocab)
+    b = torch.arange(6, dtype=torch.float32).reshape(3, 2)  # (hidden, rank)
+    prefix = "base_model.model.model.embed_tokens"
+    save_file(
+        {
+            f"{prefix}.base_layer.weight": torch.zeros(5, 3),
+            f"{prefix}.lora_embedding_A": a,
+            f"{prefix}.lora_embedding_B": b,
+        },
+        str(tmp_path / "adapter_model.safetensors"),
+    )
+
+    loaded = peft_loader_mod.load_peft_adapter(tmp_path, lora_id=1)
+
+    assert set(loaded.weights) == {"model.embed_tokens"}
+    weights = loaded.weights["model.embed_tokens"]
+    np.testing.assert_array_equal(np.array(weights.lora_a), a.numpy())
+    np.testing.assert_array_equal(np.array(weights.lora_b), b.numpy())
+    assert weights.scaling == pytest.approx(4.0)
 
 
 # Module-name resolver used by the model manager
@@ -1428,6 +1497,154 @@ def test_add_adapter_accepts_lm_head_lora_it_places_or_is_told_to_skip(
     assert manager.add_adapter(_adapter_with_extra_module("lm_head"))
 
 
+_VOCAB, _HIDDEN, _RANK = 6, 32, 2
+
+
+class _EmbeddingModel(nn.Module):
+    """mlx_lm-shaped decoder: ``model.embed_tokens`` -> ``model.fc`` -> tied head
+    through ``embed_tokens.as_linear``."""
+
+    def __init__(self, *, quantized: bool = False, vocab: int = _VOCAB) -> None:
+        super().__init__()
+        rng = np.random.default_rng(1)
+        embed_tokens = nn.Embedding(vocab, _HIDDEN)
+        embed_tokens.weight = mx.array(
+            rng.standard_normal((vocab, _HIDDEN)).astype(np.float32)
+        )
+        self.model = nn.Module()
+        self.model.embed_tokens = (
+            nn.QuantizedEmbedding.from_embedding(embed_tokens, group_size=32, bits=8)
+            if quantized
+            else embed_tokens
+        )
+        self.model.fc = nn.Linear(_HIDDEN, _HIDDEN, bias=False)
+        self.model.fc.weight = mx.zeros((_HIDDEN, _HIDDEN))
+
+    def __call__(self, ids: mx.array) -> mx.array:
+        h = self.model.embed_tokens(ids)
+        h = h + self.model.fc(h)
+        return self.model.embed_tokens.as_linear(h)
+
+    def embedding_table(self) -> np.ndarray:
+        """Dequantized ``(vocab, hidden)`` table, read before LoRA wraps it."""
+        e = self.model.embed_tokens
+        if isinstance(e, nn.QuantizedEmbedding):
+            return np.array(
+                mx.dequantize(
+                    e.weight, e.scales, e.biases, group_size=e.group_size, bits=e.bits
+                )
+            )
+        return np.array(e.weight)
+
+
+def _embedding_adapter(
+    lora_id: int, *, vocab: int = _VOCAB
+) -> tuple[peft_loader_mod.LoadedLoRA, np.ndarray]:
+    """In-memory embedding LoRA and its scaled ``(vocab, hidden)`` delta table."""
+    rng = np.random.default_rng(lora_id)
+    a = rng.standard_normal((_RANK, vocab)).astype(np.float32)
+    b = rng.standard_normal((_HIDDEN, _RANK)).astype(np.float32)
+    scaling = 2.0
+    weights = peft_loader_mod.LoRALayerWeightsMLX(
+        module_name="model.embed_tokens",
+        rank=_RANK,
+        lora_a=mx.array(a),
+        lora_b=mx.array(b),
+        scaling=scaling,
+    )
+    adapter = peft_loader_mod.LoadedLoRA(
+        lora_id=lora_id, rank=_RANK, weights={"model.embed_tokens": weights}
+    )
+    return adapter, scaling * a.T @ b.T
+
+
+def _embedding_manager(model: nn.Module) -> model_manager_mod.MLXLoRAModelManager:
+    return model_manager_mod.MLXLoRAModelManager(
+        model=model,
+        lora_config=_lora_config_stub(max_loras=2, max_lora_rank=_RANK),
+        max_num_seqs=4,
+        max_num_batched_tokens=4,
+        dtype=mx.float32,
+    )
+
+
+@pytest.mark.parametrize("quantized", [False, True], ids=["plain", "quantized"])
+def test_embedding_lora_applies_each_tokens_adapter(quantized: bool) -> None:
+    """The manager finds ``embed_tokens`` (MLX checkpoints quantize it), and each
+    token gets its own adapter's delta; the tied head stays the base projection."""
+    model = _EmbeddingModel(quantized=quantized)
+    table = model.embedding_table()
+    manager = _embedding_manager(model)
+    deltas = {}
+    for lora_id in (1, 2):
+        adapter, deltas[lora_id] = _embedding_adapter(lora_id)
+        manager.add_adapter(adapter)
+        manager.activate_adapter(lora_id)
+    token_ids = [5, 0, 3, 5]
+    index_mapping = (1, 1, 2, 0)
+    manager.set_adapter_mapping(
+        LoRAMapping(index_mapping=index_mapping, prompt_mapping=index_mapping)
+    )
+
+    logits = np.array(model(mx.array([token_ids])))[0]
+
+    h = table[token_ids] + np.stack(
+        [
+            deltas[lora_id][tid] if lora_id else np.zeros(_HIDDEN)
+            for tid, lora_id in zip(token_ids, index_mapping, strict=True)
+        ]
+    )
+    np.testing.assert_allclose(logits, h @ table.T, rtol=1e-4, atol=1e-3)
+
+
+def test_embedding_wrapper_exposes_the_base_weight_read_only() -> None:
+    """Some mlx_lm heads (e.g. llama4_text) read ``embed_tokens.weight``."""
+    model = _EmbeddingModel()
+    base = model.model.embed_tokens
+    _embedding_manager(model)
+    wrapper = model.model.embed_tokens
+
+    assert wrapper.weight is base.weight
+    assert type(wrapper).weight.fset is None
+
+
+def test_add_adapter_rejects_embedding_lora_for_a_different_vocab() -> None:
+    """Upstream refuses embedding LoRA sized for a resized vocabulary."""
+    manager = _embedding_manager(_EmbeddingModel())
+    adapter, _ = _embedding_adapter(1, vocab=_VOCAB + 2)
+
+    with pytest.raises(ValueError, match="Embedding LoRA weight shape mismatch"):
+        manager.add_adapter(adapter)
+    assert manager.list_adapters() == set()
+
+
+def test_manager_allocates_slots_before_the_first_activation() -> None:
+    """KV cache sizing reads the memory in use after LoRA setup, so the first
+    activation, even of a linear-only adapter, must not allocate the slots."""
+    vocab = 1 << 18
+    model = _EmbeddingModel(vocab=vocab)
+    mx.eval(model.parameters())
+    manager = _embedding_manager(model)
+    mx.synchronize()
+    after_setup = mx.get_active_memory()
+    fc = peft_loader_mod.LoRALayerWeightsMLX(
+        module_name="model.fc",
+        rank=_RANK,
+        lora_a=mx.ones((_RANK, _HIDDEN)),
+        lora_b=mx.ones((_HIDDEN, _RANK)),
+        scaling=1.0,
+    )
+    adapter = peft_loader_mod.LoadedLoRA(
+        lora_id=1, rank=_RANK, weights={"model.fc": fc}
+    )
+    manager.add_adapter(adapter)
+    manager.activate_adapter(1)
+    mx.synchronize()
+
+    embedding_slot_bytes = (manager.lora_slots + 1) * _RANK * vocab * 4
+    assert mx.get_active_memory() - after_setup < embedding_slot_bytes // 4
+
+
 def test_add_adapter_rejects_ambiguous_suffix_match_before_cache_mutation() -> None:
     """If two adapter keys both suffix-match a wrapped module, fail loudly."""
     model = _TwoLinearModel()
@@ -1645,6 +1862,34 @@ def test_worker_manager_add_adapter_load_inplace_replaces_weights(
         manager.set_active_adapters(set(), None)
     assert manager.add_adapter(_stub_lora_request(7, load_inplace=True)) is True
     np.testing.assert_array_equal(_active_fc1_lora_b(manager, 7), [5.0, 0.0])
+
+
+def test_runtime_prepare_step_does_not_reload_load_inplace_adapter(
+    monkeypatch,
+) -> None:
+    """load_inplace reloads once at add time; later steps must not re-read disk."""
+    rt = runtime_mod.MetalLoRARuntime()
+    rt._manager = _make_worker_manager()
+    fc1_a = np.array([[1.0, 0.0]], dtype=np.float32)
+    state = {
+        7: _make_adapter(
+            7, fc1_a=fc1_a, fc1_b=np.array([[3.0], [0.0]], dtype=np.float32)
+        )
+    }
+    _patch_loader(monkeypatch, state)
+    req = LoRARequest(
+        lora_name="a", lora_int_id=7, lora_path="/fake/adapter-7", load_inplace=True
+    )
+    assert rt.add_adapter(req) is True
+
+    # New weights on disk that nobody asked to load.
+    state[7] = _make_adapter(
+        7, fc1_a=fc1_a, fc1_b=np.array([[5.0], [0.0]], dtype=np.float32)
+    )
+    rt.prepare_step([(7, 1)])
+
+    np.testing.assert_array_equal(_active_fc1_lora_b(rt._manager, 7), [3.0, 0.0])
+    assert req.load_inplace is True
 
 
 @pytest.mark.parametrize("request_id", [7, 8], ids=["reload", "new-adapter"])
@@ -1955,6 +2200,16 @@ def test_adapter_churn_does_not_accumulate_buffers_in_idle_encoder() -> None:
     alive, until Metal's live-buffer limit fails an allocation."""
     import gc
 
+    def live_bytes() -> int:
+        gc.collect()
+        mx.synchronize()
+        mx.clear_cache()
+        return mx.get_active_memory()
+
+    # Empty MLX's buffer cache before warmup so slot allocations do not borrow
+    # oversized cached buffers from earlier tests and later shrink to exact size.
+    live_bytes()
+
     language_model, encoder = _TwoLinearModel(), _TwoLinearModel()
     manager = model_manager_mod.MLXLoRAModelManager(
         model=language_model,
@@ -1981,17 +2236,11 @@ def test_adapter_churn_does_not_accumulate_buffers_in_idle_encoder() -> None:
                 )
                 mx.eval(language_model(x))  # text-only step: encoder idle
 
-    def live_bytes() -> int:
-        gc.collect()
-        mx.synchronize()
-        mx.clear_cache()
-        return mx.get_active_memory()
-
     churn(5)
     before = live_bytes()
     churn(100)
 
-    assert live_bytes() == before
+    assert live_bytes() <= before
 
 
 def test_manager_deactivation_clears_encoder_routing() -> None:

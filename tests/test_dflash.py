@@ -695,3 +695,107 @@ def test_incompatible_forward_inputs_fail(bad):
         embeddings = mx.zeros((1, 9, 32))
     with pytest.raises(ValueError):
         model(embeddings, features)
+
+
+def _speculators_raw(config):
+    raw = asdict(config)
+    backbone = {
+        name: raw.pop(name)
+        for name in (
+            "hidden_size",
+            "intermediate_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "vocab_size",
+            "max_position_embeddings",
+            "rms_norm_eps",
+        )
+    }
+    backbone.update(
+        model_type="qwen3",
+        rope_parameters={"rope_type": "default", "rope_theta": raw.pop("rope_theta")},
+        layer_types=["sliding_attention", "full_attention"],
+        use_sliding_window=True,
+        sliding_window=8,
+    )
+    taps = raw.pop("target_layer_ids")
+    del raw["num_target_layers"]
+    raw.update(
+        architectures=["DFlashDraftModel"],
+        speculators_model_type="dflash",
+        speculators_config={"algorithm": "dflash"},
+        transformer_layer_config=backbone,
+        # Speculators names hidden-state tuple indices, one past decoder indices.
+        aux_hidden_state_layer_ids=[i + 1 for i in taps],
+        draft_vocab_size=config.vocab_size,
+        target_hidden_size=None,
+        sample_from_anchor=False,
+        sliding_window_non_causal=False,
+    )
+    return raw
+
+
+def _interior_config():
+    # Speculators taps exclude the final target layer.
+    return replace(_config(), target_layer_ids=(0, 2, 1))
+
+
+def test_speculators_config_maps_taps_and_attention_policy():
+    config = _interior_config()
+    raw = _speculators_raw(config)
+    parsed, windows, causal = DFlashConfig.from_speculators(raw, _target_config(config))
+    assert parsed == config
+    assert windows == (8, None)
+    assert causal
+    raw["sliding_window_non_causal"] = True
+    assert not DFlashConfig.from_speculators(raw, _target_config(config))[2]
+    # transformer_layer_config.is_causal overrides the sliding flag.
+    raw["sliding_window_non_causal"] = False
+    raw["transformer_layer_config"]["is_causal"] = False
+    assert not DFlashConfig.from_speculators(raw, _target_config(config))[2]
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("architectures", ["DFlash2DraftModel"]),
+        ("speculators_config", {"algorithm": "dflash2"}),
+        ("sample_from_anchor", True),
+    ],
+)
+def test_incompatible_speculators_semantics_rejected(key, value):
+    config = _interior_config()
+    raw = _speculators_raw(config)
+    raw[key] = value
+    with pytest.raises(ValueError):
+        DFlashConfig.from_speculators(raw, _target_config(config))
+
+
+@pytest.mark.parametrize("extra", [None, "unexpected.weight"])
+def test_speculators_load_borrows_target_embedding_and_head(tmp_path, extra):
+    config = _interior_config()
+    weights = dict(tree_flatten(DFlashModel(config).parameters()))
+    # Speculators stores verifier copies that the draft must not own.
+    stored = {
+        **weights,
+        "embed_tokens.weight": mx.zeros((config.vocab_size, config.hidden_size)),
+        "lm_head.weight": mx.zeros((config.vocab_size, config.hidden_size)),
+    }
+    if extra:
+        stored[extra] = mx.zeros((1,))
+    (tmp_path / "config.json").write_text(json.dumps(_speculators_raw(config)))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), stored)
+    if extra:
+        with pytest.raises(ValueError, match="do not match"):
+            load_dflash(tmp_path, target_config=_target_config(config))
+        return
+    model = load_dflash(tmp_path, target_config=_target_config(config))
+    loaded = dict(tree_flatten(model.parameters()))
+    assert loaded.keys() == weights.keys()
+    for name, tensor in loaded.items():
+        np.testing.assert_array_equal(np.array(tensor), np.array(weights[name]))
+    assert model.context_windows == (8, None)
+    assert model.causal_blocks
+    assert model.config.capture_layer_ids == (1, 3, 2)

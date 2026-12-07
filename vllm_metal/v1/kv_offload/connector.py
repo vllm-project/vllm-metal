@@ -9,6 +9,7 @@ is inherited. No mlx import here: the scheduler process loads this module.
 from __future__ import annotations
 
 import weakref
+from hashlib import sha256
 from typing import TYPE_CHECKING, ClassVar
 
 from vllm.config import VllmConfig
@@ -16,9 +17,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    MambaSpec,
     MLAAttentionSpec,
 )
 
@@ -27,32 +30,66 @@ from vllm_metal.v1.kv_offload.spec import MetalTieringOffloadingSpec
 if TYPE_CHECKING:
     from vllm_metal.v1.kv_offload.worker import MetalKVOffloadWorker
 
+logger = init_logger(__name__)
+
 
 def validate_metal_support(kv_cache_config: KVCacheConfig) -> None:
     groups = kv_cache_config.kv_cache_groups
-    if len(groups) != 1:
-        got = f"{len(groups)} groups"
-    elif any(name.startswith("draft_layers.") for name in groups[0].layer_names):
-        # Draft-model spec decode registers its KV in the same group.
-        got = "a draft model's KV; drop --speculative-config"
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
 
-        specs = groups[0].distinct_specs
-        if groups[0].manager_cls is FullAttentionManager and all(
+    specs = [spec for group in groups for spec in group.distinct_specs]
+    if any(
+        name.startswith("draft_layers.")
+        for group in groups
+        for name in group.layer_names
+    ):
+        got = "a draft model's KV; drop --speculative-config"
+    elif (
+        len(groups) == 1
+        and groups[0].manager_cls is FullAttentionManager
+        and all(
             isinstance(spec, AttentionSpec)
             and (
                 not isinstance(spec, MLAAttentionSpec) or type(spec) is MLAAttentionSpec
             )
             for spec in specs
-        ):
-            return
-        got = (
-            f"{groups[0].manager_cls.__name__} with {[type(s).__name__ for s in specs]}"
         )
+    ):
+        return
+    elif (
+        len(groups) > 1
+        and any(type(spec) is AttentionSpec for spec in specs)
+        and any(isinstance(spec, MambaSpec) for spec in specs)
+        and len(kv_cache_config.prefix_cacheable_group_ids) == len(groups)
+        and all(
+            (
+                group.manager_cls is FullAttentionManager
+                and all(type(spec) is AttentionSpec for spec in group.distinct_specs)
+            )
+            or (
+                group.manager_cls is MambaManager
+                and isinstance(group.manager_config.params, MambaManager.Params)
+                and group.manager_config.params.enable_prefix_caching
+                and all(isinstance(spec, MambaSpec) for spec in group.distinct_specs)
+            )
+            for group in groups
+        )
+    ):
+        return
+    else:
+        got = ", ".join(
+            f"{group.manager_cls.__name__} with "
+            f"{[type(spec).__name__ for spec in group.distinct_specs]}"
+            for group in groups
+        )
+        if len(groups) != 1:
+            got = f"{len(groups)} groups ({got})"
     raise NotImplementedError(
-        "KV offloading on Metal supports a single full-attention KV cache "
-        f"group; got {got}"
+        "KV offloading on Metal supports a single full-attention KV cache group "
+        f"or full attention with aligned GDN state; got {got}"
     )
 
 
@@ -69,8 +106,26 @@ class MetalOffloadingConnector(OffloadingConnector):
         kv_cache_config: KVCacheConfig,
     ):
         # The worker builds the connector before it allocates the KV cache.
+        recurrent: tuple[MambaSpec, ...] = ()
         if role == KVConnectorRole.WORKER:
             validate_metal_support(kv_cache_config)
+        else:
+            recurrent = tuple(
+                spec
+                for group in kv_cache_config.kv_cache_groups
+                for spec in group.distinct_specs
+                if isinstance(spec, MambaSpec)
+            )
+            if recurrent:
+                # FileMapper knows the attention dtype, but not the state dtypes
+                # or the padded layout of the recurrent group's pages.
+                layout = sha256(
+                    repr((kv_cache_config.kv_cache_layout, recurrent)).encode()
+                ).hexdigest()[:16]
+                assert vllm_config.kv_transfer_config is not None
+                extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+                for tier in extra.get("secondary_tiers") or ():
+                    tier["hybrid_layout"] = f"gdn-{layout}"
         super().__init__(vllm_config, role, kv_cache_config)
         kv_transfer_config = vllm_config.kv_transfer_config
         assert kv_transfer_config is not None
@@ -78,6 +133,15 @@ class MetalOffloadingConnector(OffloadingConnector):
         self._engine_id = kv_transfer_config.engine_id
         if role == KVConnectorRole.SCHEDULER:
             self._scheduler_connectors[self._engine_id] = self
+            # Upstream has resolved every form of blocks_per_chunk by now.
+            assert self.connector_scheduler is not None
+            if recurrent and self.connector_scheduler.config.blocks_per_chunk > 1:
+                logger.warning_once(
+                    "Hybrid KV offloading on Metal with blocks_per_chunk > 1 "
+                    "stores GDN state only when a prompt's last full block ends "
+                    "a chunk, so other prompts restore nothing. Use "
+                    "blocks_per_chunk=1."
+                )
 
     def register_kv_caches(self, kv_caches) -> None:
         from vllm_metal.attention.caches.storage import KVCacheStorage

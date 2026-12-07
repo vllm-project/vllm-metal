@@ -28,11 +28,19 @@ def resolve_text_backbone(language_model: Any, *, owner: str) -> Any:
 
 
 def resolve_backbone_embed_tokens(backbone: Any, *, owner: str) -> Callable[[Any], Any]:
-    """Return ``backbone.embed_tokens`` or raise a drift error."""
+    """Check ``backbone.embed_tokens`` now; return a callable that looks it up.
+
+    LoRA setup replaces ``embed_tokens`` with its wrapper after the adapter
+    is built, so the module is read from ``backbone`` on every call.
+    """
     embed_tokens = getattr(backbone, "embed_tokens", None)
     if embed_tokens is None or not callable(embed_tokens):
         raise RuntimeError(
             "language_model.model.embed_tokens missing or not callable; "
             f"{owner} version drift detected."
         )
-    return embed_tokens
+
+    def embed(input_ids: Any) -> Any:
+        return backbone.embed_tokens(input_ids)
+
+    return embed

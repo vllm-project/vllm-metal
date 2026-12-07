@@ -21,7 +21,6 @@ from vllm.v1.core.sched.output import (
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.token_buffer import TokenBuffer
 
-import vllm_metal.attention.impls.mm_prefix as mm_prefix_module
 import vllm_metal.envs as metal_envs
 import vllm_metal.v1.model_runner as mr
 from tests.stub_runner import (
@@ -315,7 +314,6 @@ class TestV1MetalModelRunnerGenerate:
         self,
         monkeypatch: pytest.MonkeyPatch,
         adapter,
-        ops,
         kv_dtype: mx.Dtype = mx.bfloat16,
     ) -> list[str]:
         """Warm up a stub runner; returns the runner's info log lines."""
@@ -325,7 +323,6 @@ class TestV1MetalModelRunnerGenerate:
         runner._multimodal_adapter = adapter
         runner.kv_cache_dtype = kv_dtype
         info = Mock()
-        monkeypatch.setattr(mr, "get_ops", lambda: ops)
         monkeypatch.setattr(mr.logger, "info", info)
         runner.warm_up()
         runner._paged_attention_runtime.warm_up.assert_called_once_with()
@@ -336,22 +333,9 @@ class TestV1MetalModelRunnerGenerate:
     ) -> None:
         monkeypatch.setenv("VLLM_METAL_MM_PREFIX_PATH", "kernle")
         adapter = SimpleNamespace(bidirectional_layer_kinds=frozenset({"sliding"}))
-        ops = SimpleNamespace(supports_mm_prefix=lambda: True)
 
         with pytest.raises(ValueError, match="VLLM_METAL_MM_PREFIX_PATH"):
-            self._warm_up(monkeypatch, adapter, ops)
-
-    def test_warm_up_warns_when_the_ops_predate_mm_prefix(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv("VLLM_METAL_MM_PREFIX_PATH", raising=False)
-        warn = Mock()
-        monkeypatch.setattr(mm_prefix_module, "_warn_kernel_path_unavailable", warn)
-        adapter = SimpleNamespace(bidirectional_layer_kinds=frozenset({"sliding"}))
-
-        self._warm_up(monkeypatch, adapter, SimpleNamespace())
-
-        warn.assert_called_once_with()
+            self._warm_up(monkeypatch, adapter)
 
     @pytest.mark.parametrize(
         "adapter",
@@ -363,58 +347,43 @@ class TestV1MetalModelRunnerGenerate:
     ) -> None:
         monkeypatch.setenv("VLLM_METAL_MM_PREFIX_PATH", "kernle")
 
-        lines = self._warm_up(monkeypatch, adapter, SimpleNamespace())
+        lines = self._warm_up(monkeypatch, adapter)
 
         assert not any("image blocks attend" in line for line in lines)
 
     @pytest.mark.parametrize(
-        ("path", "kv_dtype", "supported", "expected"),
+        ("path", "kv_dtype", "expected"),
         [
             (
                 None,
                 mx.bfloat16,
-                True,
                 "tiled prefill kernel (VLLM_METAL_MM_PREFIX_PATH=kernel, "
                 "bfloat16 KV cache)",
             ),
             (
                 "recompute",
                 mx.bfloat16,
-                True,
                 "MLX recompute (VLLM_METAL_MM_PREFIX_PATH=recompute, "
                 "bfloat16 KV cache)",
             ),
             (
                 None,
                 mx.float32,
-                True,
                 "MLX recompute (VLLM_METAL_MM_PREFIX_PATH=kernel, float32 KV cache)",
             ),
-            (
-                "kernel",
-                mx.float16,
-                False,
-                "MLX recompute (VLLM_METAL_MM_PREFIX_PATH=kernel, float16 KV cache)",
-            ),
         ],
-        ids=["kernel", "recompute-chosen", "float32-cache", "ops-predate-mm-prefix"],
+        ids=["kernel", "recompute-chosen", "float32-cache"],
     )
     def test_warm_up_logs_the_path_image_blocks_take(
-        self, monkeypatch: pytest.MonkeyPatch, path, kv_dtype, supported, expected
+        self, monkeypatch: pytest.MonkeyPatch, path, kv_dtype, expected
     ) -> None:
         if path is None:
             monkeypatch.delenv("VLLM_METAL_MM_PREFIX_PATH", raising=False)
         else:
             monkeypatch.setenv("VLLM_METAL_MM_PREFIX_PATH", path)
-        monkeypatch.setattr(mm_prefix_module, "_warn_kernel_path_unavailable", Mock())
         adapter = SimpleNamespace(bidirectional_layer_kinds=frozenset({"sliding"}))
-        ops = (
-            SimpleNamespace(supports_mm_prefix=lambda: True)
-            if supported
-            else SimpleNamespace()
-        )
 
-        lines = self._warm_up(monkeypatch, adapter, ops, kv_dtype)
+        lines = self._warm_up(monkeypatch, adapter, kv_dtype)
 
         assert f"Metal: image blocks attend through the {expected}" in lines
 
@@ -497,10 +466,9 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         self,
         num_scheduled_tokens: dict[str, int],
         scheduled_spec_decode_tokens: dict[str, list[int]],
-        num_invalid_spec_tokens: dict[str, int] | None = None,
         num_spec_tokens_to_schedule: int = 1,
     ) -> SchedulerOutput:
-        output = SchedulerOutput(
+        return SchedulerOutput(
             scheduled_new_reqs=[],
             scheduled_cached_reqs=CachedRequestData.make_empty(),
             num_scheduled_tokens=num_scheduled_tokens,
@@ -511,9 +479,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             free_encoder_mm_hashes=[],
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
         )
-        if num_invalid_spec_tokens is not None:
-            output.num_invalid_spec_tokens = num_invalid_spec_tokens
-        return output
 
     def _make_gemma4_mtp_config(self) -> SimpleNamespace:
         return SimpleNamespace(
@@ -1728,11 +1693,10 @@ class TestV1MetalModelRunnerExecuteModel:
         *,
         finished_req_ids: set[str] | None = None,
         scheduled_spec_decode_tokens: dict[str, list[int]] | None = None,
-        num_invalid_spec_tokens: dict[str, int] | None = None,
         scheduled_new_reqs: list[NewRequestData] | None = None,
     ) -> SchedulerOutput:
         req_ids = cached_req_ids or []
-        output = SchedulerOutput(
+        return SchedulerOutput(
             scheduled_new_reqs=scheduled_new_reqs or [],
             scheduled_cached_reqs=CachedRequestData(
                 req_ids=req_ids,
@@ -1750,9 +1714,6 @@ class TestV1MetalModelRunnerExecuteModel:
             preempted_req_ids=set(),
             has_structured_output_requests=False,
         )
-        if num_invalid_spec_tokens is not None:
-            output.num_invalid_spec_tokens = num_invalid_spec_tokens
-        return output
 
     def _make_new_request(
         self,
@@ -1908,15 +1869,14 @@ class TestV1MetalModelRunnerExecuteModel:
         runner._request_states["r0"] = req_state
         scheduler_output = self._make_scheduler_output(
             ["r0"],
-            scheduled_spec_decode_tokens={"r0": [-1]},
-            num_invalid_spec_tokens={"r0": 1},
+            scheduled_spec_decode_tokens={"r0": [-2]},
             scheduled_new_reqs=[self._make_new_request()],
         )
         scheduler_output.num_scheduled_tokens = {"r0": 2, "new": 1}
         scheduler_output.total_num_scheduled_tokens = 3
         scheduler_output.scheduled_cached_reqs.new_block_ids = [([99],)]
 
-        with pytest.raises(NotImplementedError, match="scheduler-invalid"):
+        with pytest.raises(NotImplementedError, match="invalid draft-token"):
             runner.execute_model(scheduler_output)
 
         assert req_state.block_ids == [[0]]

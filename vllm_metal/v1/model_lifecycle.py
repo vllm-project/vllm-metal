@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import mlx.core as mx
 import torch
 from mlx_lm.utils import load_model as mlx_lm_load_model
 from mlx_vlm.utils import get_model_path as mlx_vlm_model_path
@@ -26,9 +27,10 @@ from vllm_metal.compat import (
 from vllm_metal.compiled_mlp import CompiledMLPBlocks
 from vllm_metal.config import get_config, moe_expert_cache_bytes
 from vllm_metal.gguf.source import GGUFLoadSource
-from vllm_metal.moe_offload import ExpertStore
+from vllm_metal.moe_offload import offload_experts
 from vllm_metal.multimodal.gemma4 import Gemma4VisionSidecar
 from vllm_metal.quant.awq_loader import AWQQuantLoader
+from vllm_metal.safetensors_offload import find_expert_stacks
 from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
 from vllm_metal.v1.cache_policy import uses_metal_offloading
@@ -412,10 +414,10 @@ class ModelLifecycle:
         expert_cache_bytes = moe_expert_cache_bytes(
             self._runner.vllm_config.additional_config
         )
-        if expert_cache_bytes and (is_gguf or use_mlx_vlm or awq_loader is not None):
+        if expert_cache_bytes and (use_mlx_vlm or awq_loader is not None):
             raise NotImplementedError(
-                "MoE expert offloading supports mlx-lm text checkpoints only, "
-                "not GGUF, AWQ, or multimodal models."
+                "MoE expert offloading supports mlx-lm text and GGUF checkpoints "
+                "only, not AWQ or multimodal models."
             )
 
         if is_gguf:
@@ -423,6 +425,7 @@ class ModelLifecycle:
             model = self._load_gguf_text_model(
                 gguf_source,
                 target_dtype,
+                expert_cache_bytes,
             )
 
         elif use_mlx_vlm:
@@ -453,9 +456,18 @@ class ModelLifecycle:
                 revision=revision,
             )
             if expert_cache_bytes:
-                self._runner._expert_store = ExpertStore.install(
-                    model, str(self._resolved_model_path), revision, expert_cache_bytes
+                model_dir = self._resolved_model_path
+                assert model_dir is not None  # set by _load_mlx_lm_text_model
+                store = offload_experts(
+                    model, find_expert_stacks(model, model_dir), expert_cache_bytes
                 )
+                try:
+                    # Loaded lazily so the experts were never read; load the rest.
+                    mx.eval(model.parameters())
+                except BaseException:
+                    store.close()
+                    raise
+                self._runner._expert_store = store
 
         loaded_from = (
             gguf_source.weights_path if gguf_source is not None else model_name
@@ -472,6 +484,7 @@ class ModelLifecycle:
         self,
         source: GGUFLoadSource,
         target_dtype: Any,
+        expert_cache_bytes: int,
     ) -> Any:
         """Load a GGUF checkpoint through the optional GGUF owner."""
         from vllm_metal.gguf.loader import GGUFModelLoader
@@ -480,8 +493,12 @@ class ModelLifecycle:
             source.weights_path,
             config_dir=source.config_dir,
             target_dtype=target_dtype,
+            expert_cache_bytes=expert_cache_bytes,
         )
-        return loader.load()
+        model = loader.load()
+        if loader.expert_store is not None:
+            self._runner._expert_store = loader.expert_store
+        return model
 
     def _load_awq_text_model(
         self,

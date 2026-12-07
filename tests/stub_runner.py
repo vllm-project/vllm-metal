@@ -62,7 +62,7 @@ def initialize_hybrid_runtime(
     *,
     block_size=4,
     num_kv_heads=1,
-    head_dim=4,
+    head_dim=64,
     mamba_cache_mode="none",
     mla=False,
 ):

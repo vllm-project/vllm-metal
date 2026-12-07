@@ -246,7 +246,7 @@ class TestModelLifecycle:
     def test_generation_loads_only_weights_at_requested_revision(
         self, monkeypatch: pytest.MonkeyPatch, revision: str | None, backend: str
     ) -> None:
-        model = object()
+        model = SimpleNamespace(parameters=Mock(return_value={}))
         loader = Mock(return_value=model)
         weights_loader = Mock(return_value=(model, {}))
         download = Mock(return_value=Path("cached-model"))
@@ -280,8 +280,12 @@ class TestModelLifecycle:
             runner.vllm_config.additional_config = {
                 "moe_expert_offload": {"cache_gb": 4096 / 2**30}
             }
+            find_stacks = Mock(return_value={})
             install_experts = Mock(return_value=object())
-            monkeypatch.setattr(model_lifecycle.ExpertStore, "install", install_experts)
+            evaluate = Mock()
+            monkeypatch.setattr(model_lifecycle, "find_expert_stacks", find_stacks)
+            monkeypatch.setattr(model_lifecycle, "offload_experts", install_experts)
+            monkeypatch.setattr(model_lifecycle, "mx", SimpleNamespace(eval=evaluate))
         assert (
             lifecycle._load_generation_model(
                 request.model_name,
@@ -306,10 +310,12 @@ class TestModelLifecycle:
                 Path("cached-model"), lazy=backend == "offload"
             )
         if backend == "offload":
+            find_stacks.assert_called_once_with(model, Path("cached-model"))
             install_experts.assert_called_once_with(
-                model, "cached-model", revision, 4096
+                model, find_stacks.return_value, 4096
             )
             assert runner._expert_store is install_experts.return_value
+            evaluate.assert_called_once_with(model.parameters.return_value)
         if backend not in {"vlm", "lfm3"}:
             detect_awq.assert_called_once_with(
                 "resolved/model", revision=revision, **hub
@@ -1161,7 +1167,9 @@ class TestModelLifecycle:
                 *,
                 config_dir: str,
                 target_dtype: object,
+                expert_cache_bytes: int,
             ) -> None:
+                self.expert_store = None
                 loader_calls.append(
                     {
                         "gguf_path": gguf_path,
