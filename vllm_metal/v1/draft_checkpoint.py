@@ -19,10 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Shared checkpoint validation and loading for DFlash and DSpark.
-
-Extracted from the MIT-licensed loader in dflash.py.
-"""
+"""Shared checkpoint validation and loading for DFlash and DSpark."""
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -33,7 +30,6 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 from safetensors import safe_open
 
-# Full-attention Qwen3 semantics shared by DFlash and DSpark checkpoints.
 COMMON_DRAFT_OPTIONS: Mapping[str, Any] = {
     "hidden_act": "silu",
     "attention_bias": False,
@@ -77,12 +73,7 @@ def speculators_layout(
     options: Mapping[str, Any],
     name: str,
 ) -> tuple[dict[str, Any], tuple[int | None, ...], bool]:
-    """Validate the Qwen3 Speculators layout shared by DFlash and DSpark.
-
-    Returns the top-level fields merged with the transformer backbone and target
-    geometry, each layer's block-anchored prefix window, and whether sliding
-    layers are causal inside a block.
-    """
+    """Validate the Qwen3 Speculators layout shared by DFlash and DSpark."""
     backbone = raw.get("transformer_layer_config")
     metadata = raw.get("speculators_config")
     if (
@@ -119,7 +110,6 @@ def speculators_layout(
     non_causal = raw.get("sliding_window_non_causal", False)
     if type(non_causal) is not bool:
         raise ValueError(f"{name} sliding_window_non_causal must be a boolean")
-    # Speculators' transformer_layer_config.is_causal overrides the sliding flag.
     if backbone.get("is_causal") is False:
         non_causal = True
     taps = raw.get("aux_hidden_state_layer_ids")
@@ -133,8 +123,6 @@ def speculators_layout(
         raise ValueError(
             f"Speculators {name} requires interior target hidden-state taps"
         )
-    # Speculators uses hidden-state tuple indices directly, unlike the decoder
-    # indices of z-lab and DeepSpec checkpoints.
     merged = {
         **raw,
         **backbone,
@@ -145,6 +133,43 @@ def speculators_layout(
     return merged, windows, not non_causal
 
 
+def validate_anchor_metadata(anchors: mx.array, *, name: str = "Block draft") -> None:
+    """Check anchor vector shape/dtype without reading values on the host."""
+    if (
+        anchors.ndim != 1
+        or anchors.size < 1
+        or not mx.issubdtype(anchors.dtype, mx.integer)
+    ):
+        raise ValueError(f"{name} anchors must be a nonempty integer vector")
+
+
+def validate_anchors(
+    anchors: mx.array, vocab_size: int, *, name: str = "Block draft"
+) -> None:
+    """Synchronously validate external anchor token IDs against vocab_size."""
+    validate_anchor_metadata(anchors, name=name)
+    min_anchor = cast(int, anchors.min().item())
+    max_anchor = cast(int, anchors.max().item())
+    if min_anchor < 0 or max_anchor >= vocab_size:
+        raise ValueError(f"{name} anchor token is outside the target vocabulary")
+
+
+def validate_num_draft_tokens(
+    num_draft_tokens: int,
+    block_size: int,
+    *,
+    extra_slots: int = 0,
+    name: str = "Block draft",
+) -> None:
+    if (
+        type(num_draft_tokens) is not int
+        or not 1 <= num_draft_tokens <= block_size - extra_slots
+    ):
+        raise ValueError(
+            f"{name} num_draft_tokens must fit the trained block_size ({block_size})"
+        )
+
+
 def load_draft_weights(
     model: nn.Module,
     path: Path,
@@ -153,13 +178,7 @@ def load_draft_weights(
     strip_prefix: str = "",
     skip: frozenset[str] = frozenset(),
 ) -> None:
-    """Load one unsharded checkpoint, preserving its uniform floating precision.
-
-    Config and target compatibility must be validated by the caller first.
-    ``strip_prefix`` removes a model-side namespace when deriving checkpoint names;
-    DSpark's shared backbone is nested under ``backbone.`` only in the model.
-    ``skip`` names checkpoint tensors the model deliberately does not own.
-    """
+    """Load one unsharded checkpoint, preserving its uniform floating precision."""
     files = sorted(path.glob("*.safetensors"))
     if len(files) != 1 or (path / "model.safetensors.index.json").exists():
         raise ValueError(
@@ -172,7 +191,6 @@ def load_draft_weights(
     expected = {
         name.removeprefix(strip_prefix): tuple(t.shape) for name, t in parameters
     }
-    # Check headers before evaluating any checkpoint or randomly initialized weight.
     with safe_open(files[0], framework="numpy") as stream:
         if set(stream.keys()) - skip != expected.keys():
             raise ValueError(

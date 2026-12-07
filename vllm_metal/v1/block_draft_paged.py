@@ -1,21 +1,158 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared Qwen3 block attention over scheduler-owned draft KV."""
+"""Composable paged block-draft engine over scheduler-owned draft KV.
+
+Parallel block speculators (DFlash, DSpark, and Speculators variants) share
+this two-phase paged execution engine:
+
+1. ``write_context`` mixes target tap features via :class:`FeatureMixer`,
+   projects per-layer context K/V via :class:`BlockLayerRunner`, and scatters
+   persistent context KV into scheduler-owned pages.
+2. ``compile_block`` / ``compile_draft`` embeds the anchor/mask block, writes
+   temporary block K/V slots, runs ``paged_attention_tiled`` (including
+   block-anchored sliding windows), and decodes proposals via
+   :class:`ProposalHead`.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import TypeVar
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from vllm_metal.attention.block_tables import build_block_tables
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.metal import get_ops
-from vllm_metal.v1.dflash import DFlashModel
+from vllm_metal.v1.draft_checkpoint import (
+    validate_anchor_metadata,
+    validate_num_draft_tokens,
+)
 from vllm_metal.v1.proposer import validate_scheduler_blocks
 
+if TYPE_CHECKING:
+    from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture
+
 _Result = TypeVar("_Result")
+
+
+@dataclass(frozen=True)
+class BlockDraftGeometry:
+    """Draft transformer and KV-cache geometry shared across block speculators."""
+
+    name: str
+    hidden_size: int
+    vocab_size: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    max_position_embeddings: int
+    block_size: int
+    target_layer_ids: tuple[int, ...]
+    context_windows: tuple[int | None, ...]
+    causal_blocks: bool
+    activation_dtype: mx.Dtype
+
+
+class FeatureMixer(Protocol):
+    """Axis 1: project or fuse captured target tap features per draft layer."""
+
+    def mix_contexts(self, features: Sequence[mx.array]) -> tuple[mx.array, ...]:
+        """Return one ``[T, hidden_size]`` context tensor per draft layer."""
+        ...
+
+
+class BlockLayerRunner(Protocol):
+    """Axis 2: context K/V projection and per-layer block Q/K/V + MLP steps."""
+
+    def project_context_kv(
+        self, layer_idx: int, context: mx.array, offsets: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        """Project ``context`` ``[T, H]`` to ``(k, v)`` ``[T, H_kv, D]``."""
+        ...
+
+    def init_block_state(self, embeddings: mx.array) -> Any:
+        """Initialize the per-layer recurrence state from ``[B, W, H]`` embeddings."""
+        ...
+
+    def begin_block_layer(
+        self, layer_idx: int, state: Any, offsets: mx.array
+    ) -> tuple[mx.array, mx.array, mx.array, Any]:
+        """Return dense ``(q, bk, bv, saved_state)`` with ``[B*W, heads, D]``."""
+        ...
+
+    def end_block_layer(
+        self, layer_idx: int, saved_state: Any, attn_out: mx.array
+    ) -> Any:
+        """Apply output projection, residual, and MLP to ``[B, W, H_q*D]``."""
+        ...
+
+
+class ProposalHead(Protocol):
+    """Axis 3: block embedding construction and token proposal head."""
+
+    extra_slots: int
+    tokens_kwargs: Mapping[str, Any]
+
+    def block_width(self, num_draft_tokens: int) -> int:
+        """Number of temporary block slots run through draft attention."""
+        ...
+
+    def validate_options(self, **kwargs: Any) -> None:
+        """Eagerly validate head-specific compile options before tracing."""
+        ...
+
+    def embed_block(
+        self, anchors: mx.array, num_draft_tokens: int, **kwargs: Any
+    ) -> mx.array:
+        """Embed one anchor and its mask slots to ``[B, block_width, H]``."""
+        ...
+
+    def decode(
+        self,
+        state: Any,
+        anchors: mx.array,
+        *,
+        num_draft_tokens: int,
+        **kwargs: Any,
+    ) -> Any:
+        """Decode final block layer state into draft outputs."""
+        ...
+
+    def extract_tokens(self, output: Any) -> mx.array:
+        """Extract greedy ``[B, num_draft_tokens]`` token IDs from ``decode``."""
+        ...
+
+
+@dataclass(frozen=True)
+class BlockDraftSpec:
+    """Complete pluggable specification for one block-draft checkpoint family."""
+
+    geometry: BlockDraftGeometry
+    mixer: FeatureMixer
+    layers: BlockLayerRunner
+    head: ProposalHead
+    capture_factory: Callable[[nn.Module], AuxHiddenStateCapture]
+    draft_model: nn.Module
+    backbone_model: nn.Module
+
+
+class ConcatLinearMixer:
+    """Shared ``hidden_norm(fc(concat(features)))`` mixer (Qwen3 DFlash/DSpark)."""
+
+    def __init__(
+        self, fc: nn.Module, hidden_norm: nn.Module, *, num_layers: int
+    ) -> None:
+        self._fc = fc
+        self._hidden_norm = hidden_norm
+        self._num_layers = num_layers
+
+    def mix_contexts(self, features: Sequence[mx.array]) -> tuple[mx.array, ...]:
+        context = self._hidden_norm(self._fc(mx.concatenate(list(features), axis=-1)))
+        return (context,) * self._num_layers
 
 
 class BlockDraftPagedCache:
@@ -28,15 +165,15 @@ class BlockDraftPagedCache:
 
     def __init__(
         self,
-        model: DFlashModel,
+        spec: BlockDraftSpec,
         storage: KVCacheStorage,
         layer_names: tuple[str, ...],
         *,
         max_model_len: int,
     ) -> None:
-        self.model = model
+        self.spec = spec
         self.storage = storage
-        cfg = model.config
+        cfg = spec.geometry
         if (
             len(layer_names) != cfg.num_hidden_layers
             or len(set(layer_names)) != len(layer_names)
@@ -56,9 +193,7 @@ class BlockDraftPagedCache:
             for group in storage.config.kv_cache_groups
             if any(name in group.layer_names for name in layer_names)
         ]
-        # Every forward receives ONE scheduler table. Different groups own
-        # different block IDs and may overlay the same physical cache bytes.
-        if len(groups) != 1:
+        if len(groups) != 1 or not set(layer_names).issubset(groups[0].layer_names):
             raise ValueError("Block draft layers must share one scheduler cache group")
         layouts = {
             (storage.specs[name].block_size, storage.specs[name].dtype)
@@ -70,36 +205,23 @@ class BlockDraftPagedCache:
             )
         self.cache = MetalPagedKVCache.from_upstream(storage, layer_names)
         self.block_size = self.cache.block_size
-        self.max_model_len = min(max_model_len, model.config.max_position_embeddings)
+        self.max_model_len = min(max_model_len, cfg.max_position_embeddings)
         if self.cache.dtype not in (mx.float16, mx.bfloat16):
             raise ValueError("Paged block drafting requires FP16 or BF16 draft KV")
         if self.cache.head_dim not in (64, 96, 128, 256, 512):
             raise ValueError(
                 "Paged block drafting requires a tiled-attention head size"
             )
-        if self.cache.dtype != model.fc.weight.dtype:
+        if self.cache.dtype != cfg.activation_dtype:
             raise ValueError("Block draft KV must preserve the checkpoint precision")
 
         def project_and_scatter(features, keys, values, offsets, slot_mapping):
-            context = model.hidden_norm(model.fc(mx.concatenate(features, axis=-1)))
+            contexts = spec.mixer.mix_contexts(features)
             updated_keys, updated_values = [], []
-            for i, layer in enumerate(model.layers):
-                attn = layer.self_attn
-                k = attn.k_norm(
-                    attn.k_proj(context).reshape(
-                        -1, cfg.num_key_value_heads, cfg.head_dim
-                    )
-                )
-                # Treat packed tokens as a batch of one-token rows, allowing each
-                # request's absolute position to be passed to native RoPE.
-                k = model.rope(k[:, :, None, :], offset=offsets)[:, :, 0, :]
-                v = attn.v_proj(context).reshape(k.shape)
+            for i in range(cfg.num_hidden_layers):
+                k, v = spec.layers.project_context_kv(i, contexts[i], offsets)
                 k, v = get_ops().reshape_and_cache(
-                    k,
-                    v,
-                    keys[i],
-                    values[i],
-                    slot_mapping,
+                    k, v, keys[i], values[i], slot_mapping
                 )
                 updated_keys.append(k)
                 updated_values.append(v)
@@ -126,11 +248,7 @@ class BlockDraftPagedCache:
         features: Sequence[mx.array],
         spans: Sequence[tuple[Sequence[int], int, int]],
     ) -> None:
-        """Write packed committed feature rows at their absolute positions.
-
-        Each span is (scheduler block IDs, first position, row count). Features
-        contain exactly those rows, in span order, without rejected target rows.
-        """
+        """Write packed committed feature rows at their absolute positions."""
         positions: list[int] = []
         slots: list[int] = []
         for blocks, start, count in spans:
@@ -140,10 +258,10 @@ class BlockDraftPagedCache:
             positions.extend(range(start, start + count))
         if not positions:
             return
-        cfg = self.model.config
+        cfg = self.spec.geometry
         if len(features) != len(cfg.target_layer_ids) or any(
             f.shape != (len(positions), cfg.hidden_size)
-            or f.dtype != self.model.fc.weight.dtype
+            or f.dtype != cfg.activation_dtype
             for f in features
         ):
             raise ValueError(
@@ -166,63 +284,45 @@ class BlockDraftPagedCache:
         *,
         width: int,
         embed: Callable[[mx.array], mx.array],
-        finish: Callable[[mx.array, mx.array], _Result],
+        finish: Callable[[Any, mx.array], _Result],
     ) -> Callable[[mx.array, Sequence[tuple[Sequence[int], int]]], _Result]:
-        """Compile checkpoint-specific embeddings/heads around shared attention.
-
-        ``width`` is the actual write span: K+1 for DFlash and K for DSpark.
-        ``finish`` receives unnormalized block states and the anchor IDs, so
-        each checkpoint keeps its own prediction alignment and normalization.
-        Fixed-size block tables and device offsets allow replay as context grows.
-        Scatter outputs remain explicit dependencies of the shared storage.
-        """
-        model = self.model
-        cfg = model.config
+        """Compile checkpoint-specific embeddings and heads around paged block attention."""
+        spec = self.spec
+        cfg = spec.geometry
         if type(width) is not int or not 1 <= width <= cfg.block_size:
             raise ValueError("Block draft width must fit the trained block_size")
         table_width = (self.max_model_len + self.block_size - 1) // self.block_size
+        scale = cfg.head_dim**-0.5
 
         def forward(anchors, keys, values, tables, offsets, slots, ranges):
-            h = embed(anchors)
-            model.validate_embeddings(h, 0)
-            if h.shape[:2] != (anchors.shape[0], width) or h.dtype != self.cache.dtype:
+            embeddings = embed(anchors)
+            if (
+                embeddings.ndim != 3
+                or embeddings.shape[:2] != (anchors.shape[0], width)
+                or embeddings.shape[2] != cfg.hidden_size
+                or embeddings.dtype != self.cache.dtype
+            ):
                 raise ValueError(
                     "Block draft embeddings must match the write span and KV precision"
                 )
             batch = anchors.shape[0]
             boundaries = mx.arange(batch + 1, dtype=mx.int32) * width
             lengths = offsets + width
+            state = spec.layers.init_block_state(embeddings)
             updated_keys, updated_values = [], []
-            for i, layer in enumerate(model.layers):
-                attn = layer.self_attn
-                x = layer.input_layernorm(h)
-                q, k, v = attn.project_block(x, model.rope, offsets)
-                # Transpose/reshape may preserve head-major storage. The
-                # Metal attention and scatter kernels require dense token rows.
-                q = mx.contiguous(q.transpose(0, 2, 1, 3))
-                k = mx.contiguous(k.transpose(0, 2, 1, 3))
-                v = mx.contiguous(
-                    v.transpose(0, 2, 1, 3).reshape(
-                        -1, cfg.num_key_value_heads, cfg.head_dim
-                    )
-                )
-                k, v = get_ops().reshape_and_cache(
-                    k.reshape(v.shape),
-                    v,
-                    keys[i],
-                    values[i],
-                    slots,
-                )
-                window = model.context_windows[i]
+            for i in range(cfg.num_hidden_layers):
+                q, bk, bv, saved = spec.layers.begin_block_layer(i, state, offsets)
+                k, v = get_ops().reshape_and_cache(bk, bv, keys[i], values[i], slots)
+                window = cfg.context_windows[i]
                 bidi_block = width > 1 and not (
-                    window is not None and model.causal_blocks
+                    window is not None and cfg.causal_blocks
                 )
                 out = get_ops().paged_attention_primitive(
-                    q.reshape(-1, cfg.num_attention_heads, cfg.head_dim),
+                    q,
                     k,
                     v,
                     cfg.num_key_value_heads,
-                    attn.scale,
+                    scale,
                     0.0,
                     tables,
                     lengths,
@@ -230,20 +330,22 @@ class BlockDraftPagedCache:
                     self.block_size,
                     self.max_model_len,
                     -1 if window is None else window,
-                    # A one-position block has no future block rows.
                     mm_prefix_ranges=ranges if bidi_block else None,
                     block_anchored_window=window is not None,
                 )
-                h = h + attn.o_proj(out.reshape(batch, width, -1))
-                h = h + layer.mlp(layer.post_attention_layernorm(h))
+                state = spec.layers.end_block_layer(
+                    i, saved, out.reshape(batch, width, -1)
+                )
                 updated_keys.append(k)
                 updated_values.append(v)
-            return finish(h, anchors), tuple(updated_keys), tuple(updated_values)
+            return finish(state, anchors), tuple(updated_keys), tuple(updated_values)
 
         compiled = mx.compile(forward)
 
-        def draft(anchors, rows):
-            model.validate_anchor_metadata(anchors)
+        def draft(
+            anchors: mx.array, rows: Sequence[tuple[Sequence[int], int]]
+        ) -> _Result:
+            validate_anchor_metadata(anchors, name=cfg.name)
             if len(rows) != anchors.shape[0]:
                 raise ValueError("Block draft needs one block table per anchor")
             tables, offsets, slots, ranges = [], [], [], []
@@ -277,3 +379,39 @@ class BlockDraftPagedCache:
             return result
 
         return draft
+
+    def compile_draft(
+        self, *, num_draft_tokens: int, **kwargs: Any
+    ) -> Callable[..., Any]:
+        """Compile paged block attention + checkpoint proposal head."""
+        cfg = self.spec.geometry
+        head = self.spec.head
+        validate_num_draft_tokens(
+            num_draft_tokens,
+            cfg.block_size,
+            extra_slots=head.extra_slots,
+            name=cfg.name,
+        )
+        head.validate_options(**kwargs)
+        embed_override = kwargs.pop("embed", None)
+        embed_kwargs = {} if embed_override is None else {"embed": embed_override}
+        return self.compile_block(
+            width=head.block_width(num_draft_tokens),
+            embed=lambda anchors: head.embed_block(
+                anchors, num_draft_tokens, **embed_kwargs
+            ),
+            finish=lambda state, anchors: head.decode(
+                state,
+                anchors,
+                num_draft_tokens=num_draft_tokens,
+                **kwargs,
+            ),
+        )
+
+    def compile_tokens(self, *, num_draft_tokens: int) -> Callable[..., mx.array]:
+        """Compile greedy token-ID proposal for ``BlockDraftProposer``."""
+        head = self.spec.head
+        draft = self.compile_draft(
+            num_draft_tokens=num_draft_tokens, **head.tokens_kwargs
+        )
+        return lambda anchors, rows: head.extract_tokens(draft(anchors, rows))

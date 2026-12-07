@@ -66,7 +66,6 @@ def test_reference_device_tensors_compare_and_report_mismatches(device):
     [
         "tools.speculative_parity",
         "tools.dspark_parity",
-        "tools.dspark_paged_parity",
     ],
 )
 def test_import_does_not_override_caller_tf32_setting(monkeypatch, value, module):
@@ -83,7 +82,7 @@ def test_import_does_not_override_caller_tf32_setting(monkeypatch, value, module
 
 @pytest.mark.parametrize("problem", ["token", "logits", "confidence", "missing", "nan"])
 def test_paged_report_keeps_failed_gates_explicit(problem):
-    from tools.dspark_paged_parity import compare_outputs
+    from tools.dspark_parity import compare_outputs
 
     expected = (mx.array([[1]]), mx.array([[[1.0, 2.0]]]), mx.array([[0.5]]))
     actual = list(expected)
@@ -103,7 +102,7 @@ def test_paged_report_keeps_failed_gates_explicit(problem):
 
 
 def test_paged_report_accepts_optional_confidence_and_tolerant_tensors():
-    from tools.dspark_paged_parity import compare_outputs
+    from tools.dspark_parity import compare_outputs
 
     expected = (mx.array([[1]]), mx.array([[[1.0, 2.0]]]), None)
     actual = (expected[0], expected[1] + 0.001, None)
@@ -113,7 +112,7 @@ def test_paged_report_accepts_optional_confidence_and_tolerant_tensors():
 
 
 def test_paged_report_rejects_missing_proposal_ids():
-    from tools.dspark_paged_parity import compare_outputs
+    from tools.dspark_parity import compare_outputs
 
     outputs = (mx.array([[]]), mx.array([[[1.0, 2.0]]]), None)
     checks = compare_outputs(outputs, outputs, atol=0.015, rtol=0.02)
@@ -126,7 +125,7 @@ def test_failed_paged_report_is_saved_but_cli_exits_unsuccessfully(
     import json
     import sys
 
-    import tools.dspark_paged_parity as parity
+    import tools.dspark_parity as parity
 
     output = tmp_path / "failed.json"
     monkeypatch.setattr(

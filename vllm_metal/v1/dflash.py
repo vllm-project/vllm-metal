@@ -19,22 +19,16 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Native Qwen3 DFlash block forward for checkpoint qualification.
-
-Adapted from z-lab/dflash's model_mlx.py at 07ebd93db9f472af339b644bb70221ad8428328a.
-This stateless forward recomputes context K/V; it does not allocate a serving
-cache or register a vLLM speculative method. Paged cache integration is separate.
-The caller owns the target embedding, output projection, and captured features.
-"""
+"""Qwen3 DFlash checkpoint weights, target capture, and paged BlockDraftSpec."""
 
 from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -46,6 +40,9 @@ from vllm_metal.v1.draft_checkpoint import (
     default_rope_theta,
     load_draft_weights,
     speculators_layout,
+    validate_anchor_metadata,
+    validate_anchors,
+    validate_num_draft_tokens,
 )
 
 
@@ -209,13 +206,7 @@ class DFlashConfig:
 
 
 class DFlashTargetCapture(AuxHiddenStateCapture):
-    """Adapt native Qwen3 capture to DFlash's HF hidden-state tuple contract.
-
-    The shared bridge always observes pre-norm decoder outputs. HF replaces
-    its last hidden-state entry with the final normalized output, so only a
-    checkpoint tap at target layer N-1 needs the target's final norm here.
-    The target owns its parameters; captured features remain call-scoped.
-    """
+    """Adapt native Qwen3 capture to DFlash's HF hidden-state tuple contract."""
 
     def __init__(self, target: nn.Module, config: DFlashConfig) -> None:
         config.validate_target(vars(target.args))
@@ -238,7 +229,6 @@ class _Attention(nn.Module):
         super().__init__()
         self.n_heads = config.num_attention_heads
         self.n_kv_heads = config.num_key_value_heads
-        self.scale = config.head_dim**-0.5
         self.q_proj = nn.Linear(
             config.hidden_size, self.n_heads * config.head_dim, bias=False
         )
@@ -254,27 +244,9 @@ class _Attention(nn.Module):
         self.q_norm = nn.RMSNorm(config.head_dim, eps=config.rms_norm_eps)
         self.k_norm = nn.RMSNorm(config.head_dim, eps=config.rms_norm_eps)
 
-    def project_context(
-        self, context: mx.array, rope: nn.RoPE
-    ) -> tuple[mx.array, mx.array]:
-        batch, length, _ = context.shape
-        keys = self.k_norm(
-            self.k_proj(context).reshape(batch, length, self.n_kv_heads, -1)
-        ).transpose(0, 2, 1, 3)
-        values = (
-            self.v_proj(context)
-            .reshape(batch, length, self.n_kv_heads, -1)
-            .transpose(0, 2, 1, 3)
-        )
-        return rope(keys), values
-
     def project_block(
-        self,
-        x: mx.array,
-        rope: nn.RoPE,
-        offset: int | mx.array,
+        self, x: mx.array, rope: nn.RoPE, offset: int | mx.array
     ) -> tuple[mx.array, mx.array, mx.array]:
-        """Project the same Q/K/V for full-context and scheduler-paged drafting."""
         batch, width, _ = x.shape
         q = self.q_norm(
             self.q_proj(x).reshape(batch, width, self.n_heads, -1)
@@ -289,30 +261,6 @@ class _Attention(nn.Module):
         )
         return rope(q, offset=offset), rope(bk, offset=offset), bv
 
-    def __call__(
-        self,
-        x: mx.array,
-        context: tuple[mx.array, mx.array],
-        rope: nn.RoPE,
-        mask: mx.array | None,
-    ) -> mx.array:
-        batch, width, _ = x.shape
-        ck, cv = context
-        length = ck.shape[2]
-        q, bk, bv = self.project_block(x, rope, length)
-        keys = mx.concatenate([ck, bk], axis=2)
-        values = mx.concatenate([cv, bv], axis=2)
-        # The caller supplies any checkpoint-specific prefix/block restrictions;
-        # the default is bidirectional attention over the prefix and draft block.
-        output = mx.fast.scaled_dot_product_attention(
-            q,
-            keys,
-            values,
-            scale=self.scale,
-            mask=mask,
-        )
-        return self.o_proj(output.transpose(0, 2, 1, 3).reshape(batch, width, -1))
-
 
 class _DecoderLayer(nn.Module):
     def __init__(self, config: DFlashConfig) -> None:
@@ -324,19 +272,9 @@ class _DecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
-    def __call__(
-        self,
-        x: mx.array,
-        context: tuple[mx.array, mx.array],
-        rope: nn.RoPE,
-        mask: mx.array | None,
-    ) -> mx.array:
-        h = x + self.self_attn(self.input_layernorm(x), context, rope, mask)
-        return h + self.mlp(self.post_attention_layernorm(h))
-
 
 class DFlashModel(nn.Module):
-    """Qwen3 block forward, with no persistent KV or borrowed parameters."""
+    """Qwen3 block-draft weight container shared by DFlash and Qwen3 DSpark."""
 
     def __init__(
         self,
@@ -359,181 +297,16 @@ class DFlashModel(nn.Module):
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rope = nn.RoPE(config.head_dim, traditional=False, base=config.rope_theta)
 
-    def __call__(
-        self,
-        embeddings: mx.array,
-        features: Sequence[mx.array],
-        *,
-        logits_start: int = 0,
-    ) -> mx.array:
-        """Return normalized block states from logits_start onward.
-
-        Features from DFlashTargetCapture cover the full prefix starting at zero.
-        Each feature is [batch, context length, hidden size], in capture order.
-        There is no padding: every row in a call has the same context/block size.
-        """
-        self.validate_embeddings(embeddings, logits_start)
-        self._validate_features(features, embeddings.shape[0], embeddings.shape[1])
-        return self._block_forward(
-            embeddings, self._project_context(features), logits_start=logits_start
-        )
-
-    def _validate_features(
-        self, features: Sequence[mx.array], batch: int, width: int
-    ) -> None:
-        if len(features) != len(self.config.target_layer_ids):
-            raise ValueError(
-                "DFlash requires one feature tensor per configured target layer"
-            )
-        shape = features[0].shape
-        if (
-            len(shape) != 3
-            or shape[0] != batch
-            or shape[1] < 1
-            or shape[2] != self.config.hidden_size
-            or any(f.shape != shape for f in features)
-        ):
-            raise ValueError(
-                "DFlash features must share [batch, context length, hidden_size]"
-            )
-        if shape[1] + width > self.config.max_position_embeddings:
-            raise ValueError("DFlash context and block exceed max_position_embeddings")
-
-    def validate_embeddings(self, embeddings: mx.array, logits_start: int) -> None:
-        """Check block-state metadata and the selected suffix without evaluating it."""
-        if (
-            embeddings.ndim != 3
-            or embeddings.shape[0] < 1
-            or embeddings.shape[2] != self.config.hidden_size
-        ):
-            raise ValueError(
-                "DFlash embeddings must have shape [batch, block, hidden_size]"
-            )
-        if not 1 <= embeddings.shape[1] <= self.config.block_size:
-            raise ValueError("DFlash block exceeds the trained block_size")
-        if type(logits_start) is not int or not 0 <= logits_start < embeddings.shape[1]:
-            raise ValueError("DFlash logits_start must select a nonempty block suffix")
-
-    def _project_context(
-        self, features: Sequence[mx.array]
-    ) -> tuple[tuple[mx.array, mx.array], ...]:
-        context = self.hidden_norm(self.fc(mx.concatenate(features, axis=-1)))
-        return tuple(
-            layer.self_attn.project_context(context, self.rope) for layer in self.layers
-        )
-
-    def _block_forward(
-        self,
-        embeddings: mx.array,
-        contexts: Sequence[tuple[mx.array, mx.array]],
-        *,
-        logits_start: int,
-    ) -> mx.array:
-        length = contexts[0][0].shape[2]
-        h = embeddings
-        for layer, context, window in zip(
-            self.layers, contexts, self.context_windows, strict=True
-        ):
-            layer_mask = None
-            if window is not None:
-                # Speculators anchors its prefix window at the block start.
-                # Its sliding layers may also use causal attention inside a block.
-                keys = mx.arange(length + embeddings.shape[1])
-                prefix = (keys >= length - window) & (keys < length)
-                block = (keys >= length) & (keys < length + embeddings.shape[1])
-                if self.causal_blocks:
-                    block = block & (
-                        keys <= length + mx.arange(embeddings.shape[1])[:, None]
-                    )
-                layer_mask = prefix | block
-            h = layer(h, context, self.rope, layer_mask)
-        # Slice before normalization, as in the reference. Normalization produces
-        # contiguous rows for the borrowed head; a strided BF16 slice can select
-        # a different quantized projection kernel for batched one-token drafts.
-        return self.norm(h[:, logits_start:])
-
-    def draft_logits(
-        self,
-        anchors: mx.array,
-        features: Sequence[mx.array],
-        *,
-        num_draft_tokens: int,
-        embed: Callable[[mx.array], mx.array],
-        project: Callable[[mx.array], mx.array],
-    ) -> mx.array:
-        """Return slots 1..K without reading token values back to the host.
-
-        Anchors must be valid target token IDs, e.g. produced by its sampler.
-        For external inputs, call validate_anchors at the input boundary,
-        outside the compiled/repeated drafting forward.
-        """
-        embeddings = self._draft_embeddings(anchors, num_draft_tokens, embed)
-        hidden = self(embeddings, features, logits_start=1)
-        return self._project_logits(hidden, project, anchors.shape[0], num_draft_tokens)
-
-    def _draft_embeddings(
-        self,
-        anchors: mx.array,
-        num_draft_tokens: int,
-        embed: Callable[[mx.array], mx.array],
-    ) -> mx.array:
-        self._validate_num_draft_tokens(num_draft_tokens)
-        self.validate_anchor_metadata(anchors)
-        anchors = anchors.astype(mx.int64)
-        masks = mx.full(
-            (anchors.shape[0], num_draft_tokens),
-            self.config.mask_token_id,
-            dtype=mx.int64,
-        )
-        inputs = mx.concatenate([anchors[:, None], masks], axis=1)
-        embeddings = embed(inputs)
-        self.validate_embeddings(embeddings, 1)
-        return embeddings
-
-    def _validate_num_draft_tokens(
-        self, num_draft_tokens: int, extra_slots: int = 1
-    ) -> None:
-        if (
-            type(num_draft_tokens) is not int
-            or not 1 <= num_draft_tokens <= self.config.block_size - extra_slots
-        ):
-            raise ValueError("num_draft_tokens must fit the trained block_size")
-
-    def _project_logits(
-        self,
-        hidden: mx.array,
-        project: Callable[[mx.array], mx.array],
-        batch: int,
-        num_draft_tokens: int,
-    ) -> mx.array:
-        logits = project(hidden)
-        if logits.shape != (batch, num_draft_tokens, self.config.vocab_size):
-            raise ValueError("DFlash target projection has an incompatible vocabulary")
-        return logits
-
-    @staticmethod
-    def validate_anchor_metadata(anchors: mx.array) -> None:
-        """Check shape/dtype without reading token values; safe during compilation."""
-        if (
-            anchors.ndim != 1
-            or anchors.size < 1
-            or not mx.issubdtype(anchors.dtype, mx.integer)
-        ):
-            raise ValueError("DFlash anchors must be a nonempty integer vector")
-
     def validate_anchors(self, anchors: mx.array) -> None:
-        """Synchronously validate external token IDs before entering the draft loop."""
-        self.validate_anchor_metadata(anchors)
-        # Python integers avoid narrowing the vocabulary bound. Check wide IDs
-        # before draft_logits converts them, so overflow cannot hide invalid IDs.
-        min_anchor = cast(int, anchors.min().item())
-        max_anchor = cast(int, anchors.max().item())
-        if min_anchor < 0 or max_anchor >= self.config.vocab_size:
-            raise ValueError("DFlash anchor token is outside the target vocabulary")
+        validate_anchors(anchors, self.config.vocab_size, name="DFlash")
 
 
-def load_dflash(path: str | Path, *, target_config: Mapping[str, Any]) -> DFlashModel:
-    """Validate the target before loading a local, single-file z-lab or Speculators checkpoint."""
+def load_dflash(
+    path: str | Path,
+    *,
+    target_config: Mapping[str, Any],
+) -> DFlashModel:
+    """Validate the target before loading a single-file z-lab or Speculators checkpoint."""
     path = Path(path)
     raw = json.loads((path / "config.json").read_text())
     if raw.get("speculators_model_type") == "dflash":
@@ -543,8 +316,6 @@ def load_dflash(path: str | Path, *, target_config: Mapping[str, Any]) -> DFlash
         model = DFlashModel(
             config, context_windows=windows, causal_blocks=causal_blocks
         )
-        # Speculators stores copies of the verifier's embedding and head but
-        # uses the verifier's own at runtime, as DFlash does here.
         skip = frozenset({"embed_tokens.weight", "lm_head.weight"})
     else:
         config = DFlashConfig.from_dict(raw)
@@ -553,3 +324,173 @@ def load_dflash(path: str | Path, *, target_config: Mapping[str, Any]) -> DFlash
         skip = frozenset()
     load_draft_weights(model, path, model_name="DFlash", skip=skip)
     return model
+
+
+class Qwen3BlockLayers:
+    """Shared context/block K/V projections over Qwen3 block-draft layers."""
+
+    def __init__(self, model: DFlashModel) -> None:
+        self.model = model
+
+    def project_context_kv(
+        self, layer_idx: int, context: mx.array, offsets: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        cfg = self.model.config
+        attn = self.model.layers[layer_idx].self_attn
+        k = attn.k_norm(
+            attn.k_proj(context).reshape(-1, cfg.num_key_value_heads, cfg.head_dim)
+        )
+        k = self.model.rope(k[:, :, None, :], offset=offsets)[:, :, 0, :]
+        v = attn.v_proj(context).reshape(k.shape)
+        return k, v
+
+    def init_block_state(self, embeddings: mx.array) -> mx.array:
+        return embeddings
+
+    def begin_block_layer(
+        self, layer_idx: int, state: mx.array, offsets: mx.array
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+        cfg = self.model.config
+        layer = self.model.layers[layer_idx]
+        x = layer.input_layernorm(state)
+        q, bk, bv = layer.self_attn.project_block(x, self.model.rope, offsets)
+        q_rows = mx.contiguous(q.transpose(0, 2, 1, 3)).reshape(
+            -1, cfg.num_attention_heads, cfg.head_dim
+        )
+        k_rows = mx.contiguous(bk.transpose(0, 2, 1, 3)).reshape(
+            -1, cfg.num_key_value_heads, cfg.head_dim
+        )
+        v_rows = mx.contiguous(bv.transpose(0, 2, 1, 3)).reshape(
+            -1, cfg.num_key_value_heads, cfg.head_dim
+        )
+        return q_rows, k_rows, v_rows, state
+
+    def end_block_layer(
+        self, layer_idx: int, saved_state: mx.array, attn_out: mx.array
+    ) -> mx.array:
+        layer = self.model.layers[layer_idx]
+        h = saved_state + layer.self_attn.o_proj(attn_out)
+        return h + layer.mlp(layer.post_attention_layernorm(h))
+
+
+class ParallelProposalHead:
+    """DFlash parallel prediction head over slots ``1..K`` with borrowed target head."""
+
+    extra_slots = 1
+    tokens_kwargs: Mapping[str, Any] = {}
+
+    def __init__(
+        self,
+        model: DFlashModel,
+        *,
+        embed: Callable[[mx.array], mx.array],
+        project: Callable[[mx.array], mx.array],
+    ) -> None:
+        self.model = model
+        self.embed = embed
+        self.project = project
+
+    def block_width(self, num_draft_tokens: int) -> int:
+        return num_draft_tokens + 1
+
+    def validate_options(self, **kwargs: Any) -> None:
+        unknown = set(kwargs) - {"embed", "project"}
+        if unknown:
+            raise TypeError(f"Unexpected DFlash compile options: {sorted(unknown)}")
+
+    def embed_block(
+        self,
+        anchors: mx.array,
+        num_draft_tokens: int,
+        *,
+        embed: Callable[[mx.array], mx.array] | None = None,
+    ) -> mx.array:
+        cfg = self.model.config
+        validate_num_draft_tokens(
+            num_draft_tokens, cfg.block_size, extra_slots=1, name="DFlash"
+        )
+        validate_anchor_metadata(anchors, name="DFlash")
+        inputs = mx.concatenate(
+            [
+                anchors.astype(mx.int64)[:, None],
+                mx.full(
+                    (anchors.shape[0], num_draft_tokens),
+                    cfg.mask_token_id,
+                    dtype=mx.int64,
+                ),
+            ],
+            axis=1,
+        )
+        embed_fn = self.embed if embed is None else embed
+        return embed_fn(inputs)
+
+    def decode(
+        self,
+        state: mx.array,
+        anchors: mx.array,
+        *,
+        num_draft_tokens: int,
+        project: Callable[[mx.array], mx.array] | None = None,
+    ) -> mx.array:
+        project_fn = self.project if project is None else project
+        # Normalize after slicing so the borrowed head receives contiguous rows.
+        logits = project_fn(self.model.norm(state[:, 1:]))
+        if logits.shape != (
+            anchors.shape[0],
+            num_draft_tokens,
+            self.model.config.vocab_size,
+        ):
+            raise ValueError("DFlash target projection has an incompatible vocabulary")
+        return logits
+
+    def extract_tokens(self, output: mx.array) -> mx.array:
+        return mx.argmax(output, axis=-1)
+
+
+def dflash_spec(
+    model: DFlashModel,
+    *,
+    embed: Callable[[mx.array], mx.array] | None = None,
+    project: Callable[[mx.array], mx.array] | None = None,
+) -> Any:
+    """Build a :class:`BlockDraftSpec` for a Qwen3 DFlash model."""
+    from vllm_metal.v1.block_draft_paged import (
+        BlockDraftGeometry,
+        BlockDraftSpec,
+        ConcatLinearMixer,
+    )
+
+    cfg = model.config
+
+    def missing_borrowed(*_args: Any) -> mx.array:
+        raise RuntimeError("DFlash proposal head requires borrowed embed and project")
+
+    return BlockDraftSpec(
+        geometry=BlockDraftGeometry(
+            name="DFlash",
+            hidden_size=cfg.hidden_size,
+            vocab_size=cfg.vocab_size,
+            num_hidden_layers=cfg.num_hidden_layers,
+            num_attention_heads=cfg.num_attention_heads,
+            num_key_value_heads=cfg.num_key_value_heads,
+            head_dim=cfg.head_dim,
+            max_position_embeddings=cfg.max_position_embeddings,
+            block_size=cfg.block_size,
+            target_layer_ids=cfg.target_layer_ids,
+            context_windows=model.context_windows,
+            causal_blocks=model.causal_blocks,
+            activation_dtype=model.fc.weight.dtype,
+        ),
+        mixer=ConcatLinearMixer(
+            model.fc, model.hidden_norm, num_layers=cfg.num_hidden_layers
+        ),
+        layers=Qwen3BlockLayers(model),
+        head=ParallelProposalHead(
+            model,
+            embed=missing_borrowed if embed is None else embed,
+            project=missing_borrowed if project is None else project,
+        ),
+        capture_factory=lambda target: DFlashTargetCapture(target, cfg),
+        draft_model=model,
+        backbone_model=model,
+    )

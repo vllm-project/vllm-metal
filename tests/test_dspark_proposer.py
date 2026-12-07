@@ -12,10 +12,12 @@ import torch
 from vllm import SamplingParams
 
 from tests.test_block_draft_proposer import _features, _prefill
+from tests.test_dflash import _torch_forward
 from tests.test_dspark_paged import make_cache
 from tests.test_dspark_quantization import make_model
-from vllm_metal.v1 import dspark_proposer
-from vllm_metal.v1.dspark_proposer import DSparkProposer
+from vllm_metal.v1 import block_draft_proposer
+from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
+from vllm_metal.v1.dspark import dspark_spec
 from vllm_metal.v1.model_runner import RequestState
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 
@@ -27,11 +29,10 @@ def test_dspark_uses_exactly_k_slots_at_context_and_page_limit(
     width, draft_topk, quantized
 ):
     model, cache = make_cache(quantized=quantized)
-    proposer = DSparkProposer(
-        model,
+    proposer = BlockDraftProposer(
+        dspark_spec(model, draft_topk=draft_topk),
         num_draft_tokens=7,
         controller=SpeculativeDecodeController(),
-        draft_topk=draft_topk,
     )
     proposer.bind_cache(cache.storage, group_index=1, max_model_len=16)
     length = 16 - width
@@ -46,11 +47,13 @@ def test_dspark_uses_exactly_k_slots_at_context_and_page_limit(
         replace(_prefill(state, features, 0, True), num_speculative_tokens=width)
     )
     assert actual is not None and actual.req_ids == ["r"]
-    expected = model.draft(
-        mx.array([4]),
+    hidden = _torch_forward(
+        model.backbone,
+        model.block_embeddings(mx.array([4]), width),
         [f[None] for f in features],
-        num_draft_tokens=width,
-        draft_topk=draft_topk,
+    )
+    expected = model.greedy_proposal(
+        mx.array(hidden).astype(mx.float16), mx.array([4]), draft_topk=draft_topk
     )[0]
     assert actual.draft_token_ids == expected.tolist()
     assert len(actual.draft_token_ids[0]) == width
@@ -65,8 +68,10 @@ def test_dspark_uses_exactly_k_slots_at_context_and_page_limit(
 def test_dspark_rejects_width_outside_its_trained_block(width):
     model, _ = make_cache()
     with pytest.raises(ValueError, match="trained block_size"):
-        DSparkProposer(
-            model, num_draft_tokens=width, controller=SpeculativeDecodeController()
+        BlockDraftProposer(
+            dspark_spec(model),
+            num_draft_tokens=width,
+            controller=SpeculativeDecodeController(),
         )
 
 
@@ -81,6 +86,7 @@ def test_dspark_rejects_width_outside_its_trained_block(width):
 )
 def test_unsupported_drafting_options_fail_before_loading(option, value):
     spec = SimpleNamespace(
+        method="dspark",
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace()),
         enable_adaptive_verification=False,
         draft_sample_method="greedy",
@@ -90,7 +96,7 @@ def test_unsupported_drafting_options_fail_before_loading(option, value):
     setattr(spec, option, value)
     runner = SimpleNamespace(vllm_config=SimpleNamespace(speculative_config=spec))
     with pytest.raises(NotImplementedError, match="greedy drafting"):
-        DSparkProposer.build(runner)
+        BlockDraftProposer.build(runner)
 
 
 @pytest.mark.parametrize(
@@ -110,6 +116,7 @@ def test_candidate_limit_resolves_explicit_option_before_checkpoint(
 ):
     model = make_model(mx.float16)
     spec = SimpleNamespace(
+        method="dspark",
         draft_model_config=SimpleNamespace(
             hf_config=SimpleNamespace(vocab_size=64, dspark_draft_topk=checkpoint),
             quantization=None,
@@ -133,7 +140,9 @@ def test_candidate_limit_resolves_explicit_option_before_checkpoint(
         kv_cache_dtype=mx.float16,
         _spec_decode_controller=SpeculativeDecodeController(),
     )
-    monkeypatch.setattr(DSparkProposer, "_checkpoint_path", lambda runner: "unused")
+    monkeypatch.setattr(
+        BlockDraftProposer, "_checkpoint_path", lambda *a, **kw: "unused"
+    )
 
     def load(*args, draft_quantization, **kwargs):
         assert draft_quantization == ("q4" if quantized else None)
@@ -141,8 +150,8 @@ def test_candidate_limit_resolves_explicit_option_before_checkpoint(
             model.quantize_draft_linears()
         return model
 
-    monkeypatch.setattr(dspark_proposer, "load_dspark", load)
-    proposer = DSparkProposer.build(runner)
+    monkeypatch.setattr(block_draft_proposer, "load_dspark", load)
+    proposer = BlockDraftProposer.build(runner)
     assert proposer.draft_topk == expected
     assert proposer.max_model_len == 32
     assert isinstance(proposer.draft_model.lm_head, nn.QuantizedLinear) == quantized
@@ -152,6 +161,7 @@ def test_candidate_limit_resolves_explicit_option_before_checkpoint(
 @pytest.mark.parametrize("value", [0, -1, 65, True, 1.5])
 def test_invalid_candidate_limit_fails_before_checkpoint_loading(source, value):
     spec = SimpleNamespace(
+        method="dspark",
         draft_model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
                 vocab_size=64,
@@ -165,7 +175,7 @@ def test_invalid_candidate_limit_fails_before_checkpoint_loading(source, value):
     )
     runner = SimpleNamespace(vllm_config=SimpleNamespace(speculative_config=spec))
     with pytest.raises(ValueError, match="draft_topk"):
-        DSparkProposer.build(runner)
+        BlockDraftProposer.build(runner)
 
 
 @pytest.mark.parametrize(
@@ -186,6 +196,7 @@ def test_draft_precision_options_checked_before_loading(
     monkeypatch, quantization, model_quantization, cache_dtype, target_dtype, error
 ):
     spec = SimpleNamespace(
+        method="dspark",
         draft_model_config=SimpleNamespace(
             hf_config=SimpleNamespace(), quantization=model_quantization
         ),
@@ -204,16 +215,16 @@ def test_draft_precision_options_checked_before_loading(
     class LoadingReachedError(Exception):
         pass
 
-    def checkpoint_path(runner):
+    def checkpoint_path(*args, **kwargs):
         raise LoadingReachedError
 
-    monkeypatch.setattr(DSparkProposer, "_checkpoint_path", checkpoint_path)
+    monkeypatch.setattr(BlockDraftProposer, "_checkpoint_path", checkpoint_path)
     if error is None:
         with pytest.raises(LoadingReachedError):
-            DSparkProposer.build(runner)
+            BlockDraftProposer.build(runner)
     else:
         with pytest.raises(NotImplementedError, match=error):
-            DSparkProposer.build(runner)
+            BlockDraftProposer.build(runner)
 
 
 @pytest.mark.parametrize("confidence", [False, True])
@@ -223,35 +234,30 @@ def test_profile_materializes_dspark_owned_heads(
     monkeypatch, confidence, draft_topk, quantized
 ):
     model, _ = make_cache(confidence=confidence, quantized=quantized)
-    proposer = DSparkProposer(
-        model,
+    proposer = BlockDraftProposer(
+        dspark_spec(model, draft_topk=draft_topk),
         num_draft_tokens=7,
         controller=SpeculativeDecodeController(),
-        draft_topk=draft_topk,
     )
-    draft = model.draft
+    decode = proposer.spec.head.decode
     observed = []
 
-    def record(anchors, features, *, num_draft_tokens, draft_topk, corrected_logits):
-        observed.append((anchors.shape, num_draft_tokens, draft_topk))
-        return draft(
-            anchors,
-            features,
-            num_draft_tokens=num_draft_tokens,
-            draft_topk=draft_topk,
-            corrected_logits=corrected_logits,
+    def record(state, anchors, **kwargs):
+        observed.append(
+            (anchors.shape, kwargs["num_draft_tokens"], proposer.draft_topk)
         )
+        return decode(state, anchors, **kwargs)
 
-    monkeypatch.setattr(model, "draft", record)
-    proposer.profile([f[None] for f in _features(4)], 2)
+    monkeypatch.setattr(proposer.spec.head, "decode", record)
+    proposer.profile(_features(4), 2)
     assert observed == [((2,), 7, draft_topk)]
     assert proposer.kv_specs(16)[proposer.layer_names[0]].dtype == torch.float16
 
 
 def test_dspark_width_rejection_does_not_write_shared_storage():
     model, cache = make_cache()
-    proposer = DSparkProposer(
-        model, num_draft_tokens=7, controller=SpeculativeDecodeController()
+    proposer = BlockDraftProposer(
+        dspark_spec(model), num_draft_tokens=7, controller=SpeculativeDecodeController()
     )
     proposer.bind_cache(cache.storage, group_index=1, max_model_len=64)
     state = RequestState(
