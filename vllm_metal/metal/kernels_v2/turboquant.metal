@@ -8,29 +8,13 @@
 // Copyright contributors to the vLLM project
 // Licensed under the Apache License 2.0
 
-// NOTE: This header is included by pagedattention.metal which already has:
-//   #include <metal_stdlib>
-//   #include <metal_simdgroup>
-//   using namespace metal;
-//   template <typename T, int VEC_SIZE> struct Vec {};
-
-// ========================================== int8 (char) vector data types
-// Used by TurboQuant int8 K cache (K_CACHE_T = char).
-
-struct Char8_ {
-    char4 x;
-    char4 y;
-};
-
-template <> struct Vec<char, 1> { using Type = char; };
-template <> struct Vec<char, 2> { using Type = char2; };
-template <> struct Vec<char, 4> { using Type = char4; };
-template <> struct Vec<char, 8> { using Type = Char8_; };
-
-// ========================================== Type trait for signed char
+// ========================================== Type traits for quantized K/V
 
 template <typename T> inline constexpr bool is_char() { return false; }
 template <> inline constexpr bool is_char<char>() { return true; }
+
+template <typename T> inline constexpr bool is_uchar() { return false; }
+template <> inline constexpr bool is_uchar<uchar>() { return true; }
 
 // ========================================== Sub-8-bit unpacking
 
@@ -38,7 +22,7 @@ template <> inline constexpr bool is_char<char>() { return true; }
 // Layout: element i occupies bits [i*bits, i*bits + bits) in the packed
 // byte stream (little-endian within each byte). A value spans at most
 // two consecutive bytes for any bits <= 8.
-inline uint unpack_k_bits(const device uchar* bytes, int elem_idx, int bits) {
+inline uint unpack_bits(const device uchar* bytes, int elem_idx, int bits) {
     int bit_pos = elem_idx * bits;
     int byte_idx = bit_pos >> 3;        // bit_pos / 8
     int bit_offset = bit_pos & 7;       // bit_pos % 8
@@ -151,7 +135,7 @@ inline float tq_dequant_k(char index, float scale, float zero_point) {
     return (float(index) + zero_point) * scale;
 }
 
-// Explicit uint overload for sub-8-bit raw values returned by unpack_k_bits.
+// Explicit uint overload for sub-8-bit raw values returned by unpack_bits.
 inline float tq_dequant_k_raw(uint index, float scale, float zero_point) {
     return (float(index) + zero_point) * scale;
 }
@@ -318,24 +302,12 @@ inline void tq_load_k_vec(
             #pragma unroll
             for (int e = 0; e < VEC_SIZE; e++) {
                 const int  elem_idx = vec_idx * VEC_SIZE + e;
-                const uint raw      = unpack_k_bits(k_bytes, elem_idx, k_bits);
+                const uint raw      = unpack_bits(k_bytes, elem_idx, k_bits);
                 result_ptr[e] = T(tq_dequant_k_raw(raw, s, z));
             }
         }
     }
     k_vec_out = k_vec_result;
-}
-
-// Generic sub-v_bits unpack from a packed byte stream (mirrors unpack_k_bits).
-inline uint unpack_v_bits(const device uchar* bytes, int elem_idx, int bits) {
-    int bit_pos = elem_idx * bits;
-    int byte_idx = bit_pos >> 3;        // bit_pos / 8
-    int bit_offset = bit_pos & 7;       // bit_pos % 8
-    uint raw = uint(bytes[byte_idx]);
-    if (bit_offset + bits > 8) {
-        raw |= uint(bytes[byte_idx + 1]) << 8;
-    }
-    return (raw >> bit_offset) & ((1u << bits) - 1u);
 }
 
 // Load, dequantize, inverse-FWHT, and accumulate a V vector for TurboQuant.
@@ -384,7 +356,7 @@ inline void tq_load_and_accumulate_v(
             const float vs = value_scale_cache[v_scale_base_offset + group_idx];
             const uchar v_idx = (v_bits == 3)
                 ? unpack_3bit(v_ptr, d)
-                : uchar(unpack_v_bits(v_ptr, d, v_bits));
+                : uchar(unpack_bits(v_ptr, d, v_bits));
             vals[i] = tq_dequant_v_centroid(v_idx, vs, v_centroids, v_bits);
         } else {
             vals[i] = 0.f;
