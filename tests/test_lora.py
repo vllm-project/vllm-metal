@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.lora.layers import LoRAMapping
+from vllm.lora.request import LoRARequest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import NewRequestData
 
@@ -1861,6 +1862,34 @@ def test_worker_manager_add_adapter_load_inplace_replaces_weights(
         manager.set_active_adapters(set(), None)
     assert manager.add_adapter(_stub_lora_request(7, load_inplace=True)) is True
     np.testing.assert_array_equal(_active_fc1_lora_b(manager, 7), [5.0, 0.0])
+
+
+def test_runtime_prepare_step_does_not_reload_load_inplace_adapter(
+    monkeypatch,
+) -> None:
+    """load_inplace reloads once at add time; later steps must not re-read disk."""
+    rt = runtime_mod.MetalLoRARuntime()
+    rt._manager = _make_worker_manager()
+    fc1_a = np.array([[1.0, 0.0]], dtype=np.float32)
+    state = {
+        7: _make_adapter(
+            7, fc1_a=fc1_a, fc1_b=np.array([[3.0], [0.0]], dtype=np.float32)
+        )
+    }
+    _patch_loader(monkeypatch, state)
+    req = LoRARequest(
+        lora_name="a", lora_int_id=7, lora_path="/fake/adapter-7", load_inplace=True
+    )
+    assert rt.add_adapter(req) is True
+
+    # New weights on disk that nobody asked to load.
+    state[7] = _make_adapter(
+        7, fc1_a=fc1_a, fc1_b=np.array([[5.0], [0.0]], dtype=np.float32)
+    )
+    rt.prepare_step([(7, 1)])
+
+    np.testing.assert_array_equal(_active_fc1_lora_b(rt._manager, 7), [3.0, 0.0])
+    assert req.load_inplace is True
 
 
 @pytest.mark.parametrize("request_id", [7, 8], ids=["reload", "new-adapter"])
