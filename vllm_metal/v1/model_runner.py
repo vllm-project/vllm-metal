@@ -73,7 +73,6 @@ from vllm_metal.distributed import (
     is_non_last_stage,
     pipeline_send,
 )
-from vllm_metal.metal import get_ops
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.multimodal import merge_multimodal_embeddings
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
@@ -1447,13 +1446,9 @@ class MetalModelRunner:
             )
 
     def _log_image_block_path(self) -> None:
-        """Say at startup which path image blocks take, as the forward will.
-
-        Resolving it here also warns about a build without mm_prefix support
-        before the first image request.
-        """
+        """Validate and log the image-block path before the first request."""
         dtype = self.kv_cache_dtype
-        path = image_block_path(get_ops(), float32_cache=dtype == mx.float32)
+        path = image_block_path(float32_cache=dtype == mx.float32)
         logger.info(
             "Metal: image blocks attend through the %s "
             "(VLLM_METAL_MM_PREFIX_PATH=%s, %s KV cache)",
