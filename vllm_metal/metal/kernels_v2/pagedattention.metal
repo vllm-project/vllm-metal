@@ -20,15 +20,15 @@ constant constexpr float kPagedAttentionSoftmaxEpsilon = 1e-6f;
 // ========================================== FP32 vector accumulators
 // Vec<T, VEC_SIZE> and Vec8<T> are defined in utils.metal.
 
-inline float to_float(float a) { return a; }
-inline float to_float(half a) { return float(a); }
-inline float to_float(bfloat16_t a) { return float(a); }
-inline float2 to_float(float2 a) { return a; }
-inline float2 to_float(half2 a) { return float2(a); }
-inline float2 to_float(bfloat2 a) { return float2(a); }
-inline float4 to_float(float4 a) { return a; }
-inline float4 to_float(half4 a) { return float4(a); }
-inline float4 to_float(bfloat4 a) { return float4(a); }
+template <typename T>
+inline float to_float(T value) {
+  return float(value);
+}
+
+template <typename T, int N>
+inline vec<float, N> to_float(vec<T, N> value) {
+  return vec<float, N>(value);
+}
 
 template <typename V>
 inline auto mul_acc(V a, V b) {
