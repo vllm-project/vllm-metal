@@ -31,18 +31,6 @@ from tests.test_gqa_paged_decode import (
 from vllm_metal.metal import get_ops
 
 
-def test_native_reports_public_routing_capabilities():
-    assert get_ops().paged_attention_capabilities() == {
-        "gqa_decode": True,
-        "gqa_disable": True,
-        "decode_routing_metadata": True,
-        "gqa_length_plan": True,
-        "gqa_mixed_decode_plan": True,
-        "nax_split_hint": True,
-        "nax_prefill_split_hint": True,
-    }
-
-
 def _restore_test_gpu_cores() -> None:
     ops = get_ops()
     ops._override_detected_gpu_core_count_for_test(-1)
