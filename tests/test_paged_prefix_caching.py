@@ -11,10 +11,10 @@ Run with:
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -103,36 +103,26 @@ def _make_new_req(
 class TestPagedPrefixCacheHit:
     """Verify model runner handles num_computed_tokens > 0 on new requests."""
 
-    def test_request_state_has_full_prompt(self):
+    def test_prefix_hit_preserves_full_prompt_and_sequence_length(self):
         """When prefix cache hits, RequestState.token_ids must contain the
         full prompt (not just the suffix slice) plus the sampled token."""
         runner = _make_paged_runner()
         prompt = [10, 20, 30, 40, 50, 60, 70, 80]
         num_computed = 4  # first 4 tokens cached
 
-        # Model returns dummy logits; greedy picks token 0
         vocab = 100
-        logits = mx.zeros((1, len(prompt) - num_computed + 0, vocab))
+        logits = mx.zeros((1, len(prompt) - num_computed, vocab))
         runner.model.return_value = MagicMock(logits=logits)
 
-        # Patch _extract_logits and greedy sample to return deterministic token
         fake_token = 99
-        with (
-            patch.object(
-                mr.MetalModelRunner,
-                "_extract_logits",
-                return_value=logits,
-            ),
-            patch(
-                "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
-                return_value=mx.array(fake_token),
-            ),
+        with patch(
+            "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
+            return_value=mx.array(fake_token),
         ):
             new_req = _make_new_req("req-1", prompt, num_computed_tokens=num_computed)
             sched_out = _make_scheduler_output([new_req])
-            result = runner.execute_model(sched_out)
-            if result is None:
-                runner.sample_tokens(None)
+            runner.execute_model(sched_out)
+            runner.sample_tokens(None)
 
         state = runner._request_states.get("req-1")
         assert state is not None
@@ -140,66 +130,7 @@ class TestPagedPrefixCacheHit:
         assert state.token_ids == prompt + [fake_token]
         assert state.prompt_len == len(prompt)
         assert state.generated_tokens == 1
-
-    def test_seq_lens_tracking_includes_prefix(self):
-        """_paged_request_seq_lens must be start_pos + suffix_len, not
-        just suffix_len."""
-        runner = _make_paged_runner()
-        prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-        num_computed = 6
-
-        vocab = 100
-        suffix_len = len(prompt) - num_computed
-        logits = mx.zeros((1, suffix_len, vocab))
-        runner.model.return_value = MagicMock(logits=logits)
-
-        with (
-            patch.object(
-                mr.MetalModelRunner,
-                "_extract_logits",
-                return_value=logits,
-            ),
-            patch(
-                "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
-                return_value=mx.array(0),
-            ),
-        ):
-            new_req = _make_new_req("req-1", prompt, num_computed_tokens=num_computed)
-            sched_out = _make_scheduler_output([new_req])
-            result = runner.execute_model(sched_out)
-            if result is None:
-                runner.sample_tokens(None)
-
-        # Must be full sequence length, not just suffix
         assert runner._paged_request_seq_lens["req-1"] == len(prompt)
-
-    def test_no_assert_on_start_pos_gt_zero(self):
-        """Prefix cache hit (start_pos > 0) must not crash."""
-        runner = _make_paged_runner()
-        prompt = [1, 2, 3, 4, 5, 6]
-        num_computed = 4
-
-        vocab = 100
-        logits = mx.zeros((1, len(prompt) - num_computed, vocab))
-        runner.model.return_value = MagicMock(logits=logits)
-
-        with (
-            patch.object(
-                mr.MetalModelRunner,
-                "_extract_logits",
-                return_value=logits,
-            ),
-            patch(
-                "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
-                return_value=mx.array(0),
-            ),
-        ):
-            new_req = _make_new_req("req-1", prompt, num_computed_tokens=num_computed)
-            sched_out = _make_scheduler_output([new_req])
-            # This would raise AssertionError before the fix
-            result = runner.execute_model(sched_out)
-            if result is None:
-                runner.sample_tokens(None)
 
 
 class TestSamplingMetadataWithPenalties:
@@ -220,37 +151,20 @@ class TestSamplingMetadataWithPenalties:
         # Use repetition_penalty to force the advanced sampling path
         sp = SamplingParams(temperature=0.8, repetition_penalty=1.2)
 
-        captured_batches: list = []
-
-        def spy_sample(logits_2d, batch, sampler, *, next_native_rng_key=None):
-            captured_batches.append(batch)
-            return _SamplingResult([99])
-
-        with (
-            patch.object(
-                mr.MetalModelRunner,
-                "_extract_logits",
-                return_value=logits,
-            ),
-            patch(
-                "vllm_metal.v1.sampling_batch.sample_from_logits",
-                spy_sample,
-            ),
-        ):
+        with patch(
+            "vllm_metal.v1.sampling_batch.sample_from_logits",
+            return_value=_SamplingResult([99]),
+        ) as sample:
             runner._sampler = MagicMock()
 
             new_req = _make_new_req("req-1", prompt, num_computed_tokens=num_computed)
             new_req.sampling_params = sp
             sched_out = _make_scheduler_output([new_req])
-            result = runner.execute_model(sched_out)
-            if result is None:
-                runner.sample_tokens(None)
+            runner.execute_model(sched_out)
+            runner.sample_tokens(None)
 
-        # SamplingBatch should have been constructed with the full
-        # prompt as prompt_token_ids, not just the suffix.
-        assert len(captured_batches) >= 1
-        prompt_token_ids_passed = captured_batches[-1].prompt_token_id_lists[0]
-        assert prompt_token_ids_passed == prompt
+        sample.assert_called_once()
+        assert sample.call_args.args[1].prompt_token_id_lists == [prompt]
 
 
 def _make_cached_scheduler_output(
@@ -329,18 +243,11 @@ class TestMixedDecodeAndPrefixHitPrefill:
             has_structured_output_requests=False,
         )
 
-        with (
-            patch.object(mr.MetalModelRunner, "_extract_logits", return_value=logits),
-            patch(
-                "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
-                side_effect=greedy_tokens,
-            ),
-            patch("vllm_metal.v1.model_runner.prepare_grouped"),
-            patch("vllm_metal.v1.model_runner.clear_context"),
+        with patch(
+            "vllm_metal.v1.sampling_batch.mlx_greedy_tokens", side_effect=greedy_tokens
         ):
-            result = runner.execute_model(sched_out)
-            if result is None:
-                runner.sample_tokens(None)
+            runner.execute_model(sched_out)
+            runner.sample_tokens(None)
 
         state_a = runner._request_states["req-A"]
         assert state_a.token_ids[-1] == decode_token
@@ -380,27 +287,17 @@ class TestCachedRequestContinuation:
         runner.model.return_value = MagicMock(logits=logits)
 
         fake_token = 42
-        with (
-            patch.object(
-                mr.MetalModelRunner,
-                "_extract_logits",
-                return_value=logits,
-            ),
-            patch(
-                "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
-                return_value=mx.array(fake_token),
-            ),
-            patch("vllm_metal.v1.model_runner.prepare_grouped"),
-            patch("vllm_metal.v1.model_runner.clear_context"),
+        with patch(
+            "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
+            return_value=mx.array(fake_token),
         ):
             sched_out = _make_cached_scheduler_output(
                 req_ids=["req-1"],
                 num_computed_tokens=[6],
                 num_scheduled={"req-1": 6},
             )
-            result = runner.execute_model(sched_out)
-            if result is None:
-                runner.sample_tokens(None)
+            runner.execute_model(sched_out)
+            runner.sample_tokens(None)
 
         state = runner._request_states["req-1"]
         assert state.token_ids == prompt + [fake_token]
@@ -432,27 +329,16 @@ class TestCachedRequestContinuation:
         logits = mx.zeros((1, chunk_len, vocab))
         runner.model.return_value = MagicMock(logits=logits)
 
-        with (
-            patch.object(
-                mr.MetalModelRunner,
-                "_extract_logits",
-                return_value=logits,
-            ),
-            patch(
-                "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
-                return_value=mx.array(0),
-            ),
-            patch("vllm_metal.v1.model_runner.prepare_grouped"),
-            patch("vllm_metal.v1.model_runner.clear_context"),
+        with patch(
+            "vllm_metal.v1.sampling_batch.mlx_greedy_tokens", return_value=mx.array(0)
         ):
             sched_out = _make_cached_scheduler_output(
                 req_ids=["req-1"],
                 num_computed_tokens=[4],
                 num_scheduled={"req-1": 4},
             )
-            result = runner.execute_model(sched_out)
-            if result is None:
-                runner.sample_tokens(None)
+            runner.execute_model(sched_out)
+            runner.sample_tokens(None)
 
         state = runner._request_states["req-1"]
         # Still prefilling — no token appended, generated_tokens stays 0
@@ -462,89 +348,40 @@ class TestCachedRequestContinuation:
         assert runner._paged_request_seq_lens["req-1"] == 8
 
 
-def _make_paged_ctx_spy(
-    captured: list,
-) -> Callable[[pac.PagedAttentionContext], None]:
-    def spy(ctx: pac.PagedAttentionContext) -> None:
-        captured.append(ctx)
-        pac._thread_local.paged_ctx = ctx
-
-    return spy
-
-
 class TestPagedContextSlotMapping:
-    """Verify paged context contains correct slot mapping and RoPE offsets.
+    """Check the real context produced by the runner for fresh and cached prefills."""
 
-    All other runner tests in this file patch context preparation out. These
-    tests let it run for real and spy on set_context to confirm the runner passes the right
-    block_ids, num_tokens, and start_pos arguments so that slot mapping and RoPE
-    offsets are exercised end-to-end.
-    """
-
-    def test_fresh_prefill_slot_mapping_and_rope_offset(self):
-        """start_pos == 0: slots cover positions 0..N-1, offset is 0."""
+    @pytest.mark.parametrize(
+        ("num_computed", "expected_slots", "expected_offsets"),
+        [
+            pytest.param(0, [0, 1, 2, 3], [0], id="fresh-prefill"),
+            pytest.param(2, [2, 3], [2], id="cached-prefix"),
+        ],
+    )
+    def test_prefill_context_uses_remaining_slots_and_rope_offset(
+        self, num_computed, expected_slots, expected_offsets
+    ) -> None:
         runner = _make_paged_runner()
         prompt = [10, 20, 30, 40]
-        block_ids = [0]  # block_size=4, block 0 covers positions 0-3
-        logits = mx.zeros((1, len(prompt), 100))
+        logits = mx.zeros((1, len(prompt) - num_computed, 100))
         runner.model.return_value = MagicMock(logits=logits)
-
-        captured: list[pac.PagedAttentionContext] = []
-
         new_req = _make_new_req(
-            "req-1", prompt, num_computed_tokens=0, block_ids=block_ids
+            "req-1", prompt, num_computed_tokens=num_computed, block_ids=[0]
         )
         sched_out = _make_scheduler_output([new_req])
 
         with (
-            patch.object(mr.MetalModelRunner, "_extract_logits", return_value=logits),
             patch(
                 "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
                 return_value=mx.array([0]),
             ),
-            patch.object(pac, "set_context", side_effect=_make_paged_ctx_spy(captured)),
+            patch.object(pac, "set_context", wraps=pac.set_context) as set_context,
         ):
-            result = runner.execute_model(sched_out)
-            if result is None:
-                runner.sample_tokens(None)
+            runner.execute_model(sched_out)
+            runner.sample_tokens(None)
 
-        assert len(captured) == 1
-        ctx = captured[0]
-        assert ctx.slot_mapping == [0, 1, 2, 3]
-        assert ctx.offsets == [0]
-        assert ctx.context_lens == [4]
-
-    def test_prefix_hit_slot_mapping_starts_at_start_pos(self):
-        """start_pos == 2: slots cover positions 2-3, RoPE offset is 2."""
-        runner = _make_paged_runner()
-        prompt = [10, 20, 30, 40]
-        num_computed = 2
-        block_ids = [0]  # block_size=4, block 0 covers positions 0-3
-        suffix_len = len(prompt) - num_computed
-        logits = mx.zeros((1, suffix_len, 100))
-        runner.model.return_value = MagicMock(logits=logits)
-
-        captured: list[pac.PagedAttentionContext] = []
-
-        new_req = _make_new_req(
-            "req-1", prompt, num_computed_tokens=num_computed, block_ids=block_ids
-        )
-        sched_out = _make_scheduler_output([new_req])
-
-        with (
-            patch.object(mr.MetalModelRunner, "_extract_logits", return_value=logits),
-            patch(
-                "vllm_metal.v1.sampling_batch.mlx_greedy_tokens",
-                return_value=mx.array([0]),
-            ),
-            patch.object(pac, "set_context", side_effect=_make_paged_ctx_spy(captured)),
-        ):
-            result = runner.execute_model(sched_out)
-            if result is None:
-                runner.sample_tokens(None)
-
-        assert len(captured) == 1
-        ctx = captured[0]
-        assert ctx.slot_mapping == [2, 3]  # positions 2-3 in block 0
-        assert ctx.offsets == [2]
-        assert ctx.context_lens == [4]  # start_pos + num_tokens = 2 + 2
+        set_context.assert_called_once()
+        ctx = set_context.call_args.args[0]
+        assert ctx.slot_mapping == expected_slots
+        assert ctx.offsets == expected_offsets
+        assert ctx.context_lens == [len(prompt)]
