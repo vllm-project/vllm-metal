@@ -30,9 +30,18 @@ def test_gather_rows_from_padded_pages(monkeypatch, offset_limit):
     monkeypatch.setattr(storage, "_INT32_MAX", offset_limit)
     values = mx.arange(64).reshape(4, 4, 4)
     pages = values[:, :2, :3]
-    actual = storage.gather_cache_rows(pages, mx.array([0, 3, 6]), 16)
+    expected = [[0, 1, 2], [20, 21, 22], [48, 49, 50]]
     np.testing.assert_array_equal(
-        np.array(actual), [[0, 1, 2], [20, 21, 22], [48, 49, 50]]
+        np.array(storage.gather_cache_rows(pages, mx.array([0, 3, 6]), 16)),
+        expected,
+    )
+    np.testing.assert_array_equal(
+        np.array(
+            storage.gather_cache_coords(
+                pages, mx.array([0, 1, 3]), mx.array([0, 1, 0]), 16
+            )
+        ),
+        expected,
     )
 
 
