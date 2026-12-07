@@ -26,12 +26,24 @@ from vllm_metal.gguf.adapter import (
     GGUFModelAdapter,
     GGUFPlainTransform,
 )
+from vllm_metal.gguf.decode import (
+    GGUFQuantTensor,
+    decode_plain_tensor,
+    decode_quant_tensor,
+)
 from vllm_metal.gguf.layout import GGUFColumnPermutedTensor
-from vllm_metal.gguf.mlx_native import AFFINE_GGUF_TYPES, GGUFMLXQuantizedTensor
-from vllm_metal.gguf.raw_block import RAW_KERNEL_GGUF_TYPES, GGUFRawBlockTensor
+from vllm_metal.gguf.mlx_native import AFFINE_GGUF_TYPES
+from vllm_metal.gguf.offload import GGUFExpertStack, GGUFMoEInfo
+from vllm_metal.gguf.raw_block import RAW_KERNEL_GGUF_TYPES
 from vllm_metal.gguf.source import GGUFLoadSource
 from vllm_metal.gguf.tensor import GGUFTensor
 from vllm_metal.gguf.wrappers import GGUFEmbedding, GGUFLinear, GGUFSwitchLinear
+from vllm_metal.moe_offload import (
+    ExpertStore,
+    OffloadedSwitchLinear,
+    find_expert_projections,
+    offload_experts,
+)
 
 __all__ = ["GGUFLoadError", "GGUFModelLoader"]
 
@@ -58,7 +70,6 @@ _CONFIG_ALLOW_PATTERNS = ("config.json", "generation_config.json")
 
 
 GGUFWrapper = GGUFLinear | GGUFEmbedding | GGUFSwitchLinear
-GGUFQuantTensor = GGUFMLXQuantizedTensor | GGUFRawBlockTensor
 
 
 @dataclass(frozen=True)
@@ -95,6 +106,8 @@ class GGUFModelLoader:
         gguf_path: Path to a local ``.gguf`` file.
         config_dir: Companion HF config source that defines the mlx-lm skeleton.
         target_dtype: Compute dtype for dequantized embedding rows / activations.
+        expert_cache_bytes: When nonzero, MoE experts stay on disk and are
+            read through ``expert_store``, an LRU of this many bytes.
     """
 
     def __init__(
@@ -103,6 +116,7 @@ class GGUFModelLoader:
         *,
         config_dir: str | Path,
         target_dtype: mx.Dtype,
+        expert_cache_bytes: int = 0,
     ) -> None:
         self._gguf_path = Path(gguf_path)
         self._config_dir = Path(config_dir)
@@ -114,6 +128,8 @@ class GGUFModelLoader:
                 )
             )
         self._target_dtype = target_dtype
+        self._expert_cache_bytes = expert_cache_bytes
+        self.expert_store: ExpertStore | None = None
 
     def load(self) -> nn.Module:
         """Load model weights without constructing a tokenizer.
@@ -157,15 +173,30 @@ class GGUFModelLoader:
             nextn_predict_layers=self._nextn_predict_layers(reader, arch),
         )
 
-        # Replace each tensor llama.cpp merged with its parts, as in an unmerged file.
-        tensors = self._unmerge_tensors(reader, adapter)
+        # Swap in the offloaded experts before any weight is read, so
+        # partitioning skips them.
+        if self._expert_cache_bytes:
+            self.expert_store = offload_experts(
+                text_model,
+                self._expert_stacks(reader, text_model, adapter),
+                self._expert_cache_bytes,
+            )
 
-        # Split tensors into wrapper installs, plain weights, and side biases.
-        partition = self._partition(tensors, text_model, tied, adapter)
-        installed = self._install_quant_modules(
-            text_model, partition.quant, partition.biases
-        )
-        self._load_plain_weights(text_model, partition.plain, installed)
+        try:
+            # Replace each tensor llama.cpp merged with its parts, as in an
+            # unmerged file.
+            tensors = self._unmerge_tensors(reader, adapter)
+
+            # Split tensors into wrapper installs, plain weights, and side biases.
+            partition = self._partition(tensors, text_model, tied, adapter)
+            installed = self._install_quant_modules(
+                text_model, partition.quant, partition.biases
+            )
+            self._load_plain_weights(text_model, partition.plain, installed)
+        except BaseException:
+            if self.expert_store is not None:
+                self.expert_store.close()
+            raise
 
         return model
 
@@ -283,6 +314,57 @@ class GGUFModelLoader:
             return array.astype(self._target_dtype)
         return array
 
+    def _expert_stacks(
+        self, reader: Any, model: nn.Module, adapter: GGUFModelAdapter
+    ) -> dict[str, GGUFExpertStack]:
+        """The file's expert stacks, keyed like ``find_expert_projections``.
+
+        Reads only tensor metadata; ``offload_experts`` reports any projection
+        the file lacks.
+        """
+        projections = find_expert_projections(model)
+        # Plain experts follow mlx-lm's dtype policy, as resident weights do.
+        cast_predicate = getattr(model, "cast_predicate", lambda _: True)
+        stacks: dict[str, GGUFExpertStack] = {}
+        for tensor in reader.tensors:
+            name = tensor.name
+            translated = adapter.translate(name)
+            if translated is None:
+                continue
+            module_path, _, param_name = translated.rpartition(".")
+            projection = projections.get(module_path)
+            if projection is None:
+                continue
+            if (
+                param_name != "weight"
+                or adapter.row_permute_index(name) is not None
+                or adapter.column_permute_index(name) is not None
+                or adapter.plain_transform(name) is not None
+            ):
+                raise GGUFLoadError(
+                    f"MoE expert offloading cannot read GGUF tensor {name!r} as "
+                    f"{translated!r}."
+                )
+            shape = self._logical_shape(tensor)
+            expected = tuple(int(dim) for dim in projection.weight.shape)
+            if shape != expected:
+                raise GGUFLoadError(
+                    f"GGUF experts of {module_path} have dims {shape}, the model "
+                    f"expects {expected}."
+                )
+            location = GGUFMoEInfo(
+                path=self._gguf_path,
+                offset=int(tensor.data_offset),
+                nbytes=int(tensor.n_bytes),
+                shape=shape,
+                qtype=gguf.GGMLQuantizationType(tensor.tensor_type),
+            )
+            plain_cast_dtype = (
+                self._target_dtype if cast_predicate(translated) else None
+            )
+            stacks[module_path] = GGUFExpertStack(location, plain_cast_dtype)
+        return stacks
+
     @classmethod
     def _unmerge_tensors(cls, reader: Any, adapter: GGUFModelAdapter) -> Iterator[Any]:
         """Yield the file's tensors with each merged tensor replaced by its parts.
@@ -359,6 +441,8 @@ class GGUFModelLoader:
                     f"GGUF tensor {name!r} maps to {translated!r} but module "
                     f"{module_path!r} is absent from the model."
                 ) from exc
+            if isinstance(current, OffloadedSwitchLinear):
+                continue  # read from the file per call
 
             # The adapter returns the indexes that undo llama.cpp's stored row and
             # column order. GGUF is a file boundary, so each branch checks the
@@ -400,15 +484,10 @@ class GGUFModelLoader:
     @staticmethod
     def _quant_tensor(tensor: Any, *, is_moe: bool) -> GGUFQuantTensor:
         """Build a quantized tensor from the reader's raw block bytes."""
-        data = tensor.data.reshape(-1)
         logical = GGUFModelLoader._logical_shape(tensor)
         if is_moe:
             logical = GGUFModelLoader._stack_experts(logical)
-        if tensor.tensor_type in AFFINE_GGUF_TYPES:
-            return GGUFMLXQuantizedTensor.from_raw_blocks(
-                data, logical, tensor.tensor_type
-            )
-        return GGUFRawBlockTensor.from_raw_blocks(data, logical, tensor.tensor_type)
+        return decode_quant_tensor(tensor.data.reshape(-1), logical, tensor.tensor_type)
 
     @staticmethod
     def _stack_experts(shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -420,12 +499,9 @@ class GGUFModelLoader:
     @staticmethod
     def _plain_tensor(tensor: Any) -> mx.array:
         """Read a plain F32/F16/BF16 tensor in its file dtype."""
-        logical = GGUFModelLoader._logical_shape(tensor)
-        if tensor.tensor_type == gguf.GGMLQuantizationType.BF16:
-            # numpy has no bfloat16, so the raw lanes are reinterpreted in MLX.
-            lanes = mx.array(tensor.data.view(np.uint16).reshape(logical))
-            return lanes.view(mx.bfloat16)
-        return mx.array(tensor.data.reshape(logical))
+        return decode_plain_tensor(
+            tensor.data, GGUFModelLoader._logical_shape(tensor), tensor.tensor_type
+        )
 
     @staticmethod
     def _logical_shape(tensor: Any) -> tuple[int, ...]:

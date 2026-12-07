@@ -182,6 +182,8 @@ class GGUFMLXQuantizedTensor:
         block_data: np.ndarray,
         logical_shape: tuple[int, int],
         qweight_type: GGMLQuantizationType,
+        *,
+        evaluate: bool = True,
     ) -> GGUFMLXQuantizedTensor:
         """Repack a tensor's raw GGUF block bytes into the affine triple.
 
@@ -189,7 +191,9 @@ class GGUFMLXQuantizedTensor:
         (``uint8``, ``gguf.GGUFReader`` order); ``logical_shape`` is
         ``(out_features, in_features)``. The raw source is validated before
         any transform, so a malformed payload fails with a source-aware error
-        instead of being reshaped into the expected layout.
+        instead of being reshaped into the expected layout. With ``evaluate``
+        False the repack stays lazy and runs with the graph that first uses
+        the tensor.
         """
         qweight_type = cls._normalize_qtype(qweight_type)
         if len(logical_shape) != 2 or any(dim < 1 for dim in logical_shape):
@@ -246,8 +250,9 @@ class GGUFMLXQuantizedTensor:
             )
             scales[start:stop] = chunk_scales.reshape(stop - start, num_groups)
             biases[start:stop] = chunk_biases.reshape(stop - start, num_groups)
-            # Evaluating per chunk writes it in place and frees its temporaries.
-            mx.eval(qweight, scales, biases)
+            if evaluate:
+                # Evaluating per chunk writes it in place and frees its temporaries.
+                mx.eval(qweight, scales, biases)
         return cls(
             qweight=qweight,
             scales=scales,

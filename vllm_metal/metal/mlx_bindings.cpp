@@ -237,19 +237,6 @@ NB_MODULE(_paged_ops, m) {
     return config;
   }, "Read-only test metadata from the native dispatch table and planner. "
      "Does not create pipelines, override policy or inspect hardware.");
-  m.def("paged_attention_capabilities", []() {
-    nb::dict caps;
-    caps["gqa_decode"] = true;
-    caps["gqa_disable"] = true;
-    caps["decode_routing_metadata"] = true;
-    caps["gqa_length_plan"] = true;
-    caps["gqa_mixed_decode_plan"] = true;
-    caps["nax_split_hint"] = true;
-    caps["nax_prefill_split_hint"] = true;
-    return caps;
-  }, "Capabilities of the public paged attention interface. Private test "
-     "kernels do not imply an enabled production route.");
-
   m.def("tile_config",
         [](int head_size) -> nb::object {
           auto cfg = kernels::select_tile_config(head_size);
@@ -277,10 +264,6 @@ NB_MODULE(_paged_ops, m) {
   m.def("set_nax_enabled", [](bool enabled) { nax_enabled_ = enabled; },
         nb::arg("enabled"),
         "Runtime kill-switch for the NAX prefill kernel (tests / A-B runs).");
-
-  m.def("supports_mm_prefix", []() { return true; },
-        "True when paged_attention_primitive accepts mm_prefix_ranges "
-        "(Gemma 4 vision image-block attention in the tiled prefill kernel).");
 
   m.def("tq_encode", &tq_encode_primitive_fn,
         nb::arg("key"), nb::arg("value"),
