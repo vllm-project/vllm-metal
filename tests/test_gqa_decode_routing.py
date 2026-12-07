@@ -432,7 +432,6 @@ def test_spec_window_does_not_switch_kernel_family() -> None:
     [
         ({"softcap": 2.0}, "logit_softcap"),
         ({"sliding_window": 4096, "turboquant": True}, "turboquant_sliding_window"),
-        ({"sink_value": 12.0}, "attention_sinks"),
     ],
 )
 def test_special_attention_features_use_fallback(feature, expected_reason):
@@ -783,6 +782,57 @@ def test_mixed_decode_prefix_runs_single_pass_gqa_concurrently(mixed_family) -> 
         _assert_mixed_matches_standalone(
             inputs, lengths, mixed_family, 128, gqa_length_plan=plan
         )
+
+
+@pytest.mark.parametrize(
+    "lengths,sliding_window,block_size,expected_partitions",
+    [
+        ([128], -1, 16, 1),
+        ([2048], 1024, 8, 8),
+    ],
+    ids=["direct_1pass", "windowed_2pass_bs8"],
+)
+@pytest.mark.parametrize(
+    "feature",
+    [
+        {"sink_value": 2.0},
+        {"query_sinks": True},
+        {"bias_extent": 64},
+        {"query_sinks": True, "bias_extent": 1024},
+    ],
+    ids=["head_sinks", "query_sinks", "relative_bias", "inkling_both"],
+)
+def test_score_terms_route_to_gqa_decode(
+    lengths: list[int],
+    sliding_window: int,
+    block_size: int,
+    expected_partitions: int,
+    feature: dict[str, object],
+) -> None:
+    ops = get_ops()
+    # 1-D sinks without relative_bias use the calibrated geometry table.
+    if set(feature) == {"sink_value"}:
+        block_size = 16
+    with _gpu_cores(40):
+        out, ref = _run_primitive(
+            lengths,
+            mx.bfloat16,
+            interleaved=True,
+            seed=93,
+            num_query_heads=24,
+            num_kv_heads=8,
+            head_size=128,
+            block_size=block_size,
+            sliding_window=sliding_window,
+            num_decode_requests=len(lengths),
+            num_decode_tokens=len(lengths),
+            max_decode_context_len=max(lengths),
+            **feature,
+        )
+        assert _dispatch_family() == "gqa_decode"
+        assert _fallback_reason() == ""
+        assert ops.last_gqa_num_partitions() == expected_partitions
+    _assert_close(out, ref, mx.bfloat16)
 
 
 @pytest.mark.parametrize(
