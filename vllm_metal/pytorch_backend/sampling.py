@@ -9,6 +9,8 @@
 # Gumbel wrapper, rebound because its block combine needs Triton: https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/worker/gpu/sample/gumbel.py#L393-L489
 # Top-k / top-p wrapper, rebound so MPS avoids full-vocab torch.sort:
 # https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/sample/ops/topk_topp_sampler.py#L198-L219
+# Logit-bias wrapper, rebound because its launcher calls triton.next_power_of_2:
+# https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/worker/gpu/sample/logit_bias.py#L303-L349
 # ruff: noqa: N803
 
 from functools import cache
@@ -119,6 +121,80 @@ def temperature(logits, stride, mapping, values, vocab_size, BLOCK_SIZE):
 def min_p(logits, stride, mapping, values, vocab_size, BLOCK_SIZE):
     threshold = logits.amax(-1, keepdim=True) + values[mapping.long(), None].log()
     logits.masked_fill_(logits < threshold, -float("inf"))
+
+
+def apply_logit_bias(
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    pos: torch.Tensor,
+    num_allowed_token_ids: torch.Tensor,
+    allowed_token_ids: torch.Tensor,
+    num_logit_bias: torch.Tensor,
+    logit_bias_token_ids: torch.Tensor,
+    logit_bias: torch.Tensor,
+    min_lens: torch.Tensor,
+    num_stop_token_ids: torch.Tensor,
+    restore_when_all_masked: torch.Tensor,
+    stop_token_ids: torch.Tensor,
+    check_all_masked_rows: bool = False,
+) -> None:
+    """Apply allowed_token_ids, logit_bias, and min_tokens in place on MPS."""
+    if logits.shape[0] == 0:
+        return
+    req_indices = expanded_idx_mapping.long()
+    n_allowed = num_allowed_token_ids[req_indices]
+    n_bias = num_logit_bias[req_indices]
+    n_stop = torch.where(
+        (pos + 1) < min_lens[req_indices],
+        num_stop_token_ids[req_indices],
+        0,
+    )
+    max_allowed, max_bias, max_stop = torch.stack(
+        (n_allowed.amax(), n_bias.amax(), n_stop.amax())
+    ).tolist()
+
+    if max_allowed > 0:
+        active = torch.nonzero(n_allowed > 0, as_tuple=False).flatten()
+        counts = n_allowed[active]
+        ids = allowed_token_ids[req_indices[active], :max_allowed].long()
+        mask = (
+            torch.arange(max_allowed, device=logits.device)[None, :] < counts[:, None]
+        )
+        # Pad with each row's first valid ID so scatter_ writes the same saved logit.
+        safe_ids = torch.where(mask, ids, ids[:, :1])
+        saved = logits[active].gather(1, safe_ids)
+        rows = torch.full_like(logits[active], -float("inf"))
+        rows.scatter_(1, safe_ids, saved)
+        logits[active] = rows
+
+    if max_bias > 0:
+        active = torch.nonzero(n_bias > 0, as_tuple=False).flatten()
+        counts = n_bias[active]
+        ids = logit_bias_token_ids[req_indices[active], :max_bias].long()
+        bias = logit_bias[req_indices[active], :max_bias].to(logits.dtype)
+        mask = torch.arange(max_bias, device=logits.device)[None, :] < counts[:, None]
+        safe_ids = torch.where(mask, ids, 0)
+        safe_bias = torch.where(mask, bias, 0.0)
+        logits[active] = logits[active].scatter_add(1, safe_ids, safe_bias)
+
+    if max_stop > 0:
+        active = torch.nonzero(n_stop > 0, as_tuple=False).flatten()
+        counts = n_stop[active]
+        ids = stop_token_ids[req_indices[active], :max_stop].long()
+        mask = torch.arange(max_stop, device=logits.device)[None, :] < counts[:, None]
+        safe_ids = torch.where(mask, ids, ids[:, :1])
+        rows = logits[active]
+        if check_all_masked_rows:
+            saved_stop = rows.gather(1, safe_ids)
+        rows.scatter_(1, safe_ids, -float("inf"))
+        if check_all_masked_rows:
+            should_restore = (restore_when_all_masked[req_indices[active]] != 0) & (
+                rows.amax(dim=-1) == -float("inf")
+            )
+            restore_vals = torch.where(saved_stop.isfinite(), saved_stop, -float("inf"))
+            restored = rows.scatter(1, safe_ids, restore_vals)
+            rows = torch.where(should_restore[:, None], restored, rows)
+        logits[active] = rows
 
 
 def gumbel_sample(

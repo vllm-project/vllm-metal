@@ -319,37 +319,24 @@ class TestMetalPlatform:
         with pytest.raises(ValueError, match="only supports device 0"):
             MetalPlatform.set_device(torch.device("cpu", 1))
 
+    @pytest.mark.parametrize("backend", ["mlx", "mps"])
     @pytest.mark.parametrize(
         "sampling_params",
         [
-            SamplingParams(logit_bias={1: 2.0}),
-            SamplingParams(min_tokens=2),
+            SamplingParams(temperature=0.0, allowed_token_ids=[1, 2]),
+            SamplingParams(temperature=0.0, logit_bias={1: 2.0}),
+            SamplingParams(temperature=0.0, min_tokens=2),
         ],
-        ids=["logit-bias", "min-tokens"],
+        ids=["allowed-token-ids", "logit-bias", "min-tokens"],
     )
     def test_validate_request_accepts_logits_processor_controls(
-        self, sampling_params: SamplingParams
-    ) -> None:
-        MetalPlatform.validate_request({}, sampling_params)
-
-    @pytest.mark.parametrize(
-        ("sampling_params", "control"),
-        [
-            (SamplingParams(temperature=0.0, logit_bias={1: 2.0}), "logit_bias"),
-            (SamplingParams(temperature=0.0, min_tokens=2), "min_tokens"),
-        ],
-        ids=["logit-bias", "min-tokens"],
-    )
-    def test_validate_request_rejects_logits_processor_controls_on_mps(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        backend: str,
         sampling_params: SamplingParams,
-        control: str,
     ) -> None:
-        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
-        with pytest.raises(VLLMValidationError, match=control) as exc_info:
-            MetalPlatform.validate_request({}, sampling_params)
-        assert exc_info.value.parameter == control
+        monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
+        MetalPlatform.validate_request({}, sampling_params)
 
     @pytest.mark.parametrize(
         ("sampling_params", "control"),

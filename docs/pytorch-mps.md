@@ -16,9 +16,10 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
 Release wheels include both native launchers and the shared Metal shaders;
 no compiler is needed. Source checkouts use the [development setup](CONTRIBUTING.md#development-setup).
 Use unquantized FP16/BF16 checkpoints.
-Greedy decoding and seeded sampling with temperature, top-k, top-p, and min-p
-are supported. Output-token and prompt logprobs are supported; explicit token-ID
-scoring is not yet supported.
+Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,
+`allowed_token_ids`, `logit_bias`, and `min_tokens` are supported. Output-token
+and prompt logprobs are supported; explicit token-ID scoring is not yet
+supported.
 
 For speech and image generation and duplex conversations, see [Omni](omni.md).
 
@@ -38,21 +39,18 @@ more draft tokens do not always improve throughput.
 
 ## Speech-to-text (Whisper)
 
-Serve HuggingFace FP16/BF16 Whisper checkpoints on MPS and specify the input
-audio language explicitly (`-F language=...`):
+Serve HuggingFace FP16/BF16 Whisper checkpoints on MPS:
 
 ```bash
 VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
   vllm serve openai/whisper-small --dtype float16
 
 curl -X POST http://localhost:8000/v1/audio/transcriptions \
-  -F "file=@recording.wav" \
-  -F "language=en"
+  -F "file=@recording.wav"
 ```
 
-Omitting `language` triggers Whisper automatic language detection, which
-requires `allowed_token_ids` and is not yet supported on MPS. See
-[STT](stt.md) for endpoint options.
+Both automatic language detection and explicit `-F "language=..."` are
+supported. See [STT](stt.md) for endpoint options.
 
 ## Models
 
