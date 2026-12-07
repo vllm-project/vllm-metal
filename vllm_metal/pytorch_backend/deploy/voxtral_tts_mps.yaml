@@ -1,0 +1,72 @@
+# Voxtral TTS on MPS, verified on a 128GB M5 Max.
+#
+# Mistral tokenizer/config/load flags are declared per-stage here because
+# DeployConfig does not yet expose them as pipeline-wide fields. They must
+# match on every stage so the engine args stay consistent across workers.
+model_runner: v2
+async_chunk: true
+
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      codec_streaming: true
+      codec_chunk_frames: 25
+      codec_chunk_frames_at_begin: 5
+      codec_left_context_frames: 25
+
+stages:
+  - stage_id: 0
+    # Tokens processed in one step, across all requests.
+    max_num_batched_tokens: 16384
+    # Number of requests running together. Above ~20, streamed audio is expected
+    # to have gaps given codec_chunk_frames of 25.
+    max_num_seqs: 16
+    # 0.18 of ~115GB (128GB Mac) gives ~21GB.
+    # Needed = Reserved (max_num_batched_tokens * 172,032B + 0.5GB -> 3.3GB) +
+    #          Model weights ~8GB +
+    #          KV Cache (max_num_seqs * max_model_len * 106,496B -> 7GB) = ~18GB.
+    gpu_memory_utilization: 0.18
+    enforce_eager: true
+    trust_remote_code: true 
+    enable_prefix_caching: false
+    async_scheduling: true
+    # Total length of one request (prompt + audio).
+    max_model_len: 4096
+    devices: "0"
+    output_connectors:
+      to_stage_1: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      # Audio length of one request.
+      max_tokens: 2048
+      repetition_penalty: 1.1
+      extra_args:
+        cfg_alpha: 1.2
+        # Default acoustic-noise seed;
+        # overridden by the request's `seed` if provided.
+        tts_local_seed: 42
+    tokenizer_mode: mistral
+    config_format: mistral
+    load_format: mistral
+    skip_mm_profiling: true
+    enable_chunked_prefill: false
+
+  - stage_id: 1
+    max_num_seqs: 32
+    gpu_memory_utilization: 0.1
+    enforce_eager: true
+    trust_remote_code: true
+    enable_prefix_caching: false
+    async_scheduling: false
+    max_num_batched_tokens: 65536
+    max_model_len: 65536
+    devices: "0"
+    input_connectors:
+      from_stage_0: connector_of_shared_memory
+    tokenizer_mode: mistral
+    config_format: mistral
+    load_format: mistral
+    skip_mm_profiling: true

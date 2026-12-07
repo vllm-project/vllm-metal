@@ -35,6 +35,28 @@ curl http://127.0.0.1:8091/v1/audio/speech \
 The default profile uses greedy decoding. For streaming and sampling options,
 see the [Omni Speech API](https://docs.vllm.ai/projects/vllm-omni/en/latest/serving/speech_api/).
 
+## Voxtral TTS
+
+Similar to Qwen3-TTS, the model can be run using the following commands:
+
+```bash
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
+  mistralai/Voxtral-4B-TTS-2603 --omni \
+  --deploy-config vllm_metal/pytorch_backend/deploy/voxtral_tts_mps.yaml \
+  --host 127.0.0.1 --port 8091
+```
+
+Save generated speech with a preset voice such as `casual_female`. Adding `seed` leads to
+[reproducible flow-matching noise](https://github.com/vllm-project/vllm-omni/pull/6371).
+A seeded request runs alone, so leave it out when serving many requests.
+
+```bash
+curl http://127.0.0.1:8091/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"Hello, have a wonderful day.","voice":"casual_female","language":"English","response_format":"wav","seed":42}' \
+  --output speech.wav
+```
+
 ## Text-to-image
 
 Generate images with SDXL:
