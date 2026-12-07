@@ -240,11 +240,6 @@ class _Attention(nn.Module):
         return attn.o_proj(out)
 
 
-# mlx-vlm's fused ShortConvolution Metal kernel requires batch <= 4 and L <= 8.
-_MAX_FUSED_SCONV_BATCH = 4
-_MAX_FUSED_SCONV_LEN = 8
-
-
 class _Convolution(nn.Module):
     def __init__(self, inner, runtime):
         super().__init__()
@@ -290,43 +285,29 @@ class _Convolution(nn.Module):
         )
 
         outputs = []
-        for req_lo, req_hi, tok_lo, _, seg_len in runs:
-            step = (
-                _MAX_FUSED_SCONV_BATCH
-                if not dynamic and seg_len <= _MAX_FUSED_SCONV_LEN
-                else req_hi - req_lo
-            )
-            for sub_lo in range(req_lo, req_hi, step):
-                sub_hi = min(sub_lo + step, req_hi)
-                batch = sub_hi - sub_lo
-                sub_tok_lo = tok_lo + (sub_lo - req_lo) * seg_len
-                sub_tok_hi = sub_tok_lo + batch * seg_len
-                native_cache = ArraysCache(4)
-                native_cache[stream] = states[sub_lo:sub_hi]
-                extra = (
-                    {}
-                    if dynamic
-                    else {
-                        "residual": (
-                            None
-                            if residual is None
-                            else residual[:, sub_tok_lo:sub_tok_hi].reshape(
-                                batch, seg_len, -1
-                            )
-                        ),
-                        "output_dtype": output_dtype,
-                    }
-                )
-                batched = self.inner(
-                    x[:, sub_tok_lo:sub_tok_hi].reshape(batch, seg_len, -1),
-                    *(
-                        arg[:, sub_tok_lo:sub_tok_hi].reshape(batch, seg_len, -1)
-                        for arg in dynamic
+        for req_lo, req_hi, tok_lo, tok_hi, seg_len in runs:
+            batch = req_hi - req_lo
+            native_cache = ArraysCache(4)
+            native_cache[stream] = states[req_lo:req_hi]
+            extra = (
+                {}
+                if dynamic
+                else {
+                    "residual": (
+                        None
+                        if residual is None
+                        else residual[:, tok_lo:tok_hi].reshape(batch, seg_len, -1)
                     ),
-                    cache=native_cache,
-                    **extra,
-                )
-                outputs.append(batched.reshape(1, batch * seg_len, -1))
+                    "output_dtype": output_dtype,
+                }
+            )
+            batched = self.inner(
+                x[:, tok_lo:tok_hi].reshape(batch, seg_len, -1),
+                *(arg[:, tok_lo:tok_hi].reshape(batch, seg_len, -1) for arg in dynamic),
+                cache=native_cache,
+                **extra,
+            )
+            outputs.append(batched.reshape(1, batch * seg_len, -1))
         return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
 
 

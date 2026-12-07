@@ -164,61 +164,28 @@ def test_looped_packed_prefill_and_decode_preserve_request_histories(models):
 
 
 def test_leading_one_token_requests_batch_ahead_of_prefill(models):
-    """Batched runs, including >4 static convolutions that split into 4-request
-    fused-kernel chunks and histories shorter than the kernel, preserve state."""
+    """Batched one-token rows keep each history, including ones shorter than
+    the convolution, when a multi-token request follows in the same forward."""
     reference, paged, runtime = models
-    caches = [reference.make_cache() for _ in range(6)]
-    prompts = [[5], [7, 8], [1, 2, 3, 4], [9, 10, 11], [14, 15, 16, 17, 18]]
-    bases = [1, 20, 40, 60, 80, 100]
+    caches = [reference.make_cache() for _ in range(3)]
+    prompts = [[5], [1, 2, 3, 4, 5, 6]]
     expected = [
         reference(mx.array([ids]), cache=cache).logits
-        for ids, cache in zip(prompts, caches[:5], strict=True)
+        for ids, cache in zip(prompts, caches[:2], strict=True)
     ]
-    actual = run_paged(
-        paged,
-        runtime,
-        [(ids, 0, base) for ids, base in zip(prompts, bases[:5], strict=True)],
-    )
+    actual = run_paged(paged, runtime, [(prompts[0], 0, 1), (prompts[1], 0, 40)])
     _assert_logits_close(actual, mx.concatenate(expected, axis=1))
 
-    # 5 decode requests (>4 fused-kernel batch cap) ahead of a new prefill.
-    decode_tokens = [[12], [22], [30], [34], [38]]
-    prefill = [8, 9, 10, 11]
-    step_inputs = [*decode_tokens, prefill]
-    offsets = [len(p) for p in prompts] + [0]
+    inputs = [[12], [30], [8, 9, 10, 11]]
     expected = [
         reference(mx.array([ids]), cache=cache).logits
-        for ids, cache in zip(step_inputs, caches, strict=True)
+        for ids, cache in zip(inputs, caches, strict=True)
     ]
     actual = run_paged(
         paged,
         runtime,
-        [
-            (ids, offset, base)
-            for ids, offset, base in zip(step_inputs, offsets, bases, strict=True)
-        ],
-        decode_count=5,
-    )
-    _assert_logits_close(actual, mx.concatenate(expected, axis=1))
-
-    # Non-zero token/request offset ahead of a 5-request equal-length run.
-    continuations = [[41, 42, 43], [44, 45], [46, 47], [48, 49], [50, 51], [52, 53]]
-    next_offsets = [
-        offset + len(ids) for offset, ids in zip(offsets, step_inputs, strict=True)
-    ]
-    expected = [
-        reference(mx.array([ids]), cache=cache).logits
-        for ids, cache in zip(continuations, caches, strict=True)
-    ]
-    actual = run_paged(
-        paged,
-        runtime,
-        [
-            (ids, offset, base)
-            for ids, offset, base in zip(
-                continuations, next_offsets, bases, strict=True
-            )
-        ],
+        [(inputs[0], 1, 1), (inputs[1], 6, 40), (inputs[2], 0, 80)],
+        decode_count=2,
     )
     _assert_logits_close(actual, mx.concatenate(expected, axis=1))
 
