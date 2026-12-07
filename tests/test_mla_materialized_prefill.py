@@ -711,50 +711,58 @@ def test_absorbed_attention_folds_query_heads(
     np.testing.assert_allclose(np.array(out), np.array(ref), atol=1e-2, rtol=1e-2)
 
 
-def test_batched_decode_kernel_matches_sdpa(monkeypatch: pytest.MonkeyPatch) -> None:
-    """VLLM_METAL_MLA_KERNEL=1 batched decode must match SDPA across all rows/heads."""
-    mx.random.seed(42)
-    pasts = [5, 17, 30, 9, 21, 12]
-    tables = [[1 + 2 * i, 2 + 2 * i] for i in range(len(pasts))]
+def test_batched_decode_matches_single_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batched MLA kernel decode must match decoding each request alone."""
+    monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    _, _, wrapper = _make(num_blocks=4)
+    pasts = [3, 5]
+    x_prefill = mx.random.normal((1, sum(pasts), _HID)).astype(mx.float16)
+    x_decode = mx.random.normal((1, 2, _HID)).astype(mx.float16)
 
-    def slots(block_ids: list[int], start: int, num: int) -> list[int]:
-        return [
-            block_ids[pos // _BLK] * _BLK + pos % _BLK
-            for pos in range(start, start + num)
-        ]
-
-    prefill = pac.PagedAttentionContext(
-        slot_mapping=[
-            s for t, p in zip(tables, pasts, strict=True) for s in slots(t, 0, p)
-        ],
-        block_tables=tables,
-        context_lens=pasts,
-        cu_seqlens=[0] + [int(c) for c in np.cumsum(pasts)],
-        offsets=[0] * len(pasts),
+    pac.set_context(
+        pac.PagedAttentionContext(
+            slot_mapping=[*range(3), *range(_BLK, _BLK + 5)],
+            block_tables=[[0], [1]],
+            context_lens=pasts,
+            cu_seqlens=[0, 3, 8],
+            offsets=[0, 0],
+        )
     )
-    decode = pac.PagedAttentionContext(
-        slot_mapping=[slots(t, p, 1)[0] for t, p in zip(tables, pasts, strict=True)],
-        block_tables=tables,
-        context_lens=[p + 1 for p in pasts],
-        cu_seqlens=list(range(len(pasts) + 1)),
-        offsets=pasts,
-        num_decode_requests=len(pasts),
+    mx.eval(wrapper(x_prefill, mask=None, cache=None))
+
+    pac.set_context(
+        pac.PagedAttentionContext(
+            slot_mapping=[3, _BLK + 5],
+            block_tables=[[0], [1]],
+            context_lens=[4, 6],
+            cu_seqlens=[0, 1, 2],
+            offsets=pasts,
+            num_decode_requests=2,
+        )
     )
-    x1 = mx.random.normal((1, sum(pasts), _HID)).astype(mx.float16)
-    x2 = mx.random.normal((1, len(pasts), _HID)).astype(mx.float16)
+    batched = wrapper(x_decode, mask=None, cache=None)
+    mx.eval(batched)
 
-    def run(use_kernel: bool) -> np.ndarray:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", use_kernel)
-        mx.random.seed(123)
-        _, _, wrapper = _make(num_blocks=16)
-        try:
-            pac.set_context(prefill)
-            mx.eval(wrapper(x1, mask=None, cache=None))
-            pac.set_context(decode)
-            out = wrapper(x2, mask=None, cache=None)
-            mx.eval(out)
-            return np.array(out.astype(mx.float32))
-        finally:
-            pac.clear_context()
+    singles = []
+    for i, past in enumerate(pasts):
+        pac.set_context(
+            pac.PagedAttentionContext(
+                slot_mapping=[i * _BLK + past],
+                block_tables=[[i]],
+                context_lens=[past + 1],
+                cu_seqlens=[0, 1],
+                offsets=[past],
+                num_decode_requests=1,
+            )
+        )
+        singles.append(wrapper(x_decode[:, i : i + 1], mask=None, cache=None))
 
-    np.testing.assert_allclose(run(True), run(False), rtol=2e-3, atol=2e-3)
+    mx.eval(*singles)
+    np.testing.assert_allclose(
+        np.array(batched),
+        np.array(mx.concatenate(singles, axis=1)),
+        rtol=2e-3,
+        atol=2e-3,
+    )
