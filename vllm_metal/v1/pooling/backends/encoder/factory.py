@@ -28,6 +28,7 @@ from vllm_metal.v1.pooling.validation import PoolingConfigView
 class EncoderBackendLoader:
     supports: Callable[[Any], bool]
     load: Callable[[Any, HubCache], LoadedEncoderBackend]
+    supports_multimodal: bool = False
 
 
 _ENCODER_BACKEND_LOADERS = (
@@ -37,6 +38,7 @@ _ENCODER_BACKEND_LOADERS = (
     EncoderBackendLoader(
         supports=supports_embedding_gemma2_encoder,
         load=load_embedding_gemma2_backend,
+        supports_multimodal=True,
     ),
     EncoderBackendLoader(
         supports=supports_bge_m3_encoder,
@@ -63,9 +65,10 @@ def load_encoder_pooling_backend(
 ) -> LoadedEncoderBackend:
     for loader in _ENCODER_BACKEND_LOADERS:
         if loader.supports(model_config):
-            if not PoolingConfigView(
-                model_config
-            ).is_text_only and not supports_embedding_gemma2_encoder(model_config):
+            if (
+                not PoolingConfigView(model_config).is_text_only
+                and not loader.supports_multimodal
+            ):
                 raise NotImplementedError(
                     "Metal encoder pooling supports only text inputs. "
                     "Use --language-model-only."

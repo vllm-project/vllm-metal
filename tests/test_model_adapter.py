@@ -755,7 +755,9 @@ class TestNormalizeModelConfig:
             ),
         )
 
-        DefaultModelAdapter().normalize_model_config(model_config)
+        adapter = DefaultModelAdapter()
+        assert adapter.multimodal_backbone_mode(model_config) == "pooling_multimodal"
+        adapter.normalize_model_config(model_config)
 
         assert model_config.multimodal_config is multimodal
         assert all(

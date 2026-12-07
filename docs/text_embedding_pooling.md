@@ -329,9 +329,3 @@ queries and documents, including a prompt longer than the 512-token sliding
 window. String inputs matched requests using the same token IDs. The vectors
 also matched direct mlx-vlm 0.7.10 within `1e-6`; HF Transformers comparisons
 used the same weights and token IDs with cosine similarity above `0.9998`.
-Multimodal offline embedding was also checked at revision
-`f9972ac22e696a105c482202646979e33e4b5a1e` with BF16 weights and matching
-token IDs. Image, audio, two-frame video, and combined image/audio embeddings
-had cosine similarity above `0.9998` against HF Transformers on MPS with CPU
-fallback disabled. The `/v1/embeddings` chat API returned 768-dimensional
-vectors for image, WAV audio, and MP4 video.

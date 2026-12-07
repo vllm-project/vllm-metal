@@ -24,12 +24,14 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-BackboneMode = Literal["native", "text_sidecar", "text_only"]
+BackboneMode = Literal["native", "pooling_multimodal", "text_sidecar", "text_only"]
 """How a multimodal checkpoint is served.
 
 - ``native``: the mlx-vlm composite runs both towers for the families
   ``build_multimodal_adapter`` has an adapter for; other checkpoints load the
   same way with their media inputs refused.
+- ``pooling_multimodal``: an encoder pooling backend owns the checkpoint's
+  multimodal towers (EmbeddingGemma 2).
 - ``text_sidecar``: the mlx_lm text model serves text, a
   :class:`Gemma4VisionSidecar` serves images (Gemma 4).
 - ``text_only``: ``multimodal_config`` is cleared and images are refused.
@@ -579,6 +581,11 @@ class DefaultModelAdapter(ModelAdapter):
         mode_env = self._multimodal_mode()
         if mode_env == "text-only":
             return "text_only"
+        if (
+            getattr(hf_config, "model_type", None) == "embedding_gemma2"
+            and model_config.runner_type == "pooling"
+        ):
+            return "pooling_multimodal"
         if mode_env == "multimodal-native":
             return "native"
         # A .gguf carries only the text model; mmproj weights ship as their own file.
@@ -679,10 +686,7 @@ class DefaultModelAdapter(ModelAdapter):
                 keep_video,
             )
             return
-        if (
-            getattr(hf_config, "model_type", None) == "embedding_gemma2"
-            and model_config.runner_type == "pooling"
-        ):
+        if mode == "pooling_multimodal":
             self._restrict_modalities(
                 model_config.multimodal_config,
                 keep_image=getattr(hf_config, "vision_config", None) is not None,

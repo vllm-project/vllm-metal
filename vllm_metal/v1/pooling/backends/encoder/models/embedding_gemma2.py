@@ -76,7 +76,10 @@ class EmbeddingGemma2PoolingBackend(MetalEncoderPoolingBackend):
             tower = self._model.vision_tower
             if tower is None:
                 raise ValueError("Video inputs require a vision tower.")
-            frames_per_chunk = max(1, int(tower.max_patches) // (2 * pixels.shape[1]))
+            # Keep each call to half the tower's patch budget; evaluating each
+            # chunk before continuing bounds activation memory for long videos.
+            patch_budget_per_chunk = int(tower.max_patches) // 2
+            frames_per_chunk = max(1, patch_budget_per_chunk // max(pixels.shape[1], 1))
             chunks = []
             for start in range(0, pixels.shape[0], frames_per_chunk):
                 end = start + frames_per_chunk
@@ -174,7 +177,7 @@ class EmbeddingGemma2PoolingBackend(MetalEncoderPoolingBackend):
                     f"{modality} placeholders do not match feature positions."
                 )
             if rows:
-                embeddings = self._model._scatter(
+                embeddings = self._scatter_features(
                     embeddings, ids, token_id, mx.concatenate(rows, axis=0)
                 )
         if any(feature.modality not in token_ids for feature in request.mm_features):
@@ -183,6 +186,26 @@ class EmbeddingGemma2PoolingBackend(MetalEncoderPoolingBackend):
             )
         hidden_states = self._model.language_model(embeddings, mask)
         return self._pooler.pool_one(hidden_states, request)
+
+    @staticmethod
+    def _scatter_features(
+        embeddings: mx.array,
+        input_ids: mx.array,
+        token_id: int,
+        features: mx.array,
+    ) -> mx.array:
+        mask = input_ids == token_id
+        count = int(mask.sum().item())
+        if count != features.shape[0]:
+            raise ValueError(
+                f"Media token count ({count}) does not match "
+                f"feature count ({features.shape[0]})."
+            )
+        if count == 0:
+            return embeddings
+        indices = mx.maximum(mx.cumsum(mask.reshape(-1)) - 1, 0)
+        aligned = features[indices].reshape(embeddings.shape)
+        return mx.where(mask[..., None], aligned.astype(embeddings.dtype), embeddings)
 
 
 def load_embedding_gemma2_backend(
