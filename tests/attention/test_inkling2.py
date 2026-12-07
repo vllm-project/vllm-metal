@@ -172,9 +172,9 @@ def test_looped_packed_prefill_and_decode_preserve_request_histories(models):
         ops._set_paged_dispatch_diagnostics(previous)
 
 
-def test_leading_one_token_requests_batch_ahead_of_prefill(models):
-    """Batched one-token rows keep each history, including ones shorter than
-    the convolution, when a multi-token request follows in the same forward."""
+def test_mixed_step_keeps_each_convolution_history(models):
+    """One-token rows keep each history, including ones shorter than the
+    convolution, when a multi-token request follows in the same forward."""
     reference, paged, runtime = models
     ops = get_ops()
     previous = ops._set_paged_dispatch_diagnostics(True)
