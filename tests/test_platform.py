@@ -2294,6 +2294,102 @@ class TestMetalPlatform:
         finally:
             reset_config()
 
+    def test_check_and_update_config_refuses_media_for_native_vlm_with_spec_decode(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Issue #1364: native VLM + speculative decoding disables every media
+        modality at config time so the frontend rejects image inputs with 400
+        while text requests continue serving."""
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        reset_config()
+        try:
+            multimodal_config = MultiModalConfig(
+                limit_per_prompt={"image": 2}, enable_mm_embeds=True
+            )
+            model_config = SimpleNamespace(
+                quantization=None,
+                enable_sleep_mode=False,
+                model="test-model",
+                disable_cascade_attn=False,
+                tokenizer=None,
+                max_model_len=128,
+                multimodal_config=multimodal_config,
+                hf_config=SimpleNamespace(
+                    model_type="qwen3_vl",
+                    architectures=["Qwen3VLForConditionalGeneration"],
+                ),
+                is_hybrid=False,
+            )
+            vllm_config = self._platform_config(
+                model_config=model_config,
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+                scheduler_config=SimpleNamespace(
+                    async_scheduling=False,
+                    enable_chunked_prefill=False,
+                    long_prefill_token_threshold=0,
+                ),
+                speculative_config=SimpleNamespace(
+                    method="ngram",
+                    custom_method=None,
+                    num_speculative_tokens=4,
+                    use_heterogeneous_vocab=False,
+                ),
+            )
+
+            MetalPlatform.check_and_update_config(vllm_config)
+
+            assert model_config.multimodal_config is multimodal_config
+            assert [
+                multimodal_config.get_limit_per_prompt(modality)
+                for modality in ("image", "video", "audio", "vision_chunk")
+            ] == [0, 0, 0, 0]
+            assert multimodal_config.enable_mm_embeds is False
+        finally:
+            reset_config()
+
+    def test_check_and_update_config_rejects_paddleocr_vl_with_spec_decode(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PaddleOCR-VL forces text batches through the multimodal forward, so
+        speculative decoding is rejected at startup."""
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        reset_config()
+        try:
+            model_config = SimpleNamespace(
+                quantization=None,
+                enable_sleep_mode=False,
+                model="test-model",
+                disable_cascade_attn=False,
+                tokenizer=None,
+                max_model_len=128,
+                multimodal_config=MultiModalConfig(limit_per_prompt={"image": 1}),
+                hf_config=SimpleNamespace(
+                    model_type="paddleocr_vl",
+                    architectures=["PaddleOCRVLForConditionalGeneration"],
+                ),
+                is_hybrid=False,
+            )
+            vllm_config = self._platform_config(
+                model_config=model_config,
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+                scheduler_config=SimpleNamespace(
+                    async_scheduling=False,
+                    enable_chunked_prefill=False,
+                    long_prefill_token_threshold=0,
+                ),
+                speculative_config=SimpleNamespace(
+                    method="ngram",
+                    custom_method=None,
+                    num_speculative_tokens=4,
+                    use_heterogeneous_vocab=False,
+                ),
+            )
+
+            with pytest.raises(NotImplementedError, match="paddleocr_vl"):
+                MetalPlatform.check_and_update_config(vllm_config)
+        finally:
+            reset_config()
+
     @pytest.mark.parametrize(
         ("language_model_only", "metal_mode"), [(True, "auto"), (False, "text-only")]
     )
