@@ -264,41 +264,52 @@ class _Convolution(nn.Module):
         name = runtime.plan.conv_name(cache.visit, stream)
         index = runtime.conv_indices[name]
         views = runtime.conv_views
+        cache_view = views[index]
         _, _, (block_stride, *_), _, cache_dtype = views.descriptors[index]
         tail = self.inner.kernel_size - 1
+        num_reqs, history_ids, page_coords, valid, write_ids, runs = runtime.conv_plan(
+            name
+        )
+
+        # Gather every request's pre-step history before scattering this step's
+        # packed inputs through the scheduler's slot_mapping.
+        states = gather_cache_rows(
+            cache_view, history_ids, block_stride, page_coords
+        ).astype(mx.float32)
+        states = states.reshape(num_reqs, tail, x.shape[-1])
+        if valid is not None:
+            states = mx.where(valid, states, 0)
+        views[index] = get_ops().gdn_state_scatter(
+            mx.depends(cache_view, [states]),
+            x[0].astype(cache_dtype),
+            write_ids,
+            paged=True,
+        )
+
         outputs = []
-        for request, (lo, hi) in enumerate(runtime.segments()):
-            offset = runtime.context.offsets[request]
-            history = runtime.slots(name, request, max(0, offset - tail), offset)
-            state = gather_cache_rows(views[index], history, block_stride).astype(
-                mx.float32
-            )
-            if offset < tail:
-                state = mx.concatenate(
-                    [mx.zeros((tail - offset, x.shape[-1]), mx.float32), state]
-                )
-            slots = runtime.slots(name, request, offset, offset + hi - lo)
-            views[index] = get_ops().gdn_state_scatter(
-                views[index], x[0, lo:hi].astype(cache_dtype), slots, paged=True
-            )
+        for req_lo, req_hi, tok_lo, tok_hi, seg_len in runs:
+            batch = req_hi - req_lo
             native_cache = ArraysCache(4)
-            native_cache[stream] = state[None]
+            native_cache[stream] = states[req_lo:req_hi]
             extra = (
                 {}
                 if dynamic
                 else {
-                    "residual": None if residual is None else residual[:, lo:hi],
+                    "residual": (
+                        None
+                        if residual is None
+                        else residual[:, tok_lo:tok_hi].reshape(batch, seg_len, -1)
+                    ),
                     "output_dtype": output_dtype,
                 }
             )
-            outputs.append(
-                self.inner(
-                    x[:, lo:hi],
-                    *(arg[:, lo:hi] for arg in dynamic),
-                    cache=native_cache,
-                    **extra,
-                )
+            batched = self.inner(
+                x[:, tok_lo:tok_hi].reshape(batch, seg_len, -1),
+                *(arg[:, tok_lo:tok_hi].reshape(batch, seg_len, -1) for arg in dynamic),
+                cache=native_cache,
+                **extra,
             )
+            outputs.append(batched.reshape(1, batch * seg_len, -1))
         return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
 
 
@@ -426,21 +437,48 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
         )
         return 1 + alpha * mx.log(mx.maximum(positions / n_floor, 1))
 
-    def slots(self, name: str, request: int, start: int, end: int) -> mx.array:
-        """Flat cache rows holding positions [start, end) of one request."""
-        group = self.context.kv_groups[self._groups[name]]
+    def conv_plan(self, name: str):
+        """Per-forward gather coords, history mask, write slots, and length runs."""
+        group = self._groups[name]
+        return self._per_forward(("conv", group), lambda: self._build_conv_plan(group))
+
+    def _build_conv_plan(self, group_index: int):
+        ctx = self.context
+        group = ctx.kv_groups[group_index]
         block_size = group.block_size
-        positions = mx.arange(start, end, dtype=mx.int32)
-        if start == end:
-            return positions
-        first = start // block_size
-        blocks = mx.array(
-            group.block_tables[request][first : (end + block_size - 1) // block_size],
-            dtype=mx.int32,
-        )
+        tail = self.plan.conv_kernel_size - 1
+        segments = list(self.segments())
+        num_reqs = len(segments)
+
+        flat_ids, block_ids, row_ids, valid = [], [], [], []
+        for request in range(num_reqs):
+            table, offset = group.block_tables[request], ctx.offsets[request]
+            for position in range(offset - tail, offset):
+                valid.append(position >= 0)
+                # Rows before the sequence start read position 0 and are masked.
+                clamped = max(position, 0)
+                block, row = table[clamped // block_size], clamped % block_size
+                block_ids.append(block)
+                row_ids.append(row)
+                flat_ids.append(block * block_size + row)
+
+        runs: list[tuple[int, int, int, int, int]] = []
+        for req_idx, (lo, hi) in enumerate(segments):
+            seg_len = hi - lo
+            if runs and runs[-1][4] == seg_len:
+                req_lo, _, tok_lo, _, _ = runs[-1]
+                runs[-1] = (req_lo, req_idx + 1, tok_lo, hi, seg_len)
+            else:
+                runs.append((req_idx, req_idx + 1, lo, hi, seg_len))
+
+        mask = None if all(valid) else mx.array(valid).reshape(num_reqs, tail, 1)
         return (
-            blocks[positions // block_size - first] * block_size
-            + positions % block_size
+            num_reqs,
+            mx.array(flat_ids, dtype=mx.int32),
+            (mx.array(block_ids, dtype=mx.int32), mx.array(row_ids, dtype=mx.int32)),
+            mask,
+            mx.array(group.slot_mapping, dtype=mx.int32),
+            tuple(runs),
         )
 
     def patch_model(self, model):
