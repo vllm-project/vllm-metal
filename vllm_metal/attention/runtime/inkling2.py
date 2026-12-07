@@ -240,28 +240,15 @@ class _Attention(nn.Module):
         return attn.o_proj(out)
 
 
-class _Convolution(nn.Module):
+class _ConvolutionBase(nn.Module):
     def __init__(self, inner, runtime):
         super().__init__()
         self.inner = inner
         object.__setattr__(self, "runtime", runtime)
 
-    def __call__(
-        self, x, *args, cache=None, mask=None, residual=None, output_dtype=None
-    ):
-        dynamic = args[:1] if hasattr(self.inner, "weight_proj") else ()
-        positional = args[len(dynamic) :]
-        if positional:
-            cache = positional[0]
-        if len(positional) > 1:
-            mask = positional[1]
-        if get_context() is None:
-            extra = (
-                {} if dynamic else {"residual": residual, "output_dtype": output_dtype}
-            )
-            return self.inner(x, *dynamic, cache=cache, mask=mask, **extra)
+    def _prepare_runs(self, x: mx.array, visit: int):
         runtime, stream = self.runtime, self.inner.conv_idx
-        name = runtime.plan.conv_name(cache.visit, stream)
+        name = runtime.plan.conv_name(visit, stream)
         index = runtime.conv_indices[name]
         views = runtime.conv_views
         cache_view = views[index]
@@ -283,31 +270,54 @@ class _Convolution(nn.Module):
             write_ids,
             paged=True,
         )
+        return states, runs
 
+    def _cache(self, states: mx.array, req_lo: int, req_hi: int) -> ArraysCache:
+        native_cache = ArraysCache(4)
+        native_cache[self.inner.conv_idx] = states[req_lo:req_hi]
+        return native_cache
+
+
+class _StaticConvolution(_ConvolutionBase):
+    def __call__(self, x, cache=None, mask=None, residual=None, output_dtype=None):
+        if get_context() is None:
+            return self.inner(
+                x, cache=cache, mask=mask, residual=residual, output_dtype=output_dtype
+            )
+        states, runs = self._prepare_runs(x, cache.visit)
         outputs = []
         for req_lo, req_hi, tok_lo, tok_hi, seg_len in runs:
             batch = req_hi - req_lo
-            native_cache = ArraysCache(4)
-            native_cache[stream] = states[req_lo:req_hi]
-            extra = (
-                {}
-                if dynamic
-                else {
-                    "residual": (
+            outputs.append(
+                self.inner(
+                    x[:, tok_lo:tok_hi].reshape(batch, seg_len, -1),
+                    cache=self._cache(states, req_lo, req_hi),
+                    residual=(
                         None
                         if residual is None
                         else residual[:, tok_lo:tok_hi].reshape(batch, seg_len, -1)
                     ),
-                    "output_dtype": output_dtype,
-                }
+                    output_dtype=output_dtype,
+                ).reshape(1, batch * seg_len, -1)
             )
-            batched = self.inner(
-                x[:, tok_lo:tok_hi].reshape(batch, seg_len, -1),
-                *(arg[:, tok_lo:tok_hi].reshape(batch, seg_len, -1) for arg in dynamic),
-                cache=native_cache,
-                **extra,
+        return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
+
+
+class _DynamicConvolution(_ConvolutionBase):
+    def __call__(self, x, dynamic_input, cache=None, mask=None):
+        if get_context() is None:
+            return self.inner(x, dynamic_input, cache=cache, mask=mask)
+        states, runs = self._prepare_runs(x, cache.visit)
+        outputs = []
+        for req_lo, req_hi, tok_lo, tok_hi, seg_len in runs:
+            batch = req_hi - req_lo
+            outputs.append(
+                self.inner(
+                    x[:, tok_lo:tok_hi].reshape(batch, seg_len, -1),
+                    dynamic_input[:, tok_lo:tok_hi].reshape(batch, seg_len, -1),
+                    cache=self._cache(states, req_lo, req_hi),
+                ).reshape(1, batch * seg_len, -1)
             )
-            outputs.append(batched.reshape(1, batch * seg_len, -1))
         return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
 
 
@@ -482,11 +492,12 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
         text = getattr(model, "language_model", model)
         for layer in text.model.layers:
             attn = layer.self_attn
-            attn.k_sconv = _Convolution(attn.k_sconv, self)
-            attn.v_sconv = _Convolution(attn.v_sconv, self)
+            kv_conv = _StaticConvolution if attn.is_sliding else _DynamicConvolution
+            attn.k_sconv = kv_conv(attn.k_sconv, self)
+            attn.v_sconv = kv_conv(attn.v_sconv, self)
             layer.self_attn = _Attention(attn, self)
-            layer.attn_sconv = _Convolution(layer.attn_sconv, self)
-            layer.mlp_sconv = _Convolution(layer.mlp_sconv, self)
+            layer.attn_sconv = _StaticConvolution(layer.attn_sconv, self)
+            layer.mlp_sconv = _StaticConvolution(layer.mlp_sconv, self)
             layer.mlp = _TokenRowsMoE(layer.mlp)
         text.model = _Backbone(text.model, self.plan)
         return len(self.plan.layer_indices)
