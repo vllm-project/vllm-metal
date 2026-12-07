@@ -735,6 +735,16 @@ class TestSinglePassRouting:
     ``Ship one kernel, prove it wins'', the kernel routing is a
     single boolean gate, not a multi-variant priority chain."""
 
+    def test_default_accepts(self, monkeypatch) -> None:
+        monkeypatch.delenv("VLLM_METAL_MLA_KERNEL", raising=False)
+        wrapper = _make_kernel_dims_wrapper()
+        assert (
+            wrapper._can_use_kernel(
+                wrapper._inner, wrapper._mla_latent_cache, _make_decode_ctx()
+            )
+            is True
+        )
+
     def test_env_off_rejects(self, monkeypatch) -> None:
         monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", False)
         wrapper = _make_kernel_dims_wrapper()

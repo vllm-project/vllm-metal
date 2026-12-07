@@ -919,9 +919,9 @@ class MLAPagedAttentionWrapper(nn.Module):
             mx.async_eval(latent_cache.latent_caches[layer_idx])
             return self._project_output(x, final)
 
-        # Env-gated single-pass Metal kernel fast path. Falls through
-        # to the per-request MLX SDPA loop below when the gate rejects
-        # (VLLM_METAL_MLA_KERNEL unset, wrong inner dims, non-decode,
+        # Single-pass Metal kernel fast path (default on). Falls through
+        # to the MLX SDPA paths below when the gate rejects
+        # (VLLM_METAL_MLA_KERNEL=0, wrong inner dims, non-decode,
         # or unsupported block_size / dtype).
         if self._can_use_kernel(inner, latent_cache, ctx):
             final = self._kernel_fast_path_single_pass(

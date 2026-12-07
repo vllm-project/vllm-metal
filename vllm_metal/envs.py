@@ -121,7 +121,7 @@ if TYPE_CHECKING:
     VLLM_METAL_DECODE_PIPELINE: bool = True
     VLLM_METAL_COMPILED_MLP: bool = False
     VLLM_METAL_NATIVE_SAMPLING: bool = True
-    VLLM_METAL_MLA_KERNEL: bool = False
+    VLLM_METAL_MLA_KERNEL: bool = True
     VLLM_METAL_DISABLE_NAX: bool = False
     VLLM_METAL_NAX_GQA_PREFILL: bool = True
     VLLM_METAL_DISABLE_GQA_DECODE: bool = False
@@ -180,14 +180,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sampling on torch. Speculative drafts still use greedy verification.
     # Set to "0" to sample every non-greedy step with the torch sampler.
     "VLLM_METAL_NATIVE_SAMPLING": _bool("VLLM_METAL_NATIVE_SAMPLING", True),
-    # Experimental MLA Metal decode kernel (RFC #360). Off by default —
-    # the MLA wrapper uses the MLX SDPA per-request slow path unless
-    # this opt-in is set. Set to "1" to route absorbed-MLA decode
-    # through the single-pass Metal kernel when the workload matches
-    # the kernel's instantiated specialization (kv_lora_rank=512,
-    # qk_rope_head_dim=64, block_size ∈ {16, 32}, fp16/bf16,
-    # decode-only).
-    "VLLM_METAL_MLA_KERNEL": _bool("VLLM_METAL_MLA_KERNEL", False),
+    # Single-pass Metal decode kernel for absorbed MLA (RFC #360, default on).
+    # Routes eligible decode-only batches (kv_lora_rank=512,
+    # qk_rope_head_dim=64, block_size ∈ {16, 32}, fp16/bf16, dense pages)
+    # through the paged kernel; set to "0" to fall back to the MLX SDPA path.
+    "VLLM_METAL_MLA_KERNEL": _bool("VLLM_METAL_MLA_KERNEL", True),
     # Emergency override for automatic M5 NAX prefill attention.
     "VLLM_METAL_DISABLE_NAX": _bool("VLLM_METAL_DISABLE_NAX", False),
     # Automatic grouped NAX prefill admission; set to "0" for upstream only.

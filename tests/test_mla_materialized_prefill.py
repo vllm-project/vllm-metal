@@ -442,6 +442,9 @@ def test_batched_decode_matches_absorbed_loop(
 
     import vllm_metal.attention.impls.mla as mla_mod
 
+    # Exercise the MLX SDPA batched decode fallback rather than the default kernel.
+    monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", False)
+
     n_rows = 18
     attn_passes: list[int] = []
     real_attn = MLAPagedAttentionWrapper._apply_absorbed_mla_attention
