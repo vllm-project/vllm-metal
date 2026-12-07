@@ -15,7 +15,10 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.storage import KVCacheStorage, gather_cache_rows
 from vllm_metal.attention.context import get_context
-from vllm_metal.attention.impls.sdpa import _kernel_metadata
+from vllm_metal.attention.impls.sdpa import (
+    _kernel_metadata,
+    _whole_batch_decode_routing_kwargs,
+)
 from vllm_metal.attention.runtime.base import PagedAttentionRuntimeBase
 from vllm_metal.metal import get_ops
 from vllm_metal.metal.constants import KERNEL_BLOCK_SIZES
@@ -222,7 +225,7 @@ class _Attention(nn.Module):
                 meta.block_size,
                 meta.max_seq_len,
                 runtime.plan.windows[visit],
-                **runtime.decode_routing_kwargs(length),
+                **_whole_batch_decode_routing_kwargs(ctx, length, ops),
                 sinks=attn.sink_proj(x)[0].astype(mx.float32),
                 relative_bias=_relative_bias(r, attn.rel_proj.astype(x.dtype)).astype(
                     kv.dtype
@@ -416,32 +419,6 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
             ]
         )
         return 1 + alpha * mx.log(mx.maximum(positions / n_floor, 1))
-
-    def decode_routing_kwargs(self, length: int) -> dict[str, Any]:
-        """Decode routing metadata and shared GQA length plan for this forward."""
-        return self._per_forward(
-            ("routing", length), lambda: self._build_decode_routing_kwargs(length)
-        )
-
-    def _build_decode_routing_kwargs(self, length: int) -> dict[str, Any]:
-        ctx = self.context
-        num_decode = ctx.num_decode_requests
-        kwargs: dict[str, Any] = {
-            "num_decode_requests": num_decode,
-            "num_decode_tokens": ctx.num_decode_tokens,
-            "max_decode_context_len": ctx.max_decode_context_len,
-            "gqa_disabled": ctx.gqa_disabled,
-        }
-        if not ctx.gqa_disabled and num_decode == ctx.num_decode_tokens:
-            if num_decode > 1 and num_decode == length == len(ctx.context_lens):
-                kwargs["gqa_length_plan"] = get_ops().gqa_decode_length_plan(
-                    ctx.context_lens
-                )
-            elif 0 < num_decode < len(ctx.context_lens) and length > num_decode:
-                kwargs["gqa_length_plan"] = get_ops().gqa_decode_length_plan(
-                    ctx.context_lens[:num_decode]
-                )
-        return kwargs
 
     def conv_plan(self, name: str):
         """Per-forward gather coords, history mask, write slots, and length runs."""
