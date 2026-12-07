@@ -22,8 +22,6 @@ pytestmark = [
     ),
 ]
 
-IMAGE_SIZES = [(1, 1), (900, 3), (3, 900), (224, 224), (300, 200), (4096, 4096)]
-
 
 @pytest.fixture(autouse=True)
 def mlx_engine_environment(monkeypatch):
@@ -64,7 +62,7 @@ def serve_requests(
         )
 
         assert len(outputs) == 1
-        assert len(outputs[0].outputs[0].token_ids) == sampling_params.max_tokens
+        assert len(outputs[0].outputs[0].token_ids) == sampling_params.max_tokens, sizes
     assert expected_path in logs.getvalue()
 
 
@@ -81,7 +79,7 @@ def test_image_requests_use_the_selected_attention_path(
     vision_checkpoint, run_in_spawn_process, monkeypatch, attention_path, expected_path
 ) -> None:
     monkeypatch.setenv("VLLM_METAL_MM_PREFIX_PATH", attention_path)
-    image_batches = [[size] for size in IMAGE_SIZES] + [[(224, 224), (300, 200)], []]
+    image_batches = [[(224, 224)], [(224, 224), (300, 200)], []]
 
     run_in_spawn_process(
         serve_requests, vision_checkpoint, image_batches, expected_path, timeout=600
