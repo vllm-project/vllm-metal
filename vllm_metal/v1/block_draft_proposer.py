@@ -245,9 +245,20 @@ class BlockDraftProposer(ABC):
                 is_prefill=True,
             )
         if spans:
-            cache.write_context(
-                [mx.concatenate([f[s] for s in slices]) for f in features], spans
-            )
+            coalesced: list[slice] = []
+            for s in slices:
+                if coalesced and coalesced[-1].stop == s.start:
+                    coalesced[-1] = slice(coalesced[-1].start, s.stop)
+                else:
+                    coalesced.append(s)
+            if len(coalesced) == 1 and coalesced[0] == slice(0, features[0].shape[0]):
+                selected = features
+            elif len(coalesced) == 1:
+                only = coalesced[0]
+                selected = [f[only] for f in features]
+            else:
+                selected = [mx.concatenate([f[s] for s in coalesced]) for f in features]
+            cache.write_context(selected, spans)
             self._valid_ends.update(updates)
 
         eligible = self.controller.draft_eligible_requests(
@@ -287,7 +298,8 @@ class BlockDraftProposer(ABC):
                 rows.append((state.block_ids[self._group_index], end))
                 limits.append(limit)
         if not rows:
-            mx.eval(*cache.storage.buffers)
+            if spans:
+                mx.async_eval(*cache.storage.buffers)
             return None
         # Keep one rectangular draft batch, bounded by its largest remaining
         # budget. Shorter requests return only the prefix they can verify.

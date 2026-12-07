@@ -34,12 +34,20 @@ def _gemma_output(output: tuple[mx.array, Any, Any]) -> mx.array:
 class _CaptureLayer(nn.Module):
     def __init__(self, inner: nn.Module, observe: Callable) -> None:
         super().__init__()
-        # Mirror the original entries without introducing an "inner." prefix
-        # or copying weights. The wrapper is read-only and call-scoped; loading,
-        # quantization and module replacement always see the original model.
-        dict.update(self, inner)
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_observe", observe)
+        object.__setattr__(self, "_stamp", None)
+        self.sync()
+
+    def sync(self) -> None:
+        inner = self._inner
+        stamp = tuple((k, id(v)) for k, v in dict.items(inner))
+        if stamp != self._stamp:
+            # Mirror the original entries without introducing an "inner." prefix
+            # or copying weights. Refresh only if post-init patching mutated inner.
+            dict.clear(self)
+            dict.update(self, inner)
+            object.__setattr__(self, "_stamp", stamp)
         self._no_grad = inner._no_grad
         self._training = inner.training
 
@@ -85,6 +93,8 @@ class AuxHiddenStateCapture:
         self.layer_ids = layer_ids
         self._layers = layers
         self._extractors = {}
+        self._captured: dict[int, mx.array] | None = None
+        self._wrappers: dict[tuple[int, int], _CaptureLayer] = {}
         for index in sorted({max(i - 1, 0) for i in layer_ids}):
             layer_type = type(layers[index])
             if layer_type not in contracts:
@@ -94,6 +104,28 @@ class AuxHiddenStateCapture:
                 )
             self._extractors[index] = contracts[layer_type]
 
+    def _wrapper_for(
+        self, index: int, inner: nn.Module, extract: Callable
+    ) -> _CaptureLayer:
+        key = (index, id(inner))
+        wrapper = self._wrappers.get(key)
+        if wrapper is None:
+
+            def observe(x: mx.array, output: Any) -> None:
+                captured = self._captured
+                if captured is None:
+                    return
+                if index == 0 and 0 in self.layer_ids:
+                    captured[0] = x
+                if index + 1 in self.layer_ids:
+                    captured[index + 1] = extract(output)
+
+            wrapper = _CaptureLayer(inner, observe)
+            self._wrappers[key] = wrapper
+        else:
+            wrapper.sync()
+        return wrapper
+
     def run(
         self, forward: Callable[..., _Output], *args: Any, **kwargs: Any
     ) -> tuple[_Output, tuple[mx.array, ...]]:
@@ -101,23 +133,15 @@ class AuxHiddenStateCapture:
         # arrays then belong to the compiled outputs and remain fresh on replay.
         captured: dict[int, mx.array] = {}
         originals = {i: self._layers[i] for i in self._extractors}
-
-        def observer(index: int, extract: Callable) -> Callable:
-            def observe(x: mx.array, output: Any) -> None:
-                if index == 0 and 0 in self.layer_ids:
-                    captured[0] = x
-                if index + 1 in self.layer_ids:
-                    captured[index + 1] = extract(output)
-
-            return observe
-
+        self._captured = captured
         try:
             for index, extract in self._extractors.items():
-                self._layers[index] = _CaptureLayer(
-                    originals[index], observer(index, extract)
+                self._layers[index] = self._wrapper_for(
+                    index, originals[index], extract
                 )
             output = forward(*args, **kwargs)
         finally:
+            self._captured = None
             for index, original in originals.items():
                 self._layers[index] = original
         if any(i not in captured for i in self.layer_ids):

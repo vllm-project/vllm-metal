@@ -166,6 +166,11 @@ constant int v_bits [[function_constant(70)]];  // V quantization bit width (def
 // 120 is the first index free in this translation unit (10/40..70 above,
 // 80/81/90 in turboquant.metal, 110 below).
 constant bool use_mm_prefix [[function_constant(120)]];
+// Block-draft prefix window: anchor sliding_window at context_len (the start of
+// each sequence's query block) instead of moving with each query row.
+constant bool block_anchored_window_fc [[function_constant(121)]];
+constant bool block_anchored_window = is_function_constant_defined(block_anchored_window_fc)
+    ? block_anchored_window_fc : false;
 constant bool use_compact_scratch [[function_constant(130)]];
 // Optional defaults preserve the shared shader ABI for other launchers.
 constant int relative_bias_extent_fc [[function_constant(140)]];

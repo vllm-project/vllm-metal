@@ -318,9 +318,12 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
   // the bound needs no barrier; rows >= valid_q stay masked regardless.
   const int tg_min_q_abs_pos = context_len + q_pos_start;
   const int tg_max_q_abs_pos = tg_min_q_abs_pos + valid_q - 1;
+  const int tg_min_window_pos = block_anchored_window
+      ? (context_len - sliding_window)
+      : (tg_min_q_abs_pos + 1 - sliding_window);
   int tile_idx_start = 0;
   if (sliding_window >= 0) {
-    tile_idx_start = max(0, (tg_min_q_abs_pos + 1 - sliding_window) / TILE_KV);
+    tile_idx_start = max(0, tg_min_window_pos / TILE_KV);
   }
 
   // ─ MAIN KV TILE LOOP ──────────────────────────────────────────────────
@@ -466,11 +469,14 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
     // then every row's window covers the whole tile.
     const int q_abs_pos = tg_min_q_abs_pos + row_sg * 8 + fm;
     const int min_q_abs_pos = tg_min_q_abs_pos;
+    const int tg_tight_window_pos = block_anchored_window
+        ? (context_len - sliding_window)
+        : (tg_max_q_abs_pos + 1 - sliding_window);
     const bool tile_no_mask = (tile_start + TILE_KV - 1) < min_q_abs_pos
                               && (tile_start + TILE_KV) <= seq_len
                               && softcapping <= 0.0f && !use_relative_bias
                               && (sliding_window < 0
-                                  || tile_start >= tg_max_q_abs_pos + 1 - sliding_window);
+                                  || tile_start >= tg_tight_window_pos);
 
     if (tile_no_mask && !row_masked) {
       #pragma unroll
@@ -504,8 +510,12 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
           bool masked = row_masked
                         || ((kv_pos > q_abs_pos) && !in_block)
                         || (kv_pos >= seq_len);
-          if (sliding_window >= 0)
-            masked = masked || (kv_pos < q_abs_pos + 1 - sliding_window);
+          if (sliding_window >= 0) {
+            const int row_window_pos = block_anchored_window
+                ? (context_len - sliding_window)
+                : (q_abs_pos + 1 - sliding_window);
+            masked = masked || (kv_pos < row_window_pos);
+          }
           Sreg[k][jj] = masked ? -INFINITY : s;
         }
       }
