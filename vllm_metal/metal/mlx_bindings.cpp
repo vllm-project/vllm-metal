@@ -23,6 +23,8 @@ static bool set_paged_dispatch_diagnostics(bool enabled) {
   const bool previous =
       g_dispatch_diagnostics_enabled.exchange(enabled, std::memory_order_relaxed);
   g_last_dispatch.store(PagedDispatch::None, std::memory_order_relaxed);
+  g_last_fallback_reason.store(
+      PagedFallbackReason::None, std::memory_order_relaxed);
   g_last_gqa_partition.store(0, std::memory_order_relaxed);
   g_last_gqa_requests.store(0, std::memory_order_relaxed);
   g_last_nax_split.store(-1, std::memory_order_relaxed);
@@ -56,6 +58,44 @@ static void check_gqa_test_reducer_size(int max_seq_len) {
 
 static int min_decode_grid() {
   return gpu_core_count() * kernels::kDecodeGroupsPerCore;
+}
+
+static const char* paged_fallback_reason_name(PagedFallbackReason reason) {
+  switch (reason) {
+    case PagedFallbackReason::None:
+      return "";
+    case PagedFallbackReason::SpecVerifyWindow:
+      return "spec_verify_window";
+    case PagedFallbackReason::NonTiledPrefill:
+      return "non_tiled_prefill";
+    case PagedFallbackReason::Disabled:
+      return "disabled";
+    case PagedFallbackReason::UnmarkedDecodeRows:
+      return "unmarked_decode_rows";
+    case PagedFallbackReason::UnsupportedDtype:
+      return "unsupported_dtype";
+    case PagedFallbackReason::AttentionSinks:
+      return "attention_sinks";
+    case PagedFallbackReason::LogitSoftcap:
+      return "logit_softcap";
+    case PagedFallbackReason::ZeroSlidingWindow:
+      return "zero_sliding_window";
+    case PagedFallbackReason::TurboQuantSlidingWindow:
+      return "turboquant_sliding_window";
+    case PagedFallbackReason::UnsupportedGeometry:
+      return "unsupported_geometry";
+    case PagedFallbackReason::MissingLengthPlan:
+      return "missing_length_plan";
+    case PagedFallbackReason::UnknownGpuCores:
+      return "unknown_gpu_cores";
+    case PagedFallbackReason::BelowWorkBudget:
+      return "below_work_budget";
+    case PagedFallbackReason::ScratchLimit:
+      return "scratch_limit";
+    case PagedFallbackReason::ReducerThreadgroupMemory:
+      return "reducer_threadgroup_memory";
+  }
+  return "";
 }
 
 static bool nax_hardware_supported() {
@@ -491,6 +531,16 @@ NB_MODULE(_paged_ops, m) {
       "\"nax_gqa6_prefill\"). "
       "Diagnostic surface for routing tests; empty "
       "when diagnostics are disabled, cleared or before the first recorded eval.");
+
+  m.def(
+      "last_paged_fallback_reason",
+      []() {
+        return paged_fallback_reason_name(
+            g_last_fallback_reason.load(std::memory_order_relaxed));
+      },
+      "Reason the most recent recorded paged_attention_primitive eval fell back "
+      "to paged_attention instead of gqa_decode, or empty when prefill/gqa_decode "
+      "handled the whole batch (or diagnostics are disabled).");
 
   m.def("gdn_linear_attention", &gdn_linear_attention_primitive_fn,
         nb::arg("q"), nb::arg("k"), nb::arg("v"),
