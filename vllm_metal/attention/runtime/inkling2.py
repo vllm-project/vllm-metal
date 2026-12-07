@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -13,7 +13,7 @@ from mlx_vlm.models.cache import ArraysCache
 from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
-from vllm_metal.attention.caches.storage import KVCacheStorage, gather_cache_rows
+from vllm_metal.attention.caches.storage import KVCacheStorage, gather_cache_coords
 from vllm_metal.attention.context import get_context
 from vllm_metal.attention.impls.sdpa import (
     _kernel_metadata,
@@ -136,6 +136,16 @@ class _ConvContext:
         pass
 
 
+class _ConvRun(NamedTuple):
+    """Adjacent requests sharing segment ``length``."""
+
+    req_start: int
+    req_end: int
+    tok_start: int
+    tok_end: int
+    length: int
+
+
 # Match the upstream FP32 dot and rounding without constructing a Q-by-K mask.
 _relative_bias_kernel: Any = mx.fast.metal_kernel(
     name="inkling_distance_bias",
@@ -246,34 +256,36 @@ class _ConvolutionBase(nn.Module):
         self.inner = inner
         object.__setattr__(self, "runtime", runtime)
 
-    def _prepare_requests(
-        self, x: mx.array, visit: int
-    ) -> list[tuple[int, int, ArraysCache]]:
+    def _prepare_runs(self, x: mx.array, visit: int):
         runtime, stream = self.runtime, self.inner.conv_idx
         name = runtime.plan.conv_name(visit, stream)
         index = runtime.conv_indices[name]
         views = runtime.conv_views
+        cache_view = views[index]
         _, _, (block_stride, *_), _, cache_dtype = views.descriptors[index]
         tail = self.inner.kernel_size - 1
-        prepared = []
-        for request, (lo, hi) in enumerate(runtime.segments()):
-            offset = runtime.context.offsets[request]
-            history = runtime.slots(name, request, max(0, offset - tail), offset)
-            state = gather_cache_rows(views[index], history, block_stride).astype(
-                mx.float32
-            )
-            if offset < tail:
-                state = mx.concatenate(
-                    [mx.zeros((tail - offset, x.shape[-1]), mx.float32), state]
-                )
-            slots = runtime.slots(name, request, offset, offset + hi - lo)
-            views[index] = get_ops().gdn_state_scatter(
-                views[index], x[0, lo:hi].astype(cache_dtype), slots, paged=True
-            )
-            native_cache = ArraysCache(4)
-            native_cache[stream] = state[None]
-            prepared.append((lo, hi, native_cache))
-        return prepared
+        num_reqs, block_ids, row_ids, valid, write_ids, runs = runtime.conv_plan(name)
+
+        # Gather every request's pre-step history before scattering this step's
+        # packed inputs through the scheduler's slot_mapping.
+        states = gather_cache_coords(
+            cache_view, block_ids, row_ids, block_stride
+        ).astype(mx.float32)
+        states = states.reshape(num_reqs, tail, x.shape[-1])
+        if valid is not None:
+            states = mx.where(valid, states, 0)
+        views[index] = get_ops().gdn_state_scatter(
+            mx.depends(cache_view, [states]),
+            x[0].astype(cache_dtype),
+            write_ids,
+            paged=True,
+        )
+        return states, runs
+
+    def _cache(self, states: mx.array, run: _ConvRun) -> ArraysCache:
+        native_cache = ArraysCache(4)
+        native_cache[self.inner.conv_idx] = states[run.req_start : run.req_end]
+        return native_cache
 
 
 class _StaticConvolution(_ConvolutionBase):
@@ -282,15 +294,24 @@ class _StaticConvolution(_ConvolutionBase):
             return self.inner(
                 x, cache=cache, mask=mask, residual=residual, output_dtype=output_dtype
             )
-        outputs = [
-            self.inner(
-                x[:, lo:hi],
-                cache=native_cache,
-                residual=None if residual is None else residual[:, lo:hi],
-                output_dtype=output_dtype,
+        states, runs = self._prepare_runs(x, cache.visit)
+        outputs = []
+        for run in runs:
+            batch = run.req_end - run.req_start
+            outputs.append(
+                self.inner(
+                    x[:, run.tok_start : run.tok_end].reshape(batch, run.length, -1),
+                    cache=self._cache(states, run),
+                    residual=(
+                        None
+                        if residual is None
+                        else residual[:, run.tok_start : run.tok_end].reshape(
+                            batch, run.length, -1
+                        )
+                    ),
+                    output_dtype=output_dtype,
+                ).reshape(1, batch * run.length, -1)
             )
-            for lo, hi, native_cache in self._prepare_requests(x, cache.visit)
-        ]
         return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
 
 
@@ -298,15 +319,37 @@ class _DynamicConvolution(_ConvolutionBase):
     def __call__(self, x, dynamic_input, cache=None, mask=None):
         if get_context() is None:
             return self.inner(x, dynamic_input, cache=cache, mask=mask)
-        outputs = [
-            self.inner(
-                x[:, lo:hi],
-                dynamic_input[:, lo:hi],
-                cache=native_cache,
+        states, runs = self._prepare_runs(x, cache.visit)
+        outputs = []
+        for run in runs:
+            batch = run.req_end - run.req_start
+            outputs.append(
+                self.inner(
+                    x[:, run.tok_start : run.tok_end].reshape(batch, run.length, -1),
+                    dynamic_input[:, run.tok_start : run.tok_end].reshape(
+                        batch, run.length, -1
+                    ),
+                    cache=self._cache(states, run),
+                ).reshape(1, batch * run.length, -1)
             )
-            for lo, hi, native_cache in self._prepare_requests(x, cache.visit)
-        ]
         return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
+
+
+class _TokenRowsMoE(nn.Module):
+    """Give the MoE vLLM's packed tokens as independent one-token rows."""
+
+    def __init__(self, inner):
+        super().__init__()
+        self.inner = inner
+
+    def __call__(self, x, *args, **kwargs):
+        if get_context() is None:
+            return self.inner(x, *args, **kwargs)
+        # A packed step is one sequence [1, T, D]. Routing and experts are
+        # per token, so [T, 1, D] is the same computation while keeping
+        # mlx-vlm off its 2-8 token speculative-verify MoE branches.
+        out = self.inner(x.reshape(-1, 1, x.shape[-1]), *args, **kwargs)
+        return out.reshape(x.shape)
 
 
 class _Backbone(nn.Module):
@@ -416,21 +459,49 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
         )
         return 1 + alpha * mx.log(mx.maximum(positions / n_floor, 1))
 
-    def slots(self, name: str, request: int, start: int, end: int) -> mx.array:
-        """Flat cache rows holding positions [start, end) of one request."""
-        group = self.context.kv_groups[self._groups[name]]
+    def conv_plan(self, name: str):
+        """Per-forward gather coords, history mask, write slots, and length runs."""
+        group = self._groups[name]
+        return self._per_forward(("conv", group), lambda: self._build_conv_plan(group))
+
+    def _build_conv_plan(self, group_index: int):
+        ctx = self.context
+        group = ctx.kv_groups[group_index]
         block_size = group.block_size
-        positions = mx.arange(start, end, dtype=mx.int32)
-        if start == end:
-            return positions
-        first = start // block_size
-        blocks = mx.array(
-            group.block_tables[request][first : (end + block_size - 1) // block_size],
-            dtype=mx.int32,
-        )
+        tail = self.plan.conv_kernel_size - 1
+        segments = list(self.segments())
+        num_reqs = len(segments)
+
+        block_ids, row_ids, valid = [], [], []
+        for request in range(num_reqs):
+            table, offset = group.block_tables[request], ctx.offsets[request]
+            for position in range(offset - tail, offset):
+                valid.append(position >= 0)
+                # Rows before the sequence start read position 0 and are masked.
+                clamped = max(position, 0)
+                block, row = table[clamped // block_size], clamped % block_size
+                block_ids.append(block)
+                row_ids.append(row)
+
+        runs: list[_ConvRun] = []
+        for req_idx, (lo, hi) in enumerate(segments):
+            length = hi - lo
+            if runs and runs[-1].length == length:
+                prev = runs[-1]
+                runs[-1] = _ConvRun(
+                    prev.req_start, req_idx + 1, prev.tok_start, hi, length
+                )
+            else:
+                runs.append(_ConvRun(req_idx, req_idx + 1, lo, hi, length))
+
+        mask = None if all(valid) else mx.array(valid).reshape(num_reqs, tail, 1)
         return (
-            blocks[positions // block_size - first] * block_size
-            + positions % block_size
+            num_reqs,
+            mx.array(block_ids, dtype=mx.int32),
+            mx.array(row_ids, dtype=mx.int32),
+            mask,
+            mx.array(group.slot_mapping, dtype=mx.int32),
+            tuple(runs),
         )
 
     def patch_model(self, model):
@@ -443,6 +514,7 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
             layer.self_attn = _Attention(attn, self)
             layer.attn_sconv = _StaticConvolution(layer.attn_sconv, self)
             layer.mlp_sconv = _StaticConvolution(layer.mlp_sconv, self)
+            layer.mlp = _TokenRowsMoE(layer.mlp)
         text.model = _Backbone(text.model, self.plan)
         return len(self.plan.layer_indices)
 
