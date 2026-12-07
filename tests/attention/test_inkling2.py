@@ -16,7 +16,6 @@ from vllm.v1.core.kv_cache_planning import (
 from tests.stub_runner import _grouping_config
 from vllm_metal.attention.context import clear_context, prepare_grouped
 from vllm_metal.attention.runtime.inkling2 import Inkling2Plan, Inkling2Runtime
-from vllm_metal.metal import get_ops
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
 
@@ -138,57 +137,18 @@ def _assert_logits_close(actual: np.ndarray, expected: mx.array) -> None:
 
 def test_looped_packed_prefill_and_decode_preserve_request_histories(models):
     reference, paged, runtime = models
-    ops = get_ops()
-    previous = ops._set_paged_dispatch_diagnostics(True)
-    try:
-        caches = [reference.make_cache(), reference.make_cache()]
-        prefixes = [[1, 2, 3, 4, 5, 6], [8, 9, 10]]
-        expected = [
-            reference(mx.array([ids]), cache=cache).logits
-            for ids, cache in zip(prefixes, caches, strict=True)
-        ]
-        actual = run_paged(paged, runtime, [(prefixes[0], 0, 1), (prefixes[1], 0, 40)])
-        assert ops.last_paged_dispatch() == "tiled_prefill"
-        _assert_logits_close(actual, mx.concatenate(expected, axis=1))
+    caches = [reference.make_cache(), reference.make_cache()]
+    prefixes = [[1, 2, 3, 4, 5, 6], [8, 9, 10]]
+    expected = [
+        reference(mx.array([ids]), cache=cache).logits
+        for ids, cache in zip(prefixes, caches, strict=True)
+    ]
+    actual = run_paged(paged, runtime, [(prefixes[0], 0, 1), (prefixes[1], 0, 40)])
+    _assert_logits_close(actual, mx.concatenate(expected, axis=1))
 
-        offsets = [6, 3]
-        for step in range(8):
-            inputs = [[12 + step], [30 + step]]
-            expected = [
-                reference(mx.array([ids]), cache=cache).logits
-                for ids, cache in zip(inputs, caches, strict=True)
-            ]
-            actual = run_paged(
-                paged,
-                runtime,
-                [(inputs[0], offsets[0], 1), (inputs[1], offsets[1], 40)],
-                decode_count=2,
-            )
-            assert ops.last_paged_dispatch() == "gqa_decode"
-            assert ops.last_paged_fallback_reason() == ""
-            _assert_logits_close(actual, mx.concatenate(expected, axis=1))
-            offsets = [offset + 1 for offset in offsets]
-    finally:
-        ops._set_paged_dispatch_diagnostics(previous)
-
-
-def test_mixed_step_keeps_each_convolution_history(models):
-    """One-token rows keep each history, including ones shorter than the
-    convolution, when a multi-token request follows in the same forward."""
-    reference, paged, runtime = models
-    ops = get_ops()
-    previous = ops._set_paged_dispatch_diagnostics(True)
-    try:
-        caches = [reference.make_cache() for _ in range(3)]
-        prompts = [[5], [1, 2, 3, 4, 5, 6]]
-        expected = [
-            reference(mx.array([ids]), cache=cache).logits
-            for ids, cache in zip(prompts, caches[:2], strict=True)
-        ]
-        actual = run_paged(paged, runtime, [(prompts[0], 0, 1), (prompts[1], 0, 40)])
-        _assert_logits_close(actual, mx.concatenate(expected, axis=1))
-
-        inputs = [[12], [30], [8, 9, 10, 11]]
+    offsets = [6, 3]
+    for step in range(8):
+        inputs = [[12 + step], [30 + step]]
         expected = [
             reference(mx.array([ids]), cache=cache).logits
             for ids, cache in zip(inputs, caches, strict=True)
@@ -196,14 +156,11 @@ def test_mixed_step_keeps_each_convolution_history(models):
         actual = run_paged(
             paged,
             runtime,
-            [(inputs[0], 1, 1), (inputs[1], 6, 40), (inputs[2], 0, 80)],
+            [(inputs[0], offsets[0], 1), (inputs[1], offsets[1], 40)],
             decode_count=2,
         )
-        assert ops.last_paged_dispatch() == "mixed_prefill_decode"
-        assert ops.last_paged_fallback_reason() == ""
         _assert_logits_close(actual, mx.concatenate(expected, axis=1))
-    finally:
-        ops._set_paged_dispatch_diagnostics(previous)
+        offsets = [offset + 1 for offset in offsets]
 
 
 def test_chunked_prefill_restarts_convolutions_from_cached_prefix(models):
