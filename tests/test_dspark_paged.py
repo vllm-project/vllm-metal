@@ -18,9 +18,9 @@ from vllm.v1.kv_cache_interface import (
 
 from tests.test_dflash import _config, _torch_forward
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.v1.dflash_paged import DFlashPagedCache
-from vllm_metal.v1.dspark import DSparkConfig, DSparkModel
-from vllm_metal.v1.dspark_paged import DSparkPagedCache
+from vllm_metal.v1.block_draft_paged import BlockDraftPagedCache
+from vllm_metal.v1.dflash import dflash_spec
+from vllm_metal.v1.dspark import DSparkConfig, DSparkModel, dspark_spec
 
 
 def make_cache(
@@ -96,8 +96,8 @@ def make_cache(
     storage.tensors["target"].fill_(7)
     for name in names[1:]:
         storage.tensors[name].fill_(float("nan"))
-    return model, DSparkPagedCache(
-        model, storage, names[1:], max_model_len=max_model_len
+    return model, BlockDraftPagedCache(
+        dspark_spec(model), storage, names[1:], max_model_len=max_model_len
     )
 
 
@@ -317,7 +317,10 @@ def test_one_token_proposal_uses_one_lookahead_slot_at_page_boundary():
     cache.write_context([f[0] for f in features], [([2], 0, 15)])
     actual = cache.compile_draft(num_draft_tokens=1)(mx.array([4]), [([2], 15)])
     mx.eval(actual, *cache.storage.buffers)
-    expected = model.draft(mx.array([4]), features, num_draft_tokens=1)
+    hidden = _torch_forward(
+        model.backbone, model.block_embeddings(mx.array([4]), 1), features
+    )
+    expected = model.greedy_proposal(mx.array(hidden).astype(mx.float16), mx.array([4]))
     np.testing.assert_allclose(
         np.array(actual[1].astype(mx.float32)),
         np.array(expected[1].astype(mx.float32)),
@@ -349,7 +352,7 @@ def test_invalid_lookahead_rejected_before_writing(width, blocks, length):
 @pytest.mark.parametrize("width", [0, 8, True, 1.5])
 def test_invalid_width_rejected_before_compilation(width):
     _, cache = make_cache()
-    with pytest.raises(ValueError, match="width"):
+    with pytest.raises(ValueError, match="trained block_size"):
         cache.compile_draft(num_draft_tokens=width)
 
 
@@ -396,7 +399,14 @@ def test_compiled_block_replays_without_retracing_as_context_grows(
         anchor = mx.array([step + 4])
         result = draft(anchor, [(tables, length)])
         mx.eval(result, *cache.storage.buffers)
-        expected = model.draft(anchor, features, num_draft_tokens=7)
+        hidden = _torch_forward(
+            model.backbone,
+            model.block_embeddings(anchor, 7),
+            features,
+            context_windows=windows or None,
+            causal_blocks=bool(windows),
+        )
+        expected = model.greedy_proposal(mx.array(hidden).astype(mx.float16), anchor)
         np.testing.assert_array_equal(np.array(result[0]), np.array(expected[0]))
         np.testing.assert_allclose(
             np.array(result[1].astype(mx.float32)),
@@ -550,7 +560,8 @@ def test_binding_rejects_layers_that_cannot_share_one_block_table(drafter, layou
                 storage.tensors[names[0]].data_ptr()
                 == storage.tensors[names[1]].data_ptr()
             )
-    binding = DSparkPagedCache if drafter == "dspark" else DFlashPagedCache
-    backbone = model if drafter == "dspark" else model.backbone
+    draft_spec = (
+        dspark_spec(model) if drafter == "dspark" else dflash_spec(model.backbone)
+    )
     with pytest.raises(ValueError):
-        binding(backbone, storage, names, max_model_len=64)
+        BlockDraftPagedCache(draft_spec, storage, names, max_model_len=64)

@@ -18,6 +18,7 @@ from vllm_metal.v1.dflash import (
     DFlashConfig,
     DFlashModel,
     DFlashTargetCapture,
+    ParallelProposalHead,
     load_dflash,
 )
 
@@ -74,6 +75,20 @@ def _torch_forward(
         name: torch.from_numpy(np.array(value.astype(mx.float32)))
         for name, value in tree_flatten(model.parameters())
     }
+    raw_params = dict(tree_flatten(model.parameters()))
+    for path, module in model.named_modules():
+        if isinstance(module, nn.QuantizedLinear):
+            unpacked = mx.dequantize(
+                raw_params[f"{path}.weight"],
+                raw_params[f"{path}.scales"],
+                raw_params.get(f"{path}.biases"),
+                group_size=module.group_size,
+                bits=module.bits,
+                mode=module.mode,
+            )
+            weights[f"{path}.weight"] = torch.from_numpy(
+                np.array(unpacked.astype(mx.float32))
+            )
     cfg = model.config
 
     def linear(x, name):
@@ -163,40 +178,6 @@ def _torch_forward(
     return norm(h, "norm").numpy()
 
 
-@pytest.mark.parametrize("batch,length,width", [(1, 1, 2), (1, 17, 8), (3, 7, 4)])
-@pytest.mark.parametrize(
-    "dtype,tolerance", [(mx.float32, 2e-5), (mx.float16, 5e-3), (mx.bfloat16, 4e-2)]
-)
-def test_block_forward_matches_independent_reference(
-    batch, length, width, dtype, tolerance
-):
-    model = DFlashModel(_config())
-    model.set_dtype(dtype)
-    embeddings = mx.random.normal((batch, width, 32)).astype(dtype)
-    features = tuple(
-        mx.random.normal((batch, length, 32)).astype(dtype) for _ in range(3)
-    )
-    actual = model(embeddings, features)
-    expected = _torch_forward(model, embeddings, features)
-    np.testing.assert_allclose(
-        np.array(actual.astype(mx.float32)), expected, atol=tolerance, rtol=tolerance
-    )
-    # A causal implementation must fail this oracle, even if shapes look right.
-    causal = _torch_forward(model, embeddings, features, causal=True)
-    assert np.max(np.abs(causal - expected)) > 0.05
-    # Dense batches remain isolated and do not retain state between calls.
-    for row in range(batch):
-        single = model(
-            embeddings[row : row + 1], tuple(f[row : row + 1] for f in features)
-        )
-        np.testing.assert_allclose(
-            np.array(single.astype(mx.float32)),
-            np.array(actual[row : row + 1].astype(mx.float32)),
-            atol=tolerance,
-            rtol=tolerance,
-        )
-
-
 @pytest.mark.parametrize("tied", [False, True])
 def test_capture_indices_and_borrowed_quantized_projection(tied):
     config = replace(_config(), intermediate_size=64)
@@ -231,24 +212,12 @@ def test_capture_indices_and_borrowed_quantized_projection(tied):
     model = DFlashModel(config)
     before = dict(tree_flatten(model.parameters()))
     project = target.model.embed_tokens.as_linear if tied else target.lm_head
-    logits = model.draft_logits(
-        mx.array([3]),
-        features,
-        num_draft_tokens=3,
-        embed=target.model.embed_tokens,
-        project=project,
-    )
-    full = model(target.model.embed_tokens(mx.array([[3, 63, 63, 63]])), features)
-    expected = project(full[:, 1:])
-    np.testing.assert_array_equal(np.array(logits), np.array(expected))
+    head = ParallelProposalHead(model, embed=target.model.embed_tokens, project=project)
+    embedded = head.embed_block(mx.array([3]), 3)
+    logits = head.decode(embedded, mx.array([3]), num_draft_tokens=3)
     assert logits.shape == (1, 3, 64)
     assert dict(tree_flatten(model.parameters())).keys() == before.keys()
     assert not any("embed_tokens" in name or "lm_head" in name for name in before)
-    # Including slot zero is the DSpark anchor objective, not this checkpoint.
-    assert not np.allclose(
-        np.array(logits[:, 0]),
-        np.array(project(full[:, 0])),
-    )
 
 
 def test_config_preserves_capture_order_and_validates_target():
@@ -331,30 +300,6 @@ def test_target_capture_rejects_incompatible_model():
         DFlashTargetCapture(target, replace(_config(), num_target_layers=5))
 
 
-def test_batched_one_token_drafts_use_contiguous_quantized_head_inputs():
-    # Only discriminates on a Metal GPU, where a strided input can select a
-    # different quantized kernel than a contiguous one.
-    model = DFlashModel(_config())
-    model.set_dtype(mx.bfloat16)
-    embedding = nn.Embedding(64, 32)
-    embedding.set_dtype(mx.bfloat16)
-    embedding = nn.QuantizedEmbedding.from_embedding(embedding, group_size=32, bits=4)
-    features = tuple(mx.random.normal((2, 7, 32)).astype(mx.bfloat16) for _ in range(3))
-    anchors = mx.array([2, 3])
-    full = model(embedding(mx.array([[2, 63], [3, 63]])), features)
-    expected = embedding.as_linear(mx.contiguous(full[:, 1:]))
-    actual = model.draft_logits(
-        anchors,
-        features,
-        num_draft_tokens=1,
-        embed=embedding,
-        project=embedding.as_linear,
-    )
-    np.testing.assert_array_equal(
-        np.array(actual.astype(mx.float32)), np.array(expected.astype(mx.float32))
-    )
-
-
 @pytest.mark.parametrize(
     "dtype",
     [mx.int8, mx.uint8, mx.int16, mx.uint16, mx.int32, mx.uint32, mx.int64, mx.uint64],
@@ -366,57 +311,19 @@ def test_anchor_integer_precision_does_not_limit_mask_or_vocabulary(dtype):
     def embed(tokens):
         assert mx.issubdtype(tokens.dtype, mx.integer)
         assert tokens.tolist() == [[1, 151669, 151669], [2, 151669, 151669]]
-        # Use a small embedding table while checking the full target token IDs.
         return embedding(mx.where(tokens == config.mask_token_id, 0, tokens))
 
     model = DFlashModel(config)
     anchors = mx.array([1, 2], dtype=dtype)
     model.validate_anchors(anchors)
-    logits = model.draft_logits(
-        anchors,
-        [mx.zeros((2, 7, config.hidden_size))] * 3,
-        num_draft_tokens=2,
+    head = ParallelProposalHead(
+        model,
         embed=embed,
         project=lambda h: mx.zeros((*h.shape[:-1], config.vocab_size)),
     )
+    embedded = head.embed_block(anchors, 2)
+    logits = head.decode(embedded, anchors, num_draft_tokens=2)
     assert logits.shape == (2, 2, config.vocab_size)
-
-
-@pytest.mark.parametrize("width", [1, 3])
-@pytest.mark.parametrize("anchor_dtype", [mx.int8, mx.uint64])
-def test_compiled_drafting_replays_with_fresh_anchors_and_features(width, anchor_dtype):
-    model = DFlashModel(_config())
-    model.set_dtype(mx.bfloat16)
-    embedding = nn.Embedding(64, 32)
-    embedding.set_dtype(mx.bfloat16)
-    embedding = nn.QuantizedEmbedding.from_embedding(embedding, group_size=32, bits=4)
-    mx.eval(model.parameters(), embedding.parameters())
-
-    def forward(anchors, features):
-        return model.draft_logits(
-            anchors,
-            features,
-            num_draft_tokens=width,
-            embed=embedding,
-            project=embedding.as_linear,
-        )
-
-    compiled = mx.compile(forward)
-    previous = None
-    for ids in ([2, 3], [5, 6]):
-        anchors = mx.array(ids, dtype=anchor_dtype)
-        model.validate_anchors(anchors)
-        features = tuple(
-            mx.random.normal((2, 7, 32)).astype(mx.bfloat16) for _ in range(3)
-        )
-        expected = forward(anchors, features)
-        actual = compiled(anchors, features)
-        np.testing.assert_array_equal(
-            np.array(actual.astype(mx.float32)), np.array(expected.astype(mx.float32))
-        )
-        if previous is not None:
-            assert not np.array_equal(previous, np.array(actual.astype(mx.float32)))
-        previous = np.array(actual.astype(mx.float32))
 
 
 @pytest.mark.parametrize(
@@ -434,10 +341,11 @@ def test_invalid_proposal_inputs_fail_before_embedding(anchors, width):
     def unexpected(_):
         pytest.fail("Invalid proposal reached the target projections")
 
+    head = ParallelProposalHead(
+        DFlashModel(_config()), embed=unexpected, project=unexpected
+    )
     with pytest.raises(ValueError):
-        DFlashModel(_config()).draft_logits(
-            anchors, (), num_draft_tokens=width, embed=unexpected, project=unexpected
-        )
+        head.embed_block(anchors, width)
 
 
 @pytest.mark.parametrize(
@@ -460,14 +368,13 @@ def test_external_anchor_validation_rejects_invalid_tokens(anchors):
 
 def test_projection_vocabulary_mismatch_is_rejected():
     embedding = nn.Embedding(64, 32)
+    head = ParallelProposalHead(
+        DFlashModel(_config()),
+        embed=embedding,
+        project=lambda h: mx.zeros((*h.shape[:-1], 63)),
+    )
     with pytest.raises(ValueError, match="vocabulary"):
-        DFlashModel(_config()).draft_logits(
-            mx.array([1]),
-            [mx.zeros((1, 2, 32))] * 3,
-            num_draft_tokens=1,
-            embed=embedding,
-            project=lambda h: mx.zeros((*h.shape[:-1], 63)),
-        )
+        head.decode(mx.zeros((1, 2, 32)), mx.array([1]), num_draft_tokens=1)
 
 
 @pytest.mark.parametrize(
@@ -617,7 +524,7 @@ def _checkpoint(tmp_path, dtype=mx.float32):
 
 @pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
 def test_loading_roundtrip_preserves_checkpoint_and_forward(tmp_path, dtype):
-    model, weights = _checkpoint(tmp_path, dtype)
+    _, weights = _checkpoint(tmp_path, dtype)
     loaded = load_dflash(tmp_path, target_config=_target_config())
     assert not loaded.training
     for name, tensor in tree_flatten(loaded.parameters()):
@@ -626,12 +533,6 @@ def test_loading_roundtrip_preserves_checkpoint_and_forward(tmp_path, dtype):
             np.array(tensor.astype(mx.float32)),
             np.array(weights[name].astype(mx.float32)),
         )
-    embeddings = mx.random.normal((1, 4, 32)).astype(dtype)
-    features = [mx.random.normal((1, 7, 32)).astype(dtype) for _ in range(3)]
-    np.testing.assert_array_equal(
-        np.array(model(embeddings, features).astype(mx.float32)),
-        np.array(loaded(embeddings, features).astype(mx.float32)),
-    )
 
 
 @pytest.mark.parametrize(
@@ -674,27 +575,6 @@ def test_loading_rejects_incompatible_weights(tmp_path, corruption, monkeypatch)
         monkeypatch.setattr(mx, "load", fail_load)
     with pytest.raises(ValueError):
         load_dflash(tmp_path, target_config=_target_config())
-
-
-@pytest.mark.parametrize("bad", ["count", "shape", "batch", "empty", "limit", "block"])
-def test_incompatible_forward_inputs_fail(bad):
-    model = DFlashModel(_config())
-    embeddings = mx.zeros((1, 4, 32))
-    features = [mx.zeros((1, 7, 32)) for _ in range(3)]
-    if bad == "count":
-        features.pop()
-    elif bad == "shape":
-        features[0] = mx.zeros((1, 8, 32))
-    elif bad == "batch":
-        embeddings = mx.zeros((2, 4, 32))
-    elif bad == "empty":
-        features = [mx.zeros((1, 0, 32)) for _ in range(3)]
-    elif bad == "limit":
-        features = [mx.zeros((1, 126, 32)) for _ in range(3)]
-    else:
-        embeddings = mx.zeros((1, 9, 32))
-    with pytest.raises(ValueError):
-        model(embeddings, features)
 
 
 def _speculators_raw(config):

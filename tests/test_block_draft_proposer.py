@@ -11,10 +11,12 @@ import pytest
 from vllm import SamplingParams
 from vllm.sampling_params import StructuredOutputsParams
 
+from tests.test_dflash import _torch_forward
 from tests.test_dflash_paged import make_cache
 from tests.test_dspark_paged import make_cache as make_dspark_cache
-from vllm_metal.v1.dflash_proposer import DFlashProposer
-from vllm_metal.v1.dspark_proposer import DSparkProposer
+from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
+from vllm_metal.v1.dflash import dflash_spec
+from vllm_metal.v1.dspark import dspark_spec
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
 from vllm_metal.v1.proposer import ProposeContext
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
@@ -24,16 +26,16 @@ from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeContr
 def proposer(request):
     if request.param == "dspark":
         model, cache = make_dspark_cache()
-        proposer = DSparkProposer(
-            model, num_draft_tokens=3, controller=SpeculativeDecodeController()
+        proposer = BlockDraftProposer(
+            dspark_spec(model),
+            num_draft_tokens=3,
+            controller=SpeculativeDecodeController(),
         )
     else:
         model, embed, cache = make_cache()
-        proposer = DFlashProposer(
-            model,
+        proposer = BlockDraftProposer(
+            dflash_spec(model, embed=embed, project=embed.as_linear),
             num_draft_tokens=3,
-            embed=embed,
-            project=embed.as_linear,
             controller=SpeculativeDecodeController(),
         )
     proposer.bind_cache(cache.storage, group_index=1, max_model_len=64)
@@ -41,17 +43,15 @@ def proposer(request):
 
 
 def _dense_tokens(proposer, anchors, features, width):
-    if isinstance(proposer, DSparkProposer):
-        return proposer.draft_model.draft(anchors, features, num_draft_tokens=width)[0]
+    head = proposer.spec.head
+    embeddings = head.embed_block(anchors, width)
+    hidden = _torch_forward(proposer.model, embeddings, features)
+    if proposer.name == "DSpark":
+        return proposer.draft_model.greedy_proposal(
+            mx.array(hidden).astype(embeddings.dtype), anchors
+        )[0]
     return mx.argmax(
-        proposer.model.draft_logits(
-            anchors,
-            features,
-            num_draft_tokens=width,
-            embed=proposer.embed,
-            project=proposer.project,
-        ),
-        axis=-1,
+        head.project(mx.array(hidden[:, 1:]).astype(embeddings.dtype)), axis=-1
     )
 
 
@@ -61,9 +61,10 @@ def _features(count):
 
 def _assert_committed(proposer, blocks, features):
     """Compare committed draft KV with independent full-context projections."""
-    for layer, (keys, values) in enumerate(
-        proposer.model._project_context([f[None] for f in features])
-    ):
+    contexts = proposer.spec.mixer.mix_contexts(features)
+    offsets = mx.arange(features[0].shape[0], dtype=mx.int32)
+    for layer, ctx in enumerate(contexts):
+        keys, values = proposer.spec.layers.project_context_kv(layer, ctx, offsets)
         for stored, expected in (
             (proposer.cache.cache.key_caches[layer], keys),
             (proposer.cache.cache.value_caches[layer], values),
@@ -77,7 +78,7 @@ def _assert_committed(proposer, blocks, features):
             )
             np.testing.assert_allclose(
                 np.array(actual),
-                np.array(expected[0].transpose(1, 0, 2)),
+                np.array(expected),
                 atol=0.004,
                 rtol=0.004,
             )
@@ -564,23 +565,26 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
         kv_cache_dtype=mx.float16,
         _spec_decode_controller=SpeculativeDecodeController(),
     )
-    if isinstance(proposer, DSparkProposer):
+    method = proposer.name.lower()
+    spec.method = method
+    if proposer.name == "DSpark":
         model = proposer.draft_model
     else:
         model = proposer.model
-        runner._target_input_embeddings = proposer.embed
+        embed = proposer.spec.head.embed
+        runner._target_input_embeddings = embed
         runner._forward_model = SimpleNamespace(
             args=SimpleNamespace(tie_word_embeddings=True),
-            model=SimpleNamespace(embed_tokens=proposer.embed),
+            model=SimpleNamespace(embed_tokens=embed),
         )
-    method = proposer.name.lower()
-    proposer_cls = type(proposer)
     # Replace checkpoint I/O only; exercise the real builder and constructor.
-    monkeypatch.setattr(proposer_cls, "_checkpoint_path", lambda _: "unused")
     monkeypatch.setattr(
-        f"vllm_metal.v1.{method}_proposer.load_{method}", lambda *a, **kw: model
+        BlockDraftProposer, "_checkpoint_path", lambda *a, **kw: "unused"
     )
-    built = proposer_cls.build(runner)
+    monkeypatch.setattr(
+        f"vllm_metal.v1.block_draft_proposer.load_{method}", lambda *a, **kw: model
+    )
+    built = BlockDraftProposer.build(runner)
     built.bind_cache(proposer.cache.storage, group_index=1, max_model_len=64)
     state = RequestState(
         token_ids=[1] * 31 + [2],
@@ -599,11 +603,12 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
             built.propose(ctx)
 
 
-@pytest.mark.parametrize("proposer_cls", [DFlashProposer, DSparkProposer])
+@pytest.mark.parametrize("method", ["dflash", "dspark"])
 @pytest.mark.parametrize("restriction", ["lora", "tp", "block_size"])
-def test_unsupported_configuration_fails_before_loading(restriction, proposer_cls):
+def test_unsupported_configuration_fails_before_loading(restriction, method):
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(
+            method=method,
             draft_model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(), quantization=None
             ),
@@ -634,7 +639,7 @@ def test_unsupported_configuration_fails_before_loading(restriction, proposer_cl
     else:
         config.cache_config.block_size = 64
     with pytest.raises(NotImplementedError):
-        proposer_cls.build(runner)
+        BlockDraftProposer.build(runner)
 
 
 def test_width_changes_commit_verified_rows_and_reuse_compiled_callables(
@@ -840,3 +845,71 @@ def test_prefix_hit_beyond_draft_context_stays_target_only(proposer, start):
     assert not proposer._valid_ends
     for actual, expected in zip(proposer.cache.storage.buffers, before, strict=True):
         np.testing.assert_array_equal(np.array(actual), expected)
+
+
+def test_near_context_limit_row_with_smaller_budget_is_skipped_without_crashing(
+    proposer,
+):
+    """A near-limit row with limit=1 must not enter a batch that runs at width=3."""
+    near_end = 64 - proposer.spec.head.block_width(3) + 1
+    near_state = RequestState(
+        token_ids=[1] * near_end + [2],
+        prompt_len=near_end - 1,
+        sampling_params=SamplingParams(temperature=0, max_tokens=3),
+        block_ids=[[0], [5, 2, 7, 1]],
+        generated_tokens=1,
+    )
+    wide_state = RequestState(
+        token_ids=[1] * 8 + [3],
+        prompt_len=8,
+        sampling_params=SamplingParams(temperature=0, max_tokens=16),
+        block_ids=[[0], [9, 3, 8, 4]],
+        generated_tokens=1,
+    )
+    features_near = _features(near_end)
+    features_wide = _features(8)
+    packed = tuple(
+        mx.concatenate([a, b])
+        for a, b in zip(features_near, features_wide, strict=True)
+    )
+    ctx = ProposeContext(
+        target_hidden_states=None,
+        target_aux_hidden_states=packed,
+        decode_reqs=[],
+        decode_segments=[],
+        decode_token_ids=[],
+        prefill_reqs=[
+            PrefillRequest(
+                req_id="near",
+                token_ids=[1] * near_end,
+                sampling_params=near_state.sampling_params,
+                block_ids=near_state.block_ids,
+                generator=None,
+                prompt_len=near_end,
+                full_prompt_token_ids=None,
+                start_pos=0,
+            ),
+            PrefillRequest(
+                req_id="wide",
+                token_ids=[1] * 8,
+                sampling_params=wide_state.sampling_params,
+                block_ids=wide_state.block_ids,
+                generator=None,
+                prompt_len=8,
+                full_prompt_token_ids=None,
+                start_pos=0,
+            ),
+        ],
+        prefill_token_ids=[2, 3],
+        prefill_result_modes=["final", "final"],
+        request_states={"near": near_state, "wide": wide_state},
+        cu_seqlens=[0, near_end, near_end + 8],
+        num_decode_segments=0,
+        num_speculative_tokens=3,
+        finished_req_ids=set(),
+    )
+    result = proposer.propose(ctx)
+    assert result is not None
+    assert result.req_ids == ["wide"]
+    assert len(result.draft_token_ids[0]) == 3
+    assert proposer._valid_ends == {"near": near_end, "wide": 8}

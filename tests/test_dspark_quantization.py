@@ -14,8 +14,8 @@ from mlx.utils import tree_flatten
 from tests.test_dflash import _target_config
 from tests.test_dspark import config, raw_config
 from vllm_metal.v1 import dspark
+from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.dspark import DSparkModel, load_dspark
-from vllm_metal.v1.dspark_proposer import DSparkProposer
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 
 
@@ -291,6 +291,7 @@ def test_builder_loads_checkpoint_with_requested_quantization(
     model = make_model(dtype)
     _write_checkpoint(tmp_path, model)
     spec = SimpleNamespace(
+        method="dspark",
         draft_model_config=SimpleNamespace(
             hf_config=SimpleNamespace(vocab_size=64),
             quantization=None,
@@ -320,8 +321,10 @@ def test_builder_loads_checkpoint_with_requested_quantization(
         kv_cache_dtype=dtype,
         _spec_decode_controller=SpeculativeDecodeController(),
     )
-    monkeypatch.setattr(DSparkProposer, "_checkpoint_path", lambda runner: tmp_path)
-    proposer = DSparkProposer.build(runner)
+    monkeypatch.setattr(
+        BlockDraftProposer, "_checkpoint_path", lambda *a, **kw: tmp_path
+    )
+    proposer = BlockDraftProposer.build(runner)
     assert proposer.draft_model.embed_tokens.weight.dtype == dtype
     assert proposer.max_model_len == 32
     assert isinstance(proposer.draft_model.lm_head, nn.QuantizedLinear) == (
