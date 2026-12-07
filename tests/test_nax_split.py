@@ -120,10 +120,9 @@ def test_tile_counts_follow_the_causal_mask():
 
 
 def test_split_kwargs_defaults_to_the_original_loop():
-    caps = {"nax_split_hint": True}
     work = _work([(2048, 6144)])
-    assert nax_split_kwargs(caps, work, 128) == {"nax_split_hint": 1}
-    assert nax_split_kwargs(caps, None, 128) == {"nax_split_hint": 0}
+    assert nax_split_kwargs(work, 128) == {"nax_split_hint": 1}
+    assert nax_split_kwargs(None, 128) == {"nax_split_hint": 0}
 
 
 def test_separated_decode_work_changes_the_prefill_hint():
@@ -140,24 +139,14 @@ def test_separated_decode_work_changes_the_prefill_hint():
     assert nax_split_hint(prefill, 256) == 1
 
 
-@pytest.mark.parametrize(
-    "caps,expected",
-    [
-        ({}, {}),
-        ({"nax_split_hint": True}, {"nax_split_hint": 0}),
-        (
-            {"nax_split_hint": True, "nax_prefill_split_hint": True},
-            {"nax_split_hint": 0, "nax_prefill_split_hint": 1},
-        ),
-    ],
-    ids=["legacy", "whole-batch-only", "prefill-subset"],
-)
-def test_prefill_hint_keeps_whole_batch_and_old_build_compatibility(caps, expected):
+def test_prefill_hint_keeps_the_whole_batch_hint():
     whole = nax_tile_work([0, 1, 257], [131072, 8192])
     prefill = nax_tile_work([1, 257], [8192])
-    assert nax_split_kwargs(caps, whole, 256, prefill_work=prefill) == expected
-    if caps.get("nax_split_hint"):
-        assert nax_split_kwargs(caps, whole, 256) == {"nax_split_hint": 0}
+    assert nax_split_kwargs(whole, 256, prefill_work=prefill) == {
+        "nax_split_hint": 0,
+        "nax_prefill_split_hint": 1,
+    }
+    assert nax_split_kwargs(whole, 256) == {"nax_split_hint": 0}
 
 
 def test_sliding_window_counts_only_tiles_inside_the_window():
@@ -224,7 +213,7 @@ def test_native_rejects_invalid_hints_before_evaluation(name):
     "decode_kv,decode_rows,metadata,separated,head_size",
     [
         (4096, 1, True, True, 256),
-        (128, 1, True, False, 256),
+        (128, 1, True, True, 256),
         (4096, 1, False, False, 256),
         (4096, 3, True, False, 256),
         (4096, 1, True, True, 512),

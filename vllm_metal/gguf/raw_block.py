@@ -48,17 +48,35 @@ as ``db * grid[qs[c] | ((qh[c/4] >> 2*(c%4)) & 3) << 8][e%8] * sign`` with
 ``db = d * (0.5 + sc[e/16]) * 0.25``, where ``sc[h]`` is nibble ``h%2`` of
 ``scales[h/2]``; ``sign`` is bit ``e%8`` of ``signs[c]``, set meaning
 negative.
+
+An IQ2_XS superblock is 74 bytes for 256 weights: an fp16 ``d``, 32
+little-endian uint16 ``qs``, one per 8-element chunk, and IQ2_S's eight bytes
+of 4-bit scales. Element ``e`` of chunk ``c = e/8`` decodes as
+``db * grid[qs[c] & 511][e%8] * sign`` with IQ2_S's ``db``; ``sign`` is bit
+``e%8`` of ``ksigns[qs[c] >> 9]``.
+
+An IQ2_XXS superblock is 66 bytes for 256 weights: an fp16 ``d`` and two
+little-endian uint32 words per 32-element group ``g``. The first holds four
+grid-index bytes, one per 8-element chunk; the second holds four 7-bit sign
+indices and, in its top four bits, the scale. Element ``e`` decodes as
+``db * grid[byte (e%32)/8 of word 0][e%8] * sign`` with
+``db = d * (0.5 + (aux >> 28)) * 0.25``, ``aux`` being word 1; ``sign`` is bit
+``e%8`` of ``ksigns[(aux >> (7*((e%32)/8))) & 0x7F]``.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import mlx.core as mx
 import numpy as np
 from gguf import GGML_QUANT_SIZES, GGMLQuantizationType
-from gguf.quants import IQ2_S, IQ2_XXS, IQ3_XXS
+from gguf.quants import IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS
+
+import vllm_metal.envs as envs
+from vllm_metal.metal import _read_v2_metal_source
 
 # qtypes executed from raw GGUF block bytes by the kernels below (#761).
 _RAW_KERNEL_BITS: dict[GGMLQuantizationType, int] = {
@@ -67,6 +85,8 @@ _RAW_KERNEL_BITS: dict[GGMLQuantizationType, int] = {
     GGMLQuantizationType.Q6_K: 6,
     GGMLQuantizationType.IQ3_XXS: 3,
     GGMLQuantizationType.IQ2_S: 2,
+    GGMLQuantizationType.IQ2_XS: 2,
+    GGMLQuantizationType.IQ2_XXS: 2,
 }
 RAW_KERNEL_GGUF_TYPES = frozenset(_RAW_KERNEL_BITS)
 
@@ -76,27 +96,41 @@ def _metal_uint8_table(name: str, values: np.ndarray) -> str:
     return f"constant uint8_t {name}[{values.size}] = {{{body}}};\n"
 
 
-# IQ3_XXS lookup tables, taken from gguf-py so they match the oracle: 256 grid
-# rows of four magnitudes, and 128 sign bytes (bit i set = element i negative).
-IQ3_XXS.init_grid()
-_IQ3XXS_HEADER = _metal_uint8_table(
-    "kIq3xxsGrid", np.asarray(IQ3_XXS.grid, dtype=np.uint8).reshape(-1)
-) + _metal_uint8_table("kIqSigns", np.frombuffer(IQ2_XXS.ksigns, dtype=np.uint8))
-# IQ2_S grid, also from gguf-py: 1024 rows of eight magnitudes, each row
-# packed little-endian into two uint32 words so a chunk takes two loads.
-IQ2_S.init_grid()
-_IQ2S_GRID_WORDS = np.asarray(IQ2_S.grid, dtype=np.uint8).reshape(-1).view("<u4")
-_IQ2S_HEADER = (
-    f"constant uint kIq2sGrid[{_IQ2S_GRID_WORDS.size}] = "
-    f"{{{', '.join(str(int(v)) for v in _IQ2S_GRID_WORDS)}}};\n"
+def _metal_grid_words(name: str, grid: np.ndarray) -> str:
+    # One row of eight magnitudes packed little-endian into two uint32 words,
+    # so an 8-element chunk takes two loads.
+    words = np.asarray(grid, dtype=np.uint8).reshape(-1).view("<u4")
+    body = ", ".join(str(int(v)) for v in words)
+    return f"constant uint {name}[{words.size}] = {{{body}}};\n"
+
+
+# Lookup tables, taken from gguf-py so they match the oracle. The 128 sign
+# bytes (bit i set = element i negative) serve IQ3_XXS, IQ2_XS and IQ2_XXS.
+_IQ_SIGNS = _metal_uint8_table(
+    "kIqSigns", np.frombuffer(IQ2_XXS.ksigns, dtype=np.uint8)
 )
+# IQ3_XXS: 256 grid rows of four magnitudes.
+IQ3_XXS.init_grid()
+_IQ3XXS_HEADER = (
+    _metal_uint8_table(
+        "kIq3xxsGrid", np.asarray(IQ3_XXS.grid, dtype=np.uint8).reshape(-1)
+    )
+    + _IQ_SIGNS
+)
+# IQ2_S, IQ2_XS and IQ2_XXS: 1024, 512 and 256 rows of eight magnitudes.
+IQ2_S.init_grid()
+IQ2_XS.init_grid()
+IQ2_XXS.init_grid()
 _KERNEL_HEADERS: dict[GGMLQuantizationType, str] = {
     GGMLQuantizationType.IQ3_XXS: _IQ3XXS_HEADER,
-    GGMLQuantizationType.IQ2_S: _IQ2S_HEADER,
+    GGMLQuantizationType.IQ2_S: _metal_grid_words("kIq2sGrid", IQ2_S.grid),
+    GGMLQuantizationType.IQ2_XS: _metal_grid_words("kIq2xsGrid", IQ2_XS.grid)
+    + _IQ_SIGNS,
+    GGMLQuantizationType.IQ2_XXS: _metal_grid_words("kIq2xxsGrid", IQ2_XXS.grid)
+    + _IQ_SIGNS,
 }
 
-# Above this flattened batch the per-row qmv kernel loses to a transient
-# dequantize + dense GEMM (measured; numbers in the PR).
+# SIMD QMV slows sharply above this batch size versus dequantize + GEMM.
 _QMV_MAX_BATCH = 8
 
 _Q2K_DEQUANT_SOURCE = """
@@ -182,6 +216,42 @@ _IQ2S_DEQUANT_SOURCE = """
     uint word = kIq2sGrid[idx * 2 + (e % 8) / 4];
     float v = db * float((word >> (8 * (e % 4))) & 0xFF);
     out[elem] = static_cast<T>(((b[34 + c] >> (e % 8)) & 1) ? -v : v);
+"""
+
+_IQ2XS_DEQUANT_SOURCE = """
+    uint elem = thread_position_in_grid.x;
+    if (elem >= n[0]) return;
+    uint block = elem / 256;
+    uint e = elem % 256;
+    device const uint8_t* b = blocks + (size_t)block * 74;
+    float d = float(as_type<half>(((device const uint16_t*)b)[0]));
+    uint q = ((device const uint16_t*)(b + 2))[e / 8];
+    uint sc = (b[66 + e / 32] >> (4 * ((e / 16) % 2))) & 0x0F;
+    float db = d * (0.5f + float(sc)) * 0.25f;
+    uint word = kIq2xsGrid[(q & 511) * 2 + (e % 8) / 4];
+    float v = db * float((word >> (8 * (e % 4))) & 0xFF);
+    uint signs = kIqSigns[q >> 9];
+    out[elem] = static_cast<T>(((signs >> (e % 8)) & 1) ? -v : v);
+"""
+
+_IQ2XXS_DEQUANT_SOURCE = """
+    uint elem = thread_position_in_grid.x;
+    if (elem >= n[0]) return;
+    uint block = elem / 256;
+    uint e = elem % 256;
+    device const uint8_t* b = blocks + (size_t)block * 66;
+    float d = float(as_type<half>(((device const uint16_t*)b)[0]));
+    // 66-byte blocks leave the group's words unaligned for a uint32 load,
+    // so assemble the sign/scale word from bytes.
+    device const uint8_t* q = b + 2 + 8 * (e / 32);
+    uint aux = uint(q[4]) | (uint(q[5]) << 8) | (uint(q[6]) << 16)
+        | (uint(q[7]) << 24);
+    float db = d * (0.5f + float(aux >> 28)) * 0.25f;
+    uint k = (e % 32) / 8;
+    uint word = kIq2xxsGrid[uint(q[k]) * 2 + (e % 8) / 4];
+    float v = db * float((word >> (8 * (e % 4))) & 0xFF);
+    uint signs = kIqSigns[(aux >> (7 * k)) & 0x7F];
+    out[elem] = static_cast<T>(((signs >> (e % 8)) & 1) ? -v : v);
 """
 
 # Shared QMV skeleton: one 256-thread threadgroup per row. Thread t strides
@@ -372,6 +442,72 @@ _IQ2S_QMV_BODY = """
         }
 """
 
+_IQ2XS_QMV_BODY = """
+        device const uint8_t* b =
+            blocks + ((size_t)row * blocks_per_row + blk) * 74;
+        float d = float(as_type<half>(((device const uint16_t*)b)[0]));
+        uint sc = (b[66 + grp / 2] >> (4 * (grp % 2))) & 0x0F;
+        float db = d * (0.5f + float(sc)) * 0.25f;
+        // The group's two 8-element chunks are 2*grp and 2*grp+1.
+        device const uint16_t* qs = (device const uint16_t*)(b + 2) + 2 * grp;
+        float w[16];
+        #pragma unroll
+        for (uint h = 0; h < 2; ++h) {
+            uint q = qs[h];
+            uint s = kIqSigns[q >> 9];
+            uint lo = kIq2xsGrid[(q & 511) * 2];
+            uint hi = kIq2xsGrid[(q & 511) * 2 + 1];
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                float mag = float(((i < 4 ? lo : hi) >> (8 * (i % 4))) & 0xFF);
+                w[h * 8 + i] = ((s >> i) & 1) ? -mag : mag;
+            }
+        }
+        uint x_offset = blk * 256 + grp * 16;
+        for (uint batch = 0; batch < NB; ++batch) {
+            device const float* xg =
+                x + (size_t)batch * blocks_per_row * 256 + x_offset;
+            float part = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) part += xg[i] * w[i];
+            acc[batch] += db * part;
+        }
+"""
+
+_IQ2XXS_QMV_BODY = """
+        device const uint8_t* b =
+            blocks + ((size_t)row * blocks_per_row + blk) * 66;
+        float d = float(as_type<half>(((device const uint16_t*)b)[0]));
+        device const uint8_t* q = b + 2 + 8 * (grp / 2);
+        uint aux = uint(q[4]) | (uint(q[5]) << 8) | (uint(q[6]) << 16)
+            | (uint(q[7]) << 24);
+        float db = d * (0.5f + float(aux >> 28)) * 0.25f;
+        // This 16-element half of the 32-element group is chunks
+        // 2*(grp%2) and 2*(grp%2)+1.
+        float w[16];
+        #pragma unroll
+        for (uint h = 0; h < 2; ++h) {
+            uint k = 2 * (grp % 2) + h;
+            uint s = kIqSigns[(aux >> (7 * k)) & 0x7F];
+            uint lo = kIq2xxsGrid[uint(q[k]) * 2];
+            uint hi = kIq2xxsGrid[uint(q[k]) * 2 + 1];
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                float mag = float(((i < 4 ? lo : hi) >> (8 * (i % 4))) & 0xFF);
+                w[h * 8 + i] = ((s >> i) & 1) ? -mag : mag;
+            }
+        }
+        uint x_offset = blk * 256 + grp * 16;
+        for (uint batch = 0; batch < NB; ++batch) {
+            device const float* xg =
+                x + (size_t)batch * blocks_per_row * 256 + x_offset;
+            float part = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) part += xg[i] * w[i];
+            acc[batch] += db * part;
+        }
+"""
+
 # mlx types metal_kernel's return as a plain object; the callable contract
 # lives in its docs, so the constants carry Any.
 _DEQUANT_SOURCES: dict[GGMLQuantizationType, str] = {
@@ -380,6 +516,8 @@ _DEQUANT_SOURCES: dict[GGMLQuantizationType, str] = {
     GGMLQuantizationType.Q6_K: _Q6K_DEQUANT_SOURCE,
     GGMLQuantizationType.IQ3_XXS: _IQ3XXS_DEQUANT_SOURCE,
     GGMLQuantizationType.IQ2_S: _IQ2S_DEQUANT_SOURCE,
+    GGMLQuantizationType.IQ2_XS: _IQ2XS_DEQUANT_SOURCE,
+    GGMLQuantizationType.IQ2_XXS: _IQ2XXS_DEQUANT_SOURCE,
 }
 _QMV_BODIES: dict[GGMLQuantizationType, str] = {
     GGMLQuantizationType.Q2_K: _Q2K_QMV_BODY,
@@ -387,6 +525,8 @@ _QMV_BODIES: dict[GGMLQuantizationType, str] = {
     GGMLQuantizationType.Q6_K: _Q6K_QMV_BODY,
     GGMLQuantizationType.IQ3_XXS: _IQ3XXS_QMV_BODY,
     GGMLQuantizationType.IQ2_S: _IQ2S_QMV_BODY,
+    GGMLQuantizationType.IQ2_XS: _IQ2XS_QMV_BODY,
+    GGMLQuantizationType.IQ2_XXS: _IQ2XXS_QMV_BODY,
 }
 
 # Kernel names stay unique per qtype so Metal caches them separately.
@@ -457,9 +597,47 @@ _GATHER_QMV_KERNELS: dict[GGMLQuantizationType, Any] = {
     for qtype, body in _QMV_BODIES.items()
 }
 
-# Threshold for when it's likely faster to make a transient dequantized copy
-# of the expert tensor in memory first (measured; results in PR)
-_GATHER_QMV_MAX_ASSIGNMENTS_PER_EXPERT = 2
+# The SIMD gather kernel handles more assignments before dequantization wins.
+_GATHER_QMV_MAX_ASSIGNMENTS_PER_EXPERT = 8
+_GATHER_QMV_LEGACY_MAX_ASSIGNMENTS_PER_EXPERT = 2
+
+_SIMD_LANES = 32
+_SIMDGROUPS_PER_TG = 2
+_SIMD_DEQUANT_THREADGROUP = 256
+_SIMD_QMV_SMALL_BATCH_MAX = 4  # 4-row acc fits in registers up to B=4
+_SIMD_QMV_ROWS_SMALL_BATCH = 4  # reuse x loads across 4 rows (B<=4, gather)
+_SIMD_QMV_ROWS_LARGE_BATCH = 2  # halve rows for B=5..8 to bound acc registers
+_FAST_QMV_QTYPES: frozenset[GGMLQuantizationType] = frozenset(
+    (
+        GGMLQuantizationType.Q2_K,
+        GGMLQuantizationType.Q3_K,
+        GGMLQuantizationType.Q6_K,
+    )
+)
+
+
+@lru_cache(maxsize=1)
+def _fast_kernels() -> tuple[Any, Any, Any]:
+    raw = _read_v2_metal_source("gguf_raw_block.metal")
+    dequant = mx.fast.metal_kernel(
+        name="gguf_raw_simd_dequant",
+        input_names=["blocks"],
+        output_names=["out"],
+        source=f"#define GGUF_KERNEL_MODE 0\n{raw}\n#undef GGUF_KERNEL_MODE\n",
+    )
+    qmv = mx.fast.metal_kernel(
+        name="gguf_raw_simd_qmv",
+        input_names=["blocks", "x"],
+        output_names=["y"],
+        source=f"#define GGUF_KERNEL_MODE 1\n{raw}\n#undef GGUF_KERNEL_MODE\n",
+    )
+    gather_qmv = mx.fast.metal_kernel(
+        name="gguf_raw_simd_gather_qmv",
+        input_names=["blocks", "x", "idx"],
+        output_names=["y"],
+        source=f"#define GGUF_KERNEL_MODE 2\n{raw}\n#undef GGUF_KERNEL_MODE\n",
+    )
+    return dequant, qmv, gather_qmv
 
 
 @dataclass(frozen=True, eq=False)
@@ -481,12 +659,18 @@ class GGUFRawBlockTensor:
 
     qweight: mx.array
     qweight_type: GGMLQuantizationType
+    _use_fast_qmv: bool = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self, "qweight_type", self._normalize_qtype(self.qweight_type)
         )
         self._validate_contract()
+        object.__setattr__(
+            self,
+            "_use_fast_qmv",
+            envs.VLLM_METAL_GGUF_FAST_QMV and self.qweight_type in _FAST_QMV_QTYPES,
+        )
 
     @staticmethod
     def _normalize_qtype(value: GGMLQuantizationType | int) -> GGMLQuantizationType:
@@ -606,7 +790,7 @@ class GGUFRawBlockTensor:
         if rows == 0:
             return mx.zeros((*lead, self.out_features), dtype=x.dtype)
         if rows <= _QMV_MAX_BATCH:
-            out = self._qmv(flat.astype(mx.float32))
+            out = self._qmv(flat)
         else:
             # Dequantizing straight into x's dtype keeps the GEMM there; a
             # float16 copy would promote bfloat16 activations to float32.
@@ -655,8 +839,32 @@ class GGUFRawBlockTensor:
         """Materialize the packed bytes backing this quantized tensor."""
         mx.eval(self.qweight)
 
-    def _qmv(self, x_f32: mx.array) -> mx.array:
-        batch = x_f32.shape[0]
+    def _qmv(self, x: mx.array) -> mx.array:
+        batch = x.shape[0]
+        if self._use_fast_qmv:
+            _, qmv_kernel, _ = _fast_kernels()
+            nr = (
+                _SIMD_QMV_ROWS_SMALL_BATCH
+                if batch <= _SIMD_QMV_SMALL_BATCH_MAX
+                else _SIMD_QMV_ROWS_LARGE_BATCH
+            )
+            row_groups = (self.out_features + nr - 1) // nr
+            tg_y = min(_SIMDGROUPS_PER_TG, row_groups)
+            (y,) = qmv_kernel(
+                inputs=[self.qweight, x],
+                template=[
+                    ("T", x.dtype),
+                    ("QTYPE", int(self.qweight_type)),
+                    ("NB", batch),
+                    ("NR", nr),
+                ],
+                output_shapes=[(batch, self.out_features)],
+                output_dtypes=[x.dtype],
+                grid=(_SIMD_LANES, row_groups, 1),
+                threadgroup=(_SIMD_LANES, tg_y, 1),
+            )
+            return y
+        x_f32 = x if x.dtype == mx.float32 else x.astype(mx.float32)
         dims = mx.array([self.in_features // 256, self.out_features], dtype=mx.uint32)
         (y,) = _QMV_KERNELS[self.qweight_type](
             inputs=[self.qweight, x_f32, dims],
@@ -674,6 +882,19 @@ class GGUFRawBlockTensor:
         """Dequantize packed byte rows into an ``(rows, in)`` array."""
         n_rows = packed_rows.shape[0]
         n_elements = n_rows * self.in_features
+        if self._use_fast_qmv:
+            dequant_kernel, _, _ = _fast_kernels()
+            total_chunks = n_elements // 8
+            tg_x = min(_SIMD_DEQUANT_THREADGROUP, max(1, total_chunks))
+            (out,) = dequant_kernel(
+                inputs=[packed_rows],
+                template=[("T", output_dtype), ("QTYPE", int(self.qweight_type))],
+                output_shapes=[(n_rows, self.in_features)],
+                output_dtypes=[output_dtype],
+                grid=(total_chunks, 1, 1),
+                threadgroup=(tg_x, 1, 1),
+            )
+            return out
         n = mx.array([n_elements], dtype=mx.uint32)
         (out,) = _DEQUANT_KERNELS[self.qweight_type](
             inputs=[packed_rows, n],
@@ -716,10 +937,31 @@ class GGUFRawBlockTensor:
             )
         assignment_shape = mx.broadcast_shapes(tuple(batch_dims), indices.shape)
         idx = mx.broadcast_to(indices, assignment_shape).flatten()
-        max_assignments = _GATHER_QMV_MAX_ASSIGNMENTS_PER_EXPERT * num_experts
+        use_fast_qmv = self._use_fast_qmv
+        assignments_per_expert = (
+            _GATHER_QMV_MAX_ASSIGNMENTS_PER_EXPERT
+            if use_fast_qmv
+            else _GATHER_QMV_LEGACY_MAX_ASSIGNMENTS_PER_EXPERT
+        )
+        max_assignments = assignments_per_expert * num_experts
         if m == 1 and 0 < idx.size <= max_assignments:
             # This arm runs when it's likely more efficient to dequantize each
             # row as it's needed within a custom kernel
+            if use_fast_qmv:
+                batch_tuple = tuple(batch_dims)
+                can_share_x = batch_tuple == assignment_shape or (
+                    len(batch_tuple) == len(assignment_shape)
+                    and batch_tuple[:-1] == assignment_shape[:-1]
+                    and batch_tuple[-1] == 1
+                )
+                if can_share_x:
+                    x_2d = x.reshape(-1, self.in_features)
+                else:
+                    x_2d = mx.broadcast_to(
+                        x, (*assignment_shape, 1, self.in_features)
+                    ).reshape(-1, self.in_features)
+                out = self._gather_qmv_fast(x_2d, idx, rows_per_expert, num_experts)
+                return out.reshape(*assignment_shape, 1, rows_per_expert)
             xs = mx.broadcast_to(x, (*assignment_shape, 1, self.in_features))
             out = self._gather_qmv(
                 xs.reshape(-1, self.in_features).astype(mx.float32),
@@ -742,6 +984,35 @@ class GGUFRawBlockTensor:
             # memory longer than necessary
             mx.eval(out)
             return out
+
+    def _gather_qmv_fast(
+        self,
+        x_2d: mx.array,
+        idx: mx.array,
+        rows_per_expert: int,
+        num_experts: int,
+    ) -> mx.array:
+        _, _, gather_kernel = _fast_kernels()
+        assignments = idx.shape[0]
+        nr = _SIMD_QMV_ROWS_SMALL_BATCH
+        row_groups = (rows_per_expert + nr - 1) // nr
+        tg_y = min(_SIMDGROUPS_PER_TG, row_groups)
+        (y,) = gather_kernel(
+            inputs=[self.qweight, x_2d, idx],
+            template=[
+                ("T", x_2d.dtype),
+                ("IdxT", idx.dtype),
+                ("QTYPE", int(self.qweight_type)),
+                ("NB", 1),
+                ("NR", nr),
+                ("NUM_EXPERTS", num_experts),
+            ],
+            output_shapes=[(assignments, rows_per_expert)],
+            output_dtypes=[x_2d.dtype],
+            grid=(_SIMD_LANES, row_groups, assignments),
+            threadgroup=(_SIMD_LANES, tg_y, 1),
+        )
+        return y
 
     def _gather_qmv(
         self, xs_f32: mx.array, idx: mx.array, rows_per_expert: int

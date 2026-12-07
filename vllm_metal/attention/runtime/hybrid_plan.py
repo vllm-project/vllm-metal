@@ -76,10 +76,6 @@ class HybridLayerPlan:
     def num_state(self) -> int:
         return len(self.state_indices)
 
-    def layer_role(self, layer_idx: int) -> LayerRole:
-        """Return the role owning ``layer_idx``; consumers dispatch on it."""
-        return self.layer_roles[layer_idx]
-
     def is_state_layer(self, layer_idx: int) -> bool:
         """Return whether ``layer_idx`` is owned by the state runtime."""
         return self.layer_roles[layer_idx] == STATE_LAYER

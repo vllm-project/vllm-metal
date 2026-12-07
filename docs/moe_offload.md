@@ -6,9 +6,9 @@ checkpoint on disk and each MoE layer reads the experts its tokens route to,
 through a cache in unified memory. This serves MoE models that do not fit in
 memory when fully loaded.
 
-The compute path is unchanged. The experts a step touches are stacked and the
-layer runs mlx-lm's own `SwitchGLU` forward on them, so outputs are identical
-to the fully resident model.
+Each step stacks the selected expert weights and remaps the router's indices
+to their positions in the stack. The layer uses mlx-lm's `SwitchGLU` or
+`SwitchMLP` with the checkpoint's projection weights and quantization settings.
 
 ## Quick Start
 
@@ -23,10 +23,11 @@ vllm serve mlx-community/Qwen1.5-MoE-A2.7B-Chat-4bit \
 |-----|-------------|
 | `moe_expert_offload.cache_gb` | Memory for cached experts, in GiB. Required to enable offloading. |
 
-The KV cache budget reserves `cache_gb` plus one layer of experts before
-sizing, since a long prefill stacks nearly every expert of a layer at once. The
-resident model, the expert cache and the KV cache then fit
-`--gpu-memory-utilization` together.
+The cache retains at most `cache_gb` GiB of expert weights between calls. A long
+prefill can touch every expert in a layer. Those weights must stay available
+until MLX stacks them, even when they exceed the cache size. KV sizing
+therefore reserves the larger of the cache and the largest expert layer, plus
+one copy of that layer for the stacked projections.
 
 ## Choosing the cache size
 
@@ -41,12 +42,15 @@ waits for its routing before it reads experts, and misses read from the SSD.
 
 ## Supported checkpoints
 
-- mlx-lm text models whose experts are mlx-lm `SwitchGLU` layers, in two
+- mlx-lm text models whose experts are mlx-lm `SwitchGLU` or `SwitchMLP` layers, in two
   safetensors layouts: experts stacked under `<block>.switch_mlp` (mlx-community
   conversions such as Qwen3-30B-A3B) and one tensor per expert under
   `<block>.experts.<j>` (OLMoE and Qwen1.5-MoE conversions).
+- [GGUF](gguf.md) MoE checkpoints (Qwen3 MoE), with quantized or F16/BF16/F32
+  experts. Each expert is read from the `.gguf` file, and outputs match the
+  resident model up to kernel rounding.
 - Shared experts, attention and embeddings stay resident.
 
-Not supported: the MPS backend, GGUF, AWQ and multimodal checkpoints,
+Not supported: the MPS backend, AWQ and multimodal checkpoints,
 pipeline parallelism, LoRA, speculative decoding, and checkpoints that name
 expert projections differently (Mixtral's `w1`/`w2`/`w3`).

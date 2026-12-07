@@ -246,7 +246,7 @@ class TestModelLifecycle:
     def test_generation_loads_only_weights_at_requested_revision(
         self, monkeypatch: pytest.MonkeyPatch, revision: str | None, backend: str
     ) -> None:
-        model = object()
+        model = SimpleNamespace(parameters=Mock(return_value={}))
         loader = Mock(return_value=model)
         weights_loader = Mock(return_value=(model, {}))
         download = Mock(return_value=Path("cached-model"))
@@ -280,8 +280,12 @@ class TestModelLifecycle:
             runner.vllm_config.additional_config = {
                 "moe_expert_offload": {"cache_gb": 4096 / 2**30}
             }
+            find_stacks = Mock(return_value={})
             install_experts = Mock(return_value=object())
-            monkeypatch.setattr(model_lifecycle.ExpertStore, "install", install_experts)
+            evaluate = Mock()
+            monkeypatch.setattr(model_lifecycle, "find_expert_stacks", find_stacks)
+            monkeypatch.setattr(model_lifecycle, "offload_experts", install_experts)
+            monkeypatch.setattr(model_lifecycle, "mx", SimpleNamespace(eval=evaluate))
         assert (
             lifecycle._load_generation_model(
                 request.model_name,
@@ -306,24 +310,33 @@ class TestModelLifecycle:
                 Path("cached-model"), lazy=backend == "offload"
             )
         if backend == "offload":
+            find_stacks.assert_called_once_with(model, Path("cached-model"))
             install_experts.assert_called_once_with(
-                model, "cached-model", revision, 4096
+                model, find_stacks.return_value, 4096
             )
             assert runner._expert_store is install_experts.return_value
+            evaluate.assert_called_once_with(model.parameters.return_value)
         if backend not in {"vlm", "lfm3"}:
             detect_awq.assert_called_once_with(
                 "resolved/model", revision=revision, **hub
             )
 
+    @pytest.mark.parametrize(
+        "shard", ["layers-0.safetensors", "model-part.safetensors"]
+    )
     def test_private_mlx_lm_compatible_model_path_adapts_indexed_custom_shards(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shard: str
     ) -> None:
         model_dir = tmp_path / "model"
         model_dir.mkdir()
         for name in ("config.json", "tokenizer.json", "tokenizer_config.json"):
             (model_dir / name).write_text("{}", encoding="utf-8")
 
-        for name in ("layers-0.safetensors", "outside.safetensors", "mtp.safetensors"):
+        for name in (
+            shard,
+            "outside.safetensors",
+            "mtp.safetensors",
+        ):
             (model_dir / name).write_text("", encoding="utf-8")
 
         (model_dir / "model.safetensors.index.json").write_text(
@@ -331,7 +344,7 @@ class TestModelLifecycle:
                 {
                     "weight_map": {
                         "a": "outside.safetensors",
-                        "b": "layers-0.safetensors",
+                        "b": shard,
                         "c": "mtp.safetensors",
                     }
                 }
@@ -339,15 +352,17 @@ class TestModelLifecycle:
             encoding="utf-8",
         )
 
-        with model_lifecycle._mlx_lm_compatible_model_path(str(model_dir)) as compat:
+        monkeypatch.chdir(tmp_path)
+        with model_lifecycle._mlx_lm_compatible_model_path("model") as compat:
             compat_path = Path(compat)
 
             assert compat_path != model_dir
-            assert (compat_path / "config.json").is_symlink()
+            assert (compat_path / "config.json").read_text() == "{}"
             assert (compat_path / "tokenizer.json").is_symlink()
             compat_shards = sorted(
                 p.name for p in compat_path.glob("model*.safetensors")
             )
+            assert all((compat_path / name).is_file() for name in compat_shards)
             assert compat_shards == [
                 "model-00001-of-00003.safetensors",
                 "model-00002-of-00003.safetensors",
@@ -1152,7 +1167,9 @@ class TestModelLifecycle:
                 *,
                 config_dir: str,
                 target_dtype: object,
+                expert_cache_bytes: int,
             ) -> None:
+                self.expert_store = None
                 loader_calls.append(
                     {
                         "gguf_path": gguf_path,

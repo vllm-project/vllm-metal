@@ -25,7 +25,7 @@ from vllm_metal.metal import get_ops
 
 def make_storage(num_blocks=4, *, with_state=True):
     attention = FullAttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
     )
     state = MambaSpec(
         block_size=16,
@@ -69,7 +69,7 @@ def test_strided_state_writes_share_upstream_backing():
     assert torch.all(page[:16].view(torch.float16) == 7)
     assert torch.all(page[16:528].view(torch.float32) == 9)
     assert not storage.tensors["s0"].any()
-    assert storage.nbytes == 16384
+    assert storage.nbytes == 32768
 
 
 @pytest.mark.parametrize("reader", ["storage", "cross_stream"])
@@ -163,10 +163,10 @@ def test_packed_kv_store_preserves_strides_and_shared_backing():
     storage = make_storage()
     cache = MetalPagedKVCache.from_upstream(storage, ["a0", "a1"])
     tensor = storage.tensors["a0"].transpose(1, 2)
-    key, value = tensor.split(32, dim=-1)
+    key, value = tensor.split(64, dim=-1)
     new_k, new_v = get_ops().reshape_and_cache(
-        mx.full((1, 1, 32), 3, dtype=mx.float16),
-        mx.full((1, 1, 32), 5, dtype=mx.float16),
+        mx.full((1, 1, 64), 3, dtype=mx.float16),
+        mx.full((1, 1, 64), 5, dtype=mx.float16),
         cache.key_caches[0],
         cache.value_caches[0],
         mx.array([35], dtype=mx.int64),

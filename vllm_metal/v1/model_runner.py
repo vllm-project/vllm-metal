@@ -73,7 +73,6 @@ from vllm_metal.distributed import (
     is_non_last_stage,
     pipeline_send,
 )
-from vllm_metal.metal import get_ops
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.multimodal import merge_multimodal_embeddings
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
@@ -1015,23 +1014,30 @@ class MetalModelRunner:
         """Hand the runtime's KV storage to the KV connector, and build its driver.
 
         Called by the worker after ``initialize_kv_cache`` when a KV connector
-        is configured. Only the SDPA and MLA runtimes' ``KVCacheStorage`` is
-        registered. Hybrid caches have no layout the connector can address.
+        is configured. Paged runtimes register the upstream ``KVCacheStorage``
+        that contains their attention and recurrent pages.
         """
         from vllm_metal.attention.runtime.mla import MLAPagedAttentionRuntime
         from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 
         runtime = self._paged_attention_runtime
         storage = None
-        if isinstance(runtime, (SDPAPagedAttentionRuntime, MLAPagedAttentionRuntime)):
+        if isinstance(
+            runtime,
+            (
+                SDPAPagedAttentionRuntime,
+                MLAPagedAttentionRuntime,
+                HybridPagedAttentionRuntime,
+            ),
+        ):
             try:
                 storage = runtime.storage
             except RuntimeError:
                 storage = None
         if storage is None:
             raise NotImplementedError(
-                "KV offloading on Metal requires the SDPA or MLA paged attention "
-                "runtime with storage bound from the KV cache config; "
+                "KV offloading on Metal requires paged attention with storage "
+                "bound from the KV cache config; "
                 f"{type(runtime).__name__} provides none."
             )
         # MRv2's driver registers the caches it is given. The Metal connector
@@ -1440,13 +1446,9 @@ class MetalModelRunner:
             )
 
     def _log_image_block_path(self) -> None:
-        """Say at startup which path image blocks take, as the forward will.
-
-        Resolving it here also warns about a build without mm_prefix support
-        before the first image request.
-        """
+        """Validate and log the image-block path before the first request."""
         dtype = self.kv_cache_dtype
-        path = image_block_path(get_ops(), float32_cache=dtype == mx.float32)
+        path = image_block_path(float32_cache=dtype == mx.float32)
         logger.info(
             "Metal: image blocks attend through the %s "
             "(VLLM_METAL_MM_PREFIX_PATH=%s, %s KV cache)",
@@ -1865,7 +1867,7 @@ class MetalModelRunner:
                 self._native_sampling_enabled
                 and not states_missing
                 and SamplingBatch.params_allow_native_random(
-                    decode_params, decode_output_lengths, allow_seed=True
+                    decode_params, decode_output_lengths
                 )
             ),
         )
@@ -3349,7 +3351,6 @@ class MetalModelRunner:
                 self._next_native_sample_key if self._native_sampling_enabled else None
             ),
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
-            allow_seed=True,
         )
         # Submit now: the token buffer is scheduled right after this step's
         # forward and ahead of the next step's encode, so the deferred

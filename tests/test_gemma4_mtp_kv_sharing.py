@@ -77,7 +77,7 @@ def _target_cache(num_layers: int) -> MetalPagedKVCache:
     return make_kv_cache(
         num_layers=num_layers,
         num_kv_heads=1,
-        head_dim=4,
+        head_dim=64,
         num_blocks=1,
         block_size=_BLOCK_SIZE,
         dtype=mx.float16,
@@ -539,7 +539,7 @@ def test_cache_policy_installs_gemma4_mtp_kv_sharing() -> None:
     backend = make_sdpa_runtime(
         num_layers=3,
         num_kv_heads=1,
-        head_dim=4,
+        head_dim=64,
         num_blocks=1,
         block_size=_BLOCK_SIZE,
         dtype=mx.float16,

@@ -81,6 +81,41 @@ class PunicaWrapperMLX:
         lora_ranks: list[int] | None = None,
     ) -> mx.array:
         """Apply LoRA deltas once per active adapter slot."""
+        return self._add_lora(
+            y, x, lora_a_stacked, lora_b_stacked, scale, lora_ranks, embedding=False
+        )
+
+    def add_lora_embedding(
+        self,
+        y: mx.array,
+        token_ids: mx.array,
+        lora_a_stacked: mx.array,
+        lora_b_stacked: mx.array,
+        lora_ranks: list[int] | None = None,
+    ) -> mx.array:
+        """Apply embedding LoRA deltas, ``A.T[ids] @ B.T``, per adapter slot."""
+        return self._add_lora(
+            y,
+            token_ids,
+            lora_a_stacked,
+            lora_b_stacked,
+            1.0,
+            lora_ranks,
+            embedding=True,
+        )
+
+    def _add_lora(
+        self,
+        y: mx.array,
+        x: mx.array,
+        lora_a_stacked: mx.array,
+        lora_b_stacked: mx.array,
+        scale: float,
+        lora_ranks: list[int] | None,
+        *,
+        embedding: bool,
+    ) -> mx.array:
+        """Add each row's adapter delta; ``x`` holds token ids if ``embedding``."""
         if self._no_lora:
             return y
         if int(x.shape[0]) != self._num_tokens or int(y.shape[0]) != self._num_tokens:
@@ -107,7 +142,12 @@ class PunicaWrapperMLX:
                 lora_a = lora_a_stacked[slot, :rank]
                 lora_b = lora_b_stacked[slot, :, :rank]
                 x_run = x[start:end]
-                delta = mx.matmul(mx.matmul(x_run, lora_a.T), lora_b.T)
+                shrunk = (
+                    mx.take(lora_a, x_run, axis=1).T
+                    if embedding
+                    else mx.matmul(x_run, lora_a.T)
+                )
+                delta = mx.matmul(shrunk, lora_b.T)
                 if scale != 1.0:
                     delta = delta * scale
                 if delta.dtype != y.dtype:
@@ -126,7 +166,12 @@ class PunicaWrapperMLX:
             lora_a = lora_a_stacked[slot, :rank]
             lora_b = lora_b_stacked[slot, :, :rank]
             x_for_slot = mx.take(x, token_indices, axis=0)
-            delta = mx.matmul(mx.matmul(x_for_slot, lora_a.T), lora_b.T)
+            shrunk = (
+                mx.take(lora_a, x_for_slot, axis=1).T
+                if embedding
+                else mx.matmul(x_for_slot, lora_a.T)
+            )
+            delta = mx.matmul(shrunk, lora_b.T)
             if scale != 1.0:
                 delta = delta * scale
             if delta.dtype != y.dtype:

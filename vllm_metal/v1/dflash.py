@@ -41,7 +41,12 @@ import mlx.nn as nn
 from mlx_lm.models.qwen3 import MLP
 
 from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture, _Output
-from vllm_metal.v1.draft_checkpoint import COMMON_DRAFT_OPTIONS, load_draft_weights
+from vllm_metal.v1.draft_checkpoint import (
+    COMMON_DRAFT_OPTIONS,
+    default_rope_theta,
+    load_draft_weights,
+    speculators_layout,
+)
 
 
 @dataclass(frozen=True)
@@ -157,6 +162,38 @@ class DFlashConfig:
         ):
             raise ValueError("Only full-attention DFlash layers are supported")
         return config
+
+    @classmethod
+    def from_speculators(
+        cls, raw: Mapping[str, Any], target: Mapping[str, Any]
+    ) -> tuple[DFlashConfig, tuple[int | None, ...], bool]:
+        """Return the config, per-layer prefix windows, and within-block causality."""
+        merged, windows, causal_blocks = speculators_layout(
+            raw,
+            target,
+            algorithm="dflash",
+            architectures=("DFlashDraftModel",),
+            options={**COMMON_DRAFT_OPTIONS, "sample_from_anchor": False},
+            name="DFlash",
+        )
+        rope_theta = default_rope_theta(merged, "DFlash")
+        try:
+            values = {
+                f.name: merged[f.name]
+                for f in fields(cls)
+                if f.name not in {"target_layer_ids", "rope_theta"}
+            }
+            config = cls(
+                **values,
+                target_layer_ids=tuple(merged["target_layer_ids"]),
+                rope_theta=rope_theta,
+            )
+        except (KeyError, TypeError) as exc:
+            raise ValueError(
+                f"Incomplete DFlash checkpoint configuration: {exc}"
+            ) from exc
+        config.validate_target(target)
+        return config, windows, causal_blocks
 
     def validate_target(self, target: Mapping[str, Any]) -> None:
         """Check structural compatibility; the checkpoint still determines pairing."""
@@ -496,10 +533,23 @@ class DFlashModel(nn.Module):
 
 
 def load_dflash(path: str | Path, *, target_config: Mapping[str, Any]) -> DFlashModel:
-    """Validate the target before loading a local, single-file z-lab checkpoint."""
+    """Validate the target before loading a local, single-file z-lab or Speculators checkpoint."""
     path = Path(path)
-    config = DFlashConfig.from_dict(json.loads((path / "config.json").read_text()))
-    config.validate_target(target_config)
-    model = DFlashModel(config)
-    load_draft_weights(model, path, model_name="DFlash")
+    raw = json.loads((path / "config.json").read_text())
+    if raw.get("speculators_model_type") == "dflash":
+        config, windows, causal_blocks = DFlashConfig.from_speculators(
+            raw, target_config
+        )
+        model = DFlashModel(
+            config, context_windows=windows, causal_blocks=causal_blocks
+        )
+        # Speculators stores copies of the verifier's embedding and head but
+        # uses the verifier's own at runtime, as DFlash does here.
+        skip = frozenset({"embed_tokens.weight", "lm_head.weight"})
+    else:
+        config = DFlashConfig.from_dict(raw)
+        config.validate_target(target_config)
+        model = DFlashModel(config)
+        skip = frozenset()
+    load_draft_weights(model, path, model_name="DFlash", skip=skip)
     return model

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for MLX-native temperature/top-k/top-p sampling."""
 
+import math
+from unittest.mock import Mock
+
 import mlx.core as mx
 import pytest
 import torch
@@ -8,31 +11,30 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 from tests.stub_runner import make_stub_runner
+from vllm_metal.metal import get_ops
 from vllm_metal.v1.sampling_batch import SamplingBatch, native_sampling_key
 
 VOCAB_SIZE = 512
 BATCH_SIZE = 4
 
 
-def _masked_in_vocab_order(
+def _reference_filtered_logits(
     logits: mx.array,
+    temperatures: list[float],
     top_k: list[int],
     top_p: list[float],
-    min_p: list[float] | None = None,
-) -> mx.array:
-    """The native path's candidate mask, scattered back into vocab order.
-
-    Calls the production masking directly so these tests exercise what
-    sampling runs, and only rearranges its output for comparison with vLLM.
-    """
-    sorted_desc, sorted_idx = SamplingBatch._sorted_candidate_logits(
-        logits, top_k, top_p, min_p if min_p is not None else [0.0] * len(top_k)
-    )
-    return mx.put_along_axis(
-        mx.full(logits.shape, -mx.inf, dtype=logits.dtype),
-        sorted_idx,
-        sorted_desc,
-        axis=-1,
+    min_p: list[float],
+) -> torch.Tensor:
+    values = torch.tensor(logits.astype(mx.float32).tolist())
+    scales = torch.tensor([temperature or 1.0 for temperature in temperatures])
+    values /= scales[:, None]
+    probabilities = values.softmax(dim=-1)
+    threshold = torch.tensor(min_p)[:, None] * probabilities.amax(dim=-1, keepdim=True)
+    values.masked_fill_(probabilities < threshold, -float("inf"))
+    return apply_top_k_top_p(
+        values,
+        torch.tensor([k if k > 0 else values.shape[-1] for k in top_k]),
+        torch.tensor(top_p),
     )
 
 
@@ -76,6 +78,10 @@ class TestNativeRandomEligibility:
                 "mixed min_p",
                 [_random_params(min_p=0.1), _random_params(min_p=0.0)],
             ),
+            (
+                "seeded request",
+                [_random_params(seed=7), _random_params()],
+            ),
         ],
     )
     def test_per_row_masks_keep_mixed_batches_eligible(
@@ -89,7 +95,6 @@ class TestNativeRandomEligibility:
         ("label", "params_list"),
         [
             ("empty batch", []),
-            ("seeded request", [_random_params(seed=7)]),
             ("frequency penalty", [_random_params(frequency_penalty=0.5)]),
             ("presence penalty", [_random_params(presence_penalty=0.5)]),
             ("repetition penalty", [_random_params(repetition_penalty=1.2)]),
@@ -147,15 +152,13 @@ class TestTopKTopPMaskParity:
         )
         p_arg = None if top_p == 1.0 else torch.full((BATCH_SIZE,), top_p)
 
-        masked_mlx = _masked_in_vocab_order(
-            logits, [top_k] * BATCH_SIZE, [top_p] * BATCH_SIZE
-        )
-        mx.eval(masked_mlx)
-        masked_ref = apply_top_k_top_p(logits_torch.clone(), k_arg, p_arg)
+        expected = apply_top_k_top_p(logits_torch, k_arg, p_arg)
 
-        kept_mlx = [[v != float("-inf") for v in row] for row in masked_mlx.tolist()]
-        kept_ref = (masked_ref != float("-inf")).tolist()
-        assert kept_mlx == kept_ref
+        actual = SamplingBatch._filter_candidate_logits(
+            logits, [top_k] * BATCH_SIZE, [top_p] * BATCH_SIZE, [0.0] * BATCH_SIZE
+        )
+
+        assert actual.tolist() == expected.tolist()
 
     def test_top_p_boundary_ties_are_masked_positionally(self) -> None:
         """Boundary ties must not all survive (vLLM masks sorted positions).
@@ -166,9 +169,9 @@ class TestTopKTopPMaskParity:
         logits = mx.array([[2.0, 2.0, 2.0, 2.0]])
         logits_torch = torch.full((1, 4), 2.0)
 
-        masked = _masked_in_vocab_order(logits, [0], [0.25])
-        mx.eval(masked)
         masked_ref = apply_top_k_top_p(logits_torch, None, torch.full((1,), 0.25))
+
+        masked = SamplingBatch._filter_candidate_logits(logits, [0], [0.25], [0.0])
 
         kept_count = sum(v != float("-inf") for v in masked.tolist()[0])
         kept_count_ref = int((masked_ref != float("-inf")).sum().item())
@@ -180,67 +183,329 @@ class TestTopKTopPMaskParity:
         mx.eval(logits)
         top_k = [20, 0, 7, VOCAB_SIZE]
         top_p = [1.0, 0.9, 0.5, 0.75]
-        masked_mlx = _masked_in_vocab_order(logits, top_k, top_p)
-        mx.eval(masked_mlx)
-        logits_torch = torch.tensor(logits.tolist())
-        k_arg = torch.tensor([k if 0 < k < VOCAB_SIZE else VOCAB_SIZE for k in top_k])
-        masked_ref = apply_top_k_top_p(logits_torch.clone(), k_arg, torch.tensor(top_p))
+        expected = apply_top_k_top_p(
+            torch.tensor(logits.tolist()),
+            torch.tensor([20, VOCAB_SIZE, 7, VOCAB_SIZE]),
+            torch.tensor(top_p),
+        )
 
-        kept_mlx = [[v != float("-inf") for v in row] for row in masked_mlx.tolist()]
-        kept_ref = (masked_ref != float("-inf")).tolist()
-        assert kept_mlx == kept_ref
+        actual = SamplingBatch._filter_candidate_logits(logits, top_k, top_p, [0.0] * 4)
 
-    def test_mixed_top_k_rows_keep_ties_at_their_own_kth_value(self) -> None:
-        """Each row's ties at its own k-th largest survive, whatever the
-        other rows in the batch ask for."""
+        assert actual.tolist() == expected.tolist()
+
+    @pytest.mark.parametrize(
+        ("logits", "top_k", "expected"),
+        [
+            pytest.param(
+                [[3.0, 2.0, 2.0, 2.0, 1.0, 0.0]],
+                [2],
+                [[3.0, 2.0, 2.0, 2.0, -mx.inf, -mx.inf]],
+                id="single-row",
+            ),
+            pytest.param(
+                [[3.0, 2.0, 2.0, 2.0, 1.0, 0.0], [5.0, 4.0, 3.0, 2.0, 1.0, 0.0]],
+                [2, 4],
+                [
+                    [3.0, 2.0, 2.0, 2.0, -mx.inf, -mx.inf],
+                    [5.0, 4.0, 3.0, 2.0, -mx.inf, -mx.inf],
+                ],
+                id="mixed-top-k",
+            ),
+        ],
+    )
+    def test_top_k_keeps_all_ties_at_each_rows_kth_value(
+        self, logits, top_k, expected
+    ) -> None:
+        logits = mx.array(logits)
+
+        actual = SamplingBatch._filter_candidate_logits(
+            logits, top_k, [1.0] * len(top_k), [0.0] * len(top_k)
+        )
+
+        assert actual.tolist() == expected
+
+    @pytest.mark.parametrize("top_k", [0, 200], ids=["top-p", "top-k-and-p"])
+    def test_top_p_keeps_half_the_candidates_when_all_logits_tie(self, top_k) -> None:
+        logits = mx.full((1, 2000), 1.5)
+        expected = [[-mx.inf] * 1000 + [1.5] * 1000]
+
+        actual = SamplingBatch._filter_candidate_logits(logits, [top_k], [0.5], [0.0])
+
+        assert mx.sort(actual).tolist() == expected
+
+    def test_near_equal_logits_match_upstream_top_k_top_p(self) -> None:
+        logits = mx.concatenate(
+            [mx.linspace(5.0, 4.999, 1400), mx.linspace(-10.0, -20.0, 600)]
+        )[None, :]
+        expected = apply_top_k_top_p(
+            torch.tensor(logits.tolist()), torch.tensor([1200]), torch.tensor([0.5])
+        )
+
+        actual = SamplingBatch._filter_candidate_logits(logits, [1200], [0.5], [0.0])
+
+        assert actual.tolist() == expected.tolist()
+
+    @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+    def test_combined_filters_preserve_low_precision_candidate_values(
+        self, dtype
+    ) -> None:
+        logits = (
+            mx.random.normal((4, VOCAB_SIZE), key=mx.random.key(53)) * 2.5
+        ).astype(dtype)
+        temperatures = [0.0, 0.8, 1.2, 1.0]
+        top_k = [0, 25, 0, 12]
+        top_p = [1.0, 0.9, 0.85, 0.7]
+        min_p = [0.0, 0.05, 0.1, 0.02]
+        expected = _reference_filtered_logits(logits, temperatures, top_k, top_p, min_p)
+        cutoff = expected.masked_fill(expected.isneginf(), float("inf")).amin(
+            dim=-1, keepdim=True
+        )
+
+        masked = SamplingBatch._filter_candidate_logits(
+            logits, top_k, top_p, min_p, temperatures=temperatures
+        )
+        actual = torch.tensor(masked.tolist())
+
+        # Equal boundary logits may select different IDs across sort implementations.
+        torch.testing.assert_close(
+            actual.sort(dim=-1).values,
+            expected.sort(dim=-1).values,
+            rtol=1e-6,
+            atol=1e-6,
+        )
+        assert torch.equal(actual > cutoff, expected > cutoff)
+        assert mx.array_equal(masked[0], logits[0].astype(mx.float32)).item()
+
+    def test_qwen_sized_vocabulary_matches_upstream_candidate_mask(self) -> None:
+        logits = mx.random.normal((2, 151936), key=mx.random.key(31)) * 2.5
+        expected = _reference_filtered_logits(
+            logits, [1.0, 1.0], [50, 0], [0.95, 0.9], [0.0, 0.0]
+        )
+
+        actual = SamplingBatch._filter_candidate_logits(
+            logits, [50, 0], [0.95, 0.9], [0.0, 0.0]
+        )
+
+        assert actual.tolist() == expected.tolist()
+
+    @pytest.mark.parametrize(
+        ("logit_scale", "top_p"),
+        [(2.5, 0.9), (1e-4, 0.9), (1.0, 0.999999)],
+        ids=["wide", "nearly-tied", "near-one"],
+    )
+    def test_large_vocabulary_top_p_keeps_a_minimal_probability_prefix(
+        self, logit_scale, top_p
+    ) -> None:
+        logits = mx.random.normal((4, 151936), key=mx.random.key(123)) * logit_scale
+        values = torch.tensor(logits.tolist(), dtype=torch.float64)
+        probabilities = values.softmax(dim=-1)
+        tolerance = torch.finfo(torch.float32).eps
+
+        actual = SamplingBatch._filter_candidate_logits(
+            logits, [0] * 4, [top_p] * 4, [0.0] * 4
+        )
+        kept = torch.tensor(actual.tolist()).isfinite()
+        mass = (probabilities * kept).sum(dim=-1)
+        last_probability = probabilities.masked_fill(~kept, float("inf")).amin(dim=-1)
+
+        assert torch.all(mass >= top_p - tolerance)
+        assert torch.all(mass - last_probability <= top_p + tolerance)
+        assert torch.all(
+            values.masked_fill(kept, -float("inf")).amax(dim=-1)
+            <= values.masked_fill(~kept, float("inf")).amin(dim=-1)
+        )
+
+    @pytest.mark.parametrize("tail_logit", [-20.0, -26.0])
+    def test_top_p_keeps_required_mass_with_one_dominant_token_and_a_long_tail(
+        self, tail_logit
+    ) -> None:
+        vocab_size = 262144
+        top_p = 0.999999
+        logits = mx.concatenate(
+            [mx.array([0.0]), mx.full((vocab_size - 1,), tail_logit)]
+        )
+        tail_weight = math.exp(tail_logit)
+        total_weight = 1.0 + (vocab_size - 1) * tail_weight
+        tolerance = torch.finfo(torch.float32).eps
+
+        actual = SamplingBatch._filter_candidate_logits(
+            logits[None, :], [0], [top_p], [0.0]
+        )
+        kept = int(mx.sum(mx.isfinite(actual)).item())
+        kept_mass = (1.0 + (kept - 1) * tail_weight) / total_weight
+
+        assert actual[0, 0].item() == 0.0
+        assert kept_mass >= top_p - tolerance
+        assert kept_mass - tail_weight / total_weight <= top_p + tolerance
+
+    @pytest.mark.parametrize("tail_logit", [-14.0, -15.9])
+    @pytest.mark.parametrize("top_k", [511, 512, 513, 1024])
+    def test_top_k_top_p_keeps_a_minimal_prefix_with_one_dominant_token(
+        self, tail_logit, top_k
+    ) -> None:
         logits = mx.array(
-            [[3.0, 2.0, 2.0, 2.0, 1.0, 0.0], [5.0, 4.0, 3.0, 2.0, 1.0, 0.0]]
+            [[0.0] + [tail_logit] * (top_k - 1) + [-40.0] * (4096 - top_k)]
         )
-        sorted_desc, sorted_idx = SamplingBatch._sorted_candidate_logits(
-            logits, [2, 4], [1.0, 1.0], [0.0, 0.0]
+        probabilities = torch.tensor(logits.tolist(), dtype=torch.float64)
+        probabilities[:, top_k:] = -torch.inf
+        probabilities = probabilities.softmax(dim=-1)
+        top_p = float(torch.tensor(0.999999))
+        tolerance = torch.finfo(torch.float32).eps
+
+        actual = SamplingBatch._filter_candidate_logits(logits, [top_k], [top_p], [0.0])
+        kept = torch.tensor(actual.tolist()).isfinite()
+        kept_mass = probabilities[kept].sum()
+        last_probability = probabilities[kept].amin()
+
+        assert actual[0, 0].item() == 0.0
+        assert not kept[0, top_k:].any()
+        assert kept_mass >= top_p - tolerance
+        assert kept_mass - last_probability <= top_p + tolerance
+
+    def test_filter_reads_strided_logits_without_changing_the_source(self) -> None:
+        source = mx.random.normal((8, VOCAB_SIZE + 3), key=mx.random.key(71))
+        original = source.tolist()
+        logits = source[::2, 1:-2]
+        expected = _reference_filtered_logits(
+            logits, [1.0] * 4, [20, 0, 7, 1], [1.0, 0.9, 0.5, 1.0], [0.0] * 4
         )
-        mx.eval(sorted_desc, sorted_idx)
-        kept_rows = [
-            {
-                int(t)
-                for t, v in zip(idx_row, val_row, strict=True)
-                if v != float("-inf")
-            }
-            for idx_row, val_row in zip(
-                sorted_idx.tolist(), sorted_desc.tolist(), strict=True
-            )
+
+        actual = SamplingBatch._filter_candidate_logits(
+            logits, [20, 0, 7, 1], [1.0, 0.9, 0.5, 1.0], [0.0] * 4
+        )
+
+        assert actual.tolist() == expected.tolist()
+        assert source.tolist() == original
+
+    @pytest.mark.parametrize(
+        ("logits", "top_k", "top_p", "expected"),
+        [
+            pytest.param([-mx.inf] * 4, 2, 0.9, [-mx.inf] * 4, id="all-masked"),
+            pytest.param([math.nan] * 4, 2, 0.9, [math.nan] * 4, id="all-nan"),
+            pytest.param(
+                [-mx.inf, 1.0, -mx.inf, 2.0],
+                4,
+                1.0,
+                [-mx.inf, 1.0, -mx.inf, 2.0],
+                id="fewer-candidates-than-k",
+            ),
+            pytest.param(
+                [math.nan, 3.0, 1.0, 2.0],
+                2,
+                1.0,
+                [-mx.inf, 3.0, -mx.inf, 2.0],
+                id="mixed-nan-and-finite",
+            ),
+        ],
+    )
+    def test_filter_preserves_valid_candidates_in_non_finite_rows(
+        self, logits, top_k, top_p, expected
+    ) -> None:
+        logits = mx.array([logits])
+
+        actual = SamplingBatch._filter_candidate_logits(logits, [top_k], [top_p], [0.0])
+
+        torch.testing.assert_close(
+            torch.tensor(actual.tolist()),
+            torch.tensor([expected]),
+            rtol=0,
+            atol=0,
+            equal_nan=True,
+        )
+
+    @pytest.mark.parametrize("top_k", [1, 2, 4])
+    @pytest.mark.parametrize("top_p", [1.0, 0.9])
+    def test_positive_infinity_preserves_upstream_top_k_mask(
+        self, top_k, top_p
+    ) -> None:
+        logits = [[float("inf"), 3.0, 2.0, 1.0]]
+        expected = apply_top_k_top_p(
+            torch.tensor(logits), torch.tensor([top_k]), torch.tensor([top_p])
+        )
+
+        actual = SamplingBatch._filter_candidate_logits(
+            mx.array(logits), [top_k], [top_p], [0.0]
+        )
+
+        assert actual.tolist() == expected.tolist()
+
+    def test_log_space_min_p_matches_softmax_threshold_on_mixed_rows(self) -> None:
+        """Log-space min_p keeps the exact same candidates as probability thresholding."""
+        logits = mx.random.normal((4, VOCAB_SIZE), key=mx.random.key(31)) * 2.0
+        min_p = [0.0, 0.05, 0.5, 1.0]
+
+        masked = SamplingBatch._apply_min_p_mask(logits, min_p)
+        probs = mx.softmax(logits, axis=-1)
+        expected = mx.where(
+            probs
+            >= mx.array(min_p, dtype=mx.float32)[:, None]
+            * probs.max(axis=-1, keepdims=True),
+            logits,
+            -mx.inf,
+        )
+        mx.eval(masked, expected)
+
+        assert mx.array_equal(masked, expected).item()
+        assert mx.array_equal(masked[0], logits[0]).item()
+
+    @pytest.mark.parametrize(
+        ("logits", "min_p", "expected"),
+        [
+            pytest.param(
+                [0.0, -120.0, -200.0], 0.0, [0.0, -120.0, -200.0], id="disabled"
+            ),
+            pytest.param(
+                [0.0, -120.0, -200.0], 1e-50, [0.0, -120.0, -200.0], id="fp32-underflow"
+            ),
+            pytest.param([0.0, 0.0, -1.0], 1.0, [0.0, 0.0, -mx.inf], id="maximum-ties"),
+            pytest.param([-mx.inf, -mx.inf], 0.5, [-mx.inf, -mx.inf], id="all-masked"),
+        ],
+    )
+    def test_min_p_preserves_disabled_rows_and_boundary_candidates(
+        self, logits, min_p, expected
+    ) -> None:
+        actual = SamplingBatch._apply_min_p_mask(mx.array([logits]), [min_p])
+
+        assert actual.tolist() == [expected]
+
+    @pytest.mark.parametrize(
+        ("top_k", "top_p", "min_p"),
+        [(0, 1.0, 0.05), (20, 1.0, 0.0), (0, 0.9, 0.0), (20, 0.95, 0.05)],
+    )
+    def test_native_filtered_draws_match_reference_without_argsort(
+        self, monkeypatch, top_k, top_p, min_p
+    ) -> None:
+        logits = mx.random.normal((2, VOCAB_SIZE), key=mx.random.key(37)) * 2.0
+        params = [
+            _random_params(temperature=0.0),
+            _random_params(temperature=0.8, top_k=top_k, top_p=top_p, min_p=min_p),
         ]
-        assert kept_rows == [{0, 1, 2, 3}, {0, 1, 2, 3}]
-
-    def test_single_row_top_k_keeps_ties_at_the_kth_value(self) -> None:
-        """One row on its own must keep the same boundary ties vLLM keeps.
-
-        Top-k masks by value, so every logit equal to the k-th largest
-        survives: ``top_k=2`` over ``[3, 2, 2, 2, 1, 0]`` keeps four tokens.
-        A candidate set capped at the row's own ``top_k`` would keep two.
-        """
-        logits = mx.array([[3.0, 2.0, 2.0, 2.0, 1.0, 0.0]])
-        sorted_desc, sorted_idx = SamplingBatch._sorted_candidate_logits(
-            logits, [2], [1.0], [0.0]
+        key = mx.random.key(99)
+        reference = _reference_filtered_logits(
+            logits, [0.0, 0.8], [0, top_k], [1.0, top_p], [0.0, min_p]
         )
-        mx.eval(sorted_desc, sorted_idx)
-        kept = {
-            int(t)
-            for t, v in zip(
-                sorted_idx.tolist()[0], sorted_desc.tolist()[0], strict=True
-            )
-            if v != float("-inf")
-        }
-
-        masked_ref = apply_top_k_top_p(
-            torch.tensor([[3.0, 2.0, 2.0, 2.0, 1.0, 0.0]]),
-            torch.tensor([2]),
-            None,
+        expected = get_ops().gumbel_sample(
+            mx.array(reference.tolist()),
+            mx.repeat(key.view(mx.int64), 2),
+            mx.arange(2, dtype=mx.int64),
+            mx.array([0.0, 1.0]),
         )
-        kept_ref = {
-            i for i, v in enumerate(masked_ref.tolist()[0]) if v != float("-inf")
-        }
-        assert kept == kept_ref == {0, 1, 2, 3}
+
+        monkeypatch.setattr(
+            mx,
+            "argsort",
+            Mock(side_effect=AssertionError("Unexpected vocabulary sort")),
+        )
+
+        actual = SamplingBatch.native_sample_tokens(
+            logits,
+            params,
+            vocab_size=VOCAB_SIZE,
+            next_native_rng_key=lambda: key,
+            output_lengths=[0, 0],
+        )
+
+        assert actual.tolist() == expected.tolist()
 
 
 class TestMlxRandomTokens:
@@ -442,7 +707,6 @@ class TestSeededNativeSampling:
             vocab_size=VOCAB_SIZE,
             next_native_rng_key=lambda: key,
             output_lengths=output_lengths,
-            allow_seed=True,
         )
         mx.eval(tokens)
         return tokens.tolist()
@@ -469,15 +733,9 @@ class TestSeededNativeSampling:
                 vocab_size=VOCAB_SIZE,
                 next_native_rng_key=runner._next_native_sample_key,
                 output_lengths=[n] * len(params),
-                allow_seed=True,
             )
             mx.eval(tokens)
         assert runner._native_sampling_step == steps_per_call * steps
-
-    def test_seeded_rows_are_eligible_only_with_allow_seed(self) -> None:
-        params = [_random_params(seed=7), _random_params()]
-        assert not SamplingBatch.params_allow_native_random(params)
-        assert SamplingBatch.params_allow_native_random(params, allow_seed=True)
 
     def test_row_key_is_pure_and_position_dependent(self) -> None:
         a = native_sampling_key(7, 3)
@@ -549,21 +807,9 @@ class TestSeededNativeSampling:
             vocab_size=VOCAB_SIZE,
             next_native_rng_key=lambda: key,
             output_lengths=[0, 0, 0],
-            allow_seed=True,
         )
         mx.eval(base, mixed)
         assert [base.tolist()[i] for i in (0, 2)] == [mixed.tolist()[i] for i in (0, 2)]
-
-    def test_native_call_without_allow_seed_rejects_seeded_rows(self) -> None:
-        logits = mx.zeros((1, VOCAB_SIZE))
-        with pytest.raises(RuntimeError, match="gate desync"):
-            SamplingBatch.native_sample_tokens(
-                logits,
-                [_random_params(seed=1)],
-                vocab_size=VOCAB_SIZE,
-                next_native_rng_key=lambda: mx.random.key(0),
-                output_lengths=[0],
-            )
 
 
 def _sampling_golden_cases():
@@ -591,7 +837,6 @@ def _sampling_golden_cases():
 
 def test_mlx_sampler_matches_upstream_with_padding_and_reordering():
     """Padded MLX rows preserve upstream draws and original token-ID ties."""
-    from vllm_metal.metal import get_ops
 
     for logits, seeds, positions, temperatures, expected in _sampling_golden_cases():
         values = mx.array(logits.numpy())
@@ -639,7 +884,6 @@ def _check_mps_sampler_against_upstream():
 
 
 def test_broadcast_logits_use_per_row_candidate_ids():
-    from vllm_metal.metal import get_ops
 
     # The same strided scores select different token IDs in the two rows.
     scores = mx.array([[-9.0, 1.0, -9.0, 5.0, -9.0, 2.0]])[:, 1::2]

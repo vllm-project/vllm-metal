@@ -296,7 +296,18 @@ def _mla_runtime():
     return MLAPagedAttentionRuntime()
 
 
-@pytest.mark.parametrize("runtime_factory", [_sdpa_runtime, _mla_runtime])
+def _hybrid_runtime():
+    from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+
+    # Skips building a hybrid plan; only the storage binding matters here.
+    runtime = HybridPagedAttentionRuntime.__new__(HybridPagedAttentionRuntime)
+    runtime._storage = None
+    return runtime
+
+
+@pytest.mark.parametrize(
+    "runtime_factory", [_sdpa_runtime, _mla_runtime, _hybrid_runtime]
+)
 def test_register_hands_the_runtime_storage_to_the_connector(
     spy_group, runtime_factory
 ):
@@ -320,6 +331,7 @@ def test_register_hands_the_runtime_storage_to_the_connector(
         # Count-initialized (draft-model) caches never bind storage.
         pytest.param(_sdpa_runtime, id="sdpa-without-storage"),
         pytest.param(_mla_runtime, id="mla-without-storage"),
+        pytest.param(_hybrid_runtime, id="hybrid-without-storage"),
     ],
 )
 def test_register_rejects_runtimes_without_storage(monkeypatch, runtime_factory):

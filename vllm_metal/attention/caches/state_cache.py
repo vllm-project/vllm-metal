@@ -323,11 +323,6 @@ class PagedStateCache:
         )
         self.clear_pending_conv_state(layer_idx)
 
-    def apply_pending_conv_states(self) -> None:
-        """Scatter all deferred conv updates into stable state pools."""
-        for layer_idx in range(self.num_layers):
-            self.apply_pending_conv_state(layer_idx)
-
     def apply_pending_recurrent_state(self, layer_idx: int) -> None:
         """Scatter deferred recurrent updates into the stable state pool."""
         pending_state = self.pending_recurrent_states[layer_idx]

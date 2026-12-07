@@ -848,7 +848,7 @@ def test_remote_load_source_rejects_unsupported_tag_before_download(
     ("model_type", "architecture"),
     [
         ("phi3", "Phi3ForCausalLM"),
-        ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
+        ("qwen3_next", "Qwen3NextForCausalLM"),
         ("qwen3_5_text", "Qwen3_5ForCausalLM"),
     ],
 )
@@ -874,6 +874,42 @@ def test_remote_load_source_rejects_unsupported_family_before_download(
         f"Config model_type {model_type!r} is not supported; the GGUF loader "
         f"supports {supported}."
     )
+
+
+@pytest.mark.parametrize(
+    "moe_config",
+    [
+        {"text_config": {**_TINY_CONFIG, "enable_moe_block": True}},
+        {"enable_moe_block": True},
+    ],
+    ids=["text-config", "root-config"],
+)
+def test_remote_load_source_rejects_gemma4_moe_before_download(
+    tmp_path, monkeypatch, moe_config
+) -> None:
+    def fail_hub(*_: object, **__: object) -> None:
+        raise AssertionError("an MoE config must not reach the weights repo")
+
+    monkeypatch.setattr(gguf_source, "HfApi", fail_hub)
+    monkeypatch.setattr(gguf_source, "snapshot_download", fail_hub)
+    config = {
+        "model_type": "gemma4",
+        "architectures": ["Gemma4ForConditionalGeneration"],
+        "text_config": _TINY_CONFIG,
+        **moe_config,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    model_config = _engine_args(
+        model="org/gemma-4-26B-A4B-it-GGUF:Q4_0", tokenizer=str(tmp_path)
+    ).create_model_config()
+
+    with pytest.raises(GGUFLoadError, match="enable_moe_block=true"):
+        gguf_source.GGUFLoadSource.from_model_config(model_config)
+
+
+@pytest.mark.parametrize("model_type", ["gemma4", "gemma4_text", "gemma4_unified"])
+def test_validate_config_admits_dense_gemma4(model_type: str) -> None:
+    GGUFModelAdapter.validate_config({"model_type": model_type})
 
 
 def test_remote_load_source_rejects_missing_config_before_download(
@@ -989,7 +1025,22 @@ def test_remote_tag_selects_embedded_mtp_model_over_draft_sibling(
 
 
 @pytest.mark.parametrize(
-    "tag", ["Q6_K", "Q6_K_L", "Q8_0", "IQ4_NL", "IQ4_XS", "IQ3_S", "IQ3_M"]
+    "tag",
+    [
+        "Q6_K",
+        "Q6_K_L",
+        "Q8_0",
+        "IQ4_NL",
+        "IQ4_XS",
+        "IQ3_S",
+        "IQ3_M",
+        "IQ3_XS",
+        "IQ3_XXS",
+        "IQ2_M",
+        "IQ2_S",
+        "IQ2_XS",
+        "IQ2_XXS",
+    ],
 )
 def test_remote_tag_resolves_its_own_file(tmp_path, monkeypatch, tag) -> None:
     snapshot = tmp_path / "weights"
@@ -1004,6 +1055,12 @@ def test_remote_tag_resolves_its_own_file(tmp_path, monkeypatch, tag) -> None:
         "model-IQ4_XS.gguf",
         "model-IQ3_S.gguf",
         "model-IQ3_M.gguf",
+        "model-IQ3_XS.gguf",
+        "model-IQ3_XXS.gguf",
+        "model-IQ2_M.gguf",
+        "model-IQ2_S.gguf",
+        "model-IQ2_XS.gguf",
+        "model-IQ2_XXS.gguf",
     ]
     monkeypatch.setattr(
         gguf_source,
