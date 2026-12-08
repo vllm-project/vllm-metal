@@ -13,6 +13,10 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 
 from tests.stub_runner import (
@@ -112,6 +116,17 @@ class TestHybridTurboQuantCachePolicy:
         for idx in set(range(NUM_LAYERS)) - set(SDPA_LAYERS):
             assert isinstance(specs[f"layers.{idx}.linear_attn"], MambaSpec)
 
+    def test_windowed_sdpa_layers_keep_full_attention_manager(self) -> None:
+        runner = _hybrid_runner()
+        runner.sliding_window_per_layer = [512] * NUM_LAYERS
+        with patch("vllm_metal.v1.cache_policy.get_config", return_value=_tq_config()):
+            configs = runner.get_kv_cache_layer_configs()
+
+        for idx in SDPA_LAYERS:
+            layer = configs[f"layers.{idx}.self_attn"]
+            assert layer.manager_config.manager_cls is FullAttentionManager
+            assert isinstance(layer.spec, TurboQuantAttentionSpec)
+
     def test_per_block_bytes_use_packed_pages(self) -> None:
         runner = _hybrid_runner()
         with patch("vllm_metal.v1.cache_policy.get_config", return_value=_tq_config()):
@@ -120,11 +135,6 @@ class TestHybridTurboQuantCachePolicy:
         assert per_block == len(SDPA_LAYERS) * TQ_PAGE
 
     def test_upstream_groups_separate_attention_and_state(self) -> None:
-        from vllm.v1.core.single_type_kv_cache_manager import (
-            FullAttentionManager,
-            MambaManager,
-        )
-
         for sdpa_layers in ([3, 7], [0, 4]):
             runner = make_stub_runner(
                 is_hybrid=True,

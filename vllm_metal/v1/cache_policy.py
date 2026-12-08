@@ -488,16 +488,20 @@ class ModelCachePolicy:
         if self._runner._yoco_cache_mapping is not None:
             num_spec_layers, _ = self._runner._yoco_cache_mapping
         configs: dict[str, KVCacheLayerConfig] = {}
-        use_grouped_attention = self._uses_grouped_attention()
-        windows = self._runner.sliding_window_per_layer
+        # TurboQuant and MLA layers always allocate as full attention.
+        windows = (
+            self._runner.sliding_window_per_layer
+            if self._uses_grouped_attention()
+            and not use_turboquant
+            and not self._runner.is_mla
+            else None
+        )
         full = FullAttentionManager.config()
 
         def attention_config(layer_idx: int) -> KVCacheLayerConfig:
             manager = full
-            if use_grouped_attention and windows is not None:
-                window = windows[layer_idx]
-                if window >= 0:
-                    manager = SlidingWindowManager.config(sliding_window=window)
+            if windows is not None and windows[layer_idx] >= 0:
+                manager = SlidingWindowManager.config(sliding_window=windows[layer_idx])
             spec = self._attention_layer_spec(
                 block_size=block_size,
                 num_kv_heads=kv_heads[layer_idx],
