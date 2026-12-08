@@ -597,8 +597,13 @@ inline float tq_finalize_score(float raw_dot, float scale, float log2e_scale,
     return raw_dot * log2e_scale;
 }
 
+#ifndef VLLM_METAL_GQA_MAX_SIMDGROUPS
+#define VLLM_METAL_GQA_MAX_SIMDGROUPS 8
+#endif
+
 template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE>
-[[kernel]] void turboquant_paged_attention(
+[[kernel, max_total_threads_per_threadgroup(32 * VLLM_METAL_GQA_MAX_SIMDGROUPS)]]
+void turboquant_paged_attention(
     device float *exp_sums [[buffer(0), function_constant(tq_use_partitioning)]],
     device float *max_logits [[buffer(1), function_constant(tq_use_partitioning)]],
     device T *tmp_out [[buffer(2)]],

@@ -408,9 +408,10 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
     }
 
     const int full_group = num_heads / num_kv_heads_;
-    const int sub_group = std::min(full_group, 32);
+    const int sub_group = kernels::gqa_group_part(full_group);
     const int chunks_per_kv = (full_group + sub_group - 1) / sub_group;
     const int num_threads = 32 * sub_group;
+    check_threadgroup_size(pkernel, num_threads, pname);
 
     int32_t num_heads_i = static_cast<int32_t>(num_heads);
     int32_t nkv_i = static_cast<int32_t>(num_kv_heads_);

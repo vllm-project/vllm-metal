@@ -152,6 +152,19 @@ static GqaDecodeLengthPlan gqa_decode_length_plan(const Lengths& context_lens) {
   return plan;
 }
 
+// A launch past the pipeline's thread limit writes nothing, so refuse it.
+inline void check_threadgroup_size(
+    const MTL::ComputePipelineState* kernel, int threads,
+    const std::string& name) {
+  const auto limit = kernel->maxTotalThreadsPerThreadgroup();
+  if (static_cast<NS::UInteger>(threads) > limit) {
+    throw std::runtime_error(
+        name + " needs " + std::to_string(threads) +
+        " threads per threadgroup, but its pipeline allows " +
+        std::to_string(limit));
+  }
+}
+
 void record_paged_dispatch(
     PagedDispatch family, int gqa_partition = 0, int gqa_requests = 0,
     int nax_heads_per_tg = 0,

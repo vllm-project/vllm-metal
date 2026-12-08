@@ -20,6 +20,7 @@ from pathlib import Path
 from types import ModuleType
 
 from vllm_metal.metal.constants import (
+    GQA_MAX_SIMDGROUPS,
     KERNEL_HEAD_SIZES,
     PA_WINDOW_ROWS,
     PARTITION_SIZE,
@@ -77,6 +78,7 @@ def _build_turboquant_source() -> str:
     """Standalone TurboQuant encode, GQA paged attention, and FWHT reducer."""
     parts = [
         f"#define VLLM_METAL_PARTITION_SIZE {PARTITION_SIZE}",
+        f"#define VLLM_METAL_GQA_MAX_SIMDGROUPS {GQA_MAX_SIMDGROUPS}",
         "#define VLLM_METAL_TQ_HEAD_SIZES(X, ...) "
         + " ".join(f"X({size}, __VA_ARGS__)" for size in TQ_KERNEL_HEAD_SIZES),
         _read_metal_source(_KERNELS_V2_DIR / "utils.metal"),
