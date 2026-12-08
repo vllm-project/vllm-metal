@@ -1025,6 +1025,7 @@ static void dispatch_paged_attention_gqa_decode(
        {&use_softcap,          MTL::DataType::DataTypeBool, NS::UInteger(160)},
        {&use_varlen_q,         MTL::DataType::DataTypeBool, NS::UInteger(170)},
        {&unit_stride,          MTL::DataType::DataTypeBool, NS::UInteger(180)}});
+  check_threadgroup_size(gkernel, num_threads, name);
 
   const int32_t window = plan.gqa_window;
   int32_t g_nheads = static_cast<int32_t>(metadata.num_heads);

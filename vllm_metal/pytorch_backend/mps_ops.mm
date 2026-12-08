@@ -284,6 +284,11 @@ class PagedAttention {
       auto attn = gqa_decode_pipeline(
           kernels::gqa_decode_name(dt, head_size, block_size),
           split, kv_splits, use_softcap, unit_stride);
+      TORCH_CHECK(static_cast<NSUInteger>(gqa_threads) <=
+                      attn.maxTotalThreadsPerThreadgroup,
+                  "MPS GQA decode needs ", gqa_threads,
+                  " threads per threadgroup, but its pipeline allows ",
+                  attn.maxTotalThreadsPerThreadgroup);
       id<MTLComputePipelineState> reduce = nil;
       Tensor tmp, sums, maxes;
       const bool windowed = sliding_window >= 0;

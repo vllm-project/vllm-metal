@@ -1565,8 +1565,13 @@ inline void gqa_acc4_single(
   }
 }
 
+#ifndef VLLM_METAL_GQA_MAX_SIMDGROUPS
+#define VLLM_METAL_GQA_MAX_SIMDGROUPS 8
+#endif
+
 template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
-[[kernel]] void paged_attention_gqa_decode(
+[[kernel, max_total_threads_per_threadgroup(32 * VLLM_METAL_GQA_MAX_SIMDGROUPS)]]
+void paged_attention_gqa_decode(
     device float *exp_sums [[buffer(0), function_constant(use_partitioning)]],
     device float *max_logits [[buffer(1), function_constant(use_partitioning)]],
     device T *out [[buffer(2)]], device const T *q [[buffer(3)]],
