@@ -59,15 +59,12 @@ class PagedAttention {
     if (it != pipelines_.end()) return it->second;
     auto constants = [[MTLFunctionConstantValues alloc] init];
     bool no = false;
-    for (NSUInteger i : {40, 50, 120, 130})
+    for (NSUInteger i : {40, 120, 130})
       [constants setConstantValue:&no type:MTLDataTypeBool atIndex:i];
     // NAX prefill: 41 (nax_split_full) = false keeps the original guarded
     // loop. The split pipeline is only chosen by the MLX launcher.
     [constants setConstantValue:&no type:MTLDataTypeBool atIndex:41];
     [constants setConstantValue:&split type:MTLDataTypeBool atIndex:10];
-    int kbits = 8, vbits = 3;
-    [constants setConstantValue:&kbits type:MTLDataTypeInt atIndex:60];
-    [constants setConstantValue:&vbits type:MTLDataTypeInt atIndex:70];
     [constants setConstantValue:&window_q type:MTLDataTypeInt atIndex:110];
     auto lib = name.find("paged_attention_nax_") == 0 ? nax_library_ : library_;
     NSError* error = nil;

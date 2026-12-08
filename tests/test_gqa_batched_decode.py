@@ -604,7 +604,7 @@ def test_turboquant_batch_uses_p256_gqa_decode(dtype):
         turboquant=True,
     )
     ops = get_ops()
-    assert _dispatch_family() == "gqa_decode"
+    assert _dispatch_family() == "turboquant_decode"
     assert ops.last_gqa_partition_size() == 256
     assert ops.last_gqa_num_requests() == 2
     _assert_close(out, ref, dtype)

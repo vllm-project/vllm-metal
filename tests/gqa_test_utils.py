@@ -372,7 +372,6 @@ def _run_primitive(
                 "value_scale_cache": v_scale,
                 "key_zero_cache": k_zero,
                 "v_centroids": get_v_centroids(3),
-                "use_turboquant": True,
                 "quant_type": "q8_0",
                 "v_bits": 3,
             }
@@ -393,6 +392,29 @@ def _run_primitive(
             sliding_window=sliding_window,
             sinks=sinks,
             relative_bias=relative_bias,
+        )
+    elif turboquant:
+        out = get_ops().turboquant_paged_attention_primitive(
+            query,
+            key_cache,
+            value_cache,
+            num_kv_heads,
+            scale,
+            softcap,
+            block_tables,
+            kv_lens_arr,
+            cu_seqlens_q,
+            block_size,
+            max_kv_len,
+            sliding_window,
+            window_seqlen_q=window_seqlen_q,
+            num_decode_requests=num_decode_requests,
+            num_decode_tokens=num_decode_tokens,
+            max_decode_context_len=max_decode_context_len,
+            gqa_length_plan=length_plan,
+            sinks=sinks,
+            relative_bias=relative_bias,
+            **quant_kwargs,
         )
     else:
         out = get_ops().paged_attention_primitive(
@@ -416,7 +438,6 @@ def _run_primitive(
             gqa_length_plan=length_plan,
             sinks=sinks,
             relative_bias=relative_bias,
-            **quant_kwargs,
         )
     mx.eval(out)
     if not native_reference:
