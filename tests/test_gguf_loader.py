@@ -2565,7 +2565,10 @@ def _inkling2_llama_cpp_tensors(params: dict[str, np.ndarray]) -> dict:
 
 
 def _build_inkling2_fixture(
-    tmp_path: Path, *, quant_type=QT.F32
+    tmp_path: Path,
+    *,
+    quant_type=QT.F32,
+    quant_overrides: dict[str, QT] | None = None,
 ) -> tuple[str, Inkling2LanguageModel]:
     """Write a tiny Inkling 2 Mini GGUF; return it and the model it came from.
 
@@ -2607,6 +2610,7 @@ def _build_inkling2_fixture(
             for name, value in tensors.items()
         },
         quant_type=quant_type,
+        quant_overrides=quant_overrides,
         values=tensors,
     )
     return str(gguf_path), source
@@ -2650,3 +2654,32 @@ def test_inkling2_keeps_queries_and_router_float32_under_bfloat16(tmp_path):
             *(f"model.layers.{i}.mlp.gate_weight" for i in range(6)),
         ]
     )
+
+
+@pytest.mark.parametrize(
+    ("gguf_name", "param_path"),
+    [
+        (
+            "blk.2.loop_q_ctrl_down.weight",
+            "model.layers.2.controllers.attn.down_weight",
+        ),
+        ("blk.0.ffn_gate_inp.weight", "model.layers.0.mlp.gate_weight"),
+    ],
+    ids=["loop_controller", "router"],
+)
+def test_inkling2_dequantizes_quantized_controllers_and_router(
+    tmp_path, gguf_name, param_path
+):
+    gguf_path, source = _build_inkling2_fixture(
+        tmp_path, quant_overrides={gguf_name: QT.Q8_0}
+    )
+    expected = _gguf_dense(gguf_path, gguf_name)
+    unquantized = np.array(dict(tree_flatten(source.parameters()))[param_path])
+
+    model = GGUFModelLoader(
+        gguf_path, config_dir=tmp_path, target_dtype=mx.float32
+    ).load()
+    loaded = dict(tree_flatten(model.language_model.parameters()))[param_path]
+
+    np.testing.assert_array_equal(np.array(loaded), expected)
+    assert not np.array_equal(expected, unquantized)

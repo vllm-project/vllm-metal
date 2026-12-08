@@ -29,6 +29,7 @@ from vllm_metal.gguf.adapter import (
 )
 from vllm_metal.gguf.decode import (
     GGUFQuantTensor,
+    decode_dequantized_tensor,
     decode_plain_tensor,
     decode_quant_tensor,
 )
@@ -52,6 +53,7 @@ __all__ = ["GGUFLoadError", "GGUFModelLoader"]
 _WEIGHT_SUFFIX = ".weight"
 _BIAS_SUFFIX = ".bias"
 _BIAS_PARAM = "bias"
+_WEIGHT_PARAM = "weight"
 _NUM_LAYERS_KEYS = ("num_hidden_layers", "n_layers", "num_layers", "n_layer")
 _QUANTIZATION_KEYS = ("quantization", "quantization_config")
 _PLAIN_GGUF_TYPES = frozenset(
@@ -353,7 +355,7 @@ class GGUFModelLoader:
             if projection is None:
                 continue
             if (
-                param_name != "weight"
+                param_name != _WEIGHT_PARAM
                 or adapter.row_permute_index(name) is not None
                 or adapter.column_permute_index(name) is not None
                 or adapter.plain_transform(name) is not None
@@ -494,7 +496,9 @@ class GGUFModelLoader:
                 bias = self._to_target_dtype(self._plain_tensor(tensor))
                 self._validate_plain_shape(model, translated, bias, name)
                 biases[module_path] = bias[permute] if permute is not None else bias
-            elif tensor.tensor_type in _QUANT_GGUF_TYPES:
+            elif (
+                tensor.tensor_type in _QUANT_GGUF_TYPES and param_name == _WEIGHT_PARAM
+            ):
                 is_moe = isinstance(current, _SWITCH_LINEAR_TYPES)
                 qt = self._quant_tensor(tensor, is_moe=is_moe)
                 self._validate_quant_shape(
@@ -504,7 +508,7 @@ class GGUFModelLoader:
                 quant[module_path] = (
                     GGUFColumnPermutedTensor(qt, columns) if columns is not None else qt
                 )
-            else:  # plain F32/F16/BF16, transformed in its file dtype
+            else:  # plain, or dequantized since only a module's weight takes a wrapper
                 transform = adapter.plain_transform(name)
                 weight = self._plain_tensor(tensor)
                 self._validate_plain_shape(model, translated, weight, name, transform)
@@ -538,10 +542,12 @@ class GGUFModelLoader:
 
     @staticmethod
     def _plain_tensor(tensor: Any) -> mx.array:
-        """Read a plain F32/F16/BF16 tensor in its file dtype."""
-        return decode_plain_tensor(
-            tensor.data, GGUFModelLoader._logical_shape(tensor), tensor.tensor_type
-        )
+        """Read a tensor as an array: F32/F16/BF16 in its file dtype, a quantized
+        one dequantized to float32."""
+        shape = GGUFModelLoader._logical_shape(tensor)
+        if tensor.tensor_type in _QUANT_GGUF_TYPES:
+            return decode_dequantized_tensor(tensor.data, shape, tensor.tensor_type)
+        return decode_plain_tensor(tensor.data, shape, tensor.tensor_type)
 
     @staticmethod
     def _logical_shape(tensor: Any) -> tuple[int, ...]:
