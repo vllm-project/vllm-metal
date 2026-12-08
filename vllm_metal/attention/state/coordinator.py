@@ -18,7 +18,7 @@ import mlx.core as mx
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.runtime.hybrid_plan import StateFamilyPlan
-from vllm_metal.attention.state.align import AlignStateManager
+from vllm_metal.attention.state.align import AlignStateManager, plan_step_motion
 
 if TYPE_CHECKING:
     from vllm_metal.attention.context import PagedAttentionContext
@@ -42,10 +42,25 @@ class StateCoordinator:
         raise NotImplementedError
 
     def unit_for_layer(self, layer_idx: int) -> StateFamilyUnit:
+        units = [unit for unit in self.units if layer_idx in unit.plan.layers]
+        if not units:
+            raise KeyError(f"no state family owns layer {layer_idx}")
+        if len(units) > 1:
+            raise ValueError(
+                f"layer {layer_idx} hosts multiple state families "
+                f"{[unit.plan.family.label for unit in units]}; use "
+                "unit_for_module()"
+            )
+        return units[0]
+
+    def unit_for_module(self, layer_idx: int, layer_name: str) -> StateFamilyUnit:
         for unit in self.units:
-            if layer_idx in unit.plan.layers:
+            if (
+                layer_idx in unit.plan.layers
+                and unit.plan.family.layer_name == layer_name
+            ):
                 return unit
-        raise KeyError(f"no state family owns layer {layer_idx}")
+        raise KeyError(f"no state family owns layers.{layer_idx}.{layer_name}")
 
     def populate_step_context(
         self,
@@ -162,16 +177,27 @@ class MultiStateCoordinator(StateCoordinator):
         state_block_ids: list[list[list[int]]] | None = None,
         step_positions: list[tuple[int, int]] | None = None,
     ) -> None:
-        # Group motion depends only on scheduler positions and block ids, so
-        # every manager writes the same mappings; each touches only its own
-        # layers during zero/copy.
-        for unit in self.units:
-            unit.manager.populate_step_context(
-                req_ids=req_ids,
-                ctx=ctx,
-                state_block_ids=state_block_ids,
-                step_positions=step_positions,
+        if state_block_ids is None or step_positions is None:
+            raise RuntimeError(
+                "align-mode state requires per-request mamba block ids "
+                "and (num_computed, num_scheduled) step positions"
             )
+        # The coordinator owns the shared step map. Motion depends only on
+        # scheduler positions and block ids, so it is computed once, then each
+        # family applies zero/copy to its own layers.
+        for unit in self.units:
+            unit.manager.begin_step()
+        motion = plan_step_motion(
+            req_ids=req_ids,
+            state_block_ids=state_block_ids,
+            step_positions=step_positions,
+            block_size=self.units[0].block_size,
+        )
+        for unit in self.units:
+            unit.manager.apply_step_motion(motion)
+        ctx.state_group_slot_mappings = tuple(
+            list(group_motion.dst_ids) for group_motion in motion
+        )
 
     def apply_pending_states(self, slot_ids: Sequence[int] | None = None) -> None:
         for unit in self.units:

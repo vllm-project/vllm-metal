@@ -44,6 +44,11 @@ class StateFamilyPlanBuilder:
     build: Callable[
         [Mapping[str, Any], int, tuple[torch.dtype, ...]], HybridRuntimePlan
     ]
+    # Mixed-family builders set this; single-family builders leave it None.
+    families: tuple[StateFamilySpec, ...] | None = None
+
+    def all_families(self) -> tuple[StateFamilySpec, ...]:
+        return self.families or (self.family,)
 
 
 _STATE_FAMILY_PLAN_BUILDERS = (
@@ -87,8 +92,13 @@ def _builder_for_model_type(model_type: str) -> StateFamilyPlanBuilder:
 
 
 def state_family_for_model_type(model_type: str) -> StateFamilySpec:
-    """Return the family owning ``model_type`` before any model is built."""
+    """Return the primary family owning ``model_type`` before model build."""
     return _builder_for_model_type(model_type).family
+
+
+def state_families_for_model_type(model_type: str) -> tuple[StateFamilySpec, ...]:
+    """Return every family ``model_type`` can own before model build."""
+    return _builder_for_model_type(model_type).all_families()
 
 
 def build_hybrid_runtime_plan(

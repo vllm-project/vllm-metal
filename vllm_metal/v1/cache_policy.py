@@ -541,14 +541,15 @@ class ModelCachePolicy:
             hybrid_plan = self._hybrid_plan()
             for layer_idx in range(num_spec_layers):
                 if hybrid_plan.layers.is_state_layer(layer_idx):
-                    family_plan = hybrid_plan.family_for_layer(layer_idx)
-                    if family_plan is None:
+                    family_plans = hybrid_plan.families_for_layer(layer_idx)
+                    if not family_plans:
                         raise RuntimeError(
                             f"hybrid plan has no state family for layer {layer_idx}"
                         )
-                    specs[f"layers.{layer_idx}.{family_plan.family.layer_name}"] = (
-                        self._state_layer_spec(family_plan)
-                    )
+                    for family_plan in family_plans:
+                        specs[f"layers.{layer_idx}.{family_plan.family.layer_name}"] = (
+                            self._state_layer_spec(family_plan)
+                        )
                 elif hybrid_plan.layers.is_attention_layer(layer_idx):
                     specs[f"layers.{layer_idx}.self_attn"] = attention_spec(layer_idx)
         else:

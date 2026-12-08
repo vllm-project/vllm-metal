@@ -149,7 +149,11 @@ class StateFamilySpec:
 
 @dataclass(frozen=True, slots=True)
 class StateFamilyPlan:
-    """One family's layers and the geometry/dtypes that size their state."""
+    """One family's layers and the geometry/dtypes that size their state.
+
+    ``layers`` may overlap across families when a decoder layer hosts more
+    than one state module (for example GDN and PLE on the same layer).
+    """
 
     family: StateFamilySpec
     layers: tuple[int, ...]
@@ -248,8 +252,9 @@ class HybridRuntimePlan:
                 "family/geometry/state_dtypes fields"
             )
 
-        assigned: list[int] = []
+        assigned_modules: dict[tuple[int, str], StateFamilyPlan] = {}
         labels: set[str] = set()
+        covered_layers: set[int] = set()
         for plan in families:
             _validate_family_plan(plan)
             if plan.family.label in labels:
@@ -263,12 +268,19 @@ class HybridRuntimePlan:
                         f"state family {plan.family.label!r} owns layer {layer_idx}, "
                         "which is not a state layer in the hybrid plan"
                     )
-            assigned.extend(plan.layers)
+                module_key = (layer_idx, plan.family.layer_name)
+                if module_key in assigned_modules:
+                    raise ValueError(
+                        f"state module layers.{layer_idx}.{plan.family.layer_name} "
+                        "is assigned to more than one state family"
+                    )
+                assigned_modules[module_key] = plan
+                covered_layers.add(layer_idx)
 
-        if sorted(assigned) != list(self.layers.state_indices):
+        if covered_layers != set(self.layers.state_indices):
             raise ValueError(
-                "state family layer assignments must partition the model's state "
-                f"layers; assigned {sorted(assigned)}, expected "
+                "every state layer must be covered by at least one state family; "
+                f"covered {sorted(covered_layers)}, expected "
                 f"{list(self.layers.state_indices)}"
             )
 
@@ -276,10 +288,32 @@ class HybridRuntimePlan:
     def is_multi_family(self) -> bool:
         return len(self.state_families) > 1
 
+    def families_for_layer(self, layer_idx: int) -> tuple[StateFamilyPlan, ...]:
+        """Return every family that owns a state module on ``layer_idx``."""
+        return tuple(plan for plan in self.state_families if layer_idx in plan.layers)
+
     def family_for_layer(self, layer_idx: int) -> StateFamilyPlan | None:
-        """Return the family owning ``layer_idx``, or None for non-state layers."""
+        """Return the sole family owning ``layer_idx``.
+
+        Returns None for non-state layers. A layer hosting more than one state
+        module is ambiguous here; use ``families_for_layer`` or
+        ``family_for_module`` for those layers.
+        """
+        families = self.families_for_layer(layer_idx)
+        if len(families) > 1:
+            raise ValueError(
+                f"layer {layer_idx} hosts multiple state families "
+                f"{[plan.family.label for plan in families]}; use "
+                "families_for_layer() or family_for_module()"
+            )
+        return families[0] if families else None
+
+    def family_for_module(
+        self, layer_idx: int, layer_name: str
+    ) -> StateFamilyPlan | None:
+        """Return the family that owns ``layer_name`` on ``layer_idx``."""
         for plan in self.state_families:
-            if layer_idx in plan.layers:
+            if layer_idx in plan.layers and plan.family.layer_name == layer_name:
                 return plan
         return None
 

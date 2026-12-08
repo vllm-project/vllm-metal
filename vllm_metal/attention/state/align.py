@@ -29,6 +29,8 @@ machinery drained.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
@@ -37,6 +39,73 @@ from vllm_metal.attention.caches.state_cache import PagedStateCache
 
 if TYPE_CHECKING:
     from vllm_metal.attention.context import PagedAttentionContext
+
+
+@dataclass(frozen=True, slots=True)
+class GroupMotion:
+    """One scheduler state group's copy/zero motion for a step."""
+
+    dst_ids: tuple[int, ...]
+    zero_ids: tuple[int, ...]
+    copy_src: tuple[int, ...]
+    copy_dst: tuple[int, ...]
+
+
+def plan_step_motion(
+    *,
+    req_ids: list[str],
+    state_block_ids: list[list[list[int]]],
+    step_positions: list[tuple[int, int]],
+    block_size: int,
+) -> tuple[GroupMotion, ...]:
+    """Compute family-independent copy/zero motion for every state group."""
+    if not (len(state_block_ids) == len(step_positions) == len(req_ids)):
+        raise RuntimeError(
+            "align state manager requires block ids and step positions "
+            f"for every request (got {len(state_block_ids)} tables / "
+            f"{len(step_positions)} positions for {len(req_ids)} requests)"
+        )
+    num_groups = len(state_block_ids[0]) if state_block_ids else 0
+    motion: list[GroupMotion] = []
+    for group in range(num_groups):
+        dst_ids: list[int] = []
+        copy_src: list[int] = []
+        copy_dst: list[int] = []
+        zero_ids: list[int] = []
+        for req_idx, (num_computed, num_scheduled) in enumerate(step_positions):
+            row = state_block_ids[req_idx][group]
+            if num_scheduled <= 0:
+                raise RuntimeError(
+                    f"align state manager: request "
+                    f"{req_ids[req_idx]!r} scheduled {num_scheduled} tokens"
+                )
+            dst_idx = (num_computed + num_scheduled - 1) // block_size
+            if dst_idx >= len(row):
+                raise RuntimeError(
+                    f"align state manager: request "
+                    f"{req_ids[req_idx]!r} needs state block index "
+                    f"{dst_idx} but its mamba block table has {len(row)} "
+                    "entries"
+                )
+            dst = row[dst_idx]
+            dst_ids.append(dst)
+            if num_computed == 0:
+                zero_ids.append(dst)
+                continue
+            src_idx = (num_computed - 1) // block_size
+            src = row[src_idx]
+            if src != dst:
+                copy_src.append(src)
+                copy_dst.append(dst)
+        motion.append(
+            GroupMotion(
+                dst_ids=tuple(dst_ids),
+                zero_ids=tuple(zero_ids),
+                copy_src=tuple(copy_src),
+                copy_dst=tuple(copy_dst),
+            )
+        )
+    return tuple(motion)
 
 
 class AlignStateManager:
@@ -63,6 +132,29 @@ class AlignStateManager:
         """State-checkpoint block stride, or None for per-request states."""
         return self._block_size if self._mamba_cache_mode == "align" else None
 
+    @property
+    def mamba_cache_mode(self) -> str:
+        return self._mamba_cache_mode
+
+    def begin_step(self) -> None:
+        """Drain deferred updates before planning this step's motion."""
+        # Align mode materializes prefix checkpoints. None mode keeps compact
+        # decode updates until a slot is copied, reset, or the request is released.
+        if self._mamba_cache_mode == "align":
+            self._state_cache.apply_pending_states()
+
+    def apply_step_motion(self, motion: Sequence[GroupMotion]) -> None:
+        """Apply one precomputed motion to this family's layers only."""
+        for group, group_motion in enumerate(motion):
+            layer_indices = self._state_cache.layers_for_group_ordinal(group)
+            self._state_cache.zero_slots(list(group_motion.zero_ids), layer_indices)
+            self._state_cache.copy_slots(
+                list(group_motion.copy_src),
+                list(group_motion.copy_dst),
+                layer_indices,
+            )
+        self._needs_materialize |= self._mamba_cache_mode == "align"
+
     def populate_step_context(
         self,
         *,
@@ -84,58 +176,17 @@ class AlignStateManager:
                 "align-mode state requires per-request mamba block ids "
                 "and (num_computed, num_scheduled) step positions"
             )
-        if not (len(state_block_ids) == len(step_positions) == len(req_ids)):
-            raise RuntimeError(
-                "align state manager requires block ids and step positions "
-                f"for every request (got {len(state_block_ids)} tables / "
-                f"{len(step_positions)} positions for {len(req_ids)} requests)"
-            )
-        num_groups = len(state_block_ids[0]) if state_block_ids else 0
-
-        # Align mode materializes prefix checkpoints. None mode keeps compact
-        # decode updates until a slot is copied, reset, or the request is released.
-        if self._mamba_cache_mode == "align":
-            self._state_cache.apply_pending_states()
-
-        group_mappings: list[list[int]] = []
-        for group in range(num_groups):
-            dst_ids: list[int] = []
-            copy_src: list[int] = []
-            copy_dst: list[int] = []
-            zero_ids: list[int] = []
-            for req_idx, (num_computed, num_scheduled) in enumerate(step_positions):
-                row = state_block_ids[req_idx][group]
-                if num_scheduled <= 0:
-                    raise RuntimeError(
-                        f"align state manager: request "
-                        f"{req_ids[req_idx]!r} scheduled {num_scheduled} tokens"
-                    )
-                dst_idx = (num_computed + num_scheduled - 1) // self._block_size
-                if dst_idx >= len(row):
-                    raise RuntimeError(
-                        f"align state manager: request "
-                        f"{req_ids[req_idx]!r} needs state block index "
-                        f"{dst_idx} but its mamba block table has {len(row)} "
-                        "entries"
-                    )
-                dst = row[dst_idx]
-                dst_ids.append(dst)
-                if num_computed == 0:
-                    zero_ids.append(dst)
-                    continue
-                src_idx = (num_computed - 1) // self._block_size
-                src = row[src_idx]
-                if src != dst:
-                    copy_src.append(src)
-                    copy_dst.append(dst)
-
-            layer_indices = self._state_cache.layers_for_group_ordinal(group)
-            self._state_cache.zero_slots(zero_ids, layer_indices)
-            self._state_cache.copy_slots(copy_src, copy_dst, layer_indices)
-            group_mappings.append(dst_ids)
-
-        ctx.state_group_slot_mappings = tuple(group_mappings)
-        self._needs_materialize |= self._mamba_cache_mode == "align"
+        self.begin_step()
+        motion = plan_step_motion(
+            req_ids=req_ids,
+            state_block_ids=state_block_ids,
+            step_positions=step_positions,
+            block_size=self._block_size,
+        )
+        self.apply_step_motion(motion)
+        ctx.state_group_slot_mappings = tuple(
+            list(group_motion.dst_ids) for group_motion in motion
+        )
 
     def extend_forward_eval_outputs(self, outputs: list[mx.array]) -> None:
         """Append authoritative state arrays that the forward mutates."""
