@@ -126,11 +126,14 @@ class GGUFMergedParts:
     # Each part's GGUF name and row count, in row order.
     parts: tuple[tuple[str, int], ...]
     in_features: int
+    # Set for MoE expert stacks, whose rows merge per expert.
+    num_experts: int | None = None
 
     @property
-    def shape(self) -> tuple[int, int]:
-        """The merged tensor's logical ``(rows, in)``."""
-        return (sum(rows for _, rows in self.parts), self.in_features)
+    def shape(self) -> tuple[int, ...]:
+        """The merged tensor's logical ``([experts,] rows, in)``."""
+        rows = (sum(rows for _, rows in self.parts), self.in_features)
+        return rows if self.num_experts is None else (self.num_experts, *rows)
 
     def row_slices(self) -> Iterator[tuple[str, slice]]:
         """Each part's GGUF name and its rows in the merged tensor."""
@@ -476,7 +479,8 @@ class GGUFModelAdapter:
         """Map each merged tensor's parts onto the live MLX weights.
 
         A layer gets an entry only where every part is live, as llama.cpp merges
-        only the layers that own them (the Gated DeltaNet ones).
+        only the layers that own them (qwen35's Gated DeltaNet ones). Expert stacks
+        ``(experts, rows, in)`` merge their rows per expert.
         """
         merged_parts: dict[str, GGUFMergedParts] = {}
         for i in range(num_hidden_layers):
@@ -487,10 +491,11 @@ class GGUFModelAdapter:
                 shapes = [live[reverse[name]].shape for name in names]
                 merged_parts[f"blk.{i}.{merged}"] = GGUFMergedParts(
                     parts=tuple(
-                        (name, shape[0])
+                        (name, shape[-2])
                         for name, shape in zip(names, shapes, strict=True)
                     ),
-                    in_features=shapes[0][1],
+                    in_features=shapes[0][-1],
+                    num_experts=shapes[0][0] if len(shapes[0]) == 3 else None,
                 )
         return merged_parts
 

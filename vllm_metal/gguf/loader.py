@@ -366,8 +366,9 @@ class GGUFModelLoader:
     def _unmerge_tensors(cls, reader: Any, adapter: GGUFModelAdapter) -> Iterator[Any]:
         """Yield the file's tensors with each merged tensor replaced by its parts.
 
-        llama.cpp stacks the parts' rows and no GGML block crosses a row, so each
-        part is a row slice of the memory map, exact in any qtype.
+        llama.cpp stacks the parts' rows (per expert in an expert stack) and no
+        GGML block crosses a row, so each part is a row slice of the memory map,
+        exact in any qtype.
         """
         names = {tensor.name for tensor in reader.tensors}
         for tensor in reader.tensors:
@@ -377,9 +378,9 @@ class GGUFModelLoader:
                 continue
             cls._validate_merged_tensor(tensor, merged_parts, names)
             for name, rows in merged_parts.row_slices():
-                data = tensor.data[rows]
+                data = tensor.data[..., rows, :]
                 shape = tensor.shape.copy()
-                shape[-1] = data.shape[0]
+                shape[1] = data.shape[-2]
                 yield _FileTensor(name, tensor.tensor_type, shape, data)
 
     @classmethod
