@@ -159,6 +159,9 @@ image input. DFlash and DSpark speculative decoding need a Qwen3 target, so
 Glimmer's DFlash assistant is not supported; n-gram and draft-model speculation
 and TurboQuant are not validated.
 
+Muse Spark has no multimodal adapter, so vllm-metal serves it through mlx-vlm
+and refuses image, video and audio input.
+
 | Model | MLX | PyTorch MPS | Attention Kernel | Automatic Prefix Cache | Example checkpoint |
 | --- | --- | --- | --- | --- | --- |
 | Qwen3 | ✅ | 🔵 | GQA (paged) | ✅ | `Qwen/Qwen3-0.6B` |
@@ -199,6 +202,7 @@ and TurboQuant are not validated.
 | OLMoE | ✅ | | MHA + full-projection QK norm (paged) | ✅ | `mlx-community/OLMoE-1B-7B-0125-Instruct-4bit` |
 | OLMo 3 | 🔵 | | MHA + per-layer sliding window (paged) | ✅ | `mlx-community/Olmo-3-7B-Instruct-4bit` |
 | Muse Glimmer | 🔵 | | GQA + per-layer sliding window, gated attention with QK norm (paged) | ✅ | `mlx-community/Muse-Glimmer-30B-4bit` |
+| Muse Spark | 🟡 | | GQA + per-layer sliding window, fused QKV and gate projection, gated attention with QK norm (paged) | Not verified | — |
 | Nanbeige 4.2 | 🔵 | | GQA, weight-tied looped decoder (paged) | ✅ | `mlx-community/Nanbeige4.2-3B-OptiQ-4bit` |
 | ERNIE 4.5 (dense) | ✅ | | GQA (paged) | ✅ | `baidu/ERNIE-4.5-0.3B-PT` |
 
