@@ -916,7 +916,8 @@ void paged_attention_gqa_decode(
 // GQA-shared multi-row window decode pass.
 // ---------------------------------------------------------------------------
 template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int W_ROWS>
-[[kernel]] void paged_attention_gqa_window(
+[[kernel, max_total_threads_per_threadgroup(32 * VLLM_METAL_GQA_MAX_SIMDGROUPS)]]
+void paged_attention_gqa_window(
     device float *exp_sums [[buffer(0), function_constant(use_partitioning)]],
     device float *max_logits [[buffer(1), function_constant(use_partitioning)]],
     device T *out [[buffer(2)]], device const T *q [[buffer(3)]],

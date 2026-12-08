@@ -283,7 +283,7 @@ class PagedAttention {
           split, kv_splits, use_softcap, unit_stride);
       TORCH_CHECK(static_cast<NSUInteger>(gqa_threads) <=
                       attn.maxTotalThreadsPerThreadgroup,
-                  "MPS GQA decode needs ", gqa_threads,
+                  "MPS GQA attention needs ", gqa_threads,
                   " threads per threadgroup, but its pipeline allows ",
                   attn.maxTotalThreadsPerThreadgroup);
       id<MTLComputePipelineState> reduce = nil;
