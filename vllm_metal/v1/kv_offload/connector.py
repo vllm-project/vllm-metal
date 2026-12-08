@@ -18,6 +18,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.logger import init_logger
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -35,11 +39,6 @@ logger = init_logger(__name__)
 
 def validate_metal_support(kv_cache_config: KVCacheConfig) -> None:
     groups = kv_cache_config.kv_cache_groups
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        FullAttentionManager,
-        MambaManager,
-    )
-
     specs = [spec for group in groups for spec in group.distinct_specs]
     if any(
         name.startswith("draft_layers.")

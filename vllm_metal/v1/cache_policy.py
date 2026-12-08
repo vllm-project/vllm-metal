@@ -10,6 +10,11 @@ from typing import TYPE_CHECKING, Literal
 import mlx.core as mx
 import torch
 from vllm.logger import init_logger
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -455,12 +460,6 @@ class ModelCachePolicy:
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         """Build each physical layout together with its allocation policy."""
-        from vllm.v1.core.single_type_kv_cache_manager import (
-            FullAttentionManager,
-            MambaManager,
-            SlidingWindowManager,
-        )
-
         pooling_backend = self._runner._pooling_backend
         if (
             pooling_backend is not None
@@ -483,7 +482,7 @@ class ModelCachePolicy:
         # mapping assigns the owners first).  Emit no spec for the sharers, so
         # the engine sizes against the layers that were actually allocated --
         # the same way upstream expresses sharing by omission in
-        # ``GPUModelRunner.get_kv_cache_spec``.
+        # ``get_kv_cache_layer_configs`` in vllm/v1/worker/gpu/attn_utils.py.
         num_spec_layers = self._runner.num_layers
         if self._runner._yoco_cache_mapping is not None:
             num_spec_layers, _ = self._runner._yoco_cache_mapping
