@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -80,18 +80,6 @@ class BlockDraftProposer:
         self._group_index = 0
         self._valid_ends: dict[str, int] = {}
 
-    @property
-    def model(self) -> Any:
-        return self.spec.backbone_model
-
-    @property
-    def draft_model(self) -> Any:
-        return self.spec.draft_model
-
-    @property
-    def draft_topk(self) -> int | None:
-        return getattr(self.spec.head, "draft_topk", None)
-
     @classmethod
     def _checkpoint_path(cls, runner: MetalModelRunner) -> str:
         config = runner.vllm_config
@@ -157,17 +145,15 @@ class BlockDraftProposer:
         return proposer
 
     @classmethod
-    def build(
-        cls, runner: MetalModelRunner, *, method: str | None = None
-    ) -> BlockDraftProposer:
+    def build(cls, runner: MetalModelRunner) -> BlockDraftProposer:
         spec = runner.vllm_config.speculative_config
         assert spec is not None and spec.draft_model_config is not None
-        resolved_method = method or getattr(spec, "method", None)
-        if resolved_method == "dflash":
+        method = getattr(spec, "method", None)
+        if method == "dflash":
             return cls._build_dflash(runner)
-        if resolved_method == "dspark":
+        if method == "dspark":
             return cls._build_dspark(runner)
-        raise NotImplementedError(f"Unsupported block draft method {resolved_method!r}")
+        raise NotImplementedError(f"Unsupported block draft method {method!r}")
 
     @classmethod
     def _build_dflash(cls, runner: MetalModelRunner) -> BlockDraftProposer:
@@ -297,6 +283,8 @@ class BlockDraftProposer:
         offsets = mx.zeros((features[0].shape[0],), dtype=mx.int32)
         for i, ctx in enumerate(contexts):
             mx.eval(*self.spec.layers.project_context_kv(i, ctx, offsets))
+        # Prefix storage is accounted for by KV specs. Profile the fixed
+        # block's activations and prediction heads.
         anchors = mx.zeros((max_num_seqs,), dtype=mx.int32)
         width = head.block_width(self.num_draft_tokens)
         state = self.spec.layers.init_block_state(
@@ -355,16 +343,17 @@ class BlockDraftProposer:
             end = min(start + count, cache.max_model_len)
             if start >= end:
                 return
-            # A request's first prefill span may start after scheduler-reused
-            # full blocks; later chunks and decode steps must remain contiguous.
+            # New/resumed prefills start at the scheduler's reconciled cache
+            # hit, which covers draft layers too. Only this first span may
+            # adopt existing coverage; later gaps must still fail. Cleanup
+            # discards request metadata, not scheduler-owned cached pages.
             initial_end = start if is_prefill and self.enable_prefix_caching else 0
             if start != self._valid_ends.get(req_id, initial_end):
                 raise RuntimeError(
                     f"{self.name} committed context is discontinuous for {req_id!r}"
                 )
-            committed_count = end - start
-            spans.append((groups[self._group_index], start, committed_count))
-            slices.append(slice(row, row + committed_count))
+            spans.append((groups[self._group_index], start, end - start))
+            slices.append(slice(row, row + end - start))
             updates[req_id] = end
 
         for segment, tokens in zip(
@@ -446,10 +435,10 @@ class BlockDraftProposer:
             return None
         # Keep one rectangular draft batch, bounded by its largest remaining
         # budget. Shorter requests return only the prefix they can verify.
-        run_width = max(limits)
-        if run_width not in self._drafts:
-            self._drafts[run_width] = self._compile_draft(run_width)
-        tokens = self._drafts[run_width](mx.array(anchors, dtype=mx.int32), rows)
+        width = max(limits)
+        if width not in self._drafts:
+            self._drafts[width] = self._compile_draft(width)
+        tokens = self._drafts[width](mx.array(anchors, dtype=mx.int32), rows)
         mx.eval(tokens, *cache.storage.buffers)
         return DraftTokenIds(
             req_ids=req_ids,

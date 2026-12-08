@@ -19,7 +19,14 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Qwen3 DSpark checkpoint weights, prediction heads, and paged BlockDraftSpec."""
+"""Qwen3 DSpark checkpoint weights, prediction heads, and paged BlockDraftSpec.
+
+Adapted from deepseek-ai/DeepSpec (deepspec/modeling/dspark/qwen3/modeling.py,
+markov_head.py, and common.py) at 005e03b81cec38b7da6399833d609ee89a2587f2.
+The upstream MIT copyright and permission notice are retained above.
+The Qwen3 backbone is shared with DFlash. DSpark owns its embedding
+and output head and predicts from slot zero, with sequential Markov corrections.
+"""
 
 from __future__ import annotations
 
@@ -38,7 +45,17 @@ from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_Q4,
     DSPARK_Q4_GROUP_SIZE,
 )
-from vllm_metal.v1.dflash import DFlashConfig, DFlashModel
+from vllm_metal.v1.block_draft_paged import (
+    BlockDraftGeometry,
+    BlockDraftSpec,
+    ConcatLinearMixer,
+)
+from vllm_metal.v1.dflash import (
+    DFlashConfig,
+    DFlashModel,
+    DFlashTargetCapture,
+    Qwen3BlockLayers,
+)
 from vllm_metal.v1.draft_checkpoint import (
     COMMON_DRAFT_OPTIONS,
     default_rope_theta,
@@ -179,11 +196,11 @@ class DSparkConfig:
             "num_attention_heads * head_dim": cfg.num_attention_heads * cfg.head_dim,
             "intermediate_size": cfg.intermediate_size,
         }
-        for field, width in widths.items():
+        for name, width in widths.items():
             if width % DSPARK_Q4_GROUP_SIZE:
                 raise ValueError(
                     "DSpark Q4 requires linear input dimensions divisible by "
-                    f"{DSPARK_Q4_GROUP_SIZE}: {field}={width}"
+                    f"{DSPARK_Q4_GROUP_SIZE}: {name}={width}"
                 )
 
 
@@ -228,13 +245,21 @@ class DSparkModel(nn.Module):
         )
 
     def quantize_draft_linears(self) -> None:
-        """Convert backbone linears and the vocabulary projection to affine Q4."""
+        """Convert backbone linears and the vocabulary projection to affine Q4.
 
-        def selected(path: str, module: nn.Module) -> bool:
+        Apply once after loading, before profiling or compiling. Embeddings,
+        feature fusion, norms and the Markov/confidence heads keep checkpoint
+        precision; activations and scheduler-owned KV keep that precision too.
+        """
+
+        def selected(path, module):
             return path == "lm_head" or (
                 path.startswith("backbone.layers.") and isinstance(module, nn.Linear)
             )
 
+        # Check all selected dimensions before replacing any module. Q4 is a
+        # runtime transform of a validated floating checkpoint, not a loader
+        # for pre-quantized checkpoints or a second quantization pass.
         for path, module in self.named_modules():
             if selected(path, module) and (
                 not isinstance(module, nn.Linear)
@@ -255,6 +280,7 @@ class DSparkModel(nn.Module):
         mx.eval(self.parameters())
 
     def block_embeddings(self, anchors: mx.array, num_draft_tokens: int) -> mx.array:
+        """Embed the anchor and K-1 masks for paged block attention."""
         cfg = self.config.backbone
         validate_num_draft_tokens(
             num_draft_tokens, cfg.block_size, extra_slots=0, name="DSpark"
@@ -281,7 +307,20 @@ class DSparkModel(nn.Module):
         draft_topk: int | None = None,
         corrected_logits: bool = True,
     ) -> tuple[mx.array, mx.array | None, mx.array | None]:
-        """Return token IDs, optional corrected logits, and optional confidence."""
+        """Return token IDs, corrected logits, and optional raw confidence logits.
+
+        Each correction and confidence prediction uses the preceding token:
+        the target anchor first, then the actual preceding draft prediction.
+        Confidence is not calibrated here and does not truncate the block.
+
+        With draft_topk, only the top base-logit candidates receive Markov
+        corrections; all other corrected logits are -inf. This approximates
+        the proposal, never the target's verification distribution.
+
+        ``corrected_logits=False`` skips building the dense per-position
+        logits tensor (a full-vocabulary -inf fill per draft position) and
+        returns ``None`` in its place — for callers that only need the IDs.
+        """
         cfg = self.config.backbone
         validate_anchor_metadata(anchors, name="DSpark")
         if (
@@ -293,10 +332,12 @@ class DSparkModel(nn.Module):
             raise ValueError(
                 "DSpark block states must match [batch, width, hidden_size]"
             )
+        # The vocabulary projection may have packed integer weights.
         if hidden.dtype != self.embed_tokens.weight.dtype:
             raise ValueError("DSpark block states must use the checkpoint precision")
         self.validate_draft_topk(draft_topk, cfg.vocab_size)
         if draft_topk is not None:
+            # NumPy 1.x can promote unsigned integer subtraction to float.
             draft_topk = int(draft_topk)
         logits = self.lm_head(hidden)
         indices = values = None
@@ -304,6 +345,8 @@ class DSparkModel(nn.Module):
             indices = mx.argpartition(-logits, kth=draft_topk - 1, axis=-1)[
                 ..., :draft_topk
             ]
+            # Preserve dense argmax's lowest-token-ID tie break within the
+            # selected set, independent of argpartition's candidate order.
             indices = mx.sort(indices, axis=-1)
             values = mx.take_along_axis(logits, indices, axis=-1)
         previous = anchors.astype(mx.int64)
@@ -338,11 +381,15 @@ class DSparkModel(nn.Module):
                 corrected.append(step_logits)
         confidence = None
         if self.confidence_head is not None:
-            inputs = (
-                mx.concatenate([hidden, mx.stack(previous_embeddings, axis=1)], axis=-1)
-                if self.config.confidence_head_with_markov
-                else hidden
-            )
+            inputs = hidden
+            if self.config.confidence_head_with_markov:
+                inputs = mx.concatenate(
+                    [
+                        hidden,
+                        mx.stack(previous_embeddings, axis=1),
+                    ],
+                    axis=-1,
+                )
             confidence = self.confidence_head(inputs)
         return (
             mx.stack(tokens, axis=1),
@@ -449,15 +496,8 @@ class VanillaMarkovProposalHead:
         return output[0]
 
 
-def dspark_spec(model: DSparkModel, *, draft_topk: int | None = None) -> Any:
+def dspark_spec(model: DSparkModel, *, draft_topk: int | None = None) -> BlockDraftSpec:
     """Build a :class:`BlockDraftSpec` for a Qwen3 DSpark model."""
-    from vllm_metal.v1.block_draft_paged import (
-        BlockDraftGeometry,
-        BlockDraftSpec,
-        ConcatLinearMixer,
-    )
-    from vllm_metal.v1.dflash import DFlashTargetCapture, Qwen3BlockLayers
-
     backbone = model.backbone
     cfg = backbone.config
     return BlockDraftSpec(

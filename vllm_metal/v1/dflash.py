@@ -19,7 +19,11 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Qwen3 DFlash checkpoint weights, target capture, and paged BlockDraftSpec."""
+"""Qwen3 DFlash checkpoint weights, target capture, and paged BlockDraftSpec.
+
+Adapted from z-lab/dflash's model_mlx.py at 07ebd93db9f472af339b644bb70221ad8428328a.
+The caller owns the target embedding, output projection, and captured features.
+"""
 
 from __future__ import annotations
 
@@ -35,6 +39,11 @@ import mlx.nn as nn
 from mlx_lm.models.qwen3 import MLP
 
 from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture, _Output
+from vllm_metal.v1.block_draft_paged import (
+    BlockDraftGeometry,
+    BlockDraftSpec,
+    ConcatLinearMixer,
+)
 from vllm_metal.v1.draft_checkpoint import (
     COMMON_DRAFT_OPTIONS,
     default_rope_theta,
@@ -206,7 +215,13 @@ class DFlashConfig:
 
 
 class DFlashTargetCapture(AuxHiddenStateCapture):
-    """Adapt native Qwen3 capture to DFlash's HF hidden-state tuple contract."""
+    """Adapt native Qwen3 capture to DFlash's HF hidden-state tuple contract.
+
+    The shared bridge always observes pre-norm decoder outputs. HF replaces
+    its last hidden-state entry with the final normalized output, so only a
+    checkpoint tap at target layer N-1 needs the target's final norm here.
+    The target owns its parameters; captured features remain call-scoped.
+    """
 
     def __init__(self, target: nn.Module, config: DFlashConfig) -> None:
         config.validate_target(vars(target.args))
@@ -245,7 +260,10 @@ class _Attention(nn.Module):
         self.k_norm = nn.RMSNorm(config.head_dim, eps=config.rms_norm_eps)
 
     def project_block(
-        self, x: mx.array, rope: nn.RoPE, offset: int | mx.array
+        self,
+        x: mx.array,
+        rope: nn.RoPE,
+        offset: int | mx.array,
     ) -> tuple[mx.array, mx.array, mx.array]:
         batch, width, _ = x.shape
         q = self.q_norm(
@@ -298,15 +316,12 @@ class DFlashModel(nn.Module):
         self.rope = nn.RoPE(config.head_dim, traditional=False, base=config.rope_theta)
 
     def validate_anchors(self, anchors: mx.array) -> None:
+        """Synchronously validate external token IDs before entering the draft loop."""
         validate_anchors(anchors, self.config.vocab_size, name="DFlash")
 
 
-def load_dflash(
-    path: str | Path,
-    *,
-    target_config: Mapping[str, Any],
-) -> DFlashModel:
-    """Validate the target before loading a single-file z-lab or Speculators checkpoint."""
+def load_dflash(path: str | Path, *, target_config: Mapping[str, Any]) -> DFlashModel:
+    """Validate the target before loading a local, single-file z-lab or Speculators checkpoint."""
     path = Path(path)
     raw = json.loads((path / "config.json").read_text())
     if raw.get("speculators_model_type") == "dflash":
@@ -316,6 +331,8 @@ def load_dflash(
         model = DFlashModel(
             config, context_windows=windows, causal_blocks=causal_blocks
         )
+        # Speculators stores copies of the verifier's embedding and head but
+        # uses the verifier's own at runtime, as DFlash does here.
         skip = frozenset({"embed_tokens.weight", "lm_head.weight"})
     else:
         config = DFlashConfig.from_dict(raw)
@@ -340,6 +357,8 @@ class Qwen3BlockLayers:
         k = attn.k_norm(
             attn.k_proj(context).reshape(-1, cfg.num_key_value_heads, cfg.head_dim)
         )
+        # Treat packed tokens as a batch of one-token rows, allowing each
+        # request's absolute position to be passed to native RoPE.
         k = self.model.rope(k[:, :, None, :], offset=offsets)[:, :, 0, :]
         v = attn.v_proj(context).reshape(k.shape)
         return k, v
@@ -354,6 +373,8 @@ class Qwen3BlockLayers:
         layer = self.model.layers[layer_idx]
         x = layer.input_layernorm(state)
         q, bk, bv = layer.self_attn.project_block(x, self.model.rope, offsets)
+        # Transpose/reshape may preserve head-major storage. The Metal
+        # attention and scatter kernels require dense token rows.
         q_rows = mx.contiguous(q.transpose(0, 2, 1, 3)).reshape(
             -1, cfg.num_attention_heads, cfg.head_dim
         )
@@ -433,7 +454,9 @@ class ParallelProposalHead:
         project: Callable[[mx.array], mx.array] | None = None,
     ) -> mx.array:
         project_fn = self.project if project is None else project
-        # Normalize after slicing so the borrowed head receives contiguous rows.
+        # Slice before normalization, as in the reference. Normalization produces
+        # contiguous rows for the borrowed head; a strided BF16 slice can select
+        # a different quantized projection kernel for batched one-token drafts.
         logits = project_fn(self.model.norm(state[:, 1:]))
         if logits.shape != (
             anchors.shape[0],
@@ -452,14 +475,8 @@ def dflash_spec(
     *,
     embed: Callable[[mx.array], mx.array] | None = None,
     project: Callable[[mx.array], mx.array] | None = None,
-) -> Any:
+) -> BlockDraftSpec:
     """Build a :class:`BlockDraftSpec` for a Qwen3 DFlash model."""
-    from vllm_metal.v1.block_draft_paged import (
-        BlockDraftGeometry,
-        BlockDraftSpec,
-        ConcatLinearMixer,
-    )
-
     cfg = model.config
 
     def missing_borrowed(*_args: Any) -> mx.array:

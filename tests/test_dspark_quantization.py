@@ -325,8 +325,8 @@ def test_builder_loads_checkpoint_with_requested_quantization(
         BlockDraftProposer, "_checkpoint_path", lambda *a, **kw: tmp_path
     )
     proposer = BlockDraftProposer.build(runner)
-    assert proposer.draft_model.embed_tokens.weight.dtype == dtype
+    assert proposer.spec.draft_model.embed_tokens.weight.dtype == dtype
     assert proposer.max_model_len == 32
-    assert isinstance(proposer.draft_model.lm_head, nn.QuantizedLinear) == (
+    assert isinstance(proposer.spec.draft_model.lm_head, nn.QuantizedLinear) == (
         quantization == "q4"
     )

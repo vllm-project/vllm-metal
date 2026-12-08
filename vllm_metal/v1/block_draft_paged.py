@@ -94,6 +94,7 @@ class BlockLayerRunner(Protocol):
 class ProposalHead(Protocol):
     """Axis 3: block embedding construction and token proposal head."""
 
+    # DFlash predicts after its anchor; DSpark predicts from its anchor.
     extra_slots: int
     tokens_kwargs: Mapping[str, Any]
 
@@ -193,6 +194,8 @@ class BlockDraftPagedCache:
             for group in storage.config.kv_cache_groups
             if any(name in group.layer_names for name in layer_names)
         ]
+        # Every forward receives ONE scheduler table. Different groups own
+        # different block IDs and may overlay the same physical cache bytes.
         if len(groups) != 1 or not set(layer_names).issubset(groups[0].layer_names):
             raise ValueError("Block draft layers must share one scheduler cache group")
         layouts = {
@@ -248,7 +251,11 @@ class BlockDraftPagedCache:
         features: Sequence[mx.array],
         spans: Sequence[tuple[Sequence[int], int, int]],
     ) -> None:
-        """Write packed committed feature rows at their absolute positions."""
+        """Write packed committed feature rows at their absolute positions.
+
+        Each span is (scheduler block IDs, first position, row count). Features
+        contain exactly those rows, in span order, without rejected target rows.
+        """
         positions: list[int] = []
         slots: list[int] = []
         for blocks, start, count in spans:
@@ -286,7 +293,14 @@ class BlockDraftPagedCache:
         embed: Callable[[mx.array], mx.array],
         finish: Callable[[Any, mx.array], _Result],
     ) -> Callable[[mx.array, Sequence[tuple[Sequence[int], int]]], _Result]:
-        """Compile checkpoint-specific embeddings and heads around paged block attention."""
+        """Compile checkpoint-specific embeddings/heads around shared attention.
+
+        ``width`` is the actual write span: K+1 for DFlash and K for DSpark.
+        ``finish`` receives unnormalized block states and the anchor IDs, so
+        each checkpoint keeps its own prediction alignment and normalization.
+        Fixed-size block tables and device offsets allow replay as context grows.
+        Scatter outputs remain explicit dependencies of the shared storage.
+        """
         spec = self.spec
         cfg = spec.geometry
         if type(width) is not int or not 1 <= width <= cfg.block_size:
@@ -313,6 +327,8 @@ class BlockDraftPagedCache:
             for i in range(cfg.num_hidden_layers):
                 q, bk, bv, saved = spec.layers.begin_block_layer(i, state, offsets)
                 k, v = get_ops().reshape_and_cache(bk, bv, keys[i], values[i], slots)
+                # Speculators anchors its prefix window at the block start.
+                # Its sliding layers may also use causal attention inside a block.
                 window = cfg.context_windows[i]
                 bidi_block = width > 1 and not (
                     window is not None and cfg.causal_blocks
@@ -330,6 +346,7 @@ class BlockDraftPagedCache:
                     self.block_size,
                     self.max_model_len,
                     -1 if window is None else window,
+                    # A one-position block has no future block rows.
                     mm_prefix_ranges=ranges if bidi_block else None,
                     block_anchored_window=window is not None,
                 )
@@ -383,7 +400,11 @@ class BlockDraftPagedCache:
     def compile_draft(
         self, *, num_draft_tokens: int, **kwargs: Any
     ) -> Callable[..., Any]:
-        """Compile paged block attention + checkpoint proposal head."""
+        """Compile paged block attention + checkpoint proposal head.
+
+        Validate external anchor values with the model's ``validate_anchors``
+        before the repeated forward. Metadata validation remains in the graph.
+        """
         cfg = self.spec.geometry
         head = self.spec.head
         validate_num_draft_tokens(

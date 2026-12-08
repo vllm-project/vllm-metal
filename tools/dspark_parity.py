@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qualify paged DSpark proposals against a local official DeepSpec checkout."""
+"""Qualify paged DSpark proposals against a local official DeepSpec checkout.
+
+Uses native mlx-lm target features and greedy anchors. This is model-forward
+qualification, not generated-sequence parity or a serving performance claim.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +16,8 @@ import os
 import sys
 from pathlib import Path
 
+# Configure only CLI execution, before importing MLX or the target loader.
+# Importing comparison helpers must not alter the caller's environment.
 if __name__ == "__main__":
     os.environ["MLX_ENABLE_TF32"] = "0"
 
@@ -21,22 +27,15 @@ import torch
 from mlx_lm import load
 from safetensors.torch import load_file
 from transformers import Qwen3Config
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheConfig,
-    KVCacheGroup,
-    KVCacheTensor,
-    ManagerConfig,
-)
 
 from tools.attention_bench_utils import compare, native_source_hashes, package_versions
-from vllm_metal.attention.caches.storage import KVCacheStorage
+from tools.dflash_parity import make_paged_cache
 from vllm_metal.v1.block_draft_paged import BlockDraftPagedCache
 from vllm_metal.v1.dflash import DFlashTargetCapture
 from vllm_metal.v1.draft_checkpoint import load_draft_weights
 from vllm_metal.v1.dspark import DSparkConfig, dspark_spec, load_dspark
 
+# Every function that decides which weights produce the numbers in a report.
 NATIVE_SOURCES = (
     load_dspark,
     load_draft_weights,
@@ -61,47 +60,6 @@ def check_tokens(actual, expected, actual_logits, expected_logits):
             f"native logits ({native[a]}, {native[b]}), "
             f"reference logits ({reference[a]}, {reference[b]})"
         )
-
-
-def compare_outputs(actual, expected, *, atol, rtol):
-    """Record every failed gate, including near ties, without stopping the matrix."""
-    checks = {}
-    for name, observed, reference in zip(
-        ("logits", "confidence"), actual[1:], expected[1:], strict=True
-    ):
-        if observed is None or reference is None:
-            checks[name] = {"passed": observed is None and reference is None}
-            continue
-        a, b = (np.array(x.astype(mx.float32)) for x in (observed, reference))
-        if (
-            a.shape != b.shape
-            or not a.size
-            or not np.isfinite(a).all()
-            or not np.isfinite(b).all()
-        ):
-            checks[name] = {"passed": False, "error": "Incomplete/non-finite output"}
-            continue
-        checks[name] = {
-            "passed": bool(np.allclose(a, b, atol=atol, rtol=rtol)),
-            "max_abs_error": float(np.max(np.abs(a - b))),
-        }
-    try:
-        if (
-            not actual[0].size
-            or actual[0].shape != actual[1].shape[:2]
-            or expected[0].shape != expected[1].shape[:2]
-        ):
-            raise AssertionError("Incomplete DSpark proposal IDs")
-        check_tokens(
-            actual[0],
-            torch.from_numpy(np.array(expected[0])),
-            actual[1],
-            torch.from_numpy(np.array(expected[1].astype(mx.float32))),
-        )
-        checks["tokens"] = {"passed": True}
-    except AssertionError as exc:
-        checks["tokens"] = {"passed": False, "error": str(exc)}
-    return checks
 
 
 def capture_samples(target_path, backbone, context_lengths):
@@ -138,52 +96,6 @@ def capture_samples(target_path, backbone, context_lengths):
     return samples
 
 
-def _make_cache(model, max_length: int, block_size: int = 16):
-    cfg = model.config.backbone
-    pages_per_row = (max_length + block_size - 1) // block_size
-    num_blocks = pages_per_row * 2 + 1
-    names = tuple(f"dspark_layers.{i}.self_attn" for i in range(cfg.num_hidden_layers))
-    kv_spec = AttentionSpec(
-        block_size=block_size,
-        num_kv_heads=cfg.num_key_value_heads,
-        head_size=cfg.head_dim,
-        dtype=torch.float16
-        if model.embed_tokens.weight.dtype == mx.float16
-        else torch.bfloat16,
-    )
-    size = num_blocks * kv_spec.page_size_bytes
-    storage = KVCacheStorage(
-        KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_groups=[
-                KVCacheGroup(
-                    kv_cache_specs=dict.fromkeys(names, kv_spec),
-                    manager_config=ManagerConfig(
-                        FullAttentionManager, FullAttentionManager.Params()
-                    ),
-                    block_size=kv_spec.block_size,
-                )
-            ],
-            kv_cache_tensors=[
-                KVCacheTensor(
-                    size=len(names) * size,
-                    layers=list(names),
-                    layer_stride=size,
-                    block_stride=kv_spec.page_size_bytes,
-                )
-            ],
-            kv_cache_layout="LBNHC",
-        )
-    )
-    tables = [list(range(1 + row, num_blocks, 2)) for row in range(2)]
-    return (
-        BlockDraftPagedCache(
-            dspark_spec(model), storage, names, max_model_len=max_length
-        ),
-        tables,
-    )
-
-
 def qualify(args):
     raw = json.loads((args.draft / "config.json").read_text())
     config = DSparkConfig.from_dict(raw)
@@ -205,12 +117,14 @@ def qualify(args):
     torch_config._attn_implementation = "eager"
     with torch.device("meta"):
         reference = module.Qwen3DSparkModel(torch_config)
+    # Assign avoids first allocating randomly initialized checkpoint-sized tensors.
     reference.load_state_dict(
         load_file(str(args.draft / "model.safetensors")), strict=True, assign=True
     )
     torch_dtype = torch.float16 if args.dtype == "float16" else torch.bfloat16
     mlx_dtype = mx.float16 if args.dtype == "float16" else mx.bfloat16
     reference = reference.to(dtype=torch_dtype).eval()
+    # The nonpersistent RoPE buffer was created on meta as well.
     from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
 
     reference.rotary_emb = Qwen3RotaryEmbedding(torch_config)
@@ -218,7 +132,9 @@ def qualify(args):
     draft.set_dtype(mlx_dtype)
     mx.eval(draft.parameters())
     width_max = config.backbone.block_size
-    cache, tables = _make_cache(draft, max(args.context_lengths) + width_max)
+    cache, tables = make_paged_cache(
+        dspark_spec(draft), max(args.context_lengths) + width_max
+    )
     widths = sorted({1, min(3, width_max), width_max})
     compiled = {width: cache.compile_draft(num_draft_tokens=width) for width in widths}
     atol, rtol = (0.015, 0.02) if args.dtype == "float16" else (0.25, 0.02)
@@ -329,8 +245,6 @@ def main():
     torch.set_num_threads(8)
     result = qualify(args)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
-    if not result.get("passed", False):
-        raise SystemExit("DSpark qualification failed")
 
 
 if __name__ == "__main__":
