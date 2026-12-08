@@ -8,6 +8,7 @@ attention runtime uses to install its wrappers — fail-loud, no silent skip.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -117,4 +118,47 @@ def walk_and_wrap(
         if wrapper is not attn:
             setattr(layer, attn_attr, wrapper)
         patched += 1
+    return patched
+
+
+def walk_and_wrap_modules(
+    model: Any,
+    wrap_module: Any,
+    *,
+    layer_modules: Mapping[int, Sequence[str]],
+) -> int:
+    """Wrap every named state submodule on each planned layer.
+
+    ``layer_modules`` maps a model layer index to the attribute names that
+    layer hosts. A layer may appear once with several names, which is how a
+    decoder layer hosting two state families is patched. A missing attribute
+    is a plan/model mismatch and raises.
+
+    Returns the number of patched modules.
+    """
+    layers = find_layers(model)
+    patched = 0
+    for layer_idx in sorted(layer_modules):
+        if layer_idx >= len(layers):
+            raise RuntimeError(
+                f"walk_and_wrap_modules: layer {layer_idx} is outside the model's "
+                f"{len(layers)} layers."
+            )
+        layer = layers[layer_idx]
+        for attr_name in layer_modules[layer_idx]:
+            if not hasattr(layer, attr_name):
+                raise RuntimeError(
+                    f"walk_and_wrap_modules: layer {layer_idx} has no "
+                    f"{attr_name!r} module planned as a state owner."
+                )
+            module = getattr(layer, attr_name)
+            wrapper = wrap_module(layer_idx, attr_name, module)
+            if wrapper is None:
+                raise RuntimeError(
+                    f"walk_and_wrap_modules: wrap_module returned None for layer "
+                    f"{layer_idx} {attr_name!r}; it must return a wrapper or raise."
+                )
+            if wrapper is not module:
+                setattr(layer, attr_name, wrapper)
+            patched += 1
     return patched

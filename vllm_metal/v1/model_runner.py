@@ -1494,7 +1494,7 @@ class MetalModelRunner:
         # or dropped when that step's verification resolved); start clean.
         hybrid_runtime = self._paged_attention_runtime
         if isinstance(hybrid_runtime, HybridPagedAttentionRuntime):
-            hybrid_runtime.state_cache.spec_verify_stash = None
+            hybrid_runtime.spec_verify_cache().spec_verify_stash = None
         num_decode_tokens = sum(segment.num_query_tokens for segment in decode_segments)
         has_pooling_work = self._has_paged_pooling_work(prefill_reqs, decode_reqs)
 
@@ -2133,7 +2133,7 @@ class MetalModelRunner:
         # accepts its full span, the staged updates need no re-scan.
         hybrid_runtime = self._paged_attention_runtime
         if isinstance(hybrid_runtime, HybridPagedAttentionRuntime):
-            state_cache = hybrid_runtime.state_cache
+            state_cache = hybrid_runtime.spec_verify_cache()
             if state_cache.spec_verify_stash is not None:
                 committed_rows = [len(ids) for ids in decode_token_ids]
                 apply_spec_decode_acceptance(

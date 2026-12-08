@@ -28,9 +28,14 @@ from vllm_metal.attention.impls.sdpa import is_sdpa
 from vllm_metal.attention.impls.sdpa_wrapper import (
     SDPAPagedAttentionWrapper,
 )
-from vllm_metal.attention.patching import DEFAULT_ATTN_ATTR_NAMES, walk_and_wrap
+from vllm_metal.attention.patching import (
+    DEFAULT_ATTN_ATTR_NAMES,
+    find_layers,
+    walk_and_wrap,
+    walk_and_wrap_modules,
+)
 from vllm_metal.attention.runtime.base import PagedAttentionRuntimeBase
-from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
+from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan, StateFamilyPlan
 from vllm_metal.attention.state import (
     AlignStateManager,
     StateCoordinator,
@@ -216,27 +221,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         state = self._require_state()
         layer_plan = self._hybrid_plan.layers
 
-        def wrap_layer(layer_idx: int, attn: Any) -> Any:
-            if layer_plan.is_state_layer(layer_idx):
-                family_plan = self._hybrid_plan.family_for_layer(layer_idx)
-                if family_plan is None:
-                    raise RuntimeError(
-                        f"Hybrid patch_model: layer {layer_idx} is a state layer "
-                        "but the plan assigns it to no family."
-                    )
-                family = family_plan.family
-                cache_idx = family_plan.local_index(layer_idx)
-                state_cache = state.unit_for_layer(layer_idx).cache
-                if isinstance(attn, family.wrapper_cls):
-                    attn.rebind_state_cache(state_cache, cache_idx=cache_idx)
-                    return attn
-                if family.is_state_module(attn):
-                    return family.wrapper_cls(attn, layer_idx, cache_idx, state_cache)
-                raise RuntimeError(
-                    f"Hybrid patch_model: layer {layer_idx} is a state layer in "
-                    f"the hybrid plan but {type(attn).__name__} is not a "
-                    f"{family.label!r} state module."
-                )
+        def wrap_attention(layer_idx: int, attn: Any) -> Any:
             cache_idx = layer_plan.attention_cache_index(layer_idx)
             if isinstance(attention_cache, MLAPagedLatentCache):
                 if isinstance(attn, MLAPagedAttentionWrapper):
@@ -269,19 +254,79 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 f"the hybrid plan but {type(attn).__name__} is not SDPA."
             )
 
-        # Stateless layers keep their module; only plan-owned layers are probed.
+        def wrap_state_module(layer_idx: int, attr_name: str, module: Any) -> Any:
+            family_plan = state_module_owners[(layer_idx, attr_name)]
+            family = family_plan.family
+            cache_idx = family_plan.local_index(layer_idx)
+            state_cache = state.unit_for_module(layer_idx, family.layer_name).cache
+            if isinstance(module, family.wrapper_cls):
+                module.rebind_state_cache(state_cache, cache_idx=cache_idx)
+                return module
+            if family.is_state_module(module):
+                return family.wrapper_cls(module, layer_idx, cache_idx, state_cache)
+            raise RuntimeError(
+                f"Hybrid patch_model: layer {layer_idx} {attr_name!r} is a state "
+                f"module in the hybrid plan but {type(module).__name__} is not a "
+                f"{family.label!r} state module."
+            )
+
         state_attr_names = tuple(
             dict.fromkeys(
                 family_plan.family.layer_name
                 for family_plan in self._hybrid_plan.state_families
             )
         )
-        return walk_and_wrap(
+        layers = find_layers(model)
+        state_layer_modules: dict[int, list[str]] = {}
+        state_module_owners: dict[tuple[int, str], StateFamilyPlan] = {}
+        for family_plan in self._hybrid_plan.state_families:
+            family = family_plan.family
+            for layer_idx in family_plan.layers:
+                layer = layers[layer_idx]
+                attr_name = None
+                candidate_module = None
+                for candidate in (family.layer_name, *DEFAULT_ATTN_ATTR_NAMES):
+                    if not hasattr(layer, candidate):
+                        continue
+                    module = getattr(layer, candidate)
+                    if candidate_module is None:
+                        candidate_module = module
+                    if family.is_state_module(module) or isinstance(
+                        module, family.wrapper_cls
+                    ):
+                        attr_name = candidate
+                        break
+                if attr_name is None:
+                    if candidate_module is not None:
+                        raise RuntimeError(
+                            f"Hybrid patch_model: layer {layer_idx} is a state "
+                            f"layer in the hybrid plan but "
+                            f"{type(candidate_module).__name__} is not a "
+                            f"{family.label!r} state module."
+                        )
+                    raise RuntimeError(
+                        f"Hybrid patch_model: layer {layer_idx} has no module "
+                        f"matching the {family.label!r} state family."
+                    )
+                key = (layer_idx, attr_name)
+                if key in state_module_owners:
+                    raise RuntimeError(
+                        f"Hybrid patch_model: layer {layer_idx} {attr_name!r} is "
+                        "claimed by more than one state family."
+                    )
+                state_module_owners[key] = family_plan
+                state_layer_modules.setdefault(layer_idx, []).append(attr_name)
+
+        patched = walk_and_wrap(
             model,
-            wrap_layer,
-            only_layers=[*layer_plan.attention_indices, *layer_plan.state_indices],
+            wrap_attention,
+            only_layers=list(layer_plan.attention_indices),
             attr_names=(*DEFAULT_ATTN_ATTR_NAMES, *state_attr_names),
         )
+        patched += walk_and_wrap_modules(
+            model, wrap_state_module, layer_modules=state_layer_modules
+        )
+        return patched
 
     @property
     def kv_cache(self) -> MetalPagedKVCache | MLAPagedLatentCache:
@@ -291,6 +336,17 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         if self._state is None:
             raise RuntimeError("state coordinator accessed before initialize()")
         return self._state
+
+    def spec_verify_cache(self) -> PagedStateCache:
+        """Return the sole family cache that implements verify/rollback."""
+        state = self._require_state()
+        if len(state.units) != 1 or not state.units[0].plan.family.supports_spec_verify:
+            raise NotImplementedError(
+                "speculative decoding requires exactly one state family with "
+                "verify-span rollback support; this plan has "
+                f"{[unit.plan.family.label for unit in state.units]}"
+            )
+        return state.units[0].cache
 
     @property
     def state_cache(self) -> PagedStateCache:
