@@ -26,6 +26,7 @@ static bool set_paged_dispatch_diagnostics(bool enabled) {
   g_last_fallback_reason.store(
       PagedFallbackReason::None, std::memory_order_relaxed);
   g_last_gqa_partition.store(0, std::memory_order_relaxed);
+  g_last_gqa_partitions.store(0, std::memory_order_relaxed);
   g_last_gqa_requests.store(0, std::memory_order_relaxed);
   g_last_nax_split.store(-1, std::memory_order_relaxed);
   g_last_nax_heads_per_tg.store(0, std::memory_order_relaxed);
@@ -47,9 +48,12 @@ static int gqa_decode_batch_plan_for_shape(
       sliding_window);
 }
 
-static void check_gqa_test_reducer_size(int max_seq_len) {
-  const int64_t partitions =
-      (static_cast<int64_t>(max_seq_len) + kGqaPartitionSize - 1) / kGqaPartitionSize;
+static void check_gqa_test_reducer_size(
+    int max_seq_len, int partition_size = kGqaPartitionSize,
+    bool use_turboquant = false) {
+  const int psize = partition_size > 0 ? partition_size : kGqaPartitionSize;
+  const int64_t partitions = (static_cast<int64_t>(max_seq_len) + psize - 1) / psize;
+  if (!use_turboquant && partitions <= 1) return;
   if (kernels::paged_reduce_threadgroup_bytes(partitions) >
       metal::device(Device::gpu).mtl_device()->maxThreadgroupMemoryLength()) {
     throw std::invalid_argument("GQA test reducer exceeds the device threadgroup memory limit");
@@ -74,8 +78,6 @@ static const char* paged_fallback_reason_name(PagedFallbackReason reason) {
       return "unmarked_decode_rows";
     case PagedFallbackReason::UnsupportedDtype:
       return "unsupported_dtype";
-    case PagedFallbackReason::AttentionSinks:
-      return "attention_sinks";
     case PagedFallbackReason::LogitSoftcap:
       return "logit_softcap";
     case PagedFallbackReason::ZeroSlidingWindow:
@@ -210,6 +212,11 @@ NB_MODULE(_paged_ops, m) {
   }, "Partition selected by the most recent recorded paged eval, or zero "
      "when disabled, cleared or on a fallback. "
      "Process-wide diagnostic; not a request trace or routing input.");
+  m.def("last_gqa_num_partitions", []() {
+    return g_last_gqa_partitions.load(std::memory_order_relaxed);
+  }, "Partition count launched by the most recent recorded GQA dispatch "
+     "(1 on the single-pass direct-output path, >1 on split-KV), or zero "
+     "when disabled, cleared or on a fallback.");
   m.def("last_gqa_num_requests", []() {
     return g_last_gqa_requests.load(std::memory_order_relaxed);
   }, "Number of requests in the most recent recorded GQA dispatch, or zero "
@@ -322,17 +329,26 @@ NB_MODULE(_paged_ops, m) {
            float scale, const array& tables, const array& lengths,
            int block_size, int max_seq_len,
            const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
-           int sliding_window) {
+           int sliding_window, int partition_size,
+           const array* sinks, const array* relative_bias) {
           if (sliding_window == 0 || sliding_window < -1) {
             throw std::invalid_argument("GQA test sliding_window must be -1 or positive");
           }
+          if (partition_size < 0 || (partition_size > 0 && partition_size % block_size != 0)) {
+            throw std::invalid_argument("GQA test partition_size must be 0 or a positive multiple of block_size");
+          }
+          const bool gqa_score_terms =
+              relative_bias != nullptr || (sinks != nullptr && sinks->ndim() == 2);
+          const bool shape_ok = gqa_score_terms
+              ? gqa_decode_kernel_supported(q.shape(1), k.shape(2),
+                                            q.shape(2), block_size)
+              : gqa_decode_geometry_supported(q.shape(1), k.shape(2),
+                                              q.shape(2), block_size);
           if (q.ndim() != 3 || q.shape(0) < 1 || k.ndim() != 4 ||
               k.shape() != v.shape() || k.strides() != v.strides() ||
               (q.dtype() != float16 && q.dtype() != bfloat16) ||
               k.dtype() != q.dtype() || v.dtype() != q.dtype() ||
-              k.shape(3) != q.shape(2) ||
-              !gqa_decode_geometry_supported(q.shape(1), k.shape(2),
-                                             q.shape(2), block_size) ||
+              k.shape(3) != q.shape(2) || !shape_ok ||
               k.shape(1) % block_size != 0 ||
               tables.ndim() != 2 || tables.shape(0) != q.shape(0) ||
               tables.dtype() != int32 || lengths.ndim() != 1 ||
@@ -343,17 +359,22 @@ NB_MODULE(_paged_ops, m) {
           }
           // A window bounds the partitions to the visible span.
           check_gqa_test_reducer_size(
-              sliding_window > 0 ? std::min(max_seq_len, sliding_window) : max_seq_len);
+              sliding_window > 0 ? std::min(max_seq_len, sliding_window) : max_seq_len,
+              partition_size, /*use_turboquant=*/false);
           auto cu = arange(q.shape(0) + 1, int32);
           return paged_attention_primitive_fn(
               q, k, v, k.shape(2), scale, 0.f, tables, lengths, cu,
               block_size, max_seq_len, sliding_window, false, "", nullptr, nullptr,
-              nullptr, nullptr, 3, 1, nullptr, nullptr, q.shape(0), q.shape(0),
-              max_seq_len, /*gqa_disabled=*/false, /*force_gqa=*/true, gqa_length_plan);
+              nullptr, nullptr, 3, 1, sinks, nullptr, q.shape(0), q.shape(0),
+              max_seq_len, /*gqa_disabled=*/false, /*force_gqa=*/true,
+              gqa_length_plan, -1, -1, partition_size, relative_bias);
         }, nb::arg("query"), nb::arg("key_cache"), nb::arg("value_cache"),
         nb::arg("scale"), nb::arg("block_tables"), nb::arg("seq_lens"),
         nb::arg("block_size"), nb::arg("max_seq_len"),
         nb::arg("gqa_length_plan") = nb::none(), nb::arg("sliding_window") = -1,
+        nb::arg("partition_size") = 0,
+        nb::arg("sinks").none() = nb::none(),
+        nb::arg("relative_bias").none() = nb::none(),
         "Force the GQA producer for one decode token per request. A positive "
         "sliding_window runs the windowed producer.");
 
@@ -364,7 +385,11 @@ NB_MODULE(_paged_ops, m) {
            const std::string& quant_type, int v_bits,
            float scale, const array& tables, const array& lengths,
            int block_size, int max_seq_len,
-           const std::optional<GqaDecodeLengthPlan>& gqa_length_plan) {
+           const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
+           int partition_size) {
+          if (partition_size < 0 || (partition_size > 0 && partition_size % block_size != 0)) {
+            throw std::invalid_argument("GQA test partition_size must be 0 or a positive multiple of block_size");
+          }
           if (q.ndim() != 3 || q.shape(0) < 1 || k.ndim() != 4 || v.ndim() != 4 ||
               (q.dtype() != float16 && q.dtype() != bfloat16) ||
               (k.dtype() != int8 && k.dtype() != uint8) || v.dtype() != uint8 ||
@@ -386,14 +411,16 @@ NB_MODULE(_paged_ops, m) {
             throw std::invalid_argument(
                 "GQA TurboQuant test entry requires supported one-token decode rows");
           }
-          check_gqa_test_reducer_size(max_seq_len);
+          check_gqa_test_reducer_size(
+              max_seq_len, partition_size, /*use_turboquant=*/true);
           auto cu = arange(q.shape(0) + 1, int32);
           return paged_attention_primitive_fn(
               q, k, v, k.shape(2), scale, 0.f, tables, lengths, cu,
               block_size, max_seq_len, -1, true, quant_type, &key_scale_cache,
               &value_scale_cache, &key_zero_cache, &v_centroids, v_bits, 1,
               nullptr, nullptr, q.shape(0), q.shape(0), max_seq_len,
-              /*gqa_disabled=*/false, /*force_gqa=*/true, gqa_length_plan);
+              /*gqa_disabled=*/false, /*force_gqa=*/true, gqa_length_plan,
+              -1, -1, partition_size);
         }, nb::arg("query"), nb::arg("key_cache"), nb::arg("value_cache"),
         nb::arg("key_scale_cache"), nb::arg("value_scale_cache"),
         nb::arg("key_zero_cache"), nb::arg("v_centroids"),
@@ -401,6 +428,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("scale"), nb::arg("block_tables"), nb::arg("seq_lens"),
         nb::arg("block_size"), nb::arg("max_seq_len"),
         nb::arg("gqa_length_plan") = nb::none(),
+        nb::arg("partition_size") = 0,
         "Force the GQA producer for one decode token per request over a TurboQuant cache.");
 
   // Paged attention primitive (read-only): dispatches paged_attention_v2_online.
@@ -426,7 +454,8 @@ NB_MODULE(_paged_ops, m) {
            int num_decode_tokens,
            int max_decode_context_len, bool gqa_disabled,
            const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
-           int nax_split_hint, int nax_prefill_split_hint) {
+           int nax_split_hint, int nax_prefill_split_hint,
+           const array* relative_bias) {
           return paged_attention_primitive_fn(
               query, key_cache, value_cache,
               num_kv_heads, scale, softcap,
@@ -437,7 +466,8 @@ NB_MODULE(_paged_ops, m) {
               window_seqlen_q, sinks, mm_prefix_ranges, num_decode_requests,
               num_decode_tokens, max_decode_context_len, gqa_disabled,
               /*force_gqa=*/false, gqa_length_plan, nax_split_hint,
-              nax_prefill_split_hint);
+              nax_prefill_split_hint, /*forced_gqa_partition_size=*/0,
+              relative_bias);
         },
         nb::arg("query"),
         nb::arg("key_cache"), nb::arg("value_cache"),
@@ -463,6 +493,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("gqa_length_plan") = nb::none(),
         nb::arg("nax_split_hint") = -1,
         nb::arg("nax_prefill_split_hint") = -1,
+        nb::arg("relative_bias").none() = nb::none(),
         // Window validation may evaluate metadata with a Python-backed reader.
         nb::call_guard<nb::gil_scoped_release>(),
         "Return a lazy paged attention array (read-only). Cache writes are handled "
@@ -470,9 +501,14 @@ NB_MODULE(_paged_ops, m) {
         "longest cu_seqlens_q segment (validated when > 1); small "
         "multi-token batches (spec-decode verification windows) route to "
         "the per-token kernel's window mode.  sinks is an optional float32 "
-        "array of one learned logit per query head (GPT-OSS style attention "
+        "array [heads] or [query rows, heads] of logits (attention "
         "sinks); it joins the softmax denominator without contributing a "
         "value row, and is rejected together with TurboQuant.  "
+        "relative_bias is an optional [query rows, heads, extent] array in query "
+        "dtype: entry d is added after score scaling/softcap at distance d. "
+        "Older keys receive zero bias; causal and window masks still apply. "
+        "2-D sinks and relative_bias run on the tiled prefill and GQA decode "
+        "kernels and are rejected with TurboQuant or float32 queries.  "
         "mm_prefix_ranges is an optional (query rows, 2) int32 array of "
         "inclusive absolute image-block bounds per query row, (-1, -1) "
         "elsewhere (Gemma 4 vision): the tiled prefill kernel unmasks the "

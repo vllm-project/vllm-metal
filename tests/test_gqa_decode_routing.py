@@ -90,8 +90,8 @@ def test_core_count_override_restores_hardware_detection() -> None:
 def test_core_count_override_changes_default_routing() -> None:
     """Production dispatch reads the override through detected_gpu_core_count()."""
     ops = get_ops()
-    # Q=32, KV=8000: 31 full P256 partitions. Eligible iff 31*32 >= 33*cores;
-    # forty cores require 10752 KV, while ten cores can select GQA.
+    # Q=32, KV=8000: 31 full P256 partitions. P256 requires 31*32 >= 33*cores;
+    # forty cores step down to P128, while ten cores select P256.
     ops._override_detected_gpu_core_count_for_test(40)
     try:
         assert ops.detected_gpu_core_count() == 40
@@ -102,7 +102,9 @@ def test_core_count_override_changes_default_routing() -> None:
             seed=41,
             num_decode_requests=1,
         )
-        _assert_fallback("below_work_budget")
+        assert _dispatch_family() == "gqa_decode"
+        assert ops.last_gqa_partition_size() == 128
+        assert _fallback_reason() == ""
         _assert_close(out, ref, mx.bfloat16)
         ops._override_detected_gpu_core_count_for_test(10)
         out, ref = _run_primitive(
@@ -113,6 +115,7 @@ def test_core_count_override_changes_default_routing() -> None:
             num_decode_requests=1,
         )
         assert _dispatch_family() == "gqa_decode"
+        assert ops.last_gqa_partition_size() == 256
         assert _fallback_reason() == ""
         _assert_close(out, ref, mx.bfloat16)
     finally:
@@ -359,13 +362,13 @@ def test_mixed_decode_prefix_reads_translated_pages(
 
 
 def test_long_prefill_does_not_admit_short_decode_prefix(mixed_family):
-    # At 20 cores, 4K is below the GQA gate while an incorrectly counted 8K clears it.
+    # At 20 cores, 4K stays on P128 while an incorrectly counted 8K selects P256.
     lengths = [4096]
     inputs = _mixed_inputs(lengths, prefill_kv=8192)
     plan = get_ops().gqa_decode_length_plan(lengths)
     with _gpu_cores(20):
         _assert_mixed_matches_standalone(
-            inputs, lengths, mixed_family, 0, gqa_length_plan=plan
+            inputs, lengths, mixed_family, 128, gqa_length_plan=plan
         )
 
 
@@ -428,11 +431,7 @@ def test_spec_window_does_not_switch_kernel_family() -> None:
     "feature,expected_reason",
     [
         ({"softcap": 2.0}, "logit_softcap"),
-        # 32 heads x 4 full P256 partitions of a 1024-token window stay below
-        # the work budget on any GPU with more than three cores.
-        ({"sliding_window": 1024}, "below_work_budget"),
         ({"sliding_window": 4096, "turboquant": True}, "turboquant_sliding_window"),
-        ({"sink_value": 12.0}, "attention_sinks"),
     ],
 )
 def test_special_attention_features_use_fallback(feature, expected_reason):
@@ -557,7 +556,7 @@ _ADMISSION_AT_CORE_COUNT = {
 )
 def test_partition_threshold_by_core_count(q, kv, head, block, cores, minimum):
     ops = get_ops()
-    assert ops.gqa_decode_partition_size(q, kv, head, minimum - 1, cores, block) == 0
+    assert ops.gqa_decode_partition_size(q, kv, head, minimum - 1, cores, block) == 128
     assert ops.gqa_decode_partition_size(q, kv, head, minimum, cores, block) == 256
     assert ops.gqa_decode_partition_size(q, kv, head, minimum + 1, cores, block) == 256
 
@@ -619,11 +618,8 @@ def test_default_partition_executes_and_matches_oracle(q, kv, head, block, offse
         block_size=block,
         num_decode_requests=1,
     )
-    expected = GQA_PARTITION_SIZE if offset >= 0 else 0
-    if expected:
-        assert _dispatch_family() == "gqa_decode"
-    else:
-        _assert_fallback()
+    expected = GQA_PARTITION_SIZE if offset >= 0 else 128
+    assert _dispatch_family() == "gqa_decode"
     assert ops.last_gqa_partition_size() == expected
     _assert_close(out, ref, mx.bfloat16)
 
@@ -695,7 +691,7 @@ def test_windowed_work_counts_only_the_visible_span() -> None:
         )
 
     # 16 heads x 4 full P256 partitions per request against 33 x 10.
-    assert partition(5) == 0
+    assert partition(5) == 128
     assert partition(6) == GQA_PARTITION_SIZE
     # The same plan on a full-attention layer counts whole contexts.
     assert ops.gqa_decode_batch_partition_size(16, 8, 256, [100000] * 1, 10, 16) == (
@@ -706,7 +702,7 @@ def test_windowed_work_counts_only_the_visible_span() -> None:
         ops.gqa_decode_batch_partition_size(
             32, 8, 128, [100000] * 2, 10, 16, sliding_window=1024
         )
-        == 0
+        == 128
     )
 
 
@@ -721,17 +717,122 @@ def test_mixed_decode_prefix_takes_windowed_gqa(mixed_family) -> None:
     with _gpu_cores(8):  # budget 264
         mixed = _mixed_call(inputs, gqa_length_plan=plan)
         assert _dispatch_family() == mixed_family
-        assert ops.last_gqa_partition_size() > 0
+        assert ops.last_gqa_partition_size() == 256
         assert ops.last_gqa_num_requests() == len(lengths)
     # Budget 660: met by whole contexts (1296) but not by the visible span, so
-    # the prefix stays on the windowed per-token kernel.
+    # the prefix steps down to P128 rather than taking P256.
     with _gpu_cores(20):
-        established = _mixed_call(inputs, gqa_length_plan=plan)
-        assert ops.last_gqa_partition_size() == 0
-        assert _fallback_reason() == "below_work_budget"
+        stepped = _mixed_call(inputs, gqa_length_plan=plan)
+        assert ops.last_gqa_partition_size() == 128
+        assert _fallback_reason() == ""
     rows = len(lengths)
-    _assert_close(mixed[:rows], established[:rows], mx.bfloat16)
-    assert mx.array_equal(mixed[rows:], established[rows:]).item()
+    _assert_close(mixed[:rows], stepped[:rows], mx.bfloat16)
+    assert mx.array_equal(mixed[rows:], stepped[rows:]).item()
+
+
+@pytest.mark.parametrize(
+    "lengths,sliding_window,cores,expected_partition,expected_num_partitions",
+    [
+        ([128] * 8, -1, 40, 128, 1),
+        ([512], -1, 40, 128, 4),
+        ([4096], 128, 40, 128, 1),
+        ([4096], 1024, 40, 128, 8),
+    ],
+    ids=[
+        "batched_short_1pass",
+        "single_request_512_p128",
+        "window_128_1pass",
+        "window_1024_p128",
+    ],
+)
+def test_short_and_windowed_decode_select_direct_or_p128(
+    lengths: list[int],
+    sliding_window: int,
+    cores: int,
+    expected_partition: int,
+    expected_num_partitions: int,
+) -> None:
+    ops = get_ops()
+    with _gpu_cores(cores):
+        out, ref = _run_primitive(
+            lengths,
+            mx.bfloat16,
+            interleaved=True,
+            seed=88,
+            sliding_window=sliding_window,
+            num_decode_requests=len(lengths),
+            num_decode_tokens=len(lengths),
+            max_decode_context_len=max(lengths),
+            gqa_lengths=lengths,
+        )
+        assert _dispatch_family() == "gqa_decode"
+        assert _fallback_reason() == ""
+        assert ops.last_gqa_partition_size() == expected_partition
+        assert ops.last_gqa_num_partitions() == expected_num_partitions
+    _assert_close(out, ref, mx.bfloat16)
+
+
+def test_mixed_decode_prefix_runs_single_pass_gqa_concurrently(mixed_family) -> None:
+    lengths = [96, 128]
+    inputs = _mixed_inputs(lengths, prefill_kv=64)
+    plan = get_ops().gqa_decode_length_plan(lengths)
+    with _gpu_cores(40):
+        _mixed_call(inputs, gqa_length_plan=plan)
+        assert get_ops().last_gqa_num_partitions() == 1
+        _assert_mixed_matches_standalone(
+            inputs, lengths, mixed_family, 128, gqa_length_plan=plan
+        )
+
+
+@pytest.mark.parametrize(
+    "lengths,sliding_window,block_size,expected_partitions",
+    [
+        ([128], -1, 16, 1),
+        ([2048], 1024, 8, 8),
+    ],
+    ids=["direct_1pass", "windowed_2pass_bs8"],
+)
+@pytest.mark.parametrize(
+    "feature",
+    [
+        {"sink_value": 2.0},
+        {"query_sinks": True},
+        {"bias_extent": 64},
+        {"query_sinks": True, "bias_extent": 1024},
+    ],
+    ids=["head_sinks", "query_sinks", "relative_bias", "inkling_both"],
+)
+def test_score_terms_route_to_gqa_decode(
+    lengths: list[int],
+    sliding_window: int,
+    block_size: int,
+    expected_partitions: int,
+    feature: dict[str, object],
+) -> None:
+    ops = get_ops()
+    # 1-D sinks without relative_bias use the calibrated geometry table.
+    if set(feature) == {"sink_value"}:
+        block_size = 16
+    with _gpu_cores(40):
+        out, ref = _run_primitive(
+            lengths,
+            mx.bfloat16,
+            interleaved=True,
+            seed=93,
+            num_query_heads=24,
+            num_kv_heads=8,
+            head_size=128,
+            block_size=block_size,
+            sliding_window=sliding_window,
+            num_decode_requests=len(lengths),
+            num_decode_tokens=len(lengths),
+            max_decode_context_len=max(lengths),
+            **feature,
+        )
+        assert _dispatch_family() == "gqa_decode"
+        assert _fallback_reason() == ""
+        assert ops.last_gqa_num_partitions() == expected_partitions
+    _assert_close(out, ref, mx.bfloat16)
 
 
 @pytest.mark.parametrize(

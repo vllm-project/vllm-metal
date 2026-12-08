@@ -42,7 +42,6 @@ enum class PagedFallbackReason {
   Disabled,
   UnmarkedDecodeRows,
   UnsupportedDtype,
-  AttentionSinks,
   LogitSoftcap,
   ZeroSlidingWindow,
   TurboQuantSlidingWindow,
@@ -79,9 +78,10 @@ constexpr std::array<GqaDecodeGeometry, 11> kGqaDecodeGeometries = {{
     {32, 16, 128, 16},
 }};
 
-// One size: a query head walks its partition serially, so partitions are the
-// producer's only parallelism over context length, and 256 fills the GPU
-// sooner than the 512-token split-KV partition.
+// A query head walks its partition serially, so partitions are the producer's
+// only parallelism over context length: 128 tokens below the work budget, 256
+// at it. A span that fits in one partition runs in a single pass.
+constexpr int kGqaMinPartitionSize = 128;
 constexpr int kGqaPartitionSize = 256;
 constexpr int64_t kGqaSimdGroupsPerCore = 33;
 
@@ -118,6 +118,7 @@ struct GqaDecodeLengthPlan {
 extern std::atomic<PagedDispatch> g_last_dispatch;
 extern std::atomic<PagedFallbackReason> g_last_fallback_reason;
 extern std::atomic<int> g_last_gqa_partition;
+extern std::atomic<int> g_last_gqa_partitions;
 extern std::atomic<int> g_last_gqa_requests;
 extern std::atomic<bool> g_dispatch_diagnostics_enabled;
 extern std::atomic<int> g_last_nax_split;
@@ -155,11 +156,13 @@ static GqaDecodeLengthPlan gqa_decode_length_plan(const Lengths& context_lens) {
 
 bool gqa_decode_geometry_supported(int num_heads, int num_kv_heads,
                                    int head_size, int block_size);
+bool gqa_decode_kernel_supported(int num_heads, int num_kv_heads,
+                                 int head_size, int block_size);
 std::string gqa_decode_kernel_name(
-    const std::string& dtype, int head_size, int block_size, int partition_size);
+    const std::string& dtype, int head_size, int block_size);
 std::string gqa_decode_tq_kernel_name(
     const std::string& dtype, const std::string& k_cache_dtype, int head_size,
-    int block_size, int partition_size);
+    int block_size);
 int gqa_decode_plan_for_lengths(
     int num_heads, int num_kv_heads, int head_size,
     const GqaDecodeLengthPlan& plan, int gpu_cores, int block_size,
@@ -187,7 +190,9 @@ array paged_attention_primitive_fn(
     int max_decode_context_len = 0, bool gqa_disabled = false,
     bool force_gqa = false,
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
-    int nax_split_hint = -1, int nax_prefill_split_hint = -1);
+    int nax_split_hint = -1, int nax_prefill_split_hint = -1,
+    int forced_gqa_partition_size = 0,
+    const array* relative_bias = nullptr);
 std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
     const array& key, const array& value,
     const array& key_cache, const array& value_cache,
