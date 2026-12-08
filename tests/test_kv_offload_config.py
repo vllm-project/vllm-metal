@@ -469,6 +469,28 @@ def test_non_gdn_hybrid_offloading_fails_before_prefix_cache_validation(
         configure_kv_offloading(vllm_config)
 
 
+def test_mixed_family_hybrid_offloading_rejects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model whose layers host more than one state family has no single
+    family-local state layout to offload, so reject it before allocation."""
+    from vllm_metal.attention.runtime import factory
+
+    vllm_config = _base_config(kv_offloading_size=1.0)
+    vllm_config.model_config.is_hybrid = True
+    vllm_config.model_config.hf_text_config.model_type = "qwen3_5"
+    monkeypatch.setattr(
+        factory,
+        "state_families_for_model_type",
+        lambda _model_type: (
+            SimpleNamespace(label="gdn"),
+            SimpleNamespace(label="ple"),
+        ),
+    )
+    with pytest.raises(NotImplementedError, match="mixed-family hybrid"):
+        configure_kv_offloading(vllm_config)
+
+
 def test_gdn_hybrid_offloading_requires_prefix_caching() -> None:
     vllm_config = _base_config(kv_offloading_size=1.0)
     vllm_config.model_config.is_hybrid = True

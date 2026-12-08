@@ -35,6 +35,7 @@ from tests.stub_runner import (
     make_nemotron_hybrid_plan,
 )
 from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
+from vllm_metal.attention.context import PagedAttentionContext
 from vllm_metal.attention.impls.kda import KDAPagedAttentionWrapper
 from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper
 from vllm_metal.attention.impls.mamba2 import Mamba2PagedStateWrapper
@@ -225,7 +226,7 @@ class TestMultiFamilyPlanCarriers:
             value_head_dim=4,
             key_head_dim=32,
         )
-        with pytest.raises(ValueError, match="partition"):
+        with pytest.raises(ValueError, match="covered by at least one"):
             HybridRuntimePlan(
                 layers=HybridLayerPlan(
                     layer_roles=(STATE_LAYER, STATE_LAYER, ATTENTION_LAYER)
@@ -339,8 +340,8 @@ def test_multi_family_patch_routes_each_layer_to_its_family_cache() -> None:
             self.cache = cache
 
     class _Coordinator:
-        def unit_for_layer(self, layer_idx: int) -> _Unit:
-            return _Unit(first_cache if layer_idx == 0 else second_cache)
+        def unit_for_module(self, layer_idx: int, layer_name: str) -> _Unit:
+            return _Unit(first_cache if layer_name == "linear_attn" else second_cache)
 
     runtime._state = _Coordinator()
     model = _TwoStateLayerModel()
@@ -353,6 +354,124 @@ def test_multi_family_patch_routes_each_layer_to_its_family_cache() -> None:
     assert isinstance(model.layers[1].conv, _FakeFamilyWrapper)
     assert model.layers[1].conv.state_cache is second_cache
     assert model.layers[1].conv.cache_idx == 0
+
+
+class _SameLayerModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        layer = _AttrLayer("linear_attn", _KindModule("a"))
+        layer.ple = _KindModule("b")
+        self.layers = [layer]
+
+
+def _same_layer_multi_family_plan(*, with_attention: bool = False) -> HybridRuntimePlan:
+    geometry = RecurrentStateGeometry(
+        conv_kernel_dim=3,
+        conv_dim=4,
+        num_v_heads=1,
+        value_head_dim=4,
+        key_head_dim=32,
+    )
+
+    def family(label: str, layer_name: str) -> StateFamilySpec:
+        return StateFamilySpec(
+            label=label,
+            wrapper_cls=_FakeFamilyWrapper,
+            is_state_module=lambda module: getattr(module, "kind", None) == label,
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+            supported_cache_modes=("none",),
+            layer_name=layer_name,
+        )
+
+    first = family("a", "linear_attn")
+    second = family("b", "ple")
+    roles = (STATE_LAYER, ATTENTION_LAYER) if with_attention else (STATE_LAYER,)
+    return HybridRuntimePlan(
+        layers=HybridLayerPlan(layer_roles=roles),
+        family=first,
+        geometry=geometry,
+        state_dtypes=(torch.float16, torch.float32),
+        state_families=(
+            StateFamilyPlan(first, (0,), geometry, (torch.float16, torch.float32)),
+            StateFamilyPlan(second, (0,), geometry, (torch.float16, torch.float32)),
+        ),
+    )
+
+
+def test_one_layer_can_host_two_families() -> None:
+    plan = _same_layer_multi_family_plan()
+
+    assert [p.family.label for p in plan.families_for_layer(0)] == ["a", "b"]
+    assert plan.family_for_module(0, "ple").family.label == "b"
+    with pytest.raises(ValueError, match="multiple state families"):
+        plan.family_for_layer(0)
+
+
+def test_patch_model_wraps_two_families_on_one_layer() -> None:
+    runtime = HybridPagedAttentionRuntime(
+        hybrid_plan=_same_layer_multi_family_plan(), dtype=mx.float32
+    )
+    runtime._cache = SimpleNamespace(block_size=4)
+    first_cache, second_cache = object(), object()
+
+    class _Unit:
+        def __init__(self, cache) -> None:
+            self.cache = cache
+
+    class _Coordinator:
+        def unit_for_module(self, layer_idx: int, layer_name: str) -> _Unit:
+            return _Unit(first_cache if layer_name == "linear_attn" else second_cache)
+
+    runtime._state = _Coordinator()
+    model = _SameLayerModel()
+
+    assert runtime.patch_model(model) == 2
+
+    layer = model.layers[0]
+    assert isinstance(layer.linear_attn, _FakeFamilyWrapper)
+    assert layer.linear_attn.state_cache is first_cache
+    assert layer.linear_attn.cache_idx == 0
+    assert isinstance(layer.ple, _FakeFamilyWrapper)
+    assert layer.ple.state_cache is second_cache
+    assert layer.ple.cache_idx == 0
+
+
+def test_same_layer_multi_family_uses_real_managers() -> None:
+    runtime = HybridPagedAttentionRuntime(
+        hybrid_plan=_same_layer_multi_family_plan(with_attention=True),
+        dtype=mx.float16,
+    )
+
+    initialize_hybrid_runtime(runtime, 8)
+
+    assert len(runtime._state.units) == 2
+    first = runtime._state.unit_for_module(0, "linear_attn")
+    second = runtime._state.unit_for_module(0, "ple")
+    # vLLM packs each state layer into its own scheduler group here, so the
+    # two families on layer 0 still occupy distinct group ordinals.
+    assert len(runtime.state_scheduler_group_indices()) == 2
+    assert first.cache.conv_states[0].shape == second.cache.conv_states[0].shape
+
+    ctx = PagedAttentionContext(slot_mapping=[])
+    runtime.populate_step_context(
+        req_ids=["r"],
+        ctx=ctx,
+        state_block_ids=[[[0], [0]]],
+        step_positions=[(0, 1)],
+    )
+    assert ctx.state_group_slot_mappings == ([0], [0])
+
+    pending = mx.zeros((1, 2, 4), dtype=mx.float16)
+    first.cache.set_pending_conv_state(0, [0], pending)
+    second.cache.set_pending_conv_state(0, [0], pending)
+    # Copying blocks flushes pending state for every family before the CoW.
+    runtime.copy_blocks([(0, 1)])
+    assert first.cache.pending_conv_states[0] is None
+    assert second.cache.pending_conv_states[0] is None
+
+    runtime.zero_blocks([0])
+    runtime.release_requests({"r"})
+    runtime.materialize_pending_state()
 
 
 def test_multi_family_initialize_builds_one_cache_per_family() -> None:
@@ -375,6 +494,8 @@ def test_multi_family_initialize_builds_one_cache_per_family() -> None:
         _ = runtime.state_cache
     with pytest.raises(RuntimeError, match="multi-family"):
         _ = runtime.state_manager
+    with pytest.raises(NotImplementedError, match="exactly one state family"):
+        runtime.spec_verify_cache()
 
 
 class TestGdnPlanDecision:
@@ -665,6 +786,8 @@ class TestRuntimeUsesThePlan:
         assert state_cache.num_layers == 2
         assert state_cache.conv_states[0].shape == (2, 1, 4)
         assert state_cache.recurrent_states[0].shape == (2, 1, 4, 32)
+        # Single-family GDN exposes its cache to verify-span rollback.
+        assert runtime.spec_verify_cache() is state_cache
 
 
 class TestHybridPatchModel:
