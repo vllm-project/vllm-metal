@@ -36,6 +36,24 @@ Output logprobs are supported. Parallel drafting, probabilistic sampling, and
 hybrid recurrent targets are not supported. Measure draft length on your workload;
 more draft tokens do not always improve throughput.
 
+## Speech-to-text (Whisper)
+
+Serve HuggingFace FP16/BF16 Whisper checkpoints on MPS and specify the input
+audio language explicitly (`-F language=...`):
+
+```bash
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
+  vllm serve openai/whisper-small --dtype float16
+
+curl -X POST http://localhost:8000/v1/audio/transcriptions \
+  -F "file=@recording.wav" \
+  -F "language=en"
+```
+
+Omitting `language` triggers Whisper automatic language detection, which
+requires `allowed_token_ids` and is not yet supported on MPS. See
+[STT](stt.md) for endpoint options.
+
 ## Models
 
 - Use `model_impl="auto"` and vLLM's resolver. Keep model definitions and weight

@@ -77,8 +77,7 @@ class EncoderEmbeddingPooler:
 
     def _supports_embed(self) -> bool:
         return (
-            self.config.is_text_only
-            and self.config.task in (None, EMBED_TASK)
+            self.config.task in (None, EMBED_TASK)
             and self.config.sequence_pooling_type in _ENCODER_POOLING_TYPES
             and self.config.embed_activation_allowed
             and not self.config.chunked_processing_enabled
@@ -110,6 +109,9 @@ class MetalEncoderPoolingBackend:
 
     def validate_params(self, pooling_params: PoolingParams) -> None:
         self._pooler.validate_params(pooling_params)
+
+    def reset_encoder_cache(self) -> None:
+        """Clear encoder outputs, if this backend caches them."""
 
     def profile_forward(self, input_ids: mx.array) -> mx.array:
         attention_mask = mx.ones(input_ids.shape, dtype=mx.int32)
@@ -172,6 +174,7 @@ class MetalEncoderPoolingBackend:
                     req_id=new_req.req_id,
                     token_ids=tuple(new_req.prompt_token_ids or ()),
                     pooling_params=pooling_params,
+                    mm_features=tuple(new_req.mm_features or ()),
                 )
             )
         return tuple(requests)

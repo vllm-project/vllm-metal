@@ -73,6 +73,7 @@ from vllm_metal.distributed import (
     is_non_last_stage,
     pipeline_send,
 )
+from vllm_metal.hub import HubCache
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.multimodal import merge_multimodal_embeddings
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
@@ -139,6 +140,7 @@ from vllm_metal.v1.spec_decode import (
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 if TYPE_CHECKING:
+    from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
     from vllm_metal.moe_offload import ExpertStore
     from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture
     from vllm_metal.v1.kv_offload.connector import MetalOffloadingConnector
@@ -396,7 +398,9 @@ class MetalModelRunner:
         self.metal_config = get_config()
         self._native_sampling_enabled = envs.VLLM_METAL_NATIVE_SAMPLING
         self._native_sampling_step = 0
-        self._model_adapter: ModelAdapter = DefaultModelAdapter()
+        self._model_adapter: ModelAdapter = DefaultModelAdapter(
+            HubCache.from_config(vllm_config)
+        )
         self._cache_policy = ModelCachePolicy(self, self._model_adapter)
         self._model_lifecycle = ModelLifecycle(self, self._model_adapter)
         self._lora = MetalLoRARuntime()
@@ -516,6 +520,7 @@ class MetalModelRunner:
         self._yoco_cache_mapping: tuple[int, dict[int, int]] | None = None
         # Resolved by ModelLifecycle at load; None for non-hybrid models.
         self.hybrid_runtime_plan: HybridRuntimePlan | None = None
+        self.inkling2_plan: Inkling2Plan | None = None
 
         # Whether the adapter can run projection-free intermediate forwards
         # for the loaded model; resolved once in load_model().
@@ -753,6 +758,7 @@ class MetalModelRunner:
             self._aux_capture = self._drafter.target_capture(self._forward_model)
         elif spec is not None and spec.uses_draft_model():
             self._drafter = DraftModelProposer.build(
+                hub=HubCache.from_config(self.vllm_config, draft=True),
                 speculative_config=spec,
                 parallel_config=self.vllm_config.parallel_config,
                 controller=self._spec_decode_controller,
@@ -1139,6 +1145,12 @@ class MetalModelRunner:
         """Clear cached multimodal encoder outputs when present."""
         if self.encoder_cache is not None:
             self.encoder_cache.reset_encoder_cache()
+        if (
+            self._pooling_backend is not None
+            and self._pooling_backend.capabilities.execution_kind == "encoder"
+        ):
+            backend = cast(EncoderPoolingBackend, self._pooling_backend)
+            backend.reset_encoder_cache()
 
     def get_cache_block_size_bytes(self) -> int:
         """Get the size of a single cache block in bytes.

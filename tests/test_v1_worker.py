@@ -34,6 +34,7 @@ from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT  # noqa: E402
 from vllm_metal.attention.runtime.mla import MLAPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.config import MetalConfig
+from vllm_metal.hub import HubCache
 from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES  # noqa: E402
 from vllm_metal.utils import CommitProbe  # noqa: E402
 from vllm_metal.v1 import worker as worker_mod  # noqa: E402
@@ -160,6 +161,7 @@ class TestWorkerRunnerBoundaryDelegation:
         worker.model_config = SimpleNamespace(
             model="org/model", revision=revision, seed=0
         )
+        worker.vllm_config.load_config = SimpleNamespace(download_dir="/speech-cache")
         worker.vllm_config.model_config = worker.model_config
         worker.vllm_config.scheduler_config = SimpleNamespace()
         worker.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
@@ -178,7 +180,9 @@ class TestWorkerRunnerBoundaryDelegation:
 
         assert isinstance(worker.model_runner, STTModelRunner)
         resolve.assert_called_once_with("org/model", revision=revision)
-        detect.assert_called_once_with("org/model", revision=revision)
+        detect.assert_called_once_with(
+            "org/model", revision=revision, hub=HubCache("/speech-cache")
+        )
 
     def test_determine_available_memory_stt_nominal_mode(self) -> None:
         model_runner = SimpleNamespace(

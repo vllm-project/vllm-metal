@@ -12,10 +12,10 @@ from typing import TYPE_CHECKING, Any
 import mlx.core as mx
 import torch
 from mlx_lm.utils import load_model as mlx_lm_load_model
-from mlx_vlm.utils import get_model_path as mlx_vlm_model_path
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
 from vllm.logger import init_logger
 
+from vllm_metal import envs
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.patching import find_num_loops
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
@@ -27,6 +27,7 @@ from vllm_metal.compat import (
 from vllm_metal.compiled_mlp import CompiledMLPBlocks
 from vllm_metal.config import get_config, moe_expert_cache_bytes
 from vllm_metal.gguf.source import GGUFLoadSource
+from vllm_metal.hub import HubCache
 from vllm_metal.moe_offload import offload_experts
 from vllm_metal.multimodal.gemma4 import Gemma4VisionSidecar
 from vllm_metal.quant.awq_loader import AWQQuantLoader
@@ -284,7 +285,9 @@ class ModelLifecycle:
                 "Metal encoder pooling does not support LoRA yet."
             )
 
-        return load_encoder_pooling_backend(runner.model_config)
+        return load_encoder_pooling_backend(
+            runner.model_config, HubCache.from_config(runner.vllm_config)
+        )
 
     def _load_generation(
         self,
@@ -400,14 +403,15 @@ class ModelLifecycle:
             )
         is_gguf = gguf_source is not None
         revision = model_config.revision
+        hub = HubCache.from_config(self._runner.vllm_config)
         awq_loader = (
             None
             if is_gguf or use_mlx_vlm
             else AWQQuantLoader.for_model(
                 model_name,
                 revision=revision,
-                token=model_config.hf_token,
-                cache_dir=self._runner.vllm_config.load_config.download_dir,
+                token=hub.token,
+                cache_dir=hub.cache_dir,
             )
         )
 
@@ -430,8 +434,34 @@ class ModelLifecycle:
 
         elif use_mlx_vlm:
             load_label = "MLX-VLM model"
-            model_path = mlx_vlm_model_path(model_name, revision=revision)
-            model = mlx_vlm_load_model(model_path, lazy=lazy_weights)
+            model_path = hub.snapshot(
+                model_name,
+                revision=revision,
+                # Match the asset types accepted by mlx_vlm.utils.get_model_path.
+                allow_patterns=[
+                    "*.json",
+                    "*.jsonl",
+                    "*.safetensors",
+                    "*.py",
+                    "*.model",
+                    "*.tiktoken",
+                    "*.txt",
+                    "*.jinja",
+                ],
+            )
+            inkling_text = (
+                not is_vlm
+                and getattr(model_config.hf_config, "model_type", None)
+                == "inkling2_loop"
+            )
+            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or inkling_text)
+            if inkling_text:
+                model = model.language_model
+                if not lazy_weights:
+                    # Bound checkpoint conversion work per Metal command buffer.
+                    for layer in model.model.layers:
+                        mx.eval(layer.parameters())
+                    mx.eval(model.parameters())
             ensure_lfm2_vl_torch_outputs(
                 getattr(model_config.hf_config, "model_type", None)
             )
@@ -442,8 +472,8 @@ class ModelLifecycle:
                 model_name,
                 awq_loader,
                 revision=revision,
-                token=model_config.hf_token,
-                cache_dir=self._runner.vllm_config.load_config.download_dir,
+                token=hub.token,
+                cache_dir=hub.cache_dir,
             )
 
         else:
@@ -451,8 +481,8 @@ class ModelLifecycle:
             model = self._load_mlx_lm_text_model(
                 model_name,
                 lazy=lazy_weights or bool(expert_cache_bytes),
-                token=model_config.hf_token,
-                cache_dir=self._runner.vllm_config.load_config.download_dir,
+                token=hub.token,
+                cache_dir=hub.cache_dir,
                 revision=revision,
             )
             if expert_cache_bytes:
@@ -564,6 +594,30 @@ class ModelLifecycle:
 
         # Dimension resolution reads model_args immediately after this phase.
         runner.model_args = loaded_model.model_args
+        if runner.model_args.get("model_type") == "inkling2_loop_text":
+            from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
+
+            if envs.VLLM_METAL_DISABLE_GQA_DECODE:
+                # Per-token paged attention has no distance bias or per-query
+                # sinks, so there is no kernel for the switch to fall back to.
+                raise NotImplementedError(
+                    "Inkling Mini decodes only on the GQA decode kernel; unset "
+                    "VLLM_METAL_DISABLE_GQA_DECODE to serve it."
+                )
+            config = runner.vllm_config
+            if (
+                config.speculative_config is not None
+                or config.lora_config is not None
+                or config.parallel_config.pipeline_parallel_size != 1
+                or config.kv_transfer_config is not None
+                or get_config().turboquant
+            ):
+                raise NotImplementedError(
+                    "Inkling Mini currently requires single-GPU text generation "
+                    "without speculation, LoRA, KV transfer, or TurboQuant."
+                )
+            runner.inkling2_plan = Inkling2Plan.from_config(runner.model.config)
+            runner.model_args["vocab_size"] = runner.model.config.unpadded_vocab_size
         runner._vocab_size = int(loaded_model.model_args["vocab_size"])
         logger.debug("Model args: %s", loaded_model.model_args)
 
@@ -733,6 +787,7 @@ class ModelLifecycle:
         gemma4_mtp_assistant = Gemma4MTPAssistantLoader().load_if_needed(
             speculative_config=runner.vllm_config.speculative_config,
             target_model_args=model_args,
+            hub=HubCache.from_config(runner.vllm_config, draft=True),
         )
         runner.kv_cache_dtype = request.target_dtype
         runner._gemma4_mtp_assistant = gemma4_mtp_assistant

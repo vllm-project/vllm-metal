@@ -17,6 +17,7 @@ from vllm_metal.config import (
     get_config,
     moe_expert_cache_bytes,
 )
+from vllm_metal.hub import HubCache
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -1033,8 +1034,9 @@ class MetalPlatform(Platform):
             if model_config is not None
             else None
         )
+        hub = HubCache.from_config(vllm_config)
         serves_stt_model = resolved_model is not None and is_stt_model(
-            resolved_model, revision=model_config.revision
+            resolved_model, revision=model_config.revision, hub=hub
         )
 
         # Let the adapter apply any model-specific normalisations (e.g. clearing
@@ -1043,10 +1045,11 @@ class MetalPlatform(Platform):
         if model_config is not None:
             from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
+            adapter = DefaultModelAdapter(hub)
             if backend == "mlx":
                 # The STT runner owns the audio input of STT checkpoints.
                 if not serves_stt_model:
-                    DefaultModelAdapter().normalize_model_config(
+                    adapter.normalize_model_config(
                         model_config,
                         speculative_config=vllm_config.speculative_config,
                     )
@@ -1069,7 +1072,7 @@ class MetalPlatform(Platform):
                 # MLX vision towers take the processor's normalized pixels;
                 # vLLM's device-side normalization only runs in its own models.
                 model_config.multimodal_config.mm_device_do_normalize = False
-                mode = DefaultModelAdapter().multimodal_backbone_mode(
+                mode = adapter.multimodal_backbone_mode(
                     model_config, speculative_config=vllm_config.speculative_config
                 )
                 if mode == "text_sidecar":

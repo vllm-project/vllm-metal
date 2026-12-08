@@ -14,6 +14,7 @@ import torch
 from vllm.config import (
     AuxOutputConfig,
     CacheConfig,
+    LoadConfig,
     LoRAConfig,
     ParallelConfig,
     SchedulerConfig,
@@ -158,6 +159,7 @@ class TestMetalPlatform:
         # because these tests invoke that hook explicitly below.
         config = object.__new__(VllmConfig)
         config.model_config = model_config  # type: ignore[assignment]
+        config.load_config = LoadConfig()
         config.cache_config = cache
         config.parallel_config = parallel
         config.scheduler_config = scheduler
@@ -177,7 +179,7 @@ class TestMetalPlatform:
             assert revision == expected_revision
             return model
 
-        def detect(_model, *, revision):
+        def detect(_model, *, revision, hub):
             assert revision == expected_revision
             return is_stt
 
