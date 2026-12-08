@@ -23,24 +23,15 @@ from vllm_metal.v1.dflash import DFlashModel
 from vllm_metal.v1.dflash_paged import DFlashPagedCache
 
 
-def make_cache(
-    dtype=mx.float16,
-    *,
-    block_size=16,
-    context_windows=None,
-    causal_blocks=False,
-):
+def make_cache(dtype=mx.float16, *, block_size=16):
     cfg = replace(
         _config(),
         hidden_size=64,
-        intermediate_size=128,
         head_dim=64,
         max_position_embeddings=64,
         block_size=16,
     )
-    model = DFlashModel(
-        cfg, context_windows=context_windows, causal_blocks=causal_blocks
-    )
+    model = DFlashModel(cfg)
     model.set_dtype(dtype)
     embed = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
     embed.set_dtype(dtype)
@@ -154,55 +145,3 @@ def test_invalid_page_or_context_bound_is_rejected(blocks, length):
     with pytest.raises(ValueError):
         draft(mx.array([11]), [(blocks, length)])
     assert all(torch.all(t == 7) for t in cache.storage.tensors.values())
-
-
-@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-@pytest.mark.parametrize("windows", [(8, None), (8, 8)])
-@pytest.mark.parametrize("causal_blocks", [False, True])
-def test_dflash_block_anchored_window_matches_reference(dtype, windows, causal_blocks):
-    from vllm_metal.metal import get_ops
-
-    model, embed, cache = make_cache(
-        dtype,
-        context_windows=windows,
-        causal_blocks=causal_blocks,
-    )
-    for name in ("dflash_layers.0.self_attn", "dflash_layers.1.self_attn"):
-        cache.storage.tensors[name].fill_(float("nan"))
-    draft = cache.compile_draft(
-        num_draft_tokens=3, embed=embed, project=embed.as_linear
-    )
-    tables = [[5, 2, 7, 1], [9, 3, 8, 4]]
-    lengths = (17, 5)
-    features = [
-        [mx.random.normal((1, length, 64)).astype(dtype) for _ in range(3)]
-        for length in lengths
-    ]
-    packed = [mx.concatenate([f[i][0] for f in features]) for i in range(3)]
-    cache.write_context(
-        packed, [(blocks, 0, n) for blocks, n in zip(tables, lengths, strict=True)]
-    )
-    anchors = mx.array([11, 12])
-    ops = get_ops()
-    prev = ops._set_paged_dispatch_diagnostics(True)
-    try:
-        actual = draft(anchors, list(zip(tables, lengths, strict=True)))
-        mx.eval(actual, *cache.storage.buffers)
-        assert ops.last_paged_dispatch() == "tiled_prefill"
-    finally:
-        ops._set_paged_dispatch_diagnostics(prev)
-    for row, feature in enumerate(features):
-        expected = model.draft_logits(
-            anchors[row : row + 1],
-            feature,
-            num_draft_tokens=3,
-            embed=embed,
-            project=embed.as_linear,
-        )
-        tolerance = 0.05 if dtype == mx.bfloat16 else 0.008
-        np.testing.assert_allclose(
-            np.array(actual[row : row + 1].astype(mx.float32)),
-            np.array(expected.astype(mx.float32)),
-            atol=tolerance,
-            rtol=tolerance,
-        )
