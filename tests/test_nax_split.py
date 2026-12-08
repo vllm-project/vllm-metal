@@ -105,7 +105,7 @@ def test_all_grouped_specializations_execute(nax_prefill):
         for dtype in (mx.float16, mx.bfloat16):
             for hs in (128, 256):
                 for bs in (8, 16, 32):
-                    num_blocks = 16 // bs
+                    num_blocks = (16 + bs - 1) // bs
                     bt_cur = mx.arange(num_blocks, dtype=mx.int32)[None, :]
                     for hq, hkv, cores, width in (
                         (2, 1, 40, 2),
