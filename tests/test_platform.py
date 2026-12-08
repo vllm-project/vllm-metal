@@ -11,6 +11,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from transformers import WhisperConfig
 from vllm.config import (
     AuxOutputConfig,
     CacheConfig,
@@ -2112,6 +2113,17 @@ class TestMetalPlatform:
         config = self._detection_platform_config()
         config.model_config.enable_sleep_mode = True
         with pytest.raises(NotImplementedError, match="Sleep mode.*speech-to-text"):
+            MetalPlatform.check_and_update_config(config)
+
+    def test_mlx_whisper_config_rejected_before_startup(self, monkeypatch) -> None:
+        """An MLX conversion's config.json gives vLLM no architecture, feature
+        extractor or tokenizer, so its server cannot start from it."""
+        self._patch_stt_resolution(monkeypatch, is_stt=True)
+        config = self._detection_platform_config(model="mlx-community/whisper-tiny-mlx")
+        config.model_config.hf_config = WhisperConfig.from_dict(
+            {"model_type": "whisper", "n_mels": 80, "n_audio_state": 384}
+        )
+        with pytest.raises(ValueError, match="MLX-format Whisper config.json"):
             MetalPlatform.check_and_update_config(config)
 
     def test_check_and_update_config_applies_stt_scheduler_policy(

@@ -1089,6 +1089,17 @@ class MetalPlatform(Platform):
                 )
 
         if serves_stt_model:
+            # MLX Whisper conversions ship weights and an MLX config.json only.
+            # vLLM reads that config with Hugging Face defaults and no
+            # architecture, and its server then fails to load a feature extractor.
+            if getattr(model_config.hf_config, "n_audio_state", None) is not None:
+                raise ValueError(
+                    f"{model_config.model} has an MLX-format Whisper config.json, "
+                    "which vLLM cannot serve. Serve the original checkpoint (e.g. "
+                    "openai/whisper-large-v3-turbo), or combine these weights with "
+                    "its config.json, preprocessor_config.json and tokenizer files "
+                    "as docs/stt.md shows."
+                )
             if model_config.enable_sleep_mode:
                 raise NotImplementedError(
                     "Sleep mode is not supported for speech-to-text models on Metal."

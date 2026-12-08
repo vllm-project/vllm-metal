@@ -19,7 +19,7 @@ Some audio formats require FFmpeg (`brew install ffmpeg`).
 
 ### Whisper
 
-Any OpenAI Whisper checkpoint (HuggingFace or MLX format):
+Any OpenAI Whisper checkpoint in Hugging Face format:
 
 | Model | Parameters | HuggingFace ID |
 |-------|-----------|----------------|
@@ -30,7 +30,26 @@ Any OpenAI Whisper checkpoint (HuggingFace or MLX format):
 | Whisper Large V3 | 1.5B | `openai/whisper-large-v3` |
 | Whisper Large V3 Turbo | 809M | `openai/whisper-large-v3-turbo` |
 
-MLX-format weights (e.g. from `mlx-community`) are also supported.
+MLX conversions (e.g. from `mlx-community`) contain only the weights and an
+MLX `config.json`, so the server cannot start from them directly. For
+unquantized weights, serve the original checkpoint instead. To serve a
+quantized conversion, combine its weights with the original checkpoint's
+configuration, feature extractor and tokenizer files, and keep the
+`quantization` entry of the MLX config:
+
+```bash
+hf download mlx-community/whisper-large-v3-turbo-q4 --local-dir whisper-turbo-q4
+mv whisper-turbo-q4/config.json whisper-turbo-q4/mlx_config.json
+hf download openai/whisper-large-v3-turbo --include "*.json" --include "*.txt" --local-dir whisper-turbo-q4
+python -c '
+import json
+d = "whisper-turbo-q4/"
+config = json.load(open(d + "config.json"))
+config["quantization"] = json.load(open(d + "mlx_config.json"))["quantization"]
+json.dump(config, open(d + "config.json", "w"), indent=2)
+'
+vllm serve ./whisper-turbo-q4
+```
 
 ### Qwen3-ASR
 
