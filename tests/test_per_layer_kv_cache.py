@@ -29,10 +29,15 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
+    MLAAttentionSpec,
 )
 from vllm.v1.request import Request
 
-from tests.stub_runner import make_gemma4_mixed_attention_runner, make_stub_runner
+from tests.stub_runner import (
+    make_bailing_hybrid_plan,
+    make_gemma4_mixed_attention_runner,
+    make_stub_runner,
+)
 from vllm_metal.attention.block_tables import build_block_tables
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
@@ -96,6 +101,30 @@ def _make_uniform_olmo3_runner(*, disable_hybrid_manager: bool = False):
         sliding_window_per_layer=adapter.build_sliding_window_per_layer(args, 8),
     )
     return adapter, args, runner
+
+
+@pytest.mark.parametrize("is_hybrid", [False, True])
+def test_windowed_mla_layers_keep_full_attention_manager(monkeypatch, is_hybrid):
+    monkeypatch.setattr(
+        "vllm_metal.v1.cache_policy.get_config", lambda: MetalConfig(mlx_device="gpu")
+    )
+    runner = make_stub_runner(
+        model_args={"kv_lora_rank": 512, "qk_rope_head_dim": 64},
+        is_hybrid=is_hybrid,
+        num_layers=2,
+        num_kv_heads=1,
+        head_dim=576,
+        kv_cache_dtype=mx.float16,
+        sliding_window_per_layer=[64, 64],
+        hybrid_runtime_plan=make_bailing_hybrid_plan(2) if is_hybrid else None,
+    )
+
+    configs = runner.get_kv_cache_layer_configs()
+    attention = [
+        layer for layer in configs.values() if isinstance(layer.spec, MLAAttentionSpec)
+    ]
+    assert len(attention) == (1 if is_hybrid else 2)
+    assert all(layer.manager_cls is FullAttentionManager for layer in attention)
 
 
 def test_uniform_olmo3_geometry_uses_window_groups(monkeypatch) -> None:
