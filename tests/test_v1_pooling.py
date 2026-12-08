@@ -924,6 +924,7 @@ class TestMetalPoolingCapabilities:
         else:
             audio = torch.randn(32, 128)
             audio_mask = torch.ones(32, dtype=torch.bool)
+            audio_mask[-8:] = False
             fields = {
                 "input_features_padded": audio,
                 "input_features_mask": audio_mask,
@@ -983,6 +984,17 @@ class TestMetalPoolingCapabilities:
         evicted.free_encoder_mm_hashes = ["media"]
         with pytest.raises(RuntimeError, match="Encoder cache missing"):
             backend.pool_scheduler_output(evicted, model_config)
+
+        backend.pool_scheduler_output(scheduled, model_config)
+        runner = _make_runner(paged=False, model_config=model_config)
+        runner._pooling_backend = backend
+        runner.reset_encoder_cache()
+        with pytest.raises(RuntimeError, match="Encoder cache missing"):
+            backend.pool_scheduler_output(
+                _scheduler_output(new_reqs=[cached_request]), model_config
+            )
+        reencoded = backend.pool_scheduler_output(scheduled, model_config)[0]
+        torch.testing.assert_close(reencoded.pooler_output, first)
 
     @pytest.mark.parametrize("quantization", ["mlx", None])
     def test_embedding_gemma2_rejects_quantization_before_loading(self, quantization):

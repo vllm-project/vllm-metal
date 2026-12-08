@@ -33,11 +33,8 @@ _ENCODER_POOLING_TYPES = (None, "CLS", "LAST", "MEAN")
 
 
 class EncoderEmbeddingPooler:
-    def __init__(
-        self, config: PoolingConfigView, *, supports_multimodal: bool = False
-    ) -> None:
+    def __init__(self, config: PoolingConfigView) -> None:
         self.config = config
-        self._supports_multimodal = supports_multimodal
 
     def supported_tasks(self) -> tuple[PoolingTask, ...]:
         if self._supports_embed():
@@ -80,8 +77,7 @@ class EncoderEmbeddingPooler:
 
     def _supports_embed(self) -> bool:
         return (
-            (self.config.is_text_only or self._supports_multimodal)
-            and self.config.task in (None, EMBED_TASK)
+            self.config.task in (None, EMBED_TASK)
             and self.config.sequence_pooling_type in _ENCODER_POOLING_TYPES
             and self.config.embed_activation_allowed
             and not self.config.chunked_processing_enabled
@@ -113,6 +109,9 @@ class MetalEncoderPoolingBackend:
 
     def validate_params(self, pooling_params: PoolingParams) -> None:
         self._pooler.validate_params(pooling_params)
+
+    def reset_encoder_cache(self) -> None:
+        """Clear encoder outputs, if this backend caches them."""
 
     def profile_forward(self, input_ids: mx.array) -> mx.array:
         attention_mask = mx.ones(input_ids.shape, dtype=mx.int32)

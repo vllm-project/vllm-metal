@@ -233,7 +233,7 @@ llm = LLM(
     limit_mm_per_prompt={
         "image": 1,
         "audio": 1,
-        "video": {"count": 1, "num_frames": 2},
+        "video": 1,
     },
 )
 image = Image.open("image.jpg").convert("RGB")
@@ -266,7 +266,7 @@ For the HTTP API, start without `--language-model-only`:
 
 ```bash
 vllm serve google/embeddinggemma-2 --runner pooling --max-model-len 2048 \
-  --limit-mm-per-prompt '{"image":1,"audio":1,"video":{"count":1,"num_frames":2}}'
+  --limit-mm-per-prompt '{"image":1,"audio":1,"video":1}'
 ```
 
 Send media as chat content to `/v1/embeddings`. For example:

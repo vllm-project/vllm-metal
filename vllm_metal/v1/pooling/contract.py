@@ -110,6 +110,8 @@ class EncoderPooler(Protocol):
 
 
 class EncoderPoolingBackend(PoolingBackend, Protocol):
+    def reset_encoder_cache(self) -> None: ...
+
     def forward_padded(
         self,
         input_ids: mx.array,

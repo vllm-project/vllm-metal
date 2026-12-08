@@ -9,19 +9,15 @@ from typing import Any
 import mlx.core as mx
 import torch
 from mlx_vlm.models.embedding_gemma2 import Model, ModelConfig
-from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
-from vllm_metal.tensor_bridge import torch_to_mlx
+from vllm_metal.multimodal.gemma4.encoder import Gemma4MediaEncoder
 from vllm_metal.v1.pooling.backends.encoder.models.adapter import MLXVLMEncoderAdapter
 from vllm_metal.v1.pooling.backends.encoder.models.loading import (
     load_encoder_checkpoint,
 )
-from vllm_metal.v1.pooling.backends.encoder.runtime import (
-    EncoderEmbeddingPooler,
-    MetalEncoderPoolingBackend,
-)
+from vllm_metal.v1.pooling.backends.encoder.runtime import MetalEncoderPoolingBackend
 from vllm_metal.v1.pooling.contract import (
     EncoderPoolingOutput,
     EncoderPoolingRequest,
@@ -45,67 +41,13 @@ class EmbeddingGemma2PoolingBackend(MetalEncoderPoolingBackend):
     )
 
     def __init__(self, config: PoolingConfigView, model: Model) -> None:
-        super().__init__(
-            config,
-            MLXVLMEncoderAdapter(model),
-            EncoderEmbeddingPooler(config, supports_multimodal=True),
-        )
+        super().__init__(config, MLXVLMEncoderAdapter(model))
         self._model = model
+        self._encoder = Gemma4MediaEncoder(model, trim_audio_padding=True)
         self._media_cache: dict[str, mx.array] = {}
 
-    @staticmethod
-    def _tensor(value: Any) -> mx.array:
-        if not isinstance(value, torch.Tensor):
-            raise TypeError("EmbeddingGemma 2 expects processed media tensors.")
-        return torch_to_mlx(value, copy=True)
-
-    def _encode_feature(self, feature: MultiModalFeatureSpec) -> mx.array:
-        if feature.data is None:
-            raise ValueError(
-                f"Missing data for multimodal feature {feature.identifier!r}."
-            )
-        data = feature.data
-        if feature.modality == "image":
-            result = self._model.get_image_features(
-                self._tensor(data["pixel_values"].data),
-                self._tensor(data["pixel_position_ids"].data),
-            )
-        elif feature.modality == "video":
-            pixels = self._tensor(data["pixel_values_videos"].data)
-            positions = self._tensor(data["pixel_position_ids_videos"].data)
-            tower = self._model.vision_tower
-            if tower is None:
-                raise ValueError("Video inputs require a vision tower.")
-            # Keep each call to half the tower's patch budget; evaluating each
-            # chunk before continuing bounds activation memory for long videos.
-            patch_budget_per_chunk = int(tower.max_patches) // 2
-            frames_per_chunk = max(1, patch_budget_per_chunk // max(pixels.shape[1], 1))
-            chunks = []
-            for start in range(0, pixels.shape[0], frames_per_chunk):
-                end = start + frames_per_chunk
-                chunk = self._model.get_video_features(
-                    pixels[start:end], positions[start:end]
-                )
-                mx.eval(chunk)
-                chunks.append(chunk)
-            result = mx.concatenate(chunks, axis=0)
-        elif feature.modality == "audio":
-            result = self._model.get_audio_features(
-                self._tensor(data["input_features_padded"].data)[None],
-                self._tensor(data["input_features_mask"].data)[None],
-            )
-            # The processor caps placeholders for audio longer than the model limit.
-            result = result[: feature.mm_position.get_num_embeds()]
-        else:
-            raise ValueError(f"Unsupported multimodal feature {feature.modality!r}.")
-        expected = feature.mm_position.get_num_embeds()
-        if result.ndim != 2 or result.shape[0] != expected:
-            raise ValueError(
-                f"Feature {feature.identifier!r} produced shape {result.shape}; "
-                f"expected {expected} embedding rows."
-            )
-        mx.eval(result)
-        return result
+    def reset_encoder_cache(self) -> None:
+        self._media_cache.clear()
 
     def pool_scheduler_output(
         self, scheduler_output: SchedulerOutput, model_config: object
@@ -119,9 +61,9 @@ class EmbeddingGemma2PoolingBackend(MetalEncoderPoolingBackend):
             for index in indices:
                 feature = request.mm_features[index]
                 if feature.identifier not in self._media_cache:
-                    self._media_cache[feature.identifier] = self._encode_feature(
-                        feature
-                    )
+                    encoded = self._encoder.encode(feature)
+                    mx.eval(encoded)
+                    self._media_cache[feature.identifier] = encoded
         return tuple(
             EncoderPoolingOutput(request.req_id, self._pool_request(request))
             for request in requests

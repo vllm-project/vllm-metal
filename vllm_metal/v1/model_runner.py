@@ -1145,6 +1145,12 @@ class MetalModelRunner:
         """Clear cached multimodal encoder outputs when present."""
         if self.encoder_cache is not None:
             self.encoder_cache.reset_encoder_cache()
+        if (
+            self._pooling_backend is not None
+            and self._pooling_backend.capabilities.execution_kind == "encoder"
+        ):
+            backend = cast(EncoderPoolingBackend, self._pooling_backend)
+            backend.reset_encoder_cache()
 
     def get_cache_block_size_bytes(self) -> int:
         """Get the size of a single cache block in bytes.
