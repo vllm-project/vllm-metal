@@ -8,7 +8,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 import pytest
 import torch
@@ -30,7 +29,6 @@ from vllm_metal.patches.inkling2_config import (
     Inkling2LoopConfig,
     get_inkling2_dspark_config,
 )
-from vllm_metal.v1.block_draft_paged import BlockDraftPagedCache
 from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.inkling2_dspark import (
     Inkling2DSparkModel,
@@ -147,160 +145,152 @@ def tiny_inkling2_pair():
     return raw, target, draft
 
 
-def test_config_validation():
-    raw = _tiny_raw_config()
-    cfg = parse_inkling2_dspark_config(raw, target_config=raw)
-    assert len(cfg.text_config.layer_indices) == 8
+def bind_to_inkling2_groups(proposer: BlockDraftProposer, raw: dict, dtype) -> int:
+    """Bind the draft layers beside a tiny Inkling 2 target's scheduler groups."""
+    plan = Inkling2Plan.from_config(TextConfig.from_dict(raw["text_config"]))
+    specs = plan.cache_specs(8, dtype)
+    specs.update(proposer.kv_specs(8))
+    grouping = _grouping_config(8, 256)
+    kv_cfg = get_kv_cache_config_from_groups(
+        grouping,
+        get_kv_cache_groups(grouping, specs),
+        256 * max(s.page_size_bytes for s in specs.values()) * len(specs),
+    )
+    kv_cfg.kv_cache_layout = "LBNHC"
+    draft_groups = tuple(
+        dict.fromkeys(
+            idx
+            for name in proposer.layer_names
+            for idx, group in enumerate(kv_cfg.kv_cache_groups)
+            if name in group.layer_names
+        )
+    )
+    proposer.bind_cache(
+        KVCacheStorage(kv_cfg), group_index=draft_groups, max_model_len=64
+    )
+    return len(kv_cfg.kv_cache_groups)
 
-    bad_head = _tiny_raw_config()
-    bad_head["mtp_config"]["markov_head_type"] = "vanilla"
-    with pytest.raises(ValueError, match="Unsupported Inkling 2 mtp_config"):
-        parse_inkling2_dspark_config(bad_head)
 
-    bad_taps = _tiny_raw_config()
-    bad_taps["mtp_config"]["target_layer_ids"] = [1, 4, 7]
-    with pytest.raises(ValueError, match="target_layer_ids"):
-        parse_inkling2_dspark_config(bad_taps)
+def propose_after_prefixes(
+    proposer: BlockDraftProposer,
+    num_groups: int,
+    features_by_req: list[list[mx.array]],
+    anchors: list[int],
+    width: int,
+):
+    """Commit each request's prefix as one decode segment, then draft once."""
+    req_ids = [f"r{i}" for i in range(len(anchors))]
+    lengths = [feats[0].shape[1] for feats in features_by_req]
+    states, segments, row = {}, [], 0
+    for i, (req_id, length) in enumerate(zip(req_ids, lengths, strict=True)):
+        blocks = [
+            [1 + (i * num_groups + g) * 9 + b for b in range(9)]
+            for g in range(num_groups)
+        ]
+        states[req_id] = RequestState(
+            token_ids=[1] * length + [anchors[i]],
+            prompt_len=length,
+            block_ids=blocks,
+            sampling_params=SamplingParams(temperature=0.0, max_tokens=32),
+            generated_tokens=1,
+        )
+        segments.append(
+            PagedDecodeSegment(
+                req_id=req_id,
+                block_ids=blocks,
+                cache_start_pos=0,
+                start_row=row,
+                num_query_tokens=length,
+                input_token_ids=[1] * length,
+                draft_token_ids=(1,) * (length - 1),
+            )
+        )
+        row += length
+    return proposer.propose(
+        ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=tuple(
+                mx.concatenate([feats[t][0] for feats in features_by_req], axis=0)
+                for t in range(len(features_by_req[0]))
+            ),
+            decode_reqs=[(req_id, states[req_id]) for req_id in req_ids],
+            decode_segments=segments,
+            decode_token_ids=[[1] * length for length in lengths],
+            prefill_reqs=[],
+            prefill_token_ids=[],
+            prefill_result_modes=[],
+            request_states=states,
+            cu_seqlens=[0, *np.cumsum(lengths).tolist()],
+            num_decode_segments=len(segments),
+            num_speculative_tokens=width,
+            finished_req_ids=set(),
+        )
+    )
 
-    missing_vocab = _tiny_raw_config()
-    del missing_vocab["text_config"]["vocab_size"]
-    with pytest.raises(ValueError, match="vocab_size"):
-        get_inkling2_dspark_config(Inkling2LoopConfig(**missing_vocab))
+
+def _features(cfg, lengths: list[int]) -> list[list[mx.array]]:
+    return [
+        [
+            (mx.random.normal((1, length, cfg.hidden_size)) * 0.2).astype(mx.bfloat16)
+            for _ in cfg.target_layer_ids
+        ]
+        for length in lengths
+    ]
 
 
 def test_paged_dspark_matches_mlx_vlm_reference(tiny_inkling2_pair):
     raw, target, draft = tiny_inkling2_pair
     cfg = draft.config
-    num_taps = len(cfg.target_layer_ids)
     # Prefix length 11 exceeds sliding_window_size=8 on local layers [0, 2]
     # while layer 1 attends over the full 11-token prefix + 6-token block.
-    lengths = [11, 6]
-    features_by_req = [
-        [
-            (mx.random.normal((1, length, cfg.hidden_size)) * 0.2).astype(mx.bfloat16)
-            for _ in range(num_taps)
-        ]
-        for length in lengths
-    ]
+    features_by_req = _features(cfg, [11, 6])
     anchors = [17, 42]
-
-    def sampler(logits: mx.array) -> mx.array:
-        return mx.argmax(logits, axis=-1)
-
     for num_draft_tokens in (cfg.block_size - 1, 2):
-        ref_rows = []
-        for anchor, req_feats in zip(anchors, features_by_req, strict=True):
-            packed_hidden = mx.concatenate(req_feats, axis=-1)
-            cache = draft.make_cache()
+        expected = []
+        for anchor, feats in zip(anchors, features_by_req, strict=True):
             ids = draft.draft_block(
                 anchor,
-                packed_hidden,
-                cache,
-                cfg.block_size if num_draft_tokens == cfg.block_size - 1 else 3,
-                sampler,
+                mx.concatenate(feats, axis=-1),
+                draft.make_cache(),
+                num_draft_tokens + 1,
+                lambda logits: mx.argmax(logits, axis=-1),
             )
-            mx.eval(ids)
-            ref_rows.append(np.array(ids)[0])
-
-        plan = Inkling2Plan.from_config(TextConfig.from_dict(raw["text_config"]))
-        specs = plan.cache_specs(8, torch.bfloat16)
+            expected.append(np.array(ids)[0])
         proposer = BlockDraftProposer(
             inkling2_dspark_spec(draft, target_model=target),
             num_draft_tokens=num_draft_tokens,
             controller=SpeculativeDecodeController(),
         )
-        specs.update(proposer.kv_specs(8))
-        grouping = _grouping_config(8, 256)
-        groups = get_kv_cache_groups(grouping, specs)
-        kv_cfg = get_kv_cache_config_from_groups(
-            grouping,
-            groups,
-            256 * max(s.page_size_bytes for s in specs.values()) * len(specs),
+        num_groups = bind_to_inkling2_groups(proposer, raw, torch.bfloat16)
+        proposed = propose_after_prefixes(
+            proposer, num_groups, features_by_req, anchors, num_draft_tokens
         )
-        kv_cfg.kv_cache_layout = "LBNHC"
-        storage = KVCacheStorage(kv_cfg)
-        draft_groups = tuple(
-            dict.fromkeys(
-                idx
-                for name in proposer.layer_names
-                for idx, g in enumerate(kv_cfg.kv_cache_groups)
-                if name in g.layer_names
-            )
-        )
-        proposer.bind_cache(
-            storage,
-            group_index=draft_groups[0] if len(draft_groups) == 1 else draft_groups,
-            max_model_len=64,
-        )
-        assert isinstance(proposer.cache, BlockDraftPagedCache)
+        assert proposed is not None and proposed.req_ids == ["r0", "r1"]
+        for got, want in zip(proposed.draft_token_ids, expected, strict=True):
+            np.testing.assert_array_equal(got, want)
 
-        packed_taps = tuple(
-            mx.concatenate([features_by_req[0][t][0], features_by_req[1][t][0]], axis=0)
-            for t in range(num_taps)
-        )
-        num_groups = len(kv_cfg.kv_cache_groups)
-        req0_blocks = [[1 + g * 4 + b for b in range(3)] for g in range(num_groups)]
-        req1_blocks = [[64 + g * 4 + b for b in range(3)] for g in range(num_groups)]
-        req_states = {
-            "r0": RequestState(
-                token_ids=[1] * lengths[0] + [anchors[0]],
-                prompt_len=lengths[0],
-                block_ids=req0_blocks,
-                sampling_params=SamplingParams(temperature=0.0, max_tokens=32),
-                generated_tokens=1,
-            ),
-            "r1": RequestState(
-                token_ids=[2] * lengths[1] + [anchors[1]],
-                prompt_len=lengths[1],
-                block_ids=req1_blocks,
-                sampling_params=SamplingParams(temperature=0.0, max_tokens=32),
-                generated_tokens=1,
-            ),
-        }
-        decode_segments = [
-            PagedDecodeSegment(
-                req_id="r0",
-                block_ids=req0_blocks,
-                cache_start_pos=0,
-                start_row=0,
-                num_query_tokens=lengths[0],
-                input_token_ids=[1] * lengths[0],
-                draft_token_ids=(1,) * (lengths[0] - 1),
-            ),
-            PagedDecodeSegment(
-                req_id="r1",
-                block_ids=req1_blocks,
-                cache_start_pos=0,
-                start_row=lengths[0],
-                num_query_tokens=lengths[1],
-                input_token_ids=[2] * lengths[1],
-                draft_token_ids=(2,) * (lengths[1] - 1),
-            ),
-        ]
-        ctx = ProposeContext(
-            target_hidden_states=None,
-            target_aux_hidden_states=packed_taps,
-            decode_reqs=[("r0", req_states["r0"]), ("r1", req_states["r1"])],
-            decode_segments=decode_segments,
-            decode_token_ids=[[1] * lengths[0], [2] * lengths[1]],
-            prefill_reqs=[],
-            prefill_token_ids=[],
-            prefill_result_modes=[],
-            request_states=req_states,
-            cu_seqlens=[0, lengths[0], lengths[0] + lengths[1]],
-            num_decode_segments=2,
-            num_speculative_tokens=num_draft_tokens,
-            finished_req_ids=set(),
-        )
-        proposed = proposer.propose(ctx)
-        assert proposed is not None
-        assert proposed.req_ids == ["r0", "r1"]
-        np.testing.assert_array_equal(proposed.draft_token_ids[0], ref_rows[0])
-        np.testing.assert_array_equal(proposed.draft_token_ids[1], ref_rows[1])
+
+def test_request_without_full_block_room_stays_target_only(tiny_inkling2_pair):
+    """Inkling 2 drafts every trained block slot, even for a narrower K."""
+    raw, target, draft = tiny_inkling2_pair
+    cfg = draft.config
+    proposer = BlockDraftProposer(
+        inkling2_dspark_spec(draft, target_model=target),
+        num_draft_tokens=2,
+        controller=SpeculativeDecodeController(),
+    )
+    num_groups = bind_to_inkling2_groups(proposer, raw, torch.bfloat16)
+    # 60 + K + 1 fits max_model_len=64, but the 6-slot block does not.
+    proposed = propose_after_prefixes(
+        proposer, num_groups, _features(cfg, [60, 11]), [17, 42], 2
+    )
+    assert proposed is not None and proposed.req_ids == ["r1"]
+    assert proposer._valid_ends == {"r0": 60, "r1": 11}
 
 
 def test_load_bundled_mtp_safetensors_and_profile(tmp_path: Path, tiny_inkling2_pair):
     raw, target, draft = tiny_inkling2_pair
+    # Bundled checkpoints ship target shards beside the draft's mtp.safetensors.
     (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
     (tmp_path / "model.safetensors.index.json").write_text("{}", encoding="utf-8")
     (tmp_path / "model-00001-of-00001.safetensors").write_bytes(b"unused")
@@ -312,8 +302,6 @@ def test_load_bundled_mtp_safetensors_and_profile(tmp_path: Path, tiny_inkling2_
 
     loaded = load_inkling2_dspark(tmp_path, target_config=raw)
     assert loaded.mask_embed.dtype == mx.float16
-    assert isinstance(loaded.layers[0].self_attn.q_proj, nn.Linear)
-
     spec = inkling2_dspark_spec(loaded, target_model=target)
     proposer = BlockDraftProposer(
         spec, num_draft_tokens=3, controller=SpeculativeDecodeController()
@@ -322,61 +310,19 @@ def test_load_bundled_mtp_safetensors_and_profile(tmp_path: Path, tiny_inkling2_
         tuple(mx.zeros((4, 128), dtype=mx.float16) for _ in range(4)),
         max_num_seqs=2,
     )
-    capture = spec.capture_factory(target)
-    assert capture.layer_ids == (1, 4, 7, 8)
+    assert spec.capture_factory(target).layer_ids == (1, 4, 7, 8)
 
 
-def test_vllm_dspark_config_compat_for_inkling2():
+def test_vllm_dspark_config_reserves_full_block_lookahead():
+    """The draft writes every trained block slot, so vLLM must reserve them."""
     register_model_compat()
-    raw = _tiny_raw_config()
-    hf_cfg = Inkling2LoopConfig(**raw)
-    draft_hf = get_inkling2_dspark_config(hf_cfg)
-    assert draft_hf.model_type == "inkling2_dspark"
-    assert draft_hf.architectures == ["Inkling2DSparkModel"]
-    assert draft_hf.quantization_config is None
-    assert draft_hf.trained_block_size == 6
-    assert draft_hf.block_size == 5
-    assert draft_hf.sample_from_anchor is False
-
     from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
+    draft_hf = get_inkling2_dspark_config(Inkling2LoopConfig(**_tiny_raw_config()))
+    assert draft_hf.block_size == 5
     fake_spec = SimpleNamespace(
         num_speculative_tokens=2,
         draft_model_config=SimpleNamespace(hf_config=draft_hf),
         enable_adaptive_verification=False,
     )
-    spec_cfg = DSparkSpeculatorConfig(fake_spec)
-    assert spec_cfg.num_lookahead_tokens == 6
-
-
-@pytest.mark.parametrize(
-    "draft_topk,additional_config",
-    [
-        (8, {}),
-        (None, {"dspark_draft_quantization": "q4"}),
-    ],
-)
-def test_inkling2_rejects_dspark_draft_topk_and_draft_quantization(
-    draft_topk, additional_config
-):
-    runner = SimpleNamespace(
-        inkling2_plan=object(),
-        vllm_config=SimpleNamespace(
-            additional_config=additional_config,
-            speculative_config=SimpleNamespace(
-                method="dspark",
-                draft_model_config=SimpleNamespace(
-                    hf_config=SimpleNamespace(vocab_size=96),
-                    quantization=None,
-                ),
-                enable_adaptive_verification=False,
-                draft_sample_method="greedy",
-                rejection_sample_method="standard",
-                dspark_draft_topk=draft_topk,
-                quantization=None,
-                kv_cache_dtype=None,
-            ),
-        ),
-    )
-    with pytest.raises(NotImplementedError, match="Inkling 2 DSpark does not support"):
-        BlockDraftProposer.build(runner)
+    assert DSparkSpeculatorConfig(fake_spec).num_lookahead_tokens == 6

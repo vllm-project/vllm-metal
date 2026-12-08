@@ -275,7 +275,7 @@ class BlockDraftProposer:
         self,
         storage: KVCacheStorage,
         *,
-        group_index: int | Sequence[int] = 0,
+        group_index: int | Sequence[int],
         max_model_len: int,
     ) -> None:
         self.cache = BlockDraftPagedCache(
@@ -284,14 +284,12 @@ class BlockDraftProposer:
             self.layer_names,
             max_model_len=min(max_model_len, self.max_model_len),
         )
-        expected = (
-            (group_index,) if isinstance(group_index, int) else tuple(group_index)
-        )
-        if len(expected) != len(self.cache.group_indices):
+        groups = (group_index,) if isinstance(group_index, int) else tuple(group_index)
+        if len(groups) != len(self.cache.group_indices):
             raise ValueError(
                 "Block draft group_index count must match resolved storage groups"
             )
-        self._group_indices = expected
+        self._group_indices = groups
         self._drafts.clear()
         self._valid_ends.clear()
 
