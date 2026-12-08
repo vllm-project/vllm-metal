@@ -268,7 +268,7 @@ class _ConvolutionBase(nn.Module):
             raise ValueError(
                 f"Unsupported Inkling convolution output_dtype {target_dtype}"
             )
-        out, views[index] = get_ops().paged_short_conv(
+        out, views[index] = get_ops().inkling_short_conv(
             x[0],
             views[index],
             weight,

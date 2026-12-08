@@ -322,13 +322,13 @@ NB_MODULE(_paged_ops, m) {
         "[num_blocks, block_size, ...], src is [n, *pool.shape[2:]], and "
         "dst_ids address flattened token slots while preserving page padding.");
 
-  m.def("paged_short_conv",
+  m.def("inkling_short_conv",
         [](const array& x, const array& cache, const array& weight,
            const array& cu_seqlens, const array& history_slots,
            const array& slot_mapping, float divisor,
            const array* dynamic_weight, const array* residual,
            bool output_f32, int num_heads) {
-          return paged_short_conv_primitive_fn(
+          return inkling_short_conv_primitive_fn(
               x, cache, weight, cu_seqlens, history_slots, slot_mapping,
               divisor, dynamic_weight, residual, output_f32, num_heads);
         },

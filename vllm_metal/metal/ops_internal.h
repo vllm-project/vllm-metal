@@ -207,7 +207,7 @@ std::tuple<array, array> reshape_and_cache_primitive_fn(
 array gdn_state_scatter_primitive_fn(
     const array& pool, const array& src, const array& dst_ids,
     bool zero = false, bool paged = false);
-std::tuple<array, array> paged_short_conv_primitive_fn(
+std::tuple<array, array> inkling_short_conv_primitive_fn(
     const array& x, const array& cache, const array& weight,
     const array& cu_seqlens, const array& history_slots,
     const array& slot_mapping, float divisor,

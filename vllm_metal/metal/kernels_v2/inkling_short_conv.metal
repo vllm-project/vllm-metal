@@ -27,7 +27,7 @@ constant bool kShortConvOutputF32 [[function_constant(5)]];
 // Each 256-thread threadgroup serves one (channel_tile, token_idx) pair, so
 // request lookup and history/write slot addressing are uniform across the group.
 template <typename T, typename CacheT>
-[[kernel]] void paged_short_conv(
+[[kernel]] void inkling_short_conv(
     device uchar *out [[buffer(0)]],
     device CacheT *cache [[buffer(1)]],
     const device T *x [[buffer(2)]],
@@ -142,9 +142,9 @@ template <typename T, typename CacheT>
   }
 }
 
-#define instantiate_paged_short_conv(type, cache_type)                         \
-  template [[host_name("paged_short_conv_" #type "_cache_" #cache_type)]]      \
-  [[kernel]] void paged_short_conv<type, cache_type>(                          \
+#define instantiate_inkling_short_conv(type, cache_type)                         \
+  template [[host_name("inkling_short_conv_" #type "_cache_" #cache_type)]]      \
+  [[kernel]] void inkling_short_conv<type, cache_type>(                          \
       device uchar *, device cache_type *, const device type *,                \
       const device uchar *, const device int *, const device int *,            \
       const device int *, const device uchar *, const device uchar *,          \
@@ -152,7 +152,7 @@ template <typename T, typename CacheT>
       constant int &, constant int64_t &, constant int64_t &,                  \
       constant float &, uint2, uint);
 
-instantiate_paged_short_conv(bfloat16_t, bfloat16_t);
-instantiate_paged_short_conv(half, half);
-instantiate_paged_short_conv(bfloat16_t, half);
-instantiate_paged_short_conv(half, bfloat16_t);
+instantiate_inkling_short_conv(bfloat16_t, bfloat16_t);
+instantiate_inkling_short_conv(half, half);
+instantiate_inkling_short_conv(bfloat16_t, half);
+instantiate_inkling_short_conv(half, bfloat16_t);

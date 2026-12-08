@@ -31,7 +31,7 @@ Source builds require the `build` extra and the Xcode Metal toolchain.
 | Library | Source builder | Concatenated sources (in order) |
 |---------|----------------|----------------------------------|
 | **v2 paged attention** | `_build_v2_paged_attention_source` | `#define VLLM_METAL_PARTITION_SIZE` · `#define VLLM_METAL_PA_WINDOW_ROWS` · `#define VLLM_METAL_KERNEL_HEAD_SIZES` · `#define VLLM_METAL_TQ_HEAD_SIZES` · `utils.metal` · `turboquant.metal` · `reshape_and_cache.metal` · `pagedattention.metal` · `pagedattention_tiled.metal` |
-| **GDN state operations** | `_build_gdn_source` | `utils.metal` · `gdn_linear_attention.metal` · `gdn_state_scatter.metal` · `paged_short_conv.metal` |
+| **GDN state operations** | `_build_gdn_source` | `utils.metal` · `gdn_linear_attention.metal` · `gdn_state_scatter.metal` · `inkling_short_conv.metal` |
 | **MLA** | `_build_mla_paged_attention_source` | `utils.metal` · `mla.metal` |
 | **Sampling** | `_build_sampling_source` | `sampling.metal` · `sampling_filter.metal` |
 | **NAX prefill** | `_build_nax_source` | `pagedattention_nax.metal` (optional; macOS 26.2 SDK or newer to build) |
@@ -70,7 +70,7 @@ pure decode retains its existing kernel. There is no separate packed user switch
 | `mla.metal` | Single-pass paged Multi-head Latent Attention. |
 | `gdn_linear_attention.metal` | GDN (gated delta-net) linear-attention kernel for hybrid models. |
 | `gdn_state_scatter.metal` | Scatter or zero cache/state rows, including updates to shared upstream storage. |
-| `paged_short_conv.metal` | Ragged causal short convolution (static and dynamic) reading paged history and scattering inputs. |
+| `inkling_short_conv.metal` | Inkling ragged causal short convolution (static and dynamic) reading paged history and scattering inputs. |
 | `gdn_conv1d_silu_decode.metal` | Lazy GDN decode: causal conv1d + SiLU. |
 | `gdn_conv1d_silu_prefill.metal` | Lazy GDN prefill: causal conv1d + SiLU. |
 | `gdn_recurrent_decode.metal` | Lazy GDN decode: recurrent state update. |

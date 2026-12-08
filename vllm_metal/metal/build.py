@@ -26,6 +26,7 @@ _PAGED_ATTENTION = _THIS_DIR / "paged_attention.cpp"
 _GDN = _THIS_DIR / "gdn.cpp"
 _SAMPLING = _THIS_DIR / "sampling.cpp"
 _MLA = _THIS_DIR / "mla.cpp"
+_INKLING = _THIS_DIR / "inkling.cpp"
 _INTERNAL = _THIS_DIR / "ops_internal.h"
 _MLX_PATCH = _THIS_DIR / "mlx_patch.cpp"
 _KERNELS = _THIS_DIR / "paged_attention_kernels.h"
@@ -282,6 +283,7 @@ def _build_extension(sources: dict[str, str], build_dir: Path) -> None:
             str(_GDN),
             str(_SAMPLING),
             str(_MLA),
+            str(_INKLING),
             str(_MLX_PATCH),
             str(_DEVICE_SRC),
         ],
@@ -398,6 +400,7 @@ def _input_hash() -> str:
         _GDN,
         _SAMPLING,
         _MLA,
+        _INKLING,
         _INTERNAL,
         _MLX_PATCH,
         _KERNELS,
