@@ -983,8 +983,8 @@ class TestV1SamplingBatch:
     def test_full_vocab_scores_in_a_mixed_batch(
         self, mode: str, specific: bool
     ) -> None:
-        # Column 4 is padding. Token 0 wins on raw logits but is disallowed in row 0.
-        logits = mx.array([[4.0, 1.0, 3.0, 2.0, 20.0], [0.0, 3.0, 2.0, 1.0, 20.0]])
+        # Token 0 wins on raw logits but is disallowed in row 0.
+        logits = mx.array([[4.0, 1.0, 3.0, 2.0], [0.0, 3.0, 2.0, 1.0]])
         other = (
             SamplingParams(temperature=0, logprob_token_ids=[3, 0])
             if specific
@@ -1016,31 +1016,6 @@ class TestV1SamplingBatch:
         assert rows.sampled_token_ranks[0] == ids[1:].index(2) + 1
         expected_other = [1, 3, 0] if specific else [1, 1, 2]
         assert rows.logprob_token_ids[1, :3].tolist() == expected_other
-
-    def test_full_vocab_row_ends_at_the_vocabulary_with_repeated_peer_ids(self) -> None:
-        ids = [2, 1, 2, 1, 2]
-        batch = SamplingBatch(
-            [
-                SamplingParams(temperature=0, logprobs=-1),
-                SamplingParams(temperature=0, logprob_token_ids=ids),
-            ],
-            [[0], [0]],
-            [[], []],
-            vocab_size=3,
-        )
-        logits = mx.array([[3.0, 2.0, 1.0], [3.0, 2.0, 1.0]])
-        result = sample_from_logits(logits, batch, Sampler())
-        assert result.logprobs is not None
-        output = _ExecutionBatch()
-        for i, sampled in enumerate(result.token_ids):
-            output.add_output(str(i), [sampled], result.logprobs.slice_request(i, 1))
-        rows = output.to_model_runner_output().logprobs
-        assert rows is not None
-        full = rows.slice_request(0, 1)
-        assert full.logprob_token_ids.tolist() == [[0, 0, 1, 2]]
-        expected = torch.tensor([3.0, 2.0, 1.0]).log_softmax(0)
-        np.testing.assert_allclose(full.logprobs[0], expected[[0, 0, 1, 2]])
-        assert rows.slice_request(1, 1).logprob_token_ids.tolist() == [[0, *ids]]
 
     def test_sample_from_logits_returns_logprobs_for_greedy_request(self) -> None:
         logits = mx.array([[0.0, 1.0, 4.0, 2.0]], dtype=mx.float32)
@@ -1114,6 +1089,7 @@ class TestV1SamplingBatch:
         )
 
         topk_ids = [[2, 3], [0, 2]]
+        assert batch.mixes_topk_and_specific_logprobs
         metadata = batch.make_sampling_metadata()
         assert metadata.max_num_logprobs == -1
         assert metadata.logprob_token_ids is None
@@ -1199,6 +1175,7 @@ class TestV1SamplingBatch:
             vocab_size=4,
         )
 
+        assert not batch.mixes_topk_and_specific_logprobs
         metadata = batch.make_sampling_metadata()
 
         assert metadata.max_num_logprobs is None

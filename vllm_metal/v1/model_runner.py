@@ -132,7 +132,6 @@ from vllm_metal.v1.sampling_batch import (
     sample_decode_tokens,
     sample_from_logits,
     sample_prefill_tokens,
-    trim_vocab_padding,
 )
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
@@ -1780,6 +1779,8 @@ class MetalModelRunner:
             self._submit_paged_forward_outputs(pp_send_handle)
         else:
             assert logits is not None
+            if logits.shape[-1] > self._vocab_size:
+                logits = logits[..., : self._vocab_size]
             # Runtime-owned forward side effects may not be forced by
             # evaluating logits alone, so submit the complete output set.
             forward_outputs = [logits]
@@ -1922,8 +1923,6 @@ class MetalModelRunner:
         decode_reqs = paged_state.decode_reqs
         scheduler_output = paged_state.scheduler_output
         logits = paged_state.logits
-        if logits is not None:
-            logits = trim_vocab_padding(logits, self._vocab_size)
         target_hidden_states = paged_state.target_hidden_states
         pooling_hidden_states = paged_state.pooling_hidden_states
         cu_seqlens = paged_state.cu_seqlens

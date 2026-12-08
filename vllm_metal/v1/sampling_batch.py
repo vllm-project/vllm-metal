@@ -34,30 +34,6 @@ GREEDY_TEMPERATURE_EPS = 1e-5
 _EMPTY_LOGITSPROCS = LogitsProcessors()
 
 
-class _PaddedLogprobs(LogprobsLists):
-    """Keep padding out of request slices. vLLM reads every column for `-1`."""
-
-    widths: list[int]
-
-    @classmethod
-    def from_rows(cls, rows: LogprobsLists, widths: list[int]) -> LogprobsLists:
-        batch_width = rows.logprobs.shape[1]
-        if all(width == batch_width for width in widths):
-            return rows
-        padded = cls(*rows)
-        padded.widths = widths
-        return padded
-
-    def slice_request(self, req_idx: int, num_positions: int) -> LogprobsLists:
-        row = super().slice_request(req_idx, num_positions)
-        width = self.widths[req_idx]
-        return LogprobsLists(
-            row.logprob_token_ids[:, :width],
-            row.logprobs[:, :width],
-            row.sampled_token_ranks,
-        )
-
-
 @dataclass(frozen=True)
 class _SamplingResult:
     """Sampled token ids plus optional vLLM logprobs rows."""
@@ -136,10 +112,6 @@ class SamplingBatch:
             for sampling_params in self.sampling_params_list
         )
 
-    def logprob_count(self, params: SamplingParams) -> int | None:
-        count = params.num_logprobs
-        return self.vocab_size if count == -1 else count
-
     @staticmethod
     def merge_logprobs_rows(
         rows: Sequence[LogprobsLists | None],
@@ -184,14 +156,11 @@ class SamplingBatch:
             logprob_rows.append(logprobs.astype(np.float32, copy=False))
             rank_rows.append(row.sampled_token_ranks.astype(np.int32, copy=False))
 
-        merged = LogprobsLists(
+        return LogprobsLists(
             logprob_token_ids=np.concatenate(token_rows, axis=0),
             logprobs=np.concatenate(logprob_rows, axis=0),
             sampled_token_ranks=np.concatenate(rank_rows, axis=0),
             cu_num_generated_tokens=None,
-        )
-        return _PaddedLogprobs.from_rows(
-            merged, [0 if row is None else row.logprobs.shape[1] for row in rows]
         )
 
     @property
@@ -313,14 +282,14 @@ class SamplingBatch:
         seeded row draws from :func:`native_sampling_key` instead of the shared
         step key.
 
-        Both greedy and random draws use the model vocabulary. The caller
-        owns evaluation and RNG state.
+        Uses greedy argmax when the batch allows it. Otherwise the shared Metal
+        sampler draws from the first ``vocab_size`` logits to exclude padded
+        LM-head columns. The caller owns evaluation and RNG state.
         ``next_native_rng_key`` advances the engine counter only when an unseeded
         random row needs a draw.
         Raises on batches neither native path admits — the caller must not
         let those reach here.
         """
-        logits_2d = trim_vocab_padding(logits_2d, vocab_size)
         if cls.params_allow_native_greedy(sampling_params_list, output_lengths):
             return mlx_greedy_tokens(logits_2d)
         random_eligible = cls.params_allow_native_random(
@@ -338,7 +307,7 @@ class SamplingBatch:
                 for sp in sampling_params_list
             )
             return cls._native_random_tokens(
-                logits_2d,
+                logits_2d[..., :vocab_size],
                 sampling_params_list,
                 next_native_rng_key() if needs_engine_key else None,
                 row_keys=row_keys,
@@ -604,23 +573,37 @@ class SamplingBatch:
         for i, params in enumerate(self.sampling_params_list):
             if params.logprob_token_ids:
                 token_ids_by_row[i] = params.logprob_token_ids
-            elif (k := self.logprob_count(params)) is not None:
-                topk_requests.append((i, k))
+            elif (k := params.logprobs) is not None:
+                topk_requests.append((i, self.vocab_size if k == -1 else k))
         return token_ids_by_row, topk_requests
+
+    @property
+    def mixes_topk_and_specific_logprobs(self) -> bool:
+        """Whether rows asking for top-k logprobs share the batch with rows
+        asking for specific token IDs.
+
+        Such a batch needs :meth:`gather_mixed_logprobs` after sampling.
+        """
+        token_ids_by_row, topk_requests = self._split_logprob_requests()
+        return bool(token_ids_by_row) and any(
+            num_logprobs > 0 for _, num_logprobs in topk_requests
+        )
 
     def _make_logprob_args(self) -> tuple[int | None, dict[int, list[int]] | None]:
         """Build mutually exclusive logprob arguments for vLLM's sampler.
 
         vLLM's compatibility sampler treats any ``logprob_token_ids`` mapping
-        as a batch-wide override. Mixed batches use its internal ``-1`` mode
-        to get scores before gathering each row's requested IDs.
+        as a batch-wide override of ``max_num_logprobs``. A batch that
+        :attr:`mixes_topk_and_specific_logprobs` asks for the full-vocab
+        logprobs (``-1``) instead; :meth:`gather_mixed_logprobs` then picks
+        each row's token IDs from them, so top-k rows rank the values
+        ``--logprobs-mode`` selects.
         """
-        token_ids_by_row, topk_requests = self._split_logprob_requests()
-        max_topk = max((k for _, k in topk_requests), default=None)
-        if not token_ids_by_row:
-            return max_topk, None
-        if max_topk:
+        if self.mixes_topk_and_specific_logprobs:
             return -1, None
+        token_ids_by_row, topk_requests = self._split_logprob_requests()
+        if not token_ids_by_row:
+            return max((k for _, k in topk_requests), default=None), None
         for i, _ in topk_requests:
             token_ids_by_row[i] = []
         return None, token_ids_by_row
@@ -779,13 +762,6 @@ def native_sampling_key(
     return mx.random.key(int.from_bytes(digest, "little"))
 
 
-def trim_vocab_padding(logits: mx.array, vocab_size: int) -> mx.array:
-    """Drop LM-head columns that have no token ID."""
-    if logits.shape[-1] > vocab_size:
-        return logits[..., :vocab_size]
-    return logits
-
-
 def mlx_greedy_tokens(logits_2d: mx.array) -> mx.array:
     """Lazy native-greedy token ids for pre-sliced 2D logits.
 
@@ -814,7 +790,6 @@ def sample_from_logits(
     The bridged tensor aliases ``logits_2d``, so a penalized call rewrites the
     caller's array; callers pass logits they do not read again.
     """
-    logits_2d = trim_vocab_padding(logits_2d, batch.vocab_size)
     if batch.can_use_native_greedy() and not batch.needs_logprobs:
         tokens = mlx_greedy_tokens(logits_2d)
         mx.eval(tokens)
@@ -848,14 +823,10 @@ def sample_from_logits(
     output = sampler.forward(logits_torch, metadata)
     logprobs_tensors = (
         batch.gather_mixed_logprobs(sampler, output)
-        if metadata.max_num_logprobs == -1
+        if batch.mixes_topk_and_specific_logprobs
         else output.logprobs_tensors
     )
-    logprobs = None
-    if logprobs_tensors is not None:
-        counts = (batch.logprob_count(params) for params in batch.sampling_params_list)
-        widths = [0 if count is None else count + 1 for count in counts]
-        logprobs = _PaddedLogprobs.from_rows(logprobs_tensors.tolists(), widths)
+    logprobs = logprobs_tensors.tolists() if logprobs_tensors is not None else None
     return _SamplingResult(output.sampled_token_ids[:, 0].tolist(), logprobs)
 
 

@@ -956,7 +956,6 @@ class TestPlatformDiffusionConfig:
     ) -> None:
         from vllm.exceptions import VLLMValidationError
 
-        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
         monkeypatch.setattr(MetalPlatform, "_serves_diffusion", True)
 
         with pytest.raises(VLLMValidationError, match="not supported") as exc_info:

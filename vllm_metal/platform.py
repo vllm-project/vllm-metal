@@ -116,7 +116,6 @@ class MetalPlatform(Platform):
     _serves_diffusion: ClassVar[bool] = False
     # Its served canvas_length, recorded by _check_diffusion_config.
     _diffusion_canvas_length: ClassVar[int | None] = None
-    _serves_stt: ClassVar[bool] = False
     _serves_omni: ClassVar[bool] = False
     _mps_speculative: ClassVar[bool] = False
 
@@ -362,13 +361,9 @@ class MetalPlatform(Platform):
                 "prompt_logprob_start is not supported on the MLX backend.",
                 parameter="prompt_logprob_start",
             )
-        if (
-            params.logprobs == -1
-            and envs.VLLM_METAL_BACKEND == "mlx"
-            and (cls._serves_diffusion or cls._serves_stt)
-        ):
+        if params.logprobs == -1 and cls._serves_diffusion:
             raise VLLMValidationError(
-                "logprobs=-1 is not supported for MLX speech-to-text or diffusion models.",
+                "logprobs=-1 is not supported for diffusion models on Metal.",
                 parameter="logprobs",
             )
 
@@ -543,19 +538,6 @@ class MetalPlatform(Platform):
             runtime_env=cls._ray_runtime_env_with_metal_hook(ray_runtime_env),
         )
         cls._dp_ray_hook_registered = True
-
-    @classmethod
-    def apply_config_platform_defaults(cls, vllm_config: "VllmConfig") -> None:
-        model = vllm_config.model_config
-        if (
-            envs.VLLM_METAL_BACKEND == "mlx"
-            and model is not None
-            and model.runner_type == "generate"
-            and model.max_logprobs > 0
-        ):
-            # vLLM validates both prompt and sample counts against this limit.
-            if vocab_size := model.get_vocab_size():
-                model.max_logprobs = min(model.max_logprobs, vocab_size)
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
@@ -1052,7 +1034,7 @@ class MetalPlatform(Platform):
             else None
         )
         hub = HubCache.from_config(vllm_config)
-        cls._serves_stt = resolved_model is not None and is_stt_model(
+        serves_stt_model = resolved_model is not None and is_stt_model(
             resolved_model, revision=model_config.revision, hub=hub
         )
 
@@ -1065,7 +1047,7 @@ class MetalPlatform(Platform):
             adapter = DefaultModelAdapter(hub)
             if backend == "mlx":
                 # The STT runner owns the audio input of STT checkpoints.
-                if not cls._serves_stt:
+                if not serves_stt_model:
                     adapter.normalize_model_config(
                         model_config,
                         speculative_config=vllm_config.speculative_config,
@@ -1108,7 +1090,7 @@ class MetalPlatform(Platform):
                     "(the multimodal tensor-IPC path is DP=1 only)."
                 )
 
-        if cls._serves_stt:
+        if serves_stt_model:
             if model_config.enable_sleep_mode:
                 raise NotImplementedError(
                     "Sleep mode is not supported for speech-to-text models on Metal."

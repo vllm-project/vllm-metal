@@ -73,18 +73,8 @@ The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler conf
 
 ## Full-vocabulary output logprobs
 
-For autoregressive generation on MLX, start the server with
-`--max-logprobs -1` to allow scores for every token in the model vocabulary.
-On `/v1/completions`, send `"logprobs": -1`. On `/v1/chat/completions`,
-send `"logprobs": true` and `"top_logprobs": -1`. Offline, use
-`LLM(..., max_logprobs=-1)` and `SamplingParams(logprobs=-1)`.
-
-Each generated token adds a full vocabulary of scores to the response.
-Set `return_tokens_as_token_ids` to `true` on completions to distinguish
-token IDs that decode to the same text.
-For fewer scores, request the top K or pass `logprob_token_ids` for specific IDs.
-K cannot exceed the vocabulary size or a positive `--max-logprobs` limit.
-MLX speech-to-text and diffusion runners do not support full-vocabulary output logprobs.
+For MLX text generation, set `--max-logprobs -1` to allow full-vocabulary
+output logprobs (`logprobs=-1`). Diffusion models reject this request.
 
 ## Speculative Decoding
 

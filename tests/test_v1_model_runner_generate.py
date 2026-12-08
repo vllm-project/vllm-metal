@@ -1286,7 +1286,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert req_state.generated_tokens == 3
         assert runner._paged_request_seq_lens["r0"] == 3
 
-    def test_draft_and_plain_rows_ignore_vocab_padding(self) -> None:
+    def test_mixed_batch_keeps_plain_decode_request(self) -> None:
         runner = self._make_runner()
         draft_state = self._make_state([1, 6])
         plain_state = self._make_state([2, 3])
@@ -1315,14 +1315,11 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             {"draft": 2, "plain": 1},
             {"draft": [7]},
         )
-        logits = mx.pad(
-            self._make_logits([7, 9, 4]), [(0, 0), (0, 0), (0, 1)], constant_values=99
-        )
         self._install_paged_state(
             runner,
             decode_reqs,
             segments,
-            logits,
+            self._make_logits([7, 9, 4]),
             scheduler_output,
         )
 
@@ -2497,6 +2494,7 @@ class TestStartPagedForwardSelectiveLogits:
         prefill_reqs: list[mr.PrefillRequest],
         *,
         num_logits_rows: int,
+        head_width: int = 16,
         decode_reqs: list[tuple[str, mr.RequestState]] | None = None,
         spec_tokens: dict[str, list[int]] | None = None,
     ) -> dict[str, object]:
@@ -2510,7 +2508,10 @@ class TestStartPagedForwardSelectiveLogits:
                 None if logits_indices is None else logits_indices.tolist()
             )
             return mr.TargetModelForwardOutput(
-                logits=mx.zeros((1, num_logits_rows, 16)),
+                logits=mx.broadcast_to(
+                    mx.arange(head_width, dtype=mx.float32),
+                    (1, num_logits_rows, head_width),
+                ),
             )
 
         def capture_prepare_grouped(*_args, all_rows_consumed, **_kwargs):
@@ -2551,6 +2552,19 @@ class TestStartPagedForwardSelectiveLogits:
             num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=1,
         )
+
+    def test_forward_excludes_padded_vocabulary_columns(self, monkeypatch) -> None:
+        runner = self._make_runner()
+        self._run(
+            runner,
+            monkeypatch,
+            [self._make_prefill("r0", [1])],
+            num_logits_rows=1,
+            head_width=17,
+        )
+        state = runner._execute_model_state
+        assert state is not None and state.logits is not None
+        assert state.logits.tolist() == [[list(range(16))]]
 
     def test_requests_only_the_sampled_prefill_rows(self, monkeypatch) -> None:
         # Two prefills of 3 and 2 tokens pack 5 rows; only rows 2 and 4 sample.
@@ -3675,32 +3689,6 @@ class TestDeferredDecodeSampleThreading:
             generated_tokens=1,
         )
 
-    def test_prefill_prompt_and_output_scores_exclude_head_padding(self) -> None:
-        runner = make_stub_runner(model_args={"vocab_size": 3}, _sampler=Sampler())
-        params = SamplingParams(temperature=0, prompt_logprobs=-1, logprobs=-1)
-        prompt = [0, 1]
-        prefill = mr.PrefillRequest("r0", prompt, params, [[0]], None, 2, 0, prompt)
-        admit_prefill_request(runner, prefill)
-        state = self._paged_state(runner, [], prefill_reqs=[prefill])
-        slot = state.batch.add_output("r0", [])
-        state.batch.paged_prefill_entries = [
-            mr._PendingPrefillEntry(slot, prefill, "final")
-        ]
-        runner._execute_model_state = state._replace(
-            logits=mx.array([[[0.0, 2.0, 1.0, 99.0], [0.0, 1.0, 2.0, 99.0]]]),
-            cu_seqlens=[0, 2],
-            logits_cu_seqlens=[0, 2],
-        )
-
-        batch, _ = runner._sample_paged_batch()
-        output = batch.to_model_runner_output()
-
-        assert output.sampled_token_ids == [[2]]
-        assert output.prompt_logprobs_dict["r0"].logprob_token_ids.tolist() == [
-            [1, 1, 2, 0]
-        ]
-        assert output.logprobs.logprob_token_ids.tolist() == [[2, 2, 1, 0]]
-
     def test_sync_and_deferred_native_sampling_share_counter(self) -> None:
         """Sync/deferred transitions preserve RNG consumption and token ownership."""
         runner = make_stub_runner(model_args={"vocab_size": 4})
@@ -3922,13 +3910,12 @@ class TestDeferredDecodeSampleThreading:
         assert streams[0] == streams[1]
         assert len({row[0] for row in streams[0]}) > 1
 
-    @pytest.mark.parametrize("greedy", [True, False], ids=["greedy", "random"])
-    def test_deferred_step_never_samples_padded_vocab(self, greedy: bool) -> None:
+    def test_deferred_random_step_never_samples_padded_vocab(self) -> None:
         """Columns past the model vocab must be unreachable even when a
         padded column holds the largest logit."""
         runner = make_stub_runner(model_args={"vocab_size": 4})
         runner._native_sampling_enabled = True
-        state = self._decode_state("r0") if greedy else self._random_decode_state()
+        state = self._random_decode_state()
         runner._paged_request_seq_lens = {"r0": 1}
         paged_state = self._paged_state(runner, [("r0", state)])._replace(
             logits=mx.array([[[0.0, 10.0, 0.0, 0.0, 99.0]]])
