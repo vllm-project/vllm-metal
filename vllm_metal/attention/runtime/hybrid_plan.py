@@ -134,7 +134,7 @@ class StateFamilySpec:
     wrapper_cls: type[PagedStateWrapper]
     is_state_module: Callable[[Any], bool]
     mamba_type: MambaAttentionBackendEnum
-    supported_cache_modes: tuple[str, ...]
+    supports_prefix_caching: bool
     layer_name: str
 
 

@@ -402,17 +402,19 @@ class TestStateCacheSpec:
 
 
 class TestRuntimeUsesThePlan:
-    def test_unsupported_cache_mode_rejects_with_the_family_label(self) -> None:
+    def test_prefix_caching_rejects_a_family_without_it(self) -> None:
         expected = (
-            "hybrid paged attention does not support mamba_cache_mode='all' "
-            "for the 'gdn' state family (supported: ('none', 'align'))"
+            "hybrid paged attention does not support prefix caching for "
+            "the 'nemotron_h' state family"
         )
 
         with pytest.raises(NotImplementedError) as excinfo:
             HybridPagedAttentionRuntime(
-                hybrid_plan=_make_tiny_plan(),
+                hybrid_plan=make_nemotron_hybrid_plan(
+                    "M-*M", state_dtypes=(torch.float32, torch.float32)
+                ),
                 dtype=mx.float32,
-                mamba_cache_mode="all",
+                prefix_caching=True,
             )
         assert str(excinfo.value) == expected
 

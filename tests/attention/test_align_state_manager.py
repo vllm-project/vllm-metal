@@ -79,7 +79,7 @@ class TestAlignStateManager:
 
     def test_none_mode_keeps_compact_updates_between_decode_steps(self) -> None:
         cache = _make_cache()
-        manager = AlignStateManager(cache, 4096, mamba_cache_mode="none")
+        manager = AlignStateManager(cache, 4096, prefix_caching=False)
         self._populate(manager, ["a"], [[[3]]], [(0, 1)])
         cache.set_pending_recurrent_state(
             0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
@@ -156,12 +156,12 @@ class TestHybridAlignRuntime:
                 key_head_dim=32,
             ),
             dtype=mx.float32,
-            mamba_cache_mode="align",
+            prefix_caching=True,
         )
 
     def test_storage_matches_upstream_allocation(self) -> None:
         runtime = self._make_runtime()
-        config = initialize_hybrid_runtime(runtime, 8, mamba_cache_mode="align")
+        config = initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
         assert runtime.state_cache.conv_states[0].shape[0] == config.num_blocks
         assert runtime.storage.nbytes == config.kv_cache_tensors[0].size
         # One allocation supplies attention and state, with no extra state budget.
@@ -211,7 +211,7 @@ class TestHybridAlignRuntime:
 
 def test_scheduler_copy_and_zero_preserve_unrelated_compact_updates():
     runtime = TestHybridAlignRuntime()._make_runtime()
-    initialize_hybrid_runtime(runtime, 8, mamba_cache_mode="align")
+    initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
     cache = runtime.state_cache
     cache.set_pending_recurrent_state(
         0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
@@ -228,7 +228,7 @@ def test_scheduler_copy_and_zero_preserve_unrelated_compact_updates():
 
 def test_sleep_release_discards_pending_state_and_restore_zeroes_it():
     runtime = TestHybridAlignRuntime()._make_runtime()
-    initialize_hybrid_runtime(runtime, 8, mamba_cache_mode="align")
+    initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
     cache = runtime.state_cache
     cache.set_pending_recurrent_state(
         0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)

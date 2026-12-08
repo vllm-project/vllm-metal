@@ -63,7 +63,7 @@ def initialize_hybrid_runtime(
     block_size=4,
     num_kv_heads=1,
     head_dim=64,
-    mamba_cache_mode="none",
+    prefix_caching=False,
     mla=False,
 ):
     """Build the test runtime from vLLM's real grouping and placement functions."""
@@ -96,7 +96,7 @@ def initialize_hybrid_runtime(
         dtype=MLX_TO_TORCH_DTYPE[runtime._dtype],
     )
     state = plan.state_cache_spec(
-        mamba_block_size=block_size if mamba_cache_mode == "align" else 4096,
+        mamba_block_size=block_size if prefix_caching else 4096,
         page_size_padded=None,
     )
     page = max(attention.page_size_bytes, state.page_size_bytes)
@@ -117,7 +117,7 @@ def initialize_hybrid_runtime(
         name: KVCacheLayerConfig(
             ManagerConfig(
                 MambaManager,
-                MambaManager.Params(enable_prefix_caching=mamba_cache_mode == "align"),
+                MambaManager.Params(enable_prefix_caching=prefix_caching),
             )
             if isinstance(spec, MambaSpec)
             else ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),

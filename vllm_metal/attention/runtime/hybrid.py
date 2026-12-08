@@ -13,7 +13,6 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 from vllm.logger import init_logger
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpec
 
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
@@ -45,17 +44,16 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         *,
         hybrid_plan: HybridRuntimePlan,
         dtype: mx.Dtype,
-        # Scheduler-side mamba caching strategy.
-        mamba_cache_mode: str = "none",
+        prefix_caching: bool = False,
     ) -> None:
         self._hybrid_plan = hybrid_plan
         self._dtype = dtype
+        self._prefix_caching = prefix_caching
         state_family = self._hybrid_plan.family
-        if mamba_cache_mode not in state_family.supported_cache_modes:
+        if prefix_caching and not state_family.supports_prefix_caching:
             raise NotImplementedError(
-                f"hybrid paged attention does not support mamba_cache_mode="
-                f"{mamba_cache_mode!r} for the {state_family.label!r} state "
-                f"family (supported: {state_family.supported_cache_modes})"
+                "hybrid paged attention does not support prefix caching for "
+                f"the {state_family.label!r} state family"
             )
         self._cache = None
         self._state_cache: PagedStateCache | None = None
@@ -121,14 +119,10 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         )
         state_spec = self.storage.specs[state_names[0]]
         assert isinstance(state_spec, MambaSpec)
-        state_policy = config.kv_cache_groups[
-            self._state_group_indices[0]
-        ].manager_config.params
-        assert isinstance(state_policy, MambaManager.Params)
         self._state_manager = AlignStateManager(
             self._state_cache,
             state_spec.block_size,
-            mamba_cache_mode="align" if state_policy.enable_prefix_caching else "none",
+            prefix_caching=self._prefix_caching,
         )
         logger.info(
             "Hybrid shared cache: %d blocks, %.2f GiB backing for KV and state",

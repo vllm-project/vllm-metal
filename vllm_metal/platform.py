@@ -827,12 +827,11 @@ class MetalPlatform(Platform):
                         "(VLLM_METAL_GDN_LAZY_KERNELS=0 disables them)."
                     )
             if cache_config.enable_prefix_caching:
-                if "align" not in state_family.supported_cache_modes:
+                if not state_family.supports_prefix_caching:
                     cls._disable_hybrid_prefix_caching(
                         vllm_config,
-                        f"the {state_family.label!r} state family supports "
-                        f"mamba_cache_mode {state_family.supported_cache_modes}, "
-                        "not 'align'",
+                        f"the {state_family.label!r} state family does not "
+                        "support prefix caching",
                     )
                 # ngram+GDN is the one hybrid speculative configuration that
                 # keeps align-mode prefix caching: verification stages GDN
@@ -1302,10 +1301,9 @@ class MetalPlatform(Platform):
         """Downgrade default-on prefix caching for a hybrid model.
 
         vLLM 0.28.0 enables prefix caching by default for hybrid models
-        (vllm#50991) and resolves ``mamba_cache_mode``/``mamba_block_size``
-        for the APC-on case before this platform hook runs. For hybrid
-        combinations Metal cannot serve, restore the APC-off resolution
-        (``mamba_cache_mode='none'``, ``mamba_block_size=max_model_len``)
+        (vllm#50991) and resolves ``mamba_block_size`` for the APC-on case
+        before this platform hook runs. For hybrid combinations Metal cannot
+        serve, restore the APC-off resolution (``mamba_block_size=max_model_len``)
         the way upstream's ``MambaModelConfig.verify_and_update_config``
         else-branch would have, instead of failing a default launch.
         """

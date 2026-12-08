@@ -766,9 +766,7 @@ class ModelCachePolicy:
         return HybridPagedAttentionRuntime(
             hybrid_plan=self._hybrid_plan(),
             dtype=self._require_kv_cache_dtype(),
-            mamba_cache_mode=(
-                "align" if self._runner.cache_config.enable_prefix_caching else "none"
-            ),
+            prefix_caching=self._runner.cache_config.enable_prefix_caching,
         )
 
     def _build_mla_backend(self) -> MLAPagedAttentionRuntime:
