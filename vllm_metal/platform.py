@@ -361,10 +361,9 @@ class MetalPlatform(Platform):
                 "prompt_logprob_start is not supported on the MLX backend.",
                 parameter="prompt_logprob_start",
             )
-        # vLLM admits logprobs=-1 when --max-logprobs is -1 or >= the vocab size.
-        if params.logprobs == -1 and envs.VLLM_METAL_BACKEND == "mlx":
+        if params.logprobs == -1 and cls._serves_diffusion:
             raise VLLMValidationError(
-                "logprobs=-1 is not supported on the MLX backend.",
+                "logprobs=-1 is not supported for diffusion models on Metal.",
                 parameter="logprobs",
             )
 

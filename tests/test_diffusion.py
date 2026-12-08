@@ -948,9 +948,10 @@ class TestPlatformDiffusionConfig:
         [
             ({"prompt_logprobs": 1}, "prompt_logprobs"),
             ({"prompt_logprob_token_ids": [1]}, "prompt_logprob_token_ids"),
+            ({"logprobs": -1}, "logprobs"),
         ],
     )
-    def test_rejects_prompt_logprobs_while_serving_diffusion(
+    def test_rejects_unsupported_logprobs_while_serving_diffusion(
         self, monkeypatch, params, parameter
     ) -> None:
         from vllm.exceptions import VLLMValidationError

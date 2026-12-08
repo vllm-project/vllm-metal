@@ -500,7 +500,6 @@ class TestTopKTopPMaskParity:
         actual = SamplingBatch.native_sample_tokens(
             logits,
             params,
-            vocab_size=VOCAB_SIZE,
             next_native_rng_key=lambda: key,
             output_lengths=[0, 0],
         )
@@ -665,7 +664,6 @@ class TestNativeSamplingKey:
             SamplingBatch.native_sample_tokens(
                 logits,
                 params,
-                vocab_size=VOCAB_SIZE,
                 next_native_rng_key=lambda k=k: k,
                 output_lengths=[0] * len(params),
             )
@@ -704,7 +702,6 @@ class TestSeededNativeSampling:
         tokens = SamplingBatch.native_sample_tokens(
             logits,
             params,
-            vocab_size=VOCAB_SIZE,
             next_native_rng_key=lambda: key,
             output_lengths=output_lengths,
         )
@@ -730,7 +727,6 @@ class TestSeededNativeSampling:
             tokens = SamplingBatch.native_sample_tokens(
                 logits,
                 params,
-                vocab_size=VOCAB_SIZE,
                 next_native_rng_key=runner._next_native_sample_key,
                 output_lengths=[n] * len(params),
             )
@@ -804,7 +800,6 @@ class TestSeededNativeSampling:
         mixed = SamplingBatch.native_sample_tokens(
             logits,
             with_seed,
-            vocab_size=VOCAB_SIZE,
             next_native_rng_key=lambda: key,
             output_lengths=[0, 0, 0],
         )
