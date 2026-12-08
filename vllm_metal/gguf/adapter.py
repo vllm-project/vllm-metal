@@ -4,7 +4,7 @@
 ``GGUFModelAdapter`` owns everything the loader must not inline: the arch
 allowlist, the out-of-scope tensor markers, the global-tensor name overrides, the
 skip set, architecture normalization and enum resolution, the per-tensor
-translation from a GGUF name to a live MLX-LM module-parameter path, and the
+translation from a GGUF name to a live MLX module-parameter path, and the
 per-arch weight-layout policy (which tensors llama.cpp stores merged or in another
 row, column or value layout, and how to undo it).
 
@@ -93,7 +93,7 @@ class _SqueezedLeadingUnitAxis:
 
 @dataclass(frozen=True)
 class GGUFArchSpec:
-    """How llama.cpp stores one supported GGUF arch relative to mlx-lm."""
+    """How llama.cpp stores one supported GGUF arch relative to its MLX model."""
 
     # Config model_types (besides the arch name) that llama.cpp converts here.
     config_model_types: frozenset[str] = frozenset()
@@ -117,6 +117,8 @@ class GGUFArchSpec:
     trimmed_vocab: bool = False
     # Config flag marking an MoE variant that shares this arch and model_type.
     moe_config_flag: str | None = None
+    # mlx-vlm builds the model; mlx-lm has none for this arch.
+    builds_with_mlx_vlm: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,7 +146,7 @@ class GGUFMergedParts:
 
 
 class GGUFModelAdapter:
-    """Own GGUF name/scope policy: translate tensor names to live MLX-LM
+    """Own GGUF name/scope policy: translate tensor names to live MLX
     parameter paths, and the per-arch weight-layout policy (which tensors need
     llama.cpp's merge, row, column or value layout undone, and the parts, index
     or transform)."""
@@ -245,7 +247,7 @@ class GGUFModelAdapter:
         "output.weight": "lm_head.weight",
     }
 
-    # GGUF tensors with no MLX-LM counterpart (precomputed buffers MLX recreates).
+    # GGUF tensors with no MLX counterpart (precomputed buffers MLX recreates).
     _KNOWN_SKIP = frozenset({"rope_freqs.weight"})
 
     def __init__(
@@ -264,7 +266,7 @@ class GGUFModelAdapter:
         self._merged_parts = merged_parts or {}
 
     def translate(self, gguf_name: str) -> str | None:
-        """Return the live MLX-LM parameter path for a GGUF tensor name."""
+        """Return the live MLX parameter path for a GGUF tensor name."""
         if gguf_name not in self._translation_map:
             raise GGUFLoadError(f"Unmapped GGUF tensor {gguf_name!r}.")
         return self._translation_map[gguf_name]
@@ -288,6 +290,11 @@ class GGUFModelAdapter:
     def merged_parts(self, gguf_name: str) -> GGUFMergedParts | None:
         """The parts llama.cpp stacked into a merged tensor, or ``None``."""
         return self._merged_parts.get(gguf_name)
+
+    @classmethod
+    def builds_with_mlx_vlm(cls, arch: str) -> bool:
+        """Whether ``arch``'s skeleton comes from mlx-vlm instead of mlx-lm."""
+        return cls._ARCH_SPECS[arch].builds_with_mlx_vlm
 
     @classmethod
     def resolve_arch(cls, *, gguf_arch: str, config_model_type: str) -> str:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Local GGUF loader for mlx-lm models."""
+"""Local GGUF loader for mlx-lm and mlx-vlm models."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ import numpy as np
 from mlx.utils import tree_flatten
 from mlx_lm.models.switch_layers import SwitchLinear
 from mlx_lm.utils import load_config, load_model
+from mlx_vlm.models.switch_layers import SwitchLinear as VLMSwitchLinear
+from mlx_vlm.utils import load_model as mlx_vlm_load_model
 
 from vllm_metal.compat import ensure_mlx_lm_gemma3_config_only_sanitize
 from vllm_metal.gguf.adapter import (
@@ -67,6 +69,7 @@ _SUPPORTED_QTYPES_NOTE = (
     f"(and plain {_PLAIN_QTYPE_NAMES}) are supported."
 )
 _CONFIG_ALLOW_PATTERNS = ("config.json", "generation_config.json")
+_SWITCH_LINEAR_TYPES = (SwitchLinear, VLMSwitchLinear)
 
 
 GGUFWrapper = GGUFLinear | GGUFEmbedding | GGUFSwitchLinear
@@ -100,11 +103,11 @@ class _InstalledWrapper:
 
 
 class GGUFModelLoader:
-    """Load a GGUF checkpoint into its mlx-lm model.
+    """Load a GGUF checkpoint into its MLX model.
 
     Args:
         gguf_path: Path to a local ``.gguf`` file.
-        config_dir: Companion HF config source that defines the mlx-lm skeleton.
+        config_dir: Companion HF config source that defines the model skeleton.
         target_dtype: Compute dtype for dequantized embedding rows / activations.
         expert_cache_bytes: When nonzero, MoE experts stay on disk and are
             read through ``expert_store``, an LRU of this many bytes.
@@ -150,15 +153,19 @@ class GGUFModelLoader:
         if self._has_loadable_output(reader):
             config = self._untied_config(config)
 
-        # Build the mlx-lm skeleton lazily; the GGUF replaces every parameter of
-        # its text model, so the skeleton's own weights are never materialized.
+        # Build the skeleton lazily; the GGUF replaces every parameter of its text
+        # model, so the skeleton's own weights are never materialized.
+        use_mlx_vlm = GGUFModelAdapter.builds_with_mlx_vlm(arch)
         model = self._build_skeleton(
             GGUFModelAdapter.skeleton_config(
                 config, arch=arch, embedding_rows=self._embedding_rows(reader)
-            )
+            ),
+            use_mlx_vlm=use_mlx_vlm,
         )
         text_model = GGUFModelAdapter.text_model(model)
-        tied = bool(getattr(text_model.args, "tie_word_embeddings", False))
+        # mlx-lm resolves the text config on ``args``, mlx-vlm on ``config``.
+        text_args = text_model.config if use_mlx_vlm else text_model.args
+        tied = bool(getattr(text_args, "tie_word_embeddings", False))
         self._preflight_deferred_output(reader, tied=tied)
         # The per-parameter dtype policy, read where mlx_lm.convert and
         # mlx_vlm.convert read it (qwen3_5 keeps A_log float32).
@@ -257,17 +264,20 @@ class GGUFModelLoader:
                 )
 
     @staticmethod
-    def _build_skeleton(config: dict[str, Any]) -> nn.Module:
-        """Build the mlx-lm skeleton from the companion config alone."""
+    def _build_skeleton(config: dict[str, Any], *, use_mlx_vlm: bool) -> nn.Module:
+        """Build the mlx-lm or mlx-vlm skeleton from the companion config alone."""
         skeleton_config = {
             key: value for key, value in config.items() if key not in _QUANTIZATION_KEYS
         }
-        ensure_mlx_lm_gemma3_config_only_sanitize()
         with TemporaryDirectory(prefix="vllm-metal-gguf-") as config_only_dir:
-            (Path(config_only_dir) / "config.json").write_text(
-                json.dumps(skeleton_config)
-            )
-            model, _ = load_model(Path(config_only_dir), lazy=True, strict=False)
+            config_path = Path(config_only_dir)
+            (config_path / "config.json").write_text(json.dumps(skeleton_config))
+            if use_mlx_vlm:
+                # mlx-vlm's loader wants a weight file; an empty one adds none.
+                mx.save_safetensors(str(config_path / "model.safetensors"), {})
+                return mlx_vlm_load_model(config_path, lazy=True, strict=False)
+            ensure_mlx_lm_gemma3_config_only_sanitize()
+            model, _ = load_model(config_path, lazy=True, strict=False)
         return model
 
     @staticmethod
@@ -460,7 +470,7 @@ class GGUFModelLoader:
                 self._validate_plain_shape(model, translated, bias, name)
                 biases[module_path] = bias[permute] if permute is not None else bias
             elif tensor.tensor_type in _QUANT_GGUF_TYPES:
-                is_moe = isinstance(current, SwitchLinear)
+                is_moe = isinstance(current, _SWITCH_LINEAR_TYPES)
                 qt = self._quant_tensor(tensor, is_moe=is_moe)
                 self._validate_quant_shape(
                     module_path, current, qt, name, is_moe=is_moe
@@ -537,7 +547,7 @@ class GGUFModelLoader:
                         "has no matching .bias tensor."
                     )
                 wrapper = GGUFLinear(qt, bias=bias)
-            elif isinstance(current, SwitchLinear):
+            elif isinstance(current, _SWITCH_LINEAR_TYPES):
                 wrapper = GGUFSwitchLinear(qt, current.num_experts)
             else:
                 raise GGUFLoadError(
