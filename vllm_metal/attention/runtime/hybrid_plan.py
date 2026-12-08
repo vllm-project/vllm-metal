@@ -88,15 +88,6 @@ class HybridLayerPlan:
         """Return the compact KV cache ordinal owned by an attention layer."""
         return self.attention_indices.index(layer_idx)
 
-    def state_cache_index(self, layer_idx: int) -> int:
-        """Return the compact state ordinal owned by a state layer.
-
-        This is the union ordinal across every state layer, kept for the
-        single-family path. Multi-family callers use
-        ``HybridRuntimePlan.family_for_layer(...).local_index(...)``.
-        """
-        return self.state_indices.index(layer_idx)
-
 
 @dataclass(frozen=True, slots=True)
 class RecurrentStateGeometry:
