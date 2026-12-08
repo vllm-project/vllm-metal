@@ -115,8 +115,9 @@ def run_paged(model, runtime, requests, *, decode_count: int = 0):
     for idx, (ids, offset, base) in enumerate(requests):
         tables = _tables_for_request(sizes, base, offset + len(ids))
         if idx < decode_count:
-            assert len(ids) == 1
-            decode.append((tables, offset))
+            decode.append(
+                (tables, offset) if len(ids) == 1 else (tables, offset, len(ids))
+            )
         else:
             prefill.append((tables, len(ids), offset))
         tokens.extend(ids)
@@ -257,3 +258,53 @@ def test_cache_specs_reject_unsupported_block_size_or_dtype():
         Inkling2Plan((0,), (-1,), (4,), (2,), (256,), 128, 4).cache_layer_configs(
             8, torch.bfloat16
         )
+
+
+def test_multi_token_speculative_verify_and_partial_acceptance(models):
+    """Expanded verify windows convolve per request and overwrite rejected slots."""
+    reference, paged, runtime = models
+    prefixes = [[1, 2, 3, 4, 5], [8, 9]]
+    run_paged(paged, runtime, [(prefixes[0], 0, 1), (prefixes[1], 0, 40)])
+
+    verify_step_1 = [[10, 11, 12, 13], [20, 21, 22]]
+    actual_1 = run_paged(
+        paged,
+        runtime,
+        [(verify_step_1[0], 5, 1), (verify_step_1[1], 2, 40)],
+        decode_count=2,
+    )
+    expected_1 = [
+        reference(mx.array([prefix + window]), cache=reference.make_cache()).logits[
+            :, len(prefix) :
+        ]
+        for prefix, window in zip(prefixes, verify_step_1, strict=True)
+    ]
+    _assert_logits_close(actual_1, mx.concatenate(expected_1, axis=1))
+
+    # Request 0 rejects every draft (keeps anchor 10, bonus 31 at offset 6);
+    # Request 1 accepts 1 draft (20, 21, bonus 41 at offset 4), plus a fresh prefill.
+    accepted_prefixes = [prefixes[0] + [10], prefixes[1] + [20, 21]]
+    verify_step_2 = [[31, 32, 33, 34], [41, 42]]
+    fresh_prefill = [3, 4, 5, 6]
+    actual_2 = run_paged(
+        paged,
+        runtime,
+        [
+            (verify_step_2[0], len(accepted_prefixes[0]), 1),
+            (verify_step_2[1], len(accepted_prefixes[1]), 40),
+            (fresh_prefill, 0, 80),
+        ],
+        decode_count=2,
+    )
+    expected_2 = [
+        reference(
+            mx.array([accepted_prefixes[0] + verify_step_2[0]]),
+            cache=reference.make_cache(),
+        ).logits[:, len(accepted_prefixes[0]) :],
+        reference(
+            mx.array([accepted_prefixes[1] + verify_step_2[1]]),
+            cache=reference.make_cache(),
+        ).logits[:, len(accepted_prefixes[1]) :],
+        reference(mx.array([fresh_prefill]), cache=reference.make_cache()).logits,
+    ]
+    _assert_logits_close(actual_2, mx.concatenate(expected_2, axis=1))

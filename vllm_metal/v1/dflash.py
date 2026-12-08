@@ -398,6 +398,7 @@ class ParallelProposalHead:
     """DFlash parallel prediction head over slots ``1..K`` with borrowed target head."""
 
     extra_slots = 1
+    needs_anchor_features = False
     tokens_kwargs: Mapping[str, Any] = {}
 
     def __init__(
