@@ -70,6 +70,12 @@ class MLXLoRAModelManager:
             max_num_batched_tokens,
         )
         self.dtype = dtype
+        self._disabled_embedding_modules = (
+            _EMBEDDING_MODULES
+            if lora_config.target_modules is None
+            and not lora_config.enable_embedding_modules
+            else frozenset()
+        )
 
         if (
             self.lora_config.max_cpu_loras is not None
@@ -153,6 +159,8 @@ class MLXLoRAModelManager:
         slots = (self.lora_slots, self.lora_config.max_lora_rank, self.dtype)
         repls: list[tuple[str, _WrappedModule]] = []
         for name, m in root.named_modules():
+            if name.rsplit(".", 1)[-1] in self._disabled_embedding_modules:
+                continue
             if not is_in_target_modules(prefix + name, targets):
                 continue
             wrapper: _WrappedModule
@@ -393,6 +401,7 @@ class MLXLoRAModelManager:
             for name in adapter.weights.keys() - consumed
             if (name.rsplit(".", 1)[-1] in _EMBEDDING_MODULES or ".experts" in name)
             and is_in_target_modules(name, self.lora_config.target_modules)
+            and name.rsplit(".", 1)[-1] not in self._disabled_embedding_modules
         }
         if unsupported:
             # An MoE adapter has one module per expert per layer.

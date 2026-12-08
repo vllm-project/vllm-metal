@@ -911,6 +911,23 @@ class TestMetalPlatform:
         ):
             VllmConfig(watermark_config=WatermarkConfig(key=0))
 
+    def test_mlx_rejects_masked_token_ids(self, monkeypatch) -> None:
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        config = self._platform_config(
+            model_config=SimpleNamespace(masked_token_ids=[0])
+        )
+        with pytest.raises(NotImplementedError, match="masked_token_ids"):
+            MetalPlatform.check_and_update_config(config)
+
+    @pytest.mark.parametrize("depth", [3, 4])
+    def test_mlx_rejects_excess_async_scheduling_depth(self, monkeypatch, depth):
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        config = self._platform_config()
+        config.scheduler_config.async_scheduling_depth = depth
+        config.scheduler_config.async_scheduling = True
+        with pytest.raises(NotImplementedError, match="async_scheduling_depth"):
+            MetalPlatform.check_and_update_config(config)
+
     @pytest.mark.parametrize("backend", ["mlx", "mps"])
     def test_metal_rejects_prefill_context_parallelism(
         self, monkeypatch: pytest.MonkeyPatch, backend: str

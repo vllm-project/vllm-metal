@@ -239,6 +239,25 @@ class MetalWorker(WorkerBase):
         """Wait for in-flight MLX work; Metal is outside ``torch.accelerator``."""
         mx.synchronize()
 
+    def probe_forward(self) -> str | None:
+        try:
+            self.model_runner.probe_forward()
+            self.synchronize_device()
+        except Exception as exc:
+            # Return failures so all workers' RPC replies are consumed.
+            logger.exception("Forward probe failed")
+            return repr(exc)
+        return None
+
+    def next_kv_transfer_poll_time(self) -> float | None:
+        if not has_kv_transfer_group():
+            return None
+        return self.model_runner._kv_connector().next_poll_time()
+
+    def poll_kv_transfers(self) -> None:
+        if has_kv_transfer_group():
+            self.model_runner._kv_connector().poll()
+
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Initialize from KV cache configuration.
 

@@ -170,3 +170,63 @@ def test_restores_from_the_host_pool_and_from_disk(tmp_path) -> None:
         shutil.rmtree(store, ignore_errors=True)
 
     assert all(row["passed"] for row in result["restores"]), json.dumps(result)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_host_restore_completes_while_another_request_is_decoding(
+    tmp_path,
+    async_scheduling,
+) -> None:
+    """Polling completions must reach the scheduler without an idle step."""
+    assert MODEL, "set QWEN3_MODEL_PATH to Qwen3-0.6B"
+    with _server(
+        tmp_path,
+        "busy-restore",
+        "--kv-offloading-size",
+        "1",
+        "--async-scheduling" if async_scheduling else "--no-async-scheduling",
+        "--kv-transfer-config",
+        json.dumps({"kv_connector_extra_config": {"offload_prompt_only": True}}),
+    ) as base_url:
+        _probe(base_url)
+        reference, _ = _probe(base_url)
+        _generate(base_url, FILLERS)
+        request = urllib.request.Request(
+            f"{base_url}/completions",
+            data=json.dumps(
+                {
+                    "model": MODEL,
+                    "prompt": [1000, 2000, 3000],
+                    "max_tokens": 1800,
+                    "temperature": 0,
+                    "ignore_eos": True,
+                    "stream": True,
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=60) as stream:
+            for line in stream:
+                if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
+                    chunk = json.loads(line[6:])
+                    if chunk["choices"][0].get("text"):
+                        break
+            else:
+                pytest.fail("background request never started decoding")
+            restored, delta = _probe(base_url)
+            result = _restore_result(
+                "busy host pool", reference, restored, delta, disk=False
+            )
+            (tmp_path / "busy-restore.json").write_text(json.dumps(result, indent=2))
+            assert result["passed"], result
+            root = base_url.removesuffix("/v1")
+            with urllib.request.urlopen(f"{root}/metrics", timeout=30) as response:
+                lines = response.read().decode().splitlines()
+            running = sum(
+                float(line.split()[-1])
+                for line in lines
+                if line.startswith("vllm:num_requests_running")
+            )
+            assert running > 0, "restore only completed after the engine went idle"
+        with urllib.request.urlopen(f"{root}/health_generate", timeout=30) as response:
+            assert response.status == 200

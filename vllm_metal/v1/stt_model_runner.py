@@ -77,6 +77,12 @@ class STTModelRunner:
         self.model = model
         self._stt_runtime_adapter = model.create_runtime_adapter(model_name)
 
+    def probe_forward(self) -> None:
+        if self.model is None:
+            raise RuntimeError("Model is not loaded")
+        assert self._stt_runtime_adapter is not None
+        self._stt_runtime_adapter.warm_up()
+
     def warm_up(self) -> None:
         """Run a dummy encode so the model JIT-compiles before serving."""
         if self.model is None:

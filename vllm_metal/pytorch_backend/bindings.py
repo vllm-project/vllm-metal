@@ -32,6 +32,7 @@ def register_kernel_overrides():
 def _install_input_ops():
     from vllm.v1.worker.gpu import block_table, input_batch, model_runner
     from vllm.v1.worker.gpu.mm.rope import RopeState
+    from vllm.v1.worker.gpu.model_states import mamba_hybrid
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
     from vllm.v1.worker.gpu.sample import sampler
 
@@ -57,6 +58,7 @@ def _install_input_ops():
     block_table.BlockTables._make_ptr_tensor = input_ops.make_block_pointer_tensor
     MambaHybridModelState.preprocess_state = input_ops.preprocess_state
     MambaHybridModelState.postprocess_state = input_ops.postprocess_state
+    mamba_hybrid.MambaSpecDecodeGPUContext = input_ops.MPSMambaContext
 
 
 def _install_speculative_ops():

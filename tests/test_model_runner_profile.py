@@ -149,3 +149,22 @@ class TestProfileRunCacheReadings:
         expected = [adapter.hidden_states, *deepstack]
         assert len(outputs) == len(expected)
         assert all(out is exp for out, exp in zip(outputs, expected, strict=True))
+
+
+def test_forward_probe_runs_and_evaluates_a_small_uncached_forward():
+    import mlx.nn as nn
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inputs = []
+
+        def __call__(self, input_ids, cache=None):
+            assert cache is None
+            self.inputs.append(input_ids.tolist())
+            return mx.ones((*input_ids.shape, 8))
+
+    model = Model()
+    runner = make_stub_runner(model=model)
+    runner.probe_forward()
+    assert model.inputs == [[[0]]]

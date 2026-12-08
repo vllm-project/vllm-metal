@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import AuxOutputConfig, CacheConfig, LoadConfig
+from vllm.config import AuxOutputConfig, CacheConfig, LoadConfig, SchedulerConfig
 
 from vllm_metal.config import reset_config
 from vllm_metal.platform import MetalPlatform
@@ -72,7 +72,9 @@ def _base_config(**cache_overrides) -> SimpleNamespace:
             quantization=None,
             enable_sleep_mode=False,
         ),
-        scheduler_config=SimpleNamespace(
+        scheduler_config=SchedulerConfig(
+            max_model_len=4096,
+            is_encoder_decoder=False,
             async_scheduling=False,
             enable_chunked_prefill=True,
             max_num_batched_tokens=2048,

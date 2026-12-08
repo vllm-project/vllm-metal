@@ -46,6 +46,15 @@ class MPSModelRunner(GPUModelRunner):
             self._dummy_run(min(16, self.max_num_tokens))
         torch.mps.synchronize()
 
+    def probe_forward(self):
+        try:
+            with set_current_vllm_config(self.vllm_config):
+                self._dummy_run(
+                    self.decode_query_len, uniform_decode=True, num_active_loras=0
+                )
+        finally:
+            self.kv_connector.set_disabled(False)
+
     def get_cache_block_size_bytes(self):
         return sum(
             layer.spec.page_size_bytes

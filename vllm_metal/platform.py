@@ -601,9 +601,15 @@ class MetalPlatform(Platform):
             )
             if getattr(model_config, name, False)
         ]
+        if backend == "mlx" and getattr(model_config, "masked_token_ids", None):
+            unsupported.append("masked_token_ids")
         if unsupported:
             raise NotImplementedError(
                 f"Metal does not support {', '.join(unsupported)}."
+            )
+        if backend == "mlx" and vllm_config.scheduler_config.async_scheduling_depth > 2:
+            raise NotImplementedError(
+                "Metal MLX does not support async_scheduling_depth > 2."
             )
         if vllm_config.watermark_config is not None:
             raise NotImplementedError("watermark_config is not supported on Metal.")

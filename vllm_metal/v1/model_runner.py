@@ -1102,9 +1102,12 @@ class MetalModelRunner:
     def _attach_kv_connector_output(
         self, output: ModelRunnerOutput
     ) -> ModelRunnerOutput:
+        take_results = self._kv_connector().transfer_results_taker()
         kv_connector_output = self.finish_kv_connector_step()
         if kv_connector_output is not None:
             output.kv_connector_output = kv_connector_output
+        if take_results is not None:
+            take_results(output)
         return output
 
     def release_kv_cache_memory(self) -> None:
@@ -1413,6 +1416,13 @@ class MetalModelRunner:
         """Return ordinary draft-model statistics, or None for other methods."""
         get_stats = getattr(self._drafter, "get_stats", None)
         return get_stats() if callable(get_stats) else None
+
+    def probe_forward(self) -> None:
+        """Run a small uncached forward without changing serving cache state."""
+        if self.model is None:
+            raise RuntimeError("Model is not loaded")
+        with self._lora.dummy_mapping():
+            mx.eval(*self._dummy_forward_outputs(mx.zeros((1, 1), dtype=mx.int32)))
 
     def warm_up(self) -> None:
         """Warm up the model with a dummy forward pass, then load the kernels.
@@ -3391,6 +3401,7 @@ class MetalModelRunner:
         # Close the connector step at submit, not resolve. The close queues this
         # step's stores, and the next step submits them before their blocks are
         # reused. See tests/test_kv_offload_connector_step_order.py.
+        take_results = self._kv_connector().transfer_results_taker()
         return self._decode_pipeline.submit(
             PendingSampleStep(
                 tokens=tokens,
@@ -3398,5 +3409,6 @@ class MetalModelRunner:
                 batch=batch,
                 scheduler_output=paged_state.scheduler_output,
                 kv_connector_output=self.finish_kv_connector_step(),
+                take_kv_transfer_results=take_results,
             )
         )

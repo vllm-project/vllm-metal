@@ -112,6 +112,14 @@ class MetalLoRARuntime:
         return self._manager is not None and self._encoder_enabled
 
     @contextmanager
+    def dummy_mapping(self) -> Iterator[None]:
+        if self._manager is None:
+            yield
+        else:
+            with self._manager.dummy_mapping():
+                yield
+
+    @contextmanager
     def encoder_adapter(self, lora_request: LoRARequest | None) -> Iterator[None]:
         """Run the multimodal encoder through ``lora_request``'s adapter."""
         assert self._manager is not None
