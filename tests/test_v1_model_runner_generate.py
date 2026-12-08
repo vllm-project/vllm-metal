@@ -21,7 +21,6 @@ from vllm.v1.core.sched.output import (
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.token_buffer import TokenBuffer
 
-import vllm_metal.attention.impls.mm_prefix as mm_prefix_module
 import vllm_metal.envs as metal_envs
 import vllm_metal.v1.model_runner as mr
 from tests.stub_runner import (
@@ -158,7 +157,8 @@ def test_draft_model_loads_before_cache_binding(
     spec = SimpleNamespace(
         method="draft_model",
         uses_draft_model=lambda: True,
-        draft_model_config=SimpleNamespace(max_model_len=128),
+        draft_load_config=None,
+        draft_model_config=SimpleNamespace(max_model_len=128, hf_token=None),
     )
     runner = make_stub_runner(
         model_config=SimpleNamespace(runner_type="generate", hf_config=None),
@@ -230,6 +230,7 @@ class TestV1MetalModelRunnerGenerate:
             scheduler_config=SimpleNamespace(async_scheduling=False),
             speculative_config=None,
             num_speculative_tokens=0,
+            load_config=SimpleNamespace(download_dir=None),
         )
 
     @pytest.mark.parametrize(
@@ -317,7 +318,6 @@ class TestV1MetalModelRunnerGenerate:
         self,
         monkeypatch: pytest.MonkeyPatch,
         adapter,
-        ops,
         kv_dtype: mx.Dtype = mx.bfloat16,
     ) -> list[str]:
         """Warm up a stub runner; returns the runner's info log lines."""
@@ -327,7 +327,6 @@ class TestV1MetalModelRunnerGenerate:
         runner._multimodal_adapter = adapter
         runner.kv_cache_dtype = kv_dtype
         info = Mock()
-        monkeypatch.setattr(mr, "get_ops", lambda: ops)
         monkeypatch.setattr(mr.logger, "info", info)
         runner.warm_up()
         runner._paged_attention_runtime.warm_up.assert_called_once_with()
@@ -338,22 +337,9 @@ class TestV1MetalModelRunnerGenerate:
     ) -> None:
         monkeypatch.setenv("VLLM_METAL_MM_PREFIX_PATH", "kernle")
         adapter = SimpleNamespace(bidirectional_layer_kinds=frozenset({"sliding"}))
-        ops = SimpleNamespace(supports_mm_prefix=lambda: True)
 
         with pytest.raises(ValueError, match="VLLM_METAL_MM_PREFIX_PATH"):
-            self._warm_up(monkeypatch, adapter, ops)
-
-    def test_warm_up_warns_when_the_ops_predate_mm_prefix(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv("VLLM_METAL_MM_PREFIX_PATH", raising=False)
-        warn = Mock()
-        monkeypatch.setattr(mm_prefix_module, "_warn_kernel_path_unavailable", warn)
-        adapter = SimpleNamespace(bidirectional_layer_kinds=frozenset({"sliding"}))
-
-        self._warm_up(monkeypatch, adapter, SimpleNamespace())
-
-        warn.assert_called_once_with()
+            self._warm_up(monkeypatch, adapter)
 
     @pytest.mark.parametrize(
         "adapter",
@@ -365,58 +351,43 @@ class TestV1MetalModelRunnerGenerate:
     ) -> None:
         monkeypatch.setenv("VLLM_METAL_MM_PREFIX_PATH", "kernle")
 
-        lines = self._warm_up(monkeypatch, adapter, SimpleNamespace())
+        lines = self._warm_up(monkeypatch, adapter)
 
         assert not any("image blocks attend" in line for line in lines)
 
     @pytest.mark.parametrize(
-        ("path", "kv_dtype", "supported", "expected"),
+        ("path", "kv_dtype", "expected"),
         [
             (
                 None,
                 mx.bfloat16,
-                True,
                 "tiled prefill kernel (VLLM_METAL_MM_PREFIX_PATH=kernel, "
                 "bfloat16 KV cache)",
             ),
             (
                 "recompute",
                 mx.bfloat16,
-                True,
                 "MLX recompute (VLLM_METAL_MM_PREFIX_PATH=recompute, "
                 "bfloat16 KV cache)",
             ),
             (
                 None,
                 mx.float32,
-                True,
                 "MLX recompute (VLLM_METAL_MM_PREFIX_PATH=kernel, float32 KV cache)",
             ),
-            (
-                "kernel",
-                mx.float16,
-                False,
-                "MLX recompute (VLLM_METAL_MM_PREFIX_PATH=kernel, float16 KV cache)",
-            ),
         ],
-        ids=["kernel", "recompute-chosen", "float32-cache", "ops-predate-mm-prefix"],
+        ids=["kernel", "recompute-chosen", "float32-cache"],
     )
     def test_warm_up_logs_the_path_image_blocks_take(
-        self, monkeypatch: pytest.MonkeyPatch, path, kv_dtype, supported, expected
+        self, monkeypatch: pytest.MonkeyPatch, path, kv_dtype, expected
     ) -> None:
         if path is None:
             monkeypatch.delenv("VLLM_METAL_MM_PREFIX_PATH", raising=False)
         else:
             monkeypatch.setenv("VLLM_METAL_MM_PREFIX_PATH", path)
-        monkeypatch.setattr(mm_prefix_module, "_warn_kernel_path_unavailable", Mock())
         adapter = SimpleNamespace(bidirectional_layer_kinds=frozenset({"sliding"}))
-        ops = (
-            SimpleNamespace(supports_mm_prefix=lambda: True)
-            if supported
-            else SimpleNamespace()
-        )
 
-        lines = self._warm_up(monkeypatch, adapter, ops, kv_dtype)
+        lines = self._warm_up(monkeypatch, adapter, kv_dtype)
 
         assert f"Metal: image blocks attend through the {expected}" in lines
 

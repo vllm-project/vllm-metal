@@ -151,8 +151,6 @@ class PagedAttentionContext:
     gqa_disabled: bool = field(
         default_factory=lambda: envs.VLLM_METAL_DISABLE_GQA_DECODE
     )
-    # Public native ABI capabilities, queried once for this forward's layers.
-    paged_native_capabilities: dict[str, bool] | None = None
     # Immutable native length statistics, shared by all KV groups/layers.
     gqa_length_plan: Any = None
     # NAX tile counts keyed by (sliding window, first sequence), so whole

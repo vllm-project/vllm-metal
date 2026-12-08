@@ -17,537 +17,55 @@ using namespace metal;
 // Shared normalization contract for split-KV producers and their reducer.
 constant constexpr float kPagedAttentionSoftmaxEpsilon = 1e-6f;
 
-// ========================================== Generic vector types
-// NOTE: Vec<T, VEC_SIZE> is declared in utils.metal.
-// Specializations for char are in turboquant.metal.
+// ========================================== FP32 vector accumulators
+// Vec<T, VEC_SIZE> and Vec8<T> are defined in utils.metal.
 
-// A vector type to store FP32 accumulators.
-template <typename T> struct FloatVec {};
-
-// Template vector operations.
-template <typename Acc, typename A, typename B> inline Acc mul(A a, B b);
-
-template <typename T> inline float sum(T v);
-
-template <typename T> inline float dot(T a, T b) {
-  return sum(mul<T, T, T>(a, b));
+template <typename T>
+inline float to_float(T value) {
+  return float(value);
 }
 
-template <typename A, typename T> inline float dot(T a, T b) {
-  return sum(mul<A, T, T>(a, b));
+template <typename T, int N>
+inline vec<float, N> to_float(vec<T, N> value) {
+  return vec<float, N>(value);
 }
 
-// FP32 vector data types.
-struct Float8_ {
-  float4 x;
-  float4 y;
-};
-
-template <> struct Vec<float, 1> {
-  using Type = float;
-};
-template <> struct Vec<float, 2> {
-  using Type = float2;
-};
-template <> struct Vec<float, 4> {
-  using Type = float4;
-};
-template <> struct Vec<float, 8> {
-  using Type = Float8_;
-};
-
-template <> struct FloatVec<float> {
-  using Type = float;
-};
-template <> struct FloatVec<float2> {
-  using Type = float2;
-};
-template <> struct FloatVec<float4> {
-  using Type = float4;
-};
-template <> struct FloatVec<Float8_> {
-  using Type = Float8_;
-};
-
-template <> inline float mul(float a, float b) { return a * b; }
-
-template <> inline float2 mul(float2 a, float2 b) { return a * b; }
-
-template <> inline float4 mul(float4 a, float4 b) { return a * b; }
-
-template <> inline Float8_ mul(Float8_ a, Float8_ b) {
-  Float8_ c;
-  c.x = a.x * b.x;
-  c.y = a.y * b.y;
-  return c;
+template <typename V>
+inline auto mul_acc(V a, V b) {
+  return to_float(a) * to_float(b);
+}
+template <typename T>
+inline Vec8<float> mul_acc(Vec8<T> a, Vec8<T> b) {
+  return {mul_acc(a.x, b.x), mul_acc(a.y, b.y)};
 }
 
-template <> inline float sum(float a) { return a; }
-
-template <> inline float sum(float2 a) { return a.x + a.y; }
-
-template <> inline float sum(float4 a) { return a.x + a.y + a.z + a.w; }
-
-template <> inline float sum(Float8_ a) { return sum(a.x) + sum(a.y); }
-
-inline Float8_ fma(Float8_ a, Float8_ b, Float8_ c) {
-  Float8_ res;
-  res.x = fma(a.x, b.x, c.x);
-  res.y = fma(a.y, b.y, c.y);
-  return res;
+inline float fma_acc(float a, float b, float c) { return fma(a, b, c); }
+inline float2 fma_acc(float2 a, float2 b, float2 c) { return fma(a, b, c); }
+inline float4 fma_acc(float4 a, float4 b, float4 c) { return fma(a, b, c); }
+template <typename V>
+inline auto fma_acc(V a, V b, decltype(to_float(a)) c) {
+  return to_float(a) * to_float(b) + c;
+}
+template <typename T>
+inline Vec8<float> fma_acc(Vec8<T> a, Vec8<T> b, Vec8<float> c) {
+  return {fma_acc(a.x, b.x, c.x), fma_acc(a.y, b.y, c.y)};
 }
 
-inline void from_float(thread float &dst, float src) { dst = src; }
-inline void from_float(thread float2 &dst, float2 src) { dst = src; }
-inline void from_float(thread float4 &dst, float4 src) { dst = src; }
-inline void from_float(thread Float8_ &dst, Float8_ src) { dst = src; }
-
-// BF16 vector data types.
-struct Bfloat2_ {
-  bfloat16_t x;
-  bfloat16_t y;
-};
-
-struct Bfloat4_ {
-  Bfloat2_ x;
-  Bfloat2_ y;
-};
-
-struct Bfloat8_ {
-  Bfloat4_ x;
-  Bfloat4_ y;
-};
-
-template <> struct Vec<bfloat16_t, 1> {
-  using Type = bfloat16_t;
-};
-template <> struct Vec<bfloat16_t, 2> {
-  using Type = Bfloat2_;
-};
-template <> struct Vec<bfloat16_t, 4> {
-  using Type = Bfloat4_;
-};
-template <> struct Vec<bfloat16_t, 8> {
-  using Type = Bfloat8_;
-};
-
-template <> struct FloatVec<bfloat16_t> {
-  using Type = float;
-};
-template <> struct FloatVec<Bfloat2_> {
-  using Type = float2;
-};
-template <> struct FloatVec<Bfloat4_> {
-  using Type = float4;
-};
-template <> struct FloatVec<Bfloat8_> {
-  using Type = Float8_;
-};
-
-template <> inline float mul(bfloat16_t a, bfloat16_t b) {
-  return (float)a * (float)b;
-}
-template <> inline bfloat16_t mul(bfloat16_t a, bfloat16_t b) { return a * b; }
-
-template <> inline float2 mul(Bfloat2_ a, Bfloat2_ b) {
-  float2 a_f((float)a.x, (float)a.y);
-  float2 b_f((float)b.x, (float)b.y);
-  return a_f * b_f;
-}
-template <> inline Bfloat2_ mul(Bfloat2_ a, Bfloat2_ b) {
-  Bfloat2_ c;
-  c.x = a.x * b.x;
-  c.y = a.y * b.y;
-  return c;
-}
-
-template <> inline float4 mul(Bfloat4_ a, Bfloat4_ b) {
-  float2 x = mul<float2, Bfloat2_, Bfloat2_>(a.x, b.x);
-  float2 y = mul<float2, Bfloat2_, Bfloat2_>(a.y, b.y);
-  float4 c;
-  c.x = x.x;
-  c.y = x.y;
-  c.z = y.x;
-  c.w = y.y;
-  return c;
-}
-template <> inline Bfloat4_ mul(Bfloat4_ a, Bfloat4_ b) {
-  Bfloat4_ c;
-  c.x = mul<Bfloat2_, Bfloat2_, Bfloat2_>(a.x, b.x);
-  c.y = mul<Bfloat2_, Bfloat2_, Bfloat2_>(a.y, b.y);
-  return c;
-}
-
-template <> inline Float8_ mul(Bfloat8_ a, Bfloat8_ b) {
-  Float8_ c;
-  c.x = mul<float4, Bfloat4_, Bfloat4_>(a.x, b.x);
-  c.y = mul<float4, Bfloat4_, Bfloat4_>(a.y, b.y);
-  return c;
-}
-template <> inline Bfloat8_ mul(Bfloat8_ a, Bfloat8_ b) {
-  Bfloat8_ c;
-  c.x = mul<Bfloat4_, Bfloat4_, Bfloat4_>(a.x, b.x);
-  c.y = mul<Bfloat4_, Bfloat4_, Bfloat4_>(a.y, b.y);
-  return c;
-}
-
-template <> inline float sum(bfloat16_t a) { return (float)a; }
-
-template <> inline float sum(Bfloat2_ a) { return (float)a.x + (float)a.y; }
-
-template <> inline float sum(Bfloat4_ a) { return sum(a.x) + sum(a.y); }
-
-template <> inline float sum(Bfloat8_ a) { return sum(a.x) + sum(a.y); }
-
-inline float fma(bfloat16_t a, bfloat16_t b, float c) {
-  return (float)a * (float)b + c;
-}
-inline bfloat16_t fma(bfloat16_t a, bfloat16_t b, bfloat16_t c) {
-  return a * b + c;
-}
-
-inline float2 fma(Bfloat2_ a, Bfloat2_ b, float2 c) {
-  float2 a_f((float)a.x, (float)a.y);
-  float2 b_f((float)b.x, (float)b.y);
-  return a_f * b_f + c;
-}
-inline Bfloat2_ fma(Bfloat2_ a, Bfloat2_ b, Bfloat2_ c) {
-  Bfloat2_ res;
-  res.x = a.x * b.x + c.x;
-  res.y = a.y * b.y + c.y;
-  return res;
-}
-
-inline float4 fma(Bfloat4_ a, Bfloat4_ b, float4 c) {
-  float4 res;
-  res.x = fma(a.x.x, b.x.x, c.x);
-  res.y = fma(a.x.y, b.x.y, c.y);
-  res.z = fma(a.y.x, b.y.x, c.z);
-  res.w = fma(a.y.y, b.y.y, c.w);
-  return res;
-}
-inline Bfloat4_ fma(Bfloat4_ a, Bfloat4_ b, Bfloat4_ c) {
-  Bfloat4_ res;
-  res.x = fma(a.x, b.x, c.x);
-  res.y = fma(a.y, b.y, c.y);
-  return res;
-}
-
-inline Float8_ fma(Bfloat8_ a, Bfloat8_ b, Float8_ c) {
-  float4 x = fma(a.x, b.x, c.x);
-  float4 y = fma(a.y, b.y, c.y);
-  Float8_ res;
-  res.x = x;
-  res.y = y;
-  return res;
-}
-inline Bfloat8_ fma(Bfloat8_ a, Bfloat8_ b, Bfloat8_ c) {
-  Bfloat8_ res;
-  res.x = fma(a.x, b.x, c.x);
-  res.y = fma(a.y, b.y, c.y);
-  return res;
-}
-
-inline void from_float(thread bfloat16_t &dst, float src) {
-  dst = static_cast<bfloat16_t>(src);
-}
-inline void from_float(thread Bfloat2_ &dst, float2 src) {
-  dst.x = static_cast<bfloat16_t>(src.x);
-  dst.y = static_cast<bfloat16_t>(src.y);
-}
-inline void from_float(thread Bfloat4_ &dst, float4 src) {
-  dst.x.x = static_cast<bfloat16_t>(src.x);
-  dst.x.y = static_cast<bfloat16_t>(src.y);
-  dst.y.x = static_cast<bfloat16_t>(src.z);
-  dst.y.y = static_cast<bfloat16_t>(src.w);
-}
-inline void from_float(thread Bfloat8_ &dst, Float8_ src) {
-  Bfloat4_ x;
-  Bfloat4_ y;
-  from_float(x, src.x);
-  from_float(y, src.y);
-  dst.x = x;
-  dst.y = y;
-}
-
-
-// ========================================== FP8 (uchar) vector data types.
-
-// 8‑lane uchar vector – Metal only provides up to uchar4, so build our own.
-struct Uchar8_ {
-  uchar4 x;
-  uchar4 y;
-};
-
-// Vec specialisations so Vec<uchar, N>::Type resolves correctly.
-template <> struct Vec<uchar, 1> {
-  using Type = uchar;
-};
-template <> struct Vec<uchar, 2> {
-  using Type = uchar2;
-};
-template <> struct Vec<uchar, 4> {
-  using Type = uchar4;
-};
-template <> struct Vec<uchar, 8> {
-  using Type = Uchar8_;
-};
-
-// FP16 vector data types.
-struct Half8_ {
-  half4 x;
-  half4 y;
-};
-
-template <> struct Vec<half, 1> {
-  using Type = half;
-};
-template <> struct Vec<half, 2> {
-  using Type = half2;
-};
-template <> struct Vec<half, 4> {
-  using Type = half4;
-};
-template <> struct Vec<half, 8> {
-  using Type = Half8_;
-};
-
-template <> struct FloatVec<half> {
-  using Type = float;
-};
-template <> struct FloatVec<half2> {
-  using Type = float2;
-};
-template <> struct FloatVec<half4> {
-  using Type = float4;
-};
-template <> struct FloatVec<Half8_> {
-  using Type = Float8_;
-};
-
-template <> inline float mul(half a, half b) { return (float)a * (float)b; }
-template <> inline half mul(half a, half b) { return a * b; }
-
-template <> inline float2 mul(half2 a, half2 b) {
-  return (float2)a * (float2)b;
-}
-template <> inline half2 mul(half2 a, half2 b) { return a * b; }
-
-template <> inline float4 mul(half4 a, half4 b) {
-  return (float4)a * (float4)b;
-}
-template <> inline half4 mul(half4 a, half4 b) { return a * b; }
-
-template <> inline Float8_ mul(Half8_ a, Half8_ b) {
-  float4 x = mul<float4, half4, half4>(a.x, b.x);
-  float4 y = mul<float4, half4, half4>(a.y, b.y);
-  Float8_ c;
-  c.x = x;
-  c.y = y;
-  return c;
-}
-template <> inline Half8_ mul(Half8_ a, Half8_ b) {
-  Half8_ c;
-  c.x = mul<half4, half4, half4>(a.x, b.x);
-  c.y = mul<half4, half4, half4>(a.y, b.y);
-  return c;
-}
-
-template <> inline float sum(half a) { return (float)a; }
-
-template <> inline float sum(half2 a) { return (float)a.x + (float)a.y; }
-
-template <> inline float sum(half4 a) { return a.x + a.y + a.z + a.w; }
-
-template <> inline float sum(Half8_ a) { return sum(a.x) + sum(a.y); }
-
-inline float fma(half a, half b, float c) { return (float)a * (float)b + c; }
-
-inline float2 fma(half2 a, half2 b, float2 c) {
-  return (float2)a * (float2)b + c;
-}
-
-inline float4 fma(half4 a, half4 b, float4 c) {
-  return (float4)a * (float4)b + c;
-}
-
-inline Float8_ fma(Half8_ a, Half8_ b, Float8_ c) {
-  float4 x = fma(a.x, b.x, c.x);
-  float4 y = fma(a.y, b.y, c.y);
-  Float8_ res;
-  res.x = x;
-  res.y = y;
-  return res;
-}
-inline Half8_ fma(Half8_ a, Half8_ b, Half8_ c) {
-  Half8_ res;
-  res.x = fma(a.x, b.x, c.x);
-  res.y = fma(a.y, b.y, c.y);
-  return res;
-}
-
-inline void from_float(thread half &dst, float src) {
-  dst = static_cast<half>(src);
-}
-inline void from_float(thread half2 &dst, float2 src) {
-  dst.x = static_cast<half>(src.x);
-  dst.y = static_cast<half>(src.y);
-}
-inline void from_float(thread half4 &dst, float4 src) {
-  dst.x = static_cast<half>(src.x);
-  dst.y = static_cast<half>(src.y);
-  dst.z = static_cast<half>(src.z);
-  dst.w = static_cast<half>(src.w);
-}
-inline void from_float(thread Half8_ &dst, Float8_ src) {
-  half4 x;
-  half4 y;
-  from_float(x, src.x);
-  from_float(y, src.y);
-  dst.x = x;
-  dst.y = y;
-}
-
-// General case: not uchar
-template <typename T> inline constexpr bool is_uchar() { return false; }
-
-// Specialization: T is uchar
-template <> inline constexpr bool is_uchar<uchar>() { return true; }
-
-// Generic fallback – will fail to compile if a required specialisation is
-// missing.
-template <typename Vec, typename Quant_vec>
-inline Vec fp8_convert(const thread Quant_vec &, float scale) {
-  static_assert(sizeof(Vec) == 0, "Missing fp8_convert specialisation");
-}
-
-// ========================================== FP8 -> float/half/bfloat
-inline float __dequant_single(uchar v, float scale) {
-  return fp8_e4m3_to_float(v) * scale;
-}
-
-// ---- 1‑lane ----
-template <>
-inline float fp8_convert<float, uchar>(const thread uchar &in, float scale) {
-  return __dequant_single(in, scale);
-}
-template <>
-inline half fp8_convert<half, uchar>(const thread uchar &in, float scale) {
-  return half(__dequant_single(in, scale));
-}
-template <>
-inline bfloat16_t fp8_convert<bfloat16_t, uchar>(const thread uchar &in,
-                                                 float scale) {
-  return bfloat16_t(__dequant_single(in, scale));
-}
-
-// ---- 2‑lane ----
-template <>
-inline float2 fp8_convert<float2, uchar2>(const thread uchar2 &in,
-                                          float scale) {
-  return float2(__dequant_single(in.x, scale), __dequant_single(in.y, scale));
-}
-template <>
-inline half2 fp8_convert<half2, uchar2>(const thread uchar2 &in, float scale) {
-  half2 out;
-  out.x = half(__dequant_single(in.x, scale));
-  out.y = half(__dequant_single(in.y, scale));
-  return out;
-}
-template <>
-inline Bfloat2_ fp8_convert<Bfloat2_, uchar2>(const thread uchar2 &in,
-                                              float scale) {
-  Bfloat2_ out;
-  out.x = bfloat16_t(__dequant_single(in.x, scale));
-  out.y = bfloat16_t(__dequant_single(in.y, scale));
-  return out;
-}
-
-// ---- 4‑lane ----
-template <>
-inline float4 fp8_convert<float4, uchar4>(const thread uchar4 &in,
-                                          float scale) {
-  return float4(__dequant_single(in.x, scale), __dequant_single(in.y, scale),
-                __dequant_single(in.z, scale), __dequant_single(in.w, scale));
-}
-template <>
-inline half4 fp8_convert<half4, uchar4>(const thread uchar4 &in, float scale) {
-  half4 out;
-  out.x = half(__dequant_single(in.x, scale));
-  out.y = half(__dequant_single(in.y, scale));
-  out.z = half(__dequant_single(in.z, scale));
-  out.w = half(__dequant_single(in.w, scale));
-  return out;
-}
-template <>
-inline Bfloat4_ fp8_convert<Bfloat4_, uchar4>(const thread uchar4 &in,
-                                              float scale) {
-  Bfloat4_ out;
-  out.x.x = bfloat16_t(__dequant_single(in.x, scale));
-  out.x.y = bfloat16_t(__dequant_single(in.y, scale));
-  out.y.x = bfloat16_t(__dequant_single(in.z, scale));
-  out.y.y = bfloat16_t(__dequant_single(in.w, scale));
-  return out;
-}
-
-// ---- 8‑lane ----
-template <>
-inline Float8_ fp8_convert<Float8_, Uchar8_>(const thread Uchar8_ &in,
-                                             float scale) {
-  Float8_ out;
-  out.x =
-      float4(__dequant_single(in.x.x, scale), __dequant_single(in.x.y, scale),
-             __dequant_single(in.x.z, scale), __dequant_single(in.x.w, scale));
-  out.y =
-      float4(__dequant_single(in.y.x, scale), __dequant_single(in.y.y, scale),
-             __dequant_single(in.y.z, scale), __dequant_single(in.y.w, scale));
-  return out;
-}
-template <>
-inline Half8_ fp8_convert<Half8_, Uchar8_>(const thread Uchar8_ &in,
-                                           float scale) {
-  Half8_ out;
-  out.x = half4(half(__dequant_single(in.x.x, scale)),
-                half(__dequant_single(in.x.y, scale)),
-                half(__dequant_single(in.x.z, scale)),
-                half(__dequant_single(in.x.w, scale)));
-  out.y = half4(half(__dequant_single(in.y.x, scale)),
-                half(__dequant_single(in.y.y, scale)),
-                half(__dequant_single(in.y.z, scale)),
-                half(__dequant_single(in.y.w, scale)));
-  return out;
-}
-template <>
-inline Bfloat8_ fp8_convert<Bfloat8_, Uchar8_>(const thread Uchar8_ &in,
-                                               float scale) {
-  Bfloat8_ out;
-  // first 4
-  out.x.x.x = bfloat16_t(__dequant_single(in.x.x, scale));
-  out.x.x.y = bfloat16_t(__dequant_single(in.x.y, scale));
-  out.x.y.x = bfloat16_t(__dequant_single(in.x.z, scale));
-  out.x.y.y = bfloat16_t(__dequant_single(in.x.w, scale));
-  // second 4
-  out.y.x.x = bfloat16_t(__dequant_single(in.y.x, scale));
-  out.y.x.y = bfloat16_t(__dequant_single(in.y.y, scale));
-  out.y.y.x = bfloat16_t(__dequant_single(in.y.z, scale));
-  out.y.y.y = bfloat16_t(__dequant_single(in.y.w, scale));
-  return out;
-}
+inline float sum(float a) { return a; }
+inline float sum(float2 a) { return a.x + a.y; }
+inline float sum(float4 a) { return a.x + a.y + a.z + a.w; }
+inline float sum(Vec8<float> a) { return sum(a.x) + sum(a.y); }
 
 // ========================================== Dot product utilities
 
-// TODO(EricLBuehler): optimize with vectorization
 template <int THREAD_GROUP_SIZE, typename Vec, int N>
 inline float qk_dot_(const threadgroup Vec (&q)[N], const thread Vec (&k)[N]) {
-  // Compute the parallel products for Q*K^T (treat vector lanes separately).
-  using A_vec = typename FloatVec<Vec>::Type;
-  A_vec qk_vec = mul<A_vec, Vec, Vec>(q[0], k[0]);
+  auto qk_vec = mul_acc(q[0], k[0]);
 #pragma unroll
   for (int ii = 1; ii < N; ++ii) {
-    qk_vec = fma(q[ii], k[ii], qk_vec);
+    qk_vec = fma_acc(q[ii], k[ii], qk_vec);
   }
 
-  // Finalize the reduction across lanes.
   float qk = sum(qk_vec);
 #pragma unroll
   for (int mask = THREAD_GROUP_SIZE / 2; mask >= 1; mask /= 2) {
@@ -634,12 +152,10 @@ inline int find_seq_idx(const device int32_t *cu_seqlens_q,
 }
 
 // ========================================== Function constants
-// NOTE: TurboQuant helpers (Char8_, Vec<char>, is_char, tq_load_k_vec, etc.)
+// NOTE: TurboQuant helpers (is_char, is_uchar, tq_load_k_vec, etc.)
 // are in turboquant.metal, concatenated before this file by the build system.
 
 constant bool use_partitioning [[function_constant(10)]];
-constant bool use_alibi [[function_constant(20)]];
-constant bool use_fp8_scales [[function_constant(30)]];
 constant bool use_sinks [[function_constant(40)]];
 constant bool use_turboquant [[function_constant(50)]];
 constant int k_bits [[function_constant(60)]];
@@ -647,15 +163,27 @@ constant int v_bits [[function_constant(70)]];  // V quantization bit width (def
 // Gemma 4 vision (mm_prefix): the tiled prefill kernel receives, per query
 // row, the inclusive absolute [start, end] of the image block the row lies in
 // ((-1, -1) elsewhere) and unmasks that block on top of the causal rule.
-// 120 is the first index free in this translation unit (10..70 above,
-// 80/81/90 in turboquant.metal, 100 in reshape_and_cache.metal, 110 below).
+// 120 is the first index free in this translation unit (10/40..70 above,
+// 80/81/90 in turboquant.metal, 110 below).
 constant bool use_mm_prefix [[function_constant(120)]];
 constant bool use_compact_scratch [[function_constant(130)]];
-// Reduce only: set by the windowed GQA launcher, which also binds the window.
-// Other launchers leave it unset and keep partitions over the whole context.
+// Optional defaults preserve the shared shader ABI for other launchers.
+constant int relative_bias_extent_fc [[function_constant(140)]];
+constant int relative_bias_extent = is_function_constant_defined(relative_bias_extent_fc)
+    ? relative_bias_extent_fc : 0;
+constant bool use_relative_bias = relative_bias_extent > 0;
+constant bool query_sinks_fc [[function_constant(141)]];
+constant bool use_query_sinks = is_function_constant_defined(query_sinks_fc)
+    ? query_sinks_fc : false;
+// Reduce only: set by the GQA launcher for visible windows and runtime
+// partition sizes. Other launchers leave these unset and keep whole-context
+// PARTITION_SIZE splits.
 constant bool use_visible_window_fc [[function_constant(150)]];
 constant bool use_visible_window = is_function_constant_defined(use_visible_window_fc)
     ? use_visible_window_fc : false;
+constant bool use_runtime_partition_fc [[function_constant(151)]];
+constant bool use_runtime_partition = is_function_constant_defined(use_runtime_partition_fc)
+    ? use_runtime_partition_fc : false;
 // Window mode: 0 = per-token (grid.y is a query token; today's decode path).
 // > 0 = the number of PA_WINDOW_ROWS-row sub-windows per segment: grid.y is
 // a (segment, sub-window) pair and the threadgroup owns up to
@@ -692,10 +220,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
     [[buffer(4)]], // [num_blocks, block_size, num_kv_heads, head_size]
     device const V_CACHE_T *v_cache
     [[buffer(5)]], // [num_blocks, block_size, num_kv_heads, head_size]
-    const device float *__restrict__ k_scale
-    [[buffer(6), function_constant(use_fp8_scales)]], // [1]
-    const device float *__restrict__ v_scale
-    [[buffer(7), function_constant(use_fp8_scales)]], // [1]
     const constant int &num_kv_heads [[buffer(8)]],   // [num_heads]
     const constant float &scale [[buffer(9)]],
     const constant float &softcapping [[buffer(10)]],
@@ -703,8 +227,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
     [[buffer(11)]], // [num_seqs, max_num_blocks_per_seq]
     device const uint32_t *context_lens [[buffer(12)]], // [num_seqs]
     const constant int &max_num_blocks_per_seq [[buffer(13)]],
-    device const float *alibi_slopes
-    [[buffer(14), function_constant(use_alibi)]], // [num_heads]
     const constant int &q_stride [[buffer(15)]],
     const constant int &kv_block_stride [[buffer(16)]],
     const constant int &kv_head_stride [[buffer(17)]],
@@ -844,12 +366,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
     return;
   }
 
-  // [start_token_idx, end_token_idx) is the range of tokens to process.
-  const int start_token_idx = start_block_idx * BLOCK_SIZE;
-  const int end_token_idx =
-      MIN(start_token_idx + num_blocks * BLOCK_SIZE, context_len);
-  const int num_tokens = end_token_idx - start_token_idx;
-
   constexpr int THREAD_GROUP_SIZE = MAX(NUM_SIMD_LANES / BLOCK_SIZE, 1);
   constexpr int NUM_THREAD_GROUPS =
       NUM_THREADS / THREAD_GROUP_SIZE; // Note: This assumes THREAD_GROUP_SIZE
@@ -863,7 +379,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
 
   const int num_queries_per_kv = num_heads / num_kv_heads;
   const int kv_head_idx = head_idx / num_queries_per_kv;
-  const float alibi_slope = !use_alibi ? 0.f : alibi_slopes[head_idx];
 
   // A vector type to store a part of a key or a query.
   // The vector size is configured in such a way that the threads in a thread
@@ -873,7 +388,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
   constexpr int VEC_SIZE = MAX(16 / (THREAD_GROUP_SIZE * sizeof(T)), 1);
   using K_vec = typename Vec<T, VEC_SIZE>::Type;
   using Q_vec = typename Vec<T, VEC_SIZE>::Type;
-  using Quant_vec = typename Vec<K_CACHE_T, VEC_SIZE>::Type;
 
   constexpr int NUM_ELEMS_PER_THREAD = HEAD_SIZE / THREAD_GROUP_SIZE;
   constexpr int NUM_VECS_PER_THREAD = NUM_ELEMS_PER_THREAD / VEC_SIZE;
@@ -891,12 +405,10 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
       shared_mem +
       (size_t)NUM_WARPS * rows_per_tg * BLOCK_SIZE * sizeof(float));
   constexpr int Q_VECS_PER_ROW = THREAD_GROUP_SIZE * NUM_VECS_PER_THREAD;
-  threadgroup float red_smem[2 * NUM_WARPS];
 
   if (!WINDOW_MODE) {
-    // Per-token decode body: upstream's, verbatim except the q_vecs and
-    // red_smem threadgroup declarations hoisted above the split so both
-    // bodies share them.  Window mode is a separate body below because
+    // Per-token decode body: upstream's, verbatim except the q_vecs
+    // threadgroup declaration hoisted above the split so both bodies share it.  Window mode is a separate body below because
     // sharing one per-row-generalized body taxed the plain path (the
     // PA_WINDOW_ROWS-dim accumulator state pipelines TurboQuant dequant
     // 2-5x worse; measured on M2 Ultra).  The window_q function constant
@@ -984,28 +496,7 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
             kv_head_idx * kv_head_stride;
         const int vec_idx = thread_group_offset + j * THREAD_GROUP_SIZE;
 
-        if constexpr (is_uchar<K_CACHE_T>()) {
-          // uchar K: FP8 (non-TQ) or TurboQuant uint8 / sub-8-bit K path.
-          if (use_turboquant) {
-            constexpr int SCALE_GROUP_SIZE = 32;
-            constexpr int SCALE_GROUPS = HEAD_SIZE / SCALE_GROUP_SIZE;
-            const int64_t k_scale_base_offset =
-                physical_block_number * scale_block_stride +
-                physical_block_offset * (num_kv_heads * scale_head_stride) +
-                kv_head_idx * scale_head_stride;
-            tq_load_k_vec<T, K_CACHE_T, VEC_SIZE>(
-                k_vecs[j], k_ptr, key_scale_cache, key_zero_cache,
-                k_scale_base_offset, vec_idx, k_bits);
-          } else {
-            // FP8 path
-            Quant_vec k_vec_quant = *reinterpret_cast<const device Quant_vec *>(
-                k_ptr + vec_idx * VEC_SIZE);
-            k_vecs[j] = fp8_convert<K_vec, Quant_vec>(k_vec_quant, *k_scale);
-          }
-        } else if constexpr (is_char<K_CACHE_T>()) {
-          // char K: TQ int8 K — always asymmetric dequant (no FP8 for char)
-          constexpr int SCALE_GROUP_SIZE = 32;
-          constexpr int SCALE_GROUPS = HEAD_SIZE / SCALE_GROUP_SIZE;
+        if constexpr (is_uchar<K_CACHE_T>() || is_char<K_CACHE_T>()) {
           const int64_t k_scale_base_offset =
               physical_block_number * scale_block_stride +
               physical_block_offset * (num_kv_heads * scale_head_stride) +
@@ -1025,9 +516,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
       if (softcapping > 0.0f) {
         qk = tanh(qk / softcapping) * softcapping;
       }
-
-      qk +=
-          (alibi_slope != 0) ? alibi_slope * (token_idx - effective_context_len + 1) : 0;
 
       if (thread_group_offset == 0) {
         // Causal mask: only attend to KV positions < effective_context_len.
@@ -1104,8 +592,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
             (int64_t)physical_block_number * v_block_stride +
             tok * (num_kv_heads * v_head_stride) +
             kv_head_idx * v_head_stride;
-        constexpr int SCALE_GROUP_SIZE = 32;
-        constexpr int SCALE_GROUPS = HEAD_SIZE / SCALE_GROUP_SIZE;
         const int64_t v_scale_base_offset =
             physical_block_number * scale_block_stride +
             tok * (num_kv_heads * scale_head_stride) +
@@ -1122,13 +608,7 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
         for (int i = 0; i < V_ELEMS_PER_THREAD; i++) {
           const int d = lane + i * NUM_SIMD_LANES;
           if (d < HEAD_SIZE) {
-            float v_val;
-            if constexpr (is_uchar<V_CACHE_T>()) {
-              v_val = fp8_e4m3_to_float(v_ptr[d]) * (*v_scale);
-            } else {
-              v_val = float(v_ptr[d]);
-            }
-            v_accs[i] += w * v_val;
+            v_accs[i] += w * float(v_ptr[d]);
           }
         }
       }
@@ -1404,7 +884,7 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
       // Per row this is the same mul-then-fma chain in the same j order as
       // Qk_dot, so scores stay bitwise identical; the register relief keeps
       // window threadgroups (and plain decode) off the occupancy cliff.
-      using A_vec = typename FloatVec<K_vec>::Type;
+      using A_vec = typename Vec<float, VEC_SIZE>::Type;
       A_vec qk_accs[PA_WINDOW_ROWS];
 
 #pragma unroll
@@ -1416,28 +896,7 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
         const int vec_idx = thread_group_offset + j * THREAD_GROUP_SIZE;
         K_vec k_vec_j;
 
-        if constexpr (is_uchar<K_CACHE_T>()) {
-          // uchar K: FP8 (non-TQ) or TurboQuant uint8 / sub-8-bit K path.
-          if (use_turboquant) {
-            constexpr int SCALE_GROUP_SIZE = 32;
-            constexpr int SCALE_GROUPS = HEAD_SIZE / SCALE_GROUP_SIZE;
-            const int64_t k_scale_base_offset =
-                physical_block_number * scale_block_stride +
-                physical_block_offset * (num_kv_heads * scale_head_stride) +
-                kv_head_idx * scale_head_stride;
-            tq_load_k_vec<T, K_CACHE_T, VEC_SIZE>(
-                k_vec_j, k_ptr, key_scale_cache, key_zero_cache,
-                k_scale_base_offset, vec_idx, k_bits);
-          } else {
-            // FP8 path
-            Quant_vec k_vec_quant = *reinterpret_cast<const device Quant_vec *>(
-                k_ptr + vec_idx * VEC_SIZE);
-            k_vec_j = fp8_convert<K_vec, Quant_vec>(k_vec_quant, *k_scale);
-          }
-        } else if constexpr (is_char<K_CACHE_T>()) {
-          // char K: TQ int8 K — always asymmetric dequant (no FP8 for char)
-          constexpr int SCALE_GROUP_SIZE = 32;
-          constexpr int SCALE_GROUPS = HEAD_SIZE / SCALE_GROUP_SIZE;
+        if constexpr (is_uchar<K_CACHE_T>() || is_char<K_CACHE_T>()) {
           const int64_t k_scale_base_offset =
               physical_block_number * scale_block_stride +
               physical_block_offset * (num_kv_heads * scale_head_stride) +
@@ -1457,9 +916,9 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
               q_rows_window + r * Q_VECS_PER_ROW +
               thread_group_offset * NUM_VECS_PER_THREAD;
           if (j == 0) {
-            qk_accs[r] = mul<A_vec, Q_vec, K_vec>(q_row[0], k_vec_j);
+            qk_accs[r] = mul_acc(q_row[0], k_vec_j);
           } else {
-            qk_accs[r] = fma(q_row[j], k_vec_j, qk_accs[r]);
+            qk_accs[r] = fma_acc(q_row[j], k_vec_j, qk_accs[r]);
           }
         }
       }
@@ -1481,10 +940,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
 
         // Causal frontier of row r (== effective_context_len in per-token mode).
         const int row_context_len = effective_context_len + r;
-
-        qk += (alibi_slope != 0)
-                  ? alibi_slope * (token_idx - row_context_len + 1)
-                  : 0;
 
         if (thread_group_offset == 0) {
           // Causal mask: only attend to KV positions < row_context_len.
@@ -1608,8 +1063,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
             (int64_t)physical_block_number * v_block_stride +
             tok * (num_kv_heads * v_head_stride) +
             kv_head_idx * v_head_stride;
-        constexpr int SCALE_GROUP_SIZE = 32;
-        constexpr int SCALE_GROUPS = HEAD_SIZE / SCALE_GROUP_SIZE;
         const int64_t v_scale_base_offset =
             physical_block_number * scale_block_stride +
             tok * (num_kv_heads * scale_head_stride) +
@@ -1631,12 +1084,7 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
         for (int i = 0; i < V_ELEMS_PER_THREAD; i++) {
           const int d = lane + i * NUM_SIMD_LANES;
           if (d < HEAD_SIZE) {
-            float v_val;
-            if constexpr (is_uchar<V_CACHE_T>()) {
-              v_val = fp8_e4m3_to_float(v_ptr[d]) * (*v_scale);
-            } else {
-              v_val = float(v_ptr[d]);
-            }
+            const float v_val = float(v_ptr[d]);
 #pragma unroll
             for (int r = 0; r < rows_per_tg; r++) {
               if (r >= num_rows) break;
@@ -1862,7 +1310,7 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
     device uint32_t *context_lens [[buffer(4)]],
     const constant int &max_num_partitions [[buffer(5)]],
     const device float *sinks
-    [[buffer(6), function_constant(use_sinks)]], // [num_heads]
+    [[buffer(6), function_constant(use_sinks)]], // [num_heads] or [num_q_tokens, num_heads]
     device const int32_t *cu_seqlens_q [[buffer(7)]],  // [num_seqs + 1]
     const constant int &num_seqs [[buffer(8)]],
     const device int64_t *partition_offsets
@@ -1870,6 +1318,8 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
     // Partitions tile only the last visible_window tokens (windowed GQA).
     const constant int &visible_window
     [[buffer(10), function_constant(use_visible_window)]],
+    const constant int &runtime_partition_size
+    [[buffer(11), function_constant(use_runtime_partition)]],
     threadgroup char *shared_mem [[threadgroup(0)]],
     uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
     uint3 threadgroups_per_grid [[threadgroups_per_grid]],
@@ -1889,7 +1339,9 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   const int effective_context_len = (int)context_len - q_len + q_pos_in_seq + 1;
   const int partitioned_len = use_visible_window
       ? MIN(effective_context_len, visible_window) : effective_context_len;
-  const int num_partitions = DIVIDE_ROUND_UP(partitioned_len, PARTITION_SIZE);
+  const int psize =
+      use_runtime_partition ? runtime_partition_size : PARTITION_SIZE;
+  const int num_partitions = DIVIDE_ROUND_UP(partitioned_len, psize);
   const int64_t out_offset = paged_attention_reduce_offset(
       q_token_idx, head_idx, num_heads, 1, HEAD_SIZE);
   const int64_t stats_offset = use_compact_scratch
@@ -1993,7 +1445,10 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   // Include the sink in the global max before rescaling. max_logits are
   // stored in log2 space by paged_attention; lift the raw sink to match.
   if (use_sinks) {
-    max_logit = max(max_logit, sinks[head_idx] * M_LOG2E_F);
+    max_logit = max(
+        max_logit,
+        sinks[(use_query_sinks ? int64_t(q_token_idx) * num_heads : 0) + head_idx] *
+            M_LOG2E_F);
   }
 
   // Load rescaled exp sums to shared memory.
@@ -2014,7 +1469,10 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
 
   // Include the sink in the global exp sum (sinks lifted to log2 space).
   if (use_sinks) {
-    global_exp_sum += exp2(sinks[head_idx] * M_LOG2E_F - max_logit);
+    global_exp_sum += exp2(
+        sinks[(use_query_sinks ? int64_t(q_token_idx) * num_heads : 0) + head_idx] *
+            M_LOG2E_F -
+        max_logit);
   }
 
   const float inv_global_exp_sum =
@@ -2117,18 +1575,19 @@ inline uint32_t gqa_broadcast_page_id(device const uint32_t *bt, int page,
 // Partials are written in the exact contract paged_attention_v2_reduce
 // consumes: log2-space running (max, exp-sum) stats plus the
 // epsilon-normalised partial at tmp_out[token, head, partition, :], so the
-// existing reduce pass merges them unchanged.  Engaged only for pure-decode
-// batches without FP8/sinks/softcap (dispatch gate in paged_attention.cpp);
-// everything else keeps the established paths.
+// existing reduce pass merges them unchanged.  Handles pure decode and the
+// decode prefix of mixed batches (including 1-D/2-D sinks and relative_bias);
+// dispatch admission lives in paged_attention.cpp.
 //
 // With sliding_window > 0, partitions tile only the visible span
 // [context_len - sliding_window, context_len), so keys left of the window are
 // never read; the first partition may start inside a page. The reduce is
 // passed the same window, so it counts the same partitions.
-template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
+template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
 [[kernel]] void paged_attention_gqa_decode(
-    device float *exp_sums [[buffer(0)]], device float *max_logits [[buffer(1)]],
-    device T *tmp_out [[buffer(2)]], device const T *q [[buffer(3)]],
+    device float *exp_sums [[buffer(0), function_constant(use_partitioning)]],
+    device float *max_logits [[buffer(1), function_constant(use_partitioning)]],
+    device T *out [[buffer(2)]], device const T *q [[buffer(3)]],
     device const T *k_cache [[buffer(4)]], device const T *v_cache [[buffer(5)]],
     const constant int &num_kv_heads [[buffer(8)]],
     const constant float &scale [[buffer(9)]],
@@ -2141,14 +1600,18 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
     const device int64_t *partition_offsets
     [[buffer(18), function_constant(use_compact_scratch)]],
     const constant int &sliding_window [[buffer(19)]],  // -1 = disabled
+    const constant int &partition_size
+    [[buffer(20), function_constant(use_partitioning)]],
+    const device float *sinks
+    [[buffer(21), function_constant(use_sinks)]],
+    device const T *relative_bias
+    [[buffer(30), function_constant(use_relative_bias)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint3 tg_per_grid [[threadgroups_per_grid]],
     uint3 tptg [[threads_per_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   static_assert(HEAD_SIZE % 32 == 0, "one lane-strided slice per lane");
-  static_assert(PARTITION_SIZE % BLOCK_SIZE == 0,
-                "unwindowed partitions start on a page boundary");
   constexpr int SLICE = HEAD_SIZE / 32;  // elements per lane
   const int partition_idx = tg_pos.x;
   const int kv_head_idx = tg_pos.y;
@@ -2156,14 +1619,29 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
   const int context_len = static_cast<int>(context_lens[seq_idx]);
   const int window_start =
       sliding_window > 0 ? max(context_len - sliding_window, 0) : 0;
-  const int t0 = window_start + partition_idx * PARTITION_SIZE;
+  const int t0 = use_partitioning
+      ? window_start + partition_idx * partition_size
+      : window_start;
   if (t0 >= context_len) {
+    if (!use_partitioning) {
+      const int group = tptg.x / 32;
+      const int head_idx = kv_head_idx * group + static_cast<int>(sg);
+      const int num_heads = num_kv_heads * group;
+      device T *out_ptr =
+          out + (static_cast<int64_t>(seq_idx) * num_heads + head_idx) * HEAD_SIZE +
+          lane * SLICE;
+#pragma unroll
+      for (int i = 0; i < SLICE; i++) {
+        out_ptr[i] = T(0.f);
+      }
+    }
     // The reduce reads only the partitions that cover the visible span, so
     // stats for later partitions are never consumed (same early-out as the
     // partitioned per-token kernel).
     return;
   }
-  const int t_end = min(t0 + PARTITION_SIZE, context_len);
+  const int t_end =
+      use_partitioning ? min(t0 + partition_size, context_len) : context_len;
 
   const int group = tptg.x / 32;  // query heads per kv head (GQA group)
   const int head_idx = kv_head_idx * group + static_cast<int>(sg);
@@ -2183,6 +1661,11 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
 
   device const uint32_t *bt =
       block_tables + seq_idx * max_num_blocks_per_seq;
+  device const T *rb_head = use_relative_bias
+      ? relative_bias +
+            (static_cast<int64_t>(seq_idx) * num_heads + head_idx) *
+                relative_bias_extent
+      : nullptr;
 
   // Online softmax in log2 space (v2_reduce contract): folding log2(e) into
   // the scale turns every exp into a 1-instruction exp2 on Apple GPUs.
@@ -2230,10 +1713,21 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
         d2 += qv[i] * float(k2[i]);
         d3 += qv[i] * float(k3[i]);
       }
-      const float s0 = simd_sum(d0) * log2e_scale;
-      const float s1 = simd_sum(d1) * log2e_scale;
-      const float s2 = simd_sum(d2) * log2e_scale;
-      const float s3 = simd_sum(d3) * log2e_scale;
+      float s0 = simd_sum(d0) * log2e_scale;
+      float s1 = simd_sum(d1) * log2e_scale;
+      float s2 = simd_sum(d2) * log2e_scale;
+      float s3 = simd_sum(d3) * log2e_scale;
+      if (use_relative_bias) {
+        const int dist0 = context_len - 1 - t;
+        if (dist0 < relative_bias_extent)
+          s0 += float(rb_head[dist0]) * M_LOG2E_F;
+        if (dist0 - 1 < relative_bias_extent)
+          s1 += float(rb_head[dist0 - 1]) * M_LOG2E_F;
+        if (dist0 - 2 < relative_bias_extent)
+          s2 += float(rb_head[dist0 - 2]) * M_LOG2E_F;
+        if (dist0 - 3 < relative_bias_extent)
+          s3 += float(rb_head[dist0 - 3]) * M_LOG2E_F;
+      }
       // Joint max is the same online-softmax identity as four serial
       // updates. exp2(-FLT_MAX - s) == 0 under -fno-fast-math, so the
       // first-iteration rescale needs no guard.
@@ -2263,7 +1757,12 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
       for (int i = 0; i < SLICE; i++) {
         dot += qv[i] * float(krow[i]);
       }
-      const float s = simd_sum(dot) * log2e_scale;
+      float s = simd_sum(dot) * log2e_scale;
+      if (use_relative_bias) {
+        const int dist = context_len - 1 - t;
+        if (dist < relative_bias_extent)
+          s += float(rb_head[dist]) * M_LOG2E_F;
+      }
       const float m_new = max(m, s);
       const float alpha = exp2(m - m_new);
       const float p = exp2(s - m_new);
@@ -2277,6 +1776,34 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
     }
   }
 
+  if (!use_partitioning) {
+    if (use_sinks) {
+      const int64_t sink_idx =
+          (use_query_sinks ? static_cast<int64_t>(seq_idx) * num_heads : 0) +
+          head_idx;
+      const float sink_val = sinks[sink_idx] * M_LOG2E_F;
+      const float m_new = max(m, sink_val);
+      const float alpha = (m == -FLT_MAX) ? 0.f : exp2(m - m_new);
+#pragma unroll
+      for (int i = 0; i < SLICE; i++) {
+        acc[i] *= alpha;
+      }
+      l = l * alpha + exp2(sink_val - m_new);
+      m = m_new;
+    }
+    const float inv_l = 1.f / (l + kPagedAttentionSoftmaxEpsilon);
+    device T *out_ptr =
+        out + (static_cast<int64_t>(seq_idx) * num_heads + head_idx) * HEAD_SIZE +
+        lane * SLICE;
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+      out_ptr[i] = T(acc[i] * inv_l);
+    }
+    return;
+  }
+
+  const float inv_l = 1.f / (l + kPagedAttentionSoftmaxEpsilon);
+
   const int64_t pidx = (use_compact_scratch
       ? paged_attention_compact_offset(seq_idx, head_idx, num_heads, partition_offsets)
       : (static_cast<int64_t>(seq_idx) * num_heads + head_idx) *
@@ -2285,8 +1812,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int PARTITION_SIZE>
     max_logits[pidx] = m;
     exp_sums[pidx] = l;
   }
-  device T *out_ptr = tmp_out + pidx * HEAD_SIZE + lane * SLICE;
-  const float inv_l = 1.f / (l + kPagedAttentionSoftmaxEpsilon);
+  device T *out_ptr = out + pidx * HEAD_SIZE + lane * SLICE;
 #pragma unroll
   for (int i = 0; i < SLICE; i++) {
     out_ptr[i] = T(acc[i] * inv_l);
@@ -2319,7 +1845,7 @@ inline void gqa_tq_unpack(thread uint *idx, const device uchar *row, int d0,
   } else {
 #pragma unroll
     for (int i = 0; i < SLICE; i++) {
-      idx[i] = unpack_k_bits(row, d0 + i, bits);
+      idx[i] = unpack_bits(row, d0 + i, bits);
     }
   }
 }
@@ -2372,8 +1898,7 @@ inline void gqa_tq_load_v(thread float *v, const device uchar *v_row, int d0,
 // to tmp_out is rotated and the TurboQuant reduce (use_turboquant = true)
 // applies the single inverse FWHT after merging partitions, as it does for
 // the split-KV TurboQuant path. k_bits / v_bits are function constants 60/70.
-template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
-          int PARTITION_SIZE>
+template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE>
 [[kernel]] void paged_attention_gqa_decode_tq(
     device float *exp_sums [[buffer(0)]], device float *max_logits [[buffer(1)]],
     device T *tmp_out [[buffer(2)]], device const T *q [[buffer(3)]],
@@ -2389,6 +1914,7 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
     const constant int &kv_head_stride [[buffer(17)]],
     const device int64_t *partition_offsets
     [[buffer(18), function_constant(use_compact_scratch)]],
+    const constant int &partition_size [[buffer(20)]],
     const device half *key_scale_cache [[buffer(22)]],
     const device half *value_scale_cache [[buffer(23)]],
     const constant int &v_block_stride [[buffer(24)]],
@@ -2403,8 +1929,6 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   static_assert(HEAD_SIZE % 32 == 0, "one lane-strided slice per lane");
-  static_assert(PARTITION_SIZE % BLOCK_SIZE == 0,
-                "partition start is page-aligned");
   constexpr int SLICE = HEAD_SIZE / 32;  // elements per lane
   constexpr int SCALE_GROUP_SIZE = 32;
   static_assert(SCALE_GROUP_SIZE % SLICE == 0,
@@ -2413,11 +1937,11 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
   const int kv_head_idx = tg_pos.y;
   const int seq_idx = tg_pos.z;
   const int context_len = static_cast<int>(context_lens[seq_idx]);
-  const int t0 = partition_idx * PARTITION_SIZE;
+  const int t0 = partition_idx * partition_size;
   if (t0 >= context_len) {
     return;
   }
-  const int t_end = min(t0 + PARTITION_SIZE, context_len);
+  const int t_end = min(t0 + partition_size, context_len);
 
   const int group = tptg.x / 32;
   const int head_idx = kv_head_idx * group + static_cast<int>(sg);
@@ -2572,18 +2096,12 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
       device type *out [[buffer(2)]], device const type *q [[buffer(3)]],      \
       device const k_cache_type *k_cache [[buffer(4)]],                        \
       device const v_cache_type *v_cache [[buffer(5)]],                        \
-      device const float *k_scale                                              \
-      [[buffer(6), function_constant(use_fp8_scales)]],                        \
-      device const float *v_scale                                              \
-      [[buffer(7), function_constant(use_fp8_scales)]],                        \
       const constant int &num_kv_heads [[buffer(8)]],                          \
       const constant float &scale [[buffer(9)]],                               \
       const constant float &softcapping [[buffer(10)]],                        \
       device const uint32_t *block_tables [[buffer(11)]],                      \
       device const uint32_t *context_lens [[buffer(12)]],                      \
       const constant int &max_num_blocks_per_seq [[buffer(13)]],               \
-      device const float *alibi_slopes                                         \
-      [[buffer(14), function_constant(use_alibi)]],                            \
       const constant int &q_stride [[buffer(15)]],                             \
       const constant int &kv_block_stride [[buffer(16)]],                      \
       const constant int &kv_head_stride [[buffer(17)]],                       \
@@ -2634,6 +2152,8 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
       [[buffer(9), function_constant(use_compact_scratch)]],                   \
       const constant int &visible_window                                       \
       [[buffer(10), function_constant(use_visible_window)]],                   \
+      const constant int &runtime_partition_size                               \
+      [[buffer(11), function_constant(use_runtime_partition)]],                \
       threadgroup char *shared_mem [[threadgroup(0)]],                         \
       uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],     \
       uint3 threadgroups_per_grid [[threadgroups_per_grid]],                   \
@@ -2660,6 +2180,13 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
                                k_cache_type, v_cache_type, block_size,         \
                                num_threads, num_simd_lanes, partition_size)
 
+#define instantiate_paged_attention_tq_heads(                                  \
+    type, k_cache_type, v_cache_type, block_size, num_threads,                 \
+    num_simd_lanes, partition_size)                                            \
+  VLLM_METAL_TQ_HEAD_SIZES(instantiate_paged_attention_head, type,             \
+                           k_cache_type, v_cache_type, block_size,             \
+                           num_threads, num_simd_lanes, partition_size)
+
 #define instantiate_paged_attention_v2_reduce_head(                            \
     head_size, type, num_threads, num_simd_lanes, partition_size)              \
   instantiate_paged_attention_v2_reduce_inner(type, head_size, num_threads,    \
@@ -2684,36 +2211,49 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
                                     num_threads, num_simd_lanes,               \
                                     partition_size);
 
-// TODO: tune num_threads = 256
-// NOTE: partition_size = 0
+#define instantiate_paged_attention_tq_block_size(                             \
+    type, k_cache_type, v_cache_type, num_threads, num_simd_lanes,             \
+    partition_size)                                                            \
+  instantiate_paged_attention_tq_heads(type, k_cache_type, v_cache_type, 8,    \
+                                       num_threads, num_simd_lanes,            \
+                                       partition_size);                        \
+  instantiate_paged_attention_tq_heads(type, k_cache_type, v_cache_type, 16,   \
+                                       num_threads, num_simd_lanes,            \
+                                       partition_size);                        \
+  instantiate_paged_attention_tq_heads(type, k_cache_type, v_cache_type, 32,   \
+                                       num_threads, num_simd_lanes,            \
+                                       partition_size);
+
 #define instantiate_paged_attention_v1(type, k_cache_type, v_cache_type,       \
                                        num_simd_lanes)                         \
   instantiate_paged_attention_block_size(type, k_cache_type, v_cache_type,     \
                                          256, num_simd_lanes, 0);
 
-// TODO: tune num_threads = 256
-// NOTE: partition_size = VLLM_METAL_PARTITION_SIZE
 #define instantiate_paged_attention_v2(type, k_cache_type, v_cache_type,       \
                                        num_simd_lanes)                         \
   instantiate_paged_attention_block_size(type, k_cache_type, v_cache_type,     \
                                          256, num_simd_lanes,                  \
                                          VLLM_METAL_PARTITION_SIZE);
 
-// TODO: tune num_threads = 256
-// NOTE: partition_size = VLLM_METAL_PARTITION_SIZE
+#define instantiate_paged_attention_tq_v1(type, k_cache_type, v_cache_type,    \
+                                          num_simd_lanes)                      \
+  instantiate_paged_attention_tq_block_size(type, k_cache_type, v_cache_type,  \
+                                            256, num_simd_lanes, 0);
+
+#define instantiate_paged_attention_tq_v2(type, k_cache_type, v_cache_type,    \
+                                          num_simd_lanes)                      \
+  instantiate_paged_attention_tq_block_size(type, k_cache_type, v_cache_type,  \
+                                            256, num_simd_lanes,               \
+                                            VLLM_METAL_PARTITION_SIZE);
+
 #define instantiate_paged_attention_v2_reduce(type, num_simd_lanes)            \
-  instantiate_paged_attention_v2_reduce_heads(                                  \
+  instantiate_paged_attention_v2_reduce_heads(                                 \
       type, 256, num_simd_lanes, VLLM_METAL_PARTITION_SIZE);
 
-// Non-TQ: same K/V cache type (kernel name: paged_attention_<T>_cache_<CT>_<CT>_hs...)
+// Non-TQ paged attention across all KERNEL_HEAD_SIZES.
 instantiate_paged_attention_v1(float, float, float, 32);
 instantiate_paged_attention_v1(bfloat16_t, bfloat16_t, bfloat16_t, 32);
 instantiate_paged_attention_v1(half, half, half, 32);
-
-// FP8 non-TQ (uchar K + uchar V)
-instantiate_paged_attention_v1(float, uchar, uchar, 32);
-instantiate_paged_attention_v1(bfloat16_t, uchar, uchar, 32);
-instantiate_paged_attention_v1(half, uchar, uchar, 32);
 
 instantiate_paged_attention_v2_reduce(float, 32);
 instantiate_paged_attention_v2_reduce(bfloat16_t, 32);
@@ -2723,31 +2263,38 @@ instantiate_paged_attention_v2(float, float, float, 32);
 instantiate_paged_attention_v2(bfloat16_t, bfloat16_t, bfloat16_t, 32);
 instantiate_paged_attention_v2(half, half, half, 32);
 
-// FP8 non-TQ (uchar K + uchar V) — also used for TQ uint8 K (differentiated by use_turboquant FC)
-instantiate_paged_attention_v2(float, uchar, uchar, 32);
-instantiate_paged_attention_v2(bfloat16_t, uchar, uchar, 32);
-instantiate_paged_attention_v2(half, uchar, uchar, 32);
+// TurboQuant paged attention across FWHT power-of-two head sizes only:
+// unsigned/packed uint8 K (uchar) or int8 K (char), plus packed V (uchar).
+instantiate_paged_attention_tq_v1(float, uchar, uchar, 32);
+instantiate_paged_attention_tq_v1(bfloat16_t, uchar, uchar, 32);
+instantiate_paged_attention_tq_v1(half, uchar, uchar, 32);
 
-// TurboQuant: int8 K (char) + 3-bit V (uchar) — both non-partitioned (ps0) and partitioned
-instantiate_paged_attention_v1(float, char, uchar, 32);
-instantiate_paged_attention_v1(bfloat16_t, char, uchar, 32);
-instantiate_paged_attention_v1(half, char, uchar, 32);
+instantiate_paged_attention_tq_v2(float, uchar, uchar, 32);
+instantiate_paged_attention_tq_v2(bfloat16_t, uchar, uchar, 32);
+instantiate_paged_attention_tq_v2(half, uchar, uchar, 32);
 
-instantiate_paged_attention_v2(float, char, uchar, 32);
-instantiate_paged_attention_v2(bfloat16_t, char, uchar, 32);
-instantiate_paged_attention_v2(half, char, uchar, 32);
+instantiate_paged_attention_tq_v1(float, char, uchar, 32);
+instantiate_paged_attention_tq_v1(bfloat16_t, char, uchar, 32);
+instantiate_paged_attention_tq_v1(half, char, uchar, 32);
 
-// Compile only the dispatch domain: head128/256 with block16, plus the
-// head256 block32 view used by the 16q/2kv hybrid geometry, in FP16/BF16.
-#define instantiate_gqa_decode_inner(type, head_size, block_size,            \
-                                     partition_size)                         \
+instantiate_paged_attention_tq_v2(float, char, uchar, 32);
+instantiate_paged_attention_tq_v2(bfloat16_t, char, uchar, 32);
+instantiate_paged_attention_tq_v2(half, char, uchar, 32);
+
+// Compile only the dispatch domain, in FP16/BF16: head128 at every native
+// block size (Inkling's distance-bias decode), head256 with block16, and the
+// head256 block32 view used by the 16q/2kv hybrid geometry.
+// Partition sizing and 1-pass vs 2-pass output are runtime/function-constant
+// parameters, so one compiled kernel serves every partition width.
+#define instantiate_gqa_decode_inner(type, head_size, block_size)            \
   template [[host_name("paged_attention_gqa_decode_" #type "_hs" #head_size  \
-                       "_bs" #block_size "_ps" #partition_size)]]            \
-  [[kernel]] void paged_attention_gqa_decode<type, head_size, block_size,    \
-                                             partition_size>(                \
-      device float *exp_sums [[buffer(0)]],                                  \
-      device float *max_logits [[buffer(1)]], device type *tmp_out           \
-      [[buffer(2)]],                                                         \
+                       "_bs" #block_size)]]                                  \
+  [[kernel]] void paged_attention_gqa_decode<type, head_size, block_size>(   \
+      device float *exp_sums                                                 \
+      [[buffer(0), function_constant(use_partitioning)]],                    \
+      device float *max_logits                                               \
+      [[buffer(1), function_constant(use_partitioning)]],                    \
+      device type *out [[buffer(2)]],                                        \
       device const type *q [[buffer(3)]],                                    \
       device const type *k_cache [[buffer(4)]],                              \
       device const type *v_cache [[buffer(5)]],                              \
@@ -2759,35 +2306,41 @@ instantiate_paged_attention_v2(half, char, uchar, 32);
       const constant int &q_stride [[buffer(15)]],                           \
       const constant int &kv_block_stride [[buffer(16)]],                    \
       const constant int &kv_head_stride [[buffer(17)]],                     \
-      const device int64_t *partition_offsets                               \
-      [[buffer(18), function_constant(use_compact_scratch)]],                 \
+      const device int64_t *partition_offsets                                \
+      [[buffer(18), function_constant(use_compact_scratch)]],                \
       const constant int &sliding_window [[buffer(19)]],                     \
+      const constant int &partition_size                                     \
+      [[buffer(20), function_constant(use_partitioning)]],                   \
+      const device float *sinks                                              \
+      [[buffer(21), function_constant(use_sinks)]],                          \
+      device const type *relative_bias                                       \
+      [[buffer(30), function_constant(use_relative_bias)]],                  \
       uint3 tg_pos [[threadgroup_position_in_grid]],                         \
       uint3 tg_per_grid [[threadgroups_per_grid]],                           \
       uint3 tptg [[threads_per_threadgroup]],                                \
       uint sg [[simdgroup_index_in_threadgroup]],                            \
       uint lane [[thread_index_in_simdgroup]]);
 
-#define instantiate_gqa_decode(type, partition_size)                         \
-  instantiate_gqa_decode_inner(type, 128, 16, partition_size);               \
-  instantiate_gqa_decode_inner(type, 256, 16, partition_size);               \
-  instantiate_gqa_decode_inner(type, 256, 32, partition_size);
+#define instantiate_gqa_decode(type)                                         \
+  instantiate_gqa_decode_inner(type, 128, 8);                                \
+  instantiate_gqa_decode_inner(type, 128, 16);                               \
+  instantiate_gqa_decode_inner(type, 128, 32);                               \
+  instantiate_gqa_decode_inner(type, 256, 16);                               \
+  instantiate_gqa_decode_inner(type, 256, 32);
 
-// One GQA partition size with matching reducers (kGqaPartitionSize).
-// Established per-token and split-KV kernels remain at their original size.
-instantiate_gqa_decode(bfloat16_t, 256);
-instantiate_gqa_decode(half, 256);
+instantiate_gqa_decode(bfloat16_t);
+instantiate_gqa_decode(half);
 
 // TurboQuant producers for the same geometry domain. K is signed int8 (q8_0,
 // int8) or unsigned/packed uint8 (uint8 and sub-8-bit types); V is packed
 // uint8. Bit widths are function constants, so one pipeline serves each type.
 #define instantiate_gqa_decode_tq_inner(type, k_cache_type, head_size,         \
-                                        block_size, partition_size)            \
+                                        block_size)                            \
   template [[host_name("paged_attention_gqa_decode_tq_" #type                  \
                        "_cache_" #k_cache_type "_hs" #head_size                \
-                       "_bs" #block_size "_ps" #partition_size)]]              \
+                       "_bs" #block_size)]]                                    \
   [[kernel]] void paged_attention_gqa_decode_tq<type, k_cache_type, head_size, \
-                                                block_size, partition_size>(   \
+                                                block_size>(                   \
       device float *exp_sums [[buffer(0)]],                                    \
       device float *max_logits [[buffer(1)]], device type *tmp_out             \
       [[buffer(2)]],                                                           \
@@ -2802,8 +2355,9 @@ instantiate_gqa_decode(half, 256);
       const constant int &q_stride [[buffer(15)]],                             \
       const constant int &kv_block_stride [[buffer(16)]],                      \
       const constant int &kv_head_stride [[buffer(17)]],                       \
-      const device int64_t *partition_offsets                                 \
-      [[buffer(18), function_constant(use_compact_scratch)]],                   \
+      const device int64_t *partition_offsets                                  \
+      [[buffer(18), function_constant(use_compact_scratch)]],                  \
+      const constant int &partition_size [[buffer(20)]],                       \
       const device half *key_scale_cache [[buffer(22)]],                       \
       const device half *value_scale_cache [[buffer(23)]],                     \
       const constant int &v_block_stride [[buffer(24)]],                       \
@@ -2818,23 +2372,14 @@ instantiate_gqa_decode(half, 256);
       uint sg [[simdgroup_index_in_threadgroup]],                              \
       uint lane [[thread_index_in_simdgroup]]);
 
-#define instantiate_gqa_decode_tq_cache(type, k_cache_type, partition_size)    \
-  instantiate_gqa_decode_tq_inner(type, k_cache_type, 128, 16, partition_size); \
-  instantiate_gqa_decode_tq_inner(type, k_cache_type, 256, 16, partition_size); \
-  instantiate_gqa_decode_tq_inner(type, k_cache_type, 256, 32, partition_size);
+#define instantiate_gqa_decode_tq_cache(type, k_cache_type)                    \
+  instantiate_gqa_decode_tq_inner(type, k_cache_type, 128, 16);                \
+  instantiate_gqa_decode_tq_inner(type, k_cache_type, 256, 16);                \
+  instantiate_gqa_decode_tq_inner(type, k_cache_type, 256, 32);
 
-#define instantiate_gqa_decode_tq(type, partition_size)                        \
-  instantiate_gqa_decode_tq_cache(type, char, partition_size);                 \
-  instantiate_gqa_decode_tq_cache(type, uchar, partition_size);
+#define instantiate_gqa_decode_tq(type)                                        \
+  instantiate_gqa_decode_tq_cache(type, char);                                 \
+  instantiate_gqa_decode_tq_cache(type, uchar);
 
-instantiate_gqa_decode_tq(bfloat16_t, 256);
-instantiate_gqa_decode_tq(half, 256);
-
-#define instantiate_gqa_small_reduce(type, partition_size)                    \
-  instantiate_paged_attention_v2_reduce_inner(type, 128, 256, 32,            \
-                                              partition_size);              \
-  instantiate_paged_attention_v2_reduce_inner(type, 256, 256, 32,            \
-                                              partition_size);
-
-instantiate_gqa_small_reduce(bfloat16_t, 256);
-instantiate_gqa_small_reduce(half, 256);
+instantiate_gqa_decode_tq(bfloat16_t);
+instantiate_gqa_decode_tq(half);

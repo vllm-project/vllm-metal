@@ -50,8 +50,18 @@ def register_model_compat() -> None:
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm.model_executor.models import ModelRegistry
 
+    from vllm_metal.patches.inkling2_config import Inkling2LoopConfig
     from vllm_metal.patches.nanbeige_config import NanbeigeConfig
     from vllm_metal.patches.prism_hadamard_config import PrismHadamardQwen35Config
+
+    # vLLM 0.34 predates Inkling Mini. The executable model and checkpoint
+    # loader stay in mlx-vlm; this registration supplies text-serving metadata.
+    if "inkling2_loop" not in CONFIG_MAPPING:
+        AutoConfig.register("inkling2_loop", Inkling2LoopConfig)
+    ModelRegistry.register_model(
+        "Inkling2LoopForConditionalGeneration",
+        "vllm_metal.patches.inkling2_registry:Inkling2LoopForConditionalGeneration",
+    )
 
     # SCAFFOLDING: remove once the pinned Transformers registers nanbeige.
     # Without it, Nanbeige 4.2 checkpoints load only with --trust-remote-code.

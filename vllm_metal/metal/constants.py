@@ -15,6 +15,9 @@ KERNEL_BLOCK_SIZES = (32, 16, 8)
 # optional fast paths over subsets of it.
 KERNEL_HEAD_SIZES = (64, 80, 96, 112, 128, 192, 256, 512)
 
+# TurboQuant's FWHT rotation requires power-of-two head dimensions >= 64.
+TQ_KERNEL_HEAD_SIZES = (64, 128, 256, 512)
+
 # The MLA single-pass decode kernel admits a narrower set than the general
 # paged kernel above: it is instantiated for block sizes 16 and 32 only.
 # Membership test only, so a frozenset (no picker order is needed).

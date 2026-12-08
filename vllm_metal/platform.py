@@ -17,6 +17,7 @@ from vllm_metal.config import (
     get_config,
     moe_expert_cache_bytes,
 )
+from vllm_metal.hub import HubCache
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -641,13 +642,7 @@ class MetalPlatform(Platform):
                     f"{DSPARK_DRAFT_QUANTIZATION_KEY} requires method='dspark'"
                 )
 
-        # Apply TurboQuant config from --additional-config
-        # Example: --additional-config '{"turboquant": true, "k_quant": "q4_0"}'
-        if isinstance(add, dict) and add.get("turboquant"):
-            config.turboquant = True
-            config.k_quant = add.get("k_quant", "q8_0")
-            config.v_quant = add.get("v_quant", "q3_0")
-            config._validate_turboquant()
+        if config.apply_turboquant(add):
             logger.info(
                 f"TurboQuant enabled via --additional-config: "
                 f"k_quant={config.k_quant}, v_quant={config.v_quant}"
@@ -1056,8 +1051,9 @@ class MetalPlatform(Platform):
             if model_config is not None
             else None
         )
+        hub = HubCache.from_config(vllm_config)
         cls._serves_stt = resolved_model is not None and is_stt_model(
-            resolved_model, revision=model_config.revision
+            resolved_model, revision=model_config.revision, hub=hub
         )
 
         # Let the adapter apply any model-specific normalisations (e.g. clearing
@@ -1066,10 +1062,11 @@ class MetalPlatform(Platform):
         if model_config is not None:
             from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
+            adapter = DefaultModelAdapter(hub)
             if backend == "mlx":
                 # The STT runner owns the audio input of STT checkpoints.
                 if not cls._serves_stt:
-                    DefaultModelAdapter().normalize_model_config(
+                    adapter.normalize_model_config(
                         model_config,
                         speculative_config=vllm_config.speculative_config,
                     )
@@ -1092,7 +1089,7 @@ class MetalPlatform(Platform):
                 # MLX vision towers take the processor's normalized pixels;
                 # vLLM's device-side normalization only runs in its own models.
                 model_config.multimodal_config.mm_device_do_normalize = False
-                mode = DefaultModelAdapter().multimodal_backbone_mode(
+                mode = adapter.multimodal_backbone_mode(
                     model_config, speculative_config=vllm_config.speculative_config
                 )
                 if mode == "text_sidecar":
@@ -1115,6 +1112,11 @@ class MetalPlatform(Platform):
             if model_config.enable_sleep_mode:
                 raise NotImplementedError(
                     "Sleep mode is not supported for speech-to-text models on Metal."
+                )
+            # STTModelRunner has no LoRA interface; reject before workers spawn.
+            if vllm_config.lora_config is not None:
+                raise NotImplementedError(
+                    "LoRA is not supported for speech-to-text models on Metal."
                 )
             # STT checkpoints use a dedicated STTModelRunner with no pipeline-
             # split path. Reject PP here, with the other config-time PP guards,
@@ -1186,10 +1188,10 @@ class MetalPlatform(Platform):
     def _check_moe_expert_offload_config(
         cls, vllm_config: "VllmConfig", backend: str
     ) -> None:
-        """Expert offloading streams weights into mlx-lm's SwitchGLU layers of
-        one in-process generation model. Features that reshape those layers or
-        split the model are not covered, and the PyTorch MPS runner loads no
-        mlx-lm model.
+        """Expert offloading streams weights into mlx-lm's SwitchGLU and
+        SwitchMLP layers of one in-process generation model. Features that
+        reshape those layers or split the model are not covered, and the
+        PyTorch MPS runner loads no mlx-lm model.
         """
         if backend != "mlx":
             raise NotImplementedError(

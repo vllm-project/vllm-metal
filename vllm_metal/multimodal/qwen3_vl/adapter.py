@@ -157,7 +157,7 @@ class Qwen3VLMultimodalAdapter:
 
     @classmethod
     def _resolve_embed_tokens(cls, language_model: Any) -> Callable[[Any], Any]:
-        """Return ``language_model.model.embed_tokens`` or raise."""
+        """Return a callable for ``language_model.model.embed_tokens`` or raise."""
         return resolve_backbone_embed_tokens(
             resolve_text_backbone(language_model, owner="mlx_vlm"), owner="mlx_vlm"
         )
@@ -213,7 +213,7 @@ class Qwen3VLMultimodalAdapter:
     def embed_tokens(self, input_ids: mx.array) -> mx.array:
         """Return the language model's input embeddings for ``input_ids``.
 
-        Construct via :meth:`from_loaded_model` so the callable is resolved
+        Construct via :meth:`from_loaded_model` so the embedding is checked
         at load time; manually built instances must pass ``embed_tokens_fn``.
         """
         if self._embed_tokens_fn is None:

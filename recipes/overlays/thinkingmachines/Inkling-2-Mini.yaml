@@ -1,0 +1,47 @@
+meta:
+  date_updated: "2026-12-06"
+  hardware:
+    apple_64gb: verified
+
+variants:
+  mlx_nvfp4:
+    label: MLX NVFP4/MXFP8
+    model_id: thinkingmachines/Inkling-2-Mini
+    description: |-
+      Text generation on Apple Silicon from the official mixed NVFP4/MXFP8
+      checkpoint via MLX-VLM.
+    precision: nvfp4
+    precision_hardware:
+      brand: Apple
+    # Checkpoint size (~20 GB) plus 20% headroom, rounded up; not a serving budget.
+    vram_minimum_gb: 24
+    supported_hardware: [apple_64gb]
+    min_vllm_version: "0.34.0"
+    nightly_required: false
+    install:
+      pip:
+        note: Requires Apple Silicon and macOS 15 or later. Install vLLM Metal.
+        command: |
+          curl -fsSL https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh | bash
+          source ~/.venv-vllm-metal/bin/activate
+      docker: false
+    supported_frontends: [python]
+    supported_features: [reasoning, tool_calling]
+    base_args:
+      - --host
+      - "127.0.0.1"
+      - --max-model-len
+      - "32768"
+      - --max-num-batched-tokens
+      - "2048"
+
+notes:
+  - title: Text serving on Metal
+    when:
+      hardware: [apple_64gb]
+      variants: [mlx_nvfp4]
+    body: |
+      - The first run downloads about 20 GB.
+      - Text chat and completions are supported on Macs with 64 GB or more of
+        unified memory. Image inputs and DSpark speculative decoding are
+        unsupported on Metal.

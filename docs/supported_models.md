@@ -46,7 +46,7 @@ and `/v1/systemone` usage.
 | d3 (Decision 3.0) | 🔵 | | `pooling` / `classify` + `/v1/systemone` (text-only) | `vllm-sr/d3-nano` |
 | BGE-M3 | 🔵 | | `pooling` / `embed`, `token_classify` (encoder) | `BAAI/bge-m3` |
 | Multilingual E5 Base | 🔵 | | `pooling` / `embed` (encoder) | `intfloat/multilingual-e5-base` |
-| EmbeddingGemma 2 | 🔵 | | `pooling` / `embed` (text encoder, `--language-model-only`) | `google/embeddinggemma-2` |
+| EmbeddingGemma 2 | 🔵 | | `pooling` / `embed` (text, image, audio, video) | `google/embeddinggemma-2` |
 
 ## Multimodal Language Models
 
@@ -78,11 +78,12 @@ tokens) inside one prefill step. The sidecar activates in
 safetensors directory with `vision_tower.*` weights, the HF `Gemma4Processor`
 builds (the checkpoint's `processor_config.json` needs a `video_processor`
 block with transformers 5.14+), and no speculative decoding is configured;
-otherwise the model stays text-only and the reason is logged. A repo id such
-as the example above only resolves when it is already fully cached locally
-(`hf download <repo>` first) — the sidecar never triggers a download itself,
-and an uncached repo id falls back to text-only with a logged reason exactly
-like a nonexistent local path. Not every conversion meets these conditions:
+otherwise the model stays text-only and the reason is logged. For a repo ID,
+the sidecar checks the cache selected by `--download-dir`, or the default
+Hugging Face cache when the flag is omitted.
+To use a separate disk, run `hf download <repo> --cache-dir /path/to/cache`
+first, then serve with `--download-dir /path/to/cache`. A cache miss keeps
+the model in text-only mode. Not every conversion meets these conditions:
 `mlx-community/gemma-4-12B-it-4bit` ships no vision weights, so it serves
 text-only.
 
@@ -96,10 +97,8 @@ batch carries image-block rows; `VLLM_METAL_MM_PREFIX_PATH=recompute` selects
 the reference path instead, which recomputes the block rows with MLX SDPA
 after the kernel and logs `Metal: bidirectional image attention: N
 segment(s), M block(s), R row(s)`. Both paths give the same mask; the kernel
-path attends each row once. A native build that predates the kernel's
-`mm_prefix` support takes the recompute path instead and says so once at
-startup (`the compiled ops predate mm_prefix support`); a float32 KV cache
-keeps the recompute too, since the tiled kernel has no float32 instantiation.
+path attends each row once. A float32 KV cache keeps the recompute path,
+since the tiled kernel has no float32 instantiation.
 At startup the engine logs which path image blocks take, for example
 `Metal: image blocks attend through the tiled prefill kernel
 (VLLM_METAL_MM_PREFIX_PATH=kernel, bfloat16 KV cache)`. An image block that
@@ -160,6 +159,9 @@ image input. DFlash and DSpark speculative decoding need a Qwen3 target, so
 Glimmer's DFlash assistant is not supported; n-gram and draft-model speculation
 and TurboQuant are not validated.
 
+Muse Spark has no multimodal adapter, so vllm-metal serves it through mlx-vlm
+and refuses image, video and audio input.
+
 | Model | MLX | PyTorch MPS | Attention Kernel | Automatic Prefix Cache | Example checkpoint |
 | --- | --- | --- | --- | --- | --- |
 | Qwen3 | ✅ | 🔵 | GQA (paged) | ✅ | `Qwen/Qwen3-0.6B` |
@@ -167,6 +169,7 @@ and TurboQuant are not validated.
 | Qwen3-Next | ✅ | | Hybrid SDPA + GDN linear | 🔵 | `mlx-community/Qwen3-Next-80B-A3B-Instruct-8bit` |
 | LFM2 / LFM2.5 | ✅ | 🔵 | Hybrid SDPA + ShortConv | ✅ | `LiquidAI/LFM2.5-1.2B-Instruct` |
 | LFM3 | 🔵 | | Hybrid full/sliding SDPA + ShortConv | ✅ | `LiquidAI/LFM3-1.7B-MLX-4bit` |
+| Inkling 2 Mini | 🔵 | | Looped relative-position GQA + short convolutions; GQA decode + tiled prefill | ✅ | `thinkingmachines/Inkling-2-Mini` |
 | Nemotron-H (Nemotron 3.5 Lightning) | 🔵 | | Hybrid SDPA + Mamba-2 (MoE) | ❌ | `mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` |
 | Granite 4.0-h-micro | 🔵 | | Hybrid SDPA + Mamba-2 | ❌ | `mlx-community/granite-4.0-h-micro-4bit` |
 | Gemma 4 | ✅ | | GQA + per-layer sliding window + YOCO | ✅ | `mlx-community/gemma-4-e2b-it-4bit` |
@@ -199,13 +202,25 @@ and TurboQuant are not validated.
 | OLMoE | ✅ | | MHA + full-projection QK norm (paged) | ✅ | `mlx-community/OLMoE-1B-7B-0125-Instruct-4bit` |
 | OLMo 3 | 🔵 | | MHA + per-layer sliding window (paged) | ✅ | `mlx-community/Olmo-3-7B-Instruct-4bit` |
 | Muse Glimmer | 🔵 | | GQA + per-layer sliding window, gated attention with QK norm (paged) | ✅ | `mlx-community/Muse-Glimmer-30B-4bit` |
+| Muse Spark | 🟡 | | GQA + per-layer sliding window, fused QKV and gate projection, gated attention with QK norm (paged) | Not verified | — |
 | Nanbeige 4.2 | 🔵 | | GQA, weight-tied looped decoder (paged) | ✅ | `mlx-community/Nanbeige4.2-3B-OptiQ-4bit` |
+| ERNIE 4.5 (dense) | ✅ | | GQA (paged) | ✅ | `baidu/ERNIE-4.5-0.3B-PT` |
 
 **Hunyuan on MPS:** use `--generation-config vllm` to override the checkpoint’s unsupported `repetition_penalty=1.05` default.
 
 LFM3 support covers text generation with BF16 and MLX-quantized checkpoints.
 LFM3-VL image input and LFM3-Audio audio input are listed under multimodal models.
 Omni and d1 variants require separate integrations.
+
+Inkling 2 Mini supports text generation from the official mixed NVFP4/MXFP8
+checkpoint through MLX-VLM. Each loop visit has separate KV and convolution
+history, including for chunked prefill and prefix reuse. Metal GQA decode and
+tiled prefill read KV pages directly and apply the learned distance bias and
+query-dependent sink. MLX-VLM supplies the model and weight loader. Cache block
+sizes 8, 16, and 32 with FP16 or BF16 KV caches are supported. Images,
+speculative decoding (including DSpark), LoRA, pipeline parallelism, KV
+transfer, and TurboQuant are unsupported. Decode runs only on GQA decode, so
+the server refuses to start with `VLLM_METAL_DISABLE_GQA_DECODE=1`.
 
 LFM3-Audio accepts waveform input through the offline API and audio chat
 requests, resampled to 16 kHz mono. Clips must be nonempty and at most

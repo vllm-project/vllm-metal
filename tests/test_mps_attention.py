@@ -247,3 +247,92 @@ def test_mps_paged_attention(
         out.cpu().float(), torch.cat(reference), atol=0.003, rtol=0.03
     )
     torch.testing.assert_close(gpu_cache.cpu(), expected_cache, atol=0, rtol=0)
+
+
+def test_mps_cross_attention_through_upstream_builder():
+    """Upstream's CrossAttentionBuilder drives the MPS backend for two steps.
+
+    Step 1 mixes a cached decode with a new 4-token prompt whose queries must
+    all see every encoder key, and writes only the new encoder K/V. Step 2 is
+    decode-only: Whisper passes no K/V and the cache stays untouched.
+    """
+    from itertools import accumulate
+
+    import numpy as np
+    from vllm.model_executor.layers.attention.cross_attention import (
+        create_cross_attention_backend,
+    )
+    from vllm.v1.attention.backend import AttentionType, CommonAttentionMetadata
+    from vllm.v1.kv_cache_interface import CrossAttentionSpec, get_kv_quant_mode
+
+    from vllm_metal.pytorch_backend.attention import MPSAttentionBackend
+
+    torch.manual_seed(29)
+    dtype = torch.float16
+    num_heads, head_size, block_size = 6, 64, 16
+    # Request 0 decodes against a cached 25-frame encoder; request 1 is new.
+    enc_lens = [25, 19]
+    table = [[1, 2], [3, 4]]
+
+    backend = create_cross_attention_backend(MPSAttentionBackend)
+    kv_cache_spec = CrossAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_heads,
+        head_size=head_size,
+        dtype=dtype,
+        kv_quant_mode=get_kv_quant_mode("auto"),
+    )
+    builder = backend.get_builder_cls()(kv_cache_spec, [], None, torch.device("mps"))
+    impl = backend.get_impl_cls()(
+        num_heads,
+        head_size,
+        head_size**-0.5,
+        attn_type=AttentionType.ENCODER_DECODER,
+    )
+
+    cache = torch.randn(5, block_size, num_heads, 2 * head_size, dtype=dtype) * 0.25
+    gpu_cache = cache.to("mps")
+    k_new = torch.randn(enc_lens[1], num_heads, head_size, dtype=dtype) * 0.25
+    v_new = torch.randn(enc_lens[1], num_heads, head_size, dtype=dtype) * 0.25
+    for p in range(enc_lens[1]):
+        blk, pos = table[1][p // block_size], p % block_size
+        cache[blk, pos, :, :head_size] = k_new[p]
+        cache[blk, pos, :, head_size:] = v_new[p]
+
+    def step(q_lens, decoder_seq_lens, k, v):
+        cu = [0, *accumulate(q_lens)]
+        common = CommonAttentionMetadata(
+            query_start_loc=torch.tensor(cu, dtype=torch.int32, device="mps"),
+            query_start_loc_cpu=torch.tensor(cu, dtype=torch.int32),
+            num_reqs=len(q_lens),
+            num_actual_tokens=cu[-1],
+            max_query_len=max(q_lens),
+            seq_lens=torch.tensor(decoder_seq_lens, dtype=torch.int32, device="mps"),
+            seq_lens_cpu_upper_bound=torch.tensor(decoder_seq_lens, dtype=torch.int32),
+            max_seq_len=max(decoder_seq_lens),
+            block_table_tensor=torch.tensor(table, dtype=torch.int32, device="mps"),
+            slot_mapping=torch.empty(0, dtype=torch.int64, device="mps"),
+            encoder_seq_lens=torch.tensor(enc_lens, dtype=torch.int32, device="mps"),
+            encoder_seq_lens_cpu=np.array(enc_lens, dtype=np.int32),
+        )
+        metadata = builder.build(0, common, False)
+        q = torch.randn(cu[-1], num_heads, head_size, dtype=dtype) * 0.25
+        out = torch.empty(cu[-1], num_heads, head_size, dtype=dtype, device="mps")
+        impl.forward(None, q.to("mps"), k, v, gpu_cache.transpose(1, 2), metadata, out)
+
+        refs = []
+        for blocks, enc_len, start, end in zip(
+            table, enc_lens, cu[:-1], cu[1:], strict=True
+        ):
+            history = cache[blocks].flatten(0, 1)[:enc_len].transpose(0, 1).float()
+            k_ref, v_ref = history[..., :head_size], history[..., head_size:]
+            q_ref = q[start:end].transpose(0, 1).float()
+            probs = (q_ref @ k_ref.transpose(-1, -2) * head_size**-0.5).softmax(-1)
+            refs.append((probs @ v_ref).transpose(0, 1))
+        torch.testing.assert_close(
+            out.cpu().float(), torch.cat(refs), atol=0.003, rtol=0.03
+        )
+        torch.testing.assert_close(gpu_cache.cpu(), cache, atol=0, rtol=0)
+
+    step([1, 4], [7, 4], k_new.to("mps"), v_new.to("mps"))
+    step([1, 1], [8, 5], None, None)

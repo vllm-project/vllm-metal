@@ -3,9 +3,11 @@
 // Encode on PyTorch's stream so projections, KV writes and attention are ordered
 // without a framework bridge, a CPU round trip, or a per-layer GPU wait.
 #include <torch/extension.h>
+#include <pybind11/stl.h>
 #include <ATen/mps/MPSStream.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <atomic>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -57,7 +59,7 @@ class PagedAttention {
     if (it != pipelines_.end()) return it->second;
     auto constants = [[MTLFunctionConstantValues alloc] init];
     bool no = false;
-    for (NSUInteger i : {20, 30, 40, 50, 100, 120, 130})
+    for (NSUInteger i : {40, 50, 120, 130})
       [constants setConstantValue:&no type:MTLDataTypeBool atIndex:i];
     // NAX prefill: 41 (nax_split_full) = false keeps the original guarded
     // loop. The split pipeline is only chosen by the MLX launcher.
@@ -116,12 +118,13 @@ class PagedAttention {
     [nax_library_ release];
   }
 
-  void forward(const Tensor& q, const Tensor& k, const Tensor& v,
-               const Tensor& kc, const Tensor& vc, const Tensor& slots,
-               const Tensor& blocks, const Tensor& lens, const Tensor& cu,
-               const Tensor& out, int max_seq_len, double scale,
-               int sliding_window, double softcap, int window_seqlen_q) {
-    for (auto* t : {&q, &k, &v, &kc, &vc, &slots, &blocks, &lens, &cu, &out})
+  void forward(const Tensor& q, const std::optional<Tensor>& k,
+               const std::optional<Tensor>& v, const Tensor& kc,
+               const Tensor& vc, const Tensor& slots, const Tensor& blocks,
+               const Tensor& lens, const Tensor& cu, const Tensor& out,
+               int max_seq_len, double scale, int sliding_window,
+               double softcap, int window_seqlen_q) {
+    for (auto* t : {&q, &kc, &vc, &slots, &blocks, &lens, &cu, &out})
       TORCH_CHECK(t->is_mps(), "All paged attention buffers must be on MPS");
     TORCH_CHECK(q.dim() == 3 && q.is_contiguous() &&
                 (q.size(2) == 64 || q.size(2) == 96 || q.size(2) == 128 ||
@@ -136,7 +139,7 @@ class PagedAttention {
     const int block_size = kc.size(1);
     TORCH_CHECK(q.scalar_type() == at::kHalf || q.scalar_type() == at::kBFloat16,
                 "Experimental MPS attention requires fp16 or bf16");
-    for (auto* t : {&k, &v, &kc, &vc, &out})
+    for (auto* t : {&kc, &vc, &out})
       TORCH_CHECK(t->scalar_type() == q.scalar_type(), "Q/K/V/cache/output dtype mismatch");
     TORCH_CHECK(slots.scalar_type() == at::kLong && blocks.scalar_type() == at::kInt &&
                 lens.scalar_type() == at::kInt && cu.scalar_type() == at::kInt,
@@ -146,15 +149,32 @@ class PagedAttention {
                 "Attention metadata must be contiguous");
     const int tokens = q.size(0), heads = q.size(1), kv_heads = kc.size(2);
     const int seqs = lens.numel();
+    const int kv_tokens = slots.numel();
     const int parts = (max_seq_len + kPartitionSize - 1) / kPartitionSize;
-    TORCH_CHECK(k.sizes() == v.sizes() && k.dim() == 3 && k.size(0) == tokens &&
-                k.size(1) == kv_heads && k.size(2) == head_size &&
-                k.stride(2) == 1 && k.stride(1) == head_size &&
-                v.stride(2) == 1 && v.stride(1) == head_size &&
-                out.sizes() == q.sizes() && out.is_contiguous() &&
-                slots.numel() == tokens && blocks.dim() == 2 && blocks.size(0) == seqs &&
+    TORCH_CHECK(out.sizes() == q.sizes() && out.is_contiguous() &&
+                blocks.dim() == 2 && blocks.size(0) == seqs &&
                 cu.numel() == seqs + 1 && heads % kv_heads == 0,
                 "Inconsistent attention shapes/strides");
+    TORCH_CHECK(k.has_value() == v.has_value(),
+                "Key and value must both be provided or both be omitted");
+    if (kv_tokens > 0) {
+      TORCH_CHECK(k.has_value(),
+                  "Non-empty slot_mapping requires key and value tensors");
+      TORCH_CHECK(k->is_mps() && v->is_mps(),
+                  "All paged attention buffers must be on MPS");
+      TORCH_CHECK(k->scalar_type() == q.scalar_type() &&
+                      v->scalar_type() == q.scalar_type(),
+                  "Q/K/V/cache/output dtype mismatch");
+      TORCH_CHECK(k->sizes() == v->sizes() && k->dim() == 3 &&
+                      k->size(0) == kv_tokens && k->size(1) == kv_heads &&
+                      k->size(2) == head_size && k->stride(2) == 1 &&
+                      k->stride(1) == head_size && v->stride(2) == 1 &&
+                      v->stride(1) == head_size,
+                  "Inconsistent KV shapes/strides");
+    } else if (k.has_value()) {
+      TORCH_CHECK(k->size(0) == 0 && v->size(0) == 0,
+                  "Empty slot_mapping cannot be paired with non-empty key/value");
+    }
     // Reuse the same short verification-window shader mode as the MLX launcher.
     const bool window = tokens > seqs && window_seqlen_q > 1 &&
         head_size <= VLLM_METAL_PA_WINDOW_MAX_HEAD;
@@ -166,7 +186,8 @@ class PagedAttention {
         && kernels::should_split_decode(heads, tokens, parts, gpu_cores_);
     const std::string dt = q.scalar_type() == at::kHalf ? "half" : "bfloat16_t";
     const auto cfg = kernels::select_tile_config(head_size).value();
-    auto scatter = pipeline(kernels::reshape_and_cache_name(dt, dt));
+    id<MTLComputePipelineState> scatter =
+        kv_tokens > 0 ? pipeline(kernels::reshape_and_cache_name(dt, dt)) : nil;
     auto name = nax ? kernels::nax_name(dt, head_size, block_size) :
         prefill ? kernels::tiled_name(dt, head_size, block_size, cfg) :
         kernels::paged_name(
@@ -185,18 +206,20 @@ class PagedAttention {
     at::mps::dispatch_sync_with_rethrow(stream->queue(), ^{
       @autoreleasepool {
         auto enc = stream->commandEncoder();
-        [enc setComputePipelineState:scatter];
-        buffer(enc, 0, k); buffer(enc, 1, v);
-        buffer(enc, 2, kc); buffer(enc, 3, vc); buffer(enc, 4, slots);
-        scalar<int>(enc, 7, k.stride(0)); scalar<int>(enc, 8, v.stride(0));
-        scalar<int>(enc, 9, kv_heads); scalar<int>(enc, 10, head_size);
-        scalar<int>(enc, 11, block_size);
-        scalar<int64_t>(enc, 12, kc.stride(0));
-        scalar<int64_t>(enc, 13, kc.stride(1));
-        scalar<int64_t>(enc, 14, kc.stride(2));
-        [enc dispatchThreadgroups:MTLSizeMake(tokens, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (kv_tokens > 0) {
+          [enc setComputePipelineState:scatter];
+          buffer(enc, 0, *k); buffer(enc, 1, *v);
+          buffer(enc, 2, kc); buffer(enc, 3, vc); buffer(enc, 4, slots);
+          scalar<int>(enc, 7, k->stride(0)); scalar<int>(enc, 8, v->stride(0));
+          scalar<int>(enc, 9, kv_heads); scalar<int>(enc, 10, head_size);
+          scalar<int>(enc, 11, block_size);
+          scalar<int64_t>(enc, 12, kc.stride(0));
+          scalar<int64_t>(enc, 13, kc.stride(1));
+          scalar<int64_t>(enc, 14, kc.stride(2));
+          [enc dispatchThreadgroups:MTLSizeMake(kv_tokens, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
         [enc setComputePipelineState:attn];
         buffer(enc, 2, split ? tmp : out); buffer(enc, 3, q);
         buffer(enc, 4, kc); buffer(enc, 5, vc);
