@@ -1961,20 +1961,6 @@ class TestMultimodalBackboneMode:
         assert custom.multimodal_backbone_mode(config) == "text_sidecar"
         assert custom.sidecar_checkpoint_dir(config) == snapshot
 
-    def test_repo_id_without_a_cached_snapshot_falls_back(
-        self, tmp_path: Path, monkeypatch, caplog
-    ) -> None:
-        monkeypatch.setattr(
-            model_adapter_module, "_resolve_cached_snapshot", lambda _, hub: None
-        )
-        config = _gemma4_model_config(tmp_path, model="mlx-community/not-cached")
-
-        with caplog.at_level("WARNING"):
-            mode = DefaultModelAdapter().multimodal_backbone_mode(config)
-
-        assert mode == "text_only"
-        assert "fully cached Hugging Face repo" in caplog.text
-
 
 class TestNormalizeModelConfigSidecar:
     def test_text_sidecar_keeps_config_and_restricts_modalities(

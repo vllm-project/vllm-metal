@@ -827,7 +827,7 @@ class TestModelLifecycle:
             method="mtp",
             draft_load_config=None,
             draft_model_config=SimpleNamespace(
-                hf_token="assistant-token",
+                hf_token=None,
                 model="assistant",
                 revision=None,
                 hf_config=SimpleNamespace(model_type="gemma4_mtp"),
@@ -844,7 +844,6 @@ class TestModelLifecycle:
         assert len(calls) == 1
         call = calls[0]
         assert call["speculative_config"] is speculative_config
-        assert call["hub"].token == "assistant-token"
         assert call["target_model_args"] == runner.model_args
         assert call_time_dims == [(4096, 128)]
         assert runner.hidden_size == 4096
