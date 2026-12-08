@@ -402,11 +402,7 @@ class TestV1SamplingBatch:
         self, temperatures
     ) -> None:
         all_greedy = all(t == 0.0 for t in temperatures)
-        # Dominant padding must never enter the random path's candidate set.
-        padding = -mx.inf if all_greedy else 100.0
-        logits = mx.array(
-            [[0.0, 3.0, 2.0, 1.0, padding], [1.0, 2.0, 3.0, 0.0, padding]]
-        )
+        logits = mx.array([[0.0, 3.0, 2.0, 1.0], [1.0, 2.0, 3.0, 0.0]])
         batch = SamplingBatch(
             [SamplingParams(temperature=t, top_k=3, top_p=0.8) for t in temperatures],
             [[1], [2]],
@@ -424,7 +420,7 @@ class TestV1SamplingBatch:
         assert len(result.token_ids) == 2
         for row, temperature in enumerate(temperatures):
             if temperature == 0.0:
-                assert result.token_ids[row] == int(mx.argmax(logits[row, :4]).item())
+                assert result.token_ids[row] == int(mx.argmax(logits[row]).item())
             else:
                 assert result.token_ids[row] in {1, 2}
         assert result.logprobs is None
@@ -852,7 +848,6 @@ class TestV1SamplingBatch:
                 SamplingBatch.native_sample_tokens(
                     logits,
                     params,
-                    vocab_size=len(probs),
                     next_native_rng_key=lambda: next(keys),
                     output_lengths=[0],
                 ).item()

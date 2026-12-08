@@ -3910,26 +3910,6 @@ class TestDeferredDecodeSampleThreading:
         assert streams[0] == streams[1]
         assert len({row[0] for row in streams[0]}) > 1
 
-    def test_deferred_random_step_never_samples_padded_vocab(self) -> None:
-        """Columns past the model vocab must be unreachable even when a
-        padded column holds the largest logit."""
-        runner = make_stub_runner(model_args={"vocab_size": 4})
-        runner._native_sampling_enabled = True
-        state = self._random_decode_state()
-        runner._paged_request_seq_lens = {"r0": 1}
-        paged_state = self._paged_state(runner, [("r0", state)])._replace(
-            logits=mx.array([[[0.0, 10.0, 0.0, 0.0, 99.0]]])
-        )
-        runner._execute_model_state = paged_state
-        runner._decode_pipeline.begin_step(
-            mr.PipelineGateDecision(eligible=True, reason="eligible")
-        )
-
-        output = runner.sample_tokens(grammar_output=None)
-        result = output.get_output()
-
-        assert result.sampled_token_ids == [[1]]
-
     def test_submit_advances_bookkeeping_and_returns_async_output(self) -> None:
         # Arrange
         runner = make_stub_runner()

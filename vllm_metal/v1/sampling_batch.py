@@ -272,19 +272,16 @@ class SamplingBatch:
         logits_2d: mx.array,
         sampling_params_list: Sequence[SamplingParams],
         *,
-        vocab_size: int,
         next_native_rng_key: Callable[[], mx.array] | None,
         output_lengths: Sequence[int],
     ) -> mx.array:
-        """Build the lazy native token graph for an eligible batch.
+        """Build the lazy native token graph from vocabulary-width logits.
 
         ``output_lengths`` holds the tokens already generated per row. Each
         seeded row draws from :func:`native_sampling_key` instead of the shared
         step key.
 
-        Uses greedy argmax when the batch allows it. Otherwise the shared Metal
-        sampler draws from the first ``vocab_size`` logits to exclude padded
-        LM-head columns. The caller owns evaluation and RNG state.
+        The caller owns evaluation and RNG state.
         ``next_native_rng_key`` advances the engine counter only when an unseeded
         random row needs a draw.
         Raises on batches neither native path admits — the caller must not
@@ -307,7 +304,7 @@ class SamplingBatch:
                 for sp in sampling_params_list
             )
             return cls._native_random_tokens(
-                logits_2d[..., :vocab_size],
+                logits_2d,
                 sampling_params_list,
                 next_native_rng_key() if needs_engine_key else None,
                 row_keys=row_keys,
@@ -808,7 +805,6 @@ def sample_from_logits(
         tokens = SamplingBatch.native_sample_tokens(
             logits_2d,
             batch.sampling_params_list,
-            vocab_size=batch.vocab_size,
             next_native_rng_key=next_native_rng_key,
             output_lengths=batch.output_lengths,
         )
