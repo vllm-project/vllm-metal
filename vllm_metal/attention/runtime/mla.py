@@ -21,8 +21,8 @@ class MLAPagedAttentionRuntime(PagedAttentionRuntimeBase):
 
     Implements the PagedAttentionRuntime protocol. Uses MLX-native
     scatter/gather (cache I/O only; attention is MLX SDPA by default
-    or an opt-in single-pass Metal kernel, RFC #360) because MLA
-    latents do not fit the standard (num_heads, head_dim) kernel
+    or an opt-in head-tiled Metal paged MLA kernel, RFC #360) because
+    MLA latents do not fit the standard (num_heads, head_dim) kernel
     layout.
     """
 
@@ -104,19 +104,19 @@ class MLAPagedAttentionRuntime(PagedAttentionRuntimeBase):
         self._log_decode_path()
 
     def _log_decode_path(self) -> None:
-        """Say at startup whether decode-only batches take the single-pass kernel."""
+        """Say at startup whether eligible MLA decode rows take the Metal kernel."""
         mismatches = [w.decode_kernel_mismatch() for w in self._wrappers]
         if not mismatches:
             return
         on_sdpa = [m for m in mismatches if m is not None]
         if not on_sdpa:
             logger.info(
-                "Metal: MLA decode-only batches take the single-pass Metal kernel"
+                "Metal: MLA decode rows (pure and mixed batches) take the "
+                "paged MLA Metal kernel"
             )
             return
         logger.info(
-            "Metal: MLA decode-only batches take the MLX SDPA path on %d of %d "
-            "layers (%s)",
+            "Metal: MLA decode rows take the MLX SDPA path on %d of %d layers (%s)",
             len(on_sdpa),
             len(mismatches),
             "; ".join(sorted(set(on_sdpa))),

@@ -264,10 +264,12 @@ array mla_paged_attention_primitive_fn(
     const array& latent_cache,
     const array& block_tables,
     const array& context_lens,
-    const array& cu_seqlens_q,
     int block_size,
     float scale,
-    int heads_per_tg);
+    int max_seq_len,
+    int64_t total_ctx_tokens = 0,
+    bool head_major_out = false,
+    int num_kv_splits_override = 0);
 
 array gumbel_sample_primitive_fn(
     const array& logits, const array& seeds, const array& positions,

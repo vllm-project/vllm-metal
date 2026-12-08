@@ -165,50 +165,38 @@ def _try_init_nax_library(
 
 
 def metal_mla_paged_attention(
-    q_nope,  # [total_q_tokens, num_heads, kv_lora_rank]
-    q_pe,  # [total_q_tokens, num_heads, qk_rope_head_dim]
-    latent_cache,  # [num_blocks, block_size, kv_lora_rank + qk_rope_head_dim]
-    block_tables,  # [num_seqs, max_blocks_per_seq], int32
-    context_lens,  # [num_seqs], uint32
-    cu_seqlens_q,  # [num_seqs + 1], int32
+    q_nope,
+    q_pe,
+    latent_cache,
+    block_tables,
+    context_lens,
     scale: float,
-    heads_per_tg: int = 1,
+    max_seq_len: int,
+    *,
+    total_ctx_tokens: int = 0,
+    head_major_out: bool = False,
+    num_kv_splits: int = 0,
 ):
-    """Paged Multi-head Latent Attention (RFC #360). Returns a lazy
-    ``mx.array`` whose evaluation triggers the kernel dispatch.
+    """Paged MLA decode attention (RFC #360).
 
-    Q is expected to be already projected through ``embed_q`` (so
-    q_nope is in kv_lora_rank space) and ``q_pe`` is RoPE-applied. The
-    caller is responsible for ``unembed_out`` on the result to recover
-    v_head_dim.
-
-    The dispatch is wrapped in an MLX Primitive so it participates in
-    MLX's lazy graph — no ``mx.eval`` / ``mx.synchronize`` boundary
-    inside this entry. ``heads_per_tg`` (G) controls cross-head KV
-    amortization: each threadgroup processes G consecutive query
-    heads sharing the same latent KV; ``num_heads`` must be divisible
-    by G. Currently instantiated for G ∈ {1, 2}.
+    Returns a lazy ``mx.array`` from the head-tiled Metal kernel (direct write
+    for one split, analytical Split-KV + FP32 LSE reduce for multiple splits).
+    ``num_kv_splits=0`` uses the analytical planner; positive values force a
+    fixed split count.
     """
-    if q_nope.shape[2] != latent_cache.shape[2] - q_pe.shape[2]:
-        raise ValueError(
-            f"MLA shape mismatch: q_nope.shape[2]={q_nope.shape[2]} must equal "
-            f"latent_cache.shape[2] ({latent_cache.shape[2]}) - "
-            f"q_pe.shape[2] ({q_pe.shape[2]})"
-        )
-
-    block_size = latent_cache.shape[1]
-
-    ops = get_ops()
-    return ops.mla_paged_attention_primitive(
+    block_size = latent_cache.shape[1] if latent_cache.ndim == 3 else 0
+    return get_ops().mla_paged_attention_primitive(
         q_nope,
         q_pe,
         latent_cache,
         block_tables,
         context_lens,
-        cu_seqlens_q,
         block_size,
         scale,
-        heads_per_tg,
+        max_seq_len,
+        total_ctx_tokens=total_ctx_tokens,
+        head_major_out=head_major_out,
+        num_kv_splits=num_kv_splits,
     )
 
 

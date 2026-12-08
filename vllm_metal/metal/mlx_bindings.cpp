@@ -582,9 +582,11 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("q_nope"), nb::arg("q_pe"),
         nb::arg("latent_cache"),
         nb::arg("block_tables"), nb::arg("context_lens"),
-        nb::arg("cu_seqlens_q"),
         nb::arg("block_size"), nb::arg("scale"),
-        nb::arg("heads_per_tg") = 1,
-        "Return a lazy MLA attention array.");
+        nb::arg("max_seq_len"),
+        nb::arg("total_ctx_tokens") = 0,
+        nb::arg("head_major_out") = false,
+        nb::arg("num_kv_splits") = 0,
+        "Return a lazy head-tiled MLA paged decode attention array.");
 
 }

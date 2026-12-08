@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Direct unit tests for the MLA Metal kernel (RFC #360).
-
-Single-pass decode kernel. The kernel handles ``ctx_len`` of any size
-that fits the caller-provided block_tables row, with two-pass softmax
-and a cross-simdgroup merge.
-"""
+"""Direct unit tests for the paged MLA Metal decode kernel (RFC #360)."""
 
 from __future__ import annotations
 
@@ -14,44 +9,13 @@ import pytest
 
 from vllm_metal.metal import metal_mla_paged_attention
 
-# Production shapes — only kv_lora_rank=512, qk_rope_head_dim=64 are
-# instantiated in mla.metal.
 _KV_LORA_RANK = 512
 _QK_ROPE_HEAD_DIM = 64
 _LATENT_DIM = _KV_LORA_RANK + _QK_ROPE_HEAD_DIM
 
 
 def _tolerance(dtype: mx.Dtype) -> tuple[float, float]:
-    """Per-dtype (rtol, atol).
-
-    bf16 has 7 mantissa bits — 1 ULP near magnitude 1.0 is ~7.8e-3, so a
-    512-dim dot product accumulated through fp32 then cast back to bf16
-    routinely shows 1–2 ULP drift vs an einsum-ordered reference. fp16
-    has 10 mantissa bits and is much tighter.
-    """
-    if dtype == mx.bfloat16:
-        return 1e-2, 2e-2
-    return 1e-3, 1e-3
-
-
-def _absorbed_mla_dense_reference(
-    q_nope: mx.array,  # [num_q, num_heads, kv_lora_rank], fp32
-    q_pe: mx.array,  # [num_q, num_heads, qk_rope_head_dim], fp32
-    kv_norm: mx.array,  # [num_q, ctx_len, kv_lora_rank], fp32
-    k_pe: mx.array,  # [num_q, ctx_len, qk_rope_head_dim], fp32
-    scale: float,
-) -> mx.array:
-    """Pure-MLX absorbed-MLA single attention step.
-
-    All inputs are expected fp32. Returns fp32 output of shape
-    [num_q, num_heads, kv_lora_rank].
-    """
-    nope_scores = mx.einsum("qhd,qtd->qht", q_nope, kv_norm)
-    pe_scores = mx.einsum("qhd,qtd->qht", q_pe, k_pe)
-    scores = scale * (nope_scores + pe_scores)
-    weights = mx.softmax(scores, axis=-1)
-    out = mx.einsum("qht,qtd->qhd", weights, kv_norm)
-    return out
+    return (1e-2, 2e-2) if dtype == mx.bfloat16 else (1e-3, 1e-3)
 
 
 def _make_inputs(
@@ -62,40 +26,29 @@ def _make_inputs(
     block_size: int,
     dtype: mx.Dtype,
     seed: int = 0,
+    poison_tail: bool = False,
 ):
-    """Build a decode input set that fits ``ctx_len`` worth of valid
-    context per sequence. Each sequence is allocated
-    ``ceil(ctx_len / block_size)`` blocks; out-of-context slots in the
-    last block hold garbage that the kernel must ignore via the ctx_len
-    bound. Block tables are contiguous per-seq for simplicity."""
     mx.random.seed(seed)
+    n_blocks = max(1, (ctx_len + block_size - 1) // block_size)
+    num_blocks = n_blocks * num_seqs
 
-    n_blocks_per_seq = max(1, (ctx_len + block_size - 1) // block_size)
-    num_blocks = n_blocks_per_seq * num_seqs
+    q_nope = mx.random.normal((num_seqs, num_heads, _KV_LORA_RANK)).astype(dtype)
+    q_pe = mx.random.normal((num_seqs, num_heads, _QK_ROPE_HEAD_DIM)).astype(dtype)
+    latent_cache = mx.random.normal((num_blocks, block_size, _LATENT_DIM)).astype(dtype)
+    block_tables_np = np.arange(num_blocks, dtype=np.int32).reshape(num_seqs, n_blocks)
 
-    q_nope = mx.random.normal(shape=(num_seqs, num_heads, _KV_LORA_RANK)).astype(dtype)
-    q_pe = mx.random.normal(shape=(num_seqs, num_heads, _QK_ROPE_HEAD_DIM)).astype(
-        dtype
-    )
-    latent_cache = mx.random.normal(shape=(num_blocks, block_size, _LATENT_DIM)).astype(
-        dtype
-    )
-
-    block_tables_np = np.arange(num_blocks, dtype=np.int32).reshape(
-        num_seqs, n_blocks_per_seq
-    )
-    block_tables = mx.array(block_tables_np)
-
-    context_lens = mx.array([ctx_len] * num_seqs, dtype=mx.uint32)
-    cu_seqlens_q = mx.array(list(range(num_seqs + 1)), dtype=mx.int32)
+    if poison_tail and ctx_len % block_size != 0:
+        ca_np = np.array(latent_cache.astype(mx.float32))
+        for i in range(num_seqs):
+            ca_np[int(block_tables_np[i, -1]), ctx_len % block_size :, :] = np.nan
+        latent_cache = mx.array(ca_np).astype(dtype)
 
     return (
         q_nope,
         q_pe,
         latent_cache,
-        block_tables,
-        context_lens,
-        cu_seqlens_q,
+        mx.array(block_tables_np),
+        mx.array([ctx_len] * num_seqs, dtype=mx.uint32),
         block_tables_np,
     )
 
@@ -104,697 +57,356 @@ def _expected_output(
     q_nope: mx.array,
     q_pe: mx.array,
     latent_cache: mx.array,
-    block_tables_np: np.ndarray,
+    block_tables: np.ndarray | list[list[int]],
     ctx_lens: list[int],
     scale: float,
 ) -> mx.array:
-    """Run the dense reference per-request, gathering the valid-context
-    window across however many blocks the request occupies. Casts to
-    fp32 for the reference math then back to the original dtype."""
-    num_seqs = q_nope.shape[0]
+    """Dense FP32 absorbed-MLA reference across paged (possibly strided) blocks."""
+    num_seqs, num_heads, _ = q_nope.shape
     block_size = latent_cache.shape[1]
-    in_dtype = q_nope.dtype
-
     outs = []
-    for i in range(num_seqs):
-        ctx_len = ctx_lens[i]
+    for i, ctx_len in enumerate(ctx_lens):
+        if ctx_len <= 0:
+            outs.append(mx.zeros((1, num_heads, _KV_LORA_RANK), dtype=mx.float32))
+            continue
         n_blocks = (ctx_len + block_size - 1) // block_size
-        # Concatenate all valid blocks then slice down to ctx_len.
         gathered = mx.concatenate(
-            [latent_cache[int(block_tables_np[i, b]), :, :] for b in range(n_blocks)],
-            axis=0,
-        )[:ctx_len, :].astype(mx.float32)
-        kv_norm = gathered[:, :_KV_LORA_RANK].reshape(1, ctx_len, _KV_LORA_RANK)
-        k_pe = gathered[:, _KV_LORA_RANK:].reshape(1, ctx_len, _QK_ROPE_HEAD_DIM)
-        out_i = _absorbed_mla_dense_reference(
-            q_nope[i : i + 1, :, :].astype(mx.float32),
-            q_pe[i : i + 1, :, :].astype(mx.float32),
-            kv_norm,
-            k_pe,
-            scale,
+            [latent_cache[int(block_tables[i][b])] for b in range(n_blocks)], axis=0
+        )[:ctx_len].astype(mx.float32)
+        kv_norm = gathered[:, :_KV_LORA_RANK][None]
+        k_pe = gathered[:, _KV_LORA_RANK:][None]
+        scores = scale * (
+            mx.einsum("qhd,qtd->qht", q_nope[i : i + 1].astype(mx.float32), kv_norm)
+            + mx.einsum("qhd,qtd->qht", q_pe[i : i + 1].astype(mx.float32), k_pe)
         )
-        outs.append(out_i)
-    return mx.concatenate(outs, axis=0).astype(in_dtype)
+        outs.append(mx.einsum("qht,qtd->qhd", mx.softmax(scores, axis=-1), kv_norm))
+    return mx.concatenate(outs, axis=0)
+
+
+def _assert_close(out: mx.array, expected: mx.array, dtype: mx.Dtype) -> None:
+    got = out.astype(mx.float32)
+    mx.eval(got, expected)
+    assert mx.isfinite(got).all().item()
+    rtol, atol = _tolerance(dtype)
+    assert mx.allclose(got, expected, rtol=rtol, atol=atol).item(), (
+        f"dtype={dtype} max_abs_diff={mx.max(mx.abs(got - expected)).item():.5f}"
+    )
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 @pytest.mark.parametrize("block_size", [16, 32])
-def test_decode_single_block(dtype: mx.Dtype, block_size: int) -> None:
-    """ctx_len strictly less than block_size — exercises the masked-tail
-    code path: out-of-context slots in the BLOCK_SIZE-wide score buffer
-    must not contribute to the softmax."""
-    ctx_len = max(1, block_size // 2)  # 8 or 16
-    (
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables,
-        context_lens,
-        cu_seqlens_q,
-        block_tables_np,
-    ) = _make_inputs(
+@pytest.mark.parametrize("ctx_kind", ["single", "full", "partial_tail", "multi_block"])
+def test_paged_decode_matches_reference(
+    dtype: mx.Dtype, block_size: int, ctx_kind: str
+) -> None:
+    """Single-token, full-block, partial-tail (NaN-poisoned slack), and multi-block."""
+    ctx_len = {
+        "single": 1,
+        "full": block_size,
+        "partial_tail": block_size + 1,
+        "multi_block": block_size * 8,
+    }[ctx_kind]
+    q_nope, q_pe, cache, bt, cl, bt_np = _make_inputs(
         num_seqs=2,
         num_heads=4,
         ctx_len=ctx_len,
         block_size=block_size,
         dtype=dtype,
+        poison_tail=True,
     )
-
     out = metal_mla_paged_attention(
-        q_nope=q_nope,
-        q_pe=q_pe,
-        latent_cache=latent_cache,
-        block_tables=block_tables,
-        context_lens=context_lens,
-        cu_seqlens_q=cu_seqlens_q,
-        scale=0.125,
+        q_nope, q_pe, cache, bt, cl, scale=0.125, max_seq_len=ctx_len
     )
-
-    expected = _expected_output(
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables_np,
-        ctx_lens=[ctx_len, ctx_len],
-        scale=0.125,
-    )
-
-    rtol, atol = _tolerance(dtype)
-    diff = mx.abs(out.astype(mx.float32) - expected.astype(mx.float32))
-    max_abs = mx.max(diff).item()
-    assert mx.allclose(
-        out.astype(mx.float32), expected.astype(mx.float32), rtol=rtol, atol=atol
-    ).item(), (
-        f"single-block mismatch (dtype={dtype}, block_size={block_size}, "
-        f"ctx_len={ctx_len}): max_abs_diff={max_abs:.5f}"
-    )
+    expected = _expected_output(q_nope, q_pe, cache, bt_np, [ctx_len, ctx_len], 0.125)
+    _assert_close(out, expected, dtype)
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-@pytest.mark.parametrize("block_size", [16, 32])
-def test_decode_full_block(dtype: mx.Dtype, block_size: int) -> None:
-    """ctx_len == block_size — every slot in the block is valid context.
-    Catches off-by-one errors in the ctx_len boundary check."""
-    ctx_len = block_size
-    (
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables,
-        context_lens,
-        cu_seqlens_q,
-        block_tables_np,
-    ) = _make_inputs(
-        num_seqs=3,
-        num_heads=4,
-        ctx_len=ctx_len,
-        block_size=block_size,
-        dtype=dtype,
+@pytest.mark.parametrize("num_heads", [17, 20, 64])
+def test_head_tiling_matches_reference(dtype: mx.Dtype, num_heads: int) -> None:
+    """Head tiling serves odd (17), non-power-of-two (20), and multi-tile (64) H."""
+    ctx_len = 128
+    q_nope, q_pe, cache, bt, cl, bt_np = _make_inputs(
+        num_seqs=2, num_heads=num_heads, ctx_len=ctx_len, block_size=16, dtype=dtype
     )
+    expected = _expected_output(q_nope, q_pe, cache, bt_np, [ctx_len, ctx_len], 0.125)
+    for splits in (1, 4):
+        out = metal_mla_paged_attention(
+            q_nope,
+            q_pe,
+            cache,
+            bt,
+            cl,
+            scale=0.125,
+            max_seq_len=ctx_len,
+            total_ctx_tokens=2 * ctx_len,
+            num_kv_splits=splits,
+        )
+        _assert_close(out, expected, dtype)
 
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_split_kv_long_context_and_parity(dtype: mx.Dtype) -> None:
+    """Long context (4096) and forced multi-split vs single-split parity."""
+    q_nope, q_pe, cache, bt, cl, bt_np = _make_inputs(
+        num_seqs=1, num_heads=2, ctx_len=4096, block_size=32, dtype=dtype, seed=3
+    )
     out = metal_mla_paged_attention(
-        q_nope=q_nope,
-        q_pe=q_pe,
-        latent_cache=latent_cache,
-        block_tables=block_tables,
-        context_lens=context_lens,
-        cu_seqlens_q=cu_seqlens_q,
-        scale=0.125,
+        q_nope, q_pe, cache, bt, cl, scale=0.125, max_seq_len=4096
+    )
+    _assert_close(
+        out, _expected_output(q_nope, q_pe, cache, bt_np, [4096], 0.125), dtype
     )
 
-    expected = _expected_output(
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables_np,
-        ctx_lens=[ctx_len] * 3,
-        scale=0.125,
-    )
-
-    rtol, atol = _tolerance(dtype)
-    diff = mx.abs(out.astype(mx.float32) - expected.astype(mx.float32))
-    max_abs = mx.max(diff).item()
-    assert mx.allclose(
-        out.astype(mx.float32), expected.astype(mx.float32), rtol=rtol, atol=atol
-    ).item(), (
-        f"full-block mismatch (dtype={dtype}, block_size={block_size}): "
-        f"max_abs_diff={max_abs:.5f}"
-    )
-
-
-def test_decode_single_token_context(dtype: mx.Dtype = mx.float16) -> None:
-    """ctx_len = 1 — degenerate case. softmax of a single score is
-    always 1.0, output should equal kv_norm[0, :]. Catches obviously-wrong
-    softmax / accumulation bugs."""
-    block_size = 16
-    (
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables,
-        context_lens,
-        cu_seqlens_q,
-        block_tables_np,
-    ) = _make_inputs(
+    # Unaligned context with NaN-poisoned tail: S=1, auto S, and forced S=4 agree.
+    q_nope, q_pe, cache, bt, cl, bt_np = _make_inputs(
         num_seqs=1,
-        num_heads=2,
-        ctx_len=1,
-        block_size=block_size,
+        num_heads=20,
+        ctx_len=257,
+        block_size=16,
         dtype=dtype,
+        seed=7,
+        poison_tail=True,
     )
-
-    out = metal_mla_paged_attention(
-        q_nope=q_nope,
-        q_pe=q_pe,
-        latent_cache=latent_cache,
-        block_tables=block_tables,
-        context_lens=context_lens,
-        cu_seqlens_q=cu_seqlens_q,
-        scale=0.125,
-    )
-
-    # Expected: out[0, h, :] = kv_norm[block_idx, 0, :KV_LORA_RANK] for all h
-    expected_row = latent_cache[
-        int(block_tables_np[0, 0]), 0, :_KV_LORA_RANK
-    ]  # [KV_LORA_RANK]
-    expected = mx.broadcast_to(
-        expected_row.reshape(1, 1, _KV_LORA_RANK), out.shape
-    ).astype(dtype)
-
-    rtol, atol = _tolerance(dtype)
-    assert mx.allclose(
-        out.astype(mx.float32), expected.astype(mx.float32), rtol=rtol, atol=atol
-    ).item()
+    expected = _expected_output(q_nope, q_pe, cache, bt_np, [257], 0.125)
+    for splits in (1, 0, 4):
+        out = metal_mla_paged_attention(
+            q_nope,
+            q_pe,
+            cache,
+            bt,
+            cl,
+            scale=0.125,
+            max_seq_len=257,
+            total_ctx_tokens=257,
+            num_kv_splits=splits,
+        )
+        _assert_close(out, expected, dtype)
 
 
-@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-@pytest.mark.parametrize("block_size", [16, 32])
-def test_decode_two_blocks_with_partial_tail(dtype: mx.Dtype, block_size: int) -> None:
-    """ctx_len = block_size + 1 — minimal multi-block case. Exercises the
-    block-table walk (vs. step 7's hardcoded block 0), the partial last
-    block, and the cross-warp merge with one warp doing real work and
-    seven idle (their state must be the identity element)."""
-    ctx_len = block_size + 1
-    (
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables,
-        context_lens,
-        cu_seqlens_q,
-        block_tables_np,
-    ) = _make_inputs(
-        num_seqs=2,
-        num_heads=4,
-        ctx_len=ctx_len,
-        block_size=block_size,
-        dtype=dtype,
-    )
-
-    out = metal_mla_paged_attention(
-        q_nope=q_nope,
-        q_pe=q_pe,
-        latent_cache=latent_cache,
-        block_tables=block_tables,
-        context_lens=context_lens,
-        cu_seqlens_q=cu_seqlens_q,
-        scale=0.125,
-    )
-
-    expected = _expected_output(
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables_np,
-        ctx_lens=[ctx_len, ctx_len],
-        scale=0.125,
-    )
-    rtol, atol = _tolerance(dtype)
-    diff = mx.abs(out.astype(mx.float32) - expected.astype(mx.float32))
-    max_abs = mx.max(diff).item()
-    assert mx.allclose(
-        out.astype(mx.float32), expected.astype(mx.float32), rtol=rtol, atol=atol
-    ).item(), (
-        f"two-block mismatch (dtype={dtype}, block_size={block_size}, "
-        f"ctx_len={ctx_len}): max_abs_diff={max_abs:.5f}"
-    )
-
-
-@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-@pytest.mark.parametrize("block_size", [16, 32])
-def test_decode_one_block_per_warp(dtype: mx.Dtype, block_size: int) -> None:
-    """ctx_len = block_size * NUM_WARPS — every warp processes exactly one
-    block, all NUM_WARPS=8 warp states participate in the merge."""
-    num_warps = 8
-    ctx_len = block_size * num_warps
-    (
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables,
-        context_lens,
-        cu_seqlens_q,
-        block_tables_np,
-    ) = _make_inputs(
-        num_seqs=1,
-        num_heads=4,
-        ctx_len=ctx_len,
-        block_size=block_size,
-        dtype=dtype,
-    )
-
-    out = metal_mla_paged_attention(
-        q_nope=q_nope,
-        q_pe=q_pe,
-        latent_cache=latent_cache,
-        block_tables=block_tables,
-        context_lens=context_lens,
-        cu_seqlens_q=cu_seqlens_q,
-        scale=0.125,
-    )
-
-    expected = _expected_output(
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables_np,
-        ctx_lens=[ctx_len],
-        scale=0.125,
-    )
-    rtol, atol = _tolerance(dtype)
-    assert mx.allclose(
-        out.astype(mx.float32), expected.astype(mx.float32), rtol=rtol, atol=atol
-    ).item()
-
-
-@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-def test_decode_many_blocks_per_warp(dtype: mx.Dtype) -> None:
-    """ctx_len = 4096 — each warp does ctx_len / (block_size * NUM_WARPS)
-    iterations, tests the warp-strided loop's iteration count and the
-    online softmax accumulator stability over many blocks."""
-    block_size = 32
-    ctx_len = 4096
-    (
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables,
-        context_lens,
-        cu_seqlens_q,
-        block_tables_np,
-    ) = _make_inputs(
-        num_seqs=1,
-        num_heads=2,
-        ctx_len=ctx_len,
-        block_size=block_size,
-        dtype=dtype,
-    )
-
-    out = metal_mla_paged_attention(
-        q_nope=q_nope,
-        q_pe=q_pe,
-        latent_cache=latent_cache,
-        block_tables=block_tables,
-        context_lens=context_lens,
-        cu_seqlens_q=cu_seqlens_q,
-        scale=0.125,
-    )
-
-    expected = _expected_output(
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables_np,
-        ctx_lens=[ctx_len],
-        scale=0.125,
-    )
-    rtol, atol = _tolerance(dtype)
-    diff = mx.abs(out.astype(mx.float32) - expected.astype(mx.float32))
-    max_abs = mx.max(diff).item()
-    assert mx.allclose(
-        out.astype(mx.float32), expected.astype(mx.float32), rtol=rtol, atol=atol
-    ).item(), (
-        f"long-context mismatch (dtype={dtype}, ctx_len={ctx_len}): "
-        f"max_abs_diff={max_abs:.5f}"
-    )
-
-
-def test_decode_mixed_ctx_batch() -> None:
-    """Batch with three sequences at different ctx_lens — exercises the
-    per-seq context_lens read and ensures the kernel doesn't accidentally
-    use one sequence's ctx_len for another (which would happen if the
-    block-iteration bound was hoisted out of the threadgroup-local lookup)."""
-    block_size = 32
-    ctx_lens = [1, 200, 1024]  # single-block, multi-block, many-warp
+@pytest.mark.parametrize(
+    ("ctx_dtype", "zero_val"),
+    [(mx.uint32, 0), (mx.int32, -1)],
+    ids=["uint32-zero", "int32-negative"],
+)
+def test_ragged_mixed_ctx_batch(ctx_dtype: mx.Dtype, zero_val: int) -> None:
+    """Ragged [0/-1, 1, 200, 1024] exercises zero/neg clamp, bounds, and inactive splits."""
+    block_size, dtype = 32, mx.float16
+    ctx_lens = [zero_val, 1, 200, 1024]
     max_ctx = max(ctx_lens)
-    n_blocks_per_seq = (max_ctx + block_size - 1) // block_size
-    num_seqs = len(ctx_lens)
-    num_heads = 4
-    dtype = mx.float16
+    n_blocks = (max_ctx + block_size - 1) // block_size
+    num_seqs, num_heads = len(ctx_lens), 4
 
     mx.random.seed(13)
-    num_blocks = n_blocks_per_seq * num_seqs
-    q_nope = mx.random.normal(shape=(num_seqs, num_heads, _KV_LORA_RANK)).astype(dtype)
-    q_pe = mx.random.normal(shape=(num_seqs, num_heads, _QK_ROPE_HEAD_DIM)).astype(
-        dtype
+    num_blocks = n_blocks * num_seqs
+    q_nope = mx.random.normal((num_seqs, num_heads, _KV_LORA_RANK)).astype(dtype)
+    q_pe = mx.random.normal((num_seqs, num_heads, _QK_ROPE_HEAD_DIM)).astype(dtype)
+    cache = mx.random.normal((num_blocks, block_size, _LATENT_DIM)).astype(dtype)
+    bt_np = np.arange(num_blocks - 1, -1, -1, dtype=np.int32).reshape(
+        num_seqs, n_blocks
     )
-    latent_cache = mx.random.normal(shape=(num_blocks, block_size, _LATENT_DIM)).astype(
-        dtype
-    )
-    block_tables_np = np.arange(num_blocks, dtype=np.int32).reshape(
-        num_seqs, n_blocks_per_seq
-    )
-    block_tables = mx.array(block_tables_np)
-    context_lens = mx.array(ctx_lens, dtype=mx.uint32)
-    cu_seqlens_q = mx.array(list(range(num_seqs + 1)), dtype=mx.int32)
-
-    out = metal_mla_paged_attention(
-        q_nope=q_nope,
-        q_pe=q_pe,
-        latent_cache=latent_cache,
-        block_tables=block_tables,
-        context_lens=context_lens,
-        cu_seqlens_q=cu_seqlens_q,
-        scale=0.125,
-    )
-
-    expected = _expected_output(
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables_np,
-        ctx_lens=ctx_lens,
-        scale=0.125,
-    )
-    rtol, atol = _tolerance(dtype)
-    assert mx.allclose(
-        out.astype(mx.float32), expected.astype(mx.float32), rtol=rtol, atol=atol
-    ).item()
-
-
-def test_unsupported_kv_lora_rank_raises() -> None:
-    """Phase 1 only instantiates kv_lora_rank=512. Anything else must
-    raise at dispatch time, not silently dispatch a wrong kernel."""
-    q_nope = mx.zeros((1, 2, 16), dtype=mx.float16)
-    q_pe = mx.zeros((1, 2, 4), dtype=mx.float16)
-    latent_cache = mx.zeros((1, 16, 20), dtype=mx.float16)
-    block_tables = mx.zeros((1, 1), dtype=mx.int32)
-    context_lens = mx.array([1], dtype=mx.uint32)
-    cu_seqlens_q = mx.array([0, 1], dtype=mx.int32)
-
-    with pytest.raises(RuntimeError, match="no instantiation for kv_lora_rank=16"):
+    bt = mx.array(bt_np)
+    cl = mx.array(ctx_lens, dtype=ctx_dtype)
+    expected = _expected_output(q_nope, q_pe, cache, bt_np, ctx_lens, 0.125)
+    for splits in (1, 0, 4):
         out = metal_mla_paged_attention(
-            q_nope=q_nope,
-            q_pe=q_pe,
-            latent_cache=latent_cache,
-            block_tables=block_tables,
-            context_lens=context_lens,
-            cu_seqlens_q=cu_seqlens_q,
+            q_nope,
+            q_pe,
+            cache,
+            bt,
+            cl,
             scale=0.125,
+            max_seq_len=max_ctx,
+            total_ctx_tokens=sum(max(c, 0) for c in ctx_lens),
+            num_kv_splits=splits,
         )
-        mx.eval(out)
+        _assert_close(out, expected, dtype)
+        np.testing.assert_array_equal(np.array(out[0].astype(mx.float32)), 0.0)
 
 
-# ---------------------------------------------------------------------------
-# Cross-head amortization (HEADS_PER_TG > 1)
-# ---------------------------------------------------------------------------
-# G=2 packs 2 query heads into one threadgroup so each K/V load is reused
-# across 2 dot products (2× KV bandwidth amortization). num_heads must be
-# divisible by G; num_threads is 512 instead of 1024 so the per-thread
-# register footprint stays comparable.
+def test_zero_copy_strided_q_and_head_major_out() -> None:
+    """Strided Q views + head_major_out=True match contiguous Q bitwise (S=1 & S=4)."""
+    _, _, cache, bt, cl, _ = _make_inputs(
+        num_seqs=3, num_heads=17, ctx_len=300, block_size=16, dtype=mx.bfloat16, seed=5
+    )
+    qn_view = (
+        mx.random.normal((1, 17, 3, _KV_LORA_RANK))
+        .astype(mx.bfloat16)
+        .squeeze(0)
+        .transpose(1, 0, 2)
+    )
+    qp_view = (
+        mx.random.normal((1, 17, 3, _QK_ROPE_HEAD_DIM))
+        .astype(mx.bfloat16)
+        .squeeze(0)
+        .transpose(1, 0, 2)
+    )
+    for splits in (1, 4):
+        kw = {
+            "latent_cache": cache,
+            "block_tables": bt,
+            "context_lens": cl,
+            "scale": 0.06,
+            "max_seq_len": 300,
+            "total_ctx_tokens": 900,
+            "num_kv_splits": splits,
+        }
+        ref = metal_mla_paged_attention(
+            mx.contiguous(qn_view), mx.contiguous(qp_view), **kw
+        )
+        got = metal_mla_paged_attention(qn_view, qp_view, head_major_out=True, **kw)
+        mx.eval(ref, got)
+        assert got.shape == (17, 3, _KV_LORA_RANK)
+        np.testing.assert_array_equal(
+            np.array(got.transpose(1, 0, 2).view(mx.uint16)),
+            np.array(ref.view(mx.uint16)),
+        )
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-@pytest.mark.parametrize("block_size", [16, 32])
-@pytest.mark.parametrize("num_heads", [2, 8, 128])
-def test_g2_matches_dense(dtype: mx.Dtype, block_size: int, num_heads: int) -> None:
-    """G=2 single-pass kernel must match the dense reference within fp16
-    tolerance — same math as G=1, just two heads sharing each K/V load."""
-    ctx_len = 384  # spans multiple blocks at both bs=16 and bs=32
-    (
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables,
-        context_lens,
-        cu_seqlens_q,
-        block_tables_np,
-    ) = _make_inputs(
-        num_seqs=2,
-        num_heads=num_heads,
-        ctx_len=ctx_len,
-        block_size=block_size,
-        dtype=dtype,
+def test_strided_padded_cache_matches_reference(dtype: mx.Dtype) -> None:
+    """Misaligned strided cache pages with NaN slack match FP32 reference."""
+    bs, nb = 16, 4
+    s_tok = _LATENT_DIM + 3  # odd stride exercises scalar misaligned load path
+    s_page = (bs + 1) * s_tok
+    rng = np.random.default_rng(31)
+    raw_np = np.full((1 + nb * s_page + 5,), np.nan, dtype=np.float32)
+    for b_i in range(nb):
+        for t_i in range(bs):
+            base = 1 + b_i * s_page + t_i * s_tok
+            raw_np[base : base + _LATENT_DIM] = rng.normal(0, 0.25, _LATENT_DIM)
+    cache = mx.as_strided(
+        mx.array(raw_np).astype(dtype)[1:],
+        shape=(nb, bs, _LATENT_DIM),
+        strides=(s_page, s_tok, 1),
     )
-
-    out = metal_mla_paged_attention(
-        q_nope=q_nope,
-        q_pe=q_pe,
-        latent_cache=latent_cache,
-        block_tables=block_tables,
-        context_lens=context_lens,
-        cu_seqlens_q=cu_seqlens_q,
-        scale=0.125,
-        heads_per_tg=2,
-    )
-
-    expected = _expected_output(
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables_np,
-        ctx_lens=[ctx_len, ctx_len],
-        scale=0.125,
-    )
-
-    rtol, atol = _tolerance(dtype)
-    diff = mx.abs(out.astype(mx.float32) - expected.astype(mx.float32))
-    max_abs = mx.max(diff).item()
-    assert mx.allclose(
-        out.astype(mx.float32), expected.astype(mx.float32), rtol=rtol, atol=atol
-    ).item(), (
-        f"G=2 mismatch (dtype={dtype}, bs={block_size}, H={num_heads}): "
-        f"max_abs_diff={max_abs:.5f}"
-    )
-
-
-def test_g2_matches_g1() -> None:
-    """G=2 and G=1 must produce identical outputs (up to fp32 rounding) on
-    the same workload — different parallelism, same math."""
-    ctx_len = 1024
-    (
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables,
-        context_lens,
-        cu_seqlens_q,
-        _,
-    ) = _make_inputs(
-        num_seqs=2,
-        num_heads=128,
-        ctx_len=ctx_len,
-        block_size=16,
-        dtype=mx.float16,
-    )
-
-    out_g2 = metal_mla_paged_attention(
-        q_nope=q_nope,
-        q_pe=q_pe,
-        latent_cache=latent_cache,
-        block_tables=block_tables,
-        context_lens=context_lens,
-        cu_seqlens_q=cu_seqlens_q,
-        scale=0.125,
-        heads_per_tg=2,
-    )
-    out_g1 = metal_mla_paged_attention(
-        q_nope=q_nope,
-        q_pe=q_pe,
-        latent_cache=latent_cache,
-        block_tables=block_tables,
-        context_lens=context_lens,
-        cu_seqlens_q=cu_seqlens_q,
-        scale=0.125,
-        heads_per_tg=1,
-    )
-
-    diff = mx.abs(out_g2.astype(mx.float32) - out_g1.astype(mx.float32))
-    max_abs = mx.max(diff).item()
-    # Same dtype, same data, same math — only parallelism differs. Reduction
-    # order can differ (different number of simdgroups merging), so allow
-    # a small tolerance from accumulation reordering.
-    assert max_abs < 1e-2, f"G=2 vs G=1 divergence: max_abs_diff={max_abs:.5f}"
-
-
-def test_g_invalid_raises() -> None:
-    """num_heads not divisible by G should raise at the dispatch boundary,
-    not silently produce garbage."""
-    q_nope = mx.zeros((1, 5, _KV_LORA_RANK), dtype=mx.float16)
-    q_pe = mx.zeros((1, 5, _QK_ROPE_HEAD_DIM), dtype=mx.float16)
-    latent_cache = mx.zeros((1, 16, _LATENT_DIM), dtype=mx.float16)
-    block_tables = mx.zeros((1, 1), dtype=mx.int32)
-    context_lens = mx.array([1], dtype=mx.uint32)
-    cu_seqlens_q = mx.array([0, 1], dtype=mx.int32)
-
-    with pytest.raises(RuntimeError, match="divisible by heads_per_tg"):
+    q_nope = mx.array(rng.normal(0, 0.25, (2, 20, _KV_LORA_RANK))).astype(dtype)
+    q_pe = mx.array(rng.normal(0, 0.25, (2, 20, _QK_ROPE_HEAD_DIM))).astype(dtype)
+    bt_list, ctxs = [[3, 1, 0], [2, 0, 0]], [35, 16]
+    expected = _expected_output(q_nope, q_pe, cache, bt_list, ctxs, 0.06)
+    for splits in (1, 4):
         out = metal_mla_paged_attention(
-            q_nope=q_nope,
-            q_pe=q_pe,
-            latent_cache=latent_cache,
-            block_tables=block_tables,
-            context_lens=context_lens,
-            cu_seqlens_q=cu_seqlens_q,
+            q_nope,
+            q_pe,
+            cache,
+            mx.array(bt_list, dtype=mx.int32),
+            mx.array(ctxs, dtype=mx.uint32),
+            scale=0.06,
+            max_seq_len=max(ctxs),
+            total_ctx_tokens=sum(ctxs),
+            num_kv_splits=splits,
+        )
+        _assert_close(out, expected, dtype)
+
+
+def test_empty_batch_and_zero_max_seq_len() -> None:
+    """Empty batches and max_seq_len == 0 return exact zero outputs safely."""
+    cache = mx.zeros((0, 16, _LATENT_DIM), dtype=mx.float16)
+    for num_seqs, head_major in [(0, False), (0, True), (2, False), (2, True)]:
+        out = metal_mla_paged_attention(
+            mx.ones((num_seqs, 4, _KV_LORA_RANK), dtype=mx.float16),
+            mx.ones((num_seqs, 4, _QK_ROPE_HEAD_DIM), dtype=mx.float16),
+            cache,
+            mx.zeros((num_seqs, 0), dtype=mx.int32),
+            mx.zeros((num_seqs,), dtype=mx.uint32),
             scale=0.125,
-            heads_per_tg=2,  # 5 % 2 != 0
+            max_seq_len=0,
+            head_major_out=head_major,
         )
         mx.eval(out)
-
-
-def test_g_unsupported_raises() -> None:
-    """heads_per_tg outside {1, 2} should raise — only G=1 and G=2 are
-    currently instantiated. Catches accidental routing to a non-existent
-    PSO (e.g. a future picker change that emits G=4 without restoring
-    the instantiations)."""
-    q_nope = mx.zeros((1, 4, _KV_LORA_RANK), dtype=mx.float16)
-    q_pe = mx.zeros((1, 4, _QK_ROPE_HEAD_DIM), dtype=mx.float16)
-    latent_cache = mx.zeros((1, 16, _LATENT_DIM), dtype=mx.float16)
-    block_tables = mx.zeros((1, 1), dtype=mx.int32)
-    context_lens = mx.array([1], dtype=mx.uint32)
-    cu_seqlens_q = mx.array([0, 1], dtype=mx.int32)
-
-    with pytest.raises(RuntimeError, match="heads_per_tg=4"):
-        out = metal_mla_paged_attention(
-            q_nope=q_nope,
-            q_pe=q_pe,
-            latent_cache=latent_cache,
-            block_tables=block_tables,
-            context_lens=context_lens,
-            cu_seqlens_q=cu_seqlens_q,
-            scale=0.125,
-            heads_per_tg=4,
+        expected_shape = (
+            (4, num_seqs, _KV_LORA_RANK) if head_major else (num_seqs, 4, _KV_LORA_RANK)
         )
-        mx.eval(out)
-
-
-# ---------------------------------------------------------------------------
-# Mixed-dtype rejection: every MLA dispatcher picks one Metal specialization
-# from q_nope.dtype() but the kernel template binds the same `T` to all
-# fp16/bf16 buffers (q_nope, q_pe, latent_cache, out, tmp_out). If they
-# disagree the shader silently reinterprets bytes — e.g. a bf16 cache read
-# as fp16 — and produces corrupt attention. Validate that we reject up
-# front instead.
-# ---------------------------------------------------------------------------
-
-
-def _mixed_dtype_inputs(dtype_q: mx.Dtype, dtype_kv: mx.Dtype):
-    """Build a minimal valid input set with mismatched query / cache dtypes.
-    Production shapes (kv_lora_rank=512) so the dispatcher gets past the
-    shape check and reaches dtype validation."""
-    block_size = 16
-    num_seqs = 1
-    num_heads = 4
-    q_nope = mx.zeros((num_seqs, num_heads, _KV_LORA_RANK), dtype=dtype_q)
-    q_pe = mx.zeros((num_seqs, num_heads, _QK_ROPE_HEAD_DIM), dtype=dtype_q)
-    latent_cache = mx.zeros((1, block_size, _LATENT_DIM), dtype=dtype_kv)
-    block_tables = mx.zeros((num_seqs, 1), dtype=mx.int32)
-    context_lens = mx.array([1], dtype=mx.uint32)
-    cu_seqlens_q = mx.array([0, 1], dtype=mx.int32)
-    return q_nope, q_pe, latent_cache, block_tables, context_lens, cu_seqlens_q
-
-
-def test_mla_rejects_mixed_dtypes_single_pass() -> None:
-    """fp16 queries vs bf16 latent cache must raise, not silently corrupt."""
-    q_nope, q_pe, latent_cache, btab, ctx_lens, cu_q = _mixed_dtype_inputs(
-        dtype_q=mx.float16, dtype_kv=mx.bfloat16
-    )
-    with pytest.raises(RuntimeError, match="must share the same dtype"):
-        out = metal_mla_paged_attention(
-            q_nope=q_nope,
-            q_pe=q_pe,
-            latent_cache=latent_cache,
-            block_tables=btab,
-            context_lens=ctx_lens,
-            cu_seqlens_q=cu_q,
-            scale=0.125,
-        )
-        mx.eval(out)
-
-
-def test_mla_non_contiguous_queries_match_contiguous() -> None:
-    """Head-major views from transpose().reshape() must match contiguous token-major Q."""
-    _, _, latent_cache, block_tables, context_lens, cu_seqlens_q, _ = _make_inputs(
-        num_seqs=4, num_heads=4, ctx_len=12, block_size=16, dtype=mx.float16
-    )
-    q_nope_view = (
-        mx.random.normal((1, 4, 4, _KV_LORA_RANK))
-        .astype(mx.float16)
-        .transpose(0, 2, 1, 3)
-        .reshape(4, 4, _KV_LORA_RANK)
-    )
-    q_pe_view = (
-        mx.random.normal((1, 4, 4, _QK_ROPE_HEAD_DIM))
-        .astype(mx.float16)
-        .transpose(0, 2, 1, 3)
-        .reshape(4, 4, _QK_ROPE_HEAD_DIM)
-    )
-    mx.eval(q_nope_view, q_pe_view)
-    common = {
-        "latent_cache": latent_cache,
-        "block_tables": block_tables,
-        "context_lens": context_lens,
-        "cu_seqlens_q": cu_seqlens_q,
-        "scale": 0.125,
-    }
-    expected = metal_mla_paged_attention(
-        q_nope=mx.contiguous(q_nope_view), q_pe=mx.contiguous(q_pe_view), **common
-    )
-    actual = metal_mla_paged_attention(q_nope=q_nope_view, q_pe=q_pe_view, **common)
-    mx.eval(expected, actual)
-    np.testing.assert_array_equal(np.array(actual), np.array(expected))
+        assert out.shape == expected_shape
+        np.testing.assert_array_equal(np.array(out.astype(mx.float32)), 0.0)
 
 
 @pytest.mark.parametrize(
     ("mutate", "match"),
     [
+        (lambda kw: kw.update(q_nope=kw["q_nope"][None]), "unexpected tensor rank"),
         (
             lambda kw: kw.update(
-                latent_cache=mx.zeros((2, 16, _LATENT_DIM + 16), dtype=mx.float16)[
-                    :, :, :_LATENT_DIM
-                ]
+                q_nope=kw["q_nope"].astype(mx.float32),
+                q_pe=kw["q_pe"].astype(mx.float32),
+                latent_cache=kw["latent_cache"].astype(mx.float32),
             ),
-            "row-contiguous",
+            "must be fp16 or bf16",
+        ),
+        (
+            lambda kw: kw.update(latent_cache=kw["latent_cache"].astype(mx.bfloat16)),
+            "must share the same dtype",
         ),
         (
             lambda kw: kw.update(
-                block_tables=kw["block_tables"][:1],
-                context_lens=kw["context_lens"][:1],
-                cu_seqlens_q=mx.array([0, 2], dtype=mx.int32),
+                q_nope=mx.zeros((2, 4, 16), dtype=mx.float16),
+                q_pe=mx.zeros((2, 4, 4), dtype=mx.float16),
+                latent_cache=mx.zeros((2, 16, 20), dtype=mx.float16),
             ),
-            "total_q_tokens == num_seqs",
+            "no instantiation",
+        ),
+        (
+            lambda kw: kw.update(
+                q_nope=mx.zeros((4, 4, _KV_LORA_RANK), dtype=mx.float16),
+                q_pe=mx.zeros((4, 4, _QK_ROPE_HEAD_DIM), dtype=mx.float16),
+            ),
+            "q_len == 1",
         ),
         (
             lambda kw: kw.update(block_tables=kw["block_tables"].astype(mx.int64)),
             "metadata buffers",
         ),
+        (
+            lambda kw: kw.update(
+                q_nope=mx.zeros((2, _KV_LORA_RANK, 4), dtype=mx.float16).transpose(
+                    0, 2, 1
+                )
+            ),
+            "stride\\(-1\\) == 1",
+        ),
+        (
+            lambda kw: kw.update(
+                latent_cache=mx.as_strided(
+                    mx.zeros((2 * 16 * _LATENT_DIM,), dtype=mx.float16),
+                    shape=(2, 16, _LATENT_DIM),
+                    strides=(8 * _LATENT_DIM, _LATENT_DIM, 1),
+                )
+            ),
+            "overlaps adjacent blocks",
+        ),
+        (lambda kw: kw.update(max_seq_len=-1), "max_seq_len"),
+        (lambda kw: kw.update(max_seq_len=33), "exceeds block_tables capacity"),
+        (lambda kw: kw.update(num_kv_splits=-1), "num_kv_splits"),
+        (lambda kw: kw.update(num_kv_splits=20000), "128 MiB"),
     ],
-    ids=["non-contiguous-cache", "mismatched-q-tokens", "bad-metadata-dtype"],
+    ids=[
+        "bad-rank",
+        "unsupported-fp32",
+        "mixed-dtype",
+        "unsupported-spec",
+        "batch-size-mismatch",
+        "bad-metadata-dtype",
+        "bad-q-stride",
+        "overlapping-cache-pages",
+        "negative-max-seq-len",
+        "block-tables-too-narrow",
+        "negative-splits",
+        "over-cap-splits",
+    ],
 )
-def test_mla_rejects_invalid_inputs(mutate, match: str) -> None:
-    """Reject strided latent_cache, multi-token Q, and non-32-bit metadata buffers."""
-    q_nope, q_pe, latent_cache, block_tables, context_lens, cu_seqlens_q, _ = (
-        _make_inputs(
-            num_seqs=2, num_heads=4, ctx_len=4, block_size=16, dtype=mx.float16
-        )
+def test_rejects_invalid_inputs(mutate, match: str) -> None:
+    """Essential boundary validation: rank, dtype, spec, shape, stride, capacity."""
+    q_nope, q_pe, cache, bt, cl, _ = _make_inputs(
+        num_seqs=2, num_heads=4, ctx_len=4, block_size=16, dtype=mx.float16
     )
     kw = {
         "q_nope": q_nope,
         "q_pe": q_pe,
-        "latent_cache": latent_cache,
-        "block_tables": block_tables,
-        "context_lens": context_lens,
-        "cu_seqlens_q": cu_seqlens_q,
+        "latent_cache": cache,
+        "block_tables": bt,
+        "context_lens": cl,
         "scale": 0.125,
+        "max_seq_len": 4,
     }
     mutate(kw)
     with pytest.raises(RuntimeError, match=match):
