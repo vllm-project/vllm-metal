@@ -8,11 +8,10 @@ PARTITION_SIZE = 512
 # largest valid divisor first, minimising the block-table expansion ratio.
 KERNEL_BLOCK_SIZES = (32, 16, 8)
 
-# The general paged attention kernel is template-instantiated for these head
-# sizes only; the source builder emits this list into the Metal source.  Every
-# non-MLA MLX attention dispatch can fall back to it, so it bounds the head
-# sizes those layers can serve; the tiled, NAX and GQA-decode kernels are
-# optional fast paths over subsets of it.
+# Uncompressed paged attention (GQA decode and tiled prefill) is instantiated
+# for all eight head sizes below; the source builder emits this list into the
+# Metal source. GQA window decode covers the subset <= PA_WINDOW_MAX_HEAD_SIZE,
+# and M5 NAX prefill covers {64, 96, 128, 256, 512}.
 KERNEL_HEAD_SIZES = (64, 80, 96, 112, 128, 192, 256, 512)
 
 # TurboQuant's FWHT rotation requires power-of-two head dimensions >= 64.
@@ -29,16 +28,15 @@ MLA_KERNEL_BLOCK_SIZES = frozenset({16, 32})
 # threads, and a launch past a pipeline's cap writes nothing.
 GQA_MAX_SIMDGROUPS = 8
 
-# Query rows per threadgroup in the decode kernel's spec-verify window mode.
-# 2 is the measured register/occupancy sweet spot on Apple GPUs: 2 rows run at
-# 0.5-0.75x a one-row threadgroup per row, 4+ rows collapse to ~2x.  Injected
-# into both the C++ dispatch (-DVLLM_METAL_PA_WINDOW_ROWS) and the shader
-# source (#define) so host and kernel can never drift.
-PA_WINDOW_ROWS = 2
+# Query rows per warp in GQA spec-verify window mode. 2 rows saturate memory
+# bandwidth with concurrent cache reuse across sub-windows, whereas 4 rows adds
+# ~44% per-pass register/ALU cost and regresses W=2 and W=6 on M5 Max. Injected
+# into both the Metal source (#define) and C++/MPS builds (-D) so host and
+# shader never drift.
+GQA_WINDOW_ROWS = 2
 
-# Largest head size window mode serves.  Per-thread register state in window
-# mode is PA_WINDOW_ROWS * ceil(head_size / 32) accumulator floats, so 512
-# would collapse occupancy the same way 4-row sub-windows did.  Models past
-# this bound keep the expanded per-token verify layout (prepare_unified), and
+# Largest head size GQA window mode serves. Per-thread register state in window
+# mode scales with GQA_WINDOW_ROWS * ceil(head_size / 32) accumulator floats, so
+# 512 keeps the expanded 1-row-per-segment verify layout (prepare_unified), and
 # the C++ binding rejects wider window hints (-DVLLM_METAL_PA_WINDOW_MAX_HEAD).
 PA_WINDOW_MAX_HEAD_SIZE = 256

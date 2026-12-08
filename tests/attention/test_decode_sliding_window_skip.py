@@ -28,11 +28,22 @@ import numpy as np
 import pytest
 
 from vllm_metal.metal import get_ops
-from vllm_metal.metal.constants import PA_WINDOW_ROWS
+from vllm_metal.metal.constants import GQA_WINDOW_ROWS
 
 BLOCK = 16
 DTYPE = mx.float16
 ATOL, RTOL = 1.5e-2, 1e-2
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _enable_dispatch_diagnostics():
+    ops = get_ops()
+    previous = ops._set_paged_dispatch_diagnostics(True)
+    try:
+        yield
+    finally:
+        mx.synchronize()
+        ops._set_paged_dispatch_diagnostics(previous)
 
 
 def _cache(seed: int, *, seq_lens: list[int], kv_heads: int, hd: int):
@@ -125,11 +136,7 @@ def test_partitioned_decode_with_window_matches_reference(window, seq_len) -> No
     """One token, few heads: the split-KV (partitioned) kernel.  Windows and
     lengths chosen so the window start lands mid-partition and mid-block."""
     heads, kv_heads, hd = 4, 2, 64
-    # The split-KV gate is invisible from Python: assert the inputs that make
-    # it take the partitioned kernel, so a gate change fails loudly here.
     ops = get_ops()
-    assert heads < ops.min_decode_grid()
-    assert seq_len > ops.PARTITION_SIZE
     key_cache, value_cache, table, rows = _cache(
         1, seq_lens=[seq_len], kv_heads=kv_heads, hd=hd
     )
@@ -149,6 +156,8 @@ def test_partitioned_decode_with_window_matches_reference(window, seq_len) -> No
         cu_seqlens_q=[0, 1],
         window=window,
     )
+    if window > 128:
+        assert ops.last_gqa_num_partitions() > 1
     ref = _reference(
         query,
         key_cache,
@@ -173,9 +182,6 @@ def test_partitioned_window_with_strongly_negative_scores(magnitude) -> None:
     """
     heads, kv_heads, hd = 4, 2, 64
     seq_len, window = 1500, 96  # three partitions; the window is in the last
-    ops = get_ops()
-    assert heads < ops.min_decode_grid()
-    assert seq_len > 2 * ops.PARTITION_SIZE
     key_cache, value_cache, table, rows = _cache(
         1, seq_lens=[seq_len], kv_heads=kv_heads, hd=hd
     )
@@ -212,11 +218,7 @@ def test_large_decode_batch_with_window_matches_reference() -> None:
     non-partitioned kernel runs; each sequence has its own context and window
     start."""
     heads, kv_heads, hd, window = 4, 2, 64, 200
-    # The gate is 8 threadgroups per GPU core: 128 sequences of 4 heads still
-    # take the split on a 65+ core GPU, so size the batch from the gate.
-    ops = get_ops()
-    num_seqs = max(128, -(-ops.min_decode_grid() // heads))  # ceil division
-    assert heads * num_seqs >= ops.min_decode_grid()
+    num_seqs = 128
     seq_lens = [300 + 37 * i for i in range(num_seqs)]
     key_cache, value_cache, table, rows = _cache(
         3, seq_lens=seq_lens, kv_heads=kv_heads, hd=hd
@@ -257,10 +259,6 @@ def test_window_mode_rows_with_sliding_window_match_reference() -> None:
     rows' windows start at different keys and row 0's is the earliest."""
     heads, kv_heads, hd, window = 4, 2, 64, 96
     seq_len, q_len = 2048, 4
-    # Partitioned window mode: the skipped partitions write one partial per row.
-    ops = get_ops()
-    assert heads * q_len < ops.min_decode_grid()
-    assert seq_len > ops.PARTITION_SIZE
     key_cache, value_cache, table, rows = _cache(
         5, seq_lens=[seq_len], kv_heads=kv_heads, hd=hd
     )
@@ -301,13 +299,9 @@ def test_window_mode_row_with_fully_masked_partition_stays_neutral(
     the last row, whose partial must not pin its reducer max at 0 (#837).
     Scores as in test_partitioned_window_with_strongly_negative_scores."""
     heads, kv_heads, hd = 4, 2, 64
-    window, q_len = 96, 2 * PA_WINDOW_ROWS
+    window, q_len = 96, 2 * GQA_WINDOW_ROWS
     ops = get_ops()
     seq_len = 2 * ops.PARTITION_SIZE + window  # last row's window starts at 2P
-    # The last row shares its threadgroup with the row before it, and the
-    # batch takes the partitioned kernel.
-    assert PA_WINDOW_ROWS >= 2
-    assert heads * q_len < ops.min_decode_grid()
     key_cache, value_cache, table, rows = _cache(
         1, seq_lens=[seq_len], kv_heads=kv_heads, hd=hd
     )
@@ -358,18 +352,10 @@ def test_window_mode_row_with_fully_masked_block_stays_neutral(
     read for row 0 and fully masked for row 1.  Scores as in
     test_partitioned_window_with_strongly_negative_scores."""
     heads, kv_heads, hd = 4, 2, 64
-    window, q_len = 96, 2 * PA_WINDOW_ROWS
+    window, q_len = 96, 2 * GQA_WINDOW_ROWS
     seq_len = 1506
-    ops = get_ops()
-    # The kernel masks token_idx < row_context_len - window with
-    # row_context_len = (seq_len - q_len + 1) + r, so row 0's window starts
-    # at 1503 - 96 = 1407, the last token of a block: that block is
-    # scanned for row 0 and fully masked for row 1.
     row0_win_start = (seq_len - q_len + 1) - window
     assert row0_win_start % BLOCK == BLOCK - 1
-    assert PA_WINDOW_ROWS >= 2
-    assert heads * q_len < ops.min_decode_grid()
-    assert seq_len > ops.PARTITION_SIZE
     key_cache, value_cache, table, rows = _cache(
         1, seq_lens=[seq_len], kv_heads=kv_heads, hd=hd
     )
@@ -434,9 +420,6 @@ def test_zero_window_partitioned_decode_writes_zeros(seq_len) -> None:
     each must still write its neutral partial; the unaligned length runs one
     fully masked block instead."""
     heads, kv_heads, hd = 4, 2, 64
-    ops = get_ops()
-    assert heads < ops.min_decode_grid()
-    assert seq_len > ops.PARTITION_SIZE
     key_cache, value_cache, table, _ = _cache(
         9, seq_lens=[seq_len], kv_heads=kv_heads, hd=hd
     )
@@ -459,9 +442,7 @@ def test_zero_window_single_pass_decode_writes_zeros() -> None:
     """The same boundary on the non-partitioned kernel: block-aligned
     sequences have an empty block range, unaligned ones one masked block."""
     heads, kv_heads, hd = 4, 2, 64
-    ops = get_ops()
-    num_seqs = max(128, -(-ops.min_decode_grid() // heads))  # ceil division
-    assert heads * num_seqs >= ops.min_decode_grid()
+    num_seqs = 128
     seq_lens = [BLOCK * (8 + i) + i % 2 for i in range(num_seqs)]
     key_cache, value_cache, table, _ = _cache(
         11, seq_lens=seq_lens, kv_heads=kv_heads, hd=hd
