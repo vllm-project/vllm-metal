@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -160,6 +160,9 @@ class GGUFModelLoader:
         text_model = GGUFModelAdapter.text_model(model)
         tied = bool(getattr(text_model.args, "tie_word_embeddings", False))
         self._preflight_deferred_output(reader, tied=tied)
+        # The per-parameter dtype policy, read where mlx_lm.convert and
+        # mlx_vlm.convert read it (qwen3_5 keeps A_log float32).
+        cast_predicate = getattr(model, "cast_predicate", lambda _: True)
 
         # Derive the GGUF->MLX name translation from the live model structure.
         adapter = GGUFModelAdapter.from_model(
@@ -175,7 +178,7 @@ class GGUFModelLoader:
         if self._expert_cache_bytes:
             self.expert_store = offload_experts(
                 text_model,
-                self._expert_stacks(reader, text_model, adapter),
+                self._expert_stacks(reader, text_model, adapter, cast_predicate),
                 self._expert_cache_bytes,
             )
 
@@ -185,7 +188,9 @@ class GGUFModelLoader:
             tensors = self._unmerge_tensors(reader, adapter)
 
             # Split tensors into wrapper installs, plain weights, and side biases.
-            partition = self._partition(tensors, text_model, tied, adapter)
+            partition = self._partition(
+                tensors, text_model, tied, adapter, cast_predicate
+            )
             installed = self._install_quant_modules(
                 text_model, partition.quant, partition.biases
             )
@@ -312,16 +317,19 @@ class GGUFModelLoader:
         return array
 
     def _expert_stacks(
-        self, reader: Any, model: nn.Module, adapter: GGUFModelAdapter
+        self,
+        reader: Any,
+        model: nn.Module,
+        adapter: GGUFModelAdapter,
+        cast_predicate: Callable[[str], bool],
     ) -> dict[str, GGUFExpertStack]:
         """The file's expert stacks, keyed like ``find_expert_projections``.
 
         Reads only tensor metadata; ``offload_experts`` reports any projection
-        the file lacks.
+        the file lacks. Plain experts follow ``cast_predicate``, as resident
+        weights do.
         """
         projections = find_expert_projections(model)
-        # Plain experts follow mlx-lm's dtype policy, as resident weights do.
-        cast_predicate = getattr(model, "cast_predicate", lambda _: True)
         stacks: dict[str, GGUFExpertStack] = {}
         for tensor in reader.tensors:
             name = tensor.name
@@ -410,18 +418,17 @@ class GGUFModelLoader:
         model: nn.Module,
         tied: bool,
         adapter: GGUFModelAdapter,
+        cast_predicate: Callable[[str], bool],
     ) -> _PartitionedTensors:
         """Route each GGUF tensor to quant-install / plain-load / bias-side-map.
 
         Tensors are read from the reader's memory map, so the file only needs
-        read access.
+        read access. Plain weights the ``cast_predicate`` allows take the
+        compute dtype.
         """
         quant: dict[str, GGUFTensor] = {}
         plain: dict[str, mx.array] = {}
         biases: dict[str, mx.array] = {}
-        # mlx-lm's per-parameter dtype policy (qwen3_5 keeps A_log float32), as
-        # mlx_lm.convert applies it.
-        cast_predicate = getattr(model, "cast_predicate", lambda _: True)
         for tensor in tensors:
             name = tensor.name
             translated = adapter.translate(name)
