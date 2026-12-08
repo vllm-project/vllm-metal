@@ -88,7 +88,6 @@ class DFlash2SpecMetadata:
     causal_blocks: bool
     sample_from_anchor: bool
     is_speculators: bool = False
-    post_softcap: float | None = None
 
 
 def _validate_positive_int(value: Any, name: str) -> int:
@@ -279,11 +278,9 @@ def parse_dflash2_config(
     softcap_mode = merged.get("selector_softcap_mode", "before_correction")
     if softcap_mode not in ("before_correction", "after_correction"):
         raise ValueError(f"Unsupported DFlash2 selector_softcap_mode: {softcap_mode!r}")
+    # A cap after the bigram correction preserves the greedy argmax.
     pre_softcap = (
         final_logit_softcapping if softcap_mode == "before_correction" else None
-    )
-    post_softcap = (
-        final_logit_softcapping if softcap_mode == "after_correction" else None
     )
     no_rope_raw = merged.get("no_rope_layers", [])
     if not isinstance(no_rope_raw, list) or any(
@@ -320,6 +317,8 @@ def parse_dflash2_config(
         )
         if backbone_use_sw is not has_sliding:
             raise ValueError("Conflicting DFlash2 sliding-window settings")
+    # Paged attention keeps W prefix rows before the anchor, the block-anchored
+    # rule of Speculators before vllm-project/speculators#1346.
     context_windows = tuple(
         int(sliding_window) if lt == "sliding_attention" else None for lt in layer_types
     )
@@ -408,7 +407,6 @@ def parse_dflash2_config(
         causal_blocks=causal_blocks,
         sample_from_anchor=sample_from_anchor,
         is_speculators=is_speculators,
-        post_softcap=post_softcap,
     )
 
 
@@ -538,13 +536,11 @@ class CandidateSelectorProposalHead:
         proposal_vocab_size: int,
         sample_from_anchor: bool,
         activation_dtype: mx.Dtype,
-        post_softcap: float | None = None,
     ) -> None:
         self.model = model
         self.proposal_vocab_size = proposal_vocab_size
         self.extra_slots = 0 if sample_from_anchor else 1
         self.activation_dtype = activation_dtype
-        self.post_softcap = post_softcap
 
     def block_width(self, num_draft_tokens: int) -> int:
         return num_draft_tokens + self.extra_slots
@@ -611,8 +607,6 @@ class CandidateSelectorProposalHead:
                 axis=-1,
             )
             scores = unary_f32[:, pos] + edges
-            if self.post_softcap is not None:
-                scores = self.post_softcap * mx.tanh(scores / self.post_softcap)
             selected = mx.argmax(scores, axis=-1).astype(mx.int32)
             predecessor = mx.take_along_axis(
                 candidates[:, pos], selected[:, None], axis=-1
@@ -676,9 +670,6 @@ def dflash2_spec(
             proposal_vocab_size=meta.proposal_vocab_size,
             sample_from_anchor=meta.sample_from_anchor,
             activation_dtype=activation_dtype,
-            post_softcap=meta.post_softcap,
         ),
         capture_factory=build_capture,
-        draft_model=model,
-        backbone_model=model,
     )
