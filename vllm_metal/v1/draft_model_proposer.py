@@ -900,8 +900,8 @@ def resolve_draft_dims(
     MLA-becomes-MQA case).
 
     Raises :class:`NotImplementedError` if the draft model uses sliding-window
-    or hybrid attention.  the cache policy assigns
-    ``FullAttentionManager`` to every draft layer, so a sliding-window draft
+    or hybrid attention. The cache policy assigns ``FullAttentionManager``
+    to every draft layer, so a sliding-window draft
     would silently get the wrong spec and corrupt KV cache sizing.
     """
     draft_model_config = speculative_config.draft_model_config

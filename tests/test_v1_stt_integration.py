@@ -17,6 +17,8 @@ import torch
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from vllm_metal.hub import HubCache
 from vllm_metal.stt.audio import (
@@ -458,10 +460,7 @@ class TestKVCacheSTT:
         runner.cache_config = MagicMock()
         runner.cache_config.block_size = 16
 
-        runner.get_kv_cache_spec = STTModelRunner.get_kv_cache_spec.__get__(runner)
         configs = STTModelRunner.get_kv_cache_layer_configs(runner)
-        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-        from vllm.v1.kv_cache_interface import KVCacheGroup
 
         group = KVCacheGroup.from_layers(configs)
         assert group.layer_names == ["layers.0.self_attn"]

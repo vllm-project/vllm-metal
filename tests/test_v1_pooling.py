@@ -648,7 +648,7 @@ class TestMetalPoolingCapabilities:
         )
 
         assert runner.scheduler_memory_reporting_mode() == ("pooling_no_kv")
-        assert runner.get_kv_cache_spec() == {}
+        assert runner.get_kv_cache_layer_configs() == {}
         runner.initialize_kv_cache(
             KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
         )

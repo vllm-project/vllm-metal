@@ -508,7 +508,7 @@ def test_turboquant_per_layer_shapes_raise_early() -> None:
         with pytest.raises(
             NotImplementedError, match="TurboQuant with per-layer KV shapes"
         ):
-            runner.get_kv_cache_spec()
+            runner.get_kv_cache_layer_configs()
 
         with pytest.raises(
             NotImplementedError, match="TurboQuant with per-layer KV shapes"

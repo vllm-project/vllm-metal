@@ -141,7 +141,7 @@ def test_lfm3_scheduler_preserves_conv_sliding_and_full_attention():
         "Lfm3ForCausalLM", model_config=runner.model_config
     )
     assert info.is_hybrid and info.has_inner_state
-    specs = runner.get_kv_cache_spec()
+    specs = runner._cache_policy.get_kv_cache_spec()
     assert isinstance(specs["layers.0.conv"], MambaSpec)
     assert specs["layers.0.conv"].shapes == ((6, 64),)
     assert isinstance(specs["layers.1.self_attn"], AttentionSpec)
@@ -153,7 +153,7 @@ def test_lfm3_scheduler_preserves_conv_sliding_and_full_attention():
 @pytest.mark.parametrize("mode", ["none", "align"])
 def test_scheduler_spec_bills_only_the_convolution_tail(lfm_model, mode):
     runner = _runner(lfm_model, mode=mode)
-    specs = runner.get_kv_cache_spec()
+    specs = runner._cache_policy.get_kv_cache_spec()
     expected_names = {
         *(f"layers.{i}.conv" for i in STATE_INDICES),
         *(f"layers.{i}.self_attn" for i in ATTENTION_INDICES),

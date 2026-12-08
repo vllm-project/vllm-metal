@@ -35,7 +35,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -1005,15 +1005,8 @@ class MetalModelRunner:
         return 0 if self._expert_store is None else self._expert_store.reserved_bytes
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """Return each cache layer's layout and allocation policy."""
         return self._cache_policy.get_kv_cache_layer_configs()
-
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        """Get KV cache specification.
-
-        Returns:
-            Dictionary mapping attention layer names to KV cache specs
-        """
-        return self._cache_policy.get_kv_cache_spec()
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """Initialize runtime caches from the engine's KV cache config."""

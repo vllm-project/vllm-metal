@@ -224,10 +224,10 @@ class MetalWorker(WorkerBase):
         return WorkerCachePlanner(self).determine_available_memory()
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
-        """Get KV cache specification.
+        """Get each KV cache layer's layout and allocation policy.
 
         Returns:
-            Dictionary mapping layer names to KV cache specs
+            Dictionary mapping layer names to KV cache layer configs
         """
         return self.model_runner.get_kv_cache_layer_configs()
 

@@ -22,11 +22,11 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayerConfig,
-    KVCacheSpec,
 )
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 
@@ -103,27 +103,21 @@ class STTModelRunner:
         """STT allocates no KV cache, so report nominal scheduler memory."""
         return "stt_nominal"
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        """Return a minimal placeholder spec.
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """Return a minimal placeholder layer.
 
         STT allocates no real KV cache; this only satisfies vLLM scheduler
-        initialization, which expects at least one attention layer spec.
+        initialization, which expects at least one attention layer.
         """
         return {
-            "layers.0.self_attn": AttentionSpec(
-                block_size=self.cache_config.block_size,
-                num_kv_heads=1,
-                head_size=STT_SCHED_NOMINAL_HEAD_SIZE,
-                dtype=torch.float16,
+            "layers.0.self_attn": FullAttentionManager.layer_config(
+                AttentionSpec(
+                    block_size=self.cache_config.block_size,
+                    num_kv_heads=1,
+                    head_size=STT_SCHED_NOMINAL_HEAD_SIZE,
+                    dtype=torch.float16,
+                )
             ),
-        }
-
-    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
-        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-
-        return {
-            name: FullAttentionManager.layer_config(spec)
-            for name, spec in self.get_kv_cache_spec().items()
         }
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
