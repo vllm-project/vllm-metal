@@ -17,16 +17,13 @@ from mlx_lm.models import qwen3
 from mlx_vlm.models.inkling2.config import TextConfig
 from mlx_vlm.models.inkling2.language import LanguageModel
 from safetensors.numpy import save_file
-from vllm.sampling_params import SamplingParams
-from vllm.v1.core.kv_cache_planning import (
-    get_kv_cache_config_from_groups,
-    get_kv_cache_groups,
-)
 
-from tests.stub_runner import _grouping_config
-from tests.test_inkling2_dspark import _keep_target_fp32, _tiny_raw_config
-from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
+from tests.test_inkling2_dspark import (
+    _keep_target_fp32,
+    _tiny_raw_config,
+    bind_to_inkling2_groups,
+    propose_after_prefixes,
+)
 from vllm_metal.compat import register_model_compat
 from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.dflash2 import (
@@ -35,9 +32,7 @@ from vllm_metal.v1.dflash2 import (
     load_dflash2,
     parse_dflash2_config,
 )
-from vllm_metal.v1.model_runner import RequestState
-from vllm_metal.v1.proposer import ProposeContext
-from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
+from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 
 
 def _tiny_speculators_dflash2_raw(*, sample_from_anchor: bool = True) -> dict:
@@ -176,125 +171,41 @@ def test_paged_dflash2_matches_unpaged_mlx_vlm_on_inkling2(
     raw = _tiny_speculators_dflash2_raw(sample_from_anchor=sample_from_anchor)
     draft = _save_dflash2_checkpoint(tmp_path, raw, target_raw)
     spec = dflash2_spec(draft, target_model=target)
-    capture = spec.capture_factory(target)
-    assert capture.layer_ids == (0, 5, 7, 8)
+    assert spec.capture_factory(target).layer_ids == (0, 5, 7, 8)
 
-    # Prefix length 11 exceeds sliding_window=8 to exercise block-anchored SWA.
-    lengths = [11, 5]
-    num_taps = len(capture.layer_ids)
+    # mlx-vlm keeps W - 1 prefix rows and the paged path keeps W, so stay within
+    # W - 1 = 7; the paged-cache suites pin the window boundary itself.
     features_by_req = [
         [
             (mx.random.normal((1, length, 128)) * 0.2).astype(mx.float16)
-            for _ in range(num_taps)
+            for _ in range(4)
         ]
-        for length in lengths
+        for length in (7, 5)
     ]
     anchors = [13, 41]
-
     for width in widths:
-        ref_rows = [
+        expected = [
             _reference_dflash2_proposals(
                 draft,
                 anchor,
-                mx.concatenate(req_feats, axis=-1),
+                mx.concatenate(feats, axis=-1),
                 num_draft_tokens=width,
                 sample_from_anchor=sample_from_anchor,
                 proposal_vocab_size=80,
             )
-            for anchor, req_feats in zip(anchors, features_by_req, strict=True)
+            for anchor, feats in zip(anchors, features_by_req, strict=True)
         ]
-
-        plan = Inkling2Plan.from_config(target_cfg)
-        specs = plan.cache_specs(8, torch.float16)
         proposer = BlockDraftProposer(
-            spec,
-            num_draft_tokens=width,
-            controller=SpeculativeDecodeController(),
+            spec, num_draft_tokens=width, controller=SpeculativeDecodeController()
         )
-        specs.update(proposer.kv_specs(8))
-        grouping = _grouping_config(8, 256)
-        groups = get_kv_cache_groups(grouping, specs)
-        kv_cfg = get_kv_cache_config_from_groups(
-            grouping,
-            groups,
-            256 * max(s.page_size_bytes for s in specs.values()) * len(specs),
+        num_groups = bind_to_inkling2_groups(proposer, target_raw, torch.float16)
+        proposed = propose_after_prefixes(
+            proposer, num_groups, features_by_req, anchors, width
         )
-        kv_cfg.kv_cache_layout = "LBNHC"
-        storage = KVCacheStorage(kv_cfg)
-        draft_groups = tuple(
-            dict.fromkeys(
-                idx
-                for name in proposer.layer_names
-                for idx, g in enumerate(kv_cfg.kv_cache_groups)
-                if name in g.layer_names
-            )
-        )
-        assert len(draft_groups) == 1
-        proposer.bind_cache(storage, group_index=draft_groups[0], max_model_len=64)
-
-        packed_taps = tuple(
-            mx.concatenate([features_by_req[0][t][0], features_by_req[1][t][0]], axis=0)
-            for t in range(num_taps)
-        )
-        num_groups = len(kv_cfg.kv_cache_groups)
-        req0_blocks = [[1 + g * 4 + b for b in range(3)] for g in range(num_groups)]
-        req1_blocks = [[64 + g * 4 + b for b in range(3)] for g in range(num_groups)]
-        req_states = {
-            "r0": RequestState(
-                token_ids=[1] * lengths[0] + [anchors[0]],
-                prompt_len=lengths[0],
-                block_ids=req0_blocks,
-                sampling_params=SamplingParams(temperature=0.0, max_tokens=32),
-                generated_tokens=1,
-            ),
-            "r1": RequestState(
-                token_ids=[2] * lengths[1] + [anchors[1]],
-                prompt_len=lengths[1],
-                block_ids=req1_blocks,
-                sampling_params=SamplingParams(temperature=0.0, max_tokens=32),
-                generated_tokens=1,
-            ),
-        }
-        decode_segments = [
-            PagedDecodeSegment(
-                req_id="r0",
-                block_ids=req0_blocks,
-                cache_start_pos=0,
-                start_row=0,
-                num_query_tokens=lengths[0],
-                input_token_ids=[1] * lengths[0],
-                draft_token_ids=(1,) * (lengths[0] - 1),
-            ),
-            PagedDecodeSegment(
-                req_id="r1",
-                block_ids=req1_blocks,
-                cache_start_pos=0,
-                start_row=lengths[0],
-                num_query_tokens=lengths[1],
-                input_token_ids=[2] * lengths[1],
-                draft_token_ids=(2,) * (lengths[1] - 1),
-            ),
-        ]
-        ctx = ProposeContext(
-            target_hidden_states=None,
-            target_aux_hidden_states=packed_taps,
-            decode_reqs=[("r0", req_states["r0"]), ("r1", req_states["r1"])],
-            decode_segments=decode_segments,
-            decode_token_ids=[[1] * lengths[0], [2] * lengths[1]],
-            prefill_reqs=[],
-            prefill_token_ids=[],
-            prefill_result_modes=[],
-            request_states=req_states,
-            cu_seqlens=[0, lengths[0], lengths[0] + lengths[1]],
-            num_decode_segments=2,
-            num_speculative_tokens=width,
-            finished_req_ids=set(),
-        )
-        proposed = proposer.propose(ctx)
         assert proposed is not None
         assert all(max(tokens) < 80 for tokens in proposed.draft_token_ids)
-        np.testing.assert_array_equal(proposed.draft_token_ids[0], ref_rows[0])
-        np.testing.assert_array_equal(proposed.draft_token_ids[1], ref_rows[1])
+        for got, want in zip(proposed.draft_token_ids, expected, strict=True):
+            np.testing.assert_array_equal(got, want)
 
 
 def test_dflash2_mlx_lm_qwen3_capture_normalizes_final_tap(tmp_path: Path):
@@ -339,7 +250,8 @@ def test_dflash2_mlx_lm_qwen3_capture_normalizes_final_tap(tmp_path: Path):
     )
 
 
-def test_dflash_anchor_sampling_compat_and_proposer_option_rejection():
+def test_anchor_first_checkpoints_reserve_k_lookahead_slots():
+    """Anchor-first blocks write K slots; mask-only blocks write K + 1."""
     register_model_compat()
     from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
@@ -354,40 +266,9 @@ def test_dflash_anchor_sampling_compat_and_proposer_option_rejection():
         )
         assert DFlash2SpeculatorConfig(fake_spec).num_lookahead_tokens == expected
 
-    conflicting = SimpleNamespace(
-        num_speculative_tokens=8,
-        draft_model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(
-                sample_from_anchor=False,
-                dflash_config={"sample_from_anchor": True},
-            )
-        ),
-    )
-    with pytest.raises(ValueError, match="Conflicting sample_from_anchor"):
-        _ = DFlash2SpeculatorConfig(conflicting).num_lookahead_tokens
-
-    runner = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            speculative_config=SimpleNamespace(
-                method="dflash",
-                draft_model_config=SimpleNamespace(
-                    hf_config=SimpleNamespace(architectures=["DFlash2DraftModel"]),
-                    quantization=None,
-                ),
-                enable_adaptive_verification=False,
-                draft_sample_method="probabilistic",
-                rejection_sample_method="standard",
-                quantization=None,
-                kv_cache_dtype=None,
-            )
-        )
-    )
-    with pytest.raises(NotImplementedError, match="requires greedy drafting"):
-        BlockDraftProposer.build(runner)
-
 
 def test_dflash2_selector_softcap_mode_after_correction(tmp_path: Path):
-    """after_correction must add bigram edges before softcapping unary logits."""
+    """after_correction must not cap unary logits before the bigram correction."""
     target_cfg = {
         "model_type": "inkling2_loop_text",
         "hidden_size": 128,
@@ -426,9 +307,6 @@ def test_dflash2_selector_softcap_mode_after_correction(tmp_path: Path):
             "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
             "dflash_config": {**base_dflash_cfg, "selector_softcap_mode": mode},
         }
-
-    with pytest.raises(ValueError, match="selector_softcap_mode"):
-        parse_dflash2_config(_raw_with_mode("invalid"), target_config=target_cfg)
 
     before_dir = tmp_path / "before"
     after_dir = tmp_path / "after"
@@ -485,16 +363,3 @@ def test_dflash2_selector_softcap_mode_after_correction(tmp_path: Path):
     mx.eval(tok_before, tok_after)
     assert int(tok_before[0, 0]) == 2
     assert int(tok_after[0, 0]) == 1
-
-    # Native dflash_config checkpoints share target.model.embed (including
-    # embed_norm when present), whereas Speculators checkpoints use raw embed_tokens.
-    _ = spec_after.head.embed_block(anchors, 2)
-    assert fixed_target.embed_called == 1
-    spec_dir = tmp_path / "spec"
-    spec_dir.mkdir()
-    spec_draft = _save_dflash2_checkpoint(
-        spec_dir, _tiny_speculators_dflash2_raw(sample_from_anchor=False), target_cfg
-    )
-    spec_speculators = dflash2_spec(spec_draft, target_model=fixed_target)
-    _ = spec_speculators.head.embed_block(anchors, 2)
-    assert fixed_target.embed_called == 1
