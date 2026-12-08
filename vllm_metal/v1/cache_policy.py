@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal
 
 import mlx.core as mx
 import torch
+from vllm.config import CacheConfig
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -45,6 +46,7 @@ from vllm_metal.config import (
     MetalConfig,
     get_config,
 )
+from vllm_metal.metal import get_ops
 from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
@@ -938,6 +940,20 @@ class WorkerCachePlanner:
             plan = self._paged_attention_plan(overhead=overhead)
             if self._worker.vllm_config.cache_config.num_gpu_blocks_override is None:
                 self._validate_paged_attention_plan(plan)
+            # Keep resident only what the default plan would allocate. Every KV
+            # kernel needs the whole set resident, so a larger pool would fail
+            # with a Metal out-of-memory error rather than page.
+            get_ops().set_kv_residency_budget(
+                max(
+                    0,
+                    self.base_kv_budget_bytes(
+                        plan.metal_limit,
+                        plan.model_memory,
+                        CacheConfig.DEFAULT_GPU_MEMORY_UTILIZATION,
+                        plan.overhead,
+                    ),
+                )
+            )
             budget = plan.kv_budget
             logger.info(
                 "Upstream cache layout: reporting %.2f GB KV budget; "

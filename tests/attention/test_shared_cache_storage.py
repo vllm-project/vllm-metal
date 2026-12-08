@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Physical sharing and native writes using vLLM-created cache views."""
 
+import gc
 from types import SimpleNamespace
+from weakref import finalize
 
 import mlx.core as mx
 import numpy as np
@@ -281,6 +283,131 @@ def test_release_frees_the_backing_and_existing_views_see_reallocated_memory():
     assert asleep == (True, 0)
     assert storage.region_offsets == offsets
     np.testing.assert_array_equal(np.array(views[0]), 3)
+
+
+_UNLIMITED_BUDGET = 2**64 - 1
+
+
+@pytest.fixture
+def metal_residency_device():
+    # The planner sets a process-wide budget; earlier tests may have left one.
+    get_ops().set_kv_residency_budget(_UNLIMITED_BUDGET)
+    probe = make_storage(with_state=False)
+    active = probe._residency.active
+    probe.release()
+    if not active:
+        pytest.skip("Requires Metal residency sets")
+
+
+def test_kv_residency_set_holds_the_buffers_of_each_bound_pool(
+    metal_residency_device,
+):
+    """Release drops one pool's buffers without evicting another live pool's."""
+    gc.collect()
+    count = get_ops().kv_residency_allocation_count
+    base = count()
+    owner = make_storage()
+    peer = make_storage()
+    # Each pool imports two physical regions, as two distinct Metal buffers.
+    assert count() == base + 4
+    owner.release()
+    assert count() == base + 2
+    owner.reallocate()
+    assert count() == base + 4
+    owner.release()
+    peer.release()
+    assert count() == base
+
+
+def test_kv_residency_is_requested_only_when_asked(metal_residency_device):
+    """A bound pool stays out of RAM until the first request, after wake too."""
+    gc.collect()
+    ops = get_ops()
+
+    ops.request_kv_residency()
+    assert not ops.kv_residency_requested()
+    storage = make_storage()
+    assert not ops.kv_residency_requested()
+    ops.request_kv_residency()
+    assert ops.kv_residency_requested()
+    storage.release()
+    assert not ops.kv_residency_requested()
+    storage.reallocate()
+    assert not ops.kv_residency_requested()
+    ops.request_kv_residency()
+    assert ops.kv_residency_requested()
+    storage.release()
+
+
+def test_kv_residency_lasts_until_the_last_pool_is_released(metal_residency_device):
+    """Releasing one pool must not end residency for another that is still live."""
+    gc.collect()
+    ops = get_ops()
+    owner = make_storage()
+    peer = make_storage()
+    ops.request_kv_residency()
+
+    owner.release()
+    assert ops.kv_residency_requested()
+    peer.release()
+    assert not ops.kv_residency_requested()
+
+
+def test_kv_residency_keeps_the_regions_that_fit_the_budget(metal_residency_device):
+    """A pool past the budget keeps whole regions up to it, shared by all pools.
+
+    Every KV command buffer needs the whole set resident, so a set past Metal's
+    working set would fail with an out-of-memory error instead of paging.
+    """
+    gc.collect()
+    ops = get_ops()
+    probe = make_storage()
+    region = probe.buffers[0].nbytes
+    probe.release()
+    ops.set_kv_residency_budget(region)
+    try:
+        owner = make_storage()
+        peer = make_storage()
+        assert owner._residency.resident_bytes == region
+        assert peer._residency.resident_bytes == 0
+        owner.release()
+        later = make_storage()
+        assert later._residency.resident_bytes == region
+        later.release()
+        peer.release()
+    finally:
+        ops.set_kv_residency_budget(_UNLIMITED_BUDGET)
+
+
+def test_kv_residency_rejects_buffers_already_in_the_set(metal_residency_device):
+    """A buffer held twice would leave the set when either holder released it."""
+    gc.collect()
+    count = get_ops().kv_residency_allocation_count
+    base = count()
+    storage = make_storage()
+    with pytest.raises(ValueError, match="distinct Metal buffers"):
+        get_ops().KVCacheResidency(storage.buffers)
+    assert count() == base + 2
+    storage.release()
+    assert count() == base
+
+
+def test_release_drops_residency_before_freeing_the_backing(monkeypatch):
+    """Buffers leave the residency set while their memory still exists."""
+
+    class Residency:
+        resident_bytes = 0
+
+        def __init__(self, regions):
+            pass
+
+    monkeypatch.setattr(get_ops(), "KVCacheResidency", Residency)
+    storage = make_storage()
+    backing = storage.tensors["a0"].untyped_storage()
+    size_at_release = []
+    finalize(storage._residency, lambda: size_at_release.append(backing.nbytes()))
+    storage.release()
+    assert size_at_release == [storage.nbytes]
 
 
 def test_reallocate_zeroes_pages_when_vllm_needs_kv_cache_zeroing():

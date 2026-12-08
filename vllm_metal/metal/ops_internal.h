@@ -23,6 +23,8 @@ namespace kernels = vllm_metal::kernels;
 namespace hardware = vllm_metal::hardware;
 using namespace mlx::core;
 
+metal::CommandEncoder& kv_cache_command_encoder(Stream stream);
+
 #ifndef VLLM_METAL_PARTITION_SIZE
 #define VLLM_METAL_PARTITION_SIZE 512
 #endif

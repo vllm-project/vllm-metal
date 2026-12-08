@@ -15,6 +15,7 @@
 
 namespace nb = nanobind;
 void register_mlx_patch(nb::module_& m);
+void register_kv_residency(nb::module_& m);
 using hardware::override_detected_gpu_core_count_for_test;
 
 static bool set_paged_dispatch_diagnostics(bool enabled) {
@@ -161,6 +162,7 @@ static nb::dict take_nax_prefill_dispatch_trace_python() {
 
 NB_MODULE(_paged_ops, m) {
   register_mlx_patch(m);
+  register_kv_residency(m);
   m.attr("PARTITION_SIZE") = nb::int_(kPartitionSize);
   m.def("detected_gpu_core_count", &detected_gpu_core_count,
         "Detected GPU core count, or zero when detection is unavailable.");
