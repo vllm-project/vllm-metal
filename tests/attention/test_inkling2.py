@@ -255,3 +255,153 @@ def test_cache_specs_reject_unsupported_block_size_or_dtype():
         Inkling2Plan((0,), (-1,), (4,), (2,), (256,), 128, 4).cache_specs(
             8, torch.bfloat16
         )
+
+
+def test_ragged_mixed_step_above_four_requests_matches_reference(models):
+    """One paged_short_conv launch serves >4 decode rows plus distinct prefill lengths."""
+    reference, paged, runtime = models
+    caches = [reference.make_cache() for _ in range(7)]
+    prefixes = [[1, 2], [3, 4, 5], [6], [7, 8, 9, 10], [11, 12]]
+    for idx, (ids, cache) in enumerate(zip(prefixes, caches[:5], strict=True)):
+        expected = reference(mx.array([ids]), cache=cache).logits
+        actual = run_paged(paged, runtime, [(ids, 0, 1 + idx * 16)])
+        _assert_logits_close(actual, expected)
+
+    step_inputs = [
+        ([20], 2, 1),
+        ([21], 3, 17),
+        ([22], 1, 33),
+        ([23], 4, 49),
+        ([24], 2, 65),
+        ([25, 26, 27, 28, 29], 0, 81),
+        ([30, 31, 32, 33, 34, 35, 36, 37, 38], 0, 97),
+    ]
+    expected_step = [
+        reference(mx.array([ids]), cache=cache).logits
+        for (ids, _, _), cache in zip(step_inputs, caches, strict=True)
+    ]
+    actual_step = run_paged(paged, runtime, step_inputs, decode_count=5)
+    _assert_logits_close(actual_step, mx.concatenate(expected_step, axis=1))
+
+
+def test_paged_short_conv_preserves_padded_pages_and_mixed_dtypes():
+    """Verify bit-exact static/dynamic math, padded page strides, and untouched padding."""
+    import math
+
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.inkling2.language import (
+        DynamicShortConvolution,
+        ShortConvolution,
+    )
+
+    from vllm_metal.metal import get_ops
+
+    ops = get_ops()
+    mx.random.seed(7)
+    channels, kernel_size = 128, 4
+    backing = mx.full((4 * 6 * (channels + 16),), -7.0, dtype=mx.bfloat16)
+    cache = ops.as_strided(
+        backing,
+        (4, 4, 1, channels),
+        (6 * (channels + 16), channels + 16, channels, 1),
+        0,
+    )
+
+    static = ShortConvolution(channels, kernel_size, 0)
+    static.conv.weight = (mx.random.normal(static.conv.weight.shape) * 0.2).astype(
+        mx.bfloat16
+    )
+    static.eval()
+    x0 = mx.random.normal((1, 5, channels)).astype(mx.bfloat16)
+    res0 = mx.random.normal((1, 5, channels)).astype(mx.float32)
+    ref_cache = ArraysCache(1)
+    ref0 = static(x0, cache=ref_cache, residual=res0, output_dtype=mx.float32)
+    out0, cache = ops.paged_short_conv(
+        x0[0],
+        cache,
+        static.conv.weight,
+        mx.array([0, 5], dtype=mx.int32),
+        mx.array([[-1, -1, -1]], dtype=mx.int32),
+        mx.array([0, 1, 2, 3, 8], dtype=mx.int32),
+        math.sqrt(kernel_size + 1),
+        residual=res0[0],
+        output_f32=True,
+    )
+    mx.eval(ref0, out0, cache)
+    np.testing.assert_array_equal(np.array(out0), np.array(ref0[0]))
+
+    x1 = mx.random.normal((1, 2, channels)).astype(mx.bfloat16)
+    ref1 = static(x1, cache=ref_cache)
+    out1, cache = ops.paged_short_conv(
+        x1[0],
+        cache,
+        static.conv.weight,
+        mx.array([0, 2], dtype=mx.int32),
+        mx.array([[2, 3, 8]], dtype=mx.int32),
+        mx.array([9, 10], dtype=mx.int32),
+        math.sqrt(kernel_size + 1),
+    )
+    mx.eval(ref1, out1, cache)
+    np.testing.assert_array_equal(
+        np.array(out1.astype(mx.float32)), np.array(ref1[0].astype(mx.float32))
+    )
+    # Padded columns past `channels` and unused rows 4..5 in block 0 stay untouched.
+    reshaped = backing.reshape(4, 6, channels + 16)
+    assert float(mx.min(reshaped[:, :, channels:]).item()) == -7.0
+    assert float(mx.max(reshaped[:, 4:, :]).item()) == -7.0
+
+    cfg = TextConfig(
+        model_type="inkling2_text",
+        hidden_size=channels,
+        sconv_kernel_size=kernel_size,
+    )
+    dyn = DynamicShortConvolution(cfg, channels, 4, 0)
+    dyn.static_weight = (mx.random.normal(dyn.static_weight.shape) * 0.2).astype(
+        mx.bfloat16
+    )
+    dyn.weight_proj.weight = (
+        mx.random.normal(dyn.weight_proj.weight.shape) * 0.2
+    ).astype(mx.bfloat16)
+    dyn.eval()
+    dyn_in = mx.random.normal((1, 3, channels)).astype(mx.bfloat16)
+    dyn_cache = ArraysCache(1)
+    dyn_cache[0] = mx.stack([cache[0, 2, 0], cache[0, 3, 0], cache[2, 0, 0]])[
+        None
+    ].astype(mx.float32)
+    ref_dyn = dyn(x0[:, :3], dyn_in, cache=dyn_cache)
+    out_dyn, _ = ops.paged_short_conv(
+        x0[0, :3],
+        cache,
+        dyn.static_weight,
+        mx.array([0, 3], dtype=mx.int32),
+        mx.array([[2, 3, 8]], dtype=mx.int32),
+        mx.array([-1, -1, -1], dtype=mx.int32),
+        math.sqrt(2 * kernel_size + 1),
+        dynamic_weight=dyn.weight_proj(dyn_in)[0],
+        num_heads=4,
+    )
+    mx.eval(ref_dyn, out_dyn)
+    np.testing.assert_array_equal(
+        np.array(out_dyn.astype(mx.float32)), np.array(ref_dyn[0].astype(mx.float32))
+    )
+
+
+def test_paged_short_conv_rejects_invalid_inputs():
+    from vllm_metal.metal import get_ops
+
+    ops = get_ops()
+    x = mx.zeros((2, 16), dtype=mx.bfloat16)
+    cache = mx.zeros((2, 4, 1, 16), dtype=mx.bfloat16)
+    weight = mx.zeros((16, 4), dtype=mx.bfloat16)
+    cu = mx.array([0, 2], dtype=mx.int32)
+    hist = mx.zeros((1, 3), dtype=mx.int32)
+    slots = mx.array([0, 1], dtype=mx.int32)
+
+    with pytest.raises(ValueError, match="history_slots"):
+        ops.paged_short_conv(
+            x, cache, weight, cu, mx.zeros((1, 2), dtype=mx.int32), slots, 2.0
+        )
+    with pytest.raises(ValueError, match="divisor"):
+        ops.paged_short_conv(x, cache, weight, cu, hist, slots, 0.0)
+    with pytest.raises(ValueError, match="num_heads"):
+        ops.paged_short_conv(x, cache, weight, cu, hist, slots, 2.0, num_heads=2)

@@ -322,6 +322,29 @@ NB_MODULE(_paged_ops, m) {
         "[num_blocks, block_size, ...], src is [n, *pool.shape[2:]], and "
         "dst_ids address flattened token slots while preserving page padding.");
 
+  m.def("paged_short_conv",
+        [](const array& x, const array& cache, const array& weight,
+           const array& cu_seqlens, const array& history_slots,
+           const array& slot_mapping, float divisor,
+           const array* dynamic_weight, const array* residual,
+           bool output_f32, int num_heads) {
+          return paged_short_conv_primitive_fn(
+              x, cache, weight, cu_seqlens, history_slots, slot_mapping,
+              divisor, dynamic_weight, residual, output_f32, num_heads);
+        },
+        nb::arg("x"), nb::arg("cache"), nb::arg("weight"),
+        nb::arg("cu_seqlens"), nb::arg("history_slots"),
+        nb::arg("slot_mapping"), nb::arg("divisor"),
+        nb::arg("dynamic_weight").none() = nb::none(),
+        nb::arg("residual").none() = nb::none(),
+        nb::arg("output_f32") = false,
+        nb::arg("num_heads") = 0,
+        "Ragged paged causal short convolution returning (out, updated_cache). "
+        "Reads pre-step history from `cache` at `history_slots` (< 0 zero-pads) "
+        "and scatters `x` into `cache` at `slot_mapping` (< 0 skips) in one "
+        "launch while preserving strided page backing; callers MUST rebind "
+        "their cache handle to `updated_cache`.");
+
   // Private numerical-test entry: bypass only the performance selector, never
   // mutate process-wide policy or expose an override on the production API.
   m.def("_gqa_paged_attention_for_test",
