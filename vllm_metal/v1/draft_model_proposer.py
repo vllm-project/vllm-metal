@@ -425,6 +425,14 @@ class DraftModelProposer(NoOwnKVProposer):
         # Ingest every active row (see module docstring); predicts a first
         # token per row, used below only for drafting rows.
         first_tokens = self._ingest_and_draft_first(plans, self._offset_caches)
+        if num_speculative_tokens > 1 and all(
+            plan.is_drafting
+            and plan.draft_seq_len > 0
+            and len(plan.ingest_tokens) <= _DECODE_INGEST_MAX_TOKENS
+            for plan in plans
+        ):
+            # Overlap warm decode ingest with host construction of steps 2..K.
+            mx.async_eval(first_tokens)
 
         # The draft cache now holds KV through committed_len for every
         # row that ingested this step, drafting or not.
