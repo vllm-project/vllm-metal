@@ -29,6 +29,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 
+from vllm_metal.hub import HubCache
 from vllm_metal.stt.loader import resolve_model_path
 from vllm_metal.stt.policy import STT_SCHED_BLOCK_BYTES, STT_SCHED_NOMINAL_HEAD_SIZE
 from vllm_metal.stt.runtime import STTRuntimeAdapter
@@ -66,7 +67,9 @@ class STTModelRunner:
         """Load the STT model and build its per-model runtime adapter."""
         model_name = str(
             resolve_model_path(
-                self.model_config.model, revision=self.model_config.revision
+                self.model_config.model,
+                revision=self.model_config.revision,
+                hub=HubCache.from_config(self.vllm_config),
             )
         )
         model = load_stt_model(model_name, self.model_config.dtype)

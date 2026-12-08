@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.v1.pooling.backends.encoder.models.bge_m3 import (
     load_bge_m3_backend,
     supports_bge_m3_encoder,
@@ -26,7 +27,7 @@ from vllm_metal.v1.pooling.validation import PoolingConfigView
 @dataclass(frozen=True, slots=True)
 class EncoderBackendLoader:
     supports: Callable[[Any], bool]
-    load: Callable[[Any], LoadedEncoderBackend]
+    load: Callable[[Any, HubCache], LoadedEncoderBackend]
 
 
 _ENCODER_BACKEND_LOADERS = (
@@ -58,6 +59,7 @@ def supports_encoder_pooling_backend(model_config: Any) -> bool:
 
 def load_encoder_pooling_backend(
     model_config: Any,
+    hub: HubCache = DEFAULT_HUB_CACHE,
 ) -> LoadedEncoderBackend:
     for loader in _ENCODER_BACKEND_LOADERS:
         if loader.supports(model_config):
@@ -66,7 +68,7 @@ def load_encoder_pooling_backend(
                     "Metal encoder pooling supports only text inputs. "
                     "Use --language-model-only."
                 )
-            return loader.load(model_config)
+            return loader.load(model_config, hub)
 
     config = PoolingConfigView(model_config)
     raise NotImplementedError(

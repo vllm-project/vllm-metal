@@ -22,9 +22,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from huggingface_hub import hf_hub_download
 from mlx_lm.utils import load_model as mlx_lm_load_model
 
+from vllm_metal.hub import HubCache
 from vllm_metal.quant.awq_config import (
     UnsupportedQuantizationConfigError,
     normalize_quant_config,
@@ -151,14 +151,8 @@ class AWQQuantLoader:
             if not config_path.is_file():
                 return None
         else:
-            config_path = Path(
-                hf_hub_download(
-                    model_name,
-                    "config.json",
-                    revision=revision,
-                    token=token,
-                    cache_dir=cache_dir,
-                )
+            config_path = HubCache(cache_dir, token).file(
+                model_name, "config.json", revision=revision
             )
         with open(config_path, encoding="utf-8") as fid:
             config = json.load(fid)

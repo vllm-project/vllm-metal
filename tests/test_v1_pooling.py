@@ -853,34 +853,48 @@ class TestMetalPoolingCapabilities:
         with pytest.raises(NotImplementedError, match="does not support quantization"):
             load_embedding_gemma2_backend(config)
 
-    def test_encoder_download_pins_weights_to_config_commit(self, tmp_path):
+    def test_encoder_download_uses_requested_cache_and_pins_weights_to_config_commit(
+        self, tmp_path
+    ):
+        download_dir = str(tmp_path)
         snapshot = tmp_path / ("a" * 40)
         snapshot.mkdir()
-        torch.save({"probe": torch.tensor([2])}, snapshot / "pytorch_model.bin")
-        config = _encoder_model_config(model="org/encoder", revision="main")
+        hf_config, _ = _save_tiny_encoder_checkpoint(snapshot, pytorch_weights=True)
+        config = _encoder_model_config(
+            model="org/encoder", revision="main", hf_config=hf_config
+        )
+        runner = _make_runner(paged=False, model_config=config)
+        runner.vllm_config.load_config.download_dir = download_dir
 
         with (
-            patch.object(
-                loading, "snapshot_download", return_value=str(snapshot)
+            patch(
+                "huggingface_hub.snapshot_download", return_value=str(snapshot)
             ) as metadata,
-            patch.object(
-                loading, "download_weights_from_hf", return_value=str(snapshot)
+            patch(
+                "vllm.model_executor.model_loader.weight_utils.download_weights_from_hf",
+                return_value=str(snapshot),
             ) as download,
         ):
-            weights = loading.load_encoder_weights(loading.encoder_model_path(config))
+            backend = ModelLifecycle(
+                runner, runner._model_adapter
+            )._load_encoder_pooling()
 
         metadata.assert_called_once_with(
             repo_id="org/encoder",
             revision="main",
+            cache_dir=download_dir,
+            token=None,
+            local_files_only=False,
+            ignore_patterns=None,
             allow_patterns=["config.json", "sparse_linear.pt"],
         )
         download.assert_called_once_with(
             "org/encoder",
-            cache_dir=None,
+            cache_dir=download_dir,
             revision=snapshot.name,
             allow_patterns=["*.safetensors", "pytorch_model*.bin"],
         )
-        assert weights["probe"].tolist() == [2]
+        assert backend is not None
 
     @pytest.mark.parametrize("model_type", ["xlm-roberta", "roberta"])
     @pytest.mark.parametrize("pooling_type", ["CLS", "LAST", "MEAN"])

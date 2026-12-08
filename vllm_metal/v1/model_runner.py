@@ -73,6 +73,7 @@ from vllm_metal.distributed import (
     is_non_last_stage,
     pipeline_send,
 )
+from vllm_metal.hub import HubCache
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.multimodal import merge_multimodal_embeddings
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
@@ -397,7 +398,9 @@ class MetalModelRunner:
         self.metal_config = get_config()
         self._native_sampling_enabled = envs.VLLM_METAL_NATIVE_SAMPLING
         self._native_sampling_step = 0
-        self._model_adapter: ModelAdapter = DefaultModelAdapter()
+        self._model_adapter: ModelAdapter = DefaultModelAdapter(
+            HubCache.from_config(vllm_config)
+        )
         self._cache_policy = ModelCachePolicy(self, self._model_adapter)
         self._model_lifecycle = ModelLifecycle(self, self._model_adapter)
         self._lora = MetalLoRARuntime()
@@ -755,6 +758,7 @@ class MetalModelRunner:
             self._aux_capture = self._drafter.target_capture(self._forward_model)
         elif spec is not None and spec.uses_draft_model():
             self._drafter = DraftModelProposer.build(
+                hub=HubCache.from_config(self.vllm_config, draft=True),
                 speculative_config=spec,
                 parallel_config=self.vllm_config.parallel_config,
                 controller=self._spec_decode_controller,
