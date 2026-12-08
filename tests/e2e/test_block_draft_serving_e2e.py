@@ -137,7 +137,7 @@ def _serve(
         if draft_quantization is not None:
             import mlx.nn as nn
 
-            assert isinstance(proposer.draft_model.lm_head, nn.QuantizedLinear)
+            assert isinstance(proposer.spec.draft_model.lm_head, nn.QuantizedLinear)
         assert proposer.cache.storage is runner.paged_attention_runtime.storage
         stats = {
             "drafted": 0,
@@ -171,7 +171,7 @@ def _serve(
                 correct = baseline[prompt_index][state.generated_tokens]
                 result.draft_token_ids[0][0] = (
                     correct + 1
-                ) % proposer.model.config.vocab_size
+                ) % proposer.spec.geometry.vocab_size
                 inject_rejection = False
                 stats["injected_rejection"] += 1
             return result

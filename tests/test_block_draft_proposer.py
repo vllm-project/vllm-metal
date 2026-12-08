@@ -45,9 +45,9 @@ def proposer(request):
 def _dense_tokens(proposer, anchors, features, width):
     head = proposer.spec.head
     embeddings = head.embed_block(anchors, width)
-    hidden = _torch_forward(proposer.model, embeddings, features)
+    hidden = _torch_forward(proposer.spec.backbone_model, embeddings, features)
     if proposer.name == "DSpark":
-        return proposer.draft_model.greedy_proposal(
+        return proposer.spec.draft_model.greedy_proposal(
             mx.array(hidden).astype(embeddings.dtype), anchors
         )[0]
     return mx.argmax(
@@ -568,9 +568,9 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
     method = proposer.name.lower()
     spec.method = method
     if proposer.name == "DSpark":
-        model = proposer.draft_model
+        model = proposer.spec.draft_model
     else:
-        model = proposer.model
+        model = proposer.spec.backbone_model
         embed = proposer.spec.head.embed
         runner._target_input_embeddings = embed
         runner._forward_model = SimpleNamespace(

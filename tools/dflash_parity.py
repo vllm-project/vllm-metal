@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qualify paged DFlash capture and block logits against a local MLX reference."""
+"""Qualify paged DFlash capture and block logits against a local official MLX reference.
+
+This compares model forwards, not serving throughput or generated sequences.
+Pass local target/draft snapshots and model_mlx.py from the revision in the docs.
+"""
 
 from __future__ import annotations
 
@@ -30,6 +34,10 @@ from vllm_metal.v1.block_draft_paged import BlockDraftPagedCache
 from vllm_metal.v1.dflash import DFlashTargetCapture, dflash_spec, load_dflash
 from vllm_metal.v1.draft_checkpoint import load_draft_weights
 
+# Every function that decides which weights produce the numbers in a report.
+# load_dflash validates the target and the config; load_draft_weights applies
+# the tensor, precision and finite-value rules; DFlashTargetCapture.run
+# produces the target features the draft reads; compile_block runs the draft.
 NATIVE_SOURCES = (
     load_dflash,
     load_draft_weights,
@@ -38,11 +46,14 @@ NATIVE_SOURCES = (
 )
 
 
-def _make_cache(spec_obj, max_length: int, block_size: int = 16):
-    cfg = spec_obj.geometry
+def make_paged_cache(spec, max_length: int, block_size: int = 16):
+    """Bind a block-draft spec to two interleaved rows of pages in one allocation."""
+    cfg = spec.geometry
     pages_per_row = (max_length + block_size - 1) // block_size
     num_blocks = pages_per_row * 2 + 1
-    names = tuple(f"dflash_layers.{i}.self_attn" for i in range(cfg.num_hidden_layers))
+    names = tuple(
+        f"{cfg.name.lower()}_layers.{i}.self_attn" for i in range(cfg.num_hidden_layers)
+    )
     kv_spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=cfg.num_key_value_heads,
@@ -75,12 +86,17 @@ def _make_cache(spec_obj, max_length: int, block_size: int = 16):
     )
     tables = [list(range(1 + row, num_blocks, 2)) for row in range(2)]
     return (
-        BlockDraftPagedCache(spec_obj, storage, names, max_model_len=max_length),
+        BlockDraftPagedCache(spec, storage, names, max_model_len=max_length),
         tables,
     )
 
 
-def qualify(target_path: Path, draft_path: Path, reference_path: Path) -> dict:
+def qualify(
+    target_path: Path,
+    draft_path: Path,
+    reference_path: Path,
+) -> dict:
+    # Loading arbitrary remote Python is deliberately not part of this tool.
     spec = importlib.util.spec_from_file_location("dflash_reference", reference_path)
     if spec is None or spec.loader is None:
         raise ValueError("Reference must be a local model_mlx.py file")
@@ -94,6 +110,7 @@ def qualify(target_path: Path, draft_path: Path, reference_path: Path) -> dict:
     target, tokenizer = load(str(target_path))
     embed = target.model.embed_tokens
     project = embed.as_linear if target.args.tie_word_embeddings else target.lm_head
+    # Read the reference configuration independently from the checkpoint JSON.
     raw = json.loads((draft_path / "config.json").read_text())
     values = {
         field.name: raw[field.name]
@@ -113,6 +130,7 @@ def qualify(target_path: Path, draft_path: Path, reference_path: Path) -> dict:
         "Explain how a computer works in simple terms.",
         "Write a Python function that adds two numbers and explain it.",
     ]
+    # MLX switches from vector to full attention above eight block queries.
     widths = sorted(
         {
             2,
@@ -120,7 +138,7 @@ def qualify(target_path: Path, draft_path: Path, reference_path: Path) -> dict:
             draft.config.block_size,
         }
     )
-    cache, tables = _make_cache(
+    cache, tables = make_paged_cache(
         dflash_spec(draft, embed=embed, project=project),
         max_length=1025 + draft.config.block_size,
     )
@@ -141,6 +159,9 @@ def qualify(target_path: Path, draft_path: Path, reference_path: Path) -> dict:
             try:
                 reference._patch_model(target, ref_draft.config.target_layer_ids)
                 ref_logits = target(tokens)
+                # The MLX hook observes pre-norm decoder outputs. Match the HF
+                # hidden_states[lid + 1] contract used by the PyTorch reference
+                # when a checkpoint requests the final target layer.
                 ref_features = tuple(
                     target.model.norm(feature)
                     if lid == ref_draft.config.num_target_layers - 1

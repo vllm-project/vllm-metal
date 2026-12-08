@@ -152,9 +152,11 @@ def test_candidate_limit_resolves_explicit_option_before_checkpoint(
 
     monkeypatch.setattr(block_draft_proposer, "load_dspark", load)
     proposer = BlockDraftProposer.build(runner)
-    assert proposer.draft_topk == expected
+    assert proposer.spec.head.draft_topk == expected
     assert proposer.max_model_len == 32
-    assert isinstance(proposer.draft_model.lm_head, nn.QuantizedLinear) == quantized
+    assert (
+        isinstance(proposer.spec.draft_model.lm_head, nn.QuantizedLinear) == quantized
+    )
 
 
 @pytest.mark.parametrize("source", ["explicit", "checkpoint"])
@@ -244,7 +246,7 @@ def test_profile_materializes_dspark_owned_heads(
 
     def record(state, anchors, **kwargs):
         observed.append(
-            (anchors.shape, kwargs["num_draft_tokens"], proposer.draft_topk)
+            (anchors.shape, kwargs["num_draft_tokens"], proposer.spec.head.draft_topk)
         )
         return decode(state, anchors, **kwargs)
 

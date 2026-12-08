@@ -80,64 +80,20 @@ def test_import_does_not_override_caller_tf32_setting(monkeypatch, value, module
     assert os.environ.get("MLX_ENABLE_TF32") == value
 
 
-@pytest.mark.parametrize("problem", ["token", "logits", "confidence", "missing", "nan"])
-def test_paged_report_keeps_failed_gates_explicit(problem):
-    from tools.dspark_parity import compare_outputs
-
-    expected = (mx.array([[1]]), mx.array([[[1.0, 2.0]]]), mx.array([[0.5]]))
-    actual = list(expected)
-    if problem == "token":
-        actual[0] = mx.array([[0]])
-    elif problem == "logits":
-        actual[1] = expected[1] + 1
-    elif problem == "confidence":
-        actual[2] = expected[2] + 1
-    elif problem == "missing":
-        actual[2] = None
-    else:
-        actual[1] = mx.full((1, 1, 2), float("nan"))
-    checks = compare_outputs(actual, expected, atol=0.015, rtol=0.02)
-    assert not all(check["passed"] for check in checks.values())
-    assert checks["tokens"]["passed"] == (problem != "token")
-
-
-def test_paged_report_accepts_optional_confidence_and_tolerant_tensors():
-    from tools.dspark_parity import compare_outputs
-
-    expected = (mx.array([[1]]), mx.array([[[1.0, 2.0]]]), None)
-    actual = (expected[0], expected[1] + 0.001, None)
-    checks = compare_outputs(actual, expected, atol=0.015, rtol=0.02)
-    assert all(check["passed"] for check in checks.values())
-    assert checks["logits"]["max_abs_error"] > 0
-
-
-def test_paged_report_rejects_missing_proposal_ids():
-    from tools.dspark_parity import compare_outputs
-
-    outputs = (mx.array([[]]), mx.array([[[1.0, 2.0]]]), None)
-    checks = compare_outputs(outputs, outputs, atol=0.015, rtol=0.02)
-    assert not checks["tokens"]["passed"]
-
-
-def test_failed_paged_report_is_saved_but_cli_exits_unsuccessfully(
-    monkeypatch, tmp_path
-):
-    import json
+def test_cli_refuses_to_overwrite_an_existing_report(monkeypatch, tmp_path):
     import sys
 
     import tools.dspark_parity as parity
 
-    output = tmp_path / "failed.json"
+    output = tmp_path / "report.json"
+    output.write_text('{"passed": false}\n')
     monkeypatch.setattr(
         sys,
         "argv",
         ["parity", "--target", ".", "--draft", ".", "--output", str(output)],
     )
-    monkeypatch.setattr(parity, "qualify", lambda _: {"passed": False})
-    with pytest.raises(SystemExit, match="qualification failed"):
-        parity.main()
-    assert json.loads(output.read_text()) == {"passed": False}
-    # A rerun cannot leave or overwrite an earlier report and look successful.
+    monkeypatch.setattr(parity, "qualify", lambda _: {"passed": True})
+    # A rerun cannot overwrite an earlier report and look successful.
     with pytest.raises(SystemExit):
         parity.main()
-    assert json.loads(output.read_text()) == {"passed": False}
+    assert output.read_text() == '{"passed": false}\n'

@@ -300,6 +300,26 @@ def test_target_capture_rejects_incompatible_model():
         DFlashTargetCapture(target, replace(_config(), num_target_layers=5))
 
 
+def test_batched_one_token_drafts_use_contiguous_quantized_head_inputs():
+    # Only discriminates on a Metal GPU, where a strided input can select a
+    # different quantized kernel than a contiguous one. Small hidden sizes do
+    # not show the difference, so use 1024.
+    config = replace(_config(), hidden_size=1024, intermediate_size=64, vocab_size=4096)
+    model = DFlashModel(config)
+    model.set_dtype(mx.bfloat16)
+    embedding = nn.Embedding(config.vocab_size, config.hidden_size)
+    embedding.set_dtype(mx.bfloat16)
+    embedding = nn.QuantizedEmbedding.from_embedding(embedding, group_size=64, bits=4)
+    head = ParallelProposalHead(model, embed=embedding, project=embedding.as_linear)
+    state = mx.random.normal((4, 2, config.hidden_size), key=mx.random.key(0))
+    state = state.astype(mx.bfloat16)
+    expected = embedding.as_linear(mx.contiguous(model.norm(state)[:, 1:]))
+    actual = head.decode(state, mx.array([2, 3, 4, 5]), num_draft_tokens=1)
+    np.testing.assert_array_equal(
+        np.array(actual.astype(mx.float32)), np.array(expected.astype(mx.float32))
+    )
+
+
 @pytest.mark.parametrize(
     "dtype",
     [mx.int8, mx.uint8, mx.int16, mx.uint16, mx.int32, mx.uint32, mx.int64, mx.uint64],
