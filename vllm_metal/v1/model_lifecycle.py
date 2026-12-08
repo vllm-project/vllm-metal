@@ -420,10 +420,14 @@ class ModelLifecycle:
         )
         if expert_cache_bytes and (use_mlx_vlm or awq_loader is not None):
             raise NotImplementedError(
-                "MoE expert offloading supports mlx-lm text and GGUF checkpoints "
-                "only, not AWQ or multimodal models."
+                "MoE expert offloading supports mlx-lm text models and their GGUF "
+                "files only, not AWQ models or models that load through MLX-VLM."
             )
 
+        inkling_text = (
+            not is_vlm
+            and getattr(model_config.hf_config, "model_type", None) == "inkling2_loop"
+        )
         if is_gguf:
             load_label = "GGUF model"
             model = self._load_gguf_text_model(
@@ -431,6 +435,8 @@ class ModelLifecycle:
                 target_dtype,
                 expert_cache_bytes,
             )
+            if inkling_text:
+                model = model.language_model
 
         elif use_mlx_vlm:
             load_label = "MLX-VLM model"
@@ -448,11 +454,6 @@ class ModelLifecycle:
                     "*.txt",
                     "*.jinja",
                 ],
-            )
-            inkling_text = (
-                not is_vlm
-                and getattr(model_config.hf_config, "model_type", None)
-                == "inkling2_loop"
             )
             model = mlx_vlm_load_model(model_path, lazy=lazy_weights or inkling_text)
             if inkling_text:

@@ -1247,6 +1247,59 @@ class TestModelLifecycle:
             "and thread it to the owner"
         )
 
+    def test_inkling_gguf_serves_its_language_model(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The GGUF loader builds the whole mlx-vlm model. The runner holds its
+        language model, as for the checkpoint, so Inkling's load checks run."""
+        text_model = SimpleNamespace(
+            config=_text_config(model_type="inkling2_loop_text")
+        )
+        model = SimpleNamespace(
+            config=_text_config(model_type="inkling2_loop"), language_model=text_model
+        )
+
+        class _StubGGUFLoader:
+            def __init__(
+                self,
+                gguf_path: str,
+                *,
+                config_dir: str,
+                target_dtype: object,
+                expert_cache_bytes: int,
+            ) -> None:
+                self.expert_store = None
+
+            def load(self) -> object:
+                return model
+
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm_metal.gguf.loader",
+            SimpleNamespace(GGUFModelLoader=_StubGGUFLoader),
+        )
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        lifecycle, runner = _make_lifecycle(
+            model_config=_runner_model_config(
+                model=str(config_dir),
+                quantization="gguf",
+                model_weights="stub-model.gguf",
+                hf_config=SimpleNamespace(model_type="inkling2_loop"),
+            )
+        )
+        runner.vllm_config.speculative_config = SimpleNamespace(
+            method="ngram", draft_load_config=None, draft_model_config=None
+        )
+
+        with pytest.raises(
+            NotImplementedError,
+            match="Inkling Mini currently requires single-GPU text generation",
+        ):
+            lifecycle.load()
+
+        assert runner.model is text_model
+
     def test_non_gguf_model_does_not_route_or_import_gguf(
         self,
         monkeypatch: pytest.MonkeyPatch,

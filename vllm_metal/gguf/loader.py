@@ -77,7 +77,7 @@ GGUFWrapper = GGUFLinear | GGUFEmbedding | GGUFSwitchLinear
 
 @dataclass(frozen=True)
 class _FileTensor:
-    """One part of a merged GGUF tensor, laid out like the reader's tensors."""
+    """A tensor the loader derives from the file's, laid out like the reader's."""
 
     name: str
     tensor_type: gguf.GGMLQuantizationType
@@ -190,9 +190,11 @@ class GGUFModelLoader:
             )
 
         try:
-            # Replace each tensor llama.cpp merged with its parts, as in an
-            # unmerged file.
-            tensors = self._unmerge_tensors(reader, adapter)
+            # Replace each tensor llama.cpp merged with its parts, and each
+            # parameter it split per layer with their stack, as the model has them.
+            tensors = self._stack_tensors(
+                self._unmerge_tensors(reader, adapter), adapter
+            )
 
             # Split tensors into wrapper installs, plain weights, and side biases.
             partition = self._partition(
@@ -421,6 +423,29 @@ class GGUFModelLoader:
                 f"GGUF tensor {tensor.name!r} shape {actual} != expected "
                 f"{merged_parts.shape}, the rows of {stacked}."
             )
+
+    @staticmethod
+    def _stack_tensors(
+        tensors: Iterable[Any], adapter: GGUFModelAdapter
+    ) -> Iterator[Any]:
+        """Yield ``tensors`` with the per-layer parts of a split parameter stacked.
+
+        Each part goes to the row the adapter gives it; the stack's shape is
+        checked against the live parameter like any other tensor's.
+        """
+        stacks: dict[str, dict[int, Any]] = {}
+        for tensor in tensors:
+            part = adapter.split_part(tensor.name)
+            if part is None:
+                yield tensor
+                continue
+            name, row = part
+            stacks.setdefault(name, {})[row] = tensor
+        for name, parts_by_row in stacks.items():
+            parts = [parts_by_row[row] for row in sorted(parts_by_row)]
+            data = np.stack([part.data for part in parts])
+            shape = np.array([*parts[0].shape, len(parts)], parts[0].shape.dtype)
+            yield _FileTensor(name, parts[0].tensor_type, shape, data)
 
     def _partition(
         self,
