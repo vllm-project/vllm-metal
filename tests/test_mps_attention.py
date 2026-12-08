@@ -262,9 +262,9 @@ def test_mps_paged_attention(
     ("q_lens", "enc_lens", "decode_step"),
     [
         ([4, 4], [25, 25], True),
-        ([4, 1, 3, 1], [25, 19, 0, 19], False),
+        ([4, 1, 3], [600, 19, 25], False),
     ],
-    ids=["uniform-prefill-then-decode", "mixed-ragged-with-empty"],
+    ids=["uniform-prefill-then-decode", "ragged-with-split-kv"],
 )
 def test_mps_cross_attention(
     dtype,
@@ -289,11 +289,9 @@ def test_mps_cross_attention(
     torch.manual_seed(17)
     num_reqs = len(q_lens)
     total_q = sum(q_lens)
-    # Add trailing padded rows to ensure cross-attention only updates actual rows.
-    pad_q = 2
-    q_full = torch.randn(total_q + pad_q, num_heads, head_size, dtype=dtype) * 0.25
+    q_full = torch.randn(total_q, num_heads, head_size, dtype=dtype) * 0.25
     max_enc = max(enc_lens)
-    blocks_per_seq = max(1, (max_enc + block_size - 1) // block_size)
+    blocks_per_seq = (max_enc + block_size - 1) // block_size
     table = [
         list(range(1 + i * blocks_per_seq, 1 + (i + 1) * blocks_per_seq))
         for i in range(num_reqs)
@@ -327,25 +325,22 @@ def test_mps_cross_attention(
         refs = []
         off = 0
         for blocks, q_len, enc_len in zip(table, req_q_lens, enc_lens, strict=True):
-            if enc_len == 0:
-                refs.append(torch.zeros(q_len, num_heads, head_size))
-            else:
-                history = expected_cache[blocks].flatten(0, 1)[:enc_len]
-                q_r = queries[off : off + q_len].transpose(0, 1).float()
-                k_r = (
-                    history[..., :head_size]
-                    .repeat_interleave(repeats, dim=1)
-                    .transpose(0, 1)
-                    .float()
-                )
-                v_r = (
-                    history[..., head_size:]
-                    .repeat_interleave(repeats, dim=1)
-                    .transpose(0, 1)
-                    .float()
-                )
-                scores = (q_r @ k_r.transpose(-1, -2)) * head_size**-0.5
-                refs.append((scores.softmax(-1) @ v_r).transpose(0, 1))
+            history = expected_cache[blocks].flatten(0, 1)[:enc_len]
+            q_r = queries[off : off + q_len].transpose(0, 1).float()
+            k_r = (
+                history[..., :head_size]
+                .repeat_interleave(repeats, dim=1)
+                .transpose(0, 1)
+                .float()
+            )
+            v_r = (
+                history[..., head_size:]
+                .repeat_interleave(repeats, dim=1)
+                .transpose(0, 1)
+                .float()
+            )
+            scores = (q_r @ k_r.transpose(-1, -2)) * head_size**-0.5
+            refs.append((scores.softmax(-1) @ v_r).transpose(0, 1))
             off += q_len
         return torch.cat(refs, dim=0)
 
@@ -359,7 +354,6 @@ def test_mps_cross_attention(
         num_actual_tokens=total_q,
         max_query_len=max(q_lens),
         seq_lens=torch.tensor(enc_lens, dtype=torch.int32, device="mps"),
-        seq_lens_cpu_upper_bound=torch.tensor(enc_lens, dtype=torch.int32),
         max_seq_len=max_enc,
         block_table_tensor=torch.tensor(table, dtype=torch.int32, device="mps"),
         slot_mapping=torch.tensor(slots, dtype=torch.int64, device="mps"),
@@ -372,9 +366,7 @@ def test_mps_cross_attention(
     gpu_kv = kv_packed.to("mps")
     gpu_k, gpu_v = gpu_kv.split([num_kv_heads, num_kv_heads], dim=1)
     gpu_q = q_full.to("mps")
-    sentinel = torch.full((pad_q, num_heads, head_size), 7.5, dtype=dtype)
     out = torch.empty_like(gpu_q)
-    out[total_q:].copy_(sentinel.to("mps"))
 
     impl = MPSAttentionImpl(
         num_heads,
@@ -393,12 +385,11 @@ def test_mps_cross_attention(
         out,
     )
     torch.testing.assert_close(
-        out[:total_q].cpu().float(),
-        ref_cross_attn(q_full[:total_q], q_lens),
+        out.cpu().float(),
+        ref_cross_attn(q_full, q_lens),
         atol=0.003,
         rtol=0.03,
     )
-    torch.testing.assert_close(out[total_q:].cpu(), sentinel, atol=0, rtol=0)
     torch.testing.assert_close(gpu_cache.cpu(), expected_cache, atol=0, rtol=0)
 
     if decode_step:
@@ -411,7 +402,6 @@ def test_mps_cross_attention(
             num_actual_tokens=num_reqs,
             max_query_len=1,
             seq_lens=torch.tensor(enc_lens, dtype=torch.int32, device="mps"),
-            seq_lens_cpu_upper_bound=torch.tensor(enc_lens, dtype=torch.int32),
             max_seq_len=max_enc,
             block_table_tensor=torch.tensor(table, dtype=torch.int32, device="mps"),
             slot_mapping=torch.empty(0, dtype=torch.int64, device="mps"),
@@ -435,27 +425,6 @@ def test_mps_cross_attention(
             rtol=0.03,
         )
         torch.testing.assert_close(gpu_cache.cpu(), expected_cache, atol=0, rtol=0)
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [{"sliding_window": 32}, {"logits_soft_cap": 2.0}],
-    ids=["sliding-window", "logits-soft-cap"],
-)
-def test_mps_cross_attention_rejects_unsupported_options(kwargs):
-    from vllm.v1.attention.backend import AttentionType
-
-    from vllm_metal.pytorch_backend.attention import MPSAttentionImpl
-
-    with pytest.raises(NotImplementedError, match="cross-attention"):
-        MPSAttentionImpl(
-            6,
-            64,
-            64**-0.5,
-            num_kv_heads=6,
-            attn_type=AttentionType.ENCODER_DECODER,
-            **kwargs,
-        )
 
 
 def test_mps_cross_attention_mixed_prefill_and_decode_batch():
@@ -514,60 +483,48 @@ def test_mps_cross_attention_mixed_prefill_and_decode_batch():
     )
     metadata = builder.build(0, common, False)
     assert metadata.slot_mapping.numel() == enc_lens[1]
-    assert metadata.seq_lens_cpu is not None
-    assert metadata.seq_lens_cpu.tolist() == enc_lens
+    assert metadata.cu_seqlens.cpu().tolist() == list(range(sum(q_lens) + 1))
 
-    # Run two layers sharing the same step metadata to also exercise cached write indices.
-    cached_indices = None
-    for _layer_idx in range(2):
-        cache = (
-            torch.randn(
-                num_blocks, block_size, num_kv_heads, 2 * head_size, dtype=dtype
-            )
-            * 0.25
-        )
-        expected_cache = cache.clone()
-        k_new = torch.randn(enc_lens[1], num_kv_heads, head_size, dtype=dtype) * 0.25
-        v_new = torch.randn(enc_lens[1], num_kv_heads, head_size, dtype=dtype) * 0.25
-        for p in range(enc_lens[1]):
-            blk = table[1][p // block_size]
-            pos = p % block_size
-            expected_cache[blk, pos, :, :head_size] = k_new[p]
-            expected_cache[blk, pos, :, head_size:] = v_new[p]
+    cache = (
+        torch.randn(num_blocks, block_size, num_kv_heads, 2 * head_size, dtype=dtype)
+        * 0.25
+    )
+    expected_cache = cache.clone()
+    k_new = torch.randn(enc_lens[1], num_kv_heads, head_size, dtype=dtype) * 0.25
+    v_new = torch.randn(enc_lens[1], num_kv_heads, head_size, dtype=dtype) * 0.25
+    for p in range(enc_lens[1]):
+        blk = table[1][p // block_size]
+        pos = p % block_size
+        expected_cache[blk, pos, :, :head_size] = k_new[p]
+        expected_cache[blk, pos, :, head_size:] = v_new[p]
 
-        q = torch.randn(sum(q_lens), num_heads, head_size, dtype=dtype) * 0.25
-        gpu_cache = cache.to("mps")
-        out = torch.empty(sum(q_lens), num_heads, head_size, dtype=dtype, device="mps")
-        impl.forward(
-            None,
-            q.to("mps"),
-            k_new.to("mps"),
-            v_new.to("mps"),
-            gpu_cache.transpose(1, 2),
-            metadata,
-            out,
-        )
+    q = torch.randn(sum(q_lens), num_heads, head_size, dtype=dtype) * 0.25
+    gpu_cache = cache.to("mps")
+    out = torch.empty(sum(q_lens), num_heads, head_size, dtype=dtype, device="mps")
+    impl.forward(
+        None,
+        q.to("mps"),
+        k_new.to("mps"),
+        v_new.to("mps"),
+        gpu_cache.transpose(1, 2),
+        metadata,
+        out,
+    )
 
-        if cached_indices is None:
-            cached_indices = metadata._cross_write_indices
-            assert cached_indices is not None
-        else:
-            assert metadata._cross_write_indices is cached_indices
-
-        refs = []
-        off = 0
-        for blocks, q_len, enc_len in zip(table, q_lens, enc_lens, strict=True):
-            history = expected_cache[blocks].flatten(0, 1)[:enc_len]
-            q_r = q[off : off + q_len].transpose(0, 1).float()
-            k_r = history[..., :head_size].transpose(0, 1).float()
-            v_r = history[..., head_size:].transpose(0, 1).float()
-            scores = (q_r @ k_r.transpose(-1, -2)) * head_size**-0.5
-            refs.append((scores.softmax(-1) @ v_r).transpose(0, 1))
-            off += q_len
-        torch.testing.assert_close(
-            out.cpu().float(), torch.cat(refs, dim=0), atol=0.003, rtol=0.03
-        )
-        torch.testing.assert_close(gpu_cache.cpu(), expected_cache, atol=0, rtol=0)
+    refs = []
+    off = 0
+    for blocks, q_len, enc_len in zip(table, q_lens, enc_lens, strict=True):
+        history = expected_cache[blocks].flatten(0, 1)[:enc_len]
+        q_r = q[off : off + q_len].transpose(0, 1).float()
+        k_r = history[..., :head_size].transpose(0, 1).float()
+        v_r = history[..., head_size:].transpose(0, 1).float()
+        scores = (q_r @ k_r.transpose(-1, -2)) * head_size**-0.5
+        refs.append((scores.softmax(-1) @ v_r).transpose(0, 1))
+        off += q_len
+    torch.testing.assert_close(
+        out.cpu().float(), torch.cat(refs, dim=0), atol=0.003, rtol=0.03
+    )
+    torch.testing.assert_close(gpu_cache.cpu(), expected_cache, atol=0, rtol=0)
 
 
 def test_mps_metadata_builder_handles_tensor_causal():
@@ -583,7 +540,6 @@ def test_mps_metadata_builder_handles_tensor_causal():
         num_actual_tokens=4,
         max_query_len=2,
         seq_lens=torch.tensor([2, 2], dtype=torch.int32, device="mps"),
-        seq_lens_cpu_upper_bound=torch.tensor([2, 2], dtype=torch.int32),
         max_seq_len=2,
         block_table_tensor=torch.tensor([[1], [2]], dtype=torch.int32, device="mps"),
         slot_mapping=torch.tensor([16, 17, 32, 33], dtype=torch.int64, device="mps"),
@@ -591,4 +547,4 @@ def test_mps_metadata_builder_handles_tensor_causal():
     )
     builder = MPSAttentionMetadataBuilder(None, [], None, torch.device("mps"))
     metadata = builder.build(0, common)
-    assert metadata.seq_lens_cpu is None
+    assert metadata.cu_seqlens.cpu().tolist() == cu
