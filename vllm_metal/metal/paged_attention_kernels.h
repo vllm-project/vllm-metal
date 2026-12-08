@@ -102,11 +102,10 @@ inline int select_gqa_sub_group(
     size_t max_shmem = 16640) {
   const int full_group = num_heads / num_kv_heads;
   if (kv_splits > 1) {
-    for (int sg : {16, 12, 8, 6, 4, 3, 2, 1}) {
+    for (int sg = kGqaMaxSimdgroups / kv_splits; sg >= 1; --sg) {
       if (num_heads % sg != 0) continue;
       if (full_group >= 4 && (sg > full_group || full_group % sg != 0)) continue;
       if (full_group < 4 && (sg > 4 || sg % full_group != 0)) continue;
-      if (sg * kv_splits > 32) continue;
       if (gqa_kv_splits_threadgroup_bytes(sg, kv_splits, head_size) > max_shmem) {
         continue;
       }
@@ -115,7 +114,7 @@ inline int select_gqa_sub_group(
     return 0;
   }
   if (full_group >= 4) {
-    return std::min(full_group, 32);
+    return gqa_group_part(full_group);
   }
   for (int sg : {4, 3, 2}) {
     if (sg >= full_group && sg % full_group == 0 && num_heads % sg == 0) {
@@ -138,7 +137,9 @@ inline int select_gqa_kv_splits(
   // Keep multi-request batches <= 8.5 KB shmem so 3+ threadgroups co-reside per core.
   const size_t max_shmem = requests > 2 ? 8448 : 16640;
   const int64_t num_pages = (visible_bound + block_size - 1) / block_size;
-  for (int splits : {8, 4, 2}) {
+  // Heads first: sibling heads share each KV load, so splits only fill the
+  // simdgroups the heads leave.
+  for (int splits : {2, 4, 8}) {
     if (splits > num_pages) continue;
     if (select_gqa_sub_group(
             num_heads, num_kv_heads, splits, head_size, max_shmem) > 0) {
