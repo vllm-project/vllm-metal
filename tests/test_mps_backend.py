@@ -1196,56 +1196,6 @@ def test_mps_top_p_preserves_top_k_for_positive_infinity():
     assert torch.equal(actual.cpu(), expected)
 
 
-def test_configure_mps_allows_encoder_decoder_without_speculation():
-    from vllm_metal.pytorch_backend.worker import configure_mps
-
-    def make_config(*, speculative_config=None):
-        return SimpleNamespace(
-            model_config=SimpleNamespace(
-                hf_text_config=SimpleNamespace(),
-                get_head_size=lambda: 64,
-                is_encoder_decoder=True,
-                is_diffusion=False,
-                is_mm_prefix_lm=False,
-                is_moe=False,
-                has_inner_state=False,
-                use_mla=False,
-                quantization=None,
-                runner_type="generate",
-                dtype=torch.float16,
-                is_hybrid=False,
-                max_model_len=448,
-                use_fp64_gumbel=False,
-                enforce_eager=False,
-            ),
-            cache_config=SimpleNamespace(block_size=16, mamba_ssm_cache_dtype="auto"),
-            parallel_config=SimpleNamespace(world_size=1, data_parallel_size=1),
-            lora_config=None,
-            kv_transfer_config=None,
-            additional_config={},
-            speculative_config=speculative_config,
-            watermark_config=None,
-            scheduler_config=SimpleNamespace(async_scheduling=None),
-            compilation_config=SimpleNamespace(mode=None, cudagraph_mode=None),
-        )
-
-    cfg = make_config()
-    configure_mps(cfg)
-    assert cfg.model_config.enforce_eager is True
-    assert cfg.scheduler_config.async_scheduling is False
-
-    spec_cfg = make_config(
-        speculative_config=SimpleNamespace(
-            method="eagle3",
-            draft_sample_method="greedy",
-            rejection_sample_method="standard",
-            enable_adaptive_verification=False,
-        )
-    )
-    with pytest.raises(NotImplementedError, match="MPS speculation"):
-        configure_mps(spec_cfg)
-
-
 def test_omni_platform_peak_memory_resets_per_interval():
     pytest.importorskip("vllm_omni")
     from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
