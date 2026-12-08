@@ -19,8 +19,8 @@ from vllm.v1.kv_cache_interface import (
 
 from tests.test_dflash import _config, _torch_forward
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.v1.block_draft_paged import BlockDraftPagedCache
-from vllm_metal.v1.dflash import DFlashModel, dflash_spec
+from vllm_metal.v1.spec_decode.block_draft_paged import BlockDraftPagedCache
+from vllm_metal.v1.spec_decode.dflash import DFlashModel, dflash_spec
 
 
 def make_cache(dtype=mx.float16, *, block_size=16):

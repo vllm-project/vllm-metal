@@ -22,7 +22,7 @@ from mlx_vlm.speculative.drafters.inkling2_dspark import (
 from mlx_vlm.speculative.drafters.inkling2_dspark.split import Inkling2DSparkSplitter
 
 from vllm_metal.patches.aux_hidden_states import NativeBackboneCapture
-from vllm_metal.v1.draft_checkpoint import (
+from vllm_metal.v1.spec_decode.draft_checkpoint import (
     load_draft_weights,
     validate_anchor_metadata,
 )
@@ -272,7 +272,10 @@ class RNNMarkovProposalHead:
 
 def inkling2_dspark_spec(model: Inkling2DSparkModel, *, target_model: nn.Module) -> Any:
     """Build a :class:`BlockDraftSpec` for mlx-vlm's Inkling 2 DSpark model."""
-    from vllm_metal.v1.block_draft_paged import BlockDraftGeometry, BlockDraftSpec
+    from vllm_metal.v1.spec_decode.block_draft_paged import (
+        BlockDraftGeometry,
+        BlockDraftSpec,
+    )
 
     model.bind(target_model)
     cfg = model.config

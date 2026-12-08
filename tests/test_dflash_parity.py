@@ -14,7 +14,7 @@ from tools.attention_bench_utils import (
     native_source_hashes,
     source_file_hashes,
 )
-from vllm_metal.v1.draft_checkpoint import load_draft_weights
+from vllm_metal.v1.spec_decode.draft_checkpoint import load_draft_weights
 
 
 @pytest.mark.parametrize(

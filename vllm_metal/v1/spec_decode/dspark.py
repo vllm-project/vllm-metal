@@ -45,18 +45,18 @@ from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_Q4,
     DSPARK_Q4_GROUP_SIZE,
 )
-from vllm_metal.v1.block_draft_paged import (
+from vllm_metal.v1.spec_decode.block_draft_paged import (
     BlockDraftGeometry,
     BlockDraftSpec,
     ConcatLinearMixer,
 )
-from vllm_metal.v1.dflash import (
+from vllm_metal.v1.spec_decode.dflash import (
     DFlashConfig,
     DFlashModel,
     DFlashTargetCapture,
     Qwen3BlockLayers,
 )
-from vllm_metal.v1.draft_checkpoint import (
+from vllm_metal.v1.spec_decode.draft_checkpoint import (
     COMMON_DRAFT_OPTIONS,
     default_rope_theta,
     load_draft_weights,

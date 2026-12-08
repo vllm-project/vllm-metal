@@ -26,11 +26,11 @@ from vllm_metal.attention.block_tables import build_block_tables
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.metal import get_ops
-from vllm_metal.v1.draft_checkpoint import (
+from vllm_metal.v1.spec_decode.draft_checkpoint import (
     validate_anchor_metadata,
     validate_num_draft_tokens,
 )
-from vllm_metal.v1.proposer import validate_scheduler_blocks
+from vllm_metal.v1.spec_decode.proposer import validate_scheduler_blocks
 
 if TYPE_CHECKING:
     from vllm_metal.patches.aux_hidden_states import TargetAuxCapture

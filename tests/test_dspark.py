@@ -12,8 +12,11 @@ import torch.nn.functional as functional
 from mlx.utils import tree_flatten
 
 from tests.test_dflash import _config, _target_config
-from vllm_metal.v1.draft_checkpoint import COMMON_DRAFT_OPTIONS, load_draft_weights
-from vllm_metal.v1.dspark import DSparkConfig, DSparkModel, load_dspark
+from vllm_metal.v1.spec_decode.draft_checkpoint import (
+    COMMON_DRAFT_OPTIONS,
+    load_draft_weights,
+)
+from vllm_metal.v1.spec_decode.dspark import DSparkConfig, DSparkModel, load_dspark
 
 
 def config(**kwargs):
@@ -448,7 +451,7 @@ def test_sharded_checkpoint_rejected(tmp_path, extra_file):
 @pytest.mark.parametrize("name", list(COMMON_DRAFT_OPTIONS))
 def test_shared_unsupported_semantics_rejected_by_both_drafters(name):
     from tests.test_dflash import _raw
-    from vllm_metal.v1.dflash import DFlashConfig
+    from vllm_metal.v1.spec_decode.dflash import DFlashConfig
 
     expected = COMMON_DRAFT_OPTIONS[name]
     invalid = (

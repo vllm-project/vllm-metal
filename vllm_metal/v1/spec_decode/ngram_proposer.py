@@ -4,9 +4,9 @@
 An :class:`NgramProposer` drafts by matching the longest suffix n-gram of each
 request's committed token history against an earlier occurrence and copying the
 tokens that followed it (vLLM ``method="ngram"``). Unlike
-:class:`vllm_metal.v1.draft_model_proposer.DraftModelProposer` it loads no model
+:class:`vllm_metal.v1.spec_decode.draft_model_proposer.DraftModelProposer` it loads no model
 and keeps no KV cache: the matching is the pure-Python + Numba KMP kernel in
-:mod:`vllm_metal.v1.ngram_matcher`, which this class wraps.
+:mod:`vllm_metal.v1.spec_decode.ngram_matcher`, which this class wraps.
 
 The wrapper's only job is to translate the per-step :class:`ProposeContext` into
 the runtime draft count and array arguments that the matcher's stateless
@@ -40,19 +40,19 @@ import numpy as np
 from vllm.logger import init_logger
 from vllm.v1.outputs import DraftTokenIds
 
-from vllm_metal.v1.ngram_matcher import NgramMatcher
-from vllm_metal.v1.proposer import NoOwnKVProposer
+from vllm_metal.v1.spec_decode.ngram_matcher import NgramMatcher
+from vllm_metal.v1.spec_decode.proposer import NoOwnKVProposer
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from vllm.config import VllmConfig
 
-    from vllm_metal.v1.proposer import ProposeContext
     from vllm_metal.v1.spec_decode import (
         PagedDecodeSegment,
         SpeculativeDecodeController,
     )
+    from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 logger = init_logger(__name__)
 
@@ -70,7 +70,7 @@ _COOLDOWN_STEPS = 8
 
 
 class NgramProposer(NoOwnKVProposer):
-    """:class:`vllm_metal.v1.proposer.MetalProposer` backed by :class:`NgramMatcher`."""
+    """:class:`vllm_metal.v1.spec_decode.proposer.MetalProposer` backed by :class:`NgramMatcher`."""
 
     def __init__(
         self,

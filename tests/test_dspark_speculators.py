@@ -11,7 +11,7 @@ import pytest
 
 from tests.test_dflash import _target_config
 from tests.test_dspark import array, checkpoint, config, raw_config
-from vllm_metal.v1.dspark import DSparkConfig, load_dspark
+from vllm_metal.v1.spec_decode.dspark import DSparkConfig, load_dspark
 
 
 def speculators_config():
