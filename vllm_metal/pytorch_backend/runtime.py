@@ -91,9 +91,7 @@ def compute_topk_scores(
     # Explicit-token logprobs remain rejected by validate_request.
     assert max_per_req_token_ids == 0
     scores = logits.float() if logits_mode else Sampler.compute_logprobs(logits)
-    # Keep upstream's compiled rank helper eager on MPS.
-    with torch.compiler.set_stance("force_eager"):
-        result = Sampler.gather_logprobs(scores, num_logprobs, sampled_token_ids.long())
+    result = Sampler.gather_logprobs(scores, num_logprobs, sampled_token_ids.long())
     if isinstance(cu_num_logits, torch.Tensor):
         return result._replace(cu_num_generated_tokens_tensor=cu_num_logits)
     return result._replace(cu_num_generated_tokens=cu_num_logits)

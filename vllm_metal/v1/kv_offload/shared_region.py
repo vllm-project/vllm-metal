@@ -68,7 +68,8 @@ class MetalSharedOffloadRegion(SharedOffloadRegion):
         self.num_chunks = num_chunks
         self._row_stride = kv_bytes_per_chunk
         self.total_size_bytes = num_chunks * kv_bytes_per_chunk
-        self._segments = [(None, 0, self.total_size_bytes)]
+        # Anonymous memory has no backing-file segments.
+        self._segments = []
 
         self.rank = rank
         if rank is not None:

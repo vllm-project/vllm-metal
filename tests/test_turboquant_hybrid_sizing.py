@@ -408,7 +408,7 @@ class TestTurboQuantHybridAlignment:
 
         record_kv_cache_layout(cache_config, "LBNHC")
         cache_config.num_gpu_blocks_override = 2
-        config = get_kv_cache_config_from_groups(vllm_config, groups, 1 << 26)
+        config = get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=2)
         config.kv_cache_layout = "LBNHC"
         monkeypatch.setattr(
             HybridPagedAttentionRuntime, "patch_model", lambda self, model: 0

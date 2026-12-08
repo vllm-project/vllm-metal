@@ -45,6 +45,7 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.config import get_config
 from vllm_metal.distributed import PipelineGroup
+from vllm_metal.hub import HubCache
 from vllm_metal.platform import MetalPlatform
 from vllm_metal.utils import set_wired_limit
 from vllm_metal.v1.cache_policy import WorkerCachePlanner, uses_metal_offloading
@@ -192,6 +193,7 @@ class MetalWorker(WorkerBase):
         if is_stt_model(
             get_model_download_path(self.model_config.model, revision=revision),
             revision=revision,
+            hub=HubCache.from_config(self.vllm_config),
         ):
             from vllm_metal.v1.stt_model_runner import STTModelRunner
 

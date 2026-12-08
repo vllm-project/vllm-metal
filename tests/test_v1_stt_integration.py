@@ -18,6 +18,7 @@ from vllm.model_executor.models.registry import ModelRegistry
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sampling_params import SamplingParams
 
+from vllm_metal.hub import HubCache
 from vllm_metal.stt.audio import (
     N_FRAMES,
     SAMPLE_RATE,
@@ -500,7 +501,7 @@ class TestSTTRunnerWorkerContract:
         download = MagicMock(return_value=str(tmp_path))
         config_download = MagicMock(return_value=str(tmp_path / "config.json"))
         monkeypatch.setattr("huggingface_hub.snapshot_download", download)
-        monkeypatch.setattr("vllm_metal.stt.detection.hf_hub_download", config_download)
+        monkeypatch.setattr("huggingface_hub.hf_hub_download", config_download)
         monkeypatch.setattr("vllm.envs.VLLM_USE_MODELSCOPE", source == "modelscope")
         monkeypatch.setenv("VLLM_METAL_MODELSCOPE_CACHE", "/model-cache")
         monkeypatch.setitem(
@@ -519,8 +520,12 @@ class TestSTTRunnerWorkerContract:
 
         vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(
-                model=model_name, revision=revision, dtype=torch.bfloat16
+                model=model_name,
+                revision=revision,
+                dtype=torch.bfloat16,
+                hf_token="test-token",
             ),
+            load_config=SimpleNamespace(download_dir="/speech-cache"),
             cache_config=SimpleNamespace(),
             scheduler_config=SimpleNamespace(),
         )
@@ -535,7 +540,15 @@ class TestSTTRunnerWorkerContract:
         )
         constructor.assert_called_once_with({"model_type": "whisper"}, mx.bfloat16)
         if source == "huggingface":
-            download.assert_called_once_with(repo_id=model_name, revision=revision)
+            download.assert_called_once_with(
+                repo_id=model_name,
+                revision=revision,
+                cache_dir="/speech-cache",
+                token="test-token",
+                allow_patterns=None,
+                ignore_patterns=None,
+                local_files_only=False,
+            )
         elif source == "modelscope":
             kwargs = {"revision": revision} if revision is not None else {}
             download.assert_called_once_with(
@@ -545,10 +558,16 @@ class TestSTTRunnerWorkerContract:
             download.assert_not_called()
 
         detection_path = model_name if source == "huggingface" else str(tmp_path)
-        assert is_stt_model(detection_path, revision=revision)
+        assert is_stt_model(
+            detection_path, revision=revision, hub=HubCache.from_config(vllm_config)
+        )
         if source == "huggingface":
             config_download.assert_called_once_with(
-                repo_id=model_name, filename="config.json", revision=revision
+                repo_id=model_name,
+                filename="config.json",
+                revision=revision,
+                cache_dir="/speech-cache",
+                token="test-token",
             )
         else:
             config_download.assert_not_called()

@@ -6,7 +6,6 @@ import multiprocessing as mp
 import os
 import random
 import signal
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -220,6 +219,7 @@ def _no_kv_commit_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 def spy_group(monkeypatch) -> SpyTransferGroup:
     """Install a spy as the KV transfer group the runner's connector uses."""
     import vllm.v1.worker.gpu.kv_connector as upstream
+    from vllm.config import VllmConfig
 
     import vllm_metal.v1.model_runner as mr
     from tests.kv_connector_spy import SpyTransferGroup
@@ -235,6 +235,6 @@ def spy_group(monkeypatch) -> SpyTransferGroup:
     monkeypatch.setattr(
         mr.MetalModelRunner,
         "_kv_connector_driver",
-        upstream.ActiveKVConnector(SimpleNamespace(kv_transfer_config=None), {}),
+        upstream.ActiveKVConnector(VllmConfig(), {}),
     )
     return group

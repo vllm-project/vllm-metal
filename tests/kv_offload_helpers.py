@@ -91,7 +91,7 @@ def make_storage(
                 block_size=spec.block_size,
             )
         ],
-        spec.page_size_bytes * num_blocks * num_layers,
+        num_blocks=num_blocks,
     )
     config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
     assert config.num_blocks == num_blocks, (config.num_blocks, num_blocks)

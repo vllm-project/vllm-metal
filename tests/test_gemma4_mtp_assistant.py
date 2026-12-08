@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from vllm_metal.hub import HubCache
 from vllm_metal.v1.gemma4_mtp import (
     GEMMA4_MTP_DRAFT_ARCHITECTURES,
     GEMMA4_MTP_DRAFT_MODEL_TYPES,
@@ -513,6 +514,7 @@ def test_loader_wraps_local_custom_shards_for_mlx_lm(
     loader.load_if_needed(
         speculative_config=_speculative_config(),
         target_model_args=_target_args(),
+        hub=HubCache("/assistant-cache", "test-token"),
     )
 
     assert len(load_model_paths) == 1
@@ -554,13 +556,19 @@ def test_default_loader_downloads_custom_named_safetensors_shards(
     loader.load_if_needed(
         speculative_config=spec_config,
         target_model_args=_target_args(),
+        hub=HubCache("/assistant-cache", "test-token"),
     )
 
     assert len(load_model_paths) == 1
     assert snapshot_calls == [
         {
-            "args": ("google/gemma-4-assistant",),
+            "args": (),
             "kwargs": {
+                "repo_id": "google/gemma-4-assistant",
+                "cache_dir": "/assistant-cache",
+                "token": "test-token",
+                "local_files_only": False,
+                "ignore_patterns": None,
                 "revision": None,
                 "allow_patterns": [
                     "config.json",

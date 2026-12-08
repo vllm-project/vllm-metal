@@ -1088,9 +1088,7 @@ class TestSDPAForward:
         ]
         vllm_config = VllmConfig()
         vllm_config.cache_config.kv_cache_layout = "LBNHC"
-        config = get_kv_cache_config_from_groups(
-            vllm_config, groups, 11 * full.page_size_bytes
-        )
+        config = get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=11)
         config.kv_cache_layout = "LBNHC"
         cache = MetalPagedKVCache.from_upstream(
             KVCacheStorage(config), ["full", "sliding"]
@@ -1612,7 +1610,7 @@ class TestBidirectionalDispatch:
                     }
                 ),
             ],
-            11 * full.page_size_bytes,
+            num_blocks=11,
         )
         config.kv_cache_layout = "LBNHC"
         return MetalPagedKVCache.from_upstream(

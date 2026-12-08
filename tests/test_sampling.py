@@ -1508,3 +1508,11 @@ def test_vllm_metal_no_longer_imports_removed_v1_sampling_modules() -> None:
             ):
                 offenders.append(f"{path.relative_to(repo)}:{node.lineno}")
     assert offenders == []
+
+
+def test_gather_logprobs_runs_eagerly_without_torch_compile() -> None:
+    logprobs = torch.log_softmax(torch.tensor([[0.0, 3.0, 1.0, 2.0]]), dim=-1)
+    with torch.compiler.set_stance("fail_on_recompile"):
+        result = Sampler.gather_logprobs(logprobs, 2, torch.tensor([3]))
+    assert result.selected_token_ranks.tolist() == [2]
+    assert result.logprob_token_ids.tolist() == [[3, 1, 3]]

@@ -6,6 +6,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from vllm.config import VllmConfig
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR, ActiveKVConnector
 
@@ -44,7 +45,7 @@ def test_a_fresh_connector_runs_a_whole_step(spy_group):
     spy_group.step = "1"
     storage = object()
 
-    driver = ActiveKVConnector(SimpleNamespace(kv_transfer_config=None), storage)  # type: ignore[arg-type]
+    driver = ActiveKVConnector(VllmConfig(), storage)  # type: ignore[arg-type]
 
     output = driver.no_forward(scheduler_output)
 

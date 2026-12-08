@@ -155,7 +155,7 @@ def build_case(
                 block_size=spec.block_size,
             )
         ],
-        spec.page_size_bytes * pool_blocks,
+        num_blocks=pool_blocks,
     )
     layout.kv_cache_layout = config.cache_config.kv_cache_layout
     storage = KVCacheStorage(layout)

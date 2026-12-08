@@ -190,7 +190,7 @@ def test_upstream_scheduler_groups_adopt_conv_names_and_shared_state_pools(lfm_m
     scheduler_cache = get_kv_cache_config_from_groups(
         engine_config,
         groups,
-        available_memory=NUM_BLOCKS * runner.get_cache_block_size_bytes(),
+        num_blocks=NUM_BLOCKS,
     )
     scheduler_cache.kv_cache_layout = engine_config.cache_config.kv_cache_layout
     assert scheduler_cache.num_blocks == NUM_BLOCKS

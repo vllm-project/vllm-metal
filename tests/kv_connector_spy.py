@@ -14,6 +14,8 @@ class SpyTransferGroup:
     would trip the scheduler-side ``get_finished`` assertion.
     """
 
+    supports_transfer_polling = False
+
     def __init__(self) -> None:
         self.events: list[str] = []
         self.step = "?"

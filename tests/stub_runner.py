@@ -126,9 +126,7 @@ def initialize_hybrid_runtime(
         for name, spec in specs.items()
     }
     groups = get_kv_cache_groups(config, layers)
-    cache = get_kv_cache_config_from_groups(
-        config, groups, num_blocks * page * len(specs)
-    )
+    cache = get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
     cache.kv_cache_layout = "LBNHC"
     runtime.initialize_from_config(cache)
     return cache
@@ -155,12 +153,9 @@ def initialize_mla_runtime(
         model=SimpleNamespace(layers=[]),
     )
     specs = runner.get_kv_cache_layer_configs()
-    page = next(iter(specs.values())).spec.page_size_bytes
     config = _grouping_config(block_size, num_blocks)
     groups = get_kv_cache_groups(config, specs)
-    cache = get_kv_cache_config_from_groups(
-        config, groups, num_blocks * page * len(specs)
-    )
+    cache = get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
     cache.kv_cache_layout = "LBNHC"
     runner.initialize_kv_cache(cache)
     return runner.paged_attention_runtime
@@ -211,7 +206,9 @@ def make_stub_runner(
             num_reprefillable_tokens=0,
             lora_config=None,
             kv_transfer_config=None,
-            load_config=SimpleNamespace(download_dir=None, ignore_patterns=[]),
+            load_config=SimpleNamespace(
+                download_dir=None, ignore_patterns=[], load_format="auto"
+            ),
             # The value MetalPlatform resolves for the in-process executor.
             parallel_config=SimpleNamespace(distributed_executor_backend="uni"),
         ),
@@ -627,14 +624,10 @@ def make_kv_cache(
 
     vllm_config = VllmConfig()
     record_kv_cache_layout(vllm_config.cache_config, KV_CACHE_LAYOUT)
-    # Groups share tensors slot by slot, so the largest group sets the count.
-    tensors_per_block = max(len(names) for names in names_by_shape.values())
     config = get_kv_cache_config_from_groups(
         vllm_config,
         groups,
-        next(iter(groups[0].kv_cache_specs.values())).page_size_bytes
-        * num_blocks
-        * tensors_per_block,
+        num_blocks=num_blocks,
     )
     config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
     assert config.num_blocks == num_blocks, (config.num_blocks, num_blocks)

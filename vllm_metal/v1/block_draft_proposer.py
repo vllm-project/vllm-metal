@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
@@ -14,6 +13,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.outputs import DraftTokenIds
 
 from vllm_metal.attention.caches.storage import KVCacheStorage
+from vllm_metal.hub import HubCache
 from vllm_metal.metal.constants import KERNEL_BLOCK_SIZES
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import get_model_download_path
@@ -97,10 +97,8 @@ class BlockDraftProposer(ABC):
         path = get_model_download_path(
             spec.draft_model_config.model, revision=spec.draft_model_config.revision
         )
-        if not Path(path).is_dir():
-            from huggingface_hub import snapshot_download
-
-            path = snapshot_download(
+        return str(
+            HubCache.from_config(config, draft=True).snapshot(
                 path,
                 revision=spec.draft_model_config.revision,
                 allow_patterns=[
@@ -109,7 +107,7 @@ class BlockDraftProposer(ABC):
                     "*.safetensors.index.json",
                 ],
             )
-        return path
+        )
 
     def target_capture(self, target: nn.Module) -> DFlashTargetCapture:
         return DFlashTargetCapture(target, self.model.config)

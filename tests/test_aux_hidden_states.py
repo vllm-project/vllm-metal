@@ -300,7 +300,7 @@ def test_capture_preserves_paged_writes_and_packed_row_order(family):
                 block_size=spec.block_size,
             )
         ],
-        6 * 8 * spec.page_size_bytes,
+        num_blocks=8,
     )
     kv_config.kv_cache_layout = "LBNHC"
     runtimes = []

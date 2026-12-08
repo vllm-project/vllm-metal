@@ -18,7 +18,7 @@ import vllm.v1.worker.worker_base as worker_base  # noqa: E402
 from vllm.config import AttentionConfig, CacheConfig, VllmConfig  # noqa: E402
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout  # noqa: E402
 from vllm.v1.core.kv_cache_planning import (  # noqa: E402
-    get_kv_cache_config_from_groups,
+    get_kv_cache_configs,
     get_kv_cache_groups,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager  # noqa: E402
@@ -35,6 +35,7 @@ from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT  # noqa: E402
 from vllm_metal.attention.runtime.mla import MLAPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.config import MetalConfig
+from vllm_metal.hub import HubCache
 from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES  # noqa: E402
 from vllm_metal.utils import CommitProbe  # noqa: E402
 from vllm_metal.v1 import worker as worker_mod  # noqa: E402
@@ -166,6 +167,7 @@ class TestWorkerRunnerBoundaryDelegation:
         worker.model_config = SimpleNamespace(
             model="org/model", revision=revision, seed=0
         )
+        worker.vllm_config.load_config = SimpleNamespace(download_dir="/speech-cache")
         worker.vllm_config.model_config = worker.model_config
         worker.vllm_config.scheduler_config = SimpleNamespace()
         worker.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
@@ -184,7 +186,9 @@ class TestWorkerRunnerBoundaryDelegation:
 
         assert isinstance(worker.model_runner, STTModelRunner)
         resolve.assert_called_once_with("org/model", revision=revision)
-        detect.assert_called_once_with("org/model", revision=revision)
+        detect.assert_called_once_with(
+            "org/model", revision=revision, hub=HubCache("/speech-cache")
+        )
 
     def test_determine_available_memory_stt_nominal_mode(self) -> None:
         model_runner = SimpleNamespace(
@@ -723,6 +727,9 @@ class TestPagedAttentionPlanDiagnostics:
         config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
         config.model_config.is_deepseek_v4 = False
         config.model_config.max_model_len = 64
+        config.model_config.original_max_model_len = 64
+        config.max_in_flight_tokens = 0
+        config.parallel_config = VllmConfig().parallel_config
         config.kv_transfer_config = None
         # Draft-model KV binds into the target's shared storage.
         config.speculative_config = SimpleNamespace(method="draft_model")
@@ -763,7 +770,12 @@ class TestPagedAttentionPlanDiagnostics:
 
         available_memory = worker.determine_available_memory()
         groups = get_kv_cache_groups(config, worker.get_kv_cache_layer_configs())
-        kv_config = get_kv_cache_config_from_groups(config, groups, available_memory)
+        kv_config = get_kv_cache_configs(
+            config,
+            [worker.get_kv_cache_layer_configs()],
+            [available_memory],
+            groups,
+        )[0]
         kv_config.kv_cache_layout = config.cache_config.kv_cache_layout
         worker.initialize_from_config(kv_config)
 

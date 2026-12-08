@@ -25,6 +25,28 @@ from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper, _GDNForw
 from vllm_metal.metal import get_ops
 
 
+@pytest.mark.parametrize("offset_limit", [32, 2**31 - 1])
+def test_gather_rows_from_padded_pages(monkeypatch, offset_limit):
+    from vllm_metal.attention.caches import storage
+
+    monkeypatch.setattr(storage, "_INT32_MAX", offset_limit)
+    values = mx.arange(64).reshape(4, 4, 4)
+    pages = values[:, :2, :3]
+    expected = [[0, 1, 2], [20, 21, 22], [48, 49, 50]]
+    np.testing.assert_array_equal(
+        np.array(storage.gather_cache_rows(pages, mx.array([0, 3, 6]), 16)),
+        expected,
+    )
+    np.testing.assert_array_equal(
+        np.array(
+            storage.gather_cache_coords(
+                pages, mx.array([0, 1, 3]), mx.array([0, 1, 0]), 16
+            )
+        ),
+        expected,
+    )
+
+
 def make_storage(num_blocks=4, *, with_state=True):
     attention = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
@@ -249,7 +271,10 @@ def test_budget_above_buffer_limit_uses_shared_regions(monkeypatch):
     )
 
     budget = planner.determine_available_memory()
-    planned = get_kv_cache_config_from_groups(config, groups, budget)
+    one_block = get_kv_cache_config_from_groups(config, groups, num_blocks=1)
+    planned = get_kv_cache_config_from_groups(
+        config, groups, num_blocks=budget // one_block.kv_cache_tensors[0].size
+    )
     planned.kv_cache_layout = config.cache_config.kv_cache_layout
     storage = KVCacheStorage(planned)
 

@@ -471,9 +471,7 @@ def test_hybrid_groups_keep_separate_plans_and_reuse_them_within_group(
     count = 2 * pages + 3
     config = VllmConfig()
     config.cache_config.kv_cache_layout = "LBNHC"
-    layout = get_kv_cache_config_from_groups(
-        config, groups, count * attention.page_size_bytes * 2
-    )
+    layout = get_kv_cache_config_from_groups(config, groups, num_blocks=count)
     layout.kv_cache_layout = "LBNHC"
     storage = KVCacheStorage(layout)
     storage.zero_blocks(list(range(layout.num_blocks)))

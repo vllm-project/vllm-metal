@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
+from vllm_metal.hub import HubCache
+
 logger = logging.getLogger(__name__)
 
 # Stride for the probe's touch: the OS page size, which is the granularity a
@@ -183,16 +185,8 @@ def resolve_mlx_lm_model_path(
                 allow_patterns=allow_patterns,
             )
         )
-    from huggingface_hub import snapshot_download
-
-    return Path(
-        snapshot_download(
-            str(model_name),
-            revision=revision,
-            token=token,
-            cache_dir=cache_dir,
-            allow_patterns=allow_patterns,
-        )
+    return HubCache(cache_dir, token).snapshot(
+        model_name, revision=revision, allow_patterns=allow_patterns
     )
 
 

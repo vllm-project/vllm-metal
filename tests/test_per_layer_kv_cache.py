@@ -192,17 +192,10 @@ def config_from_vllm_groups(
     num_blocks: int,
     vllm_config: VllmConfig | None = None,
 ) -> KVCacheConfig:
-    if len(groups) == 1:
-        available = groups[0].page_size_bytes * num_blocks
-    else:
-        group_size = max(len(group.layer_names) for group in groups)
-        available = (
-            next(iter(groups[0].kv_cache_specs.values())).page_size_bytes
-            * num_blocks
-            * group_size
-        )
     engine_config = vllm_config or vllm_config_for_kv_grouping()
-    config = get_kv_cache_config_from_groups(engine_config, groups, available)
+    config = get_kv_cache_config_from_groups(
+        engine_config, groups, num_blocks=num_blocks
+    )
     config.kv_cache_layout = engine_config.cache_config.kv_cache_layout
     return config
 
