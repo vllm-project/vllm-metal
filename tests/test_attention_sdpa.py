@@ -731,7 +731,12 @@ class _TurboQuantRoutingOpsSpy(_PagedRoutingOpsSpy):
         self.calls.append(SimpleNamespace(cache_block_size=k_cache.shape[1]))
         return k_cache, v_cache, k_scale, v_scale, k_zero
 
-    def paged_attention_primitive(self, *args, use_turboquant=False, **kwargs):
+    def paged_attention_primitive(self, *args, **kwargs):
+        out = super().paged_attention_primitive(*args, **kwargs)
+        self.calls[-1].op = "paged_attention_primitive"
+        return out
+
+    def turboquant_paged_attention_primitive(self, *args, **kwargs):
         for name in (
             "key_scale_cache",
             "value_scale_cache",
@@ -741,8 +746,8 @@ class _TurboQuantRoutingOpsSpy(_PagedRoutingOpsSpy):
             "v_bits",
         ):
             kwargs.pop(name, None)
-        out = super().paged_attention_primitive(*args, **kwargs)
-        self.calls[-1].use_turboquant = use_turboquant
+        out = super().paged_attention_primitive(*args[:12], **kwargs)
+        self.calls[-1].op = "turboquant_paged_attention_primitive"
         return out
 
 
@@ -966,11 +971,9 @@ class TestSDPAForward:
                     assert spy.calls[-1].gqa_length_plan == next_plan
                     assert spy.calls[-1].num_decode_requests == len(next_plan)
 
-    @pytest.mark.parametrize(
-        ("disabled", "expected_plan"), [(False, (2, 4)), (True, None)]
-    )
+    @pytest.mark.parametrize("disabled", [False, True])
     def test_turboquant_decode_batch_forwards_gqa_metadata(
-        self, monkeypatch, disabled, expected_plan
+        self, monkeypatch, disabled
     ) -> None:
         monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", str(int(disabled)))
         head_dim = 64
@@ -1000,11 +1003,10 @@ class TestSDPAForward:
             sdpa_forward(inner, x, ctx, cache, layer_idx=0)
 
         call = spy.calls[-1]
-        assert call.use_turboquant
-        assert call.gqa_disabled is disabled
+        assert call.op == "turboquant_paged_attention_primitive"
         assert (call.num_decode_requests, call.num_decode_tokens) == (2, 2)
         assert call.max_decode_context_len == 4
-        assert call.gqa_length_plan == expected_plan
+        assert call.gqa_length_plan == (2, 4)
 
     @pytest.mark.parametrize("kind", ["decode", "prefill", "mixed", "expanded_verify"])
     def test_nax_hints_follow_batch_shape(self, monkeypatch, kind) -> None:

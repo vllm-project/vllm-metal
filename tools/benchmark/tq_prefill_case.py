@@ -62,7 +62,7 @@ class AttentionCase:
         def kernel_view(array):
             return array.reshape(-1, kb, c.num_kv_heads, array.shape[-1])
 
-        out = get_ops().paged_attention_primitive(
+        out = get_ops().turboquant_paged_attention_primitive(
             q,
             kernel_view(c.key_caches[0]),
             kernel_view(c.value_caches[0]),
@@ -75,13 +75,12 @@ class AttentionCase:
             kb,
             max(self.ctx.context_lens),
             c.sliding_window_per_layer[0],
-            use_turboquant=True,
-            quant_type=c.k_quant,
+            kernel_view(c.key_scale_caches[0]),
+            kernel_view(c.value_scale_caches[0]),
+            kernel_view(c.key_zero_caches[0]),
+            get_v_centroids(c.v_bits),
+            c.k_quant,
             v_bits=c.v_bits,
-            key_scale_cache=kernel_view(c.key_scale_caches[0]),
-            value_scale_cache=kernel_view(c.value_scale_caches[0]),
-            key_zero_cache=kernel_view(c.key_zero_caches[0]),
-            v_centroids=get_v_centroids(c.v_bits),
             window_seqlen_q=self.ctx.verify_window_q,
             sinks=getattr(self.inner, "sinks", None),
         )

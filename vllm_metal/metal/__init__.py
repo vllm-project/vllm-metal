@@ -59,19 +59,28 @@ def _read_v2_metal_source(filename: str) -> str:
 
 
 def _build_v2_paged_attention_source() -> str:
-    """Concatenate utils + turboquant + v2 paged_attention (online softmax)."""
+    """Concatenate utils + reshape_and_cache + v2 paged_attention + tiled prefill."""
     parts = [
         f"#define VLLM_METAL_PARTITION_SIZE {PARTITION_SIZE}",
         f"#define VLLM_METAL_PA_WINDOW_ROWS {PA_WINDOW_ROWS}",
         "#define VLLM_METAL_KERNEL_HEAD_SIZES(X, ...) "
         + " ".join(f"X({size}, __VA_ARGS__)" for size in KERNEL_HEAD_SIZES),
+        _read_metal_source(_KERNELS_V2_DIR / "utils.metal"),
+        _read_metal_source(_KERNELS_V2_DIR / "reshape_and_cache.metal"),
+        _read_metal_source(_KERNELS_V2_DIR / "pagedattention.metal"),
+        _read_metal_source(_KERNELS_V2_DIR / "pagedattention_tiled.metal"),
+    ]
+    return "\n".join(parts)
+
+
+def _build_turboquant_source() -> str:
+    """Standalone TurboQuant encode, GQA paged attention, and FWHT reducer."""
+    parts = [
+        f"#define VLLM_METAL_PARTITION_SIZE {PARTITION_SIZE}",
         "#define VLLM_METAL_TQ_HEAD_SIZES(X, ...) "
         + " ".join(f"X({size}, __VA_ARGS__)" for size in TQ_KERNEL_HEAD_SIZES),
         _read_metal_source(_KERNELS_V2_DIR / "utils.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "turboquant.metal"),
-        _read_metal_source(_KERNELS_V2_DIR / "reshape_and_cache.metal"),
-        _read_metal_source(_KERNELS_V2_DIR / "pagedattention.metal"),
-        _read_metal_source(_KERNELS_V2_DIR / "pagedattention_tiled.metal"),
     ]
     return "\n".join(parts)
 

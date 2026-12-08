@@ -45,6 +45,10 @@ def enable_prefill(monkeypatch):
     monkeypatch.setenv("VLLM_METAL_TQ_PREFILL_MAX_MIB", "256")
 
 
+def _is_tq_call(kwargs: dict) -> bool:
+    return kwargs.get("_op") == "turboquant_paged_attention_primitive"
+
+
 @pytest.fixture
 def recorded_ops(monkeypatch):
     native = get_ops()
@@ -55,8 +59,14 @@ def recorded_ops(monkeypatch):
             return getattr(native, name)
 
         def paged_attention_primitive(self, *args, **kwargs):
-            calls.append((args, kwargs))
+            calls.append((args, {**kwargs, "_op": "paged_attention_primitive"}))
             return native.paged_attention_primitive(*args, **kwargs)
+
+        def turboquant_paged_attention_primitive(self, *args, **kwargs):
+            calls.append(
+                (args, {**kwargs, "_op": "turboquant_paged_attention_primitive"})
+            )
+            return native.turboquant_paged_attention_primitive(*args, **kwargs)
 
     monkeypatch.setattr(sdpa, "get_ops", lambda: RecordingOps())
     return calls
@@ -140,7 +150,7 @@ def test_prefill_quantization_formats(
     assert_parity(case)
     assert len(recorded_ops) == 1
     args, kwargs = recorded_ops[0]
-    assert not kwargs.get("use_turboquant", False)
+    assert not _is_tq_call(kwargs)
     assert kwargs["window_seqlen_q"] == case.ctx.verify_window_q == 1
     assert kwargs["nax_split_hint"] == 0  # Two full Q blocks retain the original loop.
     assert args[1].dtype == dtype
@@ -165,7 +175,7 @@ def test_prefill_strided_translated_pages(
     )
     assert_parity(case)
     args, kwargs = recorded_ops[0]
-    assert not kwargs.get("use_turboquant", False)
+    assert not _is_tq_call(kwargs)
     assert kwargs["nax_split_hint"] == 1
     kb = args[9]
     # Only ceil(valid KV / kernel block) pages, even if the scheduler page
@@ -188,8 +198,8 @@ def test_mixed_batch_routes_and_restores_rows(recorded_ops, prefill_backend):
     assert_parity(case)
     assert len(recorded_ops) == 2
     prefill, fallback = recorded_ops
-    assert not prefill[1].get("use_turboquant", False)
-    assert fallback[1]["use_turboquant"]
+    assert not _is_tq_call(prefill[1])
+    assert _is_tq_call(fallback[1])
     assert prefill[0][0].shape[0] == 257
     assert fallback[0][0].shape[0] == 4
     assert prefill[0][7].tolist() == [384, 641]
@@ -200,13 +210,8 @@ def test_mixed_batch_routes_and_restores_rows(recorded_ops, prefill_backend):
     assert prefill[0][6][0, 0].item() == prefill[0][6][1, 0].item()
 
 
-@pytest.mark.parametrize("gqa_disabled", [False, True])
-def test_lone_decode_fallback_honours_the_gqa_kill_switch(
-    recorded_ops, monkeypatch, gqa_disabled
-):
-    """A decode row left compressed beside a prefill is a one-request decode
-    call, which native GQA would admit unless the kill switch reaches it."""
-    monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", str(int(gqa_disabled)))
+def test_lone_decode_fallback_routes_to_turboquant_primitive(recorded_ops):
+    """A decode row left compressed beside a prefill runs the standalone TQ op."""
     case = build_case(
         qlens=(1, 128), context_lens=(4097, 384), n_heads=16, n_kv_heads=2
     )
@@ -215,17 +220,16 @@ def test_lone_decode_fallback_honours_the_gqa_kill_switch(
     case.ctx.max_decode_context_len = 4097
     assert_parity(case)
     prefill, fallback = recorded_ops
-    assert not prefill[1].get("use_turboquant", False)
-    assert fallback[1]["use_turboquant"]
+    assert not _is_tq_call(prefill[1])
+    assert _is_tq_call(fallback[1])
     assert fallback[0][7].tolist() == [4097]
-    assert fallback[1].get("gqa_disabled", False) is gqa_disabled
 
 
 def test_nax_hint_describes_only_the_dequantized_prefill(recorded_ops):
     """The compressed short request must not suppress the full prefill blocks."""
     case = build_case(qlens=(256, 63), context_lens=(257, 2111))
     assert_parity(case)
-    prefill = [kw for _, kw in recorded_ops if not kw.get("use_turboquant", False)]
+    prefill = [kw for _, kw in recorded_ops if not _is_tq_call(kw)]
     assert len(prefill) == 1
     assert prefill[0]["nax_split_hint"] == 1
 
@@ -234,7 +238,7 @@ def test_nax_hint_describes_only_the_dequantized_prefill(recorded_ops):
 def test_short_suffix_crossover(recorded_ops, qlen):
     case = build_case(qlens=(qlen,), context_lens=(2049,))
     output, reference = assert_parity(case)
-    quantized = recorded_ops[0][1].get("use_turboquant", False)
+    quantized = _is_tq_call(recorded_ops[0][1])
     assert quantized == (qlen < 128)
     if quantized:
         assert mx.array_equal(output, reference).item()
@@ -249,7 +253,7 @@ def test_independent_histories_batch_when_they_fit_workspace(
     )
     assert_parity(case)
     assert len(recorded_ops) == 1
-    assert not recorded_ops[0][1].get("use_turboquant", False)
+    assert not _is_tq_call(recorded_ops[0][1])
     assert recorded_ops[0][0][1].shape[0] == (32 if past == 0 else 544)
 
 
@@ -260,8 +264,8 @@ def test_capacity_fallback_restores_interleaved_rows(recorded_ops, monkeypatch):
     )
     assert_parity(case)
     assert len(recorded_ops) == 2
-    assert not recorded_ops[0][1].get("use_turboquant", False)
-    assert recorded_ops[-1][1]["use_turboquant"]
+    assert not _is_tq_call(recorded_ops[0][1])
+    assert _is_tq_call(recorded_ops[-1][1])
     assert recorded_ops[-1][0][0].shape[0] == 263
 
 
@@ -347,7 +351,7 @@ def test_mha_requires_more_rows_to_amortize_dequant(recorded_ops, qlen):
         qlens=(qlen,), context_lens=(1025,), n_heads=8, n_kv_heads=8, head_dim=64
     )
     output, reference = assert_parity(case)
-    quantized = recorded_ops[0][1].get("use_turboquant", False)
+    quantized = _is_tq_call(recorded_ops[0][1])
     assert quantized == (qlen < 256)
     if quantized:
         assert mx.array_equal(output, reference).item()
@@ -357,7 +361,7 @@ def test_mha_requires_more_rows_to_amortize_dequant(recorded_ops, qlen):
 def test_wide_heads_keep_short_chunks_compressed(recorded_ops, qlen):
     case = build_case(qlens=(qlen,), context_lens=(1025,), head_dim=512)
     output, reference = assert_parity(case)
-    quantized = recorded_ops[0][1].get("use_turboquant", False)
+    quantized = _is_tq_call(recorded_ops[0][1])
     assert quantized == (qlen < 256)
     if quantized:
         assert mx.array_equal(output, reference).item()
@@ -376,7 +380,7 @@ def test_preserves_compressed_fallbacks(recorded_ops, mode):
     if mode == "verify":
         case.ctx.verify_window_q = 5
     output, reference = assert_parity(case)
-    assert recorded_ops[0][1]["use_turboquant"]
+    assert _is_tq_call(recorded_ops[0][1])
     assert mx.array_equal(output, reference).item()
 
 
@@ -386,7 +390,7 @@ def test_rejects_sinks_during_prefill_and_decode(recorded_ops, qlen):
     case.inner.sinks = mx.zeros((case.inner.n_heads,), mx.float32)
     with pytest.raises(ValueError, match="sinks are not supported with TurboQuant"):
         case.forward()
-    assert recorded_ops[0][1]["use_turboquant"]
+    assert _is_tq_call(recorded_ops[0][1])
 
 
 def test_preserves_mm_prefix_rejection(recorded_ops):
@@ -397,7 +401,7 @@ def test_preserves_mm_prefix_rejection(recorded_ops):
         ValueError, match="mm_prefix ranges are not supported with TurboQuant"
     ):
         case.forward()
-    assert recorded_ops[0][1]["use_turboquant"]
+    assert _is_tq_call(recorded_ops[0][1])
 
 
 def test_prefill_metadata_reused_only_within_forward(recorded_ops):
@@ -620,7 +624,7 @@ def test_over_budget_history_falls_back_before_dequantization(
     monkeypatch.setattr(sdpa, "materialize_turboquant_pages", no_dequant)
     output, reference = assert_parity(case)
     assert len(recorded_ops) == 1
-    assert recorded_ops[0][1]["use_turboquant"]
+    assert _is_tq_call(recorded_ops[0][1])
     assert mx.array_equal(output, reference).item()
 
 
@@ -641,7 +645,7 @@ def test_split_budget_includes_query_and_output_copies(
     )
     output, reference = assert_parity(case)
     assert len(recorded_ops) == (2 if selected else 1)
-    assert recorded_ops[0][1].get("use_turboquant", False) == (not selected)
+    assert _is_tq_call(recorded_ops[0][1]) == (not selected)
     if not selected:
         assert mx.array_equal(output, reference).item()
 
@@ -698,7 +702,7 @@ def test_whole_batch_does_not_reserve_unused_split_copies(
     )
     assert_parity(case)
     assert len(recorded_ops) == 1
-    assert not recorded_ops[0][1].get("use_turboquant", False)
+    assert not _is_tq_call(recorded_ops[0][1])
     assert recorded_ops[0][0][7].tolist() == [257, 257]
 
 
@@ -732,7 +736,7 @@ def test_rollout_requires_nax_or_explicit_opt_in(
     monkeypatch.setattr(get_ops(), "nax_ready", lambda: ready)
     case = build_case()
     assert_parity(case)
-    assert recorded_ops[0][1].get("use_turboquant", False) == (not selected)
+    assert _is_tq_call(recorded_ops[0][1]) == (not selected)
 
 
 def test_workspace_plan_key_includes_kv_geometry():

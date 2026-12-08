@@ -109,11 +109,11 @@ def _run(
         gqa_length_plan=plan,
     )
     mx.eval(out)
-    assert _dispatch_family() == "gqa_decode"
+    assert _dispatch_family() == "turboquant_decode"
     assert ops.last_gqa_partition_size() == GQA_PARTITION_SIZE
 
     batch = len(kv_lens)
-    established = ops.paged_attention_primitive(
+    production = ops.turboquant_paged_attention_primitive(
         query,
         k_cache,
         v_cache,
@@ -126,20 +126,19 @@ def _run(
         block_size,
         max(kv_lens),
         -1,
-        key_scale_cache=k_scale,
-        value_scale_cache=v_scale,
-        key_zero_cache=k_zero,
-        v_centroids=centroids,
-        use_turboquant=True,
-        quant_type=k_quant,
+        k_scale,
+        v_scale,
+        k_zero,
+        centroids,
+        k_quant,
         v_bits=v_bits,
         num_decode_requests=batch,
         num_decode_tokens=batch,
         max_decode_context_len=max(kv_lens),
-        gqa_disabled=True,
+        gqa_length_plan=plan,
     )
-    mx.eval(established)
-    assert _dispatch_family() in {"per_token_ps0", "per_token_ps512"}
+    mx.eval(production)
+    assert _dispatch_family() == "turboquant_decode"
 
     reference = _grouped_paged_reference(
         query=query,
@@ -151,19 +150,27 @@ def _run(
         scale=scale,
     )
     mx.eval(reference)
-    return out, established, reference
+    return out, production, reference
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-@pytest.mark.parametrize("geometry", GQA_GEOMETRIES)
+@pytest.mark.parametrize(
+    "geometry",
+    (
+        *GQA_GEOMETRIES,
+        (8, 2, 64, 8),
+        (8, 2, 512, 16),
+        (64, 1, 128, 16),
+    ),
+)
 def test_matches_established_turboquant_kernel(geometry, dtype) -> None:
-    """Every shipped geometry, with a partial final partition."""
-    out, established, reference = _run(
+    """Every shipped geometry plus 64/512 head dims and GQA ratio > 32."""
+    out, production, reference = _run(
         kv_lens=[2 * GQA_PARTITION_SIZE + 37],
         geometry=geometry,
         dtype=dtype,
     )
-    _assert_close(out, established, dtype)
+    _assert_close(out, production, dtype)
     _assert_close(out, reference, dtype)
 
 

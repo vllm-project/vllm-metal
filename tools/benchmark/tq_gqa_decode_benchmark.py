@@ -60,14 +60,13 @@ def _arms(ops, geometry, context, requests, dtype, k_quant, v_bits, seed):
     mx.eval(query, k_cache, k_scale, k_zero, v_cache, v_scale, tables, lengths)
 
     def established():
-        return ops.paged_attention_primitive(
+        return ops.turboquant_paged_attention_primitive(
             query, k_cache, v_cache, kv_heads, scale, 0.0, tables, lengths, cu,
             block_size, context, -1,
-            key_scale_cache=k_scale, value_scale_cache=v_scale,
-            key_zero_cache=k_zero, v_centroids=centroids, use_turboquant=True,
-            quant_type=k_quant, v_bits=v_bits, num_decode_requests=requests,
+            k_scale, v_scale, k_zero, centroids,
+            k_quant, v_bits=v_bits, num_decode_requests=requests,
             num_decode_tokens=requests, max_decode_context_len=context,
-            gqa_length_plan=plan, gqa_disabled=True,
+            gqa_length_plan=plan,
         )  # fmt: skip
 
     def gqa():

@@ -269,7 +269,7 @@ def test_split_decode_turboquant(quant: str, window: int) -> None:
     cu_seqlens_q = mx.array([0, 1], dtype=mx.int32)
     mx.eval(block_tables, seq_lens, cu_seqlens_q)
 
-    out = ops.paged_attention_primitive(
+    out = ops.turboquant_paged_attention_primitive(
         query,
         key_cache,
         value_cache,
@@ -282,12 +282,11 @@ def test_split_decode_turboquant(quant: str, window: int) -> None:
         BLOCK_SIZE,
         kv_len,
         window,
-        key_scale_cache=key_scale_cache,
-        value_scale_cache=value_scale_cache,
-        key_zero_cache=key_zero_cache,
-        v_centroids=get_v_centroids(v_bits),
-        use_turboquant=True,
-        quant_type=quant,
+        key_scale_cache,
+        value_scale_cache,
+        key_zero_cache,
+        get_v_centroids(v_bits),
+        quant,
         v_bits=v_bits,
     )
     mx.eval(out)
