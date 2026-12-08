@@ -255,6 +255,7 @@ BUFFER_LIMITS = pytest.mark.parametrize(
         ("OPTConfig", {"hidden_size": 64, "ffn_dim": 192}, 192),
         ("GPT2Config", {"n_embd": 64, "n_inner": 192}, 192),
         ("GPT2Config", {"n_embd": 64}, 256),
+        ("WhisperConfig", {"d_model": 64, "decoder_ffn_dim": 192}, 192),
         ("PretrainedConfig", {"hidden_size": 64}, None),
     ],
 )
