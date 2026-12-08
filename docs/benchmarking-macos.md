@@ -92,10 +92,6 @@ length range; requested lengths alone may not describe the executed workload.
 Disable prefix caching for uncached comparisons, as above, or deliberately
 control the cached prefixes in both arms.
 
-For a GQA decode comparison, run the same workload with the default routing
-and with `VLLM_METAL_DISABLE_GQA_DECODE=1`. Restart the server and its workers
-between runs. Short contexts can take the same path in both runs.
-
 To verify the route in an idle worker, get `ops` from `vllm_metal.metal.get_ops()`
 and save the previous setting returned by `ops._set_paged_dispatch_diagnostics(True)`.
 Evaluate one attention call. For pure decode, `ops.last_paged_dispatch()` reports

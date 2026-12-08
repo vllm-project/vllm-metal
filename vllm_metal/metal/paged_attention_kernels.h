@@ -54,26 +54,98 @@ struct TileConfig {
 // NUM_THREADS = NUM_SG * 32 (one Apple simdgroup = 32 lanes).
 //
 // HEAD_SIZE -> (BQ, TILE_KV, NUM_THREADS, NUM_SG, smem):
-//   64, 96, 128 -> (32, 32, 128, 4, 24-26 KB)
-//   256         -> (16, 16,  64, 2,   25.3 KB)
-//   512         -> ( 8,  8, 128, 4,   25.9 KB)  // D_SPLIT=4: four simdgroups share
-//                                              // the 8 rows; each computes S over
-//                                              // its 128 columns of Q/K (partials
-//                                              // summed through a 1 KB exchange)
-//                                              // and owns 128 O columns
-// 80, 112 excluded by HD_TILES % NUM_SG(4) == 0.
+//   64, 80, 96, 112, 128 -> (32, 32, 128, 4, 13.8-26.1 KB)
+//   192, 256             -> (16, 16,  64, 2, 19.2-25.3 KB)
+//   512                  -> ( 8,  8, 128, 4,   25.9 KB)  // D_SPLIT=4
 // ─────────────────────────────────────────────────────────────────────────
 inline std::optional<TileConfig> select_tile_config(int head_size) {
   switch (head_size) {
-    case 64: case 96: case 128:
+    case 64: case 80: case 96: case 112: case 128:
       return TileConfig{32, 32, 128};
-    case 256:
+    case 192: case 256:
       return TileConfig{16, 16, 64};
     case 512:
       return TileConfig{8, 8, 128, 4};
     default:
       return std::nullopt;
   }
+}
+
+// GQA groups (num_heads > num_kv_heads) share KV lines across sibling warps in
+// L1 and benefit from single-instruction wide per-lane vector loads when
+// head_size divides evenly across 32 lanes. Pure MHA (num_heads == num_kv_heads)
+// has zero cross-head KV reuse and non-multiples of 32 (80, 112) cannot form
+// full 32-lane slices, so both use 64-byte unit-stride coalesced scalar loads.
+inline constexpr bool gqa_use_unit_stride(
+    int num_heads, int num_kv_heads, int head_size) {
+  return num_heads == num_kv_heads || (head_size % 32) != 0;
+}
+
+inline std::string gqa_decode_name(
+    const std::string& dtype, int head_size, int block_size) {
+  return "paged_attention_gqa_decode_" + dtype +
+      "_hs" + std::to_string(head_size) +
+      "_bs" + std::to_string(block_size);
+}
+
+inline size_t gqa_kv_splits_threadgroup_bytes(
+    int sub_group, int kv_splits, int head_size) {
+  if (kv_splits <= 1) return 0;
+  const size_t raw = static_cast<size_t>(sub_group) *
+      static_cast<size_t>(kv_splits) *
+      static_cast<size_t>(2 + head_size) * sizeof(float);
+  return (raw + 15) & ~size_t(15);
+}
+
+inline int select_gqa_sub_group(
+    int num_heads, int num_kv_heads, int kv_splits, int head_size,
+    size_t max_shmem = 16640) {
+  const int full_group = num_heads / num_kv_heads;
+  if (kv_splits > 1) {
+    for (int sg : {16, 12, 8, 6, 4, 3, 2, 1}) {
+      if (num_heads % sg != 0) continue;
+      if (full_group >= 4 && (sg > full_group || full_group % sg != 0)) continue;
+      if (full_group < 4 && (sg > 4 || sg % full_group != 0)) continue;
+      if (sg * kv_splits > 32) continue;
+      if (gqa_kv_splits_threadgroup_bytes(sg, kv_splits, head_size) > max_shmem) {
+        continue;
+      }
+      return sg;
+    }
+    return 0;
+  }
+  if (full_group >= 4) {
+    return std::min(full_group, 32);
+  }
+  for (int sg : {4, 3, 2}) {
+    if (sg >= full_group && sg % full_group == 0 && num_heads % sg == 0) {
+      return sg;
+    }
+  }
+  return full_group;
+}
+
+inline int select_gqa_kv_splits(
+    int num_heads, int num_kv_heads, int head_size, int block_size,
+    int requests, int64_t visible_bound, int gpu_cores) {
+  // Single-partition spans (<= 128) already run 1-pass with zero shmem/barriers.
+  if (visible_bound <= 128 || visible_bound > 384 ||
+      num_kv_heads <= 0 || num_heads <= 0 || requests <= 0) {
+    return 1;
+  }
+  const int cores = std::max(gpu_cores, 14);
+  if (int64_t(requests) * num_heads >= 12LL * cores) return 1;
+  // Keep multi-request batches <= 8.5 KB shmem so 3+ threadgroups co-reside per core.
+  const size_t max_shmem = requests > 2 ? 8448 : 16640;
+  const int64_t num_pages = (visible_bound + block_size - 1) / block_size;
+  for (int splits : {8, 4, 2}) {
+    if (splits > num_pages) continue;
+    if (select_gqa_sub_group(
+            num_heads, num_kv_heads, splits, head_size, max_shmem) > 0) {
+      return splits;
+    }
+  }
+  return 1;
 }
 
 inline constexpr int kNaxBQ = 64;

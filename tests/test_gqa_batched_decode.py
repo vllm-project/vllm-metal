@@ -8,7 +8,6 @@ import pytest
 from tests.gqa_test_utils import (
     GQA_PARTITION_SIZE,
     _assert_close,
-    _assert_fallback,
     _dispatch_family,
     _primitive,
     _run_primitive,
@@ -69,18 +68,16 @@ def test_batch_planner_requires_known_cores(cores):
     [
         (1046527, 256),
         (1046528, 256),
-        (1046529, 0),
-        (1048576, 0),
-        (1048577, 0),
+        (1046529, 512),
+        (1048576, 512),
+        (1048577, 512),
     ],
 )
-def test_generic_admission_counts_static_reducer_memory(dtype, maximum, expected):
+def test_generic_admission_escalates_partition_size_for_reducer_memory(
+    dtype, maximum, expected
+):
     ops = get_ops()
     batch, q, kv, head, block, length = 10, 32, 8, 128, 16, 1536
-    # Apple GPUs allow 32 KiB per threadgroup. 4,088 partitions consume
-    # 32,704 aligned dynamic bytes plus the ordinary reducer's 64 static bytes.
-    # Also cover the former dynamic-only limit and its successor.
-    # These are allocation bounds, not the actual KV lengths used for planning.
     lengths = [length] * batch
     assert ops.gqa_decode_batch_partition_size(q, kv, head, lengths, 40) == 256
     query = mx.zeros((batch, q, head), dtype)
@@ -94,32 +91,23 @@ def test_generic_admission_counts_static_reducer_memory(dtype, maximum, expected
     reference = np.broadcast_to(
         np.arange(1, batch + 1)[:, None, None] / 16, query.shape
     )
-    outputs = []
-    for disabled in (True, False):
-        out = _primitive(
-            query,
-            keys,
-            values,
-            tables,
-            mx.array(lengths, mx.int32),
-            block,
-            maximum,
-            lengths,
-            gqa_disabled=disabled,
-            max_decode_context_len=length,
-        )
-        mx.eval(out)
-        selected = 0 if disabled else expected
-        assert ops.last_gqa_partition_size() == selected
-        assert ops.last_gqa_num_requests() == (batch if selected else 0)
-        if selected:
-            assert ops.last_paged_dispatch() == "gqa_decode"
-        else:
-            assert ops.last_paged_dispatch() == "per_token_ps0"
-        actual = np.array(out.astype(mx.float32))
-        np.testing.assert_allclose(actual, reference, atol=2e-3, rtol=0)
-        outputs.append(actual)
-    np.testing.assert_allclose(outputs[0], outputs[1], atol=2e-3, rtol=0)
+    out = _primitive(
+        query,
+        keys,
+        values,
+        tables,
+        mx.array(lengths, mx.int32),
+        block,
+        maximum,
+        lengths,
+        max_decode_context_len=length,
+    )
+    mx.eval(out)
+    assert ops.last_paged_dispatch() == "gqa_decode"
+    assert ops.last_gqa_partition_size() == expected
+    assert ops.last_gqa_num_requests() == batch
+    actual = np.array(out.astype(mx.float32))
+    np.testing.assert_allclose(actual, reference, atol=2e-3, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -197,7 +185,6 @@ def test_forward_context_reorder_and_membership_survive_deferred_evaluation(
     from vllm_metal.attention.context import clear_context, get_context, prepare_grouped
     from vllm_metal.attention.impls.sdpa import sdpa_forward
 
-    monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", "0")
     get_ops()._override_detected_gpu_core_count_for_test(10)
     q, kv, head, block = 32, 8, 128, 16
     past = [1023, 1535, 2047, 3071]
@@ -294,9 +281,10 @@ def test_batch_planner_preserves_single_request(q, kv, head, block, length):
 
 
 @pytest.mark.parametrize(
-    "geometry", [(32, 4, 128, 16), (32, 8, 128, 32), (24, 4, 256, 8)]
+    "geometry",
+    [(32, 0, 128, 16), (18, 4, 128, 16), (32, 8, 72, 16), (32, 8, 128, 64)],
 )
-def test_batch_planner_rejects_unshipped_geometry(geometry):
+def test_batch_planner_rejects_invalid_geometry(geometry):
     q, kv, head, block = geometry
     assert (
         get_ops().gqa_decode_batch_partition_size(q, kv, head, [65536] * 2, 40, block)
@@ -358,34 +346,35 @@ def test_automatic_batch_route_matches_reference(q, kv, head, block):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"gqa_disabled": True},
         {"num_decode_requests": -1},
-        {"num_decode_requests": 1},  # Expanded two-row verification.
-        {"num_decode_requests": 0},  # One-token prefill segments.
+        {"num_decode_requests": 1},
+        {"num_decode_requests": 0},
         {"num_decode_tokens": 0},
         {"num_decode_tokens": 3},
         {"softcap": 2.0},
     ],
 )
-def test_batch_gate_keeps_excluded_routes(kwargs):
+def test_unmarked_or_softcap_batches_take_universal_gqa_decode(kwargs):
     lengths = [10752, 11009]
     routing = {
         "num_decode_requests": 2,
         "num_decode_tokens": 2,
-        "gqa_lengths": lengths,
     }
     routing.update(kwargs)
+    if (
+        routing.get("num_decode_requests") == 2
+        and routing.get("num_decode_tokens") == 2
+    ):
+        routing["gqa_lengths"] = lengths
     out, ref = _run_primitive(
         lengths, mx.float16, interleaved=True, seed=1006, **routing
     )
-    _assert_fallback()
+    assert _dispatch_family() == "gqa_decode"
     _assert_close(out, ref, mx.float16)
 
 
-@pytest.mark.parametrize("cores,expected_partition", [(0, 0), (4, 256)])
-def test_batch_uses_known_core_budget_without_unsplit_grid_veto(
-    cores, expected_partition
-):
+@pytest.mark.parametrize("cores,expected_partition", [(0, 128), (4, 256)])
+def test_batch_uses_known_or_fallback_core_budget(cores, expected_partition):
     get_ops()._override_detected_gpu_core_count_for_test(cores)
     lengths = [1536, 1793]
     out, ref = _run_primitive(
@@ -397,12 +386,9 @@ def test_batch_uses_known_core_budget_without_unsplit_grid_veto(
         num_decode_tokens=2,
         gqa_lengths=lengths,
     )
-    if expected_partition:
-        assert _dispatch_family() == "gqa_decode"
-        assert get_ops().last_gqa_partition_size() == expected_partition
-        assert get_ops().last_gqa_num_requests() == 2
-    else:
-        _assert_fallback()
+    assert _dispatch_family() == "gqa_decode"
+    assert get_ops().last_gqa_partition_size() == expected_partition
+    assert get_ops().last_gqa_num_requests() == 2
     _assert_close(out, ref, mx.float16)
 
 
@@ -488,7 +474,7 @@ def test_host_lengths_are_captured_by_each_lazy_primitive():
         num_decode_tokens=2,
     )
     mx.eval(fallback)
-    _assert_fallback()
+    assert _dispatch_family() == "gqa_decode"
     mx.eval(selected)
     assert _dispatch_family() == "gqa_decode"
     assert ops.last_gqa_partition_size() == 256
@@ -575,7 +561,7 @@ def test_recorded_batch_size_clears_with_diagnostics():
     assert ops.last_gqa_num_requests() == 0
 
 
-def test_float32_batch_uses_fallback():
+def test_float32_batch_takes_universal_gqa_decode():
     lengths = [10752, 11009]
     out, ref = _run_primitive(
         lengths,
@@ -586,7 +572,7 @@ def test_float32_batch_uses_fallback():
         num_decode_tokens=2,
         gqa_lengths=lengths,
     )
-    _assert_fallback()
+    assert _dispatch_family() == "gqa_decode"
     _assert_close(out, ref, mx.float32)
 
 
@@ -619,10 +605,13 @@ def test_compact_scratch_admits_ragged_batch_within_budget(dtype):
     assert padded_bytes == 1560 * 1024**2
     assert ops._gqa_decode_config_for_test()["max_scratch_bytes"] == 512 * 1024**2
     assert ops.gqa_decode_batch_partition_size(q, kv, head, lengths, 40) == 256
-    # A uniform batch still exceeds the budget: compaction cannot save its slots.
-    assert ops.gqa_decode_batch_partition_size(q, kv, head, [131072] * batch, 40) == 0
+    # A uniform batch widens partition_size so rectangular scratch fits 512 MiB.
     assert (
-        ops.gqa_decode_batch_partition_size(q, kv, head, [1] + [131072] * 255, 40) == 0
+        ops.gqa_decode_batch_partition_size(q, kv, head, [131072] * batch, 40) == 1024
+    )
+    assert (
+        ops.gqa_decode_batch_partition_size(q, kv, head, [1] + [131072] * 255, 40)
+        == 1024
     )
     query = mx.zeros((batch, q, head), dtype)
     keys = mx.zeros((1, block, kv, head), dtype)

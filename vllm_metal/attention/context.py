@@ -23,8 +23,6 @@ from typing import TYPE_CHECKING, Any
 
 from mlx_lm.models.base import create_causal_mask
 
-from vllm_metal import envs
-
 if TYPE_CHECKING:
     from vllm_metal.attention.impls.mla import MLAForwardMetadata
 
@@ -146,11 +144,6 @@ class PagedAttentionContext:
     # MLA kernel-format metadata memo (``impls.mla.MLAForwardMetadata``);
     # same one-forward lifetime as ``kernel_metadata_cache``.
     mla_metadata: MLAForwardMetadata | None = None
-    # Snapshot once per forward, rather than reading the environment in every
-    # layer. A subsequent forward sees updates to the operational kill switch.
-    gqa_disabled: bool = field(
-        default_factory=lambda: envs.VLLM_METAL_DISABLE_GQA_DECODE
-    )
     # Immutable native length statistics, shared by all KV groups/layers.
     gqa_length_plan: Any = None
     # NAX tile counts keyed by (sliding window, first sequence), so whole

@@ -72,26 +72,6 @@ static const char* paged_fallback_reason_name(PagedFallbackReason reason) {
       return "spec_verify_window";
     case PagedFallbackReason::NonTiledPrefill:
       return "non_tiled_prefill";
-    case PagedFallbackReason::Disabled:
-      return "disabled";
-    case PagedFallbackReason::UnmarkedDecodeRows:
-      return "unmarked_decode_rows";
-    case PagedFallbackReason::UnsupportedDtype:
-      return "unsupported_dtype";
-    case PagedFallbackReason::LogitSoftcap:
-      return "logit_softcap";
-    case PagedFallbackReason::ZeroSlidingWindow:
-      return "zero_sliding_window";
-    case PagedFallbackReason::UnsupportedGeometry:
-      return "unsupported_geometry";
-    case PagedFallbackReason::MissingLengthPlan:
-      return "missing_length_plan";
-    case PagedFallbackReason::UnknownGpuCores:
-      return "unknown_gpu_cores";
-    case PagedFallbackReason::ScratchLimit:
-      return "scratch_limit";
-    case PagedFallbackReason::ReducerThreadgroupMemory:
-      return "reducer_threadgroup_memory";
   }
   return "";
 }
@@ -162,17 +142,20 @@ NB_MODULE(_paged_ops, m) {
         "engages on this machine.");
   m.def("_gqa_decode_config_for_test", []() {
     nb::dict config;
-    nb::list geometries;
-    for (const auto& geometry : kGqaDecodeGeometries) {
-      geometries.append(nb::make_tuple(geometry.num_heads, geometry.num_kv_heads,
-                                       geometry.head_size, geometry.block_size));
+    nb::list head_sizes;
+    for (int hs : {64, 80, 96, 112, 128, 192, 256, 512}) {
+      head_sizes.append(hs);
     }
-    config["geometries"] = geometries;
+    nb::list block_sizes;
+    for (int bs : {8, 16, 32}) {
+      block_sizes.append(bs);
+    }
+    config["head_sizes"] = head_sizes;
+    config["block_sizes"] = block_sizes;
     config["simd_groups_per_core"] = kGqaSimdGroupsPerCore;
     config["max_scratch_bytes"] = kGqaMaxScratchBytes;
     return config;
-  }, "Read-only test metadata from the native dispatch table and planner. "
-     "Does not create pipelines, override policy or inspect hardware.");
+  }, "Read-only test metadata from the native GQA decode planner.");
   m.def("tile_config",
         [](int head_size) -> nb::object {
           auto cfg = kernels::select_tile_config(head_size);
@@ -266,23 +249,20 @@ NB_MODULE(_paged_ops, m) {
            int block_size, int max_seq_len,
            const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
            int sliding_window, int partition_size,
-           const array* sinks, const array* relative_bias) {
-          if (sliding_window == 0 || sliding_window < -1) {
-            throw std::invalid_argument("GQA test sliding_window must be -1 or positive");
+           const array* sinks, const array* relative_bias,
+           float softcap) {
+          if (sliding_window < -1) {
+            throw std::invalid_argument("GQA test sliding_window must be -1 or non-negative");
           }
           if (partition_size < 0 || (partition_size > 0 && partition_size % block_size != 0)) {
             throw std::invalid_argument("GQA test partition_size must be 0 or a positive multiple of block_size");
           }
-          const bool gqa_score_terms =
-              relative_bias != nullptr || (sinks != nullptr && sinks->ndim() == 2);
-          const bool shape_ok = gqa_score_terms
-              ? gqa_decode_kernel_supported(q.shape(1), k.shape(2),
-                                            q.shape(2), block_size)
-              : gqa_decode_geometry_supported(q.shape(1), k.shape(2),
-                                              q.shape(2), block_size);
+          const bool shape_ok = q.ndim() == 3 && k.ndim() == 4 &&
+              gqa_decode_kernel_supported(q.shape(1), k.shape(2),
+                                          q.shape(2), block_size);
           if (q.ndim() != 3 || q.shape(0) < 1 || k.ndim() != 4 ||
               k.shape() != v.shape() || k.strides() != v.strides() ||
-              (q.dtype() != float16 && q.dtype() != bfloat16) ||
+              (q.dtype() != float16 && q.dtype() != bfloat16 && q.dtype() != float32) ||
               k.dtype() != q.dtype() || v.dtype() != q.dtype() ||
               k.shape(3) != q.shape(2) || !shape_ok ||
               k.shape(1) % block_size != 0 ||
@@ -293,16 +273,15 @@ NB_MODULE(_paged_ops, m) {
               max_seq_len > static_cast<int64_t>(tables.shape(1)) * block_size) {
             throw std::invalid_argument("GQA test entry requires supported one-token decode rows");
           }
-          // A window bounds the partitions to the visible span.
           check_gqa_test_reducer_size(
-              sliding_window > 0 ? std::min(max_seq_len, sliding_window) : max_seq_len,
+              sliding_window >= 0 ? std::min(max_seq_len, sliding_window) : max_seq_len,
               partition_size, /*always_run_reducer=*/false);
           auto cu = arange(q.shape(0) + 1, int32);
           return paged_attention_primitive_fn(
-              q, k, v, k.shape(2), scale, 0.f, tables, lengths, cu,
+              q, k, v, k.shape(2), scale, softcap, tables, lengths, cu,
               block_size, max_seq_len, sliding_window, 1, sinks, nullptr,
               q.shape(0), q.shape(0), max_seq_len,
-              /*gqa_disabled=*/false, /*force_gqa=*/true,
+              /*force_gqa=*/true,
               gqa_length_plan, -1, -1, partition_size, relative_bias);
         }, nb::arg("query"), nb::arg("key_cache"), nb::arg("value_cache"),
         nb::arg("scale"), nb::arg("block_tables"), nb::arg("seq_lens"),
@@ -311,8 +290,8 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("partition_size") = 0,
         nb::arg("sinks").none() = nb::none(),
         nb::arg("relative_bias").none() = nb::none(),
-        "Force the GQA producer for one decode token per request. A positive "
-        "sliding_window runs the windowed producer.");
+        nb::arg("softcap") = 0.f,
+        "Force the GQA producer for one decode token per request.");
 
   m.def("_gqa_turboquant_paged_attention_for_test",
         [](const array& q, const array& k, const array& v,
@@ -436,7 +415,7 @@ NB_MODULE(_paged_ops, m) {
            const array* mm_prefix_ranges,
            int num_decode_requests,
            int num_decode_tokens,
-           int max_decode_context_len, bool gqa_disabled,
+           int max_decode_context_len,
            const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
            int nax_split_hint, int nax_prefill_split_hint,
            const array* relative_bias) {
@@ -446,7 +425,7 @@ NB_MODULE(_paged_ops, m) {
               block_tables, seq_lens, cu_seqlens_q,
               block_size, max_seq_len, sliding_window,
               window_seqlen_q, sinks, mm_prefix_ranges, num_decode_requests,
-              num_decode_tokens, max_decode_context_len, gqa_disabled,
+              num_decode_tokens, max_decode_context_len,
               /*force_gqa=*/false, gqa_length_plan, nax_split_hint,
               nax_prefill_split_hint, /*forced_gqa_partition_size=*/0,
               relative_bias);
@@ -464,7 +443,6 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("num_decode_requests") = -1,
         nb::arg("num_decode_tokens") = 0,
         nb::arg("max_decode_context_len") = 0,
-        nb::arg("gqa_disabled") = false,
         nb::arg("gqa_length_plan") = nb::none(),
         nb::arg("nax_split_hint") = -1,
         nb::arg("nax_prefill_split_hint") = -1,
