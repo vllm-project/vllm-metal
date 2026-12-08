@@ -137,8 +137,6 @@ class BlockDraftSpec:
     layers: BlockLayerRunner
     head: ProposalHead
     capture_factory: Callable[[nn.Module], AuxHiddenStateCapture]
-    draft_model: nn.Module
-    backbone_model: nn.Module
 
 
 class ConcatLinearMixer:

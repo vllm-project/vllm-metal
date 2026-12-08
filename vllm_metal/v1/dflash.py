@@ -508,6 +508,4 @@ def dflash_spec(
             project=missing_borrowed if project is None else project,
         ),
         capture_factory=lambda target: DFlashTargetCapture(target, cfg),
-        draft_model=model,
-        backbone_model=model,
     )

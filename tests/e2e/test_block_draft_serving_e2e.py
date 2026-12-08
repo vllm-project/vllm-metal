@@ -137,7 +137,7 @@ def _serve(
         if draft_quantization is not None:
             import mlx.nn as nn
 
-            assert isinstance(proposer.spec.draft_model.lm_head, nn.QuantizedLinear)
+            assert isinstance(proposer.spec.head.model.lm_head, nn.QuantizedLinear)
         assert proposer.cache.storage is runner.paged_attention_runtime.storage
         stats = {
             "drafted": 0,
