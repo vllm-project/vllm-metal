@@ -20,13 +20,14 @@ from vllm_metal.config import (
 )
 from vllm_metal.hub import HubCache
 from vllm_metal.metal.constants import KERNEL_BLOCK_SIZES
-from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture
+from vllm_metal.patches.aux_hidden_states import TargetAuxCapture
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import get_model_download_path
 from vllm_metal.v1.block_draft_paged import BlockDraftPagedCache, BlockDraftSpec
 from vllm_metal.v1.dflash import dflash_spec, load_dflash
 from vllm_metal.v1.draft_checkpoint import validate_num_draft_tokens
 from vllm_metal.v1.dspark import DSparkModel, dspark_spec, load_dspark
+from vllm_metal.v1.inkling2_dspark import inkling2_dspark_spec, load_inkling2_dspark
 from vllm_metal.v1.proposer import ProposeContext
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 
@@ -77,11 +78,13 @@ class BlockDraftProposer:
         )
         self.cache: BlockDraftPagedCache | None = None
         self._drafts: dict[int, DraftForward] = {}
-        self._group_index = 0
+        self._group_indices: tuple[int, ...] = (0,)
         self._valid_ends: dict[str, int] = {}
 
     @classmethod
-    def _checkpoint_path(cls, runner: MetalModelRunner) -> str:
+    def _checkpoint_path(
+        cls, runner: MetalModelRunner, *, allow_patterns: list[str] | None = None
+    ) -> str:
         config = runner.vllm_config
         spec = config.speculative_config
         assert spec is not None and spec.draft_model_config is not None
@@ -96,7 +99,7 @@ class BlockDraftProposer:
             or config.parallel_config.pipeline_parallel_size != 1
         ):
             raise NotImplementedError(
-                f"{name} on Metal requires a single-device Qwen3 text target without LoRA"
+                f"{name} on Metal requires a single-device text target without LoRA"
             )
         from vllm_metal.config import get_config
 
@@ -113,7 +116,8 @@ class BlockDraftProposer:
             HubCache.from_config(config, draft=True).snapshot(
                 path,
                 revision=spec.draft_model_config.revision,
-                allow_patterns=[
+                allow_patterns=allow_patterns
+                or [
                     "config.json",
                     "*.safetensors",
                     "*.safetensors.index.json",
@@ -190,8 +194,20 @@ class BlockDraftProposer:
         draft_topk = spec.dspark_draft_topk
         if draft_topk is None:
             draft_topk = getattr(hf_config, "dspark_draft_topk", None)
-        if draft_topk is not None:
+        is_inkling2 = getattr(runner, "inkling2_plan", None) is not None
+        additional = getattr(runner.vllm_config, "additional_config", None)
+        draft_quantization = (
+            additional.get(DSPARK_DRAFT_QUANTIZATION_KEY)
+            if isinstance(additional, dict)
+            else None
+        )
+        if not is_inkling2 and draft_topk is not None:
             DSparkModel.validate_draft_topk(draft_topk, hf_config.vocab_size)
+        if is_inkling2 and (draft_topk is not None or draft_quantization is not None):
+            raise NotImplementedError(
+                "Inkling 2 DSpark does not support dspark_draft_topk or "
+                "dspark_draft_quantization"
+            )
         if (
             spec.quantization is not None
             or spec.draft_model_config.quantization is not None
@@ -208,13 +224,24 @@ class BlockDraftProposer:
                 raise NotImplementedError(
                     "DSpark on Metal requires draft KV in the target activation precision"
                 )
-        path = cls._checkpoint_path(runner)
-        additional = getattr(runner.vllm_config, "additional_config", None)
-        draft_quantization = (
-            additional.get(DSPARK_DRAFT_QUANTIZATION_KEY)
-            if isinstance(additional, dict)
-            else None
+        bundled_inkling = is_inkling2 and (
+            spec.draft_model_config.model == runner.model_config.model
         )
+        path = cls._checkpoint_path(
+            runner,
+            allow_patterns=["config.json", "mtp.safetensors"]
+            if bundled_inkling
+            else None,
+        )
+        if is_inkling2:
+            inkling_model = load_inkling2_dspark(
+                path,
+                target_config=runner.model_config.hf_config.to_dict(),
+            )
+            return cls._from_spec(
+                runner,
+                inkling2_dspark_spec(inkling_model, target_model=runner._forward_model),
+            )
         model = load_dspark(
             path,
             target_config=runner.model_config.hf_config.to_dict(),
@@ -229,7 +256,7 @@ class BlockDraftProposer:
             )
         return cls._from_spec(runner, dspark_spec(model, draft_topk=draft_topk))
 
-    def target_capture(self, target: nn.Module) -> AuxHiddenStateCapture:
+    def target_capture(self, target: nn.Module) -> TargetAuxCapture:
         return self.spec.capture_factory(target)
 
     def kv_specs(self, block_size: int) -> dict[str, KVCacheSpec]:
@@ -245,7 +272,11 @@ class BlockDraftProposer:
         }
 
     def bind_cache(
-        self, storage: KVCacheStorage, *, group_index: int, max_model_len: int
+        self,
+        storage: KVCacheStorage,
+        *,
+        group_index: int | Sequence[int] = 0,
+        max_model_len: int,
     ) -> None:
         self.cache = BlockDraftPagedCache(
             self.spec,
@@ -253,7 +284,14 @@ class BlockDraftProposer:
             self.layer_names,
             max_model_len=min(max_model_len, self.max_model_len),
         )
-        self._group_index = group_index
+        expected = (
+            (group_index,) if isinstance(group_index, int) else tuple(group_index)
+        )
+        if len(expected) != len(self.cache.group_indices):
+            raise ValueError(
+                "Block draft group_index count must match resolved storage groups"
+            )
+        self._group_indices = expected
         self._drafts.clear()
         self._valid_ends.clear()
 
@@ -301,12 +339,25 @@ class BlockDraftProposer:
             )
             mx.eval(q, bk, bv)
             state = self.spec.layers.end_block_layer(i, saved, attn_zeros)
-        decoded = head.decode(
-            state,
-            anchors,
-            num_draft_tokens=self.num_draft_tokens,
-            **head.tokens_kwargs,
-        )
+        if head.needs_anchor_features:
+            anchor_features = tuple(
+                mx.zeros((max_num_seqs, cfg.hidden_size), dtype=cfg.activation_dtype)
+                for _ in cfg.target_layer_ids
+            )
+            decoded = head.decode(
+                state,
+                anchors,
+                num_draft_tokens=self.num_draft_tokens,
+                anchor_features=anchor_features,
+                **head.tokens_kwargs,
+            )
+        else:
+            decoded = head.decode(
+                state,
+                anchors,
+                num_draft_tokens=self.num_draft_tokens,
+                **head.tokens_kwargs,
+            )
         mx.eval(head.extract_tokens(decoded))
 
     def _compile_draft(self, width: int) -> DraftForward:
@@ -327,9 +378,16 @@ class BlockDraftProposer:
             raise RuntimeError(
                 f"{self.name} requires target features for every packed input row"
             )
-        spans: list[tuple[Sequence[int], int, int]] = []
+        spans: list[tuple[tuple[Sequence[int], ...], int, int]] = []
         slices: list[slice] = []
         updates: dict[str, int] = {}
+        last_rows: dict[str, int] = {}
+        group_indices = self._group_indices
+
+        def select_blocks(
+            groups: Sequence[Sequence[int]],
+        ) -> tuple[Sequence[int], ...]:
+            return tuple(groups[g] for g in group_indices)
 
         def ingest(
             req_id: str,
@@ -352,9 +410,11 @@ class BlockDraftProposer:
                 raise RuntimeError(
                     f"{self.name} committed context is discontinuous for {req_id!r}"
                 )
-            spans.append((groups[self._group_index], start, end - start))
-            slices.append(slice(row, row + end - start))
+            committed_count = end - start
+            spans.append((select_blocks(groups), start, committed_count))
+            slices.append(slice(row, row + committed_count))
             updates[req_id] = end
+            last_rows[req_id] = row + committed_count - 1
 
         for segment, tokens in zip(
             ctx.decode_segments, ctx.decode_token_ids, strict=True
@@ -399,7 +459,7 @@ class BlockDraftProposer:
             ctx.prefill_result_modes,
             ctx.request_states,
         )
-        req_ids, anchors, rows, limits = [], [], [], []
+        req_ids, anchors, rows, limits, anchor_row_ids = [], [], [], [], []
         if width:
             # The batch runs at its widest limit, so every row must fit that block.
             required = self.spec.head.block_width(width)
@@ -427,8 +487,10 @@ class BlockDraftProposer:
                     )
                 req_ids.append(req_id)
                 anchors.append(state.token_ids[-1])
-                rows.append((state.block_ids[self._group_index], end))
+                rows.append((select_blocks(state.block_ids), end))
                 limits.append(limit)
+                if self.spec.head.needs_anchor_features:
+                    anchor_row_ids.append(last_rows[req_id])
         if not rows:
             if spans:
                 mx.async_eval(*cache.storage.buffers)
@@ -438,7 +500,13 @@ class BlockDraftProposer:
         width = max(limits)
         if width not in self._drafts:
             self._drafts[width] = self._compile_draft(width)
-        tokens = self._drafts[width](mx.array(anchors, dtype=mx.int32), rows)
+        anchor_array = mx.array(anchors, dtype=mx.int32)
+        if self.spec.head.needs_anchor_features:
+            indices = mx.array(anchor_row_ids, dtype=mx.int32)
+            anchor_features = tuple(mx.take(f, indices, axis=0) for f in features)
+            tokens = self._drafts[width](anchor_array, rows, anchor_features)
+        else:
+            tokens = self._drafts[width](anchor_array, rows)
         mx.eval(tokens, *cache.storage.buffers)
         return DraftTokenIds(
             req_ids=req_ids,

@@ -143,7 +143,7 @@ from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 if TYPE_CHECKING:
     from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
     from vllm_metal.moe_offload import ExpertStore
-    from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture
+    from vllm_metal.patches.aux_hidden_states import TargetAuxCapture
     from vllm_metal.v1.kv_offload.connector import MetalOffloadingConnector
 
 logger = init_logger(__name__)
@@ -424,7 +424,7 @@ class MetalModelRunner:
             if getattr(self.model_config, "is_diffusion", False)
             else None
         )
-        self._aux_capture: AuxHiddenStateCapture | None = None
+        self._aux_capture: TargetAuxCapture | None = None
         # Cache planning needs the draft shape before weights load.
         # The paged cache binds after planning.
         self._draft_dims: DraftDims | None = None
@@ -601,6 +601,8 @@ class MetalModelRunner:
             return None
         if not envs.VLLM_METAL_SPEC_VERIFY_WINDOW:
             return "VLLM_METAL_SPEC_VERIFY_WINDOW is off"
+        if self.inkling2_plan is not None:
+            return "window mode does not support Inkling 2 GQA score terms"
         if self.is_mla:
             return "window mode does not support MLA models"
         if self.is_hybrid:

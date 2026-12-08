@@ -63,7 +63,11 @@ def mlx_generate(
         from mlx_vlm.utils import load_model
         from transformers import AutoTokenizer
 
-        model = load_model(Path(model_path))
+        model = load_model(Path(model_path), lazy=True)
+        lm = getattr(model, "language_model", model)
+        for layer in getattr(getattr(lm, "model", lm), "layers", ()):
+            mx.eval(layer.parameters())
+        mx.eval(model.parameters())
         tokenizer = AutoTokenizer.from_pretrained(
             model_path, trust_remote_code=trust_remote_code
         )
@@ -513,8 +517,8 @@ def main() -> None:
     ):
         parser.error("--speculative-config must be a JSON object")
     if args.method is not None:
-        if args.reference_backend != "mlx-lm":
-            parser.error("--method requires the mlx-lm reference backend")
+        if args.audit_continuations and args.reference_backend != "mlx-lm":
+            parser.error("--audit-continuations requires the mlx-lm reference backend")
         if args.speculative_config is not None:
             parser.error("--method cannot be combined with --speculative-config")
         if os.environ.get("VLLM_METAL_BACKEND", "mlx") != "mlx":

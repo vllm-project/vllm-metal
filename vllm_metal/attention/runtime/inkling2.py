@@ -478,12 +478,15 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
         group = ctx.kv_groups[group_index]
         block_size = group.block_size
         tail = self.plan.conv_kernel_size - 1
-        segments = list(self.segments())
-        num_reqs = len(segments)
+        spans = ctx.request_spans or tuple(
+            (i, ctx.offsets[i], lo, hi) for i, (lo, hi) in enumerate(self.segments())
+        )
+        num_reqs = len(spans)
 
         block_ids, row_ids, valid = [], [], []
-        for request in range(num_reqs):
-            table, offset = group.block_tables[request], ctx.offsets[request]
+        runs: list[_ConvRun] = []
+        for req_idx, (seg_idx, offset, lo, hi) in enumerate(spans):
+            table = group.block_tables[seg_idx]
             for position in range(offset - tail, offset):
                 valid.append(position >= 0)
                 # Rows before the sequence start read position 0 and are masked.
@@ -492,8 +495,6 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
                 block_ids.append(block)
                 row_ids.append(row)
 
-        runs: list[_ConvRun] = []
-        for req_idx, (lo, hi) in enumerate(segments):
             length = hi - lo
             if runs and runs[-1].length == length:
                 prev = runs[-1]

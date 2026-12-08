@@ -58,6 +58,7 @@ from vllm_metal.v1.model_adapter import ModelAdapter
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+    from vllm_metal.attention.caches.storage import KVCacheStorage
     from vllm_metal.v1.model_runner import MetalModelRunner
     from vllm_metal.v1.worker import MetalWorker
 
@@ -506,7 +507,12 @@ class ModelCachePolicy:
         torch_dtype = MLX_TO_TORCH_DTYPE[self._require_kv_cache_dtype()]
         inkling_plan = getattr(self._runner, "inkling2_plan", None)
         if inkling_plan is not None:
-            return inkling_plan.cache_layer_configs(block_size, torch_dtype)
+            configs = inkling_plan.cache_layer_configs(block_size, torch_dtype)
+            if self._runner._drafter is not None:
+                full = FullAttentionManager.config()
+                for name, spec in self._runner._drafter.kv_specs(block_size).items():
+                    configs[name] = KVCacheLayerConfig(full, spec, is_draft=True)
+            return configs
         config = get_config()
         use_turboquant = self._use_turboquant(config)
 
@@ -679,8 +685,12 @@ class ModelCachePolicy:
             )
             inkling_runtime.initialize_from_config(kv_cache_config)
             inkling_runtime.patch_model(self._runner.model)
+            block_size = inkling_runtime.kv_group_block_sizes()[0]
             self._runner.install_paged_attention_runtime(
-                inkling_runtime, block_size=inkling_runtime.kv_group_block_sizes()[0]
+                inkling_runtime, block_size=block_size
+            )
+            self._bind_and_install_drafter(
+                inkling_runtime.storage, kv_cache_config, block_size=block_size
             )
             return
         if self._runner.is_hybrid:
@@ -705,12 +715,28 @@ class ModelCachePolicy:
         block_size = runtime.kv_group_block_sizes()[0]
         self.install_gemma4_mtp_kv_sharing(runtime, block_size=block_size)
         self._runner.install_paged_attention_runtime(runtime, block_size=block_size)
+        self._bind_and_install_drafter(
+            runtime.storage, kv_cache_config, block_size=block_size
+        )
+        try_enable_gemma4_yoco_fast_prefill(
+            self._runner.model,
+            self._runner.model_args,
+            num_paged_layers=n_patched,
+        )
+
+    def _bind_and_install_drafter(
+        self,
+        storage: KVCacheStorage,
+        kv_cache_config: KVCacheConfig,
+        *,
+        block_size: int,
+    ) -> None:
         from vllm_metal.v1.draft_model_proposer import DraftModelProposer
 
         drafter = self._runner._drafter
         if isinstance(drafter, DraftModelProposer):
             drafter.bind_paged_cache(
-                storage=runtime.storage,
+                storage=storage,
                 kv_cache_config=kv_cache_config,
                 dtype=self._require_kv_cache_dtype(),
                 target_max_model_len=self._runner.model_config.max_model_len,
@@ -719,21 +745,12 @@ class ModelCachePolicy:
             groups = self._scheduler_group_indices_for_layers(
                 kv_cache_config, tuple(drafter_specs)
             )
-            if len(groups) != 1:
-                raise NotImplementedError(
-                    f"{type(drafter).__name__} layers must share one scheduler KV group"
-                )
             drafter.bind_cache(
-                runtime.storage,
-                group_index=groups[0],
+                storage,
+                group_index=groups[0] if len(groups) == 1 else groups,
                 max_model_len=self._runner.model_config.max_model_len,
             )
         self._runner.install_drafter()
-        try_enable_gemma4_yoco_fast_prefill(
-            self._runner.model,
-            self._runner.model_args,
-            num_paged_layers=n_patched,
-        )
 
     def _scheduler_group_indices_for_layers(
         self,

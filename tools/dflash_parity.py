@@ -184,11 +184,11 @@ def qualify(
             draft.validate_anchors(anchors)
             cache.write_context(
                 [f.reshape(-1, f.shape[-1]) for f in features],
-                [(tables[row], 0, length) for row in range(batch)],
+                [((tables[row],), 0, length) for row in range(batch)],
             )
             for width in widths:
                 compiled = compiled_forwards[width](
-                    anchors, [(tables[row], length) for row in range(batch)]
+                    anchors, [((tables[row],), length) for row in range(batch)]
                 )
                 block = mx.concatenate(
                     [

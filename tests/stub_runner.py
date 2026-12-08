@@ -237,6 +237,7 @@ def make_stub_runner(
         "encoder_cache": None,
         "_paged_attention_runtime": None,
         "hybrid_runtime_plan": None,
+        "inkling2_plan": None,
         "_paged_block_size": 0,
         "_paged_scheduler_group_indices": (),
         "_paged_group_block_sizes": (),

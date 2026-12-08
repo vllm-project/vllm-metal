@@ -446,6 +446,7 @@ class VanillaMarkovProposalHead:
     """Qwen3 DSpark slot-zero prediction head with sequential Markov corrections."""
 
     extra_slots = 0
+    needs_anchor_features = False
     tokens_kwargs: Mapping[str, Any] = {"corrected_logits": False}
 
     def __init__(self, model: DSparkModel, *, draft_topk: int | None = None) -> None:
