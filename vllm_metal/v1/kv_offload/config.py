@@ -167,12 +167,18 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
         )
     if model_config.is_hybrid:
         from vllm_metal.attention.runtime.factory import (
-            state_family_for_model_type,
+            state_families_for_model_type,
         )
 
-        state_family = state_family_for_model_type(
+        state_families = state_families_for_model_type(
             model_config.hf_text_config.model_type
         )
+        if len(state_families) > 1:
+            raise NotImplementedError(
+                "KV offloading on Metal does not support mixed-family hybrid "
+                f"models; got {[family.label for family in state_families]}."
+            )
+        state_family = state_families[0]
         if state_family.label != "gdn":
             raise NotImplementedError(
                 "KV offloading on Metal supports only GDN hybrid state; "

@@ -795,30 +795,34 @@ class MetalPlatform(Platform):
         if model_config is not None and model_config.is_hybrid:
             cache_config = vllm_config.cache_config
             from vllm_metal.attention.runtime.factory import (
-                state_family_for_model_type,
+                state_families_for_model_type,
             )
 
-            state_family = state_family_for_model_type(
+            state_families = state_families_for_model_type(
                 model_config.hf_text_config.model_type
             )
+            family_labels = [family.label for family in state_families]
             if vllm_config.speculative_config is not None:
                 spec_method = vllm_config.speculative_config.method
-                if spec_method != "ngram" or not state_family.supports_spec_verify:
-                    # The verify-span staging and acceptance rollback live in
-                    # the GDN state wrapper only; other hybrid state families
-                    # (mamba2, KDA, shortconv) would silently corrupt their
-                    # recurrent state on a partial accept, and the other
-                    # speculators are not validated on any hybrid target.
-                    # Reject at config time rather than at the first verify
-                    # forward.
+                if spec_method != "ngram" or not all(
+                    family.supports_spec_verify for family in state_families
+                ):
+                    # Verify-span staging and acceptance rollback are
+                    # family-specific. A mixed-family plan needs every family
+                    # to implement the full lifecycle; otherwise a partial
+                    # accept would corrupt the non-verifying state.
                     raise NotImplementedError(
                         "Speculative decoding on hybrid models on Metal is "
                         "implemented for the ngram method on GDN-family "
-                        "targets only; this configuration pairs method "
-                        f"{spec_method!r} with the {state_family.label!r} "
-                        "state family."
+                        "targets only (every state family must support "
+                        "verify-span rollback); this configuration pairs "
+                        f"method {spec_method!r} with state families "
+                        f"{family_labels}."
                     )
-                if not envs.VLLM_METAL_GDN_LAZY_KERNELS:
+                if (
+                    any(family.label == "gdn" for family in state_families)
+                    and not envs.VLLM_METAL_GDN_LAZY_KERNELS
+                ):
                     # Hybrid GDN verification runs multi-token spans through
                     # the variable-length lazy scan kernels; the eager path
                     # only implements single-row decode.
@@ -828,15 +832,20 @@ class MetalPlatform(Platform):
                         "(VLLM_METAL_GDN_LAZY_KERNELS=0 disables them)."
                     )
             if cache_config.enable_prefix_caching:
-                if (
-                    cache_config.mamba_cache_mode
-                    not in state_family.supported_cache_modes
-                ):
+                supported_modes = tuple(
+                    mode
+                    for mode in ("none", "align")
+                    if all(
+                        mode in family.supported_cache_modes
+                        for family in state_families
+                    )
+                )
+                if cache_config.mamba_cache_mode not in supported_modes:
                     cls._disable_hybrid_prefix_caching(
                         vllm_config,
-                        f"the {state_family.label!r} state family supports "
-                        f"mamba_cache_mode {state_family.supported_cache_modes}, "
-                        f"not {cache_config.mamba_cache_mode!r}",
+                        f"the state families {family_labels} support "
+                        f"mamba_cache_mode {supported_modes}, not "
+                        f"{cache_config.mamba_cache_mode!r}",
                     )
                 # ngram+GDN is the one hybrid speculative configuration that
                 # keeps align-mode prefix caching: verification stages GDN
