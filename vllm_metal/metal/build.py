@@ -14,8 +14,8 @@ from pathlib import Path
 
 from vllm_metal.metal.constants import (
     GQA_MAX_SIMDGROUPS,
+    GQA_WINDOW_ROWS,
     PA_WINDOW_MAX_HEAD_SIZE,
-    PA_WINDOW_ROWS,
     PARTITION_SIZE,
 )
 
@@ -296,7 +296,7 @@ def _build_extension(sources: dict[str, str], build_dir: Path) -> None:
             ("_METAL_", None),
             ("ACCELERATE_NEW_LAPACK", None),
             ("VLLM_METAL_PARTITION_SIZE", str(PARTITION_SIZE)),
-            ("VLLM_METAL_PA_WINDOW_ROWS", str(PA_WINDOW_ROWS)),
+            ("VLLM_METAL_GQA_WINDOW_ROWS", str(GQA_WINDOW_ROWS)),
             ("VLLM_METAL_PA_WINDOW_MAX_HEAD", str(PA_WINDOW_MAX_HEAD_SIZE)),
             ("VLLM_METAL_GQA_MAX_SIMDGROUPS", str(GQA_MAX_SIMDGROUPS)),
         ],
@@ -556,7 +556,7 @@ def build_mps() -> Path:
             "-O3",
             f"-mmacosx-version-min={MIN_MACOS_VERSION}",
             f"-DVLLM_METAL_PARTITION_SIZE={PARTITION_SIZE}",
-            f"-DVLLM_METAL_PA_WINDOW_ROWS={PA_WINDOW_ROWS}",
+            f"-DVLLM_METAL_GQA_WINDOW_ROWS={GQA_WINDOW_ROWS}",
             f"-DVLLM_METAL_PA_WINDOW_MAX_HEAD={PA_WINDOW_MAX_HEAD_SIZE}",
             f"-DVLLM_METAL_GQA_MAX_SIMDGROUPS={GQA_MAX_SIMDGROUPS}",
         ],

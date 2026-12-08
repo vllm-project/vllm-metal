@@ -23,8 +23,6 @@ static bool set_paged_dispatch_diagnostics(bool enabled) {
   const bool previous =
       g_dispatch_diagnostics_enabled.exchange(enabled, std::memory_order_relaxed);
   g_last_dispatch.store(PagedDispatch::None, std::memory_order_relaxed);
-  g_last_fallback_reason.store(
-      PagedFallbackReason::None, std::memory_order_relaxed);
   g_last_gqa_partition.store(0, std::memory_order_relaxed);
   g_last_gqa_partitions.store(0, std::memory_order_relaxed);
   g_last_gqa_requests.store(0, std::memory_order_relaxed);
@@ -58,22 +56,6 @@ static void check_gqa_test_reducer_size(
       metal::device(Device::gpu).mtl_device()->maxThreadgroupMemoryLength()) {
     throw std::invalid_argument("GQA test reducer exceeds the device threadgroup memory limit");
   }
-}
-
-static int min_decode_grid() {
-  return gpu_core_count() * kernels::kDecodeGroupsPerCore;
-}
-
-static const char* paged_fallback_reason_name(PagedFallbackReason reason) {
-  switch (reason) {
-    case PagedFallbackReason::None:
-      return "";
-    case PagedFallbackReason::SpecVerifyWindow:
-      return "spec_verify_window";
-    case PagedFallbackReason::NonTiledPrefill:
-      return "non_tiled_prefill";
-  }
-  return "";
 }
 
 static bool nax_hardware_supported() {
@@ -137,9 +119,6 @@ NB_MODULE(_paged_ops, m) {
     return g_last_gqa_requests.load(std::memory_order_relaxed);
   }, "Number of requests in the most recent recorded GQA dispatch, or zero "
      "when disabled, cleared or on a fallback. Not per-request telemetry.");
-  m.def("min_decode_grid", &min_decode_grid,
-        "Decode-grid threshold (threadgroups) below which split-KV decode "
-        "engages on this machine.");
   m.def("_gqa_decode_config_for_test", []() {
     nb::dict config;
     nb::list head_sizes;
@@ -469,32 +448,20 @@ NB_MODULE(_paged_ops, m) {
       "last_paged_dispatch",
       []() {
         static constexpr const char* names[] = {
-            "", "gqa_decode", "per_token_ps0", "per_token_ps512", "window_ps0",
-            "window_ps512", "nax_prefill", "tiled_prefill", "mixed_prefill_decode",
-            "mixed_nax_prefill_decode", "nax_grouped_prefill",
-            "turboquant_decode"};
+            "", "gqa_decode", "gqa_window", "nax_prefill", "tiled_prefill",
+            "mixed_prefill_decode", "mixed_nax_prefill_decode",
+            "nax_grouped_prefill", "turboquant_decode"};
         static_assert(std::size(names) == static_cast<size_t>(PagedDispatch::Count),
                       "PagedDispatch and its diagnostic names must stay in sync");
         return names[static_cast<size_t>(
             g_last_dispatch.load(std::memory_order_relaxed))];
       },
       "Dispatch family chosen by the most recent recorded paged_attention_primitive "
-      "eval (\"gqa_decode\", \"per_token_ps0\", \"per_token_ps512\", "
-      "\"window_ps0\", \"window_ps512\", \"nax_prefill\", "
-      "\"tiled_prefill\", \"mixed_prefill_decode\", \"mixed_nax_prefill_decode\", "
-      "\"nax_grouped_prefill\"). "
+      "eval (\"gqa_decode\", \"gqa_window\", \"nax_prefill\", \"tiled_prefill\", "
+      "\"mixed_prefill_decode\", \"mixed_nax_prefill_decode\", "
+      "\"nax_grouped_prefill\", \"turboquant_decode\"). "
       "Diagnostic surface for routing tests; empty "
       "when diagnostics are disabled, cleared or before the first recorded eval.");
-
-  m.def(
-      "last_paged_fallback_reason",
-      []() {
-        return paged_fallback_reason_name(
-            g_last_fallback_reason.load(std::memory_order_relaxed));
-      },
-      "Reason the most recent recorded paged_attention_primitive eval fell back "
-      "to paged_attention instead of gqa_decode, or empty when prefill/gqa_decode "
-      "handled the whole batch (or diagnostics are disabled).");
 
   m.def("gdn_linear_attention", &gdn_linear_attention_primitive_fn,
         nb::arg("q"), nb::arg("k"), nb::arg("v"),

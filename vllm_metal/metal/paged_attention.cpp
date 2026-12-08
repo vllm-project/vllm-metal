@@ -9,7 +9,6 @@
 // ---------------------------------------------------------------------------
 
 std::atomic<PagedDispatch> g_last_dispatch{PagedDispatch::None};
-std::atomic<PagedFallbackReason> g_last_fallback_reason{PagedFallbackReason::None};
 std::atomic<int> g_last_gqa_partition{0};
 std::atomic<int> g_last_gqa_partitions{0};
 std::atomic<int> g_last_gqa_requests{0};
@@ -21,7 +20,6 @@ std::atomic<int> g_last_nax_heads_per_tg{0};
 void record_paged_dispatch(
     PagedDispatch family, int gqa_partition, int gqa_requests,
     int nax_heads_per_tg,
-    PagedFallbackReason fallback_reason,
     int gqa_partitions) {
   if (!g_dispatch_diagnostics_enabled.load(std::memory_order_relaxed)) return;
   g_last_dispatch.store(family, std::memory_order_relaxed);
@@ -31,25 +29,13 @@ void record_paged_dispatch(
   g_last_gqa_partition.store(gqa_partition, std::memory_order_relaxed);
   g_last_gqa_partitions.store(gqa_partitions, std::memory_order_relaxed);
   g_last_gqa_requests.store(gqa_requests, std::memory_order_relaxed);
-  g_last_fallback_reason.store(fallback_reason, std::memory_order_relaxed);
   // The mixed wrapper records its family after NAX records the executed width.
   if (family != PagedDispatch::MixedNaxPrefillDecode)
     g_last_nax_heads_per_tg.store(nax_heads_per_tg, std::memory_order_relaxed);
 }
 
-// Window mode for spec-decode verification (per-token kernel): query rows
-// per threadgroup (2 = the measured register/occupancy sweet spot on Apple
-// GPUs; larger windows become several sub-window threadgroups).
-// Single-sourced from vllm_metal/metal/constants.py via
-// -DVLLM_METAL_PA_WINDOW_ROWS; the shader consumes the same define as
-// PA_WINDOW_ROWS, so host and kernel cannot drift.
-#ifndef VLLM_METAL_PA_WINDOW_ROWS
-#define VLLM_METAL_PA_WINDOW_ROWS 2
-#endif
-constexpr int kWindowRows = VLLM_METAL_PA_WINDOW_ROWS;
-
 // Largest head size window mode serves: per-thread register state scales
-// with kWindowRows * ceil(head_size / 32), and 512 collapses occupancy.
+// with kGqaWindowRows * ceil(head_size / 32), and 512 collapses occupancy.
 // Single-sourced from constants.py; prepare_unified keeps wider-head models
 // on the expanded per-token layout, and the binding rejects wider hints.
 #ifndef VLLM_METAL_PA_WINDOW_MAX_HEAD
@@ -58,15 +44,8 @@ constexpr int kWindowRows = VLLM_METAL_PA_WINDOW_ROWS;
 constexpr int kWindowMaxHeadSize = VLLM_METAL_PA_WINDOW_MAX_HEAD;
 
 // ---------------------------------------------------------------------------
-// Split-KV (flash-decoding) decode gate
+// GQA decode & window kernel geometry checks
 // ---------------------------------------------------------------------------
-// Decode runs one threadgroup per (q-head, query-token).  At low concurrency
-// with a long context the base grid (num_q_heads * num_decode_tokens) leaves
-// GPU cores idle while each threadgroup serially crawls the whole KV.  The
-// (already-compiled) paged_attention_v2 split path partitions the KV across
-// grid.z + a reduce pass to manufacture the missing parallelism.  Engages only
-// when the base grid underfills the GPU, so saturated high-concurrency serving
-// is untouched.
 
 
 bool gqa_decode_kernel_supported(
@@ -134,13 +113,14 @@ static GqaDecodeAdmission admit_gqa_decode_lengths(
     int num_heads, int num_kv_heads, int head_size, int block_size,
     size_t item_size, const GqaDecodeLengthPlan& plan, int gpu_cores,
     int requests, int max_seq_len, int sliding_window, bool force_gqa,
-    int forced_partition_size = 0, bool strict_planner_query = false) {
+    int forced_partition_size = 0, bool strict_planner_query = false,
+    bool allow_kv_splits = true, bool allow_compact = true) {
   if (!gqa_decode_kernel_supported(
           num_heads, num_kv_heads, head_size, block_size)) {
     return {};
   }
   const bool has_plan =
-      plan.num_requests > 0 && plan.lengths != nullptr &&
+      allow_compact && plan.num_requests > 0 && plan.lengths != nullptr &&
       plan.num_requests == requests;
   if (strict_planner_query) {
     if (!has_plan || gpu_cores <= 0) return {};
@@ -190,7 +170,7 @@ static GqaDecodeAdmission admit_gqa_decode_lengths(
     psize = meets_p512_mha_budget
         ? kPartitionSize
         : (meets_p256_budget ? kGqaPartitionSize : kGqaMinPartitionSize);
-    if (!strict_planner_query) {
+    if (!strict_planner_query && allow_kv_splits) {
       kv_splits = kernels::select_gqa_kv_splits(
           num_heads, num_kv_heads, head_size, block_size,
           requests, length, effective_cores);
@@ -674,19 +654,16 @@ struct PagedAttentionMetadata {
 enum class PagedAttentionRoute {
   MixedNaxSplit, MixedNaxUnsplit, MixedTiled,
   NaxSplit, NaxUnsplit, Tiled,
-  GqaDecode, PerToken, SplitKv, Window, WindowSplitKv
+  GqaDecode, GqaWindow
 };
 
 struct PagedAttentionPlan {
   PagedAttentionRoute route = PagedAttentionRoute::GqaDecode;
-  PagedFallbackReason fallback_reason = PagedFallbackReason::None;
   int total_q_tokens = 0;
   int num_seqs = 0;
   std::optional<kernels::TileConfig> tile_config;
   bool window_batch = false;
-  int window_q = 0;
-  int grid_y = 0;
-  int max_num_partitions = 0;
+  int sub_windows = 0;
   bool partition = false;
   int gqa_partition_size = 0;
   int64_t gqa_partitions = 0;
@@ -699,101 +676,62 @@ struct PagedAttentionPlan {
 };
 
 template <typename GetDetectedGpuCores>
-static PagedFallbackReason try_plan_gqa_decode(
+static void plan_gqa_decode_or_window(
     const PagedAttentionMetadata& m, PagedAttentionPlan& plan,
     int total_q_tokens, int num_seqs, bool has_prefill,
     GetDetectedGpuCores get_detected_gpu_cores) {
-  if (m.window_seqlen_q > 1) {
-    return PagedFallbackReason::SpecVerifyWindow;
-  }
-  if (has_prefill) {
-    return PagedFallbackReason::NonTiledPrefill;
-  }
   if (m.query_dtype != float16 && m.query_dtype != bfloat16 &&
       m.query_dtype != float32) {
     throw std::invalid_argument(
         "paged attention requires float16, bfloat16, or float32 queries");
   }
+  const bool is_window = m.window_seqlen_q > 1;
+  const bool known_one_token_per_seq =
+      !is_window && !has_prefill &&
+      (num_seqs == 1 || m.decode_only_rows > 0 ||
+       (m.num_decode_requests == num_seqs && m.num_decode_tokens == num_seqs));
+
   const int detected_cores = m.force_gqa ? 0 : get_detected_gpu_cores();
   const auto admission = admit_gqa_decode_lengths(
       m.num_heads, m.num_kv_heads, m.head_size, m.block_size, m.item_size,
       m.gqa_length_plan, detected_cores, total_q_tokens, m.max_seq_len,
       m.sliding_window, m.force_gqa, m.forced_gqa_partition_size,
-      /*strict_planner_query=*/false);
+      /*strict_planner_query=*/false,
+      /*allow_kv_splits=*/known_one_token_per_seq,
+      /*allow_compact=*/known_one_token_per_seq);
   if (!admission.supported) {
     throw std::invalid_argument(
-        "paged attention decode requires num_heads divisible by num_kv_heads, "
+        "paged attention requires num_heads divisible by num_kv_heads, "
         "a supported head_size, and block_size in {8, 16, 32}");
   }
 
-  const bool known_one_token_per_seq =
-      num_seqs == 1 || m.decode_only_rows > 0 ||
-      (m.num_decode_requests == num_seqs && m.num_decode_tokens == num_seqs);
-
-  plan.route = PagedAttentionRoute::GqaDecode;
-  plan.fallback_reason = PagedFallbackReason::None;
+  plan.route = is_window
+      ? PagedAttentionRoute::GqaWindow
+      : PagedAttentionRoute::GqaDecode;
+  plan.sub_windows = is_window
+      ? (m.window_seqlen_q + kernels::kGqaWindowRows - 1) / kernels::kGqaWindowRows
+      : 1;
   plan.gqa_partition_size = admission.partition_size;
   plan.gqa_partitions = admission.partitions;
-  plan.gqa_kv_splits = admission.kv_splits;
+  plan.gqa_kv_splits = is_window ? 1 : admission.kv_splits;
   plan.gqa_varlen_q = !known_one_token_per_seq;
   plan.partition = admission.partitions > 1;
   plan.gqa_window = m.sliding_window >= 0 ? m.sliding_window : -1;
-  plan.compact = admission.offsets != nullptr;
-  plan.offsets = std::move(admission.offsets);
-  return PagedFallbackReason::None;
-}
-
-static void plan_paged_attention_per_token(
-    const PagedAttentionMetadata& m, PagedAttentionPlan& plan,
-    int gpu_cores, PagedFallbackReason reason) {
-  // Window mode: one threadgroup per (segment, kWindowRows-row sub-window)
-  // instead of per token.  The function constant carries the sub-window
-  // count so the kernel's grid.y decomposition folds to constants.
-  int window_q = 0;
-  if (plan.window_batch) {
-    window_q = (m.window_seqlen_q + kWindowRows - 1) / kWindowRows;
-  }
-  const int grid_y =
-      plan.window_batch ? plan.num_seqs * window_q : plan.total_q_tokens;
-  const int max_num_partitions =
-      (m.max_seq_len + kPartitionSize - 1) / kPartitionSize;
-  // Gate split-KV on the split-equivalent grid (one row per token) so window
-  // mode and expanded per-token mode make the same partition decision.
-  const bool has_prefill =
-      m.decode_only_rows == 0 && plan.total_q_tokens > plan.num_seqs;
-  const bool pure_decode = !has_prefill;
-  const bool partition = (pure_decode || plan.window_batch) &&
-      kernels::should_split_decode(
-          m.num_heads, plan.total_q_tokens, max_num_partitions, gpu_cores);
-
-  plan.fallback_reason = reason;
-  plan.window_q = window_q;
-  plan.grid_y = grid_y;
-  plan.max_num_partitions = max_num_partitions;
-  plan.partition = partition;
-  plan.gqa_partition_size = 0;
-  plan.gqa_partitions = 0;
-  plan.gqa_window = -1;
-  plan.offsets = nullptr;
-  plan.compact = false;
-  plan.route = plan.window_batch
-      ? (partition ? PagedAttentionRoute::WindowSplitKv
-                   : PagedAttentionRoute::Window)
-      : (partition ? PagedAttentionRoute::SplitKv
-                   : PagedAttentionRoute::PerToken);
+  plan.compact = !is_window && admission.offsets != nullptr;
+  plan.offsets = is_window ? nullptr : std::move(admission.offsets);
 }
 
 template <typename PrepareDecode, typename PrepareEncoder,
-          typename GetGpuCores, typename GetDetectedGpuCores>
+          typename GetDetectedGpuCores>
 static PagedAttentionPlan select_paged_attention_route(
     const PagedAttentionMetadata& metadata,
     PrepareDecode prepare_decode, PrepareEncoder prepare_encoder,
-    GetGpuCores get_gpu_cores, GetDetectedGpuCores get_detected_gpu_cores) {
+    GetDetectedGpuCores get_detected_gpu_cores) {
   const auto& m = metadata;
 
-  // Tiled kernel for prefill batches, matching vLLM Triton's 2D/3D dispatch
-  // split.  Pure-decode batches (every sequence has exactly 1 query token)
-  // use the original per-token kernel.
+  // NAX / tiled kernels serve multi-token prefill batches, matching vLLM
+  // Triton's 2D/3D dispatch split. Pure-decode batches (1 query token per
+  // sequence) use grouped-query decode (paged_attention_gqa_decode).
   // A mixed batch's decode prefix (decode_only_rows > 0) is a pure decode
   // batch of its leading num_decode_requests sequences: cu_seqlens_q[0..D]
   // is 0..D, so every per-sequence view below stops at D.
@@ -806,13 +744,13 @@ static PagedAttentionPlan select_paged_attention_route(
                && m.query_dtype == m.key_dtype;
 
   // Spec-decode verification windows: a multi-token batch whose segments
-  // are all verification windows runs the per-token kernel in window mode
-  // (kWindowRows-row sub-window threadgroups share every KV read), keeping
-  // split-KV eligibility.  The tiled kernel is wrong for this shape: its
-  // BQ-row MMA tiles waste ~80% of their compute on a K+1 window and it has
-  // no KV-length parallelism.  head_size <= kWindowMaxHeadSize holds for
-  // every constructed primitive (the binding rejects wider hints), so a
-  // verify batch here always takes window mode, never the tiled fallback.
+  // are all verification windows runs paged_attention_gqa_window
+  // (kGqaWindowRows-row sub-windows sharing KV across both query rows and GQA
+  // heads), keeping split-KV eligibility. The 2D prefill kernels are unsuitable
+  // here: BQ-row MMA tiles underfill on K+1 windows and have no KV-length
+  // parallelism. head_size <= kWindowMaxHeadSize holds for every constructed
+  // primitive (the binding rejects wider hints), so a verify batch here always
+  // takes GqaWindow, never the tiled fallback.
   const bool window_batch =
       has_prefill && m.window_seqlen_q > 1 && m.head_size <= kWindowMaxHeadSize;
 
@@ -899,44 +837,9 @@ static PagedAttentionPlan select_paged_attention_route(
   prepare_decode();
   prepare_encoder();
 
-  const auto fallback_reason = try_plan_gqa_decode(
+  plan_gqa_decode_or_window(
       m, plan, total_q_tokens, num_seqs, has_prefill, get_detected_gpu_cores);
-  if (fallback_reason == PagedFallbackReason::None) {
-    return plan;
-  }
-  if (gqa_score_terms) {
-    throw std::invalid_argument(
-        "2-D sinks and relative_bias decode need the GQA decode kernel, "
-        "but this batch could not be planned on GQA decode");
-  }
-
-  plan_paged_attention_per_token(m, plan, get_gpu_cores(), fallback_reason);
   return plan;
-}
-
-struct PagedAttentionKernelPlan {
-  std::string kernel_name;
-  std::string hash_name;
-  bool use_partitioning;
-  bool use_sinks;
-  int window_q;
-};
-
-static PagedAttentionKernelPlan make_paged_attention_kernel_plan(
-    const std::string& dt, const std::string& k_cache_dt,
-    const std::string& v_cache_dt, int head_size, int block_size,
-    bool partition, bool use_sinks, int window_q) {
-  std::string kname = kernels::paged_name(
-      dt, k_cache_dt, v_cache_dt, head_size, block_size,
-      partition ? kPartitionSize : 0);
-  // The hash name is MLX's cache key.  It MUST encode every function-constant
-  // value that varies across calls.  ``kname`` already encodes the partition
-  // suffix (_ps0 vs _ps512), which is 1:1 with use_partitioning.
-  std::string hash_name = kname + "_v2"
-      + "_wq" + std::to_string(window_q)
-      + "_sk" + (use_sinks ? "1" : "0");
-  return {std::move(kname), std::move(hash_name), partition,
-          use_sinks, window_q};
 }
 
 struct PagedAttentionArrays {
@@ -984,7 +887,7 @@ static void dispatch_paged_attention_gqa_decode(
   const int gqa_num_partitions = static_cast<int>(plan.gqa_partitions);
   record_paged_dispatch(
       PagedDispatch::GqaDecode, plan.gqa_partition_size, plan.num_seqs, 0,
-      PagedFallbackReason::None, gqa_num_partitions);
+      gqa_num_partitions);
   const bool use_partitioning = plan.partition;
   const int kv_splits = use_partitioning ? 1 : plan.gqa_kv_splits;
   const bool producer_sinks = !use_partitioning && metadata.use_sinks;
@@ -1121,89 +1024,119 @@ static void dispatch_paged_attention_gqa_decode(
   return;
 }
 
-static void dispatch_paged_attention_per_token(
+static void dispatch_paged_attention_gqa_window(
     const PagedAttentionArrays& arrays, const PagedAttentionMetadata& metadata,
-    const PagedAttentionPlan& plan, const PagedAttentionEncoding& encoding) {
+    const PagedAttentionPlan& plan, const PagedAttentionEncoding& encoding,
+    MTL::ComputePipelineState* gqa_rkernel) {
   auto& enc = *encoding.encoder;
-  const auto kernel_plan = make_paged_attention_kernel_plan(
-      encoding.dt, encoding.k_cache_dt, encoding.v_cache_dt,
-      metadata.head_size, metadata.block_size, plan.partition,
-      arrays.sinks != nullptr, plan.window_q);
-  auto* kernel = encoding.device->get_kernel(
-      kernel_plan.kernel_name, encoding.library, kernel_plan.hash_name,
-      {{&kernel_plan.use_partitioning, MTL::DataType::DataTypeBool, NS::UInteger(10)},
-       {&kernel_plan.use_sinks,        MTL::DataType::DataTypeBool, NS::UInteger(40)},
-       {&kernel_plan.window_q,         MTL::DataType::DataTypeInt,  NS::UInteger(110)}});
+  const int gqa_num_partitions = static_cast<int>(plan.gqa_partitions);
+  record_paged_dispatch(
+      PagedDispatch::GqaWindow, plan.gqa_partition_size, plan.num_seqs, 0,
+      gqa_num_partitions);
+  const bool use_partitioning = plan.partition;
+  const bool producer_sinks = !use_partitioning && metadata.use_sinks;
+  const bool producer_query_sinks = producer_sinks && metadata.query_sinks;
+  const bool use_softcap = metadata.softcap > 0.f;
+  const bool unit_stride = kernels::gqa_use_unit_stride(
+      metadata.num_heads, metadata.num_kv_heads, metadata.head_size);
+  const int bias_extent = arrays.relative_bias
+      ? static_cast<int>(arrays.relative_bias->shape(2))
+      : 0;
+  std::string name = kernels::gqa_window_name(
+      encoding.dt, metadata.head_size, metadata.block_size);
+  std::string hash = name
+      + (use_partitioning ? "_p1" : "_p0")
+      + std::string("_sk") + (producer_sinks ? "1" : "0")
+      + "_qs" + (producer_query_sinks ? "1" : "0")
+      + "_sc" + (use_softcap ? "1" : "0")
+      + "_us" + (unit_stride ? "1" : "0")
+      + "_rb" + std::to_string(bias_extent);
+  const int sub_group = kernels::select_gqa_sub_group(
+      metadata.num_heads, metadata.num_kv_heads, /*kv_splits=*/1,
+      metadata.head_size);
+  const int num_head_groups = (metadata.num_heads + sub_group - 1) / sub_group;
+  const int num_threads = 32 * sub_group;
+  auto* gkernel = encoding.device->get_kernel(
+      name, encoding.library, hash,
+      {{&use_partitioning,     MTL::DataType::DataTypeBool, NS::UInteger(10)},
+       {&producer_sinks,       MTL::DataType::DataTypeBool, NS::UInteger(40)},
+       {&bias_extent,          MTL::DataType::DataTypeInt,  NS::UInteger(140)},
+       {&producer_query_sinks, MTL::DataType::DataTypeBool, NS::UInteger(141)},
+       {&use_softcap,          MTL::DataType::DataTypeBool, NS::UInteger(160)},
+       {&unit_stride,          MTL::DataType::DataTypeBool, NS::UInteger(180)}});
 
-  const size_t shmem = kernels::paged_threadgroup_bytes(
-      metadata.head_size, metadata.block_size, static_cast<int>(arrays.query.itemsize()),
-      plan.window_batch, kWindowRows);
-  const int grid_z = plan.partition ? plan.max_num_partitions : 1;
-  constexpr int num_threads = 256;
+  const int32_t window = plan.gqa_window;
+  const int32_t g_nheads = static_cast<int32_t>(metadata.num_heads);
+  const int32_t g_nkv = static_cast<int32_t>(metadata.num_kv_heads);
+  const int32_t g_max_blocks = static_cast<int32_t>(arrays.block_tables.shape(1));
+  const int32_t g_sub_windows = static_cast<int32_t>(plan.sub_windows);
+  const int grid_z = plan.num_seqs * plan.sub_windows;
 
-  // Sink logits (slot 18); bound only when the kernel was specialized with
-  // use_sinks, since the argument is declared under that function constant.
-  auto bind_sinks = [&]() {
-    if (!kernel_plan.use_sinks) return;
-    enc.set_input_array(*arrays.sinks, 18);
-  };
-
-  if (!plan.partition) {
-    // Single-pass path (grid.z = 1): the original decode/per-token kernel.
-    record_paged_dispatch(
-        plan.window_batch ? PagedDispatch::Window : PagedDispatch::PerToken,
-        0, 0, 0, plan.fallback_reason);
-    enc.set_compute_pipeline_state(kernel);
-    enc.set_threadgroup_memory_length(shmem, 0);
-    bind_paged_attn_buffers(
-        enc, arrays.out, arrays.query, arrays.key_cache, arrays.value_cache,
-        metadata.num_kv_heads, metadata.softcap, arrays.block_tables,
-        arrays.seq_lens, arrays.cu_seqlens_q,
-        metadata.block_size, metadata.sliding_window);
+  if (!use_partitioning) {
+    enc.set_compute_pipeline_state(gkernel);
+    enc.set_output_array(arrays.out, 2);
+    enc.set_input_array(arrays.query, 3);
+    enc.set_input_array(arrays.key_cache, 4);
+    enc.set_input_array(arrays.value_cache, 5);
+    enc.set_bytes(g_nheads, 6);
+    enc.set_bytes(g_nkv, 8);
     enc.set_bytes(metadata.scale, 9);
-    bind_sinks();
+    if (use_softcap) enc.set_bytes(metadata.softcap, 10);
+    enc.set_input_array(arrays.block_tables, 11);
+    enc.set_input_array(arrays.seq_lens, 12);
+    enc.set_bytes(g_max_blocks, 13);
+    bind_paged_attn_strides(enc, arrays.query, arrays.key_cache, metadata.block_size);
+    enc.set_bytes(window, 19);
+    if (producer_sinks) enc.set_input_array(*arrays.sinks, 21);
+    enc.set_input_array(arrays.cu_seqlens_q, 22);
+    enc.set_bytes(g_sub_windows, 23);
+    if (bias_extent > 0) enc.set_input_array(*arrays.relative_bias, 30);
     enc.dispatch_threadgroups(
-        MTL::Size::Make(metadata.num_heads, plan.grid_y, grid_z),
+        MTL::Size::Make(1, num_head_groups, grid_z),
         MTL::Size::Make(num_threads, 1, 1));
     return;
   }
 
-  // ----- Split-KV path: paged_attention(_ps512) -> paged_attention_v2_reduce.
-  record_paged_dispatch(
-      plan.window_batch ? PagedDispatch::WindowSplitKv : PagedDispatch::SplitKv,
-      0, 0, 0, plan.fallback_reason);
-  Shape stats_shape{plan.total_q_tokens, metadata.num_heads, plan.max_num_partitions};
+  Shape stats_shape{plan.total_q_tokens, metadata.num_heads, gqa_num_partitions};
   Shape output_shape = stats_shape;
   output_shape.push_back(metadata.head_size);
-  array tmp_out = make_paged_attention_temp(enc, output_shape, arrays.query.dtype());
-  array exp_sums = make_paged_attention_temp(enc, stats_shape, float32);
-  array max_logits = make_paged_attention_temp(enc, stats_shape, float32);
+  array g_tmp_out = make_paged_attention_temp(enc, output_shape, arrays.query.dtype());
+  array g_exp_sums = make_paged_attention_temp(enc, stats_shape, float32);
+  array g_max_logits = make_paged_attention_temp(enc, stats_shape, float32);
 
-  // Pass 1: partitioned kernel writes partials.  Out slot (2) = tmp_out scratch.
-  enc.set_compute_pipeline_state(kernel);
-  enc.set_threadgroup_memory_length(shmem, 0);
-  bind_paged_attn_buffers(
-      enc, tmp_out, arrays.query, arrays.key_cache, arrays.value_cache,
-      metadata.num_kv_heads, metadata.softcap, arrays.block_tables,
-      arrays.seq_lens, arrays.cu_seqlens_q,
-      metadata.block_size, metadata.sliding_window);
+  enc.set_compute_pipeline_state(gkernel);
+  enc.set_output_array(g_exp_sums, 0);
+  enc.set_output_array(g_max_logits, 1);
+  enc.set_output_array(g_tmp_out, 2);
+  enc.set_input_array(arrays.query, 3);
+  enc.set_input_array(arrays.key_cache, 4);
+  enc.set_input_array(arrays.value_cache, 5);
+  enc.set_bytes(g_nheads, 6);
+  enc.set_bytes(g_nkv, 8);
   enc.set_bytes(metadata.scale, 9);
-  enc.set_output_array(exp_sums, 0);
-  enc.set_output_array(max_logits, 1);
-  // The partitioned kernel does not fold the sink itself (the reduce does, so
-  // it is counted once rather than once per partition), but slot 18 is still a
-  // declared argument under function constant 40, so it must be bound here.
-  bind_sinks();
+  if (use_softcap) enc.set_bytes(metadata.softcap, 10);
+  enc.set_input_array(arrays.block_tables, 11);
+  enc.set_input_array(arrays.seq_lens, 12);
+  enc.set_bytes(g_max_blocks, 13);
+  bind_paged_attn_strides(enc, arrays.query, arrays.key_cache, metadata.block_size);
+  enc.set_bytes(window, 19);
+  const int32_t g_psize = static_cast<int32_t>(plan.gqa_partition_size);
+  enc.set_bytes(g_psize, 20);
+  enc.set_input_array(arrays.cu_seqlens_q, 22);
+  enc.set_bytes(g_sub_windows, 23);
+  if (bias_extent > 0) enc.set_input_array(*arrays.relative_bias, 30);
   enc.dispatch_threadgroups(
-      MTL::Size::Make(metadata.num_heads, plan.grid_y, grid_z),
+      MTL::Size::Make(gqa_num_partitions,
+                      num_head_groups,
+                      grid_z),
       MTL::Size::Make(num_threads, 1, 1));
 
-  // Pass 2: reduce per-partition partials -> out (log-sum-exp combine).
   dispatch_paged_attention_v2_reduce(
-      *encoding.device, enc, arrays.out, exp_sums, max_logits, tmp_out,
+      *encoding.device, enc, arrays.out, g_exp_sums, g_max_logits, g_tmp_out,
       arrays.seq_lens, arrays.cu_seqlens_q, plan.num_seqs, plan.total_q_tokens,
-      metadata.num_heads, metadata.head_size, plan.max_num_partitions, encoding.dt,
-      kernel_plan.use_sinks, arrays.sinks);
+      metadata.num_heads, metadata.head_size,
+      gqa_num_partitions, encoding.dt, metadata.use_sinks, arrays.sinks,
+      plan.gqa_partition_size, gqa_rkernel, nullptr, window);
 }
 
 static void dispatch_paged_attention_mixed(
@@ -1284,18 +1217,22 @@ static PreparedPagedAttention plan_paged_attention(
         encoding.library = encoding.device->get_library("paged_attention_v2_kern");
         encoding.encoder = &metal::get_command_encoder(s);
       },
-      gpu_core_count, detected_gpu_core_count);
+      detected_gpu_core_count);
 
   MTL::ComputePipelineState* gqa_rkernel = nullptr;
-  if (plan.route == PagedAttentionRoute::GqaDecode && plan.partition) {
+  if ((plan.route == PagedAttentionRoute::GqaDecode ||
+       plan.route == PagedAttentionRoute::GqaWindow) &&
+      plan.partition) {
     const size_t capacity =
         encoding.device->mtl_device()->maxThreadgroupMemoryLength();
     gqa_rkernel = paged_attention_v2_reduce_kernel(
         *encoding.device, encoding.dt, metadata.head_size,
         plan.gqa_partition_size, metadata.use_sinks,
-        plan.compact, plan.gqa_window >= 0, metadata.query_sinks);
+        plan.compact, plan.gqa_window > 0, metadata.query_sinks);
     if (!metadata.force_gqa) {
       const bool has_plan =
+          plan.route == PagedAttentionRoute::GqaDecode &&
+          !plan.gqa_varlen_q &&
           metadata.gqa_length_plan.num_requests > 0 &&
           metadata.gqa_length_plan.lengths != nullptr &&
           metadata.gqa_length_plan.num_requests == plan.total_q_tokens;
@@ -1331,7 +1268,7 @@ static PreparedPagedAttention plan_paged_attention(
           gqa_rkernel = paged_attention_v2_reduce_kernel(
               *encoding.device, encoding.dt, metadata.head_size,
               plan.gqa_partition_size, metadata.use_sinks,
-              plan.compact, plan.gqa_window >= 0, metadata.query_sinks);
+              plan.compact, plan.gqa_window > 0, metadata.query_sinks);
         }
       }
       if (plan.gqa_partitions <= 1) {
@@ -1385,11 +1322,8 @@ static void encode_paged_attention(const PreparedPagedAttention& prepared) {
     case PagedAttentionRoute::GqaDecode:
       dispatch_paged_attention_gqa_decode(arrays, metadata, plan, encoding, gqa_rkernel);
       return;
-    case PagedAttentionRoute::PerToken:
-    case PagedAttentionRoute::SplitKv:
-    case PagedAttentionRoute::Window:
-    case PagedAttentionRoute::WindowSplitKv:
-      dispatch_paged_attention_per_token(arrays, metadata, plan, encoding);
+    case PagedAttentionRoute::GqaWindow:
+      dispatch_paged_attention_gqa_window(arrays, metadata, plan, encoding, gqa_rkernel);
       return;
   }
 }
@@ -1433,9 +1367,8 @@ static void dispatch_paged_attention_mixed(
   // as MLX's concatenate does for disjoint slices. Nothing in the scope
   // depends on anything else in it.
   std::optional<metal::CommandEncoder::ConcurrentContext> scope;
-  if (decode.plan.route == PagedAttentionRoute::PerToken ||
-      (decode.plan.route == PagedAttentionRoute::GqaDecode &&
-       !decode.plan.partition))
+  if (decode.plan.route == PagedAttentionRoute::GqaDecode &&
+      !decode.plan.partition)
     scope.emplace(metal::get_command_encoder(arrays.s));
   // Decode rows lead the batch, so the first prefill sequence starts at
   // q-block cu_seqlens_q[D] / BQ + D with D = num_decode_requests.
@@ -1466,16 +1399,14 @@ static void dispatch_paged_attention_mixed(
   scope.reset();
   g_last_nax_split.store(nax_split, std::memory_order_relaxed);
   g_last_nax_heads_per_tg.store(nax_heads_per_tg, std::memory_order_relaxed);
-  // Keep the decode prefix's GQA or fallback selection visible in the diagnostics.
+  // Keep the decode prefix's GQA selection visible in the diagnostics.
   const int decode_partition = g_last_gqa_partition.load(std::memory_order_relaxed);
   const int decode_partitions = g_last_gqa_partitions.load(std::memory_order_relaxed);
   const int decode_requests = g_last_gqa_requests.load(std::memory_order_relaxed);
-  const auto decode_fallback_reason =
-      g_last_fallback_reason.load(std::memory_order_relaxed);
   record_paged_dispatch(nax ? PagedDispatch::MixedNaxPrefillDecode
                             : PagedDispatch::MixedPrefillDecode,
                         decode_partition, decode_requests, 0,
-                        decode_fallback_reason, decode_partitions);
+                        decode_partitions);
   return;
 }
 

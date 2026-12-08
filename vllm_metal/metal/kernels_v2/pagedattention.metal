@@ -17,126 +17,35 @@ using namespace metal;
 // Shared normalization contract for split-KV producers and their reducer.
 constant constexpr float kPagedAttentionSoftmaxEpsilon = 1e-6f;
 
-// ========================================== FP32 vector accumulators
-// Vec<T, VEC_SIZE> and Vec8<T> are defined in utils.metal.
-
-template <typename T>
-inline float to_float(T value) {
-  return float(value);
-}
-
-template <typename T, int N>
-inline vec<float, N> to_float(vec<T, N> value) {
-  return vec<float, N>(value);
-}
-
-template <typename V>
-inline auto mul_acc(V a, V b) {
-  return to_float(a) * to_float(b);
-}
-template <typename T>
-inline Vec8<float> mul_acc(Vec8<T> a, Vec8<T> b) {
-  return {mul_acc(a.x, b.x), mul_acc(a.y, b.y)};
-}
-
-inline float fma_acc(float a, float b, float c) { return fma(a, b, c); }
-inline float2 fma_acc(float2 a, float2 b, float2 c) { return fma(a, b, c); }
-inline float4 fma_acc(float4 a, float4 b, float4 c) { return fma(a, b, c); }
-template <typename V>
-inline auto fma_acc(V a, V b, decltype(to_float(a)) c) {
-  return to_float(a) * to_float(b) + c;
-}
-template <typename T>
-inline Vec8<float> fma_acc(Vec8<T> a, Vec8<T> b, Vec8<float> c) {
-  return {fma_acc(a.x, b.x, c.x), fma_acc(a.y, b.y, c.y)};
-}
-
-inline float sum(float a) { return a; }
-inline float sum(float2 a) { return a.x + a.y; }
-inline float sum(float4 a) { return a.x + a.y + a.z + a.w; }
-inline float sum(Vec8<float> a) { return sum(a.x) + sum(a.y); }
-
-// ========================================== Dot product utilities
-
-template <int THREAD_GROUP_SIZE, typename Vec, int N>
-inline float qk_dot_(const threadgroup Vec (&q)[N], const thread Vec (&k)[N]) {
-  auto qk_vec = mul_acc(q[0], k[0]);
-#pragma unroll
-  for (int ii = 1; ii < N; ++ii) {
-    qk_vec = fma_acc(q[ii], k[ii], qk_vec);
-  }
-
-  float qk = sum(qk_vec);
-#pragma unroll
-  for (int mask = THREAD_GROUP_SIZE / 2; mask >= 1; mask /= 2) {
-    qk += simd_shuffle_xor(qk, mask);
-  }
-  return qk;
-}
-
-template <typename T, int THREAD_GROUP_SIZE> struct Qk_dot {
-  template <typename Vec, int N>
-  static inline float dot(const threadgroup Vec (&q)[N],
-                          const thread Vec (&k)[N]) {
-    return qk_dot_<THREAD_GROUP_SIZE>(q, k);
-  }
-};
-
 // ========================================== Block sum utility
 
-// Utility function for attention softmax.
 template <int NUM_WARPS, int NUM_SIMD_LANES>
 inline float block_sum(threadgroup float *red_smem, float sum, uint simd_tid,
                        uint simd_lid) {
-  // Compute the sum per simdgroup.
 #pragma unroll
   for (int mask = NUM_SIMD_LANES / 2; mask >= 1; mask /= 2) {
     sum += simd_shuffle_xor(sum, mask);
   }
-
-  // Simd leaders store the data to shared memory.
   if (simd_lid == 0) {
     red_smem[simd_tid] = sum;
   }
-
-  // Make sure the data is in shared memory.
   threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // The warps compute the final sums.
   if (simd_lid < NUM_WARPS) {
     sum = red_smem[simd_lid];
   }
-
-  // Parallel reduction inside the simd group.
 #pragma unroll
   for (int mask = NUM_WARPS / 2; mask >= 1; mask /= 2) {
     sum += simd_shuffle_xor(sum, mask);
   }
-
-  // Broadcast to other threads.
   return simd_shuffle(sum, 0);
 }
 
-// ========================================== Paged Attention kernel
+// ========================================== Helpers & function constants
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define DIVIDE_ROUND_UP(a, b) (((a) + (b) - 1) / (b))
 
-// Binary search to find which sequence a global query token belongs to.
-//
-// In varlen (ragged-batch) attention, queries from multiple sequences are
-// packed contiguously into a flat array:
-//   q[0..q_len_0-1]  → seq 0,  q[q_len_0..q_len_0+q_len_1-1]  → seq 1, ...
-// The kernel launches one threadgroup per (head, query_token) in a flat grid.
-// Each threadgroup needs to discover which sequence it belongs to so it can
-// look up the correct block_table row, kv_len, and causal mask boundary.
-//
-// This is the same approach used by the upstream vLLM unified Triton kernel
-// (triton_unified_attention.py:find_seq_idx) and FlashAttention's varlen API.
-//
-// cu_seqlens_q is sorted ascending: [0, q_len_0, q_len_0+q_len_1, ...].
-// Returns seq_idx such that cu_seqlens_q[seq_idx] <= q_token_idx < cu_seqlens_q[seq_idx+1].
 inline int find_seq_idx(const device int32_t *cu_seqlens_q,
                         int q_token_idx, int num_seqs) {
   int lo = 0, hi = num_seqs;
@@ -151,16 +60,10 @@ inline int find_seq_idx(const device int32_t *cu_seqlens_q,
   return lo;
 }
 
-// ========================================== Function constants
-
 constant bool use_partitioning [[function_constant(10)]];
 constant bool use_sinks [[function_constant(40)]];
-// Gemma 4 vision (mm_prefix): the tiled prefill kernel receives, per query
-// row, the inclusive absolute [start, end] of the image block the row lies in
-// ((-1, -1) elsewhere) and unmasks that block on top of the causal rule.
 constant bool use_mm_prefix [[function_constant(120)]];
 constant bool use_compact_scratch [[function_constant(130)]];
-// Optional defaults preserve the shared shader ABI for other launchers.
 constant int relative_bias_extent_fc [[function_constant(140)]];
 constant int relative_bias_extent = is_function_constant_defined(relative_bias_extent_fc)
     ? relative_bias_extent_fc : 0;
@@ -168,9 +71,6 @@ constant bool use_relative_bias = relative_bias_extent > 0;
 constant bool query_sinks_fc [[function_constant(141)]];
 constant bool use_query_sinks = is_function_constant_defined(query_sinks_fc)
     ? query_sinks_fc : false;
-// Reduce only: set by the GQA launcher for visible windows and runtime
-// partition sizes. Other launchers leave these unset and keep whole-context
-// PARTITION_SIZE splits.
 constant bool use_visible_window_fc [[function_constant(150)]];
 constant bool use_visible_window = is_function_constant_defined(use_visible_window_fc)
     ? use_visible_window_fc : false;
@@ -190,956 +90,7 @@ constant bool use_varlen_q = is_function_constant_defined(use_varlen_q_fc)
 constant bool use_unit_stride_fc [[function_constant(180)]];
 constant bool use_unit_stride = is_function_constant_defined(use_unit_stride_fc)
     ? use_unit_stride_fc : false;
-// Window mode: 0 = per-token (grid.y is a query token; today's decode path).
-// > 0 = the number of PA_WINDOW_ROWS-row sub-windows per segment: grid.y is
-// a (segment, sub-window) pair and the threadgroup owns up to
-// PA_WINDOW_ROWS consecutive query rows of that segment, so each KV block
-// is read once and shared across those rows (spec-decode verification).
-constant int window_q [[function_constant(110)]];
 
-// Query rows per threadgroup in window mode.  Fixed at 2: the per-row
-// (m, l, O) register state scales with this, and measured on M2 Ultra the
-// occupancy cliff sits right above 2 rows — 2 rows/threadgroup runs at
-// 0.75x a one-row threadgroup per row, while 4+ rows collapse to ~2x.
-// Larger verification windows become several sub-window threadgroups.
-// Single-sourced from vllm_metal/metal/constants.py (build injects the
-// VLLM_METAL_PA_WINDOW_ROWS define here and -D's the same value into the
-// C++ dispatch, so host and kernel cannot drift).
-#ifndef VLLM_METAL_PA_WINDOW_ROWS
-#define VLLM_METAL_PA_WINDOW_ROWS 2
-#endif
-#define PA_WINDOW_ROWS VLLM_METAL_PA_WINDOW_ROWS
-
-template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
-          int NUM_THREADS, int NUM_SIMD_LANES, int PARTITION_SIZE = 0>
-[[kernel]] void paged_attention(
-    device float *exp_sums
-    [[buffer(0), function_constant(use_partitioning)]], // [num_seqs, num_heads,
-                                                        // max_num_partitions]
-    device float *max_logits
-    [[buffer(1), function_constant(use_partitioning)]], // [num_seqs, num_heads,
-                                                        // max_num_partitions]
-    device T *out
-    [[buffer(2)]], // [num_seqs, num_heads, max_num_partitions, head_size]
-    device const T *q [[buffer(3)]], // [num_seqs, num_heads, head_size]
-    device const K_CACHE_T *k_cache
-    [[buffer(4)]], // [num_blocks, block_size, num_kv_heads, head_size]
-    device const V_CACHE_T *v_cache
-    [[buffer(5)]], // [num_blocks, block_size, num_kv_heads, head_size]
-    const constant int &num_kv_heads [[buffer(8)]],   // [num_heads]
-    const constant float &scale [[buffer(9)]],
-    const constant float &softcapping [[buffer(10)]],
-    device const uint32_t *block_tables
-    [[buffer(11)]], // [num_seqs, max_num_blocks_per_seq]
-    device const uint32_t *context_lens [[buffer(12)]], // [num_seqs]
-    const constant int &max_num_blocks_per_seq [[buffer(13)]],
-    const constant int &q_stride [[buffer(15)]],
-    const constant int &kv_block_stride [[buffer(16)]],
-    const constant int &kv_head_stride [[buffer(17)]],
-    const device float *sinks
-    [[buffer(18), function_constant(use_sinks)]], // [num_heads]
-    device const int32_t *cu_seqlens_q [[buffer(19)]],  // [num_seqs + 1]
-    const constant int &num_seqs [[buffer(20)]],
-    const constant int &sliding_window [[buffer(21)]],  // -1 = disabled
-    threadgroup char *shared_mem [[threadgroup(0)]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
-    uint3 threadgroups_per_grid [[threadgroups_per_grid]],
-    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
-    uint simd_tid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-  // Varlen work assignment, selected by the window_q function constant:
-  //   per-token mode (window_q == 0): grid.y is one query token; binary
-  //     search on cu_seqlens_q resolves its sequence.  One row per
-  //     threadgroup — today's decode path.
-  //   window mode (window_q > 0): grid.y is a (segment, sub-window) pair;
-  //     this threadgroup owns up to PA_WINDOW_ROWS consecutive query rows
-  //     of the segment, starting at sub-window * PA_WINDOW_ROWS.
-  const bool WINDOW_MODE = window_q > 0;
-  const int seq_idx =
-      WINDOW_MODE ? (int)threadgroup_position_in_grid.y / window_q
-                  : find_seq_idx(cu_seqlens_q,
-                                 threadgroup_position_in_grid.y, num_seqs);
-  const int row_start =
-      WINDOW_MODE
-          ? ((int)threadgroup_position_in_grid.y % window_q) * PA_WINDOW_ROWS
-          : 0;
-  const int q_seq_start = cu_seqlens_q[seq_idx];
-  const int q_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
-  // First global query row this threadgroup owns.
-  const int q_token_idx =
-      WINDOW_MODE ? q_seq_start + row_start
-                  : (int)threadgroup_position_in_grid.y;
-  const int q_pos_in_seq = q_token_idx - q_seq_start;
-  // Rows owned by this threadgroup (constant-folds to 1 in per-token mode).
-  // A sub-window past the segment's rows (short segment in a mixed batch)
-  // owns none and exits.
-  const int num_rows =
-      WINDOW_MODE ? MIN(q_len - row_start, PA_WINDOW_ROWS) : 1;
-  if (WINDOW_MODE && num_rows <= 0) {
-    return;
-  }
-  const int rows_per_tg = WINDOW_MODE ? PA_WINDOW_ROWS : 1;
-  const int partition_idx = threadgroup_position_in_grid.z;
-  const int max_num_partitions = threadgroups_per_grid.z;
-  const int thread_idx = thread_position_in_threadgroup.x;
-  const int head_idx = threadgroup_position_in_grid.x;
-  const int num_heads = threadgroups_per_grid.x;
-  constexpr bool USE_PARTITIONING = PARTITION_SIZE > 0;
-  const uint32_t context_len = context_lens[seq_idx];  // total KV length for this seq
-
-  // Causal: row r attends to KV positions [0, effective_context_len + r).
-  // Per-token mode has exactly one row (r == 0) at q_pos_in_seq; window mode
-  // rows r = 0..num_rows-1 sit at consecutive positions from q_pos_in_seq.
-  const int effective_context_len = (int)context_len - q_len + q_pos_in_seq + 1;
-  // Widest causal range any row of this threadgroup attends to.
-  const int max_row_context_len =
-      effective_context_len + (WINDOW_MODE ? num_rows - 1 : 0);
-  if (max_row_context_len <= 0) {
-    // No KV tokens to attend to. Caller guarantees out is zero-initialized.
-    return;
-  }
-
-  if (USE_PARTITIONING &&
-      partition_idx * PARTITION_SIZE >= max_row_context_len) {
-    // No work to do. Terminate the thread block.
-    return;
-  }
-
-  const int num_context_blocks =
-      DIVIDE_ROUND_UP(max_row_context_len, BLOCK_SIZE);
-  const int num_blocks_per_partition =
-      USE_PARTITIONING ? PARTITION_SIZE / BLOCK_SIZE : num_context_blocks;
-
-  // Sliding window: keys before row 0's window start are masked for every
-  // row of this threadgroup (window-mode rows sit at later positions), so
-  // the blocks that hold only such keys are skipped instead of read and
-  // masked.  Without this a decode step on a Gemma 4 sliding layer read the
-  // whole context: 32x the KV it needs at 32K, on 25 of 30 layers.
-  int first_block_idx = 0;
-  if (sliding_window >= 0) {
-    const int window_start = effective_context_len - sliding_window;
-    if (window_start > 0) first_block_idx = window_start / BLOCK_SIZE;
-  }
-
-  // [start_block_idx, end_block_idx) is the range of blocks to process.
-  const int partition_block_idx =
-      USE_PARTITIONING ? partition_idx * num_blocks_per_partition : 0;
-  const int start_block_idx = MAX(partition_block_idx, first_block_idx);
-  const int end_block_idx =
-      MIN(partition_block_idx + num_blocks_per_partition, num_context_blocks);
-  const int num_blocks = end_block_idx - start_block_idx;
-
-  if (num_blocks <= 0) {
-    // Every key in range lies left of the window: this partition's, or the
-    // whole context's when sliding_window == 0 and the context is
-    // block-aligned.  Write a zero output and leave.  When partitioned the
-    // partial must be neutral in the reduce: max -FLT_MAX and sum 0, so
-    // exp2(max - global_max) is 0 and the partial neither carries weight
-    // nor pins the global max (a max of 0 did, attenuating heads whose
-    // in-window scores are all far below 0).
-    const int rows = WINDOW_MODE ? num_rows : 1;
-    for (int r = 0; r < rows; r++) {
-      const int out_row = q_token_idx + r;
-      if (USE_PARTITIONING && thread_idx == 0 && use_partitioning) {
-        max_logits[out_row * num_heads * max_num_partitions +
-                   head_idx * max_num_partitions + partition_idx] = -FLT_MAX;
-        exp_sums[out_row * num_heads * max_num_partitions +
-                 head_idx * max_num_partitions + partition_idx] = 0.f;
-      }
-      device T *out_ptr =
-          out + out_row * num_heads * max_num_partitions * HEAD_SIZE +
-          head_idx * max_num_partitions * HEAD_SIZE + partition_idx * HEAD_SIZE;
-      for (int d = thread_idx; d < HEAD_SIZE; d += NUM_THREADS) {
-        out_ptr[d] = T(0);
-      }
-    }
-    return;
-  }
-
-  constexpr int THREAD_GROUP_SIZE = MAX(NUM_SIMD_LANES / BLOCK_SIZE, 1);
-  constexpr int NUM_THREAD_GROUPS =
-      NUM_THREADS / THREAD_GROUP_SIZE; // Note: This assumes THREAD_GROUP_SIZE
-                                       // divides NUM_THREADS
-  assert(NUM_THREADS % THREAD_GROUP_SIZE == 0);
-  constexpr int NUM_TOKENS_PER_THREAD_GROUP =
-      DIVIDE_ROUND_UP(BLOCK_SIZE, NUM_SIMD_LANES);
-  constexpr int NUM_WARPS = NUM_THREADS / NUM_SIMD_LANES;
-  const int warp_idx = simd_tid;
-  const int lane = simd_lid;
-
-  const int num_queries_per_kv = num_heads / num_kv_heads;
-  const int kv_head_idx = head_idx / num_queries_per_kv;
-
-  // A vector type to store a part of a key or a query.
-  // The vector size is configured in such a way that the threads in a thread
-  // group fetch or compute 16 bytes at a time. For example, if the size of a
-  // thread group is 4 and the data type is half, then the vector size is 16 /
-  // (4 * sizeof(half)) == 2.
-  constexpr int VEC_SIZE = MAX(16 / (THREAD_GROUP_SIZE * sizeof(T)), 1);
-  using K_vec = typename Vec<T, VEC_SIZE>::Type;
-  using Q_vec = typename Vec<T, VEC_SIZE>::Type;
-
-  constexpr int NUM_ELEMS_PER_THREAD = HEAD_SIZE / THREAD_GROUP_SIZE;
-  constexpr int NUM_VECS_PER_THREAD = NUM_ELEMS_PER_THREAD / VEC_SIZE;
-
-  const int thread_group_idx = thread_idx / THREAD_GROUP_SIZE;
-  const int thread_group_offset = thread_idx % THREAD_GROUP_SIZE;
-
-  // Threadgroup buffers shared by both bodies below.  q_vecs is the
-  // per-token static Q staging; window mode instead stages its rows in a
-  // carve of dynamic shared_mem right after the per-warp score slices
-  // (dead by the time the merge phase reuses shared_mem from its base;
-  // the host mirrors this layout when sizing shared_mem).
-  threadgroup Q_vec q_vecs[THREAD_GROUP_SIZE][NUM_VECS_PER_THREAD];
-  threadgroup Q_vec *q_rows_window = reinterpret_cast<threadgroup Q_vec *>(
-      shared_mem +
-      (size_t)NUM_WARPS * rows_per_tg * BLOCK_SIZE * sizeof(float));
-  constexpr int Q_VECS_PER_ROW = THREAD_GROUP_SIZE * NUM_VECS_PER_THREAD;
-
-  if (!WINDOW_MODE) {
-    // Per-token decode body: upstream's, verbatim except the q_vecs
-    // threadgroup declaration hoisted above the split so both bodies share it.  Window mode is a separate body below because
-    // sharing one per-row-generalized body taxed the plain path (the
-    // PA_WINDOW_ROWS-dim accumulator state pipelines TurboQuant dequant
-    // 2-5x worse; measured on M2 Ultra).  The window_q function constant
-    // selects exactly one body per pipeline at specialization time, so
-    // the other is dead code.
-  // Load the query to registers.
-  // Each thread in a thread group has a different part of the query.
-  // For example, if the thread group size is 4, then the first thread in the
-  // group has 0, 4, 8, ... th vectors of the query, and the second thread has
-  // 1, 5, 9, ... th vectors of the query, and so on.
-  const device T *q_ptr = q + q_token_idx * q_stride + head_idx * HEAD_SIZE;
-#pragma unroll
-  for (int i = thread_group_idx; i < NUM_VECS_PER_THREAD;
-       i += NUM_THREAD_GROUPS) {
-    const int vec_idx = thread_group_offset + i * THREAD_GROUP_SIZE;
-    q_vecs[thread_group_offset][i] =
-        *reinterpret_cast<const device Q_vec *>(q_ptr + vec_idx * VEC_SIZE);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // Token stride within a block: num_kv_heads * (stride between adjacent KV heads).
-  // For non-TQ / 8-bit K, kv_head_stride == HEAD_SIZE.
-  // For sub-8-bit TQ K, kv_head_stride == k_packed_dim (head_size * k_bits / 8),
-  // so using kv_head_stride here keeps K pointer arithmetic correct in both cases.
-  const int kv_token_stride = num_kv_heads * kv_head_stride;
-
-  // ========== Online softmax: per-warp state ==========
-  // Each warp maintains its own running (m, l, O) across its KV blocks.
-  // m = running max of QK scores (for numerical stability)
-  // l = running sum of exp(score - m) (softmax denominator)
-  // O = running unnormalized output accumulator
-  float warp_m = -FLT_MAX;  // running max
-  float warp_l = 0.f;       // running exp sum
-
-  constexpr int V_ELEMS_PER_THREAD =
-      DIVIDE_ROUND_UP(HEAD_SIZE, NUM_SIMD_LANES);
-  float v_accs[V_ELEMS_PER_THREAD];
-#pragma unroll
-  for (int i = 0; i < V_ELEMS_PER_THREAD; i++) {
-    v_accs[i] = 0.f;
-  }
-
-  // ========== Fused QK + online softmax + V accumulation ==========
-  // Each warp processes a subset of KV blocks. Within each block, we:
-  //   1. Compute QK dot products (same thread-group mechanism as v1)
-  //   2. Collect scores for this block into a per-warp buffer
-  //   3. Update online softmax state (m, l) and rescale O
-  //   4. Accumulate weighted V into O
-  //
-  // The scores for one KV block (up to BLOCK_SIZE floats per warp) are
-  // stored in threadgroup memory. Each warp uses its own slice so there
-  // are no conflicts between warps.
-  threadgroup float *warp_scores =
-      reinterpret_cast<threadgroup float *>(shared_mem) +
-      warp_idx * BLOCK_SIZE;
-  // NOTE: the previous fwht_buf per-warp workspace (NUM_WARPS * HEAD_SIZE
-  // floats) has been removed — the TurboQuant V dequant path now runs
-  // register-only via `tq_load_and_accumulate_v` + `inverse_fwht_in_place`,
-  // so no threadgroup memory is needed for V reconstruction.  The host-side
-  // shmem-size calculation in paged_attention.cpp no longer adds the TQ bonus.
-
-  const device uint32_t *block_table =
-      block_tables + seq_idx * max_num_blocks_per_seq;
-
-  for (int block_idx = start_block_idx + warp_idx; block_idx < end_block_idx;
-       block_idx += NUM_WARPS) {
-    const int64_t physical_block_number =
-        static_cast<int64_t>(block_table[block_idx]);
-
-    // --- Step 1: Compute QK scores for this block ---
-    // The QK dot product uses "thread groups" (sub-warp groups) where
-    // each thread group cooperatively computes the dot product for one
-    // KV token. Only thread_group_offset==0 holds the final score.
-    for (int i = 0; i < NUM_TOKENS_PER_THREAD_GROUP; i++) {
-      const int physical_block_offset =
-          (thread_group_idx + i * NUM_SIMD_LANES) % BLOCK_SIZE;
-      const int token_idx = block_idx * BLOCK_SIZE + physical_block_offset;
-      K_vec k_vecs[NUM_VECS_PER_THREAD];
-
-#pragma unroll
-      for (int j = 0; j < NUM_VECS_PER_THREAD; j++) {
-        const device K_CACHE_T *k_ptr =
-            k_cache + physical_block_number * kv_block_stride +
-            physical_block_offset * kv_token_stride +
-            kv_head_idx * kv_head_stride;
-        const int vec_idx = thread_group_offset + j * THREAD_GROUP_SIZE;
-
-        k_vecs[j] = *reinterpret_cast<const device K_vec *>(
-            k_ptr + vec_idx * VEC_SIZE);
-      }
-
-      float qk = scale * Qk_dot<T, THREAD_GROUP_SIZE>::dot(
-                             q_vecs[thread_group_offset], k_vecs);
-
-      if (softcapping > 0.0f) {
-        qk = tanh(qk / softcapping) * softcapping;
-      }
-
-      if (thread_group_offset == 0) {
-        // Causal mask: only attend to KV positions < effective_context_len.
-        bool mask = token_idx >= effective_context_len;
-        // Sliding window mask: skip positions too far in the past.
-        if (sliding_window >= 0) {
-          mask = mask || (token_idx < effective_context_len - sliding_window);
-        }
-        // Fold the softmax base change into the score: storing qk * log2(e) lets
-        // every downstream `exp(s - m)` become `exp2(s - m)` (1-instruction on
-        // Apple GPUs). m, l, max_logits, exp_sums all live in log2 space from
-        // here on. Math identity: exp(x - y) == exp2((x - y) * log2e).
-        warp_scores[physical_block_offset] = mask ? -FLT_MAX : qk * M_LOG2E_F;
-      }
-    }
-
-    // Ensure all scores for this block are written before reading them.
-    // Each warp writes/reads its own warp_scores slice, so we only need
-    // intra-SIMD-group visibility. Using simdgroup_barrier (not
-    // threadgroup_barrier) because warps may have different iteration
-    // counts in the warp-strided loop — threadgroup_barrier would be UB.
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
-    // --- Step 2: Online softmax update ---
-    // Find block-local max (only lane 0 of each thread group has scores,
-    // but for V accumulation ALL lanes need the weights, so we broadcast).
-    // Valid tokens in this block:
-    const int block_start_token = block_idx * BLOCK_SIZE;
-    const int block_valid_tokens =
-        MIN(BLOCK_SIZE, effective_context_len - block_start_token);
-
-    // Find max score in this block (all lanes participate for speed).
-    float block_max = -FLT_MAX;
-    for (int t = lane; t < block_valid_tokens; t += NUM_SIMD_LANES) {
-      block_max = max(block_max, warp_scores[t]);
-    }
-    // Reduce max within the warp.
-#pragma unroll
-    for (int mask = NUM_SIMD_LANES / 2; mask >= 1; mask /= 2) {
-      block_max = max(block_max, simd_shuffle_xor(block_max, mask));
-    }
-
-    // Compute correction factor to rescale previous state.
-    float new_m = max(warp_m, block_max);
-    // NaN-safe: if new_m is still -inf (all masked), clamp to 0.
-    if (new_m == -FLT_MAX) new_m = 0.f;
-
-    float old_correction = exp2(warp_m - new_m);
-    // If warp_m was -FLT_MAX (first iteration), correction = 0, which
-    // correctly zeroes out the (already zero) previous O and l.
-    if (warp_m == -FLT_MAX) old_correction = 0.f;
-
-    // Rescale running state.
-#pragma unroll
-    for (int i = 0; i < V_ELEMS_PER_THREAD; i++) {
-      v_accs[i] *= old_correction;
-    }
-    warp_l *= old_correction;
-    warp_m = new_m;
-
-    // --- Step 3: Compute exp weights and accumulate V ---
-    // For each valid token in this block, compute its softmax weight
-    // (unnormalized) and accumulate into O.
-    for (int tok = 0; tok < block_valid_tokens; tok++) {
-      const float score = warp_scores[tok];
-      const float w = exp2(score - warp_m);
-      warp_l += w;
-
-      // Load V and accumulate: O += w * V
-      const device V_CACHE_T *v_ptr =
-          v_cache + physical_block_number * kv_block_stride +
-          tok * kv_token_stride +
-          kv_head_idx * kv_head_stride;
-#pragma unroll
-      for (int i = 0; i < V_ELEMS_PER_THREAD; i++) {
-        const int d = lane + i * NUM_SIMD_LANES;
-        if (d < HEAD_SIZE) {
-          v_accs[i] += w * float(v_ptr[d]);
-        }
-      }
-    }
-
-    // Barrier before next iteration reuses warp_scores.
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  // Ensure all warps have finished the KV loop before reusing shared_mem
-  // for the merge. Without this barrier, early-exiting warps could write
-  // merge state into shared_mem regions still used as warp_scores by
-  // slower warps (the memory aliases).
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // ========== Cross-warp merge of online softmax state ==========
-  // Each warp has its own (warp_m, warp_l, v_accs[]). We merge by having
-  // all warps write their state to shared memory, then warp 0 reads and
-  // merges sequentially. Simple and barrier-safe (all barriers are
-  // reached by all threads in the threadgroup).
-
-  // NOTE: the sink is deliberately NOT folded here.  This point is per-warp,
-  // and the merge below sums all NUM_WARPS states, so folding here would count
-  // the sink NUM_WARPS times over.  It is folded once after the merge instead.
-
-  // Shared memory layout for merge:
-  //   merge_m[NUM_WARPS]: per-warp max values
-  //   merge_l[NUM_WARPS]: per-warp exp sums
-  //   merge_O[NUM_WARPS * HEAD_SIZE]: per-warp O accumulators
-  threadgroup float *merge_m =
-      reinterpret_cast<threadgroup float *>(shared_mem);
-  threadgroup float *merge_l = merge_m + NUM_WARPS;
-  threadgroup float *merge_O =
-      reinterpret_cast<threadgroup float *>(shared_mem) + 2 * NUM_WARPS;
-
-  // All warps write their state to shared memory.
-  if (lane == 0) {
-    merge_m[warp_idx] = warp_m;
-    merge_l[warp_idx] = warp_l;
-  }
-  // Each warp writes its O accumulator.
-  {
-    threadgroup float *my_O = &merge_O[warp_idx * HEAD_SIZE];
-#pragma unroll
-    for (int j = 0; j < V_ELEMS_PER_THREAD; j++) {
-      const int d = lane + j * NUM_SIMD_LANES;
-      if (d < HEAD_SIZE) {
-        my_O[d] = v_accs[j];
-      }
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // Warp 0 reads all warp states and merges sequentially.
-  if (warp_idx == 0) {
-    // Start with warp 0's state (already in v_accs, warp_m, warp_l).
-    // Merge warps 1..NUM_WARPS-1 into it.
-    for (int w = 1; w < NUM_WARPS; w++) {
-      float other_m = merge_m[w];
-      float other_l = merge_l[w];
-
-      // Skip warps that processed no blocks (m == -FLT_MAX).  That is also
-      // the only way new_m could stay -FLT_MAX, so no further clamp is
-      // needed.
-      if (other_m == -FLT_MAX && other_l == 0.f) continue;
-
-      float new_m = max(warp_m, other_m);
-
-      float my_corr = (warp_m == -FLT_MAX) ? 0.f : exp2(warp_m - new_m);
-      float other_corr = (other_m == -FLT_MAX) ? 0.f : exp2(other_m - new_m);
-
-      const threadgroup float *other_O = &merge_O[w * HEAD_SIZE];
-#pragma unroll
-      for (int j = 0; j < V_ELEMS_PER_THREAD; j++) {
-        const int d = lane + j * NUM_SIMD_LANES;
-        if (d < HEAD_SIZE) {
-          v_accs[j] = v_accs[j] * my_corr + other_O[d] * other_corr;
-        }
-      }
-      warp_m = new_m;
-      warp_l = warp_l * my_corr + other_l * other_corr;
-    }
-
-    // Fold the attention sink into the merged state, exactly once per
-    // threadgroup.  Sinks are raw linear-space bias values; lift to log2 space
-    // to match the convention used for warp_scores above.  The sink is a
-    // denominator-only logit: it rescales the accumulated O and adds its own
-    // exp term to l, but contributes no value row.
-    //
-    // Partitioned mode skips this: paged_attention_v2_reduce folds the sink
-    // into the global max and exp-sum instead, so it is counted once across
-    // all partitions rather than once per partition.
-    if (!USE_PARTITIONING && use_sinks) {
-      const float sink_val = sinks[head_idx] * M_LOG2E_F;
-      const float new_m = max(warp_m, sink_val);
-      const float old_corr = (warp_m == -FLT_MAX) ? 0.f : exp2(warp_m - new_m);
-#pragma unroll
-      for (int j = 0; j < V_ELEMS_PER_THREAD; j++) {
-        v_accs[j] *= old_corr;
-      }
-      warp_l = warp_l * old_corr + exp2(sink_val - new_m);
-      warp_m = new_m;
-    }
-
-    // For partitioned mode, persist the merged partition statistics for the
-    // reduce kernel. These must match the normalized tmp_out written below.
-    if (USE_PARTITIONING && thread_idx == 0 && use_partitioning) {
-      device float *max_logits_ptr =
-          max_logits + q_token_idx * num_heads * max_num_partitions +
-          head_idx * max_num_partitions + partition_idx;
-      *max_logits_ptr = warp_m;
-      device float *exp_sums_ptr = exp_sums +
-                                   q_token_idx * num_heads * max_num_partitions +
-                                   head_idx * max_num_partitions + partition_idx;
-      *exp_sums_ptr = warp_l;
-    }
-
-    // Final normalization: O = O / l
-    const float inv_l = 1.f / (warp_l + kPagedAttentionSoftmaxEpsilon);
-
-    device T *out_ptr =
-        out + q_token_idx * num_heads * max_num_partitions * HEAD_SIZE +
-        head_idx * max_num_partitions * HEAD_SIZE + partition_idx * HEAD_SIZE;
-#pragma unroll
-    for (int j = 0; j < V_ELEMS_PER_THREAD; j++) {
-      const int d = lane + j * NUM_SIMD_LANES;
-      if (d < HEAD_SIZE) {
-        *(out_ptr + d) = T(v_accs[j] * inv_l);
-      }
-    }
-  }
-  } else {
-    // Window mode: PA_WINDOW_ROWS-row sub-window body (lean-K per-row QK
-    // accumulators, per-row online-softmax state, shared K/V block loads).
-  // Load the query rows.
-  // Each thread in a thread group has a different part of the query.
-  // For example, if the thread group size is 4, then the first thread in the
-  // group has 0, 4, 8, ... th vectors of the query, and the second thread has
-  // 1, 5, 9, ... th vectors of the query, and so on.
-  //
-  // Per-token mode stages its single row in the static buffer (today's
-  // layout).  Window mode stages num_rows rows in a carve of the dynamic
-  // shared_mem buffer placed right after the per-warp score slices; both
-  // regions are dead by the time the merge phase reuses shared_mem from its
-  // base.  The host mirrors this layout when sizing shared_mem.
-#pragma unroll
-  for (int r = 0; r < rows_per_tg; r++) {
-    if (r >= num_rows) break;
-    const device T *q_ptr =
-        q + (q_token_idx + r) * q_stride + head_idx * HEAD_SIZE;
-    threadgroup Q_vec *q_row_base =
-        q_rows_window + r * Q_VECS_PER_ROW;
-#pragma unroll
-    for (int i = thread_group_idx; i < NUM_VECS_PER_THREAD;
-         i += NUM_THREAD_GROUPS) {
-      const int vec_idx = thread_group_offset + i * THREAD_GROUP_SIZE;
-      q_row_base[thread_group_offset * NUM_VECS_PER_THREAD + i] =
-          *reinterpret_cast<const device Q_vec *>(q_ptr + vec_idx * VEC_SIZE);
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // Workspace for cross-warp reduction of online softmax state.
-  // Layout: [NUM_WARPS] for m, [NUM_WARPS] for l, then HEAD_SIZE floats
-  // for the tree reduction of O accumulators.
-
-  // Token stride within a block: num_kv_heads * (stride between adjacent KV heads).
-  // For non-TQ / 8-bit K, kv_head_stride == HEAD_SIZE.
-  // For sub-8-bit TQ K, kv_head_stride == k_packed_dim (head_size * k_bits / 8),
-  // so using kv_head_stride here keeps K pointer arithmetic correct in both cases.
-  const int kv_token_stride = num_kv_heads * kv_head_stride;
-
-  // ========== Online softmax: per-warp, per-row state ==========
-  // Each warp maintains its own running (m, l, O) across its KV blocks,
-  // independently for every row it owns.
-  // m = running max of QK scores (for numerical stability)
-  // l = running sum of exp(score - m) (softmax denominator)
-  // O = running unnormalized output accumulator
-  float warp_m[PA_WINDOW_ROWS];  // running max
-  float warp_l[PA_WINDOW_ROWS];  // running exp sum
-
-  constexpr int V_ELEMS_PER_THREAD =
-      DIVIDE_ROUND_UP(HEAD_SIZE, NUM_SIMD_LANES);
-  float v_accs[PA_WINDOW_ROWS][V_ELEMS_PER_THREAD];
-#pragma unroll
-  for (int r = 0; r < rows_per_tg; r++) {
-    warp_m[r] = -FLT_MAX;
-    warp_l[r] = 0.f;
-#pragma unroll
-    for (int i = 0; i < V_ELEMS_PER_THREAD; i++) {
-      v_accs[r][i] = 0.f;
-    }
-  }
-
-  // ========== Fused QK + online softmax + V accumulation ==========
-  // Each warp processes a subset of KV blocks. Within each block, we:
-  //   1. Compute QK dot products (same thread-group mechanism as v1)
-  //   2. Collect scores for this block into a per-warp buffer
-  //   3. Update online softmax state (m, l) and rescale O
-  //   4. Accumulate weighted V into O
-  //
-  // The scores for one KV block (up to BLOCK_SIZE floats per warp per row)
-  // are stored in threadgroup memory. Each warp uses its own slice so there
-  // are no conflicts between warps; window mode gives each row its own
-  // BLOCK_SIZE sub-slice within the warp's slice.
-  threadgroup float *warp_scores =
-      reinterpret_cast<threadgroup float *>(shared_mem) +
-      warp_idx * rows_per_tg * BLOCK_SIZE;
-  // NOTE: the previous fwht_buf per-warp workspace (NUM_WARPS * HEAD_SIZE
-  // floats) has been removed — the TurboQuant V dequant path now runs
-  // register-only via `tq_load_and_accumulate_v` + `inverse_fwht_in_place`,
-  // so no threadgroup memory is needed for V reconstruction.  The host-side
-  // shmem-size calculation in paged_attention.cpp no longer adds the TQ bonus.
-
-  const device uint32_t *block_table =
-      block_tables + seq_idx * max_num_blocks_per_seq;
-
-  for (int block_idx = start_block_idx + warp_idx; block_idx < end_block_idx;
-       block_idx += NUM_WARPS) {
-    const int64_t physical_block_number =
-        static_cast<int64_t>(block_table[block_idx]);
-
-    // --- Step 1: Compute QK scores for this block ---
-    // The QK dot product uses "thread groups" (sub-warp groups) where
-    // each thread group cooperatively computes the dot product for one
-    // KV token. Only thread_group_offset==0 holds the final score.
-    for (int i = 0; i < NUM_TOKENS_PER_THREAD_GROUP; i++) {
-      const int physical_block_offset =
-          (thread_group_idx + i * NUM_SIMD_LANES) % BLOCK_SIZE;
-      const int token_idx = block_idx * BLOCK_SIZE + physical_block_offset;
-      // Lean-register QK: each K vector is loaded once and immediately
-      // folded into every row's vector accumulator, so a single K_vec is
-      // live instead of the whole token's NUM_VECS_PER_THREAD registers.
-      // Per row this is the same mul-then-fma chain in the same j order as
-      // Qk_dot, so scores stay bitwise identical; the register relief keeps
-      // window threadgroups (and plain decode) off the occupancy cliff.
-      using A_vec = typename Vec<float, VEC_SIZE>::Type;
-      A_vec qk_accs[PA_WINDOW_ROWS];
-
-#pragma unroll
-      for (int j = 0; j < NUM_VECS_PER_THREAD; j++) {
-        const device K_CACHE_T *k_ptr =
-            k_cache + physical_block_number * kv_block_stride +
-            physical_block_offset * kv_token_stride +
-            kv_head_idx * kv_head_stride;
-        const int vec_idx = thread_group_offset + j * THREAD_GROUP_SIZE;
-        K_vec k_vec_j;
-
-        k_vec_j = *reinterpret_cast<const device K_vec *>(
-            k_ptr + vec_idx * VEC_SIZE);
-
-#pragma unroll
-        for (int r = 0; r < rows_per_tg; r++) {
-          if (r >= num_rows) break;
-          const threadgroup Q_vec *q_row =
-              q_rows_window + r * Q_VECS_PER_ROW +
-              thread_group_offset * NUM_VECS_PER_THREAD;
-          if (j == 0) {
-            qk_accs[r] = mul_acc(q_row[0], k_vec_j);
-          } else {
-            qk_accs[r] = fma_acc(q_row[j], k_vec_j, qk_accs[r]);
-          }
-        }
-      }
-
-#pragma unroll
-      for (int r = 0; r < rows_per_tg; r++) {
-        if (r >= num_rows) break;
-        // Finalize the reduction across lanes (same tree as Qk_dot).
-        float qk = sum(qk_accs[r]);
-#pragma unroll
-        for (int mask = THREAD_GROUP_SIZE / 2; mask >= 1; mask /= 2) {
-          qk += simd_shuffle_xor(qk, mask);
-        }
-        qk *= scale;
-
-        if (softcapping > 0.0f) {
-          qk = tanh(qk / softcapping) * softcapping;
-        }
-
-        // Causal frontier of row r (== effective_context_len in per-token mode).
-        const int row_context_len = effective_context_len + r;
-
-        if (thread_group_offset == 0) {
-          // Causal mask: only attend to KV positions < row_context_len.
-          bool mask = token_idx >= row_context_len;
-          // Sliding window mask: skip positions too far in the past.
-          if (sliding_window >= 0) {
-            mask = mask || (token_idx < row_context_len - sliding_window);
-          }
-          // Fold the softmax base change into the score: storing qk * log2(e)
-          // lets every downstream `exp(s - m)` become `exp2(s - m)`
-          // (1-instruction on Apple GPUs). m, l, max_logits, exp_sums all live
-          // in log2 space from here on.
-          // Math identity: exp(x - y) == exp2((x - y) * log2e).
-          warp_scores[r * BLOCK_SIZE + physical_block_offset] =
-              mask ? -FLT_MAX : qk * M_LOG2E_F;
-        }
-      }
-    }
-
-    // Ensure all scores for this block are written before reading them.
-    // Each warp writes/reads its own warp_scores slice, so we only need
-    // intra-SIMD-group visibility. Using simdgroup_barrier (not
-    // threadgroup_barrier) because warps may have different iteration
-    // counts in the warp-strided loop — threadgroup_barrier would be UB.
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
-    // --- Step 2: Online softmax update (per row) ---
-    // Find block-local max (only lane 0 of each thread group has scores,
-    // but for V accumulation ALL lanes need the weights, so we broadcast).
-    const int block_start_token = block_idx * BLOCK_SIZE;
-
-#pragma unroll
-    for (int r = 0; r < rows_per_tg; r++) {
-      if (r >= num_rows) break;
-      // Valid tokens of this block for row r.  A row whose causal frontier
-      // ends before this block must skip the update entirely so its state
-      // matches a per-token dispatch that never visits the block (without
-      // the skip, an all-masked block would clamp the row's running max
-      // from -FLT_MAX to 0).
-      const int block_valid_tokens =
-          MIN(BLOCK_SIZE, effective_context_len + r - block_start_token);
-      if (block_valid_tokens <= 0) continue;
-
-      // Find max score in this block (all lanes participate for speed).
-      float block_max = -FLT_MAX;
-      for (int t = lane; t < block_valid_tokens; t += NUM_SIMD_LANES) {
-        block_max = max(block_max, warp_scores[r * BLOCK_SIZE + t]);
-      }
-      // Reduce max within the warp.
-#pragma unroll
-      for (int mask = NUM_SIMD_LANES / 2; mask >= 1; mask /= 2) {
-        block_max = max(block_max, simd_shuffle_xor(block_max, mask));
-      }
-
-      // Compute correction factor to rescale previous state.
-      float new_m = max(warp_m[r], block_max);
-      // A row with no unmasked key yet (this block lies wholly left of its
-      // window, and so did every earlier one) keeps the -FLT_MAX sentinel:
-      // clamping it to 0 would pin the running max at 0, so later in-window
-      // keys would be weighted by exp2(score) instead of exp2(score - max)
-      // (#875). warp_l[r] and v_accs[r] are still all zero, so skipping the
-      // rescale is a no-op; the weight loop below emits w == 0 while
-      // warp_m[r] == -FLT_MAX.
-      if (new_m == -FLT_MAX) continue;
-
-      float old_correction = exp2(warp_m[r] - new_m);
-      // If warp_m was -FLT_MAX (first unmasked key), correction = 0, which
-      // correctly zeroes out the (already zero) previous O and l.
-      if (warp_m[r] == -FLT_MAX) old_correction = 0.f;
-
-      // Rescale running state.
-#pragma unroll
-      for (int i = 0; i < V_ELEMS_PER_THREAD; i++) {
-        v_accs[r][i] *= old_correction;
-      }
-      warp_l[r] *= old_correction;
-      warp_m[r] = new_m;
-    }
-
-    // --- Step 3: Compute exp weights and accumulate V ---
-    // For each token in this block, compute every row's softmax weight
-    // (unnormalized), then load V once and share it across rows.  A row's
-    // weight is exactly 0 for tokens at or beyond its causal frontier, and
-    // both accumulation paths skip w == 0 rows in window mode, so a row
-    // never touches a token beyond its frontier — its accumulation sequence
-    // is identical to a per-token dispatch over its own range (and V values
-    // the expanded path never reads, e.g. a ±inf cache element that would
-    // turn 0 * inf into NaN, stay unread here too).
-    const int block_max_valid =
-        MIN(BLOCK_SIZE, max_row_context_len - block_start_token);
-    for (int tok = 0; tok < block_max_valid; tok++) {
-      float w[PA_WINDOW_ROWS];
-#pragma unroll
-      for (int r = 0; r < rows_per_tg; r++) {
-        if (r >= num_rows) {
-          w[r] = 0.f;
-          continue;
-        }
-        const int row_valid_tokens =
-            MIN(BLOCK_SIZE, effective_context_len + r - block_start_token);
-        if (tok >= row_valid_tokens) {
-          w[r] = 0.f;
-          continue;
-        }
-        const float score = warp_scores[r * BLOCK_SIZE + tok];
-        // warp_m[r] == -FLT_MAX means step 2 skipped this row (block wholly
-        // left of its window): every score here is masked, emit 0 rather
-        // than exp2(-FLT_MAX - -FLT_MAX) = 1 (and keep w == 0 so the V
-        // accumulate below never touches a ±inf cache element).
-        w[r] = (warp_m[r] == -FLT_MAX) ? 0.f : exp2(score - warp_m[r]);
-        warp_l[r] += w[r];
-      }
-
-      // Load V and accumulate: O[r] += w[r] * V
-      const device V_CACHE_T *v_ptr =
-          v_cache + physical_block_number * kv_block_stride +
-          tok * kv_token_stride +
-          kv_head_idx * kv_head_stride;
-#pragma unroll
-      for (int i = 0; i < V_ELEMS_PER_THREAD; i++) {
-        const int d = lane + i * NUM_SIMD_LANES;
-        if (d < HEAD_SIZE) {
-          const float v_val = float(v_ptr[d]);
-#pragma unroll
-          for (int r = 0; r < rows_per_tg; r++) {
-            if (r >= num_rows) break;
-            // Skip w==0 rows (beyond-frontier tokens): keeps this bit-for-bit
-            // a per-token dispatch per row and never multiplies a V element
-            // the expanded path would not read.
-            if (w[r] == 0.f) continue;
-            v_accs[r][i] += w[r] * v_val;
-          }
-        }
-      }
-    }
-
-    // Barrier before next iteration reuses warp_scores.
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  // Ensure all warps have finished the KV loop before reusing shared_mem
-  // for the merge. Without this barrier, early-exiting warps could write
-  // merge state into shared_mem regions still used as warp_scores by
-  // slower warps (the memory aliases).
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // ========== Cross-warp merge of online softmax state ==========
-  // Each warp has its own (warp_m, warp_l, v_accs[]) per row. We merge one
-  // row at a time by having all warps write that row's state to shared
-  // memory, then warp 0 reads and merges sequentially. Simple and
-  // barrier-safe (all barriers are reached by all threads in the
-  // threadgroup); serializing rows reuses the same merge buffers, so window
-  // mode adds no shared-memory cost over per-token mode.
-
-  // Shared memory layout for merge:
-  //   merge_m[NUM_WARPS]: per-warp max values
-  //   merge_l[NUM_WARPS]: per-warp exp sums
-  //   merge_O[NUM_WARPS * HEAD_SIZE]: per-warp O accumulators
-  threadgroup float *merge_m =
-      reinterpret_cast<threadgroup float *>(shared_mem);
-  threadgroup float *merge_l = merge_m + NUM_WARPS;
-  threadgroup float *merge_O =
-      reinterpret_cast<threadgroup float *>(shared_mem) + 2 * NUM_WARPS;
-
-#pragma unroll
-  for (int r = 0; r < rows_per_tg; r++) {
-    if (r >= num_rows) break;
-
-    // NOTE: the sink is deliberately NOT folded here.  This point is per-warp,
-    // and the merge below sums all NUM_WARPS states, so folding here would
-    // count the sink NUM_WARPS times over.  It is folded once per row after
-    // the merge instead.
-
-    // All warps write this row's state to shared memory.
-    if (lane == 0) {
-      merge_m[warp_idx] = warp_m[r];
-      merge_l[warp_idx] = warp_l[r];
-    }
-    // Each warp writes its O accumulator.
-    {
-      threadgroup float *my_O = &merge_O[warp_idx * HEAD_SIZE];
-#pragma unroll
-      for (int j = 0; j < V_ELEMS_PER_THREAD; j++) {
-        const int d = lane + j * NUM_SIMD_LANES;
-        if (d < HEAD_SIZE) {
-          my_O[d] = v_accs[r][j];
-        }
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Warp 0 reads all warp states and merges sequentially.
-    if (warp_idx == 0) {
-      // Start with warp 0's state (already in v_accs[r], warp_m[r],
-      // warp_l[r]). Merge warps 1..NUM_WARPS-1 into it.
-      for (int w = 1; w < NUM_WARPS; w++) {
-        float other_m = merge_m[w];
-        float other_l = merge_l[w];
-
-        // Skip warps that processed no blocks (m == -FLT_MAX).  That is
-        // also the only way new_m could stay -FLT_MAX, so no further clamp
-        // is needed.
-        if (other_m == -FLT_MAX && other_l == 0.f) continue;
-
-        float new_m = max(warp_m[r], other_m);
-
-        float my_corr = (warp_m[r] == -FLT_MAX) ? 0.f : exp2(warp_m[r] - new_m);
-        float other_corr = (other_m == -FLT_MAX) ? 0.f : exp2(other_m - new_m);
-
-        const threadgroup float *other_O = &merge_O[w * HEAD_SIZE];
-#pragma unroll
-        for (int j = 0; j < V_ELEMS_PER_THREAD; j++) {
-          const int d = lane + j * NUM_SIMD_LANES;
-          if (d < HEAD_SIZE) {
-            v_accs[r][j] = v_accs[r][j] * my_corr + other_O[d] * other_corr;
-          }
-        }
-        warp_m[r] = new_m;
-        warp_l[r] = warp_l[r] * my_corr + other_l * other_corr;
-      }
-
-      // Fold the attention sink into this row's merged state, exactly once.
-      // See the equivalent block in the per-token kernel for the rationale;
-      // partitioned mode defers to paged_attention_v2_reduce.
-      if (!USE_PARTITIONING && use_sinks) {
-        const float sink_val = sinks[head_idx] * M_LOG2E_F;
-        const float new_m = max(warp_m[r], sink_val);
-        const float old_corr =
-            (warp_m[r] == -FLT_MAX) ? 0.f : exp2(warp_m[r] - new_m);
-#pragma unroll
-        for (int j = 0; j < V_ELEMS_PER_THREAD; j++) {
-          v_accs[r][j] *= old_corr;
-        }
-        warp_l[r] = warp_l[r] * old_corr + exp2(sink_val - new_m);
-        warp_m[r] = new_m;
-      }
-
-      // Global query row this iteration writes.
-      const int out_row = q_token_idx + r;
-
-      // For partitioned mode, persist the merged partition statistics for
-      // the reduce kernel. These must match the normalized tmp_out written
-      // below.
-      if (USE_PARTITIONING && thread_idx == 0 && use_partitioning) {
-        device float *max_logits_ptr =
-            max_logits + out_row * num_heads * max_num_partitions +
-            head_idx * max_num_partitions + partition_idx;
-        // The block range starts at the window of the threadgroup's first
-        // row, so a later row can read a partition that lies wholly left of
-        // its own window.  Such a row sees no unmasked key and keeps the
-        // -FLT_MAX sentinel (#875), matching the skipped-partition early
-        // return, so the partial never pins the reduce's global max (#837).
-        *max_logits_ptr = warp_m[r];
-        device float *exp_sums_ptr = exp_sums +
-                                     out_row * num_heads * max_num_partitions +
-                                     head_idx * max_num_partitions + partition_idx;
-        *exp_sums_ptr = warp_l[r];
-      }
-
-      // Final normalization: O = O / l
-      const float inv_l = 1.f / (warp_l[r] + kPagedAttentionSoftmaxEpsilon);
-
-      device T *out_ptr =
-          out + out_row * num_heads * max_num_partitions * HEAD_SIZE +
-          head_idx * max_num_partitions * HEAD_SIZE + partition_idx * HEAD_SIZE;
-#pragma unroll
-      for (int j = 0; j < V_ELEMS_PER_THREAD; j++) {
-        const int d = lane + j * NUM_SIMD_LANES;
-        if (d < HEAD_SIZE) {
-          *(out_ptr + d) = T(v_accs[r][j] * inv_l);
-        }
-      }
-    }
-
-    // Reuse the merge buffers for the next row.
-    if (r + 1 < num_rows) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-  }
-  }
-}
-
-// Large ragged batches can exceed 2^31 partial elements while every individual
-// dimension and the reducer's threadgroup workspace still fit. Widen before
-// multiplying, including the one-partition copy path for short rows.
 inline int64_t paged_attention_reduce_offset(
     int query_token, int head, int num_heads, int partitions, int head_size) {
   return (static_cast<int64_t>(query_token) * num_heads + head) *
@@ -1163,12 +114,11 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
     device uint32_t *context_lens [[buffer(4)]],
     const constant int &max_num_partitions [[buffer(5)]],
     const device float *sinks
-    [[buffer(6), function_constant(use_sinks)]], // [num_heads] or [num_q_tokens, num_heads]
-    device const int32_t *cu_seqlens_q [[buffer(7)]],  // [num_seqs + 1]
+    [[buffer(6), function_constant(use_sinks)]],
+    device const int32_t *cu_seqlens_q [[buffer(7)]],
     const constant int &num_seqs [[buffer(8)]],
     const device int64_t *partition_offsets
     [[buffer(9), function_constant(use_compact_scratch)]],
-    // Partitions tile only the last visible_window tokens (windowed GQA).
     const constant int &visible_window
     [[buffer(10), function_constant(use_visible_window)]],
     const constant int &runtime_partition_size
@@ -1182,7 +132,6 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
     uint simd_lid [[thread_index_in_simdgroup]]) {
   const int num_heads = threadgroups_per_grid.x;
   const int head_idx = threadgroup_position_in_grid.x;
-  // Varlen: grid.y is q_token_idx (one per query token), not seq_idx.
   const int q_token_idx = threadgroup_position_in_grid.y;
   const int seq_idx = find_seq_idx(cu_seqlens_q, q_token_idx, num_seqs);
   const int q_seq_start = cu_seqlens_q[seq_idx];
@@ -1194,7 +143,7 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
       ? MIN(effective_context_len, visible_window) : effective_context_len;
   const int psize =
       use_runtime_partition ? runtime_partition_size : PARTITION_SIZE;
-  const int num_partitions = DIVIDE_ROUND_UP(partitioned_len, psize);
+  const int num_partitions = DIVIDE_ROUND_UP(MAX(partitioned_len, 0), psize);
   const int64_t out_offset = paged_attention_reduce_offset(
       q_token_idx, head_idx, num_heads, 1, HEAD_SIZE);
   const int64_t stats_offset = use_compact_scratch
@@ -1203,17 +152,10 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
           q_token_idx, head_idx, num_heads, max_num_partitions, 1);
   const int64_t partial_offset = stats_offset * HEAD_SIZE;
 
-  // ========================================================================
-  // Workspace declarations (function scope — Metal requires threadgroup
-  // allocations at function scope, not inside conditional branches).  These
-  // are hoisted above the early-out so the TQ deferred-FWHT path can share
-  // the same buffers whether we early-out or run the full reduce.
-  // ========================================================================
   constexpr int NUM_WARPS = NUM_THREADS / NUM_SIMD_LANES;
   const int warp_idx = simd_tid;
   const int lane = simd_lid;
 
-  // Reduction workspace (main path only).
   threadgroup float red_smem[2 * NUM_WARPS];
 
   if (num_partitions == 1 && !use_sinks) {
@@ -1226,7 +168,6 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
     return;
   }
 
-  // Load max logits to shared memory.
   threadgroup float *shared_max_logits =
       reinterpret_cast<threadgroup float *>(shared_mem);
   const device float *max_logits_ptr = max_logits + stats_offset;
@@ -1239,8 +180,6 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Get the global max logit.
-  // Reduce within the warp.
 #pragma unroll
   for (int mask = NUM_SIMD_LANES / 2; mask >= 1; mask /= 2) {
     max_logit = max(max_logit, simd_shuffle_xor(max_logit, mask));
@@ -1249,17 +188,13 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
     red_smem[warp_idx] = max_logit;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Reduce across warps.
   max_logit = lane < NUM_WARPS ? red_smem[lane] : -FLT_MAX;
 #pragma unroll
   for (int mask = NUM_WARPS / 2; mask >= 1; mask /= 2) {
     max_logit = max(max_logit, simd_shuffle_xor(max_logit, mask));
   }
-  // Broadcast the max value to all threads.
   max_logit = simd_shuffle(max_logit, 0);
 
-  // Include the sink in the global max before rescaling. max_logits are
-  // stored in log2 space by paged_attention; lift the raw sink to match.
   if (use_sinks) {
     max_logit = max(
         max_logit,
@@ -1267,7 +202,6 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
             M_LOG2E_F);
   }
 
-  // Load rescaled exp sums to shared memory.
   threadgroup float *shared_exp_sums = reinterpret_cast<threadgroup float *>(
       shared_mem + sizeof(float) * num_partitions);
   const device float *exp_sums_ptr = exp_sums + stats_offset;
@@ -1283,7 +217,6 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   global_exp_sum = block_sum<NUM_WARPS, NUM_SIMD_LANES>(
       &red_smem[NUM_WARPS], global_exp_sum, simd_tid, simd_lid);
 
-  // Include the sink in the global exp sum (sinks lifted to log2 space).
   if (use_sinks) {
     global_exp_sum += exp2(
         sinks[(use_query_sinks ? int64_t(q_token_idx) * num_heads : 0) + head_idx] *
@@ -1294,24 +227,6 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   const float inv_global_exp_sum =
       1.0f / (global_exp_sum + kPagedAttentionSoftmaxEpsilon);
 
-  // ========================================================================
-  // Aggregate tmp_out to out.
-  //
-  // Non-TQ path: weighted sum of per-partition outputs, cast to T, done.
-  //
-  // TQ path: per-partition tmp_out entries are in the ROTATED (un-FWHT'd)
-  // domain (paged_attention skips the FWHT when PARTITION_SIZE>0).  We
-  // accumulate the fp32 weighted sum into shared `combined[HEAD_SIZE]`, then
-  // warp 0 applies the deferred inverse FWHT once on the merged vector and
-  // writes the final fp16 output.  This is exact by linearity of FWHT —
-  //   InverseFWHT(Σ_j w_j · V_rot_j) = Σ_j w_j · InverseFWHT(V_rot_j)
-  // — and numerically strictly better than applying the FWHT per partition
-  // because (a) cross-partition sums happen in fp32 with no intermediate
-  // fp16 round-trip, (b) the 1/sqrt(N) normalisation that squeezes values
-  // near fp16's ULP boundary is applied exactly once on the final merged
-  // vector, and (c) the number of FWHTs per kernel drops from
-  // O(num_partitions) to 1.
-  // ========================================================================
   const device T *tmp_out_ptr = tmp_out + partial_offset;
   device T *out_ptr = out + out_offset;
 
@@ -1336,35 +251,6 @@ inline uint32_t gqa_broadcast_page_id(device const uint32_t *bt, int page,
   return simd_shuffle(page_id, 0);
 }
 
-// ---------------------------------------------------------------------------
-// GQA-shared flash-decode pass for pure-decode batches.
-//
-// One threadgroup per (PARTITION_SIZE-token partition, kv head, sequence);
-// each simdgroup owns one query head of the GQA group. Co-locating these
-// heads can improve KV cache locality; each simdgroup issues its own K/V loads.
-//
-// The producer walks pages, not tokens: PARTITION_SIZE is a multiple of
-// BLOCK_SIZE so the partition start is page-aligned. Lane 0 preloads the
-// next page_id and simd_shuffle broadcasts it; each simdgroup reloads the
-// same entry rather than staging the table in threadgroup memory. Full
-// pages run a 4-token inner step so independent QK dots overlap K/V
-// latency; a 1-3 token tail covers the last partial page. Every tier
-// reads K/V straight from device memory, without threadgroup staging or
-// barriers. Online-softmax state stays in registers.
-// Dispatch still accounts for the shape and device rather than context
-// length alone.
-//
-// Partials are written in the exact contract paged_attention_v2_reduce
-// consumes: log2-space running (max, exp-sum) stats plus the
-// epsilon-normalised partial at tmp_out[token, head, partition, :], so the
-// existing reduce pass merges them unchanged.  Handles pure decode and the
-// decode prefix of mixed batches (including 1-D/2-D sinks and relative_bias);
-// dispatch admission lives in paged_attention.cpp.
-//
-// With sliding_window > 0, partitions tile only the visible span
-// [context_len - sliding_window, context_len), so keys left of the window are
-// never read; the first partition may start inside a page. The reduce is
-// passed the same window, so it counts the same partitions.
 inline float gqa_finalize_score(
     float raw_dot, float scale, float log2e_scale, float softcap) {
   if (use_softcap) {
@@ -1565,10 +451,151 @@ inline void gqa_acc4_single(
   }
 }
 
+template <typename T, int HEAD_SIZE, int W_ROWS>
+inline void gqa_dot4_window(
+    device const T *k_cache, int64_t r0, int64_t r1, int64_t r2, int64_t r3,
+    uint lane, thread const float (&qv)[W_ROWS][(HEAD_SIZE + 31) / 32],
+    thread float (&d0)[W_ROWS], thread float (&d1)[W_ROWS],
+    thread float (&d2)[W_ROWS], thread float (&d3)[W_ROWS]) {
+  constexpr int SLICE = (HEAD_SIZE + 31) / 32;
+  if constexpr (HEAD_SIZE % 32 != 0) {
+    constexpr int FULL = HEAD_SIZE / 32;
+    constexpr int TAIL = HEAD_SIZE % 32;
+    device const T *k0 = k_cache + r0 + lane;
+    device const T *k1 = k_cache + r1 + lane;
+    device const T *k2 = k_cache + r2 + lane;
+    device const T *k3 = k_cache + r3 + lane;
+#pragma unroll
+    for (int i = 0; i < FULL; i++) {
+      const float fk0 = float(k0[i * 32]);
+      const float fk1 = float(k1[i * 32]);
+      const float fk2 = float(k2[i * 32]);
+      const float fk3 = float(k3[i * 32]);
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) {
+        d0[r] += qv[r][i] * fk0;
+        d1[r] += qv[r][i] * fk1;
+        d2[r] += qv[r][i] * fk2;
+        d3[r] += qv[r][i] * fk3;
+      }
+    }
+    if (static_cast<int>(lane) < TAIL) {
+      const float fk0 = float(k0[FULL * 32]);
+      const float fk1 = float(k1[FULL * 32]);
+      const float fk2 = float(k2[FULL * 32]);
+      const float fk3 = float(k3[FULL * 32]);
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) {
+        d0[r] += qv[r][FULL] * fk0;
+        d1[r] += qv[r][FULL] * fk1;
+        d2[r] += qv[r][FULL] * fk2;
+        d3[r] += qv[r][FULL] * fk3;
+      }
+    }
+  } else {
+    float fk[SLICE];
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r0, lane, fk);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) d0[r] += qv[r][i] * fk[i];
+    }
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r1, lane, fk);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) d1[r] += qv[r][i] * fk[i];
+    }
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r2, lane, fk);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) d2[r] += qv[r][i] * fk[i];
+    }
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r3, lane, fk);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) d3[r] += qv[r][i] * fk[i];
+    }
+  }
+}
+
+template <typename T, int HEAD_SIZE, int W_ROWS>
+inline void gqa_acc4_window(
+    device const T *v_cache, int64_t r0, int64_t r1, int64_t r2, int64_t r3,
+    uint lane, thread const float (&alpha_r)[W_ROWS],
+    thread const float (&p0_r)[W_ROWS], thread const float (&p1_r)[W_ROWS],
+    thread const float (&p2_r)[W_ROWS], thread const float (&p3_r)[W_ROWS],
+    thread float (&acc)[W_ROWS][(HEAD_SIZE + 31) / 32]) {
+  constexpr int SLICE = (HEAD_SIZE + 31) / 32;
+  if constexpr (HEAD_SIZE % 32 != 0) {
+    constexpr int FULL = HEAD_SIZE / 32;
+    constexpr int TAIL = HEAD_SIZE % 32;
+    device const T *v0 = v_cache + r0 + lane;
+    device const T *v1 = v_cache + r1 + lane;
+    device const T *v2 = v_cache + r2 + lane;
+    device const T *v3 = v_cache + r3 + lane;
+#pragma unroll
+    for (int i = 0; i < FULL; i++) {
+      const float fv0 = float(v0[i * 32]);
+      const float fv1 = float(v1[i * 32]);
+      const float fv2 = float(v2[i * 32]);
+      const float fv3 = float(v3[i * 32]);
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) {
+        acc[r][i] = acc[r][i] * alpha_r[r] + p0_r[r] * fv0 +
+                    p1_r[r] * fv1 + p2_r[r] * fv2 + p3_r[r] * fv3;
+      }
+    }
+    if (static_cast<int>(lane) < TAIL) {
+      const float fv0 = float(v0[FULL * 32]);
+      const float fv1 = float(v1[FULL * 32]);
+      const float fv2 = float(v2[FULL * 32]);
+      const float fv3 = float(v3[FULL * 32]);
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) {
+        acc[r][FULL] = acc[r][FULL] * alpha_r[r] + p0_r[r] * fv0 +
+                       p1_r[r] * fv1 + p2_r[r] * fv2 + p3_r[r] * fv3;
+      }
+    }
+  } else {
+    float fv[SLICE];
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r0, lane, fv);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++)
+        acc[r][i] = acc[r][i] * alpha_r[r] + p0_r[r] * fv[i];
+    }
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r1, lane, fv);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) acc[r][i] += p1_r[r] * fv[i];
+    }
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r2, lane, fv);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) acc[r][i] += p2_r[r] * fv[i];
+    }
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r3, lane, fv);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) acc[r][i] += p3_r[r] * fv[i];
+    }
+  }
+}
+
 #ifndef VLLM_METAL_GQA_MAX_SIMDGROUPS
 #define VLLM_METAL_GQA_MAX_SIMDGROUPS 8
 #endif
 
+// ---------------------------------------------------------------------------
+// Universal GQA-shared decode pass.
+// ---------------------------------------------------------------------------
 template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
 [[kernel, max_total_threads_per_threadgroup(32 * VLLM_METAL_GQA_MAX_SIMDGROUPS)]]
 void paged_attention_gqa_decode(
@@ -1885,45 +912,342 @@ void paged_attention_gqa_decode(
   gqa_store_slice<T, HEAD_SIZE>(out + pidx * HEAD_SIZE, lane, acc, inv_l);
 }
 
+// ---------------------------------------------------------------------------
+// GQA-shared multi-row window decode pass.
+// ---------------------------------------------------------------------------
+template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int W_ROWS>
+[[kernel]] void paged_attention_gqa_window(
+    device float *exp_sums [[buffer(0), function_constant(use_partitioning)]],
+    device float *max_logits [[buffer(1), function_constant(use_partitioning)]],
+    device T *out [[buffer(2)]], device const T *q [[buffer(3)]],
+    device const T *k_cache [[buffer(4)]], device const T *v_cache [[buffer(5)]],
+    const constant int &num_heads [[buffer(6)]],
+    const constant int &num_kv_heads [[buffer(8)]],
+    const constant float &scale [[buffer(9)]],
+    const constant float &softcap [[buffer(10), function_constant(use_softcap)]],
+    device const uint32_t *block_tables [[buffer(11)]],
+    device const uint32_t *context_lens [[buffer(12)]],
+    const constant int &max_num_blocks_per_seq [[buffer(13)]],
+    const constant int &q_stride [[buffer(15)]],
+    const constant int &kv_block_stride [[buffer(16)]],
+    const constant int &kv_head_stride [[buffer(17)]],
+    const constant int &sliding_window [[buffer(19)]],
+    const constant int &partition_size
+    [[buffer(20), function_constant(use_partitioning)]],
+    const device float *sinks
+    [[buffer(21), function_constant(use_sinks)]],
+    device const int32_t *cu_seqlens_q [[buffer(22)]],
+    const constant int &sub_windows [[buffer(23)]],
+    device const T *relative_bias
+    [[buffer(30), function_constant(use_relative_bias)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint3 tg_per_grid [[threadgroups_per_grid]],
+    uint3 tptg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int SLICE = (HEAD_SIZE + 31) / 32;
+  const int partition_idx = static_cast<int>(tg_pos.x);
+  const int max_num_partitions = static_cast<int>(tg_per_grid.x);
+  const int seq_idx = static_cast<int>(tg_pos.z) / sub_windows;
+  const int row_start = (static_cast<int>(tg_pos.z) % sub_windows) * W_ROWS;
+
+  const int q_seq_start = cu_seqlens_q[seq_idx];
+  const int q_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
+  const int valid_w = min(q_len - row_start, W_ROWS);
+  if (valid_w <= 0) {
+    return;
+  }
+
+  const int full_group = num_heads / num_kv_heads;
+  const int sub_group = static_cast<int>(tptg.x) / 32;
+  const int head_idx = static_cast<int>(tg_pos.y) * sub_group + static_cast<int>(sg);
+  if (head_idx >= num_heads) {
+    return;
+  }
+  const int kv_head_idx = (sub_group == full_group)
+      ? static_cast<int>(tg_pos.y)
+      : (head_idx / full_group);
+
+  const int seq_ctx = static_cast<int>(context_lens[seq_idx]);
+  int row_ctx[W_ROWS];
+  int row_t0[W_ROWS];
+  int row_tend[W_ROWS];
+  bool any_active = false;
+  bool all_active = (valid_w == W_ROWS);
+  int min_t0 = INT_MAX;
+  int max_tend = 0;
+
+#pragma unroll
+  for (int r = 0; r < W_ROWS; r++) {
+    if (r < valid_w) {
+      const int c = seq_ctx - q_len + row_start + r + 1;
+      const int ws = sliding_window >= 0 ? max(c - sliding_window, 0) : 0;
+      const int t0 = use_partitioning ? ws + partition_idx * partition_size : ws;
+      const int tend = use_partitioning ? min(t0 + partition_size, c) : c;
+      row_ctx[r] = c;
+      row_t0[r] = t0;
+      row_tend[r] = tend;
+      if (t0 < tend) {
+        any_active = true;
+        min_t0 = min(min_t0, t0);
+        max_tend = max(max_tend, tend);
+      } else {
+        all_active = false;
+      }
+    } else {
+      row_ctx[r] = 0;
+      row_t0[r] = 0;
+      row_tend[r] = 0;
+      all_active = false;
+    }
+  }
+
+  if (!any_active) {
+    if (!use_partitioning) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) {
+        if (r < valid_w) {
+          const int q_row = q_seq_start + row_start + r;
+          gqa_zero_slice<T, HEAD_SIZE>(
+              out + (static_cast<int64_t>(q_row) * num_heads + head_idx) *
+                        HEAD_SIZE,
+              lane);
+        }
+      }
+    }
+    return;
+  }
+
+  float qv[W_ROWS][SLICE];
+  float m[W_ROWS];
+  float l[W_ROWS];
+  float acc[W_ROWS][SLICE];
+#pragma unroll
+  for (int r = 0; r < W_ROWS; r++) {
+    m[r] = -FLT_MAX;
+    l[r] = 0.f;
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+      acc[r][i] = 0.f;
+      qv[r][i] = 0.f;
+    }
+    if (r < valid_w) {
+      const int q_row = q_seq_start + row_start + r;
+      gqa_load_slice<T, HEAD_SIZE>(
+          q + static_cast<int64_t>(q_row) * q_stride + head_idx * HEAD_SIZE,
+          lane, qv[r]);
+    }
+  }
+
+  const int64_t kv_token_stride =
+      static_cast<int64_t>(num_kv_heads) * kv_head_stride;
+  device const uint32_t *bt =
+      block_tables + static_cast<int64_t>(seq_idx) * max_num_blocks_per_seq;
+  const float log2e_scale = scale * M_LOG2E_F;
+
+  const int page0 = min_t0 / BLOCK_SIZE;
+  const int page_end = (max_tend + BLOCK_SIZE - 1) / BLOCK_SIZE;
+  uint32_t page_id = gqa_broadcast_page_id(bt, page0, lane);
+  uint32_t next_page_id = page_id;
+  if (page0 + 1 < page_end) {
+    next_page_id = gqa_broadcast_page_id(bt, page0 + 1, lane);
+  }
+
+  for (int page = page0; page < page_end; page++) {
+    const uint32_t cur_page = page_id;
+    page_id = next_page_id;
+    if (page + 2 < page_end) {
+      next_page_id = gqa_broadcast_page_id(bt, page + 2, lane);
+    }
+    const int tok0 = page * BLOCK_SIZE;
+    const int64_t page_base =
+        static_cast<int64_t>(cur_page) * kv_block_stride +
+        kv_head_idx * kv_head_stride;
+    const bool interior_shared =
+        all_active && tok0 >= row_t0[W_ROWS - 1] &&
+        (tok0 + BLOCK_SIZE) <= row_tend[0];
+
+    if (interior_shared) {
+      for (int t = tok0; t < tok0 + BLOCK_SIZE; t += 4) {
+        const int64_t r0 = page_base + (t - tok0) * kv_token_stride;
+        const int64_t r1 = r0 + kv_token_stride;
+        const int64_t r2 = r1 + kv_token_stride;
+        const int64_t r3 = r2 + kv_token_stride;
+        float d0[W_ROWS] = {0.f};
+        float d1[W_ROWS] = {0.f};
+        float d2[W_ROWS] = {0.f};
+        float d3[W_ROWS] = {0.f};
+        gqa_dot4_window<T, HEAD_SIZE, W_ROWS>(
+            k_cache, r0, r1, r2, r3, lane, qv, d0, d1, d2, d3);
+        float alpha_r[W_ROWS];
+        float p0_r[W_ROWS];
+        float p1_r[W_ROWS];
+        float p2_r[W_ROWS];
+        float p3_r[W_ROWS];
+#pragma unroll
+        for (int r = 0; r < W_ROWS; r++) {
+          float s0 = gqa_finalize_score(simd_sum(d0[r]), scale, log2e_scale, softcap);
+          float s1 = gqa_finalize_score(simd_sum(d1[r]), scale, log2e_scale, softcap);
+          float s2 = gqa_finalize_score(simd_sum(d2[r]), scale, log2e_scale, softcap);
+          float s3 = gqa_finalize_score(simd_sum(d3[r]), scale, log2e_scale, softcap);
+          if (use_relative_bias) {
+            const int q_row = q_seq_start + row_start + r;
+            device const T *rb_head =
+                relative_bias +
+                (static_cast<int64_t>(q_row) * num_heads + head_idx) *
+                    relative_bias_extent;
+            const int dist0 = row_ctx[r] - 1 - t;
+            if (dist0 < relative_bias_extent)
+              s0 += float(rb_head[dist0]) * M_LOG2E_F;
+            if (dist0 - 1 < relative_bias_extent)
+              s1 += float(rb_head[dist0 - 1]) * M_LOG2E_F;
+            if (dist0 - 2 < relative_bias_extent)
+              s2 += float(rb_head[dist0 - 2]) * M_LOG2E_F;
+            if (dist0 - 3 < relative_bias_extent)
+              s3 += float(rb_head[dist0 - 3]) * M_LOG2E_F;
+          }
+          const float m_new = max(m[r], max(max(s0, s1), max(s2, s3)));
+          alpha_r[r] = exp2(m[r] - m_new);
+          p0_r[r] = exp2(s0 - m_new);
+          p1_r[r] = exp2(s1 - m_new);
+          p2_r[r] = exp2(s2 - m_new);
+          p3_r[r] = exp2(s3 - m_new);
+          l[r] = l[r] * alpha_r[r] + p0_r[r] + p1_r[r] + p2_r[r] + p3_r[r];
+          m[r] = m_new;
+        }
+        gqa_acc4_window<T, HEAD_SIZE, W_ROWS>(
+            v_cache, r0, r1, r2, r3, lane, alpha_r, p0_r, p1_r, p2_r, p3_r, acc);
+      }
+    } else {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) {
+        if (r < valid_w) {
+          int t = max(tok0, row_t0[r]);
+          const int tok1 = min(tok0 + BLOCK_SIZE, row_tend[r]);
+          device const T *rb_head = use_relative_bias
+              ? relative_bias +
+                    (static_cast<int64_t>(q_seq_start + row_start + r) *
+                         num_heads +
+                     head_idx) *
+                        relative_bias_extent
+              : nullptr;
+          for (; t + 4 <= tok1; t += 4) {
+            const int64_t r0 = page_base + (t - tok0) * kv_token_stride;
+            const int64_t r1 = r0 + kv_token_stride;
+            const int64_t r2 = r1 + kv_token_stride;
+            const int64_t r3 = r2 + kv_token_stride;
+            float d0 = 0.f;
+            float d1 = 0.f;
+            float d2 = 0.f;
+            float d3 = 0.f;
+            gqa_dot4_single<T, HEAD_SIZE>(
+                k_cache, r0, r1, r2, r3, lane, qv[r], d0, d1, d2, d3);
+            float s0 = gqa_finalize_score(simd_sum(d0), scale, log2e_scale, softcap);
+            float s1 = gqa_finalize_score(simd_sum(d1), scale, log2e_scale, softcap);
+            float s2 = gqa_finalize_score(simd_sum(d2), scale, log2e_scale, softcap);
+            float s3 = gqa_finalize_score(simd_sum(d3), scale, log2e_scale, softcap);
+            if (use_relative_bias) {
+              const int dist0 = row_ctx[r] - 1 - t;
+              if (dist0 < relative_bias_extent)
+                s0 += float(rb_head[dist0]) * M_LOG2E_F;
+              if (dist0 - 1 < relative_bias_extent)
+                s1 += float(rb_head[dist0 - 1]) * M_LOG2E_F;
+              if (dist0 - 2 < relative_bias_extent)
+                s2 += float(rb_head[dist0 - 2]) * M_LOG2E_F;
+              if (dist0 - 3 < relative_bias_extent)
+                s3 += float(rb_head[dist0 - 3]) * M_LOG2E_F;
+            }
+            const float m_new = max(m[r], max(max(s0, s1), max(s2, s3)));
+            const float alpha = exp2(m[r] - m_new);
+            const float p0 = exp2(s0 - m_new);
+            const float p1 = exp2(s1 - m_new);
+            const float p2 = exp2(s2 - m_new);
+            const float p3 = exp2(s3 - m_new);
+            l[r] = l[r] * alpha + p0 + p1 + p2 + p3;
+            gqa_acc4_single<T, HEAD_SIZE>(
+                v_cache, r0, r1, r2, r3, lane, alpha, p0, p1, p2, p3, acc[r]);
+            m[r] = m_new;
+          }
+          for (; t < tok1; t++) {
+            const int64_t row = page_base + (t - tok0) * kv_token_stride;
+            float fk[SLICE];
+            gqa_load_slice<T, HEAD_SIZE>(k_cache + row, lane, fk);
+            float dot = 0.f;
+#pragma unroll
+            for (int i = 0; i < SLICE; i++) {
+              dot += qv[r][i] * fk[i];
+            }
+            float s = gqa_finalize_score(simd_sum(dot), scale, log2e_scale, softcap);
+            if (use_relative_bias) {
+              const int dist = row_ctx[r] - 1 - t;
+              if (dist < relative_bias_extent)
+                s += float(rb_head[dist]) * M_LOG2E_F;
+            }
+            const float m_new = max(m[r], s);
+            const float alpha = exp2(m[r] - m_new);
+            const float p = exp2(s - m_new);
+            l[r] = l[r] * alpha + p;
+            float fv[SLICE];
+            gqa_load_slice<T, HEAD_SIZE>(v_cache + row, lane, fv);
+#pragma unroll
+            for (int i = 0; i < SLICE; i++) {
+              acc[r][i] = acc[r][i] * alpha + p * fv[i];
+            }
+            m[r] = m_new;
+          }
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int r = 0; r < W_ROWS; r++) {
+    if (r < valid_w) {
+      const int q_row = q_seq_start + row_start + r;
+      if (!use_partitioning) {
+        device T *out_row =
+            out + (static_cast<int64_t>(q_row) * num_heads + head_idx) *
+                      HEAD_SIZE;
+        if (row_t0[r] >= row_tend[r]) {
+          gqa_zero_slice<T, HEAD_SIZE>(out_row, lane);
+        } else {
+          if (use_sinks) {
+            const int64_t sink_idx =
+                (use_query_sinks ? static_cast<int64_t>(q_row) * num_heads
+                                 : 0) +
+                head_idx;
+            const float sink_val = sinks[sink_idx] * M_LOG2E_F;
+            const float m_new = max(m[r], sink_val);
+            const float alpha = (m[r] == -FLT_MAX) ? 0.f : exp2(m[r] - m_new);
+#pragma unroll
+            for (int i = 0; i < SLICE; i++) {
+              acc[r][i] *= alpha;
+            }
+            l[r] = l[r] * alpha + exp2(sink_val - m_new);
+            m[r] = m_new;
+          }
+          const float inv_l = 1.f / (l[r] + kPagedAttentionSoftmaxEpsilon);
+          gqa_store_slice<T, HEAD_SIZE>(out_row, lane, acc[r], inv_l);
+        }
+      } else if (row_t0[r] < row_tend[r]) {
+        const float inv_l = 1.f / (l[r] + kPagedAttentionSoftmaxEpsilon);
+        const int64_t pidx =
+            (static_cast<int64_t>(q_row) * num_heads + head_idx) *
+                max_num_partitions +
+            partition_idx;
+        if (lane == 0) {
+          max_logits[pidx] = m[r];
+          exp_sums[pidx] = l[r];
+        }
+        gqa_store_slice<T, HEAD_SIZE>(
+            out + pidx * HEAD_SIZE, lane, acc[r], inv_l);
+      }
+    }
+  }
+}
+
 // Tiled paged attention kernel (paged_attention_tiled) is in
 // pagedattention_tiled.metal.
-
-#define instantiate_paged_attention_inner(type, k_cache_type, v_cache_type,    \
-                                          head_size, block_size, num_threads,  \
-                                          num_simd_lanes, partition_size)      \
-  template [[host_name("paged_attention_" #type "_cache_" #k_cache_type        \
-                       "_" #v_cache_type                                       \
-                       "_hs" #head_size "_bs" #block_size "_nt" #num_threads   \
-                       "_nsl" #num_simd_lanes                                  \
-                       "_ps" #partition_size)]] [[kernel]] void                \
-  paged_attention<type, k_cache_type, v_cache_type, head_size, block_size,     \
-                  num_threads, num_simd_lanes, partition_size>(                \
-      device float *exp_sums                                                   \
-      [[buffer(0), function_constant(use_partitioning)]],                      \
-      device float *max_logits                                                 \
-      [[buffer(1), function_constant(use_partitioning)]],                      \
-      device type *out [[buffer(2)]], device const type *q [[buffer(3)]],      \
-      device const k_cache_type *k_cache [[buffer(4)]],                        \
-      device const v_cache_type *v_cache [[buffer(5)]],                        \
-      const constant int &num_kv_heads [[buffer(8)]],                          \
-      const constant float &scale [[buffer(9)]],                               \
-      const constant float &softcapping [[buffer(10)]],                        \
-      device const uint32_t *block_tables [[buffer(11)]],                      \
-      device const uint32_t *context_lens [[buffer(12)]],                      \
-      const constant int &max_num_blocks_per_seq [[buffer(13)]],               \
-      const constant int &q_stride [[buffer(15)]],                             \
-      const constant int &kv_block_stride [[buffer(16)]],                      \
-      const constant int &kv_head_stride [[buffer(17)]],                       \
-      const device float *sinks [[buffer(18), function_constant(use_sinks)]],  \
-      device const int32_t *cu_seqlens_q [[buffer(19)]],                       \
-      const constant int &num_seqs [[buffer(20)]],                             \
-      const constant int &sliding_window [[buffer(21)]],                       \
-      threadgroup char *shared_mem [[threadgroup(0)]],                         \
-      uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],     \
-      uint3 threadgroups_per_grid [[threadgroups_per_grid]],                   \
-      uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]], \
-      uint simd_tid [[simdgroup_index_in_threadgroup]],                        \
-      uint simd_lid [[thread_index_in_simdgroup]]);
 
 #define instantiate_paged_attention_v2_reduce_inner(                           \
     type, head_size, num_threads, num_simd_lanes, partition_size)              \
@@ -1955,24 +1279,6 @@ void paged_attention_gqa_decode(
       uint simd_tid [[simdgroup_index_in_threadgroup]],                        \
       uint simd_lid [[thread_index_in_simdgroup]]);
 
-// VLLM_METAL_KERNEL_HEAD_SIZES(X, ...) expands X(head_size, ...) for each of
-// KERNEL_HEAD_SIZES; the source builder defines it from the same list that
-// cache binding admits.
-#define instantiate_paged_attention_head(head_size, type, k_cache_type,        \
-                                         v_cache_type, block_size,             \
-                                         num_threads, num_simd_lanes,          \
-                                         partition_size)                       \
-  instantiate_paged_attention_inner(type, k_cache_type, v_cache_type,          \
-                                    head_size, block_size, num_threads,        \
-                                    num_simd_lanes, partition_size);
-
-#define instantiate_paged_attention_heads(                                     \
-    type, k_cache_type, v_cache_type, block_size, num_threads,                 \
-    num_simd_lanes, partition_size)                                            \
-  VLLM_METAL_KERNEL_HEAD_SIZES(instantiate_paged_attention_head, type,         \
-                               k_cache_type, v_cache_type, block_size,         \
-                               num_threads, num_simd_lanes, partition_size)
-
 #define instantiate_paged_attention_v2_reduce_head(                            \
     head_size, type, num_threads, num_simd_lanes, partition_size)              \
   instantiate_paged_attention_v2_reduce_inner(type, head_size, num_threads,    \
@@ -1984,46 +1290,13 @@ void paged_attention_gqa_decode(
                                type, num_threads, num_simd_lanes,              \
                                partition_size)
 
-#define instantiate_paged_attention_block_size(type, k_cache_type,             \
-                                               v_cache_type, num_threads,      \
-                                               num_simd_lanes, partition_size) \
-  instantiate_paged_attention_heads(type, k_cache_type, v_cache_type, 8,       \
-                                    num_threads, num_simd_lanes,               \
-                                    partition_size);                           \
-  instantiate_paged_attention_heads(type, k_cache_type, v_cache_type, 16,      \
-                                    num_threads, num_simd_lanes,               \
-                                    partition_size);                           \
-  instantiate_paged_attention_heads(type, k_cache_type, v_cache_type, 32,      \
-                                    num_threads, num_simd_lanes,               \
-                                    partition_size);
-
-#define instantiate_paged_attention_v1(type, k_cache_type, v_cache_type,       \
-                                       num_simd_lanes)                         \
-  instantiate_paged_attention_block_size(type, k_cache_type, v_cache_type,     \
-                                         256, num_simd_lanes, 0);
-
-#define instantiate_paged_attention_v2(type, k_cache_type, v_cache_type,       \
-                                       num_simd_lanes)                         \
-  instantiate_paged_attention_block_size(type, k_cache_type, v_cache_type,     \
-                                         256, num_simd_lanes,                  \
-                                         VLLM_METAL_PARTITION_SIZE);
-
 #define instantiate_paged_attention_v2_reduce(type, num_simd_lanes)            \
   instantiate_paged_attention_v2_reduce_heads(                                 \
       type, 256, num_simd_lanes, VLLM_METAL_PARTITION_SIZE);
 
-// Non-TQ paged attention across all KERNEL_HEAD_SIZES.
-instantiate_paged_attention_v1(float, float, float, 32);
-instantiate_paged_attention_v1(bfloat16_t, bfloat16_t, bfloat16_t, 32);
-instantiate_paged_attention_v1(half, half, half, 32);
-
 instantiate_paged_attention_v2_reduce(float, 32);
 instantiate_paged_attention_v2_reduce(bfloat16_t, 32);
 instantiate_paged_attention_v2_reduce(half, 32);
-
-instantiate_paged_attention_v2(float, float, float, 32);
-instantiate_paged_attention_v2(bfloat16_t, bfloat16_t, bfloat16_t, 32);
-instantiate_paged_attention_v2(half, half, half, 32);
 
 #define instantiate_gqa_decode_inner(type, head_size, block_size)            \
   template [[host_name("paged_attention_gqa_decode_" #type "_hs" #head_size  \
@@ -2061,7 +1334,8 @@ instantiate_paged_attention_v2(half, half, half, 32);
       [[buffer(23), function_constant(use_varlen_q)]],                       \
       device const type *relative_bias                                       \
       [[buffer(30), function_constant(use_relative_bias)]],                  \
-      threadgroup char *shared_mem [[threadgroup(0)]],                       \
+      threadgroup char *shared_mem                                           \
+      [[threadgroup(0), function_constant(use_kv_splits)]],                  \
       uint3 tg_pos [[threadgroup_position_in_grid]],                         \
       uint3 tg_per_grid [[threadgroups_per_grid]],                           \
       uint3 tptg [[threads_per_threadgroup]],                                \
@@ -2079,3 +1353,71 @@ instantiate_paged_attention_v2(half, half, half, 32);
 instantiate_gqa_decode(float);
 instantiate_gqa_decode(bfloat16_t);
 instantiate_gqa_decode(half);
+
+#define instantiate_gqa_window_inner(type, head_size, block_size, w_rows)     \
+  template [[host_name("paged_attention_gqa_window_" #type "_hs" #head_size   \
+                       "_bs" #block_size)]]                                   \
+  [[kernel]] void                                                             \
+  paged_attention_gqa_window<type, head_size, block_size, w_rows>(            \
+      device float *exp_sums                                                  \
+      [[buffer(0), function_constant(use_partitioning)]],                     \
+      device float *max_logits                                                \
+      [[buffer(1), function_constant(use_partitioning)]],                     \
+      device type *out [[buffer(2)]],                                         \
+      device const type *q [[buffer(3)]],                                     \
+      device const type *k_cache [[buffer(4)]],                               \
+      device const type *v_cache [[buffer(5)]],                               \
+      const constant int &num_heads [[buffer(6)]],                            \
+      const constant int &num_kv_heads [[buffer(8)]],                         \
+      const constant float &scale [[buffer(9)]],                              \
+      const constant float &softcap                                           \
+      [[buffer(10), function_constant(use_softcap)]],                         \
+      device const uint32_t *block_tables [[buffer(11)]],                     \
+      device const uint32_t *context_lens [[buffer(12)]],                     \
+      const constant int &max_num_blocks_per_seq [[buffer(13)]],              \
+      const constant int &q_stride [[buffer(15)]],                            \
+      const constant int &kv_block_stride [[buffer(16)]],                     \
+      const constant int &kv_head_stride [[buffer(17)]],                      \
+      const constant int &sliding_window [[buffer(19)]],                      \
+      const constant int &partition_size                                      \
+      [[buffer(20), function_constant(use_partitioning)]],                    \
+      const device float *sinks                                               \
+      [[buffer(21), function_constant(use_sinks)]],                           \
+      device const int32_t *cu_seqlens_q [[buffer(22)]],                      \
+      const constant int &sub_windows [[buffer(23)]],                         \
+      device const type *relative_bias                                        \
+      [[buffer(30), function_constant(use_relative_bias)]],                   \
+      uint3 tg_pos [[threadgroup_position_in_grid]],                          \
+      uint3 tg_per_grid [[threadgroups_per_grid]],                            \
+      uint3 tptg [[threads_per_threadgroup]],                                 \
+      uint sg [[simdgroup_index_in_threadgroup]],                             \
+      uint lane [[thread_index_in_simdgroup]]);
+
+#ifndef VLLM_METAL_GQA_WINDOW_ROWS
+#define VLLM_METAL_GQA_WINDOW_ROWS 2
+#endif
+
+#define instantiate_gqa_window_block(type, block_size)                         \
+  instantiate_gqa_window_inner(type, 64, block_size,                           \
+                               VLLM_METAL_GQA_WINDOW_ROWS);                    \
+  instantiate_gqa_window_inner(type, 80, block_size,                           \
+                               VLLM_METAL_GQA_WINDOW_ROWS);                    \
+  instantiate_gqa_window_inner(type, 96, block_size,                           \
+                               VLLM_METAL_GQA_WINDOW_ROWS);                    \
+  instantiate_gqa_window_inner(type, 112, block_size,                          \
+                               VLLM_METAL_GQA_WINDOW_ROWS);                    \
+  instantiate_gqa_window_inner(type, 128, block_size,                          \
+                               VLLM_METAL_GQA_WINDOW_ROWS);                    \
+  instantiate_gqa_window_inner(type, 192, block_size,                          \
+                               VLLM_METAL_GQA_WINDOW_ROWS);                    \
+  instantiate_gqa_window_inner(type, 256, block_size,                          \
+                               VLLM_METAL_GQA_WINDOW_ROWS);
+
+#define instantiate_gqa_window(type)                                          \
+  instantiate_gqa_window_block(type, 8)                                       \
+  instantiate_gqa_window_block(type, 16)                                      \
+  instantiate_gqa_window_block(type, 32)
+
+instantiate_gqa_window(float);
+instantiate_gqa_window(bfloat16_t);
+instantiate_gqa_window(half);
