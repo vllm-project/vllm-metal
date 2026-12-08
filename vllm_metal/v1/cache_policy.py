@@ -16,7 +16,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheSpec,
     MambaSpec,
-    ManagerConfig,
     MLAAttentionSpec,
 )
 
@@ -47,7 +46,6 @@ from vllm_metal.config import (
 from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
-from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPTargetMetadata
 from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
 from vllm_metal.v1.model_adapter import ModelAdapter
@@ -450,6 +448,19 @@ class ModelCachePolicy:
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """Build the scheduler-visible KV cache specification."""
+        return {
+            name: layer.spec
+            for name, layer in self.get_kv_cache_layer_configs().items()
+        }
+
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """Build each physical layout together with its allocation policy."""
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            MambaManager,
+            SlidingWindowManager,
+        )
+
         pooling_backend = self._runner._pooling_backend
         if (
             pooling_backend is not None
@@ -473,80 +484,53 @@ class ModelCachePolicy:
         num_spec_layers = self._runner.num_layers
         if self._runner._yoco_cache_mapping is not None:
             num_spec_layers, _ = self._runner._yoco_cache_mapping
-        specs: dict[str, KVCacheSpec] = {}
+        configs: dict[str, KVCacheLayerConfig] = {}
         use_grouped_attention = self._uses_grouped_attention()
+        windows = self._runner.sliding_window_per_layer
+        full = FullAttentionManager.config()
 
-        def attention_spec(layer_idx: int) -> KVCacheSpec:
-            return self._attention_layer_spec(
-                layer_idx,
+        def attention_config(layer_idx: int) -> KVCacheLayerConfig:
+            manager = full
+            if use_grouped_attention and windows is not None:
+                window = windows[layer_idx]
+                if window >= 0:
+                    manager = SlidingWindowManager.config(sliding_window=window)
+            spec = self._attention_layer_spec(
                 block_size=block_size,
                 num_kv_heads=kv_heads[layer_idx],
                 head_dim=head_dims[layer_idx],
                 torch_dtype=torch_dtype,
                 use_turboquant=use_turboquant,
                 config=config,
-                use_grouped_attention=use_grouped_attention,
             )
+            return KVCacheLayerConfig(manager, spec)
 
         if self._runner.is_hybrid:
             hybrid_plan = self._hybrid_plan()
-            state_spec = self._state_layer_spec(hybrid_plan)
+            state_config = MambaManager.layer_config(
+                self._state_layer_spec(hybrid_plan),
+                enable_prefix_caching=self._runner.cache_config.enable_prefix_caching,
+            )
             for layer_idx in range(num_spec_layers):
                 if hybrid_plan.layers.is_state_layer(layer_idx):
-                    specs[f"layers.{layer_idx}.{hybrid_plan.family.layer_name}"] = (
-                        state_spec
+                    configs[f"layers.{layer_idx}.{hybrid_plan.family.layer_name}"] = (
+                        state_config
                     )
                 elif hybrid_plan.layers.is_attention_layer(layer_idx):
-                    specs[f"layers.{layer_idx}.self_attn"] = attention_spec(layer_idx)
+                    configs[f"layers.{layer_idx}.self_attn"] = attention_config(
+                        layer_idx
+                    )
         else:
             for layer_idx in range(num_spec_layers):
-                specs[f"layers.{layer_idx}.self_attn"] = attention_spec(layer_idx)
+                configs[f"layers.{layer_idx}.self_attn"] = attention_config(layer_idx)
 
-        specs.update(
-            self._draft_layer_specs(block_size=block_size, torch_dtype=torch_dtype)
+        draft_specs = self._draft_layer_specs(
+            block_size=block_size, torch_dtype=torch_dtype
         )
         if self._runner._drafter is not None:
-            specs.update(self._runner._drafter.kv_specs(block_size))
-        return specs
-
-    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
-        """Pair each physical layout with its scheduler allocation policy."""
-        from vllm.v1.core.single_type_kv_cache_manager import (
-            FullAttentionManager,
-            MambaManager,
-            SlidingWindowManager,
-        )
-
-        full = ManagerConfig(FullAttentionManager, FullAttentionManager.Params())
-        windows = self._runner.sliding_window_per_layer
-        grouped = self._uses_grouped_attention()
-        configs = {}
-        block_draft_names = (
-            self._runner._drafter.layer_names
-            if isinstance(self._runner._drafter, BlockDraftProposer)
-            else ()
-        )
-        for name, spec in self.get_kv_cache_spec().items():
-            manager = full
-            if isinstance(spec, MambaSpec):
-                manager = ManagerConfig(
-                    MambaManager,
-                    MambaManager.Params(
-                        enable_prefix_caching=self._runner.cache_config.enable_prefix_caching,
-                    ),
-                )
-            elif grouped and windows is not None and name.startswith("layers."):
-                window = windows[int(name.split(".")[1])]
-                if window >= 0:
-                    manager = ManagerConfig(
-                        SlidingWindowManager,
-                        SlidingWindowManager.Params(sliding_window=window),
-                    )
-            configs[name] = KVCacheLayerConfig(
-                manager,
-                spec,
-                is_draft=name.startswith("draft_layers.") or name in block_draft_names,
-            )
+            draft_specs.update(self._runner._drafter.kv_specs(block_size))
+        for name, spec in draft_specs.items():
+            configs[name] = KVCacheLayerConfig(full, spec, is_draft=True)
         return configs
 
     def _state_layer_spec(self, hybrid_plan: HybridRuntimePlan) -> MambaSpec:
@@ -562,7 +546,6 @@ class ModelCachePolicy:
 
     def _attention_layer_spec(
         self,
-        layer_idx: int,
         *,
         block_size: int,
         num_kv_heads: int,
@@ -570,7 +553,6 @@ class ModelCachePolicy:
         torch_dtype: torch.dtype,
         use_turboquant: bool,
         config: MetalConfig,
-        use_grouped_attention: bool,
     ) -> KVCacheSpec:
         """Build the scheduler-visible spec for one attention layer."""
         if use_turboquant:
@@ -588,14 +570,6 @@ class ModelCachePolicy:
                 num_kv_heads=num_kv_heads,
                 head_size=head_dim,
                 dtype=torch_dtype,
-            )
-        if use_grouped_attention:
-            return self._build_attention_spec(
-                layer_idx=layer_idx,
-                block_size=block_size,
-                num_kv_heads=num_kv_heads,
-                head_dim=head_dim,
-                torch_dtype=torch_dtype,
             )
         return AttentionSpec(
             block_size=block_size,
@@ -626,22 +600,6 @@ class ModelCachePolicy:
             )
             for layer_idx in range(draft_dims.num_layers)
         }
-
-    def _build_attention_spec(
-        self,
-        layer_idx: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_dim: int,
-        torch_dtype: torch.dtype,
-    ) -> AttentionSpec:
-        """Build the scheduler spec for one standard attention cache layer."""
-        return AttentionSpec(
-            block_size=block_size,
-            num_kv_heads=num_kv_heads,
-            head_size=head_dim,
-            dtype=torch_dtype,
-        )
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """Bind layout-driven caches from the final engine configuration."""

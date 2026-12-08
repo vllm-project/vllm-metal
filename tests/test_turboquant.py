@@ -652,7 +652,7 @@ def test_tq_spec_resolves_to_full_attention_manager():
         num_layers=1, num_kv_heads=4, head_dim=128, kv_cache_dtype=mx.float16
     )
     # Isolate the physical spec; the production planner must still choose policy.
-    runner._cache_policy.get_kv_cache_spec = lambda: {"layers.0.self_attn": spec}
+    runner._cache_policy._attention_layer_spec = lambda *args, **kwargs: spec
     layer = runner.get_kv_cache_layer_configs()["layers.0.self_attn"]
     assert layer.manager_cls is FullAttentionManager
     assert layer.spec is spec
