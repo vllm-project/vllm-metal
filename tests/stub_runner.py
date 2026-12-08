@@ -187,7 +187,9 @@ def make_stub_runner(
             additional_config={},
             speculative_config=None,
             lora_config=None,
-            load_config=SimpleNamespace(download_dir=None, ignore_patterns=[]),
+            load_config=SimpleNamespace(
+                download_dir=None, ignore_patterns=[], load_format="auto"
+            ),
             # The value MetalPlatform resolves for the in-process executor.
             parallel_config=SimpleNamespace(distributed_executor_backend="uni"),
         ),

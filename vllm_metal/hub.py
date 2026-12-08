@@ -18,17 +18,14 @@ class HubCache:
 
     @classmethod
     def from_config(cls, config: VllmConfig, *, draft: bool = False) -> HubCache:
-        cache_dir = config.load_config.download_dir
+        from vllm.model_executor.model_loader.utils import get_draft_load_config
+
+        load_config = get_draft_load_config(config) if draft else config.load_config
         token = getattr(config.model_config, "hf_token", None)
         if draft and (spec := config.speculative_config) is not None:
-            if (
-                spec.draft_load_config
-                and spec.draft_load_config.download_dir is not None
-            ):
-                cache_dir = spec.draft_load_config.download_dir
             if spec.draft_model_config and spec.draft_model_config.hf_token is not None:
                 token = spec.draft_model_config.hf_token
-        return cls(cache_dir, token)
+        return cls(load_config.download_dir, token)
 
     def snapshot(
         self,
