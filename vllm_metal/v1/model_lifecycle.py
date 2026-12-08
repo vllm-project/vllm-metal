@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 import mlx.core as mx
 import torch
 from mlx_lm.utils import load_model as mlx_lm_load_model
-from mlx_vlm.utils import get_model_path as mlx_vlm_model_path
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
 from vllm.logger import init_logger
 
@@ -28,6 +27,7 @@ from vllm_metal.compat import (
 from vllm_metal.compiled_mlp import CompiledMLPBlocks
 from vllm_metal.config import get_config, moe_expert_cache_bytes
 from vllm_metal.gguf.source import GGUFLoadSource
+from vllm_metal.hub import HubCache
 from vllm_metal.moe_offload import offload_experts
 from vllm_metal.multimodal.gemma4 import Gemma4VisionSidecar
 from vllm_metal.quant.awq_loader import AWQQuantLoader
@@ -286,7 +286,7 @@ class ModelLifecycle:
             )
 
         return load_encoder_pooling_backend(
-            runner.model_config, runner.vllm_config.load_config.download_dir
+            runner.model_config, HubCache.from_config(runner.vllm_config)
         )
 
     def _load_generation(
@@ -403,14 +403,15 @@ class ModelLifecycle:
             )
         is_gguf = gguf_source is not None
         revision = model_config.revision
+        hub = HubCache.from_config(self._runner.vllm_config)
         awq_loader = (
             None
             if is_gguf or use_mlx_vlm
             else AWQQuantLoader.for_model(
                 model_name,
                 revision=revision,
-                token=model_config.hf_token,
-                cache_dir=self._runner.vllm_config.load_config.download_dir,
+                token=hub.token,
+                cache_dir=hub.cache_dir,
             )
         )
 
@@ -433,7 +434,21 @@ class ModelLifecycle:
 
         elif use_mlx_vlm:
             load_label = "MLX-VLM model"
-            model_path = mlx_vlm_model_path(model_name, revision=revision)
+            model_path = hub.snapshot(
+                model_name,
+                revision=revision,
+                # Match the asset types accepted by mlx_vlm.utils.get_model_path.
+                allow_patterns=[
+                    "*.json",
+                    "*.jsonl",
+                    "*.safetensors",
+                    "*.py",
+                    "*.model",
+                    "*.tiktoken",
+                    "*.txt",
+                    "*.jinja",
+                ],
+            )
             inkling_text = (
                 not is_vlm
                 and getattr(model_config.hf_config, "model_type", None)
@@ -457,8 +472,8 @@ class ModelLifecycle:
                 model_name,
                 awq_loader,
                 revision=revision,
-                token=model_config.hf_token,
-                cache_dir=self._runner.vllm_config.load_config.download_dir,
+                token=hub.token,
+                cache_dir=hub.cache_dir,
             )
 
         else:
@@ -466,8 +481,8 @@ class ModelLifecycle:
             model = self._load_mlx_lm_text_model(
                 model_name,
                 lazy=lazy_weights or bool(expert_cache_bytes),
-                token=model_config.hf_token,
-                cache_dir=self._runner.vllm_config.load_config.download_dir,
+                token=hub.token,
+                cache_dir=hub.cache_dir,
                 revision=revision,
             )
             if expert_cache_bytes:
@@ -772,6 +787,7 @@ class ModelLifecycle:
         gemma4_mtp_assistant = Gemma4MTPAssistantLoader().load_if_needed(
             speculative_config=runner.vllm_config.speculative_config,
             target_model_args=model_args,
+            hub=HubCache.from_config(runner.vllm_config, draft=True),
         )
         runner.kv_cache_dtype = request.target_dtype
         runner._gemma4_mtp_assistant = gemma4_mtp_assistant

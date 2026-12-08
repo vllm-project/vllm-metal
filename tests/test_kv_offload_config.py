@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import AuxOutputConfig, CacheConfig
+from vllm.config import AuxOutputConfig, CacheConfig, LoadConfig
 
 from vllm_metal.config import reset_config
 from vllm_metal.platform import MetalPlatform
@@ -55,6 +55,7 @@ def _base_config(**cache_overrides) -> SimpleNamespace:
             disable_custom_all_reduce=False,
         ),
         cache_config=cache_config,
+        load_config=LoadConfig(),
         speculative_config=None,
         model_config=SimpleNamespace(
             model="test-model",
@@ -98,7 +99,7 @@ def _offline_platform(monkeypatch: pytest.MonkeyPatch):
     )
     monkeypatch.setattr(
         "vllm_metal.stt.detection.is_stt_model",
-        lambda _model, *, revision: False,
+        lambda _model, *, revision, hub: False,
     )
     # Below the MLX_MAX_MB_PER_BUFFER threshold, so the hook leaves the
     # environment alone on any host.

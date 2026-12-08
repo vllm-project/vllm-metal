@@ -257,7 +257,7 @@ class TestModelLifecycle:
         monkeypatch.setattr(model_lifecycle, "mlx_lm_load_model", weights_loader)
         monkeypatch.setattr(model_lifecycle, "resolve_mlx_lm_model_path", download)
         monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", loader)
-        monkeypatch.setattr(model_lifecycle, "mlx_vlm_model_path", download)
+        monkeypatch.setattr("huggingface_hub.snapshot_download", download)
         lifecycle, runner = _make_lifecycle(
             model_config=_runner_model_config(
                 model="org/model",
@@ -300,11 +300,18 @@ class TestModelLifecycle:
         if backend == "awq":
             loader.assert_called_once_with("resolved/model", revision=revision, **hub)
         else:
-            download.assert_called_once_with(
-                "resolved/model",
-                revision=revision,
-                **({} if backend in {"vlm", "lfm3"} else hub),
-            )
+            if backend in {"vlm", "lfm3"}:
+                download.assert_called_once()
+                options = download.call_args.kwargs
+                assert options["repo_id"] == "resolved/model"
+                assert options["revision"] == revision
+                assert options["cache_dir"] == hub["cache_dir"]
+                assert options["token"] == hub["token"]
+                assert "*.safetensors" in options["allow_patterns"]
+            else:
+                download.assert_called_once_with(
+                    "resolved/model", revision=revision, **hub
+                )
             selected_loader = loader if backend in {"vlm", "lfm3"} else weights_loader
             selected_loader.assert_called_once_with(
                 Path("cached-model"), lazy=backend == "offload"
@@ -722,7 +729,7 @@ class TestModelLifecycle:
 
         monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", _load_vlm)
         monkeypatch.setattr(
-            model_lifecycle, "mlx_vlm_model_path", lambda name, **_: Path(name)
+            "huggingface_hub.snapshot_download", lambda repo_id, **_: str(repo_id)
         )
         monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", "multimodal-native")
         reset_config()
@@ -818,7 +825,9 @@ class TestModelLifecycle:
         )
         speculative_config = SimpleNamespace(
             method="mtp",
+            draft_load_config=None,
             draft_model_config=SimpleNamespace(
+                hf_token="assistant-token",
                 model="assistant",
                 revision=None,
                 hf_config=SimpleNamespace(model_type="gemma4_mtp"),
@@ -835,6 +844,7 @@ class TestModelLifecycle:
         assert len(calls) == 1
         call = calls[0]
         assert call["speculative_config"] is speculative_config
+        assert call["hub"].token == "assistant-token"
         assert call["target_model_args"] == runner.model_args
         assert call_time_dims == [(4096, 128)]
         assert runner.hidden_size == 4096
@@ -855,7 +865,9 @@ class TestModelLifecycle:
         )
         speculative_config = SimpleNamespace(
             method="mtp",
+            draft_load_config=None,
             draft_model_config=SimpleNamespace(
+                hf_token=None,
                 model="assistant",
                 revision=None,
                 hf_config=SimpleNamespace(model_type="gemma4_mtp"),
@@ -1712,7 +1724,7 @@ class TestTextSidecarLifecycle:
         monkeypatch.setattr(
             model_adapter_module,
             "_resolve_cached_snapshot",
-            lambda model_config: _CACHED_SNAPSHOT,
+            lambda model_config, hub: _CACHED_SNAPSHOT,
         )
 
     def test_text_sidecar_loads_mlx_lm_backbone_and_sidecar(
@@ -1825,7 +1837,9 @@ class TestTextSidecarLifecycle:
         # process loads, the snapshot no longer resolves (cache cleared).
         self._force_mode(monkeypatch, "text_sidecar")
         monkeypatch.setattr(
-            model_adapter_module, "_resolve_cached_snapshot", lambda model_config: None
+            model_adapter_module,
+            "_resolve_cached_snapshot",
+            lambda model_config, hub: None,
         )
         runner = make_stub_runner(model_config=_gemma4_runner_config())
 

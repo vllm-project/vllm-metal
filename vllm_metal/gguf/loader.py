@@ -14,7 +14,6 @@ import gguf
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from huggingface_hub import snapshot_download
 from mlx.utils import tree_flatten
 from mlx_lm.models.switch_layers import SwitchLinear
 from mlx_lm.utils import load_config, load_model
@@ -38,6 +37,7 @@ from vllm_metal.gguf.raw_block import RAW_KERNEL_GGUF_TYPES
 from vllm_metal.gguf.source import GGUFLoadSource
 from vllm_metal.gguf.tensor import GGUFTensor
 from vllm_metal.gguf.wrappers import GGUFEmbedding, GGUFLinear, GGUFSwitchLinear
+from vllm_metal.hub import DEFAULT_HUB_CACHE
 from vllm_metal.moe_offload import (
     ExpertStore,
     OffloadedSwitchLinear,
@@ -121,11 +121,8 @@ class GGUFModelLoader:
         self._gguf_path = Path(gguf_path)
         self._config_dir = Path(config_dir)
         if not self._config_dir.exists() and not self._config_dir.is_absolute():
-            self._config_dir = Path(
-                snapshot_download(
-                    str(config_dir),
-                    allow_patterns=list(_CONFIG_ALLOW_PATTERNS),
-                )
+            self._config_dir = DEFAULT_HUB_CACHE.snapshot(
+                config_dir, allow_patterns=list(_CONFIG_ALLOW_PATTERNS)
             )
         self._target_dtype = target_dtype
         self._expert_cache_bytes = expert_cache_bytes

@@ -8,19 +8,16 @@ from typing import Any, cast
 
 import mlx.core as mx
 import torch
-from huggingface_hub import snapshot_download
-from vllm.model_executor.model_loader.weight_utils import download_weights_from_hf
 
+from vllm_metal.hub import HubCache
 from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE, torch_to_mlx
 
 
-def load_encoder_checkpoint(
-    model: Any, model_config: Any, download_dir: str | None
-) -> None:
+def load_encoder_checkpoint(model: Any, model_config: Any, hub: HubCache) -> None:
     """Load and materialize checkpoint weights in an encoder model."""
     target_dtype = TORCH_TO_MLX_DTYPE[model_config.dtype]
     weights = model.sanitize(
-        load_encoder_weights(encoder_model_path(model_config, download_dir))
+        load_encoder_weights(encoder_model_path(model_config, hub))
     )
     weights = {
         name: value.astype(target_dtype)
@@ -32,26 +29,20 @@ def load_encoder_checkpoint(
     mx.eval(model.parameters())
 
 
-def encoder_model_path(model_config: Any, download_dir: str | None) -> Path:
+def encoder_model_path(model_config: Any, hub: HubCache) -> Path:
     model_path = Path(model_config.model)
     if model_path.exists():
         return model_path
-    snapshot = Path(
-        snapshot_download(
-            repo_id=str(model_config.model),
-            revision=model_config.revision,
-            cache_dir=download_dir,
-            allow_patterns=["config.json", "sparse_linear.pt"],
-        )
+    snapshot = hub.snapshot(
+        model_config.model,
+        revision=model_config.revision,
+        allow_patterns=["config.json", "sparse_linear.pt"],
     )
     # Hub snapshot directories are named for their resolved commit.
-    return Path(
-        download_weights_from_hf(
-            str(model_config.model),
-            cache_dir=download_dir,
-            allow_patterns=["*.safetensors", "pytorch_model*.bin"],
-            revision=snapshot.name,
-        )
+    return hub.weights(
+        str(model_config.model),
+        allow_patterns=["*.safetensors", "pytorch_model*.bin"],
+        revision=snapshot.name,
     )
 
 

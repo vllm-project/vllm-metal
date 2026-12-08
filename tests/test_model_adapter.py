@@ -19,6 +19,7 @@ from vllm.config.multimodal import (
 import vllm_metal.envs as envs
 import vllm_metal.v1.model_adapter as model_adapter_module
 from vllm_metal.config import reset_config
+from vllm_metal.hub import HubCache
 from vllm_metal.multimodal.lfm2_vl import Lfm2VlMultimodalAdapter
 from vllm_metal.multimodal.lfm3_audio import Lfm3AudioMultimodalAdapter
 from vllm_metal.multimodal.lfm3_vl import Lfm3VlMultimodalAdapter
@@ -1938,26 +1939,33 @@ class TestMultimodalBackboneMode:
             is True
         )
 
-    def test_repo_id_activates_sidecar_via_cached_snapshot(
-        self, tmp_path: Path, _sidecar_ready, monkeypatch
+    def test_sidecar_uses_the_configured_cache_for_mode_and_weights(
+        self, tmp_path: Path, monkeypatch
     ) -> None:
-        # A Hugging Face repo id is not a local directory, so
-        # `get_model_download_path` returns it unchanged; the mode must still
-        # resolve to text_sidecar when a fully cached snapshot exists.
-        monkeypatch.setattr(
-            model_adapter_module, "_resolve_cached_snapshot", lambda _: tmp_path
+        monkeypatch.setattr(model_adapter_module, "_probe_processor", lambda _: None)
+        config = _gemma4_model_config(tmp_path, model="org/gemma-4-repo")
+        config.revision = "a" * 40
+        cache = tmp_path / "custom"
+        snapshot = cache / "models--org--gemma-4-repo" / "snapshots" / config.revision
+        snapshot.mkdir(parents=True)
+        mx.save_safetensors(
+            str(snapshot / "model.safetensors"), {"vision_tower.weight": mx.zeros((1,))}
         )
-        config = _gemma4_model_config(tmp_path, model="mlx-community/gemma-4-repo")
-
-        mode = DefaultModelAdapter().multimodal_backbone_mode(config)
-
-        assert mode == "text_sidecar"
+        monkeypatch.setattr(
+            "httpx.Client.send",
+            lambda *a, **kw: pytest.fail("cache probe made an HTTP request"),
+        )
+        empty = DefaultModelAdapter(HubCache(str(tmp_path / "empty")))
+        custom = DefaultModelAdapter(HubCache(str(cache)))
+        assert empty.multimodal_backbone_mode(config) == "text_only"
+        assert custom.multimodal_backbone_mode(config) == "text_sidecar"
+        assert custom.sidecar_checkpoint_dir(config) == snapshot
 
     def test_repo_id_without_a_cached_snapshot_falls_back(
         self, tmp_path: Path, monkeypatch, caplog
     ) -> None:
         monkeypatch.setattr(
-            model_adapter_module, "_resolve_cached_snapshot", lambda _: None
+            model_adapter_module, "_resolve_cached_snapshot", lambda _, hub: None
         )
         config = _gemma4_model_config(tmp_path, model="mlx-community/not-cached")
 

@@ -11,6 +11,7 @@ import pytest
 from vllm import SamplingParams
 from vllm.sampling_params import StructuredOutputsParams
 
+from tests.stub_runner import make_stub_runner
 from tests.test_dflash_paged import make_cache
 from tests.test_dspark_paged import make_cache as make_dspark_cache
 from vllm_metal.v1.dflash_proposer import DFlashProposer
@@ -597,6 +598,37 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
     else:
         with pytest.raises(RuntimeError, match="discontinuous"):
             built.propose(ctx)
+
+
+@pytest.mark.parametrize("draft_cache", [None, "/draft-cache"])
+def test_block_draft_download_inherits_cache_unless_overridden(
+    monkeypatch, tmp_path, draft_cache
+):
+    runner = make_stub_runner()
+    config = runner.vllm_config
+    config.parallel_config.tensor_parallel_size = (
+        config.parallel_config.pipeline_parallel_size
+    ) = 1
+    config.cache_config.block_size = 16
+    config.load_config.download_dir = "/target-cache"
+    config.model_config.hf_token = "target-token"
+    config.speculative_config = SimpleNamespace(
+        draft_model_config=SimpleNamespace(
+            model="org/draft", revision="release", hf_token=None
+        ),
+        draft_load_config=SimpleNamespace(download_dir=draft_cache)
+        if draft_cache
+        else None,
+    )
+
+    def download(*, cache_dir, token, revision, repo_id, **kwargs):
+        assert (repo_id, revision) == ("org/draft", "release")
+        assert cache_dir == (draft_cache or "/target-cache")
+        assert token == "target-token"
+        return str(tmp_path)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    assert DFlashProposer._checkpoint_path(runner) == str(tmp_path)
 
 
 @pytest.mark.parametrize("proposer_cls", [DFlashProposer, DSparkProposer])

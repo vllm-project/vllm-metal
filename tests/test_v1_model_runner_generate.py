@@ -157,7 +157,8 @@ def test_draft_model_loads_before_cache_binding(
     spec = SimpleNamespace(
         method="draft_model",
         uses_draft_model=lambda: True,
-        draft_model_config=SimpleNamespace(max_model_len=128),
+        draft_load_config=SimpleNamespace(download_dir="/draft-cache"),
+        draft_model_config=SimpleNamespace(max_model_len=128, hf_token=None),
     )
     runner = make_stub_runner(
         model_config=SimpleNamespace(runner_type="generate", hf_config=None),
@@ -174,6 +175,7 @@ def test_draft_model_loads_before_cache_binding(
 
     assert runner._drafter is proposer
     build.assert_called_once()
+    assert build.call_args.kwargs["hub"].cache_dir == "/draft-cache"
     proposer.bind_paged_cache.assert_not_called()
 
     # install_drafter leaves the draft bind to _initialize_upstream_storage,
@@ -229,6 +231,7 @@ class TestV1MetalModelRunnerGenerate:
             scheduler_config=SimpleNamespace(async_scheduling=False),
             speculative_config=None,
             num_speculative_tokens=0,
+            load_config=SimpleNamespace(download_dir=None),
         )
 
     @pytest.mark.parametrize(

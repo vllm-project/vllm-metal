@@ -78,11 +78,12 @@ tokens) inside one prefill step. The sidecar activates in
 safetensors directory with `vision_tower.*` weights, the HF `Gemma4Processor`
 builds (the checkpoint's `processor_config.json` needs a `video_processor`
 block with transformers 5.14+), and no speculative decoding is configured;
-otherwise the model stays text-only and the reason is logged. A repo id such
-as the example above only resolves when it is already fully cached locally
-(`hf download <repo>` first) — the sidecar never triggers a download itself,
-and an uncached repo id falls back to text-only with a logged reason exactly
-like a nonexistent local path. Not every conversion meets these conditions:
+otherwise the model stays text-only and the reason is logged. For a repo ID,
+the sidecar checks the cache selected by `--download-dir`, or the default
+Hugging Face cache when the flag is omitted.
+To use a separate disk, run `hf download <repo> --cache-dir /path/to/cache`
+first, then serve with `--download-dir /path/to/cache`. A cache miss keeps
+the model in text-only mode. Not every conversion meets these conditions:
 `mlx-community/gemma-4-12B-it-4bit` ships no vision weights, so it serves
 text-only.
 

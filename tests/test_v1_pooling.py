@@ -867,11 +867,12 @@ class TestMetalPoolingCapabilities:
         runner.vllm_config.load_config.download_dir = download_dir
 
         with (
-            patch.object(
-                loading, "snapshot_download", return_value=str(snapshot)
+            patch(
+                "huggingface_hub.snapshot_download", return_value=str(snapshot)
             ) as metadata,
-            patch.object(
-                loading, "download_weights_from_hf", return_value=str(snapshot)
+            patch(
+                "vllm.model_executor.model_loader.weight_utils.download_weights_from_hf",
+                return_value=str(snapshot),
             ) as download,
         ):
             backend = ModelLifecycle(
@@ -882,6 +883,9 @@ class TestMetalPoolingCapabilities:
             repo_id="org/encoder",
             revision="main",
             cache_dir=download_dir,
+            token=None,
+            local_files_only=False,
+            ignore_patterns=None,
             allow_patterns=["config.json", "sparse_linear.pt"],
         )
         download.assert_called_once_with(
