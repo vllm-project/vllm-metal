@@ -28,10 +28,10 @@ from vllm_metal.multimodal.gemma4 import Gemma4MultimodalAdapter, Gemma4VisionSi
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 from vllm_metal.v1 import model_adapter as model_adapter_module
 from vllm_metal.v1 import model_lifecycle
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPAssistantLoader
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 from vllm_metal.v1.model_lifecycle import GenerationLoadRequest, ModelLifecycle
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantLoader
 
 _TEXT_MODEL_ARGS = {
     "vocab_size": 32000,

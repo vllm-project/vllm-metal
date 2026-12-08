@@ -21,8 +21,8 @@ from vllm.v1.kv_cache_interface import (
 
 from tests.test_draft_model_proposer import _context, _request_state
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.v1.draft_model_proposer import DraftDims, DraftModelProposer
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.draft_model_proposer import DraftDims, DraftModelProposer
 
 
 def _draft_kv_cache_config(num_blocks: int) -> KVCacheConfig:

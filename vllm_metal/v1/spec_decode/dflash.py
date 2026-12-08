@@ -39,12 +39,12 @@ import mlx.nn as nn
 from mlx_lm.models.qwen3 import MLP
 
 from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture, _Output
-from vllm_metal.v1.block_draft_paged import (
+from vllm_metal.v1.spec_decode.block_draft_paged import (
     BlockDraftGeometry,
     BlockDraftSpec,
     ConcatLinearMixer,
 )
-from vllm_metal.v1.draft_checkpoint import (
+from vllm_metal.v1.spec_decode.draft_checkpoint import (
     COMMON_DRAFT_OPTIONS,
     default_rope_theta,
     load_draft_weights,

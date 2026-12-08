@@ -14,12 +14,12 @@ from vllm.sampling_params import StructuredOutputsParams
 from tests.test_dflash import _torch_forward
 from tests.test_dflash_paged import make_cache
 from tests.test_dspark_paged import make_cache as make_dspark_cache
-from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
-from vllm_metal.v1.dflash import dflash_spec
-from vllm_metal.v1.dspark import dspark_spec
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
-from vllm_metal.v1.proposer import ProposeContext
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
+from vllm_metal.v1.spec_decode.dflash import dflash_spec
+from vllm_metal.v1.spec_decode.dspark import dspark_spec
+from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
 @pytest.fixture(params=["dflash", "dspark"])
@@ -582,7 +582,8 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
         BlockDraftProposer, "_checkpoint_path", lambda *a, **kw: "unused"
     )
     monkeypatch.setattr(
-        f"vllm_metal.v1.block_draft_proposer.load_{method}", lambda *a, **kw: model
+        f"vllm_metal.v1.spec_decode.block_draft_proposer.load_{method}",
+        lambda *a, **kw: model,
     )
     built = BlockDraftProposer.build(runner)
     built.bind_cache(proposer.cache.storage, group_index=1, max_model_len=64)

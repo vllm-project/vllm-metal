@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 
 if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig

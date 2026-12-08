@@ -24,14 +24,14 @@ from tests.test_inkling2_dspark import (
     bind_to_inkling2_groups,
     propose_after_prefixes,
 )
-from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
-from vllm_metal.v1.dflash2 import (
+from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
+from vllm_metal.v1.spec_decode.dflash2 import (
     DFlash2DraftModel,
     dflash2_spec,
     load_dflash2,
     parse_dflash2_config,
 )
-from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 
 
 def _tiny_speculators_dflash2_raw(*, sample_from_anchor: bool = True) -> dict:

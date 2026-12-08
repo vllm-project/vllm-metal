@@ -91,15 +91,6 @@ from vllm_metal.v1.decode_pipeline import (
     SchedulerStepShape,
 )
 from vllm_metal.v1.diffusion import DiffusionGemmaRuntime, validate_diffusion_model
-from vllm_metal.v1.draft_model_proposer import (
-    DraftDims,
-    DraftModelProposer,
-    resolve_draft_dims,
-)
-from vllm_metal.v1.gemma4_mtp import (
-    Gemma4MTPAssistantRuntime,
-    Gemma4MTPAssistantSource,
-)
 from vllm_metal.v1.lora import EncoderLoRATarget, MetalLoRARuntime
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import (
@@ -120,11 +111,6 @@ from vllm_metal.v1.pooling.validation import validate_pooling_request
 from vllm_metal.v1.prompt_logprobs import (
     PromptLogprobsTracker,
 )
-from vllm_metal.v1.proposer import (
-    Gemma4MTPProposer,
-    MetalProposer,
-    ProposeContext,
-)
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
@@ -137,6 +123,20 @@ from vllm_metal.v1.sampling_batch import (
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
+)
+from vllm_metal.v1.spec_decode.draft_model_proposer import (
+    DraftDims,
+    DraftModelProposer,
+    resolve_draft_dims,
+)
+from vllm_metal.v1.spec_decode.gemma4_mtp import (
+    Gemma4MTPAssistantRuntime,
+    Gemma4MTPAssistantSource,
+)
+from vllm_metal.v1.spec_decode.proposer import (
+    Gemma4MTPProposer,
+    MetalProposer,
+    ProposeContext,
 )
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
@@ -751,7 +751,9 @@ class MetalModelRunner:
 
         spec = self.vllm_config.speculative_config
         if spec is not None and spec.method in ("dflash", "dspark"):
-            from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
+            from vllm_metal.v1.spec_decode.block_draft_proposer import (
+                BlockDraftProposer,
+            )
 
             # Load before memory profiling so draft weights count against the
             # same device budget. Cache views bind after scheduler planning.
@@ -1386,7 +1388,9 @@ class MetalModelRunner:
         if Gemma4MTPAssistantSource.is_gemma4_mtp(spec):
             self._drafter = Gemma4MTPProposer(self)
         elif spec.method in ("dflash", "dspark"):
-            from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
+            from vllm_metal.v1.spec_decode.block_draft_proposer import (
+                BlockDraftProposer,
+            )
 
             if (
                 not isinstance(self._drafter, BlockDraftProposer)
@@ -1400,7 +1404,7 @@ class MetalModelRunner:
             # immediately before this call.
             pass
         elif spec.method == "ngram":
-            from vllm_metal.v1.ngram_proposer import NgramProposer
+            from vllm_metal.v1.spec_decode.ngram_proposer import NgramProposer
 
             # N-gram drafts from token history alone.
             self._drafter = NgramProposer.build(

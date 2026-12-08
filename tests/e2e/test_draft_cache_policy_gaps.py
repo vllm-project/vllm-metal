@@ -83,7 +83,7 @@ def _run_policy_e2e() -> None:
 
     from vllm import LLM, SamplingParams
 
-    from vllm_metal.v1 import draft_model_proposer as dmp
+    from vllm_metal.v1.spec_decode import draft_model_proposer as dmp
 
     plans: list[tuple[int, int]] = []
     _install_plan_logger(dmp, plans)
@@ -181,7 +181,7 @@ def _run_chunked_identity_e2e(chunk: str, result_q: mp.Queue) -> None:
 
     from vllm import LLM, SamplingParams
 
-    from vllm_metal.v1 import draft_model_proposer as dmp
+    from vllm_metal.v1.spec_decode import draft_model_proposer as dmp
 
     plans: list[tuple[int, int]] = []
     _install_plan_logger(dmp, plans)

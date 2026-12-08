@@ -51,9 +51,9 @@ from vllm_metal.config import (
 from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPTargetMetadata
 from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
 from vllm_metal.v1.model_adapter import ModelAdapter
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPTargetMetadata
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -733,7 +733,7 @@ class ModelCachePolicy:
         *,
         block_size: int,
     ) -> None:
-        from vllm_metal.v1.draft_model_proposer import DraftModelProposer
+        from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 
         drafter = self._runner._drafter
         if isinstance(drafter, DraftModelProposer):
