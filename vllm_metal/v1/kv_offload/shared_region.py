@@ -69,7 +69,7 @@ class MetalSharedOffloadRegion(SharedOffloadRegion):
         self._row_stride = kv_bytes_per_chunk
         self.total_size_bytes = num_chunks * kv_bytes_per_chunk
         # Anonymous memory has no backing-file segments.
-        self._segments = []
+        self._segments: list[tuple[str, int, int]] = []
 
         self.rank = rank
         if rank is not None:
