@@ -522,6 +522,4 @@ def dspark_spec(model: DSparkModel, *, draft_topk: int | None = None) -> BlockDr
         layers=Qwen3BlockLayers(backbone),
         head=VanillaMarkovProposalHead(model, draft_topk=draft_topk),
         capture_factory=lambda target: DFlashTargetCapture(target, cfg),
-        draft_model=model,
-        backbone_model=backbone,
     )

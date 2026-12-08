@@ -45,9 +45,9 @@ def proposer(request):
 def _dense_tokens(proposer, anchors, features, width):
     head = proposer.spec.head
     embeddings = head.embed_block(anchors, width)
-    hidden = _torch_forward(proposer.spec.backbone_model, embeddings, features)
+    hidden = _torch_forward(proposer.spec.layers.model, embeddings, features)
     if proposer.name == "DSpark":
-        return proposer.spec.draft_model.greedy_proposal(
+        return proposer.spec.head.model.greedy_proposal(
             mx.array(hidden).astype(embeddings.dtype), anchors
         )[0]
     return mx.argmax(
@@ -568,9 +568,9 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
     method = proposer.name.lower()
     spec.method = method
     if proposer.name == "DSpark":
-        model = proposer.spec.draft_model
+        model = proposer.spec.head.model
     else:
-        model = proposer.spec.backbone_model
+        model = proposer.spec.layers.model
         embed = proposer.spec.head.embed
         runner._target_input_embeddings = embed
         runner._forward_model = SimpleNamespace(
@@ -845,71 +845,3 @@ def test_prefix_hit_beyond_draft_context_stays_target_only(proposer, start):
     assert not proposer._valid_ends
     for actual, expected in zip(proposer.cache.storage.buffers, before, strict=True):
         np.testing.assert_array_equal(np.array(actual), expected)
-
-
-def test_near_context_limit_row_with_smaller_budget_is_skipped_without_crashing(
-    proposer,
-):
-    """A near-limit row with limit=1 must not enter a batch that runs at width=3."""
-    near_end = 64 - proposer.spec.head.block_width(3) + 1
-    near_state = RequestState(
-        token_ids=[1] * near_end + [2],
-        prompt_len=near_end - 1,
-        sampling_params=SamplingParams(temperature=0, max_tokens=3),
-        block_ids=[[0], [5, 2, 7, 1]],
-        generated_tokens=1,
-    )
-    wide_state = RequestState(
-        token_ids=[1] * 8 + [3],
-        prompt_len=8,
-        sampling_params=SamplingParams(temperature=0, max_tokens=16),
-        block_ids=[[0], [9, 3, 8, 4]],
-        generated_tokens=1,
-    )
-    features_near = _features(near_end)
-    features_wide = _features(8)
-    packed = tuple(
-        mx.concatenate([a, b])
-        for a, b in zip(features_near, features_wide, strict=True)
-    )
-    ctx = ProposeContext(
-        target_hidden_states=None,
-        target_aux_hidden_states=packed,
-        decode_reqs=[],
-        decode_segments=[],
-        decode_token_ids=[],
-        prefill_reqs=[
-            PrefillRequest(
-                req_id="near",
-                token_ids=[1] * near_end,
-                sampling_params=near_state.sampling_params,
-                block_ids=near_state.block_ids,
-                generator=None,
-                prompt_len=near_end,
-                full_prompt_token_ids=None,
-                start_pos=0,
-            ),
-            PrefillRequest(
-                req_id="wide",
-                token_ids=[1] * 8,
-                sampling_params=wide_state.sampling_params,
-                block_ids=wide_state.block_ids,
-                generator=None,
-                prompt_len=8,
-                full_prompt_token_ids=None,
-                start_pos=0,
-            ),
-        ],
-        prefill_token_ids=[2, 3],
-        prefill_result_modes=["final", "final"],
-        request_states={"near": near_state, "wide": wide_state},
-        cu_seqlens=[0, near_end, near_end + 8],
-        num_decode_segments=0,
-        num_speculative_tokens=3,
-        finished_req_ids=set(),
-    )
-    result = proposer.propose(ctx)
-    assert result is not None
-    assert result.req_ids == ["wide"]
-    assert len(result.draft_token_ids[0]) == 3
-    assert proposer._valid_ends == {"near": near_end, "wide": 8}

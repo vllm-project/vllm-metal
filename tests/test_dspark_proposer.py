@@ -154,9 +154,7 @@ def test_candidate_limit_resolves_explicit_option_before_checkpoint(
     proposer = BlockDraftProposer.build(runner)
     assert proposer.spec.head.draft_topk == expected
     assert proposer.max_model_len == 32
-    assert (
-        isinstance(proposer.spec.draft_model.lm_head, nn.QuantizedLinear) == quantized
-    )
+    assert isinstance(proposer.spec.head.model.lm_head, nn.QuantizedLinear) == quantized
 
 
 @pytest.mark.parametrize("source", ["explicit", "checkpoint"])
