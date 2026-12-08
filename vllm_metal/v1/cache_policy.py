@@ -747,7 +747,7 @@ class ModelCachePolicy:
             )
             drafter.bind_cache(
                 storage,
-                group_index=groups[0] if len(groups) == 1 else groups,
+                group_index=groups,
                 max_model_len=self._runner.model_config.max_model_len,
             )
         self._runner.install_drafter()
