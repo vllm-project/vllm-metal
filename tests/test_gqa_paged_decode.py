@@ -17,7 +17,6 @@ import pytest
 from tests.gqa_test_utils import (
     GQA_PARTITION_SIZE,
     _assert_close,
-    _assert_fallback,
     _dispatch_family,
     _grouped_paged_reference,
     _interleaved_table,
@@ -30,10 +29,32 @@ from vllm_metal.metal import get_ops
 # matrices from that table, while routing tests keep independent boundary and
 # rejection expectations. A missing table must fail rather than skip coverage.
 GQA_CONFIG = get_ops()._gqa_decode_config_for_test()
-GQA_GEOMETRIES = tuple(tuple(row) for row in GQA_CONFIG["geometries"])
+GQA_GEOMETRIES = (
+    (32, 8, 128, 16),
+    (24, 8, 128, 16),
+    (24, 4, 256, 16),
+    (24, 4, 256, 32),
+    (16, 2, 128, 16),
+    (16, 2, 256, 16),
+    (16, 2, 256, 32),
+    (8, 4, 256, 16),
+    (8, 2, 256, 16),
+    (16, 8, 256, 16),
+    (32, 16, 128, 16),
+)
+UNIVERSAL_GQA_GEOMETRIES = (
+    (16, 4, 64, 8),
+    (16, 4, 80, 16),
+    (16, 4, 96, 16),
+    (16, 4, 112, 16),
+    (16, 4, 192, 16),
+    (8, 2, 512, 16),
+    (16, 16, 128, 16),
+    (64, 1, 128, 16),
+)
 GQA_SIMD_GROUPS_PER_CORE = GQA_CONFIG["simd_groups_per_core"]
-assert GQA_GEOMETRIES
-assert len(GQA_GEOMETRIES) == len(set(GQA_GEOMETRIES))
+assert tuple(GQA_CONFIG["head_sizes"]) == (64, 80, 96, 112, 128, 192, 256, 512)
+assert tuple(GQA_CONFIG["block_sizes"]) == (8, 16, 32)
 
 NUM_QUERY_HEADS = 32
 NUM_KV_HEADS = 8
@@ -123,12 +144,9 @@ def test_dispatch_diagnostics_require_opt_in(force_gqa) -> None:
         if force_gqa:
             assert ops.last_paged_dispatch() == "gqa_decode"
             assert ops.last_gqa_partition_size() == GQA_PARTITION_SIZE
-        elif ops.detected_gpu_core_count() > 0:
+        else:
             assert ops.last_paged_dispatch() == "gqa_decode"
             assert ops.last_gqa_partition_size() == 128
-        else:
-            _assert_fallback()
-            assert ops.last_gqa_partition_size() == 0
         _assert_close(unrecorded, reference, mx.bfloat16)
         np.testing.assert_array_equal(
             np.array(unrecorded.astype(mx.float32)),
@@ -198,23 +216,15 @@ def test_gqa_runtime_partition_sizes_match_reference(
         sliding_window=sliding_window,
         partition_size=partition_size,
     )
-    ref = ops.paged_attention_primitive(
-        q,
-        k,
-        v,
-        8,
-        128**-0.5,
-        0.0,
-        tables,
-        seq_lens,
-        mx.arange(3, dtype=mx.int32),
-        16,
-        max_len,
-        sliding_window,
-        num_decode_requests=2,
-        num_decode_tokens=2,
-        max_decode_context_len=max_len,
-        gqa_disabled=True,
+    ref = _grouped_paged_reference(
+        query=q,
+        key_cache=k,
+        value_cache=v,
+        query_lens=[1, 1],
+        kv_lens=lengths,
+        block_tables=np.array(tables),
+        scale=128**-0.5,
+        sliding_window=None if sliding_window < 0 else sliding_window,
     )
     mx.eval(out, ref)
     assert ops.last_gqa_partition_size() == partition_size
@@ -280,17 +290,50 @@ def test_windowed_gqa_matches_full_softmax_reference(
     _assert_close(out, ref, dtype)
 
 
-@pytest.mark.parametrize("window", [0, -2])
-def test_private_gqa_entry_rejects_invalid_window(window):
+def test_private_gqa_entry_rejects_invalid_window():
     with pytest.raises(ValueError, match="sliding_window"):
         _run_primitive(
             [65],
             mx.float16,
             interleaved=False,
             seed=0,
-            sliding_window=window,
+            sliding_window=-2,
             force_gqa=True,
         )
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("q,kv,head,block", UNIVERSAL_GQA_GEOMETRIES)
+def test_universal_gqa_geometries_softcap_and_zero_window(
+    dtype, q, kv, head, block
+) -> None:
+    out, ref = _run_primitive(
+        [195],
+        dtype,
+        interleaved=True,
+        seed=901,
+        num_query_heads=q,
+        num_kv_heads=kv,
+        head_size=head,
+        block_size=block,
+        softcap=2.0,
+    )
+    assert _dispatch_family() == "gqa_decode"
+    _assert_close(out, ref, dtype)
+
+    zero_out, _ = _run_primitive(
+        [65],
+        dtype,
+        interleaved=False,
+        seed=902,
+        num_query_heads=q,
+        num_kv_heads=kv,
+        head_size=head,
+        block_size=block,
+        sliding_window=0,
+    )
+    assert _dispatch_family() == "gqa_decode"
+    assert np.all(np.array(zero_out.astype(mx.float32)) == 0.0)
 
 
 @pytest.mark.parametrize("cache", ["key", "value"])

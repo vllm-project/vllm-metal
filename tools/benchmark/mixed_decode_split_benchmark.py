@@ -252,17 +252,15 @@ class Arms:
         kwargs.update(self._nax(self.work_all, self.work_prefill))
         return self._call(x, max(self.shape.kv_lens), **kwargs)
 
-    def _decode_only(self, x: Inputs, gqa_disabled: bool) -> mx.array:
+    def _decode_only(self, x: Inputs, gqa_disabled: bool = False) -> mx.array:
+        del gqa_disabled
         d = self.shape.num_decode
         kwargs: dict = {
             "num_decode_requests": d,
             "num_decode_tokens": d,
             "max_decode_context_len": max(self.decode_lens),
         }
-        if gqa_disabled:
-            kwargs["gqa_disabled"] = True
-        elif d > 1:
-            # sdpa_forward plans only multi-request pure decode batches.
+        if d > 1:
             kwargs["gqa_length_plan"] = self.ops.gqa_decode_length_plan(
                 self.decode_lens
             )

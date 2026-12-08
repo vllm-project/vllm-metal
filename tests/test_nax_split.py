@@ -359,7 +359,6 @@ def test_native_prefill_hint_only_applies_after_decode_separation(
             inputs["block_size"],
             decode_kv,
             [decode_kv],
-            gqa_disabled=True,
         )
         mx.eval(decode)
     actual = _mixed_call(inputs, nax_prefill_split_hint=1)

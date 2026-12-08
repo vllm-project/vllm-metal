@@ -100,8 +100,11 @@ torch.mps.synchronize()
     "head_size,block_size,window,softcap",
     [
         (64, 8, None, None),
+        (80, 16, None, None),
         (96, 16, 33, 2.0),
+        (112, 16, None, 2.0),
         (128, 32, None, 0.0),
+        (192, 16, 33, None),
         (256, 16, 33, None),
         (512, 8, None, 2.0),
     ],
