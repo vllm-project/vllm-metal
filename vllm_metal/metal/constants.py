@@ -23,6 +23,12 @@ TQ_KERNEL_HEAD_SIZES = (64, 128, 256, 512)
 # Membership test only, so a frozenset (no picker order is needed).
 MLA_KERNEL_BLOCK_SIZES = frozenset({16, 32})
 
+# Simdgroups in one threadgroup of the GQA-family kernels. Each kernel declares
+# 32 * GQA_MAX_SIMDGROUPS threads as its bound, and larger query-head groups
+# run in more threadgroups. M1/M2 cap register-heavy pipelines below 1024
+# threads, and a launch past a pipeline's cap writes nothing.
+GQA_MAX_SIMDGROUPS = 8
+
 # Query rows per threadgroup in the decode kernel's spec-verify window mode.
 # 2 is the measured register/occupancy sweet spot on Apple GPUs: 2 rows run at
 # 0.5-0.75x a one-row threadgroup per row, 4+ rows collapse to ~2x.  Injected

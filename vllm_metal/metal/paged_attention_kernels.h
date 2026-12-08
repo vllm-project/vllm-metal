@@ -11,6 +11,22 @@
 // eligibility and pipeline-cache keys remain in each framework's launcher.
 namespace vllm_metal::kernels {
 
+#ifndef VLLM_METAL_GQA_MAX_SIMDGROUPS
+#define VLLM_METAL_GQA_MAX_SIMDGROUPS 8
+#endif
+// Every GQA-family kernel declares 32 * kGqaMaxSimdgroups threads as its
+// threadgroup bound; see GQA_MAX_SIMDGROUPS in constants.py.
+inline constexpr int kGqaMaxSimdgroups = VLLM_METAL_GQA_MAX_SIMDGROUPS;
+
+// Query heads per threadgroup for a group of `group` heads: the largest
+// divisor of the group within the bound, so its threadgroups split it evenly.
+inline constexpr int gqa_group_part(int group) {
+  for (int heads = std::min(group, kGqaMaxSimdgroups); heads > 1; --heads) {
+    if (group % heads == 0) return heads;
+  }
+  return 1;
+}
+
 // Tiled kernel: Flash-Attention-style with simdgroup 8×8 MMA.
 // One TileConfig per supported HEAD_SIZE. NUM_THREADS = NUM_SG * 32.
 struct TileConfig {
