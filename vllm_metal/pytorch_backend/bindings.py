@@ -77,23 +77,24 @@ def _install_speculative_ops():
 
 
 def install_omni():
-    from vllm.v1.worker.gpu.sample import penalties
-
-    from vllm_metal.pytorch_backend import omni_logits
     from vllm_metal.pytorch_backend.models.qwen3_code_predictor import (
         install as install_predictor,
     )
 
     install_predictor()
-    penalties.bincount = omni_logits.bincount
-    penalties.apply_penalties = omni_logits.apply_penalties
 
 
 def install():
     from vllm.model_executor.layers.mamba.short_conv import ShortConv
     from vllm.v1.attention.ops import vit_attn_wrappers
     from vllm.v1.worker.gpu import buffer_utils, model_runner
-    from vllm.v1.worker.gpu.sample import logit_bias, prompt_logprob, sampler, states
+    from vllm.v1.worker.gpu.sample import (
+        logit_bias,
+        penalties,
+        prompt_logprob,
+        sampler,
+        states,
+    )
 
     from vllm_metal.pytorch_backend import runtime, sampling
     from vllm_metal.pytorch_backend.models.qwen3_5 import install as install_qwen3_5
@@ -132,6 +133,8 @@ def install():
     sampler.apply_top_k_top_p = sampling.apply_top_k_top_p
     states.apply_top_k_top_p = sampling.apply_top_k_top_p
     logit_bias.apply_logit_bias = sampling.apply_logit_bias
+    penalties.bincount = sampling.bincount
+    penalties.apply_penalties = sampling.apply_penalties
     sampler.compute_topk_scores = runtime.compute_topk_scores
     prompt_logprob.compute_topk_scores = runtime.compute_topk_scores
     # Unlike upstream's Triton kernels, this scorer materializes fp32 logprobs:

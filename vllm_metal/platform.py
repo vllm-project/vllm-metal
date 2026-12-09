@@ -115,7 +115,6 @@ class MetalPlatform(Platform):
     _serves_diffusion: ClassVar[bool] = False
     # Its served canvas_length, recorded by _check_diffusion_config.
     _diffusion_canvas_length: ClassVar[int | None] = None
-    _serves_omni: ClassVar[bool] = False
     _mps_speculative: ClassVar[bool] = False
 
     # --- Ray distributed executor support (Phase 1) ---
@@ -381,12 +380,6 @@ class MetalPlatform(Platform):
                 name
                 for name, enabled in (
                     ("temperature", params.temperature != 0 and cls._mps_speculative),
-                    ("presence_penalty", params.presence_penalty != 0),
-                    ("frequency_penalty", params.frequency_penalty != 0),
-                    (
-                        "repetition_penalty",
-                        params.repetition_penalty != 1 and not cls._serves_omni,
-                    ),
                     ("bad_words", bool(params.bad_words)),
                 )
                 if enabled
@@ -688,9 +681,11 @@ class MetalPlatform(Platform):
         if backend == "mps" and model_config is not None:
             from vllm_metal.pytorch_backend.worker import configure_mps
 
-            cls._serves_omni = getattr(model_config, "model_stage", None) is not None
             cls._mps_speculative = vllm_config.speculative_config is not None
-            configure_mps(vllm_config, omni=cls._serves_omni)
+            configure_mps(
+                vllm_config,
+                omni=getattr(model_config, "model_stage", None) is not None,
+            )
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = (
                 "vllm_metal.pytorch_backend.worker.MPSWorker"

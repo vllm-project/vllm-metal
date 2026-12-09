@@ -17,9 +17,9 @@ Release wheels include both native launchers and the shared Metal shaders;
 no compiler is needed. Source checkouts use the [development setup](CONTRIBUTING.md#development-setup).
 Use unquantized FP16/BF16 checkpoints.
 Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,
-`allowed_token_ids`, `logit_bias`, and `min_tokens` are supported. Output-token
-and prompt logprobs are supported; explicit token-ID scoring is not yet
-supported.
+`allowed_token_ids`, `logit_bias`, `min_tokens`, `repetition_penalty`,
+`frequency_penalty`, and `presence_penalty` are supported. Output-token and
+prompt logprobs are supported; explicit token-ID scoring is not yet supported.
 
 For speech and image generation and duplex conversations, see [Omni](omni.md).
 
