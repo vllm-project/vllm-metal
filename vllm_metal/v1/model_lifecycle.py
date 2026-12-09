@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gc
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -10,7 +11,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
+import mlx.nn as nn
 import torch
+from mlx.utils import tree_flatten
 from mlx_lm.utils import load_model as mlx_lm_load_model
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
 from vllm.logger import init_logger
@@ -192,6 +195,203 @@ class ModelLifecycle:
         self._model_adapter = model_adapter
         # Set by ``_load_mlx_lm_text_model``; ``None`` for GGUF/AWQ/VLM loads.
         self._resolved_model_path: Path | None = None
+        # checkpoint key -> (owning module/container, attribute/index).
+        # Recorded after the bare mlx_lm model is loaded and pipeline-split,
+        # before the decode wrappers replace modules. The original module
+        # objects stay valid inside the wrappers' ``_inner``/``inner``.
+        self._weight_owners: dict[str, tuple[Any, Any]] = {}
+        # checkpoint key -> (id, shape, dtype) of the array served now.
+        self._weight_specs: dict[str, tuple[int, tuple[int, ...], Any]] = {}
+
+    @property
+    def resolved_model_path(self) -> Path | None:
+        return self._resolved_model_path
+
+    @property
+    def has_weight_owners(self) -> bool:
+        return bool(self._weight_owners)
+
+    def record_weight_owners(self) -> None:
+        """Record where every checkpoint parameter lives in the bare model.
+
+        Runs before ``install_decode_dispatch`` so the attention wrappers'
+        hidden ``_inner`` modules and the compiled-MLP ``inner`` modules are
+        still ordinary, addressable children of the model tree.
+        """
+        owners: dict[str, tuple[Any, Any]] = {}
+        if self._resolved_model_path is not None and not self._runner._is_pooling:
+            self._collect_weight_owners(self._runner._forward_model, "", owners)
+        self._weight_owners = owners
+        self._weight_specs = {
+            key: (id(array), array.shape, array.dtype)
+            for key, array in self._current_weights().items()
+        }
+        if owners:
+            logger.info("Recorded %d weight owners for sleep level 2.", len(owners))
+
+    def _collect_weight_owners(
+        self,
+        node: Any,
+        prefix: str,
+        owners: dict[str, tuple[Any, Any]],
+    ) -> None:
+        if isinstance(node, nn.Module):
+            for name, value in node.items():
+                key = f"{prefix}.{name}" if prefix else name
+                self._collect_weight_leaf(value, key, node, name, owners)
+        elif isinstance(node, Mapping):
+            for name, value in node.items():
+                key = f"{prefix}.{name}"
+                self._collect_weight_leaf(value, key, node, name, owners)
+        elif isinstance(node, (list, tuple)):
+            for name, value in enumerate(node):
+                key = f"{prefix}.{name}"
+                self._collect_weight_leaf(value, key, node, name, owners)
+
+    def _collect_weight_leaf(
+        self,
+        value: Any,
+        key: str,
+        owner: Any,
+        attr: Any,
+        owners: dict[str, tuple[Any, Any]],
+    ) -> None:
+        if isinstance(value, mx.array):
+            # MLX treats leading-underscore arrays as private state, not
+            # parameters; they are not in the checkpoint and are rebuilt from
+            # config (e.g. MiniCPM3's rope._freqs). Keep them resident.
+            if str(attr).startswith("_"):
+                return
+            owners[key] = (owner, attr)
+        elif isinstance(value, nn.Module) or isinstance(value, (Mapping, list, tuple)):
+            self._collect_weight_owners(value, key, owners)
+
+    @staticmethod
+    def _set_weight(owner: Any, attr: Any, value: Any) -> None:
+        if isinstance(owner, nn.Module):
+            setattr(owner, attr, value)
+        elif isinstance(owner, Mapping):
+            owner[attr] = value
+        elif isinstance(owner, list):
+            owner[int(attr)] = value
+        else:
+            raise TypeError(f"Cannot set weight on {type(owner).__name__}")
+
+    @staticmethod
+    def _iter_modules(module: Any):
+        """Yield registered children and hidden ``_inner`` wrappers."""
+        if not isinstance(module, nn.Module):
+            return
+        yield module
+        for _, value in module.items():
+            if isinstance(value, nn.Module):
+                yield from ModelLifecycle._iter_modules(value)
+            elif isinstance(value, Mapping):
+                for child in value.values():
+                    yield from ModelLifecycle._iter_modules(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    yield from ModelLifecycle._iter_modules(child)
+        inner = getattr(module, "_inner", None)
+        if isinstance(inner, nn.Module):
+            yield from ModelLifecycle._iter_modules(inner)
+
+    @staticmethod
+    def _get_weight(owner: Any, attr: Any) -> Any:
+        # A released module parameter is a plain ``None`` attribute: MLX drops
+        # non-array values from the module's parameter dict.
+        if isinstance(owner, nn.Module):
+            return getattr(owner, attr, None)
+        if isinstance(owner, Mapping):
+            return owner.get(attr)
+        return owner[int(attr)]
+
+    def _current_weights(self) -> dict[str, Any]:
+        return {
+            key: self._get_weight(owner, attr)
+            for key, (owner, attr) in self._weight_owners.items()
+        }
+
+    def weights_match_checkpoint(self) -> bool:
+        """False if a parameter was replaced after load.
+
+        A replaced parameter means an install step derived new weights from
+        the loaded ones, which a checkpoint reload would silently undo.
+        Released (``None``) parameters still match.
+        """
+        return all(
+            value is None or id(value) == self._weight_specs[key][0]
+            for key, value in self._current_weights().items()
+        )
+
+    def release_weights(self) -> None:
+        """Drop every parameter array; module objects and shapes stay."""
+        if not self._weight_owners:
+            raise NotImplementedError(
+                "Sleep level 2 is not supported for this model: no weight "
+                "ownership map was recorded."
+            )
+        model = self._runner._forward_model
+        CompiledMLPBlocks.drop_traces(model)
+        for owner, attr in self._weight_owners.values():
+            self._set_weight(owner, attr, None)
+        # Cached derived arrays hold references to the released parameters.
+        for module in self._iter_modules(model):
+            for name in list(vars(module)):
+                if name.startswith("_vllm_metal_"):
+                    object.__delattr__(module, name)
+
+    def reload_weights(
+        self,
+        weights_iterator: Any = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reload the checkpoint into the existing module tree."""
+        if weights_iterator is not None:
+            raise NotImplementedError(
+                "Metal sleep level 2 reloads the checkpoint path only; "
+                "weight iterators are not supported yet."
+            )
+        if weights_path is not None or not is_checkpoint_format:
+            raise NotImplementedError(
+                "Metal sleep level 2 reloads the recorded checkpoint path only."
+            )
+        path = self._resolved_model_path
+        if path is None or not self._weight_owners:
+            raise NotImplementedError(
+                "Sleep level 2 is not supported for this model: no checkpoint "
+                "path or weight ownership map was recorded."
+            )
+        with _mlx_lm_compatible_model_path(path) as compatible_path:
+            fresh, _ = mlx_lm_load_model(compatible_path, lazy=False)
+        fresh_weights = dict(tree_flatten(fresh.parameters()))
+        missing = sorted(set(self._weight_owners) - set(fresh_weights))
+        if missing:
+            preview = ", ".join(missing[:5])
+            raise RuntimeError(
+                f"Reload checkpoint is missing {len(missing)} recorded "
+                f"parameters (e.g. {preview})."
+            )
+        for key, (_, shape, dtype) in self._weight_specs.items():
+            array = fresh_weights[key]
+            if array.shape != shape or array.dtype != dtype:
+                raise RuntimeError(
+                    f"Reloaded parameter {key!r} is {array.shape} {array.dtype}, "
+                    f"expected {shape} {dtype}; the checkpoint changed on disk."
+                )
+        for key, (owner, attr) in self._weight_owners.items():
+            array = fresh_weights[key]
+            self._set_weight(owner, attr, array)
+            _, shape, dtype = self._weight_specs[key]
+            self._weight_specs[key] = (id(array), shape, dtype)
+        del fresh
+        gc.collect()
+        mx.eval(self._runner._forward_model.parameters())
+        mx.clear_cache()
+        # Metal releases the buffers when a later command completes.
+        mx.eval(mx.array([1.0]))
+        CompiledMLPBlocks.rebuild_traces(self._runner._forward_model)
 
     def load(self) -> None:
         """Load the configured model and install runner runtime state."""
