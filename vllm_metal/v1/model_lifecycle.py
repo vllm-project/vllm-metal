@@ -420,17 +420,24 @@ class ModelLifecycle:
         )
         if expert_cache_bytes and (use_mlx_vlm or awq_loader is not None):
             raise NotImplementedError(
-                "MoE expert offloading supports mlx-lm text and GGUF checkpoints "
-                "only, not AWQ or multimodal models."
+                "MoE expert offloading supports mlx-lm text models and their GGUF "
+                "files only, not AWQ models or models that load through MLX-VLM."
             )
 
+        inkling_text = (
+            not is_vlm
+            and getattr(model_config.hf_config, "model_type", None) == "inkling2_loop"
+        )
         if is_gguf:
             load_label = "GGUF model"
             model = self._load_gguf_text_model(
                 gguf_source,
                 target_dtype,
                 expert_cache_bytes,
+                use_mlx_vlm=use_mlx_vlm,
             )
+            if inkling_text:
+                model = model.language_model
 
         elif use_mlx_vlm:
             load_label = "MLX-VLM model"
@@ -448,11 +455,6 @@ class ModelLifecycle:
                     "*.txt",
                     "*.jinja",
                 ],
-            )
-            inkling_text = (
-                not is_vlm
-                and getattr(model_config.hf_config, "model_type", None)
-                == "inkling2_loop"
             )
             model = mlx_vlm_load_model(model_path, lazy=lazy_weights or inkling_text)
             if inkling_text:
@@ -515,6 +517,8 @@ class ModelLifecycle:
         source: GGUFLoadSource,
         target_dtype: Any,
         expert_cache_bytes: int,
+        *,
+        use_mlx_vlm: bool,
     ) -> Any:
         """Load a GGUF checkpoint through the optional GGUF owner."""
         from vllm_metal.gguf.loader import GGUFModelLoader
@@ -524,6 +528,7 @@ class ModelLifecycle:
             config_dir=source.config_dir,
             target_dtype=target_dtype,
             expert_cache_bytes=expert_cache_bytes,
+            use_mlx_vlm=use_mlx_vlm,
         )
         model = loader.load()
         if loader.expert_store is not None:

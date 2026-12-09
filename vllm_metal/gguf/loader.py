@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Local GGUF loader for mlx-lm models."""
+"""Local GGUF loader for mlx-lm and mlx-vlm models."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +17,8 @@ import numpy as np
 from mlx.utils import tree_flatten
 from mlx_lm.models.switch_layers import SwitchLinear
 from mlx_lm.utils import load_config, load_model
+from mlx_vlm.models.switch_layers import SwitchLinear as VLMSwitchLinear
+from mlx_vlm.utils import load_model as mlx_vlm_load_model
 
 from vllm_metal.compat import ensure_mlx_lm_gemma3_config_only_sanitize
 from vllm_metal.gguf.adapter import (
@@ -27,6 +29,7 @@ from vllm_metal.gguf.adapter import (
 )
 from vllm_metal.gguf.decode import (
     GGUFQuantTensor,
+    decode_dequantized_tensor,
     decode_plain_tensor,
     decode_quant_tensor,
 )
@@ -50,6 +53,7 @@ __all__ = ["GGUFLoadError", "GGUFModelLoader"]
 _WEIGHT_SUFFIX = ".weight"
 _BIAS_SUFFIX = ".bias"
 _BIAS_PARAM = "bias"
+_WEIGHT_PARAM = "weight"
 _NUM_LAYERS_KEYS = ("num_hidden_layers", "n_layers", "num_layers", "n_layer")
 _QUANTIZATION_KEYS = ("quantization", "quantization_config")
 _PLAIN_GGUF_TYPES = frozenset(
@@ -67,6 +71,7 @@ _SUPPORTED_QTYPES_NOTE = (
     f"(and plain {_PLAIN_QTYPE_NAMES}) are supported."
 )
 _CONFIG_ALLOW_PATTERNS = ("config.json", "generation_config.json")
+_SWITCH_LINEAR_TYPES = (SwitchLinear, VLMSwitchLinear)
 
 
 GGUFWrapper = GGUFLinear | GGUFEmbedding | GGUFSwitchLinear
@@ -74,7 +79,7 @@ GGUFWrapper = GGUFLinear | GGUFEmbedding | GGUFSwitchLinear
 
 @dataclass(frozen=True)
 class _FileTensor:
-    """One part of a merged GGUF tensor, laid out like the reader's tensors."""
+    """A tensor the loader derives from the file's, laid out like the reader's."""
 
     name: str
     tensor_type: gguf.GGMLQuantizationType
@@ -100,14 +105,15 @@ class _InstalledWrapper:
 
 
 class GGUFModelLoader:
-    """Load a GGUF checkpoint into its mlx-lm model.
+    """Load a GGUF checkpoint into its MLX model.
 
     Args:
         gguf_path: Path to a local ``.gguf`` file.
-        config_dir: Companion HF config source that defines the mlx-lm skeleton.
+        config_dir: Companion HF config source that defines the model skeleton.
         target_dtype: Compute dtype for dequantized embedding rows / activations.
         expert_cache_bytes: When nonzero, MoE experts stay on disk and are
             read through ``expert_store``, an LRU of this many bytes.
+        use_mlx_vlm: Build the skeleton with mlx-vlm instead of mlx-lm.
     """
 
     def __init__(
@@ -117,6 +123,7 @@ class GGUFModelLoader:
         config_dir: str | Path,
         target_dtype: mx.Dtype,
         expert_cache_bytes: int = 0,
+        use_mlx_vlm: bool = False,
     ) -> None:
         self._gguf_path = Path(gguf_path)
         self._config_dir = Path(config_dir)
@@ -126,6 +133,7 @@ class GGUFModelLoader:
             )
         self._target_dtype = target_dtype
         self._expert_cache_bytes = expert_cache_bytes
+        self._use_mlx_vlm = use_mlx_vlm
         self.expert_store: ExpertStore | None = None
 
     def load(self) -> nn.Module:
@@ -150,16 +158,23 @@ class GGUFModelLoader:
         if self._has_loadable_output(reader):
             config = self._untied_config(config)
 
-        # Build the mlx-lm skeleton lazily; the GGUF replaces every parameter of
-        # its text model, so the skeleton's own weights are never materialized.
+        # Build the skeleton lazily; the GGUF replaces every parameter of its text
+        # model, so the skeleton's own weights are never materialized.
+        use_mlx_vlm = self._use_mlx_vlm
         model = self._build_skeleton(
             GGUFModelAdapter.skeleton_config(
                 config, arch=arch, embedding_rows=self._embedding_rows(reader)
-            )
+            ),
+            use_mlx_vlm=use_mlx_vlm,
         )
         text_model = GGUFModelAdapter.text_model(model)
-        tied = bool(getattr(text_model.args, "tie_word_embeddings", False))
+        # mlx-lm resolves the text config on ``args``, mlx-vlm on ``config``.
+        text_args = text_model.config if use_mlx_vlm else text_model.args
+        tied = bool(getattr(text_args, "tie_word_embeddings", False))
         self._preflight_deferred_output(reader, tied=tied)
+        # The per-parameter dtype policy, read where mlx_lm.convert and
+        # mlx_vlm.convert read it (qwen3_5 keeps A_log float32).
+        cast_predicate = getattr(model, "cast_predicate", lambda _: True)
 
         # Derive the GGUF->MLX name translation from the live model structure.
         adapter = GGUFModelAdapter.from_model(
@@ -175,17 +190,21 @@ class GGUFModelLoader:
         if self._expert_cache_bytes:
             self.expert_store = offload_experts(
                 text_model,
-                self._expert_stacks(reader, text_model, adapter),
+                self._expert_stacks(reader, text_model, adapter, cast_predicate),
                 self._expert_cache_bytes,
             )
 
         try:
-            # Replace each tensor llama.cpp merged with its parts, as in an
-            # unmerged file.
-            tensors = self._unmerge_tensors(reader, adapter)
+            # Replace each tensor llama.cpp merged with its parts, and each
+            # parameter it split per layer with their stack, as the model has them.
+            tensors = self._stack_tensors(
+                self._unmerge_tensors(reader, adapter), adapter
+            )
 
             # Split tensors into wrapper installs, plain weights, and side biases.
-            partition = self._partition(tensors, text_model, tied, adapter)
+            partition = self._partition(
+                tensors, text_model, tied, adapter, cast_predicate
+            )
             installed = self._install_quant_modules(
                 text_model, partition.quant, partition.biases
             )
@@ -252,17 +271,20 @@ class GGUFModelLoader:
                 )
 
     @staticmethod
-    def _build_skeleton(config: dict[str, Any]) -> nn.Module:
-        """Build the mlx-lm skeleton from the companion config alone."""
+    def _build_skeleton(config: dict[str, Any], *, use_mlx_vlm: bool) -> nn.Module:
+        """Build the mlx-lm or mlx-vlm skeleton from the companion config alone."""
         skeleton_config = {
             key: value for key, value in config.items() if key not in _QUANTIZATION_KEYS
         }
-        ensure_mlx_lm_gemma3_config_only_sanitize()
         with TemporaryDirectory(prefix="vllm-metal-gguf-") as config_only_dir:
-            (Path(config_only_dir) / "config.json").write_text(
-                json.dumps(skeleton_config)
-            )
-            model, _ = load_model(Path(config_only_dir), lazy=True, strict=False)
+            config_path = Path(config_only_dir)
+            (config_path / "config.json").write_text(json.dumps(skeleton_config))
+            if use_mlx_vlm:
+                # mlx-vlm's loader wants a weight file; an empty one adds none.
+                mx.save_safetensors(str(config_path / "model.safetensors"), {})
+                return mlx_vlm_load_model(config_path, lazy=True, strict=False)
+            ensure_mlx_lm_gemma3_config_only_sanitize()
+            model, _ = load_model(config_path, lazy=True, strict=False)
         return model
 
     @staticmethod
@@ -312,16 +334,19 @@ class GGUFModelLoader:
         return array
 
     def _expert_stacks(
-        self, reader: Any, model: nn.Module, adapter: GGUFModelAdapter
+        self,
+        reader: Any,
+        model: nn.Module,
+        adapter: GGUFModelAdapter,
+        cast_predicate: Callable[[str], bool],
     ) -> dict[str, GGUFExpertStack]:
         """The file's expert stacks, keyed like ``find_expert_projections``.
 
         Reads only tensor metadata; ``offload_experts`` reports any projection
-        the file lacks.
+        the file lacks. Plain experts follow ``cast_predicate``, as resident
+        weights do.
         """
         projections = find_expert_projections(model)
-        # Plain experts follow mlx-lm's dtype policy, as resident weights do.
-        cast_predicate = getattr(model, "cast_predicate", lambda _: True)
         stacks: dict[str, GGUFExpertStack] = {}
         for tensor in reader.tensors:
             name = tensor.name
@@ -333,7 +358,7 @@ class GGUFModelLoader:
             if projection is None:
                 continue
             if (
-                param_name != "weight"
+                param_name != _WEIGHT_PARAM
                 or adapter.row_permute_index(name) is not None
                 or adapter.column_permute_index(name) is not None
                 or adapter.plain_transform(name) is not None
@@ -366,8 +391,9 @@ class GGUFModelLoader:
     def _unmerge_tensors(cls, reader: Any, adapter: GGUFModelAdapter) -> Iterator[Any]:
         """Yield the file's tensors with each merged tensor replaced by its parts.
 
-        llama.cpp stacks the parts' rows and no GGML block crosses a row, so each
-        part is a row slice of the memory map, exact in any qtype.
+        llama.cpp stacks the parts' rows (per expert in an expert stack) and no
+        GGML block crosses a row, so each part is a row slice of the memory map,
+        exact in any qtype.
         """
         names = {tensor.name for tensor in reader.tensors}
         for tensor in reader.tensors:
@@ -377,9 +403,9 @@ class GGUFModelLoader:
                 continue
             cls._validate_merged_tensor(tensor, merged_parts, names)
             for name, rows in merged_parts.row_slices():
-                data = tensor.data[rows]
+                data = tensor.data[..., rows, :]
                 shape = tensor.shape.copy()
-                shape[-1] = data.shape[0]
+                shape[1] = data.shape[-2]
                 yield _FileTensor(name, tensor.tensor_type, shape, data)
 
     @classmethod
@@ -403,24 +429,46 @@ class GGUFModelLoader:
                 f"{merged_parts.shape}, the rows of {stacked}."
             )
 
+    @staticmethod
+    def _stack_tensors(
+        tensors: Iterable[Any], adapter: GGUFModelAdapter
+    ) -> Iterator[Any]:
+        """Yield ``tensors`` with the per-layer parts of a split parameter stacked.
+
+        Each part goes to the row the adapter gives it; the stack's shape is
+        checked against the live parameter like any other tensor's.
+        """
+        stacks: dict[str, dict[int, Any]] = {}
+        for tensor in tensors:
+            part = adapter.split_part(tensor.name)
+            if part is None:
+                yield tensor
+                continue
+            name, row = part
+            stacks.setdefault(name, {})[row] = tensor
+        for name, parts_by_row in stacks.items():
+            parts = [parts_by_row[row] for row in sorted(parts_by_row)]
+            data = np.stack([part.data for part in parts])
+            shape = np.array([*parts[0].shape, len(parts)], parts[0].shape.dtype)
+            yield _FileTensor(name, parts[0].tensor_type, shape, data)
+
     def _partition(
         self,
         tensors: Iterable[Any],
         model: nn.Module,
         tied: bool,
         adapter: GGUFModelAdapter,
+        cast_predicate: Callable[[str], bool],
     ) -> _PartitionedTensors:
         """Route each GGUF tensor to quant-install / plain-load / bias-side-map.
 
         Tensors are read from the reader's memory map, so the file only needs
-        read access.
+        read access. Plain weights the ``cast_predicate`` allows take the
+        compute dtype.
         """
         quant: dict[str, GGUFTensor] = {}
         plain: dict[str, mx.array] = {}
         biases: dict[str, mx.array] = {}
-        # mlx-lm's per-parameter dtype policy (qwen3_5 keeps A_log float32), as
-        # mlx_lm.convert applies it.
-        cast_predicate = getattr(model, "cast_predicate", lambda _: True)
         for tensor in tensors:
             name = tensor.name
             translated = adapter.translate(name)
@@ -451,8 +499,10 @@ class GGUFModelLoader:
                 bias = self._to_target_dtype(self._plain_tensor(tensor))
                 self._validate_plain_shape(model, translated, bias, name)
                 biases[module_path] = bias[permute] if permute is not None else bias
-            elif tensor.tensor_type in _QUANT_GGUF_TYPES:
-                is_moe = isinstance(current, SwitchLinear)
+            elif (
+                tensor.tensor_type in _QUANT_GGUF_TYPES and param_name == _WEIGHT_PARAM
+            ):
+                is_moe = isinstance(current, _SWITCH_LINEAR_TYPES)
                 qt = self._quant_tensor(tensor, is_moe=is_moe)
                 self._validate_quant_shape(
                     module_path, current, qt, name, is_moe=is_moe
@@ -461,7 +511,7 @@ class GGUFModelLoader:
                 quant[module_path] = (
                     GGUFColumnPermutedTensor(qt, columns) if columns is not None else qt
                 )
-            else:  # plain F32/F16/BF16, transformed in its file dtype
+            else:  # plain, or dequantized since only a module's weight takes a wrapper
                 transform = adapter.plain_transform(name)
                 weight = self._plain_tensor(tensor)
                 self._validate_plain_shape(model, translated, weight, name, transform)
@@ -495,10 +545,12 @@ class GGUFModelLoader:
 
     @staticmethod
     def _plain_tensor(tensor: Any) -> mx.array:
-        """Read a plain F32/F16/BF16 tensor in its file dtype."""
-        return decode_plain_tensor(
-            tensor.data, GGUFModelLoader._logical_shape(tensor), tensor.tensor_type
-        )
+        """Read a tensor as an array: F32/F16/BF16 in its file dtype, a quantized
+        one dequantized to float32."""
+        shape = GGUFModelLoader._logical_shape(tensor)
+        if tensor.tensor_type in _QUANT_GGUF_TYPES:
+            return decode_dequantized_tensor(tensor.data, shape, tensor.tensor_type)
+        return decode_plain_tensor(tensor.data, shape, tensor.tensor_type)
 
     @staticmethod
     def _logical_shape(tensor: Any) -> tuple[int, ...]:
@@ -529,7 +581,7 @@ class GGUFModelLoader:
                         "has no matching .bias tensor."
                     )
                 wrapper = GGUFLinear(qt, bias=bias)
-            elif isinstance(current, SwitchLinear):
+            elif isinstance(current, _SWITCH_LINEAR_TYPES):
                 wrapper = GGUFSwitchLinear(qt, current.num_experts)
             else:
                 raise GGUFLoadError(

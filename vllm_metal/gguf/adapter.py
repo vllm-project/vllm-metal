@@ -4,14 +4,15 @@
 ``GGUFModelAdapter`` owns everything the loader must not inline: the arch
 allowlist, the out-of-scope tensor markers, the global-tensor name overrides, the
 skip set, architecture normalization and enum resolution, the per-tensor
-translation from a GGUF name to a live MLX-LM module-parameter path, and the
-per-arch weight-layout policy (which tensors llama.cpp stores merged or in another
-row, column or value layout, and how to undo it).
+translation from a GGUF name to a live MLX module-parameter path, and the
+per-arch weight-layout policy (which tensors llama.cpp stores merged, split per
+layer, or in another row, column or value layout, and how to undo it).
 
 The name map combines two sources (see ``codex/GGUF_PR3_DESIGN.md`` §6): a small
 static override for the global tensors whose MLX target may be absent from a tied
 skeleton (``output`` -> ``lm_head``), and a live-derived map built by inverting
-``gguf.get_tensor_name_map`` over the freshly built model's own parameter names.
+``gguf.get_tensor_name_map`` over the freshly built model's own parameter names,
+or the arch's own table where that map cannot name them.
 """
 
 from __future__ import annotations
@@ -91,9 +92,33 @@ class _SqueezedLeadingUnitAxis:
         return source.reshape(1, -1)
 
 
+class _Transposed:
+    """The file stores the matrix transposed."""
+
+    def source_shapes(
+        self, model_shape: tuple[int, ...]
+    ) -> tuple[tuple[int, ...], ...]:
+        return (model_shape[::-1],)
+
+    def apply(self, source: mx.array) -> mx.array:
+        return source.T
+
+
+class _ReversedTaps:
+    """The file stores a ``(taps, C)`` kernel as ``(C, taps)``, last tap first."""
+
+    def source_shapes(
+        self, model_shape: tuple[int, ...]
+    ) -> tuple[tuple[int, ...], ...]:
+        return (model_shape[::-1],)
+
+    def apply(self, source: mx.array) -> mx.array:
+        return source.T[::-1]
+
+
 @dataclass(frozen=True)
 class GGUFArchSpec:
-    """How llama.cpp stores one supported GGUF arch relative to mlx-lm."""
+    """How llama.cpp stores one supported GGUF arch relative to its MLX model."""
 
     # Config model_types (besides the arch name) that llama.cpp converts here.
     config_model_types: frozenset[str] = frozenset()
@@ -117,6 +142,11 @@ class GGUFArchSpec:
     trimmed_vocab: bool = False
     # Config flag marking an MoE variant that shares this arch and model_type.
     moe_config_flag: str | None = None
+    # Live parameter -> GGUF tensor, used instead of the gguf name map; layer
+    # entries drop the ``model.layers.N.`` and ``blk.N.`` prefixes.
+    param_to_gguf: Mapping[str, str] = field(default_factory=dict)
+    # Key of ``param_to_gguf`` -> its layout change (two keys can share a GGUF name).
+    param_transforms: Mapping[str, GGUFPlainTransform] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -126,11 +156,14 @@ class GGUFMergedParts:
     # Each part's GGUF name and row count, in row order.
     parts: tuple[tuple[str, int], ...]
     in_features: int
+    # Set for MoE expert stacks, whose rows merge per expert.
+    num_experts: int | None = None
 
     @property
-    def shape(self) -> tuple[int, int]:
-        """The merged tensor's logical ``(rows, in)``."""
-        return (sum(rows for _, rows in self.parts), self.in_features)
+    def shape(self) -> tuple[int, ...]:
+        """The merged tensor's logical ``([experts,] rows, in)``."""
+        rows = (sum(rows for _, rows in self.parts), self.in_features)
+        return rows if self.num_experts is None else (self.num_experts, *rows)
 
     def row_slices(self) -> Iterator[tuple[str, slice]]:
         """Each part's GGUF name and its rows in the merged tensor."""
@@ -141,10 +174,61 @@ class GGUFMergedParts:
 
 
 class GGUFModelAdapter:
-    """Own GGUF name/scope policy: translate tensor names to live MLX-LM
+    """Own GGUF name/scope policy: translate tensor names to live MLX
     parameter paths, and the per-arch weight-layout policy (which tensors need
-    llama.cpp's merge, row, column or value layout undone, and the parts, index
-    or transform)."""
+    llama.cpp's merge, per-layer split, row, column or value layout undone, and the
+    parts, index or transform)."""
+
+    # mlx-vlm's Inkling 2 parameter -> llama.cpp's INKLING2_LOOP tensor
+    # (gguf-py/gguf/constants.py); no gguf release has the arch, and llama.cpp
+    # maps the checkpoint's names, which mlx-vlm renames.
+    _INKLING2_LOOP_PARAM_TO_GGUF: Mapping[str, str] = {
+        "model.embed_norm.weight": "token_embd_norm.weight",
+        "model.final_input.query": "output_res_query.weight",
+        "model.message_queries": "loop_msg_query.weight",
+        "input_layernorm.weight": "attn_norm.weight",
+        "q_input_layernorm.weight": "attn_q_inp_norm.weight",
+        "k_input_layernorm.weight": "attn_k_inp_norm.weight",
+        "v_input_layernorm.weight": "attn_v_inp_norm.weight",
+        "post_attention_layernorm.weight": "ffn_norm.weight",
+        "attention_input.query": "attn_res_query.weight",
+        "mlp_input.query": "ffn_res_query.weight",
+        "self_attn.q_proj.weight": "attn_q.weight",
+        "self_attn.k_proj.weight": "attn_k.weight",
+        "self_attn.v_proj.weight": "attn_v.weight",
+        "self_attn.o_proj.weight": "attn_output.weight",
+        "self_attn.gate_proj.weight": "attn_gate.weight",
+        "self_attn.r_proj.weight": "attn_rel.weight",
+        "self_attn.sink_proj.weight": "attn_sink_proj.weight",
+        "self_attn.q_scale": "attn_q_clip.weight",
+        "self_attn.rel_scale": "attn_rel_clip.weight",
+        "self_attn.rel_proj": "attn_rel_bias.weight",
+        "self_attn.k_sconv.conv.weight": "attn_k_conv.weight",
+        "self_attn.k_sconv.static_weight": "attn_k_conv.weight",
+        "self_attn.k_sconv.weight_proj.weight": "attn_k_conv_proj.weight",
+        "self_attn.v_sconv.conv.weight": "attn_v_conv.weight",
+        "self_attn.v_sconv.static_weight": "attn_v_conv.weight",
+        "self_attn.v_sconv.weight_proj.weight": "attn_v_conv_proj.weight",
+        "attn_sconv.conv.weight": "attn_post_conv.weight",
+        "mlp_sconv.conv.weight": "ffn_post_conv.weight",
+        "mlp.gate_weight": "ffn_gate_inp.weight",
+        "mlp.e_score_correction_bias": "exp_probs_b.bias",
+        "mlp.switch_mlp.gate_proj.weight": "ffn_gate_exps.weight",
+        "mlp.switch_mlp.up_proj.weight": "ffn_up_exps.weight",
+        "mlp.switch_mlp.down_proj.weight": "ffn_down_exps.weight",
+        "controllers.attn.down_weight": "loop_q_ctrl_down.weight",
+        "controllers.attn.gain_weight": "loop_q_ctrl_gain.weight",
+        "controllers.attn.forget_weight": "loop_q_ctrl_forget.weight",
+        "controllers.k.down_weight": "loop_k_ctrl_down.weight",
+        "controllers.k.gain_weight": "loop_k_ctrl_gain.weight",
+        "controllers.k.forget_weight": "loop_k_ctrl_forget.weight",
+        "controllers.v.down_weight": "loop_v_ctrl_down.weight",
+        "controllers.v.gain_weight": "loop_v_ctrl_gain.weight",
+        "controllers.v.forget_weight": "loop_v_ctrl_forget.weight",
+        "controllers.mlp.down_weight": "loop_ffn_ctrl_down.weight",
+        "controllers.mlp.gain_weight": "loop_ffn_ctrl_gain.weight",
+        "controllers.mlp.forget_weight": "loop_ffn_ctrl_forget.weight",
+    }
 
     # Archs this loader is verified against, each with every rule it needs. The
     # scope guard is an allowlist (default-deny), so an untested arch is never
@@ -210,6 +294,28 @@ class GGUFModelAdapter:
             admitted_substrings=frozenset({"_exps", "ffn_gate_inp"}),
             param_aliases={"switch_mlp": "experts"},
         ),
+        # llama.cpp's Inkling2Model.modify_tensors (conversion/inkling2.py) writes
+        # each expert's w13 as gate rows then up rows and a global layer's static
+        # kernel as flip(0).T.
+        "inkling2_loop": GGUFArchSpec(
+            admitted_substrings=frozenset({"_exps", "gate_up_exps", "ffn_gate_inp"}),
+            merged_tensors={
+                "ffn_gate_up_exps.weight": (
+                    "ffn_gate_exps.weight",
+                    "ffn_up_exps.weight",
+                )
+            },
+            param_to_gguf=_INKLING2_LOOP_PARAM_TO_GGUF,
+            param_transforms={
+                "self_attn.rel_proj": _Transposed(),
+                "self_attn.k_sconv.conv.weight": _SqueezedUnitAxis(),
+                "self_attn.k_sconv.static_weight": _ReversedTaps(),
+                "self_attn.v_sconv.conv.weight": _SqueezedUnitAxis(),
+                "self_attn.v_sconv.static_weight": _ReversedTaps(),
+                "attn_sconv.conv.weight": _SqueezedUnitAxis(),
+                "mlp_sconv.conv.weight": _SqueezedUnitAxis(),
+            },
+        ),
     }
 
     SUPPORTED_ARCHS = frozenset(_ARCH_SPECS)
@@ -242,7 +348,7 @@ class GGUFModelAdapter:
         "output.weight": "lm_head.weight",
     }
 
-    # GGUF tensors with no MLX-LM counterpart (precomputed buffers MLX recreates).
+    # GGUF tensors with no MLX counterpart (precomputed buffers MLX recreates).
     _KNOWN_SKIP = frozenset({"rope_freqs.weight"})
 
     def __init__(
@@ -253,15 +359,17 @@ class GGUFModelAdapter:
         column_index: dict[str, mx.array] | None = None,
         plain_transforms: dict[str, GGUFPlainTransform] | None = None,
         merged_parts: dict[str, GGUFMergedParts] | None = None,
+        split_parts: dict[str, tuple[str, int]] | None = None,
     ) -> None:
         self._translation_map = translation_map
         self._permute_index = permute_index or {}
         self._column_index = column_index or {}
         self._plain_transforms = plain_transforms or {}
         self._merged_parts = merged_parts or {}
+        self._split_parts = split_parts or {}
 
     def translate(self, gguf_name: str) -> str | None:
-        """Return the live MLX-LM parameter path for a GGUF tensor name."""
+        """Return the live MLX parameter path for a GGUF tensor name."""
         if gguf_name not in self._translation_map:
             raise GGUFLoadError(f"Unmapped GGUF tensor {gguf_name!r}.")
         return self._translation_map[gguf_name]
@@ -285,6 +393,11 @@ class GGUFModelAdapter:
     def merged_parts(self, gguf_name: str) -> GGUFMergedParts | None:
         """The parts llama.cpp stacked into a merged tensor, or ``None``."""
         return self._merged_parts.get(gguf_name)
+
+    def split_part(self, gguf_name: str) -> tuple[str, int] | None:
+        """The tensor llama.cpp split this per-layer part from, and its row, or
+        ``None``."""
+        return self._split_parts.get(gguf_name)
 
     @classmethod
     def resolve_arch(cls, *, gguf_arch: str, config_model_type: str) -> str:
@@ -395,26 +508,39 @@ class GGUFModelAdapter:
         num_hidden_layers: int,
         nextn_predict_layers: int,
     ) -> GGUFModelAdapter:
-        """Build the reverse map by inverting ``get_tensor_name_map`` over ``model``.
+        """Build the reverse map from ``model``'s live parameter names.
 
         Enumerates the live model's parameter names so every translated path is a
         real attribute path on the freshly built skeleton (including any family
-        prefix), then maps each to its GGUF name via the ``gguf`` package. The
-        ``nextn_predict_layers`` MTP blocks after the decoder are skipped.
+        prefix), then maps each to its GGUF name via the ``gguf`` package, or via
+        the arch's ``param_to_gguf`` table. The ``nextn_predict_layers`` MTP blocks
+        after the decoder are skipped.
         """
         spec = cls._ARCH_SPECS[arch]
         arch_enum = cls._resolve_arch_enum(gguf, arch)
-        if arch_enum is None:  # pragma: no cover - allowlisted archs always resolve
-            raise GGUFLoadError(f"Unknown GGUF architecture {arch!r}.")
-        name_map = gguf.get_tensor_name_map(arch_enum, num_hidden_layers)
         reverse: dict[str, str] = {}
+        table_transforms: dict[str, GGUFPlainTransform] = {}
         params = cast("list[tuple[str, Any]]", tree_flatten(model.parameters()))
-        for mlx_name, _ in params:
-            gguf_name = name_map.get_name(
-                cls._converted_name(mlx_name, spec), try_suffixes=(".weight", ".bias")
-            )
-            if gguf_name is not None:
-                reverse.setdefault(gguf_name, mlx_name)
+        if spec.param_to_gguf:
+            for mlx_name, _ in params:
+                key, prefix = cls._table_key(mlx_name)
+                if key not in spec.param_to_gguf:
+                    continue
+                gguf_name = prefix + spec.param_to_gguf[key]
+                reverse[gguf_name] = mlx_name
+                if key in spec.param_transforms:
+                    table_transforms[gguf_name] = spec.param_transforms[key]
+        else:
+            if arch_enum is None:  # pragma: no cover - archs without a table resolve
+                raise GGUFLoadError(f"Unknown GGUF architecture {arch!r}.")
+            name_map = gguf.get_tensor_name_map(arch_enum, num_hidden_layers)
+            for mlx_name, _ in params:
+                gguf_name = name_map.get_name(
+                    cls._converted_name(mlx_name, spec),
+                    try_suffixes=(".weight", ".bias"),
+                )
+                if gguf_name is not None:
+                    reverse.setdefault(gguf_name, mlx_name)
         if not reverse:
             raise GGUFLoadError(
                 f"Empty GGUF->MLX name map for arch {arch!r} "
@@ -441,6 +567,16 @@ class GGUFModelAdapter:
                 for kind in kv_tensors:
                     name = gguf.TENSOR_NAMES[kind].format(bid=bid)
                     translation_map.setdefault(f"{name}.weight", None)
+        split_parts: dict[str, tuple[str, int]] = {}
+        if arch == "inkling2_loop":
+            # llama.cpp's Inkling2LoopModel.modify_tensors splits the cross-pass
+            # queries into one tensor per loop core layer, in the parameter's row order.
+            loop_config = model.config.loop_config
+            for bid in range(loop_config.core_start, loop_config.core_end):
+                split_parts[f"blk.{bid}.loop_msg_query.weight"] = (
+                    "loop_msg_query.weight",
+                    bid - loop_config.core_start,
+                )
         v_head_rows, v_head_columns = (
             cls._build_v_head_index(model) if spec.tiled_v_heads else ({}, {})
         )
@@ -460,11 +596,21 @@ class GGUFModelAdapter:
                     for i in range(num_hidden_layers)
                     for tensor, transform in spec.layer_transforms.items()
                 },
+                **table_transforms,
             },
             merged_parts=cls._build_merged_parts(
                 spec, reverse, dict(params), num_hidden_layers
             ),
+            split_parts=split_parts,
         )
+
+    @staticmethod
+    def _table_key(mlx_name: str) -> tuple[str, str]:
+        """``mlx_name``'s key in a ``param_to_gguf`` table, and its GGUF prefix."""
+        if not mlx_name.startswith("model.layers."):
+            return mlx_name, ""
+        layer, _, leaf = mlx_name.removeprefix("model.layers.").partition(".")
+        return leaf, f"blk.{layer}."
 
     @staticmethod
     def _build_merged_parts(
@@ -476,7 +622,8 @@ class GGUFModelAdapter:
         """Map each merged tensor's parts onto the live MLX weights.
 
         A layer gets an entry only where every part is live, as llama.cpp merges
-        only the layers that own them (the Gated DeltaNet ones).
+        only the layers that own them (qwen35's Gated DeltaNet ones). Expert stacks
+        ``(experts, rows, in)`` merge their rows per expert.
         """
         merged_parts: dict[str, GGUFMergedParts] = {}
         for i in range(num_hidden_layers):
@@ -487,10 +634,11 @@ class GGUFModelAdapter:
                 shapes = [live[reverse[name]].shape for name in names]
                 merged_parts[f"blk.{i}.{merged}"] = GGUFMergedParts(
                     parts=tuple(
-                        (name, shape[0])
+                        (name, shape[-2])
                         for name, shape in zip(names, shapes, strict=True)
                     ),
-                    in_features=shapes[0][1],
+                    in_features=shapes[0][-1],
+                    num_experts=shapes[0][0] if len(shapes[0]) == 3 else None,
                 )
         return merged_parts
 
