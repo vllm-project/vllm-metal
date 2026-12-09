@@ -95,9 +95,16 @@ class MPSWorker(MetalWorker):
 
     def init_device(self):
         import vllm_metal.pytorch_backend.rotary  # noqa: F401
+        from vllm_metal.platform import MetalPlatform
 
         if not torch.backends.mps.is_available():
             raise RuntimeError("The experimental backend requires PyTorch MPS")
+        # Ensure spawned worker subprocesses keep MPS hooks active even when
+        # routed to MPS automatically without VLLM_METAL_BACKEND in the env.
+        os.environ.setdefault("VLLM_USE_HW_AGNOSTIC", "1")
+        MetalPlatform._backend = "mps"
+        MetalPlatform.register_triton_kernel_overrides()
+        MetalPlatform.import_ir_kernels()
         configure_mps(self.vllm_config, omni=self.is_omni)
         # PyTorch proactively reclaims cached heaps past its low watermark, 1.4x
         # the recommended working set by default. Metal runs out before that on

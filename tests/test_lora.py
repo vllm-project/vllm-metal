@@ -1294,7 +1294,6 @@ def _runtime_setup_kwargs(**overrides: object) -> dict:
     kwargs: dict = {
         "model": object(),
         "lora_config": _lora_config_stub(max_loras=1, max_lora_rank=8),
-        "is_stt": False,
         "speculative_decode_enabled": False,
         "max_num_seqs": 1,
         "max_num_batched_tokens": 8,
@@ -1308,12 +1307,6 @@ def test_runtime_rejects_lora_with_speculative_decode() -> None:
     rt = runtime_mod.MetalLoRARuntime()
     with pytest.raises(NotImplementedError, match="speculative decode"):
         rt.setup(**_runtime_setup_kwargs(speculative_decode_enabled=True))
-    assert rt.enabled is False
-
-
-def test_runtime_stt_disables_lora_without_raising() -> None:
-    rt = runtime_mod.MetalLoRARuntime()
-    rt.setup(**_runtime_setup_kwargs(is_stt=True))
     assert rt.enabled is False
 
 

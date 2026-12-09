@@ -149,7 +149,6 @@ logger = init_logger(__name__)
 
 
 SchedulerMemoryReportingMode: TypeAlias = Literal[
-    "stt_nominal",
     "paged_attention_layout_budget",
     "pooling_no_kv",
 ]
@@ -639,11 +638,7 @@ class MetalModelRunner:
         self._cache_policy.validate_paged_attention_support()
 
     def scheduler_memory_reporting_mode(self) -> SchedulerMemoryReportingMode:
-        """Return which scheduler memory-reporting mode worker should use.
-
-        Worker delegates this decision to the runner so STT-specific policy is
-        not open-coded in `worker.py`.
-        """
+        """Return which scheduler memory-reporting mode worker should use."""
         return self._cache_policy.scheduler_memory_reporting_mode()
 
     def supported_worker_tasks(self) -> tuple[SupportedTask, ...]:
@@ -710,7 +705,6 @@ class MetalModelRunner:
         self._lora.setup(
             model=self._forward_model,
             lora_config=lora_config,
-            is_stt=False,
             speculative_decode_enabled=self.vllm_config.speculative_config is not None,
             max_num_seqs=self.scheduler_config.max_num_seqs,
             max_num_batched_tokens=self.scheduler_config.max_num_batched_tokens,

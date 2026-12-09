@@ -32,8 +32,6 @@ from vllm.config import ProfilerConfig
 from vllm.logger import init_logger
 from vllm.profiler.wrapper import WorkerProfiler
 
-from vllm_metal import envs
-
 logger = init_logger(__name__)
 
 
@@ -103,10 +101,14 @@ class MetalProfilerWrapper(WorkerProfiler):
 
     @override
     def _start(self) -> None:
+        from vllm_metal.platform import MetalPlatform
+
         # Metal refuses to capture to an existing bundle, including one left
         # by an earlier start/stop cycle or a previous worker instance.
         trace_path = f"{self._trace_prefix}{uuid4().hex}.gputrace"
-        capture = _mps_capture if envs.VLLM_METAL_BACKEND == "mps" else _mlx_capture
+        capture = (
+            _mps_capture if MetalPlatform._active_backend() == "mps" else _mlx_capture
+        )
         # Adapt the native capture context to vLLM's separate start/stop RPCs.
         self._capture.enter_context(capture(trace_path))
         logger.info(
