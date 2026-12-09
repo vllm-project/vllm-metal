@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Text-serving metadata for Inkling Mini on vLLM versions before 0.35."""
+"""Text-serving metadata without importing Inkling's NVIDIA-only model."""
 
 from vllm.model_executor.models.llama import LlamaForCausalLM
 

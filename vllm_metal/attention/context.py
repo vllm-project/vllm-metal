@@ -68,7 +68,7 @@ class PagedAttentionContext:
     # (length = num_requests + 1).
     cu_seqlens: list[int] | None = None
     # State slot mappings — exactly one of the two is set for hybrid
-    # models (both None for non-hybrid).  In mamba_cache_mode "none" the
+    # models (both None for non-hybrid).  Without prefix caching the
     # state manager sets ``state_slot_mapping`` (request batch position →
     # private stable slot, shared by every state layer); under align-mode
     # prefix caching it sets ``state_group_slot_mappings`` instead (one list

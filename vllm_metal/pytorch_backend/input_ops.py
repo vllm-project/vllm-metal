@@ -9,8 +9,46 @@ implementations; prefer shared device-neutral fallbacks when they are available.
 """
 
 import torch
+from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
 from vllm_metal.pytorch_backend.runtime import cpu_mirror
+
+
+class MPSMambaContext(MambaSpecDecodeGPUContext):
+    """Retain tensor references for state indices instead of Triton pointers."""
+
+    def initialize_from_forward_context(
+        self,
+        kv_cache_config,
+        forward_context,
+        copy_funcs,
+        block_tables,
+        aligned_index_block_tables=None,
+    ):
+        super().initialize_from_forward_context(
+            kv_cache_config,
+            forward_context,
+            copy_funcs,
+            block_tables,
+            aligned_index_block_tables,
+        )
+        self._aligned_tables = (
+            block_tables
+            if aligned_index_block_tables is None
+            else aligned_index_block_tables
+        )
+
+    def compute_aligned_state_indices(self, seq_lens, num_reqs):
+        assert self.aligned_state_indices is not None
+        first = ((seq_lens[:num_reqs] - 1) // self.block_size).clamp_min(0).long()
+        columns = first[:, None] + torch.arange(
+            self.aligned_state_indices.shape[2], device=seq_lens.device
+        )
+        for i, table in enumerate(self._aligned_tables):
+            self.aligned_state_indices[i, :num_reqs].copy_(
+                table[:num_reqs].gather(1, columns)
+            )
+        return self.aligned_state_indices[:, :num_reqs]
 
 
 def token_rows(cu, size):
@@ -228,16 +266,17 @@ def make_block_pointer_tensor(self, tensors):
 
 def preprocess_state(self, input_batch, block_tables, kv_cache_config, computed):
     """Copy scheduler-owned state on align boundaries; no speculative offsets."""
-    if not self._align_mode or not input_batch.num_reqs:
+    if not self.prefix_caching or not input_batch.num_reqs:
         return
-    group_ids, spec = self._get_mamba_group_info(kv_cache_config)
+    ctx = self._mamba_ctx
+    assert ctx is not None
     slots = input_batch.idx_mapping.long()
     previous = self._mamba_state_idx_gpu[slots].long()
     end = computed[slots] + input_batch.query_start_loc.diff()
-    current = ((end + spec.block_size - 1) // spec.block_size - 1).long()
+    current = ((end + ctx.block_size - 1) // ctx.block_size - 1).long()
     moved = (previous >= 0) & (previous != current)
     layers = self.vllm_config.compilation_config.static_forward_context
-    for group_id in group_ids:
+    for group_id in ctx.mamba_group_ids:
         table = block_tables[group_id]
         source = table.gather(1, previous.clamp_min(0)[:, None]).flatten().long()
         destination = table.gather(1, current[:, None]).flatten().long()
@@ -256,10 +295,13 @@ def postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens=None):
     pass
 
 
-def prepare_rope_positions(self, mapping, cu, prefill, computed):
-    offsets, rows = token_rows(cu, self.positions.shape[1] - 1)
+def prepare_rope_positions(self, mapping, cu, prefill, input_positions):
+    self.positions[:, :-1].zero_()
+    if not mapping.numel() or not input_positions.numel():
+        return
+    offsets, rows = token_rows(cu, input_positions.numel())
     slots = mapping[rows].long()
-    original = computed[slots].long() + offsets - cu[rows]
+    original = input_positions.long()
     channels = (
         slots[None, :] * self.num_dims
         + torch.arange(self.num_dims, device=mapping.device)[:, None]
@@ -268,8 +310,13 @@ def prepare_rope_positions(self, mapping, cu, prefill, computed):
         channels, original.clamp(0, self.max_model_len - 1)[None, :]
     ]
     positions = torch.where(
-        (computed[slots] < prefill[slots])[None, :],
+        (
+            input_positions[cu[rows].long().clamp_max(input_positions.numel() - 1)]
+            < prefill[slots]
+        )[None, :],
         cached,
         (original + self.prefill_delta.gpu[slots])[None, :],
     )
-    self.positions[:, :-1].copy_(torch.where(offsets[None, :] < cu[-1], positions, 0))
+    self.positions[:, : input_positions.numel()].copy_(
+        torch.where(offsets[None, :] < cu[-1], positions, 0)
+    )

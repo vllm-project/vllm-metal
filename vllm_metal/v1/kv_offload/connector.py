@@ -18,8 +18,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.logger import init_logger
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
     MambaSpec,
     MLAAttentionSpec,
@@ -35,40 +39,53 @@ logger = init_logger(__name__)
 
 def validate_metal_support(kv_cache_config: KVCacheConfig) -> None:
     groups = kv_cache_config.kv_cache_groups
-    specs = [group.kv_cache_spec for group in groups]
+    specs = [spec for group in groups for spec in group.distinct_specs]
     if any(
         name.startswith("draft_layers.")
         for group in groups
         for name in group.layer_names
     ):
-        # Draft-model spec decode registers its KV in the same group.
         got = "a draft model's KV; drop --speculative-config"
     elif (
-        len(specs) == 1
-        and isinstance(specs[0], FullAttentionSpec)
-        and (
-            not isinstance(specs[0], MLAAttentionSpec)
-            or type(specs[0]) is MLAAttentionSpec
-        )
-    ):
-        return
-    elif (
-        len(specs) > 1
-        and any(type(spec) is FullAttentionSpec for spec in specs)
-        and any(isinstance(spec, MambaSpec) for spec in specs)
-        and len(kv_cache_config.prefix_cacheable_group_ids) == len(groups)
+        len(groups) == 1
+        and groups[0].manager_cls is FullAttentionManager
         and all(
-            type(spec) is FullAttentionSpec
-            # configure_kv_offloading picks the state family before the load.
-            or (isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align")
+            isinstance(spec, AttentionSpec)
+            and (
+                not isinstance(spec, MLAAttentionSpec) or type(spec) is MLAAttentionSpec
+            )
             for spec in specs
         )
     ):
         return
+    elif (
+        len(groups) > 1
+        and any(type(spec) is AttentionSpec for spec in specs)
+        and any(isinstance(spec, MambaSpec) for spec in specs)
+        and len(kv_cache_config.prefix_cacheable_group_ids) == len(groups)
+        and all(
+            (
+                group.manager_cls is FullAttentionManager
+                and all(type(spec) is AttentionSpec for spec in group.distinct_specs)
+            )
+            or (
+                group.manager_cls is MambaManager
+                and isinstance(group.manager_config.params, MambaManager.Params)
+                and group.manager_config.params.enable_prefix_caching
+                and all(isinstance(spec, MambaSpec) for spec in group.distinct_specs)
+            )
+            for group in groups
+        )
+    ):
+        return
     else:
-        got = ", ".join(type(spec).__name__ for spec in specs)
-        if len(specs) != 1:
-            got = f"{len(specs)} groups ({got})"
+        got = ", ".join(
+            f"{group.manager_cls.__name__} with "
+            f"{[type(spec).__name__ for spec in group.distinct_specs]}"
+            for group in groups
+        )
+        if len(groups) != 1:
+            got = f"{len(groups)} groups ({got})"
     raise NotImplementedError(
         "KV offloading on Metal supports a single full-attention KV cache group "
         f"or full attention with aligned GDN state; got {got}"
@@ -93,9 +110,10 @@ class MetalOffloadingConnector(OffloadingConnector):
             validate_metal_support(kv_cache_config)
         else:
             recurrent = tuple(
-                group.kv_cache_spec
+                spec
                 for group in kv_cache_config.kv_cache_groups
-                if isinstance(group.kv_cache_spec, MambaSpec)
+                for spec in group.distinct_specs
+                if isinstance(spec, MambaSpec)
             )
             if recurrent:
                 # FileMapper knows the attention dtype, but not the state dtypes

@@ -134,7 +134,6 @@ def test_gemma4_mtp_config_installs_gemma4_proposer() -> None:
     runner.vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
             method="mtp",
-            uses_draft_model=lambda: False,
             draft_model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(model_type="gemma4_mtp"),
             ),
@@ -156,7 +155,6 @@ def test_draft_model_loads_before_cache_binding(
     )
     spec = SimpleNamespace(
         method="draft_model",
-        uses_draft_model=lambda: True,
         draft_load_config=None,
         draft_model_config=SimpleNamespace(max_model_len=128, hf_token=None),
     )
@@ -470,7 +468,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         self,
         num_scheduled_tokens: dict[str, int],
         scheduled_spec_decode_tokens: dict[str, list[int]],
-        num_invalid_spec_tokens: dict[str, int] | None = None,
         num_spec_tokens_to_schedule: int = 1,
     ) -> SchedulerOutput:
         return SchedulerOutput(
@@ -482,7 +479,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=num_invalid_spec_tokens,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
         )
 
@@ -1699,7 +1695,6 @@ class TestV1MetalModelRunnerExecuteModel:
         *,
         finished_req_ids: set[str] | None = None,
         scheduled_spec_decode_tokens: dict[str, list[int]] | None = None,
-        num_invalid_spec_tokens: dict[str, int] | None = None,
         scheduled_new_reqs: list[NewRequestData] | None = None,
     ) -> SchedulerOutput:
         req_ids = cached_req_ids or []
@@ -1715,7 +1710,6 @@ class TestV1MetalModelRunnerExecuteModel:
             num_scheduled_tokens=dict.fromkeys(req_ids, 1),
             total_num_scheduled_tokens=len(req_ids),
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens or {},
-            num_invalid_spec_tokens=num_invalid_spec_tokens,
             scheduled_encoder_inputs={},
             finished_req_ids=finished_req_ids or set(),
             free_encoder_mm_hashes=[],
@@ -1877,15 +1871,14 @@ class TestV1MetalModelRunnerExecuteModel:
         runner._request_states["r0"] = req_state
         scheduler_output = self._make_scheduler_output(
             ["r0"],
-            scheduled_spec_decode_tokens={"r0": [-1]},
-            num_invalid_spec_tokens={"r0": 1},
+            scheduled_spec_decode_tokens={"r0": [-2]},
             scheduled_new_reqs=[self._make_new_request()],
         )
         scheduler_output.num_scheduled_tokens = {"r0": 2, "new": 1}
         scheduler_output.total_num_scheduled_tokens = 3
         scheduler_output.scheduled_cached_reqs.new_block_ids = [([99],)]
 
-        with pytest.raises(NotImplementedError, match="scheduler-invalid"):
+        with pytest.raises(NotImplementedError, match="invalid draft-token"):
             runner.execute_model(scheduler_output)
 
         assert req_state.block_ids == [[0]]
@@ -2192,7 +2185,6 @@ class TestV1MetalModelRunnerGDNLifecycle:
             num_scheduled_tokens={},
             total_num_scheduled_tokens=0,
             scheduled_spec_decode_tokens={},
-            num_invalid_spec_tokens=None,
             scheduled_encoder_inputs=scheduled_encoder_inputs or {},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
@@ -2549,7 +2541,6 @@ class TestStartPagedForwardSelectiveLogits:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=1,
         )
 
@@ -3396,7 +3387,6 @@ class TestPipelineGateSpecDecodeDerivation:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=0,
         )
 
@@ -3417,7 +3407,6 @@ class TestPipelineGateSpecDecodeDerivation:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=0,
         )
 
@@ -3661,7 +3650,6 @@ class TestDeferredDecodeSampleThreading:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=0,
         )
         return mr._PagedForwardState(
@@ -4031,7 +4019,6 @@ class TestDeferredDecodeSampleThreading:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=0,
         )
 
@@ -4290,7 +4277,6 @@ class TestIntermediateBodyOnlyForward:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=0,
         )
 

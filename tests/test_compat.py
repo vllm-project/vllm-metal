@@ -288,6 +288,30 @@ _VLLM_LFM3 = {
 
 
 class TestModelMetadataCompat:
+    def test_inkling_config_uses_upstream_loop_validation(self, tmp_path):
+        from vllm.models.inkling2.configs import Inkling2LoopMMConfig
+        from vllm.transformers_utils.config import get_config
+
+        config = {
+            "model_type": "inkling2_loop",
+            "architectures": ["Inkling2LoopForConditionalGeneration"],
+            "text_config": {
+                "num_hidden_layers": 4,
+                "loop_config": {
+                    "core_start": 1,
+                    "core_end": 3,
+                    "num_passes": 2,
+                    "gate_rank": 4,
+                    "is_varloop": False,
+                },
+            },
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        compat.register_model_compat()
+        loaded = get_config(str(tmp_path), trust_remote_code=False)
+        assert isinstance(loaded, Inkling2LoopMMConfig)
+        assert loaded.get_text_config().num_loop_passes == 2
+
     @pytest.fixture(autouse=True)
     def metal_mlx(self, monkeypatch):
         import vllm.platforms as platforms

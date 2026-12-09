@@ -114,8 +114,7 @@ GDN_FAMILY = StateFamilySpec(
     wrapper_cls=GDNPagedAttentionWrapper,
     is_state_module=is_linear_attention,
     mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-    # Scheduler-side mamba caching strategies the GDN state path implements.
-    supported_cache_modes=("none", "align"),
+    supports_prefix_caching=True,
     layer_name="linear_attn",
 )
 

@@ -10,7 +10,15 @@ from vllm import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+)
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheTensor,
+    ManagerConfig,
+)
 from vllm.v1.request import Request
 
 from tests.test_block_draft_proposer import (
@@ -48,11 +56,18 @@ def runtime(request):
     config = KVCacheConfig(
         num_blocks=32,
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=["target"], kv_cache_spec=spec),
-            KVCacheGroupSpec(
-                layer_names=list(proposer.layer_names),
-                kv_cache_spec=spec,
-                is_eagle_group=True,
+            KVCacheGroup(
+                kv_cache_specs=dict.fromkeys(["target"], spec),
+                manager_config=ManagerConfig(
+                    FullAttentionManager, FullAttentionManager.Params()
+                ),
+                block_size=spec.block_size,
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    name: FullAttentionManager.layer_config(spec)
+                    for name in list(proposer.layer_names)
+                }
             ),
         ],
         kv_cache_tensors=[
@@ -74,30 +89,25 @@ def runtime(request):
 
 
 def _manager(config, *, drop=True):
-    config = replace(
-        config,
-        kv_cache_groups=[
-            replace(group, is_eagle_group=drop and i == 1)
-            for i, group in enumerate(config.kv_cache_groups)
-        ],
-    )
     return KVCacheManager(
         config,
         max_model_len=64,
         scheduler_block_size=16,
         hash_block_size=16,
         enable_caching=True,
-        use_eagle=drop,
+        num_hash_lookahead_tokens=int(drop),
     )
 
 
-def _request(req_id, tokens):
+def _request(req_id, tokens, *, hash_lookahead=1):
     return Request(
         req_id,
         tokens,
         SamplingParams(temperature=0, max_tokens=8),
         None,
-        block_hasher=get_request_block_hasher(16, sha256),
+        block_hasher=get_request_block_hasher(
+            16, sha256, num_hash_lookahead_tokens=hash_lookahead
+        ),
     )
 
 
@@ -138,7 +148,7 @@ def _context(manager, request, features, start, *, final=True):
 def test_scheduler_hits_share_only_committed_prefix(runtime, live, drop):
     proposer, config = runtime
     manager = _manager(config, drop=drop)
-    first = _request("first", [1] * 47)
+    first = _request("first", [1] * 47, hash_lookahead=int(drop))
     features = _features(47)
     assert _allocate(manager, first) == 0
     assert proposer.propose(_context(manager, first, features, 0)) is not None
@@ -146,7 +156,7 @@ def test_scheduler_hits_share_only_committed_prefix(runtime, live, drop):
         manager.free(first)
         proposer.release_requests({"first"})
 
-    second = _request("second", [1] * 32 + [3] * 7)
+    second = _request("second", [1] * 32 + [3] * 7, hash_lookahead=int(drop))
     start = _allocate(manager, second)
     assert start == (16 if drop else 32)
     blocks = manager.get_blocks("second").get_block_ids()[1]
@@ -193,7 +203,7 @@ def test_scheduler_hits_share_only_committed_prefix(runtime, live, drop):
 def test_missing_group_recomputes_common_suffix(runtime, missing_group):
     proposer, config = runtime
     manager = _manager(config, drop=False)
-    first = _request("first", [1] * 47)
+    first = _request("first", [1] * 47, hash_lookahead=0)
     features = _features(47)
     _allocate(manager, first)
     proposer.propose(_context(manager, first, features, 0))
@@ -203,7 +213,7 @@ def test_missing_group_recomputes_common_suffix(runtime, missing_group):
     # Remove one group's second block; the other group's longer hit must not
     # allow the request to skip the missing committed projections.
     manager.block_pool.evict_blocks({groups[missing_group][1]})
-    second = _request("second", [1] * 39)
+    second = _request("second", [1] * 39, hash_lookahead=0)
     start = _allocate(manager, second)
     assert start == 16
     full = [f[:39] for f in features]
@@ -225,7 +235,7 @@ def test_chunked_cached_prefill_commits_only_suffix(runtime):
     proposer.propose(_context(manager, first, features, 0))
     manager.free(first)
     proposer.release_requests({"first"})
-    second = _request("second", [1] * 39)
+    second = _request("second", [1] * 32 + [3] * 7)
     start = _allocate(manager, second, count=16)
     assert start == 16
     assert (
@@ -256,12 +266,14 @@ def test_lookahead_and_partial_pages_are_not_reusable_prefixes(runtime):
     proposer, config = runtime
     manager = _manager(config, drop=False)
     free = manager.block_pool.get_num_free_blocks()
-    first = _request("first", [1] * 47)
+    first = _request("first", [1] * 47, hash_lookahead=0)
     _allocate(manager, first)
     result = proposer.propose(_context(manager, first, _features(47), 0))
     # Drafting wrote temporary positions through the next page boundary.
     # A new prompt matching these tokens still only hits the full prompt pages.
-    second = _request("second", [1] * 47 + [4] + result.draft_token_ids[0])
+    second = _request(
+        "second", [1] * 47 + [4] + result.draft_token_ids[0], hash_lookahead=0
+    )
     _, start, _ = manager.get_computed_blocks(second)
     assert start == 32
     # Cache hits do not bypass capacity accounting or retain references when
@@ -290,7 +302,7 @@ def test_same_step_prefix_consumer_waits_for_all_context_writes(runtime):
     proposer, config = runtime
     manager = _manager(config)
     first = _request("producer", [1] * 47)
-    second = _request("consumer", [1] * 39)
+    second = _request("consumer", [1] * 32 + [3] * 7)
     features = _features(47)
     _allocate(manager, first)
     # Upstream publishes scheduled prompt blocks before the worker executes.
@@ -336,7 +348,7 @@ def test_resume_or_id_reuse_adopts_new_scheduler_hit(runtime, reuse_id):
     proposer.release_requests({"r"})
     resumed = _request("r" if reuse_id else "resumed", [1] * 39)
     start = _allocate(manager, resumed)
-    assert start == 16
+    assert start == 32
     assert (
         proposer.propose(
             _context(manager, resumed, [f[start:39] for f in features], start)

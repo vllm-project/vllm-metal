@@ -890,7 +890,7 @@ def resolve_draft_dims(
     """Resolve the draft model's cache shape from its HF config alone.
 
     Config-only and weight-free, so this can run early in the runner
-    lifecycle (before ``determine_available_memory()``/``get_kv_cache_spec()``)
+    lifecycle (before ``determine_available_memory()``/``get_kv_cache_layer_configs()``)
     to size a scheduler-visible KV-cache group for the draft model, well
     before its MLX weights are actually loaded in ``DraftModelProposer.build``.
 
@@ -900,8 +900,8 @@ def resolve_draft_dims(
     MLA-becomes-MQA case).
 
     Raises :class:`NotImplementedError` if the draft model uses sliding-window
-    or hybrid attention.  ``_draft_layer_specs`` unconditionally emits
-    ``FullAttentionSpec`` for every draft layer, so a sliding-window draft
+    or hybrid attention. The cache policy assigns ``FullAttentionManager``
+    to every draft layer, so a sliding-window draft
     would silently get the wrong spec and corrupt KV cache sizing.
     """
     draft_model_config = speculative_config.draft_model_config
@@ -921,7 +921,7 @@ def _require_full_attention_draft(draft_model_config: Any) -> None:
     """Reject draft models that are not plain full-attention transformers.
 
     The scheduler-managed draft KV cache (``_draft_layer_specs``) registers
-    every draft layer as a ``FullAttentionSpec``.  A draft model whose HF
+    every draft layer with ``FullAttentionManager``.  A draft model whose HF
     config declares sliding-window attention or mixed layer types (e.g.
     Gemma4's ``sliding_attention`` / ``full_attention`` hybrid) would be
     silently misrepresented, leading to incorrect KV cache sizing and

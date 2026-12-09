@@ -40,7 +40,6 @@ def _scheduler_output(req_ids: list[str]) -> SchedulerOutput:
         scheduled_encoder_inputs={},
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
-        num_invalid_spec_tokens=None,
         num_spec_tokens_to_schedule=0,
     )
     scheduler_output.kv_connector_metadata = SimpleNamespace()
@@ -85,10 +84,11 @@ def test_zero_token_step_still_handles_preemptions(spy_group):
     assert not spy_group.metadata_bound
 
 
-def _pipelined_decode_step(runner, spy_group, tag: str) -> None:
+def _pipelined_decode_step(runner, spy_group, tag: str, *, sync_loads=False):
     """One pipeline-eligible decode step, in execute_model's own order."""
     spy_group.step = tag
     scheduler_output = _scheduler_output(["r0"])
+    scheduler_output.has_sync_kv_loads = sync_loads
 
     # As execute_model: the step start handles preemptions, then opens.
     runner._kv_connector_start_step(scheduler_output)
@@ -118,7 +118,86 @@ def _pipelined_decode_step(runner, spy_group, tag: str) -> None:
     runner._decode_pipeline.begin_step(
         mr.PipelineGateDecision(eligible=True, reason="eligible")
     )
-    runner.sample_tokens(grammar_output=None)
+    return runner.sample_tokens(grammar_output=None)
+
+
+@pytest.fixture
+def polling_group(spy_group, monkeypatch):
+    from vllm.config import VllmConfig
+    from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
+
+    spy_group.supports_transfer_polling = True
+    monkeypatch.setattr(
+        mr.MetalModelRunner, "_kv_connector_driver", ActiveKVConnector(VllmConfig(), {})
+    )
+    return spy_group
+
+
+@pytest.mark.parametrize("pipelined", [False, True])
+def test_polling_restores_complete_without_an_idle_step(polling_group, pipelined):
+    """Busy decode must deliver held completions, once, after output resolves."""
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    runner = make_stub_runner(model=SimpleNamespace())
+    spy_group = polling_group
+    for tag in ("1", "2", "3"):
+        spy_group.finished_recving = {f"restored-{tag}"}
+        if pipelined:
+            deferred = _pipelined_decode_step(runner, spy_group, tag)
+            assert deferred.get_kv_connector_output().finished_recving is None
+            output = deferred.get_output()
+        else:
+            spy_group.step = tag
+            runner._kv_connector_start_step(_scheduler_output(["r0"]))
+            output = runner._attach_kv_connector_output(
+                ModelRunnerOutput(
+                    req_ids=["r0"],
+                    sampled_token_ids=[[1]],
+                    logprobs=None,
+                    prompt_logprobs_dict={},
+                )
+            )
+        assert output.kv_connector_output.finished_recving == {f"restored-{tag}"}
+        assert not runner._kv_connector()._held_results
+
+
+def test_pipelined_polling_preserves_completion_metadata_and_step_order(
+    polling_group,
+    monkeypatch,
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingWorkerMetadata,
+    )
+
+    runner = make_stub_runner(model=SimpleNamespace())
+    meta = OffloadingWorkerMetadata(completed_jobs={1: 1})
+    monkeypatch.setattr(polling_group, "build_connector_worker_meta", lambda: meta)
+    first = _pipelined_decode_step(runner, polling_group, "1")
+    # A zero-token step drains the previous pipeline output before proceeding.
+    polling_group.step = "idle"
+    monkeypatch.setattr(polling_group, "build_connector_worker_meta", lambda: None)
+    idle = runner.execute_model(_scheduler_output([]))
+    assert idle.kv_connector_output.finished_recving == {"r-idle"}
+    output1 = first.get_output().kv_connector_output
+    second = _pipelined_decode_step(runner, polling_group, "2")
+    output2 = second.get_output().kv_connector_output
+    assert output1.finished_recving == {"r-1"}
+    assert output1.kv_connector_worker_meta.completed_jobs == {1: 1}
+    assert output2.finished_recving == {"r-2"}
+    assert output2.kv_connector_worker_meta is None
+
+
+def test_sync_load_completion_cannot_overtake_its_forward(polling_group):
+    runner = make_stub_runner(model=SimpleNamespace())
+    first = _pipelined_decode_step(runner, polling_group, "1")
+    polling_group.invalid_block_ids = {7}
+    second = _pipelined_decode_step(runner, polling_group, "2", sync_loads=True)
+    output1 = first.get_output().kv_connector_output
+    output2 = second.get_output().kv_connector_output
+    assert output1.finished_recving == {"r-1"}
+    assert not output1.invalid_block_ids
+    assert output2.finished_recving == {"r-2"}
+    assert output2.invalid_block_ids == {7}
 
 
 def test_step_closes_before_the_next_step_handles_preemptions(spy_group):

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import AuxOutputConfig, CacheConfig, LoadConfig
+from vllm.config import AuxOutputConfig, CacheConfig, LoadConfig, SchedulerConfig
 
 from vllm_metal.config import reset_config
 from vllm_metal.platform import MetalPlatform
@@ -72,7 +72,9 @@ def _base_config(**cache_overrides) -> SimpleNamespace:
             quantization=None,
             enable_sleep_mode=False,
         ),
-        scheduler_config=SimpleNamespace(
+        scheduler_config=SchedulerConfig(
+            max_model_len=4096,
+            is_encoder_decoder=False,
             async_scheduling=False,
             enable_chunked_prefill=True,
             max_num_batched_tokens=2048,
@@ -323,14 +325,18 @@ def test_validate_metal_support_guards() -> None:
     """Dense attention and full attention with aligned GDN reach offload."""
     import torch
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+        SlidingWindowManager,
+    )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         HiddenStateCacheSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
+        KVCacheGroup,
         MambaSpec,
         MLAAttentionSpec,
-        SlidingWindowSpec,
     )
 
     from vllm_metal.v1.kv_offload.connector import validate_metal_support
@@ -341,22 +347,37 @@ def test_validate_metal_support_guards() -> None:
         "head_size": 64,
         "dtype": torch.float16,
     }
-    full = FullAttentionSpec(**dims)
+    full = AttentionSpec(**dims)
 
-    def check(spec, layer_names=("layer0",)):
-        group = SimpleNamespace(kv_cache_spec=spec, layer_names=layer_names)
+    def check(spec, layer_names=("layer0",), manager=None):
+        group = KVCacheGroup.from_layers(
+            {
+                name: (manager or FullAttentionManager.layer_config(spec))
+                for name in layer_names
+            }
+        )
         validate_metal_support(SimpleNamespace(kv_cache_groups=[group]))
 
-    attention = KVCacheGroupSpec(["attention"], full)
+    attention = KVCacheGroup.from_layers(
+        {"attention": FullAttentionManager.layer_config(full)}
+    )
     gdn = MambaSpec(
         block_size=16,
         shapes=((2, 16), (4, 16, 16)),
         dtypes=(torch.bfloat16, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        mamba_cache_mode="align",
     )
-    state = KVCacheGroupSpec(["state"], gdn)
+    state = KVCacheGroup.from_layers(
+        {"state": MambaManager.layer_config(gdn, enable_prefix_caching=True)}
+    )
     validate_metal_support(KVCacheConfig(2, [], [attention, state]))
+    # Without prefix caching a Mamba page is a mutable per-request slot,
+    # not a checkpoint that can be restored by its prefix hash.
+    uncheckpointed = KVCacheGroup.from_layers(
+        {"state": MambaManager.layer_config(gdn, enable_prefix_caching=False)}
+    )
+    with pytest.raises(NotImplementedError, match="aligned GDN"):
+        validate_metal_support(KVCacheConfig(2, [], [attention, uncheckpointed]))
     with pytest.raises(NotImplementedError, match="aligned GDN"):
         validate_metal_support(KVCacheConfig(2, [], [attention, attention]))
     with pytest.raises(NotImplementedError, match="aligned GDN"):
@@ -364,11 +385,21 @@ def test_validate_metal_support_guards() -> None:
             KVCacheConfig(
                 2,
                 [],
-                [attention, KVCacheGroupSpec(["state"], gdn, enable_kv_transfer=False)],
+                [
+                    attention,
+                    KVCacheGroup.from_layers(
+                        {
+                            "state": MambaManager.layer_config(
+                                gdn, enable_prefix_caching=True
+                            )
+                        },
+                        enable_kv_transfer=False,
+                    ),
+                ],
             )
         )
-    with pytest.raises(NotImplementedError, match="SlidingWindowSpec"):
-        check(SlidingWindowSpec(**dims, sliding_window=128))
+    with pytest.raises(NotImplementedError, match="SlidingWindowManager"):
+        check(full, manager=SlidingWindowManager.layer_config(full, sliding_window=128))
     # MLA keeps one latent head per token and offloads like full attention.
     check(MLAAttentionSpec(**{**dims, "num_kv_heads": 1}))
     with pytest.raises(NotImplementedError, match="HiddenStateCacheSpec"):

@@ -13,7 +13,7 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_groups,
 )
 
-from tests.stub_runner import _grouping_config
+from tests.stub_runner import _grouping_config, make_stub_runner
 from vllm_metal.attention.context import clear_context, prepare_grouped
 from vllm_metal.attention.runtime.inkling2 import Inkling2Plan, Inkling2Runtime
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
@@ -77,13 +77,15 @@ def models():
     mx.eval(reference.parameters(), paged.parameters())
     plan = Inkling2Plan.from_config(config)
     runtime = Inkling2Runtime(plan, mx.bfloat16)
-    specs = plan.cache_specs(8, torch.bfloat16)
+    runner = make_stub_runner(inkling2_plan=plan, kv_cache_dtype=mx.bfloat16)
+    runner.cache_config.block_size = 8
+    specs = runner.get_kv_cache_layer_configs()
     grouping = _grouping_config(8, 2048)
     groups = get_kv_cache_groups(grouping, specs)
     storage = get_kv_cache_config_from_groups(
         grouping,
         groups,
-        2048 * max(s.page_size_bytes for s in specs.values()) * len(specs),
+        num_blocks=2048,
     )
     storage.kv_cache_layout = "LBNHC"
     runtime.initialize_from_config(storage)
@@ -244,14 +246,14 @@ def test_copied_prefix_preserves_every_visit_and_convolution_stream(models):
 def test_cache_specs_reject_unsupported_block_size_or_dtype():
     plan = Inkling2Plan((0,), (-1,), (4,), (2,), (128,), 128, 4)
     with pytest.raises(ValueError, match="native kernel block size"):
-        plan.cache_specs(64, torch.bfloat16)
+        plan.cache_layer_configs(64, torch.bfloat16)
     with pytest.raises(ValueError, match="float16 or bfloat16"):
-        plan.cache_specs(16, torch.float32)
+        plan.cache_layer_configs(16, torch.float32)
     with pytest.raises(ValueError, match="Unsupported Inkling GQA geometry"):
-        Inkling2Plan((0,), (-1,), (4,), (2,), (64,), 128, 4).cache_specs(
+        Inkling2Plan((0,), (-1,), (4,), (2,), (64,), 128, 4).cache_layer_configs(
             16, torch.bfloat16
         )
     with pytest.raises(ValueError, match="Unsupported Inkling GQA geometry"):
-        Inkling2Plan((0,), (-1,), (4,), (2,), (256,), 128, 4).cache_specs(
+        Inkling2Plan((0,), (-1,), (4,), (2,), (256,), 128, 4).cache_layer_configs(
             8, torch.bfloat16
         )

@@ -71,6 +71,11 @@ Exporting either `PYTORCH_MPS_LOW_WATERMARK_RATIO` or
 
 The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler config so an image block stays inside one prefill step wherever the scheduler allows (the image-block rows need their whole block in the batch). A block that still ends up split falls back to causal attention for that request, with a `falling back to causal attention` warning; see [Supported Models](supported_models.md).
 
+## Scheduling and sampling
+
+The MLX backend supports `--async-scheduling-depth 2` (the default); larger
+depths are rejected. `--masked-token-ids` is not supported on MLX.
+
 ## Full-vocabulary output logprobs
 
 For MLX text generation, set `--max-logprobs -1` to allow full-vocabulary
@@ -82,6 +87,13 @@ Pass `--speculative-config` with a JSON object to enable speculative decoding.
 Use `--no-async-scheduling` (required for all spec-decode methods on Metal).
 See [Speculative Decoding](speculative_decoding.md) for supported methods,
 model pairing, and memory considerations.
+
+## LoRA embedding modules
+
+MLX follows vLLM's opt-in behavior for `embed_tokens` and `lm_head` adapters.
+Pass `--enable-lora-embedding-modules`, or explicitly include these modules in
+`--lora-target-modules`, to apply their LoRA weights. Other supported linear
+modules retain their existing defaults.
 
 ## Sleep Mode
 

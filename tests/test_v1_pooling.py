@@ -393,7 +393,6 @@ def _scheduler_output(
         num_scheduled_tokens=num_scheduled_tokens,
         total_num_scheduled_tokens=sum(num_scheduled_tokens.values()),
         scheduled_spec_decode_tokens={},
-        num_invalid_spec_tokens=None,
         kv_cache_block_copies=None,
         new_block_ids_to_zero=None,
         scheduled_encoder_inputs={},
@@ -649,7 +648,7 @@ class TestMetalPoolingCapabilities:
         )
 
         assert runner.scheduler_memory_reporting_mode() == ("pooling_no_kv")
-        assert runner.get_kv_cache_spec() == {}
+        assert runner.get_kv_cache_layer_configs() == {}
         runner.initialize_kv_cache(
             KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
         )
