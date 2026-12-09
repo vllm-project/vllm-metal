@@ -621,30 +621,20 @@ def llama4_query_scale(
     return scale
 
 
-def _gqa_disabled_kwargs(ctx: PagedAttentionContext) -> dict[str, Any]:
-    """The GQA kill switch for any native call."""
-    return {"gqa_disabled": True} if ctx.gqa_disabled else {}
-
-
 def _whole_batch_decode_routing_kwargs(
     ctx: PagedAttentionContext,
     num_query_rows: int,
     ops: Any,
-    *,
-    allow_gqa_disable: bool = True,
 ) -> dict[str, Any]:
     """Decode routing keywords for a call over every query row of the batch."""
-    kwargs = _gqa_disabled_kwargs(ctx) if allow_gqa_disable else {}
-    kwargs.update(
-        num_decode_requests=ctx.num_decode_requests,
-        num_decode_tokens=ctx.num_decode_tokens,
-        max_decode_context_len=ctx.max_decode_context_len,
-    )
+    kwargs: dict[str, Any] = {
+        "num_decode_requests": ctx.num_decode_requests,
+        "num_decode_tokens": ctx.num_decode_tokens,
+        "max_decode_context_len": ctx.max_decode_context_len,
+    }
     num_decode = ctx.num_decode_requests
     ordinary_decode_rows = (
-        (not ctx.gqa_disabled or not allow_gqa_disable)
-        and num_decode == ctx.num_decode_tokens
-        and ctx.verify_window_q == 1
+        num_decode == ctx.num_decode_tokens and ctx.verify_window_q == 1
     )
     if (
         ordinary_decode_rows
@@ -964,7 +954,6 @@ def sdpa_forward(
             batch: _AttentionBatch | _KernelMetadata,
             **routing: Any,
         ) -> mx.array:
-            routing.pop("gqa_disabled", None)
             return ops.turboquant_paged_attention_primitive(
                 query,
                 kernel_k_cache,
@@ -1030,9 +1019,7 @@ def sdpa_forward(
             out = quantized_attention(
                 q_3d,
                 meta,
-                **_whole_batch_decode_routing_kwargs(
-                    ctx, q_3d.shape[0], ops, allow_gqa_disable=False
-                ),
+                **_whole_batch_decode_routing_kwargs(ctx, q_3d.shape[0], ops),
             )
         elif plan is None:
             out = quantized_attention(q_3d, meta)

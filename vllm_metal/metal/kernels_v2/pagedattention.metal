@@ -177,6 +177,19 @@ constant bool use_visible_window = is_function_constant_defined(use_visible_wind
 constant bool use_runtime_partition_fc [[function_constant(151)]];
 constant bool use_runtime_partition = is_function_constant_defined(use_runtime_partition_fc)
     ? use_runtime_partition_fc : false;
+constant int gqa_kv_splits_fc [[function_constant(15)]];
+constant int gqa_kv_splits = is_function_constant_defined(gqa_kv_splits_fc)
+    ? gqa_kv_splits_fc : 1;
+constant bool use_kv_splits = gqa_kv_splits > 1;
+constant bool use_softcap_fc [[function_constant(160)]];
+constant bool use_softcap = is_function_constant_defined(use_softcap_fc)
+    ? use_softcap_fc : false;
+constant bool use_varlen_q_fc [[function_constant(170)]];
+constant bool use_varlen_q = is_function_constant_defined(use_varlen_q_fc)
+    ? use_varlen_q_fc : false;
+constant bool use_unit_stride_fc [[function_constant(180)]];
+constant bool use_unit_stride = is_function_constant_defined(use_unit_stride_fc)
+    ? use_unit_stride_fc : false;
 // Window mode: 0 = per-token (grid.y is a query token; today's decode path).
 // > 0 = the number of PA_WINDOW_ROWS-row sub-windows per segment: grid.y is
 // a (segment, sub-window) pair and the threadgroup owns up to
@@ -1352,14 +1365,221 @@ inline uint32_t gqa_broadcast_page_id(device const uint32_t *bt, int page,
 // [context_len - sliding_window, context_len), so keys left of the window are
 // never read; the first partition may start inside a page. The reduce is
 // passed the same window, so it counts the same partitions.
+inline float gqa_finalize_score(
+    float raw_dot, float scale, float log2e_scale, float softcap) {
+  if (use_softcap) {
+    const float scaled = raw_dot * scale;
+    return softcap * precise::tanh(scaled / softcap) * M_LOG2E_F;
+  }
+  return raw_dot * log2e_scale;
+}
+
+template <typename T, int HEAD_SIZE>
+inline void gqa_load_slice(
+    device const T *row_base, uint lane,
+    thread float (&dst)[(HEAD_SIZE + 31) / 32]) {
+  constexpr int SLICE = (HEAD_SIZE + 31) / 32;
+  if constexpr (HEAD_SIZE % 32 != 0) {
+    constexpr int FULL = HEAD_SIZE / 32;
+    constexpr int TAIL = HEAD_SIZE % 32;
+    device const T *p = row_base + lane;
+#pragma unroll
+    for (int i = 0; i < FULL; i++) {
+      dst[i] = float(p[i * 32]);
+    }
+    dst[FULL] = (static_cast<int>(lane) < TAIL) ? float(p[FULL * 32]) : 0.f;
+  } else if (use_unit_stride) {
+    device const T *p = row_base + lane;
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+      dst[i] = float(p[i * 32]);
+    }
+  } else if constexpr (SLICE == 2 || SLICE == 3 || SLICE == 4 || SLICE == 8) {
+    const vec<T, SLICE> v = *reinterpret_cast<device const vec<T, SLICE> *>(
+        row_base + lane * SLICE);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+      dst[i] = float(v[i]);
+    }
+  } else if constexpr (SLICE == 6) {
+    device const T *p = row_base + lane * 6;
+    const vec<T, 3> v0 = *reinterpret_cast<device const vec<T, 3> *>(p);
+    const vec<T, 3> v1 = *reinterpret_cast<device const vec<T, 3> *>(p + 3);
+#pragma unroll
+    for (int i = 0; i < 3; i++) {
+      dst[i] = float(v0[i]);
+      dst[i + 3] = float(v1[i]);
+    }
+  } else if constexpr (SLICE == 16) {
+    device const T *p = row_base + lane * 16;
+    const vec<T, 8> v0 = *reinterpret_cast<device const vec<T, 8> *>(p);
+    const vec<T, 8> v1 = *reinterpret_cast<device const vec<T, 8> *>(p + 8);
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      dst[i] = float(v0[i]);
+      dst[i + 8] = float(v1[i]);
+    }
+  }
+}
+
+template <typename T, int HEAD_SIZE>
+inline void gqa_store_slice(
+    device T *row_base, uint lane,
+    thread const float (&src)[(HEAD_SIZE + 31) / 32], float inv_l) {
+  constexpr int SLICE = (HEAD_SIZE + 31) / 32;
+  if constexpr (HEAD_SIZE % 32 != 0) {
+    constexpr int FULL = HEAD_SIZE / 32;
+    constexpr int TAIL = HEAD_SIZE % 32;
+    device T *p = row_base + lane;
+#pragma unroll
+    for (int i = 0; i < FULL; i++) {
+      p[i * 32] = T(src[i] * inv_l);
+    }
+    if (static_cast<int>(lane) < TAIL) {
+      p[FULL * 32] = T(src[FULL] * inv_l);
+    }
+  } else if (use_unit_stride) {
+    device T *p = row_base + lane;
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+      p[i * 32] = T(src[i] * inv_l);
+    }
+  } else if constexpr (SLICE == 2 || SLICE == 3 || SLICE == 4 || SLICE == 8) {
+    vec<T, SLICE> v;
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+      v[i] = T(src[i] * inv_l);
+    }
+    *reinterpret_cast<device vec<T, SLICE> *>(row_base + lane * SLICE) = v;
+  } else if constexpr (SLICE == 6) {
+    device T *p = row_base + lane * 6;
+    vec<T, 3> v0, v1;
+#pragma unroll
+    for (int i = 0; i < 3; i++) {
+      v0[i] = T(src[i] * inv_l);
+      v1[i] = T(src[i + 3] * inv_l);
+    }
+    *reinterpret_cast<device vec<T, 3> *>(p) = v0;
+    *reinterpret_cast<device vec<T, 3> *>(p + 3) = v1;
+  } else if constexpr (SLICE == 16) {
+    device T *p = row_base + lane * 16;
+    vec<T, 8> v0, v1;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      v0[i] = T(src[i] * inv_l);
+      v1[i] = T(src[i + 8] * inv_l);
+    }
+    *reinterpret_cast<device vec<T, 8> *>(p) = v0;
+    *reinterpret_cast<device vec<T, 8> *>(p + 8) = v1;
+  }
+}
+
+template <typename T, int HEAD_SIZE>
+inline void gqa_zero_slice(device T *row_base, uint lane) {
+  constexpr int SLICE = (HEAD_SIZE + 31) / 32;
+  float zeros[SLICE] = {0.f};
+  gqa_store_slice<T, HEAD_SIZE>(row_base, lane, zeros, 0.f);
+}
+
+template <typename T, int HEAD_SIZE>
+inline void gqa_dot4_single(
+    device const T *k_cache, int64_t r0, int64_t r1, int64_t r2, int64_t r3,
+    uint lane, thread const float (&qv)[(HEAD_SIZE + 31) / 32],
+    thread float &d0, thread float &d1, thread float &d2, thread float &d3) {
+  constexpr int SLICE = (HEAD_SIZE + 31) / 32;
+  if constexpr (HEAD_SIZE % 32 != 0) {
+    constexpr int FULL = HEAD_SIZE / 32;
+    constexpr int TAIL = HEAD_SIZE % 32;
+    device const T *k0 = k_cache + r0 + lane;
+    device const T *k1 = k_cache + r1 + lane;
+    device const T *k2 = k_cache + r2 + lane;
+    device const T *k3 = k_cache + r3 + lane;
+#pragma unroll
+    for (int i = 0; i < FULL; i++) {
+      d0 += qv[i] * float(k0[i * 32]);
+      d1 += qv[i] * float(k1[i * 32]);
+      d2 += qv[i] * float(k2[i * 32]);
+      d3 += qv[i] * float(k3[i * 32]);
+    }
+    if (static_cast<int>(lane) < TAIL) {
+      d0 += qv[FULL] * float(k0[FULL * 32]);
+      d1 += qv[FULL] * float(k1[FULL * 32]);
+      d2 += qv[FULL] * float(k2[FULL * 32]);
+      d3 += qv[FULL] * float(k3[FULL * 32]);
+    }
+  } else {
+    float fk[SLICE];
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r0, lane, fk);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) d0 += qv[i] * fk[i];
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r1, lane, fk);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) d1 += qv[i] * fk[i];
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r2, lane, fk);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) d2 += qv[i] * fk[i];
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r3, lane, fk);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) d3 += qv[i] * fk[i];
+  }
+}
+
+template <typename T, int HEAD_SIZE>
+inline void gqa_acc4_single(
+    device const T *v_cache, int64_t r0, int64_t r1, int64_t r2, int64_t r3,
+    uint lane, float alpha, float p0, float p1, float p2, float p3,
+    thread float (&acc)[(HEAD_SIZE + 31) / 32]) {
+  constexpr int SLICE = (HEAD_SIZE + 31) / 32;
+  if constexpr (HEAD_SIZE % 32 != 0) {
+    constexpr int FULL = HEAD_SIZE / 32;
+    constexpr int TAIL = HEAD_SIZE % 32;
+    device const T *v0 = v_cache + r0 + lane;
+    device const T *v1 = v_cache + r1 + lane;
+    device const T *v2 = v_cache + r2 + lane;
+    device const T *v3 = v_cache + r3 + lane;
+#pragma unroll
+    for (int i = 0; i < FULL; i++) {
+      acc[i] = acc[i] * alpha + p0 * float(v0[i * 32]) +
+               p1 * float(v1[i * 32]) + p2 * float(v2[i * 32]) +
+               p3 * float(v3[i * 32]);
+    }
+    if (static_cast<int>(lane) < TAIL) {
+      acc[FULL] = acc[FULL] * alpha + p0 * float(v0[FULL * 32]) +
+                  p1 * float(v1[FULL * 32]) + p2 * float(v2[FULL * 32]) +
+                  p3 * float(v3[FULL * 32]);
+    }
+  } else {
+    float fv[SLICE];
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r0, lane, fv);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) acc[i] = acc[i] * alpha + p0 * fv[i];
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r1, lane, fv);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) acc[i] += p1 * fv[i];
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r2, lane, fv);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) acc[i] += p2 * fv[i];
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r3, lane, fv);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) acc[i] += p3 * fv[i];
+  }
+}
+
+#ifndef VLLM_METAL_GQA_MAX_SIMDGROUPS
+#define VLLM_METAL_GQA_MAX_SIMDGROUPS 8
+#endif
+
 template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
-[[kernel]] void paged_attention_gqa_decode(
+[[kernel, max_total_threads_per_threadgroup(32 * VLLM_METAL_GQA_MAX_SIMDGROUPS)]]
+void paged_attention_gqa_decode(
     device float *exp_sums [[buffer(0), function_constant(use_partitioning)]],
     device float *max_logits [[buffer(1), function_constant(use_partitioning)]],
     device T *out [[buffer(2)]], device const T *q [[buffer(3)]],
     device const T *k_cache [[buffer(4)]], device const T *v_cache [[buffer(5)]],
+    const constant int &num_heads [[buffer(6)]],
     const constant int &num_kv_heads [[buffer(8)]],
     const constant float &scale [[buffer(9)]],
+    const constant float &softcap [[buffer(10), function_constant(use_softcap)]],
     device const uint32_t *block_tables [[buffer(11)]],
     device const uint32_t *context_lens [[buffer(12)]],
     const constant int &max_num_blocks_per_seq [[buffer(13)]],
@@ -1368,187 +1588,272 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     const constant int &kv_head_stride [[buffer(17)]],
     const device int64_t *partition_offsets
     [[buffer(18), function_constant(use_compact_scratch)]],
-    const constant int &sliding_window [[buffer(19)]],  // -1 = disabled
+    const constant int &sliding_window [[buffer(19)]],
     const constant int &partition_size
     [[buffer(20), function_constant(use_partitioning)]],
     const device float *sinks
     [[buffer(21), function_constant(use_sinks)]],
+    device const int32_t *cu_seqlens_q
+    [[buffer(22), function_constant(use_varlen_q)]],
+    const constant int &num_seqs
+    [[buffer(23), function_constant(use_varlen_q)]],
     device const T *relative_bias
     [[buffer(30), function_constant(use_relative_bias)]],
+    threadgroup char *shared_mem
+    [[threadgroup(0), function_constant(use_kv_splits)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint3 tg_per_grid [[threadgroups_per_grid]],
     uint3 tptg [[threads_per_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  static_assert(HEAD_SIZE % 32 == 0, "one lane-strided slice per lane");
-  constexpr int SLICE = HEAD_SIZE / 32;  // elements per lane
-  const int partition_idx = tg_pos.x;
-  const int kv_head_idx = tg_pos.y;
-  const int seq_idx = tg_pos.z;
-  const int context_len = static_cast<int>(context_lens[seq_idx]);
-  const int window_start =
-      sliding_window > 0 ? max(context_len - sliding_window, 0) : 0;
-  const int t0 = use_partitioning
-      ? window_start + partition_idx * partition_size
-      : window_start;
-  if (t0 >= context_len) {
-    if (!use_partitioning) {
-      const int group = tptg.x / 32;
-      const int head_idx = kv_head_idx * group + static_cast<int>(sg);
-      const int num_heads = num_kv_heads * group;
-      device T *out_ptr =
-          out + (static_cast<int64_t>(seq_idx) * num_heads + head_idx) * HEAD_SIZE +
-          lane * SLICE;
-#pragma unroll
-      for (int i = 0; i < SLICE; i++) {
-        out_ptr[i] = T(0.f);
-      }
-    }
-    // The reduce reads only the partitions that cover the visible span, so
-    // stats for later partitions are never consumed (same early-out as the
-    // partitioned per-token kernel).
+  constexpr int SLICE = (HEAD_SIZE + 31) / 32;
+  constexpr int FULL_SLICE = HEAD_SIZE / 32;
+  constexpr int TAIL_LANES = HEAD_SIZE % 32;
+  const int partition_idx = static_cast<int>(tg_pos.x);
+  const int q_token_idx = static_cast<int>(tg_pos.z);
+
+  const int full_group = num_heads / num_kv_heads;
+  const int total_sgs = static_cast<int>(tptg.x) / 32;
+  const int sub_group = use_kv_splits ? (total_sgs / gqa_kv_splits) : total_sgs;
+  const int split_idx = use_kv_splits ? (static_cast<int>(sg) / sub_group) : 0;
+  const int head_in_sub = use_kv_splits
+      ? (static_cast<int>(sg) % sub_group)
+      : static_cast<int>(sg);
+  const int head_idx = static_cast<int>(tg_pos.y) * sub_group + head_in_sub;
+  if (!use_kv_splits && head_idx >= num_heads) {
     return;
   }
-  const int t_end =
-      use_partitioning ? min(t0 + partition_size, context_len) : context_len;
+  const int kv_head_idx = (sub_group == full_group)
+      ? static_cast<int>(tg_pos.y)
+      : (head_idx / full_group);
+  const int max_num_partitions = static_cast<int>(tg_per_grid.x);
 
-  const int group = tptg.x / 32;  // query heads per kv head (GQA group)
-  const int head_idx = kv_head_idx * group + static_cast<int>(sg);
-  const int num_heads = num_kv_heads * group;
-  const int max_num_partitions = tg_per_grid.x;
+  int seq_idx = q_token_idx;
+  int context_len = 0;
+  if (use_varlen_q) {
+    seq_idx = find_seq_idx(cu_seqlens_q, q_token_idx, num_seqs);
+    const int q_seq_start = cu_seqlens_q[seq_idx];
+    const int q_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
+    context_len = static_cast<int>(context_lens[seq_idx]) - q_len +
+                  (q_token_idx - q_seq_start) + 1;
+  } else {
+    context_len = static_cast<int>(context_lens[seq_idx]);
+  }
+  const int window_start =
+      sliding_window >= 0 ? max(context_len - sliding_window, 0) : 0;
+
+  int t0 = 0;
+  int t_end = 0;
+  if (use_partitioning) {
+    t0 = window_start + partition_idx * partition_size;
+    if (t0 >= context_len) {
+      return;
+    }
+    t_end = min(t0 + partition_size, context_len);
+  } else if (use_kv_splits) {
+    const int first_page = window_start / BLOCK_SIZE;
+    const int end_page = (context_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    const int num_pages = max(end_page - first_page, 0);
+    const int pages_per_split = (num_pages + gqa_kv_splits - 1) / gqa_kv_splits;
+    const int p_start = first_page + split_idx * pages_per_split;
+    const int p_stop = min(p_start + pages_per_split, end_page);
+    if (p_start < p_stop && window_start < context_len) {
+      t0 = max(window_start, p_start * BLOCK_SIZE);
+      t_end = min(context_len, p_stop * BLOCK_SIZE);
+    }
+  } else {
+    t0 = window_start;
+    if (t0 >= context_len) {
+      device T *out_row =
+          out + (static_cast<int64_t>(q_token_idx) * num_heads + head_idx) *
+                    HEAD_SIZE;
+      gqa_zero_slice<T, HEAD_SIZE>(out_row, lane);
+      return;
+    }
+    t_end = context_len;
+  }
+
   const int64_t kv_token_stride =
       static_cast<int64_t>(num_kv_heads) * kv_head_stride;
 
-  // Lane-strided query slice, loaded once.
-  device const T *q_ptr =
-      q + seq_idx * q_stride + head_idx * HEAD_SIZE + lane * SLICE;
   float qv[SLICE];
-#pragma unroll
-  for (int i = 0; i < SLICE; i++) {
-    qv[i] = float(q_ptr[i]);
-  }
+  gqa_load_slice<T, HEAD_SIZE>(
+      q + static_cast<int64_t>(q_token_idx) * q_stride + head_idx * HEAD_SIZE,
+      lane, qv);
 
   device const uint32_t *bt =
-      block_tables + seq_idx * max_num_blocks_per_seq;
+      block_tables + static_cast<int64_t>(seq_idx) * max_num_blocks_per_seq;
   device const T *rb_head = use_relative_bias
       ? relative_bias +
-            (static_cast<int64_t>(seq_idx) * num_heads + head_idx) *
+            (static_cast<int64_t>(q_token_idx) * num_heads + head_idx) *
                 relative_bias_extent
       : nullptr;
 
-  // Online softmax in log2 space (v2_reduce contract): folding log2(e) into
-  // the scale turns every exp into a 1-instruction exp2 on Apple GPUs.
   float m = -FLT_MAX;
   float l = 0.f;
   float acc[SLICE] = {0.f};
   const float log2e_scale = scale * M_LOG2E_F;
-  const int page0 = t0 / BLOCK_SIZE;
-  const int page_end = (t_end + BLOCK_SIZE - 1) / BLOCK_SIZE;
-  uint32_t page_id = gqa_broadcast_page_id(bt, page0, lane);
-  uint32_t next_page_id = page_id;
-  if (page0 + 1 < page_end) {
-    next_page_id = gqa_broadcast_page_id(bt, page0 + 1, lane);
-  }
-  for (int page = page0; page < page_end; page++) {
-    const uint32_t cur_page = page_id;
-    page_id = next_page_id;
-    if (page + 2 < page_end) {
-      next_page_id = gqa_broadcast_page_id(bt, page + 2, lane);
+  if (t0 < t_end) {
+    const int page0 = t0 / BLOCK_SIZE;
+    const int page_end = (t_end + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    uint32_t page_id = gqa_broadcast_page_id(bt, page0, lane);
+    uint32_t next_page_id = page_id;
+    if (page0 + 1 < page_end) {
+      next_page_id = gqa_broadcast_page_id(bt, page0 + 1, lane);
     }
-    const int tok0 = page * BLOCK_SIZE;
-    const int tok1 = min(tok0 + BLOCK_SIZE, t_end);
-    const int64_t page_kv = static_cast<int64_t>(cur_page) * kv_block_stride +
-                            kv_head_idx * kv_head_stride;
-    const int64_t page_base =
-        page_kv + static_cast<int64_t>(lane) * SLICE;
-    int t = max(tok0, t0);  // a windowed span can start inside its first page
-    for (; t + 4 <= tok1; t += 4) {
-      const int64_t r0 = page_base + (t - tok0) * kv_token_stride;
-      const int64_t r1 = r0 + kv_token_stride;
-      const int64_t r2 = r1 + kv_token_stride;
-      const int64_t r3 = r2 + kv_token_stride;
-      device const T *k0 = k_cache + r0;
-      device const T *k1 = k_cache + r1;
-      device const T *k2 = k_cache + r2;
-      device const T *k3 = k_cache + r3;
-      float d0 = 0.f;
-      float d1 = 0.f;
-      float d2 = 0.f;
-      float d3 = 0.f;
+    for (int page = page0; page < page_end; page++) {
+      const uint32_t cur_page = page_id;
+      page_id = next_page_id;
+      if (page + 2 < page_end) {
+        next_page_id = gqa_broadcast_page_id(bt, page + 2, lane);
+      }
+      const int tok0 = page * BLOCK_SIZE;
+      const int tok1 = min(tok0 + BLOCK_SIZE, t_end);
+      const int64_t page_base =
+          static_cast<int64_t>(cur_page) * kv_block_stride +
+          kv_head_idx * kv_head_stride;
+      int t = max(tok0, t0);
+      for (; t + 4 <= tok1; t += 4) {
+        const int64_t r0 = page_base + (t - tok0) * kv_token_stride;
+        const int64_t r1 = r0 + kv_token_stride;
+        const int64_t r2 = r1 + kv_token_stride;
+        const int64_t r3 = r2 + kv_token_stride;
+        float d0 = 0.f;
+        float d1 = 0.f;
+        float d2 = 0.f;
+        float d3 = 0.f;
+        gqa_dot4_single<T, HEAD_SIZE>(
+            k_cache, r0, r1, r2, r3, lane, qv, d0, d1, d2, d3);
+        float s0 = gqa_finalize_score(simd_sum(d0), scale, log2e_scale, softcap);
+        float s1 = gqa_finalize_score(simd_sum(d1), scale, log2e_scale, softcap);
+        float s2 = gqa_finalize_score(simd_sum(d2), scale, log2e_scale, softcap);
+        float s3 = gqa_finalize_score(simd_sum(d3), scale, log2e_scale, softcap);
+        if (use_relative_bias) {
+          const int dist0 = context_len - 1 - t;
+          if (dist0 < relative_bias_extent)
+            s0 += float(rb_head[dist0]) * M_LOG2E_F;
+          if (dist0 - 1 < relative_bias_extent)
+            s1 += float(rb_head[dist0 - 1]) * M_LOG2E_F;
+          if (dist0 - 2 < relative_bias_extent)
+            s2 += float(rb_head[dist0 - 2]) * M_LOG2E_F;
+          if (dist0 - 3 < relative_bias_extent)
+            s3 += float(rb_head[dist0 - 3]) * M_LOG2E_F;
+        }
+        const float m_new = max(m, max(max(s0, s1), max(s2, s3)));
+        const float alpha = exp2(m - m_new);
+        const float p0 = exp2(s0 - m_new);
+        const float p1 = exp2(s1 - m_new);
+        const float p2 = exp2(s2 - m_new);
+        const float p3 = exp2(s3 - m_new);
+        l = l * alpha + p0 + p1 + p2 + p3;
+        gqa_acc4_single<T, HEAD_SIZE>(
+            v_cache, r0, r1, r2, r3, lane, alpha, p0, p1, p2, p3, acc);
+        m = m_new;
+      }
+      for (; t < tok1; t++) {
+        const int64_t row = page_base + (t - tok0) * kv_token_stride;
+        float fk[SLICE];
+        gqa_load_slice<T, HEAD_SIZE>(k_cache + row, lane, fk);
+        float dot = 0.f;
 #pragma unroll
-      for (int i = 0; i < SLICE; i++) {
-        d0 += qv[i] * float(k0[i]);
-        d1 += qv[i] * float(k1[i]);
-        d2 += qv[i] * float(k2[i]);
-        d3 += qv[i] * float(k3[i]);
-      }
-      float s0 = simd_sum(d0) * log2e_scale;
-      float s1 = simd_sum(d1) * log2e_scale;
-      float s2 = simd_sum(d2) * log2e_scale;
-      float s3 = simd_sum(d3) * log2e_scale;
-      if (use_relative_bias) {
-        const int dist0 = context_len - 1 - t;
-        if (dist0 < relative_bias_extent)
-          s0 += float(rb_head[dist0]) * M_LOG2E_F;
-        if (dist0 - 1 < relative_bias_extent)
-          s1 += float(rb_head[dist0 - 1]) * M_LOG2E_F;
-        if (dist0 - 2 < relative_bias_extent)
-          s2 += float(rb_head[dist0 - 2]) * M_LOG2E_F;
-        if (dist0 - 3 < relative_bias_extent)
-          s3 += float(rb_head[dist0 - 3]) * M_LOG2E_F;
-      }
-      // Joint max is the same online-softmax identity as four serial
-      // updates. exp2(-FLT_MAX - s) == 0 under -fno-fast-math, so the
-      // first-iteration rescale needs no guard.
-      const float m_new = max(m, max(max(s0, s1), max(s2, s3)));
-      const float alpha = exp2(m - m_new);
-      const float p0 = exp2(s0 - m_new);
-      const float p1 = exp2(s1 - m_new);
-      const float p2 = exp2(s2 - m_new);
-      const float p3 = exp2(s3 - m_new);
-      l = l * alpha + p0 + p1 + p2 + p3;
-      device const T *v0 = v_cache + r0;
-      device const T *v1 = v_cache + r1;
-      device const T *v2 = v_cache + r2;
-      device const T *v3 = v_cache + r3;
+        for (int i = 0; i < SLICE; i++) {
+          dot += qv[i] * fk[i];
+        }
+        float s = gqa_finalize_score(simd_sum(dot), scale, log2e_scale, softcap);
+        if (use_relative_bias) {
+          const int dist = context_len - 1 - t;
+          if (dist < relative_bias_extent)
+            s += float(rb_head[dist]) * M_LOG2E_F;
+        }
+        const float m_new = max(m, s);
+        const float alpha = exp2(m - m_new);
+        const float p = exp2(s - m_new);
+        l = l * alpha + p;
+        float fv[SLICE];
+        gqa_load_slice<T, HEAD_SIZE>(v_cache + row, lane, fv);
 #pragma unroll
-      for (int i = 0; i < SLICE; i++) {
-        acc[i] = acc[i] * alpha + p0 * float(v0[i]) + p1 * float(v1[i]) +
-                 p2 * float(v2[i]) + p3 * float(v3[i]);
+        for (int i = 0; i < SLICE; i++) {
+          acc[i] = acc[i] * alpha + p * fv[i];
+        }
+        m = m_new;
       }
-      m = m_new;
-    }
-    for (; t < tok1; t++) {
-      const int64_t row = page_base + (t - tok0) * kv_token_stride;
-      device const T *krow = k_cache + row;
-      float dot = 0.f;
-#pragma unroll
-      for (int i = 0; i < SLICE; i++) {
-        dot += qv[i] * float(krow[i]);
-      }
-      float s = simd_sum(dot) * log2e_scale;
-      if (use_relative_bias) {
-        const int dist = context_len - 1 - t;
-        if (dist < relative_bias_extent)
-          s += float(rb_head[dist]) * M_LOG2E_F;
-      }
-      const float m_new = max(m, s);
-      const float alpha = exp2(m - m_new);
-      const float p = exp2(s - m_new);
-      l = l * alpha + p;
-      device const T *vrow = v_cache + row;
-#pragma unroll
-      for (int i = 0; i < SLICE; i++) {
-        acc[i] = acc[i] * alpha + p * float(vrow[i]);
-      }
-      m = m_new;
     }
   }
 
   if (!use_partitioning) {
+    if (use_kv_splits) {
+      threadgroup float *sm_m = reinterpret_cast<threadgroup float *>(shared_mem);
+      threadgroup float *sm_l = sm_m + sub_group * gqa_kv_splits;
+      threadgroup float *sm_o = sm_l + sub_group * gqa_kv_splits;
+      const int slot = head_in_sub * gqa_kv_splits + split_idx;
+      if (lane == 0) {
+        sm_m[slot] = m;
+        sm_l[slot] = l;
+      }
+      threadgroup float *slot_o = sm_o + slot * HEAD_SIZE + lane;
+#pragma unroll
+      for (int i = 0; i < FULL_SLICE; i++) {
+        slot_o[i * 32] = acc[i];
+      }
+      if constexpr (TAIL_LANES > 0) {
+        if (static_cast<int>(lane) < TAIL_LANES) {
+          slot_o[FULL_SLICE * 32] = acc[FULL_SLICE];
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (split_idx > 0) {
+        return;
+      }
+      const int base_slot = head_in_sub * gqa_kv_splits;
+      float m_max = -FLT_MAX;
+      for (int s = 0; s < gqa_kv_splits; s++) {
+        m_max = max(m_max, sm_m[base_slot + s]);
+      }
+      float sink_val = -FLT_MAX;
+      if (use_sinks) {
+        const int64_t sink_idx =
+            (use_query_sinks ? static_cast<int64_t>(q_token_idx) * num_heads : 0) +
+            head_idx;
+        sink_val = sinks[sink_idx] * M_LOG2E_F;
+        m_max = max(m_max, sink_val);
+      }
+      device T *out_row =
+          out + (static_cast<int64_t>(q_token_idx) * num_heads + head_idx) *
+                    HEAD_SIZE;
+      if (m_max == -FLT_MAX) {
+        gqa_zero_slice<T, HEAD_SIZE>(out_row, lane);
+        return;
+      }
+      float l_sum = 0.f;
+      float merged[SLICE] = {0.f};
+      for (int s = 0; s < gqa_kv_splits; s++) {
+        const float ms = sm_m[base_slot + s];
+        if (ms == -FLT_MAX) continue;
+        const float w = exp2(ms - m_max);
+        l_sum += sm_l[base_slot + s] * w;
+        const threadgroup float *src_o =
+            sm_o + (base_slot + s) * HEAD_SIZE + lane;
+#pragma unroll
+        for (int i = 0; i < FULL_SLICE; i++) {
+          merged[i] += w * src_o[i * 32];
+        }
+        if constexpr (TAIL_LANES > 0) {
+          if (static_cast<int>(lane) < TAIL_LANES) {
+            merged[FULL_SLICE] += w * src_o[FULL_SLICE * 32];
+          }
+        }
+      }
+      if (use_sinks) {
+        l_sum += exp2(sink_val - m_max);
+      }
+      const float inv_l = 1.f / (l_sum + kPagedAttentionSoftmaxEpsilon);
+      gqa_store_slice<T, HEAD_SIZE>(out_row, lane, merged, inv_l);
+      return;
+    }
+
     if (use_sinks) {
       const int64_t sink_idx =
-          (use_query_sinks ? static_cast<int64_t>(seq_idx) * num_heads : 0) +
+          (use_query_sinks ? static_cast<int64_t>(q_token_idx) * num_heads : 0) +
           head_idx;
       const float sink_val = sinks[sink_idx] * M_LOG2E_F;
       const float m_new = max(m, sink_val);
@@ -1561,31 +1866,23 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
       m = m_new;
     }
     const float inv_l = 1.f / (l + kPagedAttentionSoftmaxEpsilon);
-    device T *out_ptr =
-        out + (static_cast<int64_t>(seq_idx) * num_heads + head_idx) * HEAD_SIZE +
-        lane * SLICE;
-#pragma unroll
-    for (int i = 0; i < SLICE; i++) {
-      out_ptr[i] = T(acc[i] * inv_l);
-    }
+    gqa_store_slice<T, HEAD_SIZE>(
+        out + (static_cast<int64_t>(q_token_idx) * num_heads + head_idx) *
+                  HEAD_SIZE,
+        lane, acc, inv_l);
     return;
   }
 
   const float inv_l = 1.f / (l + kPagedAttentionSoftmaxEpsilon);
-
   const int64_t pidx = (use_compact_scratch
-      ? paged_attention_compact_offset(seq_idx, head_idx, num_heads, partition_offsets)
-      : (static_cast<int64_t>(seq_idx) * num_heads + head_idx) *
+      ? paged_attention_compact_offset(q_token_idx, head_idx, num_heads, partition_offsets)
+      : (static_cast<int64_t>(q_token_idx) * num_heads + head_idx) *
           max_num_partitions) + partition_idx;
   if (lane == 0) {
     max_logits[pidx] = m;
     exp_sums[pidx] = l;
   }
-  device T *out_ptr = out + pidx * HEAD_SIZE + lane * SLICE;
-#pragma unroll
-  for (int i = 0; i < SLICE; i++) {
-    out_ptr[i] = T(acc[i] * inv_l);
-  }
+  gqa_store_slice<T, HEAD_SIZE>(out + pidx * HEAD_SIZE, lane, acc, inv_l);
 }
 
 // Tiled paged attention kernel (paged_attention_tiled) is in
@@ -1728,11 +2025,6 @@ instantiate_paged_attention_v2(float, float, float, 32);
 instantiate_paged_attention_v2(bfloat16_t, bfloat16_t, bfloat16_t, 32);
 instantiate_paged_attention_v2(half, half, half, 32);
 
-// Compile only the dispatch domain, in FP16/BF16: head128 at every native
-// block size (Inkling's distance-bias decode), head256 with block16, and the
-// head256 block32 view used by the 16q/2kv hybrid geometry.
-// Partition sizing and 1-pass vs 2-pass output are runtime/function-constant
-// parameters, so one compiled kernel serves every partition width.
 #define instantiate_gqa_decode_inner(type, head_size, block_size)            \
   template [[host_name("paged_attention_gqa_decode_" #type "_hs" #head_size  \
                        "_bs" #block_size)]]                                  \
@@ -1745,8 +2037,11 @@ instantiate_paged_attention_v2(half, half, half, 32);
       device const type *q [[buffer(3)]],                                    \
       device const type *k_cache [[buffer(4)]],                              \
       device const type *v_cache [[buffer(5)]],                              \
+      const constant int &num_heads [[buffer(6)]],                           \
       const constant int &num_kv_heads [[buffer(8)]],                        \
       const constant float &scale [[buffer(9)]],                             \
+      const constant float &softcap                                          \
+      [[buffer(10), function_constant(use_softcap)]],                        \
       device const uint32_t *block_tables [[buffer(11)]],                    \
       device const uint32_t *context_lens [[buffer(12)]],                    \
       const constant int &max_num_blocks_per_seq [[buffer(13)]],             \
@@ -1760,20 +2055,27 @@ instantiate_paged_attention_v2(half, half, half, 32);
       [[buffer(20), function_constant(use_partitioning)]],                   \
       const device float *sinks                                              \
       [[buffer(21), function_constant(use_sinks)]],                          \
+      device const int32_t *cu_seqlens_q                                     \
+      [[buffer(22), function_constant(use_varlen_q)]],                       \
+      const constant int &num_seqs                                           \
+      [[buffer(23), function_constant(use_varlen_q)]],                       \
       device const type *relative_bias                                       \
       [[buffer(30), function_constant(use_relative_bias)]],                  \
+      threadgroup char *shared_mem [[threadgroup(0)]],                       \
       uint3 tg_pos [[threadgroup_position_in_grid]],                         \
       uint3 tg_per_grid [[threadgroups_per_grid]],                           \
       uint3 tptg [[threads_per_threadgroup]],                                \
       uint sg [[simdgroup_index_in_threadgroup]],                            \
       uint lane [[thread_index_in_simdgroup]]);
 
-#define instantiate_gqa_decode(type)                                         \
-  instantiate_gqa_decode_inner(type, 128, 8);                                \
-  instantiate_gqa_decode_inner(type, 128, 16);                               \
-  instantiate_gqa_decode_inner(type, 128, 32);                               \
-  instantiate_gqa_decode_inner(type, 256, 16);                               \
-  instantiate_gqa_decode_inner(type, 256, 32);
+#define instantiate_gqa_decode_head(head_size, type, block_size)             \
+  instantiate_gqa_decode_inner(type, head_size, block_size);
 
+#define instantiate_gqa_decode(type)                                         \
+  VLLM_METAL_KERNEL_HEAD_SIZES(instantiate_gqa_decode_head, type, 8)         \
+  VLLM_METAL_KERNEL_HEAD_SIZES(instantiate_gqa_decode_head, type, 16)        \
+  VLLM_METAL_KERNEL_HEAD_SIZES(instantiate_gqa_decode_head, type, 32)
+
+instantiate_gqa_decode(float);
 instantiate_gqa_decode(bfloat16_t);
 instantiate_gqa_decode(half);

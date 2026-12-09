@@ -15,7 +15,6 @@ from mlx_lm.utils import load_model as mlx_lm_load_model
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
 from vllm.logger import init_logger
 
-from vllm_metal import envs
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.patching import find_num_loops
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
@@ -602,13 +601,6 @@ class ModelLifecycle:
         if runner.model_args.get("model_type") == "inkling2_loop_text":
             from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
 
-            if envs.VLLM_METAL_DISABLE_GQA_DECODE:
-                # Per-token paged attention has no distance bias or per-query
-                # sinks, so there is no kernel for the switch to fall back to.
-                raise NotImplementedError(
-                    "Inkling Mini decodes only on the GQA decode kernel; unset "
-                    "VLLM_METAL_DISABLE_GQA_DECODE to serve it."
-                )
             config = runner.vllm_config
             if (
                 config.speculative_config is not None

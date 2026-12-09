@@ -29,8 +29,20 @@ from vllm_metal.attention.caches.turboquant import (
 from vllm_metal.metal import get_ops
 
 GQA_CONFIG = get_ops()._gqa_decode_config_for_test()
-GQA_GEOMETRIES = tuple(tuple(row) for row in GQA_CONFIG["geometries"])
-assert GQA_GEOMETRIES
+GQA_GEOMETRIES = (
+    (32, 8, 128, 16),
+    (24, 8, 128, 16),
+    (24, 4, 256, 16),
+    (24, 4, 256, 32),
+    (16, 2, 128, 16),
+    (16, 2, 256, 16),
+    (16, 2, 256, 32),
+    (8, 4, 256, 16),
+    (8, 2, 256, 16),
+    (16, 8, 256, 16),
+    (32, 16, 128, 16),
+)
+assert set(GQA_CONFIG["block_sizes"]) == {8, 16, 32}
 
 # Signed int8, unsigned uint8, and packed 4-, 5- (byte-straddling) and 2-bit K.
 K_QUANTS = ("q8_0", "uint8", "q4_0", "q5_0", "int2")

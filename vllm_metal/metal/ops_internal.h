@@ -33,48 +33,15 @@ enum class PagedDispatch {
   TiledPrefill, MixedPrefillDecode, MixedNaxPrefillDecode,
   NaxGroupedPrefill, TurboQuantDecode, Count
 };
-// Process-wide test diagnostic naming why a non-NAX/non-Tiled batch ran
-// `paged_attention` instead of `GqaDecode`.
+// Process-wide test diagnostic naming why a batch ran `paged_attention`
+// during the transition before multi-row window decode moves to GQA.
 enum class PagedFallbackReason {
   None,
   SpecVerifyWindow,
   NonTiledPrefill,
-  Disabled,
-  UnmarkedDecodeRows,
-  UnsupportedDtype,
-  LogitSoftcap,
-  ZeroSlidingWindow,
-  UnsupportedGeometry,
-  MissingLengthPlan,
-  UnknownGpuCores,
-  ScratchLimit,
-  ReducerThreadgroupMemory,
 };
 using hardware::detected_gpu_core_count;
 using hardware::gpu_core_count;
-// One measured dispatch table, also exposed read-only to numerical/routing
-// tests. Include the kernel page view so geometry and page admission cannot
-// drift independently. Model names are not routing inputs; the calibrated
-// work budget below is separate from functional geometry admission.
-struct GqaDecodeGeometry {
-  int num_heads;
-  int num_kv_heads;
-  int head_size;
-  int block_size;
-};
-constexpr std::array<GqaDecodeGeometry, 11> kGqaDecodeGeometries = {{
-    {32, 8, 128, 16},
-    {24, 8, 128, 16},
-    {24, 4, 256, 16},
-    {24, 4, 256, 32},
-    {16, 2, 128, 16},
-    {16, 2, 256, 16},
-    {16, 2, 256, 32},
-    {8, 4, 256, 16},
-    {8, 2, 256, 16},
-    {16, 8, 256, 16},
-    {32, 16, 128, 16},
-}};
 
 // A query head walks its partition serially, so partitions are the producer's
 // only parallelism over context length: 128 tokens below the work budget, 256
@@ -172,8 +139,6 @@ void record_paged_dispatch(
     int gqa_partitions = 0);
 void validate_window_seqlen_q(
     const array& query, const array& cu_seqlens_q, int window_seqlen_q);
-bool gqa_decode_geometry_supported(int num_heads, int num_kv_heads,
-                                   int head_size, int block_size);
 bool gqa_decode_kernel_supported(int num_heads, int num_kv_heads,
                                  int head_size, int block_size);
 std::string gqa_decode_kernel_name(
@@ -197,7 +162,7 @@ array paged_attention_primitive_fn(
     const array* mm_prefix_ranges = nullptr,
     int num_decode_requests = -1,
     int num_decode_tokens = 0,
-    int max_decode_context_len = 0, bool gqa_disabled = false,
+    int max_decode_context_len = 0,
     bool force_gqa = false,
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
     int nax_split_hint = -1, int nax_prefill_split_hint = -1,

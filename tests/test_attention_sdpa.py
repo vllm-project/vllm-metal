@@ -709,7 +709,6 @@ class _PagedRoutingOpsSpy:
         num_decode_requests: int = -1,
         num_decode_tokens: int = 0,
         max_decode_context_len: int = 0,
-        gqa_disabled: bool = False,
         gqa_length_plan: object = None,
         nax_split_hint: int = -1,
         nax_prefill_split_hint: int = -1,
@@ -718,7 +717,6 @@ class _PagedRoutingOpsSpy:
         self.calls[-1].block_tables = block_tables.tolist()
         self.calls[-1].block_size = block_size
         self.calls[-1].num_decode_requests = num_decode_requests
-        self.calls[-1].gqa_disabled = gqa_disabled
         self.calls[-1].mm_prefix_ranges = mm_prefix_ranges
         self.calls[-1].num_decode_tokens = num_decode_tokens
         self.calls[-1].max_decode_context_len = max_decode_context_len
@@ -856,14 +854,8 @@ class TestSDPAForward:
         assert captured["num_kv_heads"] == n_kv_heads
         assert captured["scale"] == head_dim**-0.5
 
-    @pytest.mark.parametrize("disabled", [False, True])
-    def test_gqa_policy_reaches_primitive(
-        self, monkeypatch: pytest.MonkeyPatch, disabled: bool
-    ) -> None:
-        """The environment escape hatch and scheduler decode count reach native code."""
-        from vllm_metal import envs
-
-        # Built first: creating the storage's VllmConfig also reads the switch.
+    def test_decode_count_reaches_primitive(self) -> None:
+        """The scheduler decode count reaches native code."""
         cache = make_kv_cache(
             num_layers=1,
             num_kv_heads=_N_KV_HEADS,
@@ -871,13 +863,6 @@ class TestSDPAForward:
             num_blocks=1,
             block_size=8,
             dtype=mx.float16,
-        )
-        monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", str(int(disabled)))
-        read_env = MagicMock(
-            wraps=envs.environment_variables["VLLM_METAL_DISABLE_GQA_DECODE"]
-        )
-        monkeypatch.setitem(
-            envs.environment_variables, "VLLM_METAL_DISABLE_GQA_DECODE", read_env
         )
         spy = _PagedRoutingOpsSpy()
         inner = _make_inner()
@@ -891,23 +876,12 @@ class TestSDPAForward:
             patch.object(sdpa_mod, "truncate_padded_output", return_value=zeros),
         ):
             sdpa_forward(inner, x, ctx, cache, layer_idx=0)
-            monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", str(int(not disabled)))
-            sdpa_forward(inner, x, ctx, cache, layer_idx=0)
-            assert spy.calls[-1].gqa_disabled is disabled
-            assert read_env.call_count == 1
-            next_ctx = _make_ctx(_SEQ_LEN)
-            next_ctx.num_decode_requests = 1
-            sdpa_forward(inner, x, next_ctx, cache, layer_idx=0)
-        assert read_env.call_count == 2
-        assert spy.calls[-1].gqa_disabled is not disabled
         assert spy.calls[-1].num_decode_requests == 1
 
-    @pytest.mark.parametrize("disabled", [False, True])
     @pytest.mark.parametrize("kind", ["decode", "mixed", "expanded_verify"])
     def test_gqa_batch_metadata_is_only_forwarded_for_ordinary_decode(
-        self, monkeypatch, disabled, kind
+        self, kind
     ) -> None:
-        monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", str(int(disabled)))
         if kind == "decode":
             decode, prefill = [([[0]], 1), ([[1]], 3)], []
         elif kind == "mixed":
@@ -938,7 +912,7 @@ class TestSDPAForward:
         zeros = mx.zeros((1, total, _N_HEADS * _HEAD_DIM), mx.float16)
         # Ordinary decode rows: the whole decode batch, or the leading decode
         # rows of a mixed batch.
-        eligible = not disabled and kind in ("decode", "mixed")
+        eligible = kind in ("decode", "mixed")
         with (
             patch.object(sdpa_mod, "get_ops", return_value=spy),
             patch.object(sdpa_mod, "truncate_padded_output", return_value=zeros),
@@ -975,11 +949,7 @@ class TestSDPAForward:
                     assert spy.calls[-1].gqa_length_plan == next_plan
                     assert spy.calls[-1].num_decode_requests == len(next_plan)
 
-    @pytest.mark.parametrize("disabled", [False, True])
-    def test_turboquant_decode_batch_forwards_gqa_metadata(
-        self, monkeypatch, disabled
-    ) -> None:
-        monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", str(int(disabled)))
+    def test_turboquant_decode_batch_forwards_gqa_metadata(self) -> None:
         head_dim = 64
         prepare_grouped([([[0]], 1), ([[1]], 3)], [], (8,))
         ctx = get_context()
@@ -1020,8 +990,6 @@ class TestSDPAForward:
         prefill = [([[2] * 32], 256, 0)] if kind != "decode" else []
         prepare_grouped(decode, prefill, (8,))
         ctx = get_context()
-        # Disabling GQA does not disable native mixed-batch separation.
-        ctx.gqa_disabled = True
         spy = _PagedRoutingOpsSpy()
         work = MagicMock(wraps=sdpa_mod.nax_tile_work)
         monkeypatch.setattr(sdpa_mod, "nax_tile_work", work)

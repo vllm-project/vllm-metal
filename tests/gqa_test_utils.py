@@ -24,7 +24,6 @@ def _primitive(
     maximum,
     host_lengths,
     *,
-    gqa_disabled=False,
     max_decode_context_len=None,
 ):
     """Build an ordinary decode node without evaluating its lazy output."""
@@ -49,7 +48,6 @@ def _primitive(
         max_decode_context_len=(
             maximum if max_decode_context_len is None else max_decode_context_len
         ),
-        gqa_disabled=gqa_disabled,
         **routing,
     )
     return out
@@ -278,7 +276,6 @@ def _run_primitive(
     num_decode_requests: int = -1,
     num_decode_tokens: int = 0,
     max_decode_context_len: int = 0,
-    gqa_disabled: bool = False,
     num_query_heads: int = NUM_QUERY_HEADS,
     num_kv_heads: int = NUM_KV_HEADS,
     head_size: int = HEAD_SIZE,
@@ -392,6 +389,7 @@ def _run_primitive(
             sliding_window=sliding_window,
             sinks=sinks,
             relative_bias=relative_bias,
+            softcap=softcap,
         )
     elif turboquant:
         out = get_ops().turboquant_paged_attention_primitive(
@@ -434,7 +432,6 @@ def _run_primitive(
             num_decode_requests=num_decode_requests,
             num_decode_tokens=num_decode_tokens,
             max_decode_context_len=max_decode_context_len,
-            gqa_disabled=gqa_disabled,
             gqa_length_plan=length_plan,
             sinks=sinks,
             relative_bias=relative_bias,
