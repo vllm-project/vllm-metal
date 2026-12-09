@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,9 @@ from huggingface_hub import constants as hf_constants
 from mlx.utils import tree_flatten
 from mlx_lm import utils as mlx_lm_utils
 from mlx_lm.models import gemma4_text
+from mlx_vlm.models.inkling2.config import TextConfig as Inkling2TextConfig
+from mlx_vlm.models.inkling2.language import LanguageModel as Inkling2LanguageModel
+from mlx_vlm.models.switch_layers import SwitchLinear as VLMSwitchLinear
 
 import vllm_metal.gguf.loader as gguf_loader
 from tests.gguf_kquant_fixtures import (
@@ -601,8 +605,8 @@ def test_resolve_arch_rejects_unsupported_gguf_archs(gguf_arch, config_model_typ
 
     assert str(unsupported.value) == (
         f"Architecture {gguf_arch!r} is not supported; the GGUF loader supports "
-        "['gemma3', 'gemma4', 'llama', 'qwen2', 'qwen3', 'qwen35', 'qwen35moe', "
-        "'qwen3moe']."
+        "['gemma3', 'gemma4', 'inkling2_loop', 'llama', 'qwen2', 'qwen3', 'qwen35', "
+        "'qwen35moe', 'qwen3moe']."
     )
 
 
@@ -2422,3 +2426,260 @@ def test_gemma4_loader_round_trip_with_dead_kv_shared_tensors(tmp_path, gemma4_a
         rtol=0,
         atol=float(np.abs(expected).max()) * 1e-6,
     )
+
+
+# Layers 1 and 5 attend globally with static k/v kernels. Layers 2-5 loop twice,
+# so the second pass reads messages from two blocks.
+_INKLING2_TEXT_CONFIG = {
+    "model_type": "inkling2_loop_text",
+    "hidden_size": 64,
+    "num_hidden_layers": 6,
+    "vocab_size": 64,
+    "unpadded_vocab_size": 60,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 16,
+    "swa_num_attention_heads": 4,
+    "swa_num_key_value_heads": 2,
+    "swa_head_dim": 16,
+    "d_rel": 4,
+    "rel_extent": 16,
+    "sliding_window_size": 4,
+    "local_layer_ids": [0, 2, 3, 4],
+    "log_scaling_n_floor": 4,
+    "n_layers_per_attn_res_block": 2,
+    "n_routed_experts": 4,
+    "num_experts_per_tok": 2,
+    "intermediate_size": 32,
+    "loop_config": {"core_start": 2, "core_end": 6, "num_passes": 2, "gate_rank": 8},
+}
+
+# mlx-vlm parameter (after ``model.layers.N.``) -> the tensor llama.cpp writes
+# for it (after ``blk.N.``); the short-conv and the static k/v kernels both
+# convert to ``*_conv``.
+_INKLING2_LIVE_TO_GGUF_LAYER = {
+    "input_layernorm.weight": "attn_norm.weight",
+    "q_input_layernorm.weight": "attn_q_inp_norm.weight",
+    "k_input_layernorm.weight": "attn_k_inp_norm.weight",
+    "v_input_layernorm.weight": "attn_v_inp_norm.weight",
+    "post_attention_layernorm.weight": "ffn_norm.weight",
+    "attention_input.query": "attn_res_query.weight",
+    "mlp_input.query": "ffn_res_query.weight",
+    "self_attn.q_proj.weight": "attn_q.weight",
+    "self_attn.k_proj.weight": "attn_k.weight",
+    "self_attn.v_proj.weight": "attn_v.weight",
+    "self_attn.o_proj.weight": "attn_output.weight",
+    "self_attn.gate_proj.weight": "attn_gate.weight",
+    "self_attn.r_proj.weight": "attn_rel.weight",
+    "self_attn.sink_proj.weight": "attn_sink_proj.weight",
+    "self_attn.q_scale": "attn_q_clip.weight",
+    "self_attn.rel_scale": "attn_rel_clip.weight",
+    "self_attn.rel_proj": "attn_rel_bias.weight",
+    "self_attn.k_sconv.conv.weight": "attn_k_conv.weight",
+    "self_attn.k_sconv.static_weight": "attn_k_conv.weight",
+    "self_attn.k_sconv.weight_proj.weight": "attn_k_conv_proj.weight",
+    "self_attn.v_sconv.conv.weight": "attn_v_conv.weight",
+    "self_attn.v_sconv.static_weight": "attn_v_conv.weight",
+    "self_attn.v_sconv.weight_proj.weight": "attn_v_conv_proj.weight",
+    "attn_sconv.conv.weight": "attn_post_conv.weight",
+    "mlp_sconv.conv.weight": "ffn_post_conv.weight",
+    "mlp.gate_weight": "ffn_gate_inp.weight",
+    "mlp.e_score_correction_bias": "exp_probs_b.bias",
+    "mlp.switch_mlp.down_proj.weight": "ffn_down_exps.weight",
+    "controllers.attn.down_weight": "loop_q_ctrl_down.weight",
+    "controllers.attn.gain_weight": "loop_q_ctrl_gain.weight",
+    "controllers.attn.forget_weight": "loop_q_ctrl_forget.weight",
+    "controllers.k.down_weight": "loop_k_ctrl_down.weight",
+    "controllers.k.gain_weight": "loop_k_ctrl_gain.weight",
+    "controllers.k.forget_weight": "loop_k_ctrl_forget.weight",
+    "controllers.v.down_weight": "loop_v_ctrl_down.weight",
+    "controllers.v.gain_weight": "loop_v_ctrl_gain.weight",
+    "controllers.v.forget_weight": "loop_v_ctrl_forget.weight",
+    "controllers.mlp.down_weight": "loop_ffn_ctrl_down.weight",
+    "controllers.mlp.gain_weight": "loop_ffn_ctrl_gain.weight",
+    "controllers.mlp.forget_weight": "loop_ffn_ctrl_forget.weight",
+}
+_INKLING2_LIVE_TO_GGUF_GLOBAL = {
+    "model.embed_tokens.weight": "token_embd.weight",
+    "model.embed_norm.weight": "token_embd_norm.weight",
+    "model.norm.weight": "output_norm.weight",
+    "model.final_input.query": "output_res_query.weight",
+    "lm_head.weight": "output.weight",
+}
+# The tensors a Q8_0 file quantizes, all of them module weights; the rest stay F32.
+_INKLING2_Q8_0_TENSORS = frozenset(
+    {
+        "attn_q.weight",
+        "attn_k.weight",
+        "attn_v.weight",
+        "attn_output.weight",
+        "attn_gate.weight",
+        "attn_rel.weight",
+        "attn_sink_proj.weight",
+        "attn_k_conv_proj.weight",
+        "attn_v_conv_proj.weight",
+        "ffn_gate_up_exps.weight",
+        "ffn_down_exps.weight",
+        "token_embd.weight",
+        "output.weight",
+    }
+)
+
+
+def _q8_0_exact(rng: np.random.Generator, shape: tuple) -> np.ndarray:
+    """Values Q8_0 stores exactly: each 32-wide block spans codes up to 127."""
+    codes = rng.integers(-127, 128, size=shape)
+    codes[..., ::32] = 127
+    return (codes / 512).astype(np.float32)
+
+
+def _inkling2_llama_cpp_tensors(params: dict[str, np.ndarray]) -> dict:
+    """What llama.cpp's Inkling 2 converter writes for mlx-vlm's parameters."""
+    params = dict(params)
+    core_start = _INKLING2_TEXT_CONFIG["loop_config"]["core_start"]
+    tensors = {}
+
+    for offset, queries in enumerate(params.pop("model.message_queries")):
+        tensors[f"blk.{core_start + offset}.loop_msg_query.weight"] = queries
+    for layer_index in range(_INKLING2_TEXT_CONFIG["num_hidden_layers"]):
+        experts = f"model.layers.{layer_index}.mlp.switch_mlp"
+        gate_rows = params.pop(f"{experts}.gate_proj.weight")
+        up_rows = params.pop(f"{experts}.up_proj.weight")
+        tensors[f"blk.{layer_index}.ffn_gate_up_exps.weight"] = np.concatenate(
+            (gate_rows, up_rows), axis=1
+        )
+
+    for path, value in params.items():
+        if path in _INKLING2_LIVE_TO_GGUF_GLOBAL:
+            tensors[_INKLING2_LIVE_TO_GGUF_GLOBAL[path]] = value
+            continue
+        _, _, layer_index, leaf = path.split(".", 3)
+        if leaf.endswith("conv.weight"):
+            value = value[..., 0]
+        elif leaf.endswith("static_weight"):
+            value = value[::-1].T
+        elif leaf == "self_attn.rel_proj":
+            value = value.T
+        tensors[f"blk.{layer_index}.{_INKLING2_LIVE_TO_GGUF_LAYER[leaf]}"] = value
+    return tensors
+
+
+def _build_inkling2_fixture(
+    tmp_path: Path,
+    *,
+    quant_type=QT.F32,
+    quant_overrides: dict[str, QT] | None = None,
+) -> tuple[str, Inkling2LanguageModel]:
+    """Write a tiny Inkling 2 Mini GGUF; return it and the model it came from.
+
+    Module weights take values Q8_0 stores exactly, so a Q8_0 file loads the
+    same model.
+    """
+    config = {"model_type": "inkling2_loop", "text_config": _INKLING2_TEXT_CONFIG}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    source = Inkling2LanguageModel(Inkling2TextConfig.from_dict(_INKLING2_TEXT_CONFIG))
+    module_weights = {
+        f"{path}.weight"
+        for path, module in source.named_modules()
+        if isinstance(module, (nn.Linear, nn.Embedding, VLMSwitchLinear))
+    }
+    rng = np.random.default_rng(0)
+    params = {}
+    for path, param in tree_flatten(source.parameters()):
+        if path in module_weights:
+            params[path] = _q8_0_exact(rng, param.shape)
+        else:
+            value = rng.standard_normal(param.shape, dtype=np.float32) * 0.25
+            params[path] = (
+                value + 1 if path.endswith(("norm.weight", "_scale")) else value
+            )
+    source.load_weights([(path, mx.array(value)) for path, value in params.items()])
+
+    tensors = _inkling2_llama_cpp_tensors(params)
+    gguf_path = tmp_path / "inkling2.gguf"
+    _write_gguf(
+        gguf_path,
+        "inkling2_loop",
+        {
+            name: (
+                "q"
+                if re.sub(r"^blk\.\d+\.", "", name) in _INKLING2_Q8_0_TENSORS
+                else "f",
+                value.shape,
+            )
+            for name, value in tensors.items()
+        },
+        quant_type=quant_type,
+        quant_overrides=quant_overrides,
+        values=tensors,
+    )
+    return str(gguf_path), source
+
+
+@pytest.mark.parametrize("quant_type", [QT.F32, QT.Q8_0], ids=["plain", "q8_0"])
+def test_inkling2_loads_the_model_it_was_converted_from(tmp_path, quant_type):
+    gguf_path, source = _build_inkling2_fixture(tmp_path, quant_type=quant_type)
+    tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+    expected = np.array(source(tokens).logits)
+
+    model = GGUFModelLoader(
+        gguf_path, config_dir=tmp_path, target_dtype=mx.float32, use_mlx_vlm=True
+    ).load()
+    logits = np.array(model.language_model(tokens).logits)
+
+    np.testing.assert_allclose(
+        logits, expected, rtol=0, atol=float(np.abs(expected).max()) * 1e-5
+    )
+
+
+def test_inkling2_keeps_queries_and_router_float32_under_bfloat16(tmp_path):
+    gguf_path, _ = _build_inkling2_fixture(tmp_path)
+
+    model = GGUFModelLoader(
+        gguf_path, config_dir=tmp_path, target_dtype=mx.bfloat16, use_mlx_vlm=True
+    ).load()
+
+    kept = [
+        path
+        for path, value in tree_flatten(model.language_model.parameters())
+        if value.dtype == mx.float32
+    ]
+    assert sorted(kept) == sorted(
+        [
+            "model.final_input.query",
+            "model.message_queries",
+            *(f"model.layers.{i}.mlp_input.query" for i in range(6)),
+            *(f"model.layers.{i}.attention_input.query" for i in range(1, 6)),
+            *(f"model.layers.{i}.mlp.e_score_correction_bias" for i in range(6)),
+            *(f"model.layers.{i}.mlp.gate_weight" for i in range(6)),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("gguf_name", "param_path"),
+    [
+        (
+            "blk.2.loop_q_ctrl_down.weight",
+            "model.layers.2.controllers.attn.down_weight",
+        ),
+        ("blk.0.ffn_gate_inp.weight", "model.layers.0.mlp.gate_weight"),
+    ],
+    ids=["loop_controller", "router"],
+)
+def test_inkling2_dequantizes_quantized_controllers_and_router(
+    tmp_path, gguf_name, param_path
+):
+    gguf_path, source = _build_inkling2_fixture(
+        tmp_path, quant_overrides={gguf_name: QT.Q8_0}
+    )
+    expected = _gguf_dense(gguf_path, gguf_name)
+    unquantized = np.array(dict(tree_flatten(source.parameters()))[param_path])
+
+    model = GGUFModelLoader(
+        gguf_path, config_dir=tmp_path, target_dtype=mx.float32, use_mlx_vlm=True
+    ).load()
+    loaded = dict(tree_flatten(model.language_model.parameters()))[param_path]
+
+    np.testing.assert_array_equal(np.array(loaded), expected)
+    assert not np.array_equal(expected, unquantized)

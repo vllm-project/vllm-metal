@@ -2486,6 +2486,7 @@ class TestStartPagedForwardSelectiveLogits:
         prefill_reqs: list[mr.PrefillRequest],
         *,
         num_logits_rows: int,
+        head_width: int = 16,
         decode_reqs: list[tuple[str, mr.RequestState]] | None = None,
         spec_tokens: dict[str, list[int]] | None = None,
     ) -> dict[str, object]:
@@ -2499,7 +2500,10 @@ class TestStartPagedForwardSelectiveLogits:
                 None if logits_indices is None else logits_indices.tolist()
             )
             return mr.TargetModelForwardOutput(
-                logits=mx.zeros((1, num_logits_rows, 16)),
+                logits=mx.broadcast_to(
+                    mx.arange(head_width, dtype=mx.float32),
+                    (1, num_logits_rows, head_width),
+                ),
             )
 
         def capture_prepare_grouped(*_args, all_rows_consumed, **_kwargs):
@@ -2539,6 +2543,19 @@ class TestStartPagedForwardSelectiveLogits:
             free_encoder_mm_hashes=[],
             num_spec_tokens_to_schedule=1,
         )
+
+    def test_forward_excludes_padded_vocabulary_columns(self, monkeypatch) -> None:
+        runner = self._make_runner()
+        self._run(
+            runner,
+            monkeypatch,
+            [self._make_prefill("r0", [1])],
+            num_logits_rows=1,
+            head_width=17,
+        )
+        state = runner._execute_model_state
+        assert state is not None and state.logits is not None
+        assert state.logits.tolist() == [[list(range(16))]]
 
     def test_requests_only_the_sampled_prefill_rows(self, monkeypatch) -> None:
         # Two prefills of 3 and 2 tokens pack 5 rows; only rows 2 and 4 sample.
@@ -3880,26 +3897,6 @@ class TestDeferredDecodeSampleThreading:
 
         assert streams[0] == streams[1]
         assert len({row[0] for row in streams[0]}) > 1
-
-    def test_deferred_random_step_never_samples_padded_vocab(self) -> None:
-        """Columns past the model vocab must be unreachable even when a
-        padded column holds the largest logit."""
-        runner = make_stub_runner(model_args={"vocab_size": 4})
-        runner._native_sampling_enabled = True
-        state = self._random_decode_state()
-        runner._paged_request_seq_lens = {"r0": 1}
-        paged_state = self._paged_state(runner, [("r0", state)])._replace(
-            logits=mx.array([[[0.0, 10.0, 0.0, 0.0, 99.0]]])
-        )
-        runner._execute_model_state = paged_state
-        runner._decode_pipeline.begin_step(
-            mr.PipelineGateDecision(eligible=True, reason="eligible")
-        )
-
-        output = runner.sample_tokens(grammar_output=None)
-        result = output.get_output()
-
-        assert result.sampled_token_ids == [[1]]
 
     def test_submit_advances_bookkeeping_and_returns_async_output(self) -> None:
         # Arrange

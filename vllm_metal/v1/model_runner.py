@@ -1785,6 +1785,8 @@ class MetalModelRunner:
             self._submit_paged_forward_outputs(pp_send_handle)
         else:
             assert logits is not None
+            if logits.shape[-1] > self._vocab_size:
+                logits = logits[..., : self._vocab_size]
             # Runtime-owned forward side effects may not be forced by
             # evaluating logits alone, so submit the complete output set.
             forward_outputs = [logits]
@@ -3364,7 +3366,6 @@ class MetalModelRunner:
         tokens = SamplingBatch.native_sample_tokens(
             logits[0, : len(decode_reqs), :],
             [state.sampling_params for _, state in decode_reqs],
-            vocab_size=self._vocab_size,
             next_native_rng_key=(
                 self._next_native_sample_key if self._native_sampling_enabled else None
             ),

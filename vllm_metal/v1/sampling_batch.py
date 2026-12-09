@@ -106,18 +106,6 @@ class SamplingBatch:
         )
 
     @property
-    def max_num_logprobs(self) -> int | None:
-        """Return the batch-wide sample-logprobs request, if any."""
-        requested = [
-            sampling_params.logprobs
-            for sampling_params in self.sampling_params_list
-            if sampling_params.logprobs is not None
-        ]
-        if any(num_logprobs == -1 for num_logprobs in requested):
-            raise NotImplementedError("Metal runner does not support logprobs=-1 yet")
-        return max(requested) if requested else None
-
-    @property
     def needs_logprobs(self) -> bool:
         return any(
             sampling_params.num_logprobs is not None
@@ -284,19 +272,16 @@ class SamplingBatch:
         logits_2d: mx.array,
         sampling_params_list: Sequence[SamplingParams],
         *,
-        vocab_size: int,
         next_native_rng_key: Callable[[], mx.array] | None,
         output_lengths: Sequence[int],
     ) -> mx.array:
-        """Build the lazy native token graph for an eligible batch.
+        """Build the lazy native token graph from vocabulary-width logits.
 
         ``output_lengths`` holds the tokens already generated per row. Each
         seeded row draws from :func:`native_sampling_key` instead of the shared
         step key.
 
-        Uses greedy argmax when the batch allows it. Otherwise the shared Metal
-        sampler draws from the first ``vocab_size`` logits to exclude padded
-        LM-head columns. The caller owns evaluation and RNG state.
+        The caller owns evaluation and RNG state.
         ``next_native_rng_key`` advances the engine counter only when an unseeded
         random row needs a draw.
         Raises on batches neither native path admits — the caller must not
@@ -319,7 +304,7 @@ class SamplingBatch:
                 for sp in sampling_params_list
             )
             return cls._native_random_tokens(
-                logits_2d[..., :vocab_size],
+                logits_2d,
                 sampling_params_list,
                 next_native_rng_key() if needs_engine_key else None,
                 row_keys=row_keys,
@@ -581,14 +566,12 @@ class SamplingBatch:
         matching vLLM, which prefers the specific IDs over ``logprobs``.
         """
         token_ids_by_row: dict[int, list[int]] = {}
-        for i, sampling_params in enumerate(self.sampling_params_list):
-            if sampling_params.logprob_token_ids:
-                token_ids_by_row[i] = list(sampling_params.logprob_token_ids)
-        topk_requests = [
-            (i, sampling_params.logprobs)
-            for i, sampling_params in enumerate(self.sampling_params_list)
-            if i not in token_ids_by_row and sampling_params.logprobs is not None
-        ]
+        topk_requests = []
+        for i, params in enumerate(self.sampling_params_list):
+            if params.logprob_token_ids:
+                token_ids_by_row[i] = params.logprob_token_ids
+            elif (k := params.logprobs) is not None:
+                topk_requests.append((i, self.vocab_size if k == -1 else k))
         return token_ids_by_row, topk_requests
 
     @property
@@ -613,12 +596,11 @@ class SamplingBatch:
         each row's token IDs from them, so top-k rows rank the values
         ``--logprobs-mode`` selects.
         """
-        max_num_logprobs = self.max_num_logprobs
         if self.mixes_topk_and_specific_logprobs:
             return -1, None
         token_ids_by_row, topk_requests = self._split_logprob_requests()
         if not token_ids_by_row:
-            return max_num_logprobs, None
+            return max((k for _, k in topk_requests), default=None), None
         for i, _ in topk_requests:
             token_ids_by_row[i] = []
         return None, token_ids_by_row
@@ -640,11 +622,12 @@ class SamplingBatch:
             )
         logprobs = output.logprobs_tensors.logprobs
         sampled = output.sampled_token_ids[:, 0]
-        token_ids_by_row, topk_requests = self._split_logprob_requests()
+        specific_ids, topk_requests = self._split_logprob_requests()
         max_topk = max(num_logprobs for _, num_logprobs in topk_requests)
         topk_token_ids = torch.topk(logprobs, max_topk, dim=-1).indices
+        token_ids_by_row: dict[int, list[int] | torch.Tensor] = dict(specific_ids)
         for i, num_logprobs in topk_requests:
-            token_ids_by_row[i] = topk_token_ids[i, :num_logprobs].tolist()
+            token_ids_by_row[i] = topk_token_ids[i, :num_logprobs]
         tensors = sampler.gather_specific_token_logprobs(
             logprobs, token_ids_by_row, sampled.long()
         )
@@ -822,7 +805,6 @@ def sample_from_logits(
         tokens = SamplingBatch.native_sample_tokens(
             logits_2d,
             batch.sampling_params_list,
-            vocab_size=batch.vocab_size,
             next_native_rng_key=next_native_rng_key,
             output_lengths=batch.output_lengths,
         )

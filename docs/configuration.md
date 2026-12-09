@@ -76,6 +76,11 @@ The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler conf
 The MLX backend supports `--async-scheduling-depth 2` (the default); larger
 depths are rejected. `--masked-token-ids` is not supported on MLX.
 
+## Full-vocabulary output logprobs
+
+For MLX text generation, set `--max-logprobs -1` to allow full-vocabulary
+output logprobs (`logprobs=-1`). Diffusion models reject this request.
+
 ## Speculative Decoding
 
 Pass `--speculative-config` with a JSON object to enable speculative decoding.

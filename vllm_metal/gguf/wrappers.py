@@ -86,7 +86,7 @@ class GGUFLinear(nn.Module):
 
 
 class GGUFSwitchLinear(nn.Module):
-    """Quantized MoE experts: a drop-in for mlx-lm's ``SwitchLinear``.
+    """Quantized MoE experts: a drop-in for mlx-lm's and mlx-vlm's ``SwitchLinear``.
 
     ``SwitchGLU`` calls it as ``(x, indices, sorted_indices=...)``; the tensor's
     rows hold the experts stacked, ``out_features // num_experts`` rows each.

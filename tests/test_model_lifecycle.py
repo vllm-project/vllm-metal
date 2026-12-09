@@ -1178,8 +1178,8 @@ class TestModelLifecycle:
         .gguf) delegates the whole load to ``GGUFModelLoader`` (lazily imported)
         and never calls generic ``mlx_lm.load`` — detection-routed like the AWQ
         branch, no env flag. The lifecycle threads the ``.gguf`` path from
-        ``model_config.model_weights``, the config directory, and derived dtype
-        to the owner. The frontend's tokenizer is not a model-loader input.
+        ``model_config.model_weights``, the config directory, derived dtype and
+        the mlx-vlm choice to the owner. The frontend's tokenizer is not a model-loader input.
         """
         fake_model = SimpleNamespace(config=_text_config())
         loader_calls: list[dict[str, object]] = []
@@ -1193,6 +1193,7 @@ class TestModelLifecycle:
                 config_dir: str,
                 target_dtype: object,
                 expert_cache_bytes: int,
+                use_mlx_vlm: bool,
             ) -> None:
                 self.expert_store = None
                 loader_calls.append(
@@ -1200,6 +1201,7 @@ class TestModelLifecycle:
                         "gguf_path": gguf_path,
                         "config_dir": config_dir,
                         "target_dtype": target_dtype,
+                        "use_mlx_vlm": use_mlx_vlm,
                     }
                 )
 
@@ -1242,10 +1244,68 @@ class TestModelLifecycle:
         call = loader_calls[0]
         assert call["gguf_path"] == "stub-model.gguf"
         assert call["config_dir"] == str(config_dir)
+        assert call["use_mlx_vlm"] is False
         assert call["target_dtype"] is not None, (
             "lifecycle must derive target_dtype from runner.model_config.dtype "
             "and thread it to the owner"
         )
+
+    def test_inkling_gguf_serves_its_language_model(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The GGUF loader builds the whole mlx-vlm model. The runner holds its
+        language model, as for the checkpoint, so Inkling's load checks run."""
+        text_model = SimpleNamespace(
+            config=_text_config(model_type="inkling2_loop_text")
+        )
+        model = SimpleNamespace(
+            config=_text_config(model_type="inkling2_loop"), language_model=text_model
+        )
+        loader_use_mlx_vlm: list[bool] = []
+
+        class _StubGGUFLoader:
+            def __init__(
+                self,
+                gguf_path: str,
+                *,
+                config_dir: str,
+                target_dtype: object,
+                expert_cache_bytes: int,
+                use_mlx_vlm: bool,
+            ) -> None:
+                self.expert_store = None
+                loader_use_mlx_vlm.append(use_mlx_vlm)
+
+            def load(self) -> object:
+                return model
+
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm_metal.gguf.loader",
+            SimpleNamespace(GGUFModelLoader=_StubGGUFLoader),
+        )
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        lifecycle, runner = _make_lifecycle(
+            model_config=_runner_model_config(
+                model=str(config_dir),
+                quantization="gguf",
+                model_weights="stub-model.gguf",
+                hf_config=SimpleNamespace(model_type="inkling2_loop"),
+            )
+        )
+        runner.vllm_config.speculative_config = SimpleNamespace(
+            method="ngram", draft_load_config=None, draft_model_config=None
+        )
+
+        with pytest.raises(
+            NotImplementedError,
+            match="Inkling Mini currently requires single-GPU text generation",
+        ):
+            lifecycle.load()
+
+        assert runner.model is text_model
+        assert loader_use_mlx_vlm == [True]
 
     def test_non_gguf_model_does_not_route_or_import_gguf(
         self,
