@@ -15,9 +15,7 @@ import pytest
 from tests.gqa_test_utils import (
     GQA_PARTITION_SIZE,
     _assert_close,
-    _assert_fallback,
     _dispatch_family,
-    _fallback_reason,
     _mixed_call,
     _mixed_inputs,
     _primitive,
@@ -104,7 +102,6 @@ def test_core_count_override_changes_default_routing() -> None:
         )
         assert _dispatch_family() == "gqa_decode"
         assert ops.last_gqa_partition_size() == 128
-        assert _fallback_reason() == ""
         _assert_close(out, ref, mx.bfloat16)
         ops._override_detected_gpu_core_count_for_test(10)
         out, ref = _run_primitive(
@@ -116,7 +113,6 @@ def test_core_count_override_changes_default_routing() -> None:
         )
         assert _dispatch_family() == "gqa_decode"
         assert ops.last_gqa_partition_size() == 256
-        assert _fallback_reason() == ""
         _assert_close(out, ref, mx.bfloat16)
     finally:
         _restore_test_gpu_cores()
@@ -135,7 +131,6 @@ def test_unknown_core_count_uses_fallback_core_estimate_on_gqa() -> None:
             num_decode_requests=1,
         )
         assert _dispatch_family() == "gqa_decode"
-        assert _fallback_reason() == ""
         _assert_close(out, ref, mx.bfloat16)
     finally:
         _restore_test_gpu_cores()
@@ -217,7 +212,6 @@ def test_all_supported_geometries_take_universal_gqa_decode(q, kv, head, block_s
         native_reference=True,
     )
     assert _dispatch_family() == "gqa_decode"
-    assert _fallback_reason() == ""
     _assert_close(out, ref, mx.bfloat16)
 
 
@@ -232,7 +226,6 @@ def test_unmarked_multi_request_decode_takes_gqa(num_decode_requests):
         num_decode_requests=num_decode_requests,
     )
     assert _dispatch_family() == "gqa_decode"
-    assert _fallback_reason() == ""
     _assert_close(out, ref, mx.float16)
 
 
@@ -246,7 +239,6 @@ def test_unmarked_single_row_takes_gqa(num_decode_requests):
         num_decode_requests=num_decode_requests,
     )
     assert _dispatch_family() == "gqa_decode"
-    assert _fallback_reason() == ""
     _assert_close(out, ref, mx.float16)
 
 
@@ -262,7 +254,6 @@ def test_prefill_and_mixed_batches_stay_off_gqa(query_lens):
         num_decode_requests=1 if len(query_lens) == 2 else 0,
     )
     assert _dispatch_family() in {"nax_prefill", "tiled_prefill"}
-    assert _fallback_reason() == ""
     _assert_close(out, ref, mx.float16)
 
 
@@ -297,7 +288,6 @@ def _assert_mixed_matches_standalone(inputs, lengths, family, partition, **routi
     )
     assert ops.last_gqa_partition_size() == partition
     assert ops.last_gqa_num_requests() == rows
-    assert _fallback_reason() == ""
     pure = _primitive(
         inputs["query"][:rows],
         inputs["key_cache"],
@@ -400,7 +390,7 @@ def test_mixed_prefix_plan_must_match_decode_rows(plan_lengths):
         _mixed_call(inputs, max_seq_len=3, gqa_length_plan=plan)
 
 
-def test_spec_window_does_not_switch_kernel_family() -> None:
+def test_spec_window_routes_to_gqa_window() -> None:
     out, ref = _run_primitive(
         [32768 + 4],
         mx.float16,
@@ -409,8 +399,8 @@ def test_spec_window_does_not_switch_kernel_family() -> None:
         window_seqlen_q=4,
         query_lens=[4],
     )
-    assert _dispatch_family().startswith("window_")
-    assert _fallback_reason() == "spec_verify_window"
+    assert _dispatch_family() == "gqa_window"
+    assert get_ops().last_gqa_num_partitions() > 1
     _assert_close(out, ref, mx.float16)
 
 
@@ -424,7 +414,6 @@ def test_softcap_routes_to_universal_gqa_decode():
             softcap=2.0,
         )
         assert _dispatch_family() == "gqa_decode"
-        assert _fallback_reason() == ""
     _assert_close(out, ref, mx.float16)
 
 
@@ -485,7 +474,6 @@ def test_turboquant_shares_the_work_budget(kv_len, expected_partition) -> None:
 def test_matching_float32_takes_universal_gqa_decode() -> None:
     out, ref = _run_primitive([32768], mx.float32, interleaved=True, seed=11)
     assert _dispatch_family() == "gqa_decode"
-    assert _fallback_reason() == ""
     _assert_close(out, ref, mx.float32)
 
 
@@ -667,7 +655,6 @@ def test_mixed_decode_prefix_takes_windowed_gqa(mixed_family) -> None:
     with _gpu_cores(20):
         stepped = _mixed_call(inputs, gqa_length_plan=plan)
         assert ops.last_gqa_partition_size() == 128
-        assert _fallback_reason() == ""
     rows = len(lengths)
     _assert_close(mixed[:rows], stepped[:rows], mx.bfloat16)
     assert mx.array_equal(mixed[rows:], stepped[rows:]).item()
@@ -713,7 +700,6 @@ def test_short_and_windowed_decode_select_direct_or_p128(
             gqa_lengths=lengths,
         )
         assert _dispatch_family() == "gqa_decode"
-        assert _fallback_reason() == ""
         assert ops.last_gqa_partition_size() == expected_partition
         assert ops.last_gqa_num_partitions() == expected_num_partitions
     _assert_close(out, ref, mx.bfloat16)
@@ -777,29 +763,17 @@ def test_score_terms_route_to_gqa_decode(
             **feature,
         )
         assert _dispatch_family() == "gqa_decode"
-        assert _fallback_reason() == ""
         assert ops.last_gqa_num_partitions() == expected_partitions
     _assert_close(out, ref, mx.bfloat16)
 
 
-def test_non_tiled_prefill_fallback_reason_and_zero_window_gqa() -> None:
+def test_float32_prefill_and_zero_window_route_to_gqa_decode() -> None:
     ops = get_ops()
-    out = ops.paged_attention_primitive(
-        mx.ones((2, 32, 128), mx.float32),
-        mx.ones((4, 16, 8, 128), mx.float32),
-        mx.ones((4, 16, 8, 128), mx.float32),
-        8,
-        128**-0.5,
-        0.0,
-        mx.zeros((1, 4), mx.int32),
-        mx.full((1,), 64, mx.int32),
-        mx.array([0, 2], mx.int32),
-        16,
-        64,
-        -1,
+    out, ref = _run_primitive(
+        [64], mx.float32, interleaved=False, seed=21, query_lens=[2]
     )
-    mx.eval(out)
-    _assert_fallback("non_tiled_prefill")
+    assert _dispatch_family() == "gqa_decode"
+    _assert_close(out, ref, mx.float32)
 
     zero_win = ops.paged_attention_primitive(
         mx.ones((1, 32, 128), mx.float16),
@@ -819,7 +793,6 @@ def test_non_tiled_prefill_fallback_reason_and_zero_window_gqa() -> None:
     )
     mx.eval(zero_win)
     assert _dispatch_family() == "gqa_decode"
-    assert _fallback_reason() == ""
     assert mx.all(zero_win == 0).item()
 
 
@@ -850,15 +823,14 @@ def test_resource_limits_escalate_partition_size_on_gqa(
         )
         mx.eval(out)
         assert _dispatch_family() == "gqa_decode"
-        assert _fallback_reason() == ""
         assert ops.last_gqa_partition_size() == expected_partition
 
 
-def test_fallback_reason_clears_with_diagnostics() -> None:
+def test_dispatch_diagnostics_clear_on_toggle() -> None:
     ops = get_ops()
     _run_primitive([64], mx.float32, interleaved=False, seed=21, query_lens=[2])
-    assert _fallback_reason() == "non_tiled_prefill"
+    assert _dispatch_family() == "gqa_decode"
     ops._set_paged_dispatch_diagnostics(False)
-    assert _fallback_reason() == ""
+    assert _dispatch_family() == ""
     ops._set_paged_dispatch_diagnostics(True)
-    assert _fallback_reason() == ""
+    assert _dispatch_family() == ""

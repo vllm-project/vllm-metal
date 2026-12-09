@@ -365,7 +365,7 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
     const int max_num_partitions = use_partitioning ? static_cast<int>(partitions) : 1;
     record_paged_dispatch(
         PagedDispatch::TurboQuantDecode, psize, num_seqs, 0,
-        PagedFallbackReason::None, max_num_partitions);
+        max_num_partitions);
 
     const bool use_softcap = softcap_ > 0.f;
     const std::string pname =

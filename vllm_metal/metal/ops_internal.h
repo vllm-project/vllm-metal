@@ -29,16 +29,9 @@ using namespace mlx::core;
 constexpr int kPartitionSize = VLLM_METAL_PARTITION_SIZE;
 // Process-wide diagnostic for tests; not a per-request trace or routing input.
 enum class PagedDispatch {
-  None, GqaDecode, PerToken, SplitKv, Window, WindowSplitKv, NaxPrefill,
+  None, GqaDecode, GqaWindow, NaxPrefill,
   TiledPrefill, MixedPrefillDecode, MixedNaxPrefillDecode,
   NaxGroupedPrefill, TurboQuantDecode, Count
-};
-// Process-wide test diagnostic naming why a batch ran `paged_attention`
-// during the transition before multi-row window decode moves to GQA.
-enum class PagedFallbackReason {
-  None,
-  SpecVerifyWindow,
-  NonTiledPrefill,
 };
 using hardware::detected_gpu_core_count;
 using hardware::gpu_core_count;
@@ -81,7 +74,6 @@ struct GqaDecodeLengthPlan {
 };
 
 extern std::atomic<PagedDispatch> g_last_dispatch;
-extern std::atomic<PagedFallbackReason> g_last_fallback_reason;
 extern std::atomic<int> g_last_gqa_partition;
 extern std::atomic<int> g_last_gqa_partitions;
 extern std::atomic<int> g_last_gqa_requests;
@@ -135,7 +127,6 @@ inline void check_threadgroup_size(
 void record_paged_dispatch(
     PagedDispatch family, int gqa_partition = 0, int gqa_requests = 0,
     int nax_heads_per_tg = 0,
-    PagedFallbackReason fallback_reason = PagedFallbackReason::None,
     int gqa_partitions = 0);
 void validate_window_seqlen_q(
     const array& query, const array& cu_seqlens_q, int window_seqlen_q);
