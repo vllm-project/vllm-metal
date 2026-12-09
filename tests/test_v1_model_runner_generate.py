@@ -5267,6 +5267,27 @@ def _shortconv_tiny_plan() -> HybridRuntimePlan:
     )
 
 
+def _qwen4_tiny_plan() -> HybridRuntimePlan:
+    return build_hybrid_runtime_plan(
+        {
+            "model_type": "qwen4_moe_text",
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 1,
+            "linear_num_value_heads": 1,
+            "linear_key_head_dim": 4,
+            "linear_value_head_dim": 4,
+            "linear_conv_kernel_dim": 2,
+            "ple_layer_ids": [2],
+            "ngram_size": 3,
+            "ple_conv_kernel_size": 4,
+            "hidden_size": 16,
+            "hc_count": 4,
+        },
+        4,
+        (torch.float16, torch.float32),
+    )
+
+
 # Every hybrid family the table serves, as (plan factory, runtime init kwargs).
 _HYBRID_FAMILY_RUNTIMES = {
     "gdn": (
@@ -5288,6 +5309,7 @@ _HYBRID_FAMILY_RUNTIMES = {
         lambda: make_bailing_hybrid_plan(2),
         {"block_size": 16, "head_dim": 8, "mla": True},
     ),
+    "qwen4": (lambda: _qwen4_tiny_plan(), {}),
 }
 
 
