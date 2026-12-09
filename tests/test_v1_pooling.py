@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -1007,6 +1008,19 @@ class TestMetalPoolingCapabilities:
         )
         with pytest.raises(NotImplementedError, match="does not support quantization"):
             load_embedding_gemma2_backend(config)
+
+    def test_encoder_loads_only_shards_named_in_the_index(self, tmp_path):
+        shards = {"query": "model-part.safetensors", "key": "layers-part.safetensors"}
+        for name, filename in shards.items():
+            mx.save_safetensors(str(tmp_path / filename), {name: mx.ones((1,))})
+        mx.save_safetensors(
+            str(tmp_path / "model-extra.safetensors"), {"extra": mx.zeros((1,))}
+        )
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": shards})
+        )
+
+        assert set(loading.load_encoder_weights(tmp_path)) == set(shards)
 
     def test_encoder_download_uses_requested_cache_and_pins_weights_to_config_commit(
         self, tmp_path

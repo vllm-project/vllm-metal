@@ -11,6 +11,7 @@ import torch
 
 from vllm_metal.hub import HubCache
 from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE, torch_to_mlx
+from vllm_metal.utils import indexed_shard_names
 
 
 def load_encoder_checkpoint(model: Any, model_config: Any, hub: HubCache) -> None:
@@ -47,11 +48,23 @@ def encoder_model_path(model_config: Any, hub: HubCache) -> Path:
 
 
 def load_encoder_weights(model_path: Path) -> dict[str, mx.array]:
-    weight_files = sorted(model_path.glob("model*.safetensors"))
-    if not weight_files:
-        weight_files = sorted(model_path.glob("*.safetensors"))
-    if not weight_files:
-        weight_files = sorted(model_path.glob("pytorch_model*.bin"))
+    index_path = model_path / "model.safetensors.index.json"
+    if index_path.is_file():
+        weight_files = []
+        for shard in indexed_shard_names(index_path):
+            if (
+                shard.is_absolute()
+                or ".." in shard.parts
+                or shard.suffix != ".safetensors"
+            ):
+                raise ValueError(f"Invalid safetensors shard {shard} in {index_path}")
+            weight_files.append(model_path / shard)
+    else:
+        weight_files = sorted(model_path.glob("model*.safetensors"))
+        if not weight_files:
+            weight_files = sorted(model_path.glob("*.safetensors"))
+        if not weight_files:
+            weight_files = sorted(model_path.glob("pytorch_model*.bin"))
     if not weight_files:
         raise FileNotFoundError(f"No supported encoder weights found in {model_path}.")
 

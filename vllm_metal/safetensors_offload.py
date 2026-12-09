@@ -30,6 +30,7 @@ from vllm_metal.moe_offload import (
     find_expert_projections,
     stack_arrays,
 )
+from vllm_metal.utils import indexed_shard_names
 
 # safetensors dtype -> (numpy dtype that reads the raw bytes, MLX dtype).
 DTYPES: dict[str, tuple[type, mx.Dtype]] = {
@@ -112,9 +113,7 @@ def _shard_paths(model_dir: Path) -> list[Path]:
     index_path = model_dir / "model.safetensors.index.json"
     if not index_path.is_file():
         return sorted(model_dir.glob("model*.safetensors"))
-    with index_path.open() as handle:
-        weight_map = json.load(handle)["weight_map"]
-    return [model_dir / name for name in sorted(set(weight_map.values()))]
+    return [model_dir / name for name in indexed_shard_names(index_path)]
 
 
 def _index_checkpoint(model_dir: Path) -> dict[str, TensorLocation]:
