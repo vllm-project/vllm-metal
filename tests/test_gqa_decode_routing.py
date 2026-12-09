@@ -427,30 +427,37 @@ def test_spec_window_does_not_switch_kernel_family() -> None:
     _assert_close(out, ref, mx.float16)
 
 
-@pytest.mark.parametrize(
-    "feature,expected_reason",
-    [
-        ({"softcap": 2.0}, "logit_softcap"),
-        ({"sliding_window": 4096, "turboquant": True}, "turboquant_sliding_window"),
-    ],
-)
-def test_special_attention_features_use_fallback(feature, expected_reason):
-    # Budget 330 at 10 cores, below the TurboQuant window's 32 x 16 = 512,
-    # so that case falls back only because TurboQuant has no windowed producer.
+def test_special_attention_features_use_fallback():
     with _gpu_cores(10):
         out, ref = _run_primitive(
             [32768],
             mx.float16,
             interleaved=True,
             seed=10,
-            **feature,
+            softcap=2.0,
         )
-        _assert_fallback(expected_reason)
+        _assert_fallback("logit_softcap")
     _assert_close(out, ref, mx.float16)
 
 
-def _run_long_turboquant_decode(*, gqa_disabled: bool) -> tuple[mx.array, mx.array]:
-    return _run_primitive(
+def test_turboquant_sliding_window_routes_to_standalone_kernel():
+    with _gpu_cores(10):
+        out, ref = _run_primitive(
+            [32768],
+            mx.float16,
+            interleaved=True,
+            seed=10,
+            sliding_window=4096,
+            turboquant=True,
+        )
+        assert _dispatch_family() == "turboquant_decode"
+        assert get_ops().last_gqa_partition_size() == 256
+    _assert_close(out, ref, mx.float16)
+
+
+def test_turboquant_takes_p256_with_dequantized_reference() -> None:
+    """TurboQuant decode dispatches the standalone GQA kernel."""
+    out, ref = _run_primitive(
         [65536],
         mx.float16,
         interleaved=False,
@@ -458,27 +465,15 @@ def _run_long_turboquant_decode(*, gqa_disabled: bool) -> tuple[mx.array, mx.arr
         num_query_heads=16,
         num_kv_heads=2,
         turboquant=True,
-        gqa_disabled=gqa_disabled,
     )
-
-
-def test_turboquant_takes_p256_with_dequantized_reference() -> None:
-    """TurboQuant decode takes the GQA producer."""
-    out, ref = _run_long_turboquant_decode(gqa_disabled=False)
-    assert _dispatch_family() == "gqa_decode"
+    assert _dispatch_family() == "turboquant_decode"
     assert get_ops().last_gqa_partition_size() == 256
     _assert_close(out, ref, mx.float16)
 
 
-def test_turboquant_kill_switch_keeps_fallback() -> None:
-    out, ref = _run_long_turboquant_decode(gqa_disabled=True)
-    _assert_fallback("disabled")
-    _assert_close(out, ref, mx.float16)
-
-
-@pytest.mark.parametrize("kv_len,admitted", [(3839, False), (3840, True)])
-def test_turboquant_shares_the_work_budget(kv_len, admitted) -> None:
-    """Seven cores need 33 * 7 = 231: 15 full P256 partitions * 16 heads pass, 14 do not."""
+@pytest.mark.parametrize("kv_len,expected_partition", [(3839, 128), (3840, 256)])
+def test_turboquant_shares_the_work_budget(kv_len, expected_partition) -> None:
+    """Seven cores need 33 * 7 = 231: 15 full P256 partitions * 16 heads take P256, 14 step down to P128."""
     ops = get_ops()
     ops._override_detected_gpu_core_count_for_test(7)
     try:
@@ -492,11 +487,8 @@ def test_turboquant_shares_the_work_budget(kv_len, admitted) -> None:
             turboquant=True,
             num_decode_requests=1,
         )
-        if admitted:
-            assert _dispatch_family() == "gqa_decode"
-            assert ops.last_gqa_partition_size() == 256
-        else:
-            _assert_fallback()
+        assert _dispatch_family() == "turboquant_decode"
+        assert ops.last_gqa_partition_size() == expected_partition
         _assert_close(out, ref, mx.float16)
     finally:
         _restore_test_gpu_cores()

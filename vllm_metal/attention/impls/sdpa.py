@@ -627,10 +627,14 @@ def _gqa_disabled_kwargs(ctx: PagedAttentionContext) -> dict[str, Any]:
 
 
 def _whole_batch_decode_routing_kwargs(
-    ctx: PagedAttentionContext, num_query_rows: int, ops: Any
+    ctx: PagedAttentionContext,
+    num_query_rows: int,
+    ops: Any,
+    *,
+    allow_gqa_disable: bool = True,
 ) -> dict[str, Any]:
     """Decode routing keywords for a call over every query row of the batch."""
-    kwargs = _gqa_disabled_kwargs(ctx)
+    kwargs = _gqa_disabled_kwargs(ctx) if allow_gqa_disable else {}
     kwargs.update(
         num_decode_requests=ctx.num_decode_requests,
         num_decode_tokens=ctx.num_decode_tokens,
@@ -638,7 +642,7 @@ def _whole_batch_decode_routing_kwargs(
     )
     num_decode = ctx.num_decode_requests
     ordinary_decode_rows = (
-        not ctx.gqa_disabled
+        (not ctx.gqa_disabled or not allow_gqa_disable)
         and num_decode == ctx.num_decode_tokens
         and ctx.verify_window_q == 1
     )
@@ -960,7 +964,8 @@ def sdpa_forward(
             batch: _AttentionBatch | _KernelMetadata,
             **routing: Any,
         ) -> mx.array:
-            return ops.paged_attention_primitive(
+            routing.pop("gqa_disabled", None)
+            return ops.turboquant_paged_attention_primitive(
                 query,
                 kernel_k_cache,
                 kernel_v_cache,
@@ -973,16 +978,15 @@ def sdpa_forward(
                 kernel_block_size,
                 batch.max_seq_len,
                 layer_sliding_window,
-                sinks=sinks,
-                mm_prefix_ranges=mm_prefix_ranges,
-                key_scale_cache=kernel_key_scale,
-                value_scale_cache=kernel_value_scale,
-                key_zero_cache=kernel_key_zero,
-                v_centroids=v_centroids,
-                use_turboquant=True,
-                quant_type=kv_cache.k_quant,
+                kernel_key_scale,
+                kernel_value_scale,
+                kernel_key_zero,
+                v_centroids,
+                kv_cache.k_quant,
                 v_bits=kv_cache.v_bits,
                 window_seqlen_q=ctx.verify_window_q,
+                sinks=sinks,
+                mm_prefix_ranges=mm_prefix_ranges,
                 **routing,
             )
 
@@ -1022,11 +1026,13 @@ def sdpa_forward(
 
         if plan is None and not has_prefill:
             # A whole decode batch carries the same routing metadata as the
-            # ordinary cache path, so native code can admit it to GQA decode.
+            # ordinary cache path, so native code can size compact scratch.
             out = quantized_attention(
                 q_3d,
                 meta,
-                **_whole_batch_decode_routing_kwargs(ctx, q_3d.shape[0], ops),
+                **_whole_batch_decode_routing_kwargs(
+                    ctx, q_3d.shape[0], ops, allow_gqa_disable=False
+                ),
             )
         elif plan is None:
             out = quantized_attention(q_3d, meta)
@@ -1079,12 +1085,9 @@ def sdpa_forward(
             )
             if plan.fallback is not None:
                 fallback = plan.fallback
-                # A lone compressed decode row would otherwise be admitted to
-                # GQA decode as a one-request batch despite the kill switch.
                 rest = quantized_attention(
                     q_3d[fallback.query_indices],
                     fallback,
-                    **_gqa_disabled_kwargs(ctx),
                 )
                 out = mx.concatenate((out, rest), axis=0)[plan.restore_indices]
             # Finish this lane before building the next layer. Otherwise MLX

@@ -376,8 +376,32 @@ class TestSinkValidation:
 
     def test_rejects_turboquant_combination(self) -> None:
         """Upstream MLX refuses sinks with a quantized cache; so do we."""
+        from vllm_metal.attention.caches.turboquant import get_v_centroids
+
+        blocks = 2
+        nkv, nq = 2, 8
+        sg = HEAD_SIZE // 32
         with pytest.raises(ValueError, match="TurboQuant"):
-            self._call(mx.zeros((8,), dtype=mx.float32), use_turboquant=True)
+            get_ops().turboquant_paged_attention_primitive(
+                mx.zeros((1, nq, HEAD_SIZE), dtype=mx.float16),
+                mx.zeros((blocks, BLOCK_SIZE, nkv, HEAD_SIZE), dtype=mx.int8),
+                mx.zeros((blocks, BLOCK_SIZE, nkv, HEAD_SIZE), dtype=mx.uint8),
+                nkv,
+                HEAD_SIZE**-0.5,
+                0.0,
+                mx.array([list(range(blocks))], dtype=mx.int32),
+                mx.array([BLOCK_SIZE], dtype=mx.int32),
+                mx.array([0, 1], dtype=mx.int32),
+                BLOCK_SIZE,
+                BLOCK_SIZE,
+                -1,
+                mx.zeros((blocks, BLOCK_SIZE, nkv, sg), dtype=mx.float16),
+                mx.zeros((blocks, BLOCK_SIZE, nkv, sg), dtype=mx.float16),
+                mx.zeros((blocks, BLOCK_SIZE, nkv, sg), dtype=mx.float16),
+                get_v_centroids(3),
+                "q8_0",
+                sinks=mx.zeros((8,), dtype=mx.float32),
+            )
 
     def test_rejects_score_terms_on_per_token_only_routes(self) -> None:
         """2-D sinks and relative_bias must fail fast instead of falling back."""

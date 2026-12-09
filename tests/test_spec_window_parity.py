@@ -575,7 +575,7 @@ def test_windowed_matches_expanded_turboquant(quant: str, window: int) -> None:
     blocks = list(range(nblocks))
 
     def run_tq(tables, seq_lens, cu, wq):
-        out = get_ops().paged_attention_primitive(
+        out = get_ops().turboquant_paged_attention_primitive(
             query,
             kc,
             vc,
@@ -588,12 +588,11 @@ def test_windowed_matches_expanded_turboquant(quant: str, window: int) -> None:
             BLOCK_SIZE,
             total_len,
             -1,
-            key_scale_cache=ks,
-            value_scale_cache=vs,
-            key_zero_cache=kz,
-            v_centroids=get_v_centroids(V_BITS),
-            use_turboquant=True,
-            quant_type=quant,
+            ks,
+            vs,
+            kz,
+            get_v_centroids(V_BITS),
+            quant,
             v_bits=V_BITS,
             window_seqlen_q=wq,
         )

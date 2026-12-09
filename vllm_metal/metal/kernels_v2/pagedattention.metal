@@ -152,19 +152,12 @@ inline int find_seq_idx(const device int32_t *cu_seqlens_q,
 }
 
 // ========================================== Function constants
-// NOTE: TurboQuant helpers (is_char, is_uchar, tq_load_k_vec, etc.)
-// are in turboquant.metal, concatenated before this file by the build system.
 
 constant bool use_partitioning [[function_constant(10)]];
 constant bool use_sinks [[function_constant(40)]];
-constant bool use_turboquant [[function_constant(50)]];
-constant int k_bits [[function_constant(60)]];
-constant int v_bits [[function_constant(70)]];  // V quantization bit width (default 3)
 // Gemma 4 vision (mm_prefix): the tiled prefill kernel receives, per query
 // row, the inclusive absolute [start, end] of the image block the row lies in
 // ((-1, -1) elsewhere) and unmasks that block on top of the causal rule.
-// 120 is the first index free in this translation unit (10/40..70 above,
-// 80/81/90 in turboquant.metal, 110 below).
 constant bool use_mm_prefix [[function_constant(120)]];
 constant bool use_compact_scratch [[function_constant(130)]];
 // Optional defaults preserve the shared shader ABI for other launchers.
@@ -235,22 +228,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
     device const int32_t *cu_seqlens_q [[buffer(19)]],  // [num_seqs + 1]
     const constant int &num_seqs [[buffer(20)]],
     const constant int &sliding_window [[buffer(21)]],  // -1 = disabled
-    const device half *key_scale_cache
-    [[buffer(22), function_constant(use_turboquant)]], // [num_blocks, block_size, num_kv_heads, head_size/32]
-    const device half *value_scale_cache
-    [[buffer(23), function_constant(use_turboquant)]], // [num_blocks, block_size, num_kv_heads, head_size/32]
-    const constant int &v_block_stride
-    [[buffer(24), function_constant(use_turboquant)]],
-    const constant int &v_head_stride
-    [[buffer(25), function_constant(use_turboquant)]],
-    const device half *key_zero_cache
-    [[buffer(26), function_constant(use_turboquant)]], // [num_blocks, block_size, num_kv_heads, head_size/32]
-    const device float *v_centroids
-    [[buffer(27), function_constant(use_turboquant)]], // [2^v_bits] Lloyd-Max centroids for V
-    constant int64_t &scale_block_stride
-    [[buffer(28), function_constant(use_turboquant)]],
-    constant int64_t &scale_head_stride
-    [[buffer(29), function_constant(use_turboquant)]],
     threadgroup char *shared_mem [[threadgroup(0)]],
     uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
     uint3 threadgroups_per_grid [[threadgroups_per_grid]],
@@ -496,18 +473,8 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
             kv_head_idx * kv_head_stride;
         const int vec_idx = thread_group_offset + j * THREAD_GROUP_SIZE;
 
-        if constexpr (is_uchar<K_CACHE_T>() || is_char<K_CACHE_T>()) {
-          const int64_t k_scale_base_offset =
-              physical_block_number * scale_block_stride +
-              physical_block_offset * (num_kv_heads * scale_head_stride) +
-              kv_head_idx * scale_head_stride;
-          tq_load_k_vec<T, K_CACHE_T, VEC_SIZE>(
-              k_vecs[j], k_ptr, key_scale_cache, key_zero_cache,
-              k_scale_base_offset, vec_idx, k_bits);
-        } else {
-          k_vecs[j] = *reinterpret_cast<const device K_vec *>(
-              k_ptr + vec_idx * VEC_SIZE);
-        }
+        k_vecs[j] = *reinterpret_cast<const device K_vec *>(
+            k_ptr + vec_idx * VEC_SIZE);
       }
 
       float qk = scale * Qk_dot<T, THREAD_GROUP_SIZE>::dot(
@@ -585,31 +552,15 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
       warp_l += w;
 
       // Load V and accumulate: O += w * V
-      if (use_turboquant) {
-        // TurboQuant V: 3-bit Lloyd-Max + FWHT dequantization.
-        const device uchar *v_ptr =
-            reinterpret_cast<const device uchar *>(v_cache) +
-            (int64_t)physical_block_number * v_block_stride +
-            tok * (num_kv_heads * v_head_stride) +
-            kv_head_idx * v_head_stride;
-        const int64_t v_scale_base_offset =
-            physical_block_number * scale_block_stride +
-            tok * (num_kv_heads * scale_head_stride) +
-            kv_head_idx * scale_head_stride;
-        tq_load_and_accumulate_v<HEAD_SIZE, NUM_SIMD_LANES>(
-            v_accs, v_ptr, value_scale_cache, v_scale_base_offset, w, lane,
-            v_centroids, v_bits);
-      } else {
-        const device V_CACHE_T *v_ptr =
-            v_cache + physical_block_number * kv_block_stride +
-            tok * kv_token_stride +
-            kv_head_idx * kv_head_stride;
+      const device V_CACHE_T *v_ptr =
+          v_cache + physical_block_number * kv_block_stride +
+          tok * kv_token_stride +
+          kv_head_idx * kv_head_stride;
 #pragma unroll
-        for (int i = 0; i < V_ELEMS_PER_THREAD; i++) {
-          const int d = lane + i * NUM_SIMD_LANES;
-          if (d < HEAD_SIZE) {
-            v_accs[i] += w * float(v_ptr[d]);
-          }
+      for (int i = 0; i < V_ELEMS_PER_THREAD; i++) {
+        const int d = lane + i * NUM_SIMD_LANES;
+        if (d < HEAD_SIZE) {
+          v_accs[i] += w * float(v_ptr[d]);
         }
       }
     }
@@ -724,45 +675,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
                                    q_token_idx * num_heads * max_num_partitions +
                                    head_idx * max_num_partitions + partition_idx;
       *exp_sums_ptr = warp_l;
-    }
-
-    // TurboQuant V: we've been accumulating in the rotated (FWHT) domain
-    // the whole block loop.
-    //
-    // Non-partitioned path (USE_PARTITIONING == false): apply inverse FWHT
-    // ONCE here to the merged per-head output, before the final normalise +
-    // write to `out`.  Replaces O(ctx) per-token FWHTs with exactly one FWHT
-    // per head per kernel dispatch.
-    //
-    // Partitioned path (USE_PARTITIONING == true): SKIP the FWHT here and
-    // write the rotated, un-FWHT'd partial sum to `tmp_out`.  The reduce
-    // kernel then combines partitions in fp32 and applies a single inverse
-    // FWHT on the merged result (see `paged_attention_v2_reduce`).  This is
-    // exact by linearity of FWHT —
-    //   InverseFWHT(Σ_j w_j · V_rot_j) = Σ_j w_j · InverseFWHT(V_rot_j)
-    // — but numerically superior: the weighted sum across partitions is
-    // accumulated in fp32 *before* any FWHT rounding, and the single FWHT
-    // at the end absorbs all fp16 casting once.  The old code applied the
-    // FWHT per partition and stored the fp16-cast post-FWHT result in
-    // tmp_out, compounding rounding error across partitions.  At long
-    // contexts with many partitions the drift was measurable.
-    //
-    // Both branches are constexpr on USE_PARTITIONING so exactly one survives
-    // per instantiation; the non-TQ specialisation dead-strips the entire
-    // block via the `use_turboquant` function constant.
-    //
-    // Compile-time guard: paged_attention is templated for non-power-of-2
-    // head sizes too (80, 112, 192, ...) for non-TQ workloads.  For those,
-    // V_ELEMS_PER_THREAD = ceil(HEAD_SIZE/32) > HEAD_SIZE/32, which would
-    // trip inverse_fwht_in_place's `static_assert(ELEMS_PER_LANE == HEAD_SIZE/32)`
-    // at template instantiation time even though the runtime branch is dead
-    // (use_turboquant=false for those sizes).  `if constexpr` blocks the
-    // template instantiation entirely.  TQ requires HEAD_SIZE ∈ {64,128,256,512},
-    // all multiples of 32, so this never blocks a real TQ dispatch.
-    if constexpr (HEAD_SIZE % 32 == 0) {
-      if (use_turboquant && !USE_PARTITIONING) {
-        inverse_fwht_in_place<HEAD_SIZE, V_ELEMS_PER_THREAD>(v_accs, lane);
-      }
     }
 
     // Final normalization: O = O / l
@@ -896,18 +808,8 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
         const int vec_idx = thread_group_offset + j * THREAD_GROUP_SIZE;
         K_vec k_vec_j;
 
-        if constexpr (is_uchar<K_CACHE_T>() || is_char<K_CACHE_T>()) {
-          const int64_t k_scale_base_offset =
-              physical_block_number * scale_block_stride +
-              physical_block_offset * (num_kv_heads * scale_head_stride) +
-              kv_head_idx * scale_head_stride;
-          tq_load_k_vec<T, K_CACHE_T, VEC_SIZE>(
-              k_vec_j, k_ptr, key_scale_cache, key_zero_cache,
-              k_scale_base_offset, vec_idx, k_bits);
-        } else {
-          k_vec_j = *reinterpret_cast<const device K_vec *>(
-              k_ptr + vec_idx * VEC_SIZE);
-        }
+        k_vec_j = *reinterpret_cast<const device K_vec *>(
+            k_ptr + vec_idx * VEC_SIZE);
 
 #pragma unroll
         for (int r = 0; r < rows_per_tg; r++) {
@@ -1054,46 +956,23 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
       }
 
       // Load V and accumulate: O[r] += w[r] * V
-      if (use_turboquant) {
-        // TurboQuant V: 3-bit Lloyd-Max + FWHT dequantization.  Runs per
-        // row (the packed sub-8-bit V row is tiny next to the shared 8-bit
-        // K traffic); rows with weight 0 skip the dequant in window mode.
-        const device uchar *v_ptr =
-            reinterpret_cast<const device uchar *>(v_cache) +
-            (int64_t)physical_block_number * v_block_stride +
-            tok * (num_kv_heads * v_head_stride) +
-            kv_head_idx * v_head_stride;
-        const int64_t v_scale_base_offset =
-            physical_block_number * scale_block_stride +
-            tok * (num_kv_heads * scale_head_stride) +
-            kv_head_idx * scale_head_stride;
+      const device V_CACHE_T *v_ptr =
+          v_cache + physical_block_number * kv_block_stride +
+          tok * kv_token_stride +
+          kv_head_idx * kv_head_stride;
 #pragma unroll
-        for (int r = 0; r < rows_per_tg; r++) {
-          if (r >= num_rows) break;
-          if (w[r] == 0.f) continue;
-          tq_load_and_accumulate_v<HEAD_SIZE, NUM_SIMD_LANES>(
-              v_accs[r], v_ptr, value_scale_cache, v_scale_base_offset, w[r],
-              lane, v_centroids, v_bits);
-        }
-      } else {
-        const device V_CACHE_T *v_ptr =
-            v_cache + physical_block_number * kv_block_stride +
-            tok * kv_token_stride +
-            kv_head_idx * kv_head_stride;
+      for (int i = 0; i < V_ELEMS_PER_THREAD; i++) {
+        const int d = lane + i * NUM_SIMD_LANES;
+        if (d < HEAD_SIZE) {
+          const float v_val = float(v_ptr[d]);
 #pragma unroll
-        for (int i = 0; i < V_ELEMS_PER_THREAD; i++) {
-          const int d = lane + i * NUM_SIMD_LANES;
-          if (d < HEAD_SIZE) {
-            const float v_val = float(v_ptr[d]);
-#pragma unroll
-            for (int r = 0; r < rows_per_tg; r++) {
-              if (r >= num_rows) break;
-              // Skip w==0 rows (beyond-frontier tokens) like the TQ path:
-              // keeps this bit-for-bit a per-token dispatch per row and never
-              // multiplies a V element the expanded path would not read.
-              if (w[r] == 0.f) continue;
-              v_accs[r][i] += w[r] * v_val;
-            }
+          for (int r = 0; r < rows_per_tg; r++) {
+            if (r >= num_rows) break;
+            // Skip w==0 rows (beyond-frontier tokens): keeps this bit-for-bit
+            // a per-token dispatch per row and never multiplies a V element
+            // the expanded path would not read.
+            if (w[r] == 0.f) continue;
+            v_accs[r][i] += w[r] * v_val;
           }
         }
       }
@@ -1222,45 +1101,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
         *exp_sums_ptr = warp_l[r];
       }
 
-    // TurboQuant V: we've been accumulating in the rotated (FWHT) domain
-    // the whole block loop.
-    //
-    // Non-partitioned path (USE_PARTITIONING == false): apply inverse FWHT
-    // ONCE here to the merged per-head output, before the final normalise +
-    // write to `out`.  Replaces O(ctx) per-token FWHTs with exactly one FWHT
-    // per head per kernel dispatch.
-    //
-    // Partitioned path (USE_PARTITIONING == true): SKIP the FWHT here and
-    // write the rotated, un-FWHT'd partial sum to `tmp_out`.  The reduce
-    // kernel then combines partitions in fp32 and applies a single inverse
-    // FWHT on the merged result (see `paged_attention_v2_reduce`).  This is
-    // exact by linearity of FWHT —
-    //   InverseFWHT(Σ_j w_j · V_rot_j) = Σ_j w_j · InverseFWHT(V_rot_j)
-    // — but numerically superior: the weighted sum across partitions is
-    // accumulated in fp32 *before* any FWHT rounding, and the single FWHT
-    // at the end absorbs all fp16 casting once.  The old code applied the
-    // FWHT per partition and stored the fp16-cast post-FWHT result in
-    // tmp_out, compounding rounding error across partitions.  At long
-    // contexts with many partitions the drift was measurable.
-    //
-    // Both branches are constexpr on USE_PARTITIONING so exactly one survives
-    // per instantiation; the non-TQ specialisation dead-strips the entire
-    // block via the `use_turboquant` function constant.
-    //
-    // Compile-time guard: paged_attention is templated for non-power-of-2
-    // head sizes too (80, 112, 192, ...) for non-TQ workloads.  For those,
-    // V_ELEMS_PER_THREAD = ceil(HEAD_SIZE/32) > HEAD_SIZE/32, which would
-    // trip inverse_fwht_in_place's `static_assert(ELEMS_PER_LANE == HEAD_SIZE/32)`
-    // at template instantiation time even though the runtime branch is dead
-    // (use_turboquant=false for those sizes).  `if constexpr` blocks the
-    // template instantiation entirely.  TQ requires HEAD_SIZE ∈ {64,128,256,512},
-    // all multiples of 32, so this never blocks a real TQ dispatch.
-      if constexpr (HEAD_SIZE % 32 == 0) {
-        if (use_turboquant && !USE_PARTITIONING) {
-          inverse_fwht_in_place<HEAD_SIZE, V_ELEMS_PER_THREAD>(v_accs[r], lane);
-        }
-      }
-
       // Final normalization: O = O / l
       const float inv_l = 1.f / (warp_l[r] + kPagedAttentionSoftmaxEpsilon);
 
@@ -1363,49 +1203,12 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   // Reduction workspace (main path only).
   threadgroup float red_smem[2 * NUM_WARPS];
 
-  // TQ deferred-FWHT staging: warp 0 applies a single inverse FWHT to the
-  // cross-partition weighted sum, which lives here in fp32 before the final
-  // fp16 cast to `out`.  Declared unconditionally; dead in non-TQ kernels.
-  // Size: HEAD_SIZE * 4 bytes = at most 2 KB at HEAD_SIZE=512.
-  threadgroup float combined[HEAD_SIZE];
-
-  // ========================================================================
-  // Early-out: only one partition actually contributed.  We still need to
-  // apply the deferred inverse FWHT on the TQ path because paged_attention
-  // writes tmp_out in the rotated (un-FWHT'd) domain for PARTITION_SIZE>0.
-  // ========================================================================
   if (num_partitions == 1 && !use_sinks) {
     device T *out_ptr = out + out_offset;
     const device T *tmp_out_ptr = tmp_out + partial_offset;
-
-    if (use_turboquant) {
-      // Warp 0 owns the entire HEAD_SIZE vector as a lane-strided register
-      // slice: lane `l` holds indices { l, l+32, l+64, ... }.  Load,
-      // InverseFWHT once, write — no cross-warp sync needed since only
-      // warp 0 participates.
-      if (warp_idx == 0) {
-        constexpr int ELEMS_PER_LANE = HEAD_SIZE / 32;
-        float v_accs[ELEMS_PER_LANE];
-        #pragma unroll
-        for (int e = 0; e < ELEMS_PER_LANE; e++) {
-          const int d = lane + e * 32;
-          v_accs[e] = (d < HEAD_SIZE) ? float(tmp_out_ptr[d]) : 0.0f;
-        }
-        inverse_fwht_in_place<HEAD_SIZE, ELEMS_PER_LANE>(v_accs, lane);
-        #pragma unroll
-        for (int e = 0; e < ELEMS_PER_LANE; e++) {
-          const int d = lane + e * 32;
-          if (d < HEAD_SIZE) {
-            out_ptr[d] = T(v_accs[e]);
-          }
-        }
-      }
-    } else {
-      // Non-TQ: plain copy from partition 0.
-      for (int i = thread_position_in_threadgroup.x; i < HEAD_SIZE;
-           i += threads_per_threadgroup.x) {
-        out_ptr[i] = tmp_out_ptr[i];
-      }
+    for (int i = thread_position_in_threadgroup.x; i < HEAD_SIZE;
+         i += threads_per_threadgroup.x) {
+      out_ptr[i] = tmp_out_ptr[i];
     }
     return;
   }
@@ -1499,49 +1302,15 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   const device T *tmp_out_ptr = tmp_out + partial_offset;
   device T *out_ptr = out + out_offset;
 
-  if (use_turboquant) {
-    // Stage weighted partial sums into `combined[]` in fp32.
-    for (int i = thread_position_in_threadgroup.x; i < HEAD_SIZE;
-         i += NUM_THREADS) {
-      float acc = 0.0f;
-      for (int j = 0; j < num_partitions; ++j) {
-        acc += float(tmp_out_ptr[j * HEAD_SIZE + i]) * shared_exp_sums[j] *
-               inv_global_exp_sum;
-      }
-      combined[i] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Warp 0 applies the single inverse FWHT and writes out.
-    if (warp_idx == 0) {
-      constexpr int ELEMS_PER_LANE = HEAD_SIZE / 32;
-      float v_accs[ELEMS_PER_LANE];
-      #pragma unroll
-      for (int e = 0; e < ELEMS_PER_LANE; e++) {
-        const int d = lane + e * 32;
-        v_accs[e] = (d < HEAD_SIZE) ? combined[d] : 0.0f;
-      }
-      inverse_fwht_in_place<HEAD_SIZE, ELEMS_PER_LANE>(v_accs, lane);
-      #pragma unroll
-      for (int e = 0; e < ELEMS_PER_LANE; e++) {
-        const int d = lane + e * 32;
-        if (d < HEAD_SIZE) {
-          out_ptr[d] = T(v_accs[e]);
-        }
-      }
-    }
-  } else {
-    // Non-TQ: direct weighted sum + write.
 #pragma unroll
-    for (int i = thread_position_in_threadgroup.x; i < HEAD_SIZE;
-         i += NUM_THREADS) {
-      float acc = 0.0f;
-      for (int j = 0; j < num_partitions; ++j) {
-        acc += float(tmp_out_ptr[j * HEAD_SIZE + i]) * shared_exp_sums[j] *
-               inv_global_exp_sum;
-      }
-      out_ptr[i] = T(acc);
+  for (int i = thread_position_in_threadgroup.x; i < HEAD_SIZE;
+       i += NUM_THREADS) {
+    float acc = 0.0f;
+    for (int j = 0; j < num_partitions; ++j) {
+      acc += float(tmp_out_ptr[j * HEAD_SIZE + i]) * shared_exp_sums[j] *
+             inv_global_exp_sum;
     }
+    out_ptr[i] = T(acc);
   }
 }
 
@@ -1819,263 +1588,6 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
   }
 }
 
-// Unpack one lane's SLICE consecutive `bits`-wide indices, starting at element
-// d0 of a packed row. When the slice plus its sub-byte offset fits in 32 bits,
-// the covering bytes are read once into a window and split by shifts instead
-// of re-reading 1-2 bytes per element. `bits` is a function constant, so the
-// window width and every shift fold at pipeline creation.
-template <int SLICE>
-inline void gqa_tq_unpack(thread uint *idx, const device uchar *row, int d0,
-                          int bits) {
-  const uint mask = (1u << bits) - 1u;
-  if (SLICE * bits + 7 <= 32) {
-    const int bit0 = d0 * bits;
-    const int shift = bit0 & 7;
-    const device uchar *p = row + (bit0 >> 3);
-    const int bytes = (shift + SLICE * bits + 7) >> 3;
-    uint window = 0;
-#pragma unroll
-    for (int b = 0; b < 4; b++) {
-      if (b < bytes) window |= uint(p[b]) << (8 * b);
-    }
-#pragma unroll
-    for (int i = 0; i < SLICE; i++) {
-      idx[i] = (window >> (shift + i * bits)) & mask;
-    }
-  } else {
-#pragma unroll
-    for (int i = 0; i < SLICE; i++) {
-      idx[i] = unpack_bits(row, d0 + i, bits);
-    }
-  }
-}
-
-// One lane's contiguous SLICE of a TurboQuant K row, dequantized and rounded
-// to T exactly as tq_load_k_vec does for the per-token kernel. SLICE divides
-// the 32-element scale group, so the slice reads one scale and zero point.
-// 8-bit rows are head_size bytes, so each lane's slice is SLICE-byte aligned
-// and loads as one vector.
-template <typename T, typename K_CACHE_T, int SLICE>
-inline void gqa_tq_load_k(thread float *k, const device K_CACHE_T *k_row,
-                          int d0, float s, float z) {
-  static_assert(SLICE == 4 || SLICE == 8, "head sizes 128 and 256");
-  if (is_char<K_CACHE_T>() || k_bits >= 8) {
-    using Bytes = typename Vec<K_CACHE_T, SLICE>::Type;
-    const Bytes raw = *reinterpret_cast<const device Bytes *>(k_row + d0);
-    const thread K_CACHE_T *values = reinterpret_cast<const thread K_CACHE_T *>(&raw);
-#pragma unroll
-    for (int i = 0; i < SLICE; i++) {
-      k[i] = float(T(tq_dequant_k(values[i], s, z)));
-    }
-  } else {
-    uint idx[SLICE];
-    gqa_tq_unpack<SLICE>(
-        idx, reinterpret_cast<const device uchar *>(k_row), d0, k_bits);
-#pragma unroll
-    for (int i = 0; i < SLICE; i++) {
-      k[i] = float(T(tq_dequant_k_raw(idx[i], s, z)));
-    }
-  }
-}
-
-// One lane's contiguous SLICE of a TurboQuant V row in the rotated domain,
-// matching tq_load_and_accumulate_v: centroid * scale, no inverse FWHT.
-template <int SLICE>
-inline void gqa_tq_load_v(thread float *v, const device uchar *v_row, int d0,
-                          float vs, const device float *centroids) {
-  uint idx[SLICE];
-  gqa_tq_unpack<SLICE>(idx, v_row, d0, v_bits);
-#pragma unroll
-  for (int i = 0; i < SLICE; i++) {
-    v[i] = centroids[idx[i]] * vs;
-  }
-}
-
-// TurboQuant twin of paged_attention_gqa_decode: the same grid, page walk and
-// online softmax, reading packed K/V and their per-32-element scales in place
-// of FP16/BF16 rows. Nothing is materialized: each lane dequantizes its slice
-// in registers. V stays in the rotated (FWHT) domain, so the partial written
-// to tmp_out is rotated and the TurboQuant reduce (use_turboquant = true)
-// applies the single inverse FWHT after merging partitions, as it does for
-// the split-KV TurboQuant path. k_bits / v_bits are function constants 60/70.
-template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE>
-[[kernel]] void paged_attention_gqa_decode_tq(
-    device float *exp_sums [[buffer(0)]], device float *max_logits [[buffer(1)]],
-    device T *tmp_out [[buffer(2)]], device const T *q [[buffer(3)]],
-    device const K_CACHE_T *k_cache [[buffer(4)]],
-    device const uchar *v_cache [[buffer(5)]],
-    const constant int &num_kv_heads [[buffer(8)]],
-    const constant float &scale [[buffer(9)]],
-    device const uint32_t *block_tables [[buffer(11)]],
-    device const uint32_t *context_lens [[buffer(12)]],
-    const constant int &max_num_blocks_per_seq [[buffer(13)]],
-    const constant int &q_stride [[buffer(15)]],
-    const constant int &kv_block_stride [[buffer(16)]],
-    const constant int &kv_head_stride [[buffer(17)]],
-    const device int64_t *partition_offsets
-    [[buffer(18), function_constant(use_compact_scratch)]],
-    const constant int &partition_size [[buffer(20)]],
-    const device half *key_scale_cache [[buffer(22)]],
-    const device half *value_scale_cache [[buffer(23)]],
-    const constant int &v_block_stride [[buffer(24)]],
-    const constant int &v_head_stride [[buffer(25)]],
-    const device half *key_zero_cache [[buffer(26)]],
-    const device float *v_centroids [[buffer(27)]],
-    constant int64_t &scale_block_stride [[buffer(28)]],
-    constant int64_t &scale_head_stride [[buffer(29)]],
-    uint3 tg_pos [[threadgroup_position_in_grid]],
-    uint3 tg_per_grid [[threadgroups_per_grid]],
-    uint3 tptg [[threads_per_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  static_assert(HEAD_SIZE % 32 == 0, "one lane-strided slice per lane");
-  constexpr int SLICE = HEAD_SIZE / 32;  // elements per lane
-  constexpr int SCALE_GROUP_SIZE = 32;
-  static_assert(SCALE_GROUP_SIZE % SLICE == 0,
-                "a lane's slice stays inside one scale group");
-  const int partition_idx = tg_pos.x;
-  const int kv_head_idx = tg_pos.y;
-  const int seq_idx = tg_pos.z;
-  const int context_len = static_cast<int>(context_lens[seq_idx]);
-  const int t0 = partition_idx * partition_size;
-  if (t0 >= context_len) {
-    return;
-  }
-  const int t_end = min(t0 + partition_size, context_len);
-
-  const int group = tptg.x / 32;
-  const int head_idx = kv_head_idx * group + static_cast<int>(sg);
-  const int num_heads = num_kv_heads * group;
-  const int max_num_partitions = tg_per_grid.x;
-  const int64_t k_token_stride =
-      static_cast<int64_t>(num_kv_heads) * kv_head_stride;
-  const int64_t v_token_stride =
-      static_cast<int64_t>(num_kv_heads) * v_head_stride;
-  const int64_t s_token_stride = num_kv_heads * scale_head_stride;
-  const int d0 = static_cast<int>(lane) * SLICE;
-  const int scale_group = d0 / SCALE_GROUP_SIZE;
-
-  device const T *q_ptr = q + seq_idx * q_stride + head_idx * HEAD_SIZE + d0;
-  float qv[SLICE];
-#pragma unroll
-  for (int i = 0; i < SLICE; i++) {
-    qv[i] = float(q_ptr[i]);
-  }
-
-  device const uint32_t *bt =
-      block_tables + seq_idx * max_num_blocks_per_seq;
-
-  float m = -FLT_MAX;
-  float l = 0.f;
-  float acc[SLICE] = {0.f};
-  const float log2e_scale = scale * M_LOG2E_F;
-  const int page0 = t0 / BLOCK_SIZE;
-  const int page_end = (t_end + BLOCK_SIZE - 1) / BLOCK_SIZE;
-  uint32_t page_id = gqa_broadcast_page_id(bt, page0, lane);
-  uint32_t next_page_id = page_id;
-  if (page0 + 1 < page_end) {
-    next_page_id = gqa_broadcast_page_id(bt, page0 + 1, lane);
-  }
-  for (int page = page0; page < page_end; page++) {
-    const int64_t cur_page = page_id;
-    page_id = next_page_id;
-    if (page + 2 < page_end) {
-      next_page_id = gqa_broadcast_page_id(bt, page + 2, lane);
-    }
-    const int tok0 = page * BLOCK_SIZE;
-    const int tok1 = min(tok0 + BLOCK_SIZE, t_end);
-    device const K_CACHE_T *k_page = k_cache + cur_page * kv_block_stride +
-                                     kv_head_idx * kv_head_stride;
-    device const uchar *v_page = v_cache + cur_page * v_block_stride +
-                                 kv_head_idx * v_head_stride;
-    const int64_t s_page = cur_page * scale_block_stride +
-                           kv_head_idx * scale_head_stride + scale_group;
-    // Four tokens per step, as in paged_attention_gqa_decode: their K/V
-    // loads and QK dots are independent, so they overlap memory latency.
-    int t = tok0;
-    for (; t + 4 <= tok1; t += 4) {
-      float sc[4];
-      float vv[4][SLICE];
-#pragma unroll
-      for (int j = 0; j < 4; j++) {
-        const int off = t + j - tok0;
-        const int64_t s_idx = s_page + off * s_token_stride;
-        float kv[SLICE];
-        gqa_tq_load_k<T, K_CACHE_T, SLICE>(
-            kv, k_page + off * k_token_stride, d0, key_scale_cache[s_idx],
-            key_zero_cache[s_idx]);
-        float dot = 0.f;
-#pragma unroll
-        for (int i = 0; i < SLICE; i++) {
-          dot += qv[i] * kv[i];
-        }
-        sc[j] = dot;
-        gqa_tq_load_v<SLICE>(vv[j], v_page + off * v_token_stride, d0,
-                             value_scale_cache[s_idx], v_centroids);
-      }
-#pragma unroll
-      for (int j = 0; j < 4; j++) {
-        sc[j] = simd_sum(sc[j]) * log2e_scale;
-      }
-      const float m_new = max(m, max(max(sc[0], sc[1]), max(sc[2], sc[3])));
-      const float alpha = exp2(m - m_new);
-      float p[4];
-#pragma unroll
-      for (int j = 0; j < 4; j++) {
-        p[j] = exp2(sc[j] - m_new);
-      }
-      l = l * alpha + p[0] + p[1] + p[2] + p[3];
-#pragma unroll
-      for (int i = 0; i < SLICE; i++) {
-        acc[i] = acc[i] * alpha + p[0] * vv[0][i] + p[1] * vv[1][i] +
-                 p[2] * vv[2][i] + p[3] * vv[3][i];
-      }
-      m = m_new;
-    }
-    for (; t < tok1; t++) {
-      const int off = t - tok0;
-      const int64_t s_idx = s_page + off * s_token_stride;
-      float kv[SLICE];
-      gqa_tq_load_k<T, K_CACHE_T, SLICE>(
-          kv, k_page + off * k_token_stride, d0, key_scale_cache[s_idx],
-          key_zero_cache[s_idx]);
-      float dot = 0.f;
-#pragma unroll
-      for (int i = 0; i < SLICE; i++) {
-        dot += qv[i] * kv[i];
-      }
-      const float s = simd_sum(dot) * log2e_scale;
-      const float m_new = max(m, s);
-      const float alpha = exp2(m - m_new);
-      const float p = exp2(s - m_new);
-      l = l * alpha + p;
-      float vv[SLICE];
-      gqa_tq_load_v<SLICE>(vv, v_page + off * v_token_stride, d0,
-                           value_scale_cache[s_idx], v_centroids);
-#pragma unroll
-      for (int i = 0; i < SLICE; i++) {
-        acc[i] = acc[i] * alpha + p * vv[i];
-      }
-      m = m_new;
-    }
-  }
-
-  const int64_t pidx = (use_compact_scratch
-      ? paged_attention_compact_offset(seq_idx, head_idx, num_heads, partition_offsets)
-      : (static_cast<int64_t>(seq_idx) * num_heads + head_idx) *
-          max_num_partitions) + partition_idx;
-  if (lane == 0) {
-    max_logits[pidx] = m;
-    exp_sums[pidx] = l;
-  }
-  device T *out_ptr = tmp_out + pidx * HEAD_SIZE + d0;
-  const float inv_l = 1.f / (l + kPagedAttentionSoftmaxEpsilon);
-#pragma unroll
-  for (int i = 0; i < SLICE; i++) {
-    out_ptr[i] = T(acc[i] * inv_l);
-  }
-}
-
 // Tiled paged attention kernel (paged_attention_tiled) is in
 // pagedattention_tiled.metal.
 
@@ -2109,22 +1621,6 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE>
       device const int32_t *cu_seqlens_q [[buffer(19)]],                       \
       const constant int &num_seqs [[buffer(20)]],                             \
       const constant int &sliding_window [[buffer(21)]],                       \
-      const device half *key_scale_cache                                       \
-      [[buffer(22), function_constant(use_turboquant)]],                       \
-      const device half *value_scale_cache                                     \
-      [[buffer(23), function_constant(use_turboquant)]],                       \
-      const constant int &v_block_stride                                       \
-      [[buffer(24), function_constant(use_turboquant)]],                       \
-      const constant int &v_head_stride                                        \
-      [[buffer(25), function_constant(use_turboquant)]],                       \
-      const device half *key_zero_cache                                        \
-      [[buffer(26), function_constant(use_turboquant)]],                       \
-      const device float *v_centroids                                          \
-      [[buffer(27), function_constant(use_turboquant)]],                       \
-      constant int64_t &scale_block_stride                                    \
-      [[buffer(28), function_constant(use_turboquant)]],                       \
-      constant int64_t &scale_head_stride                                     \
-      [[buffer(29), function_constant(use_turboquant)]],                       \
       threadgroup char *shared_mem [[threadgroup(0)]],                         \
       uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],     \
       uint3 threadgroups_per_grid [[threadgroups_per_grid]],                   \
@@ -2180,13 +1676,6 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE>
                                k_cache_type, v_cache_type, block_size,         \
                                num_threads, num_simd_lanes, partition_size)
 
-#define instantiate_paged_attention_tq_heads(                                  \
-    type, k_cache_type, v_cache_type, block_size, num_threads,                 \
-    num_simd_lanes, partition_size)                                            \
-  VLLM_METAL_TQ_HEAD_SIZES(instantiate_paged_attention_head, type,             \
-                           k_cache_type, v_cache_type, block_size,             \
-                           num_threads, num_simd_lanes, partition_size)
-
 #define instantiate_paged_attention_v2_reduce_head(                            \
     head_size, type, num_threads, num_simd_lanes, partition_size)              \
   instantiate_paged_attention_v2_reduce_inner(type, head_size, num_threads,    \
@@ -2211,19 +1700,6 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE>
                                     num_threads, num_simd_lanes,               \
                                     partition_size);
 
-#define instantiate_paged_attention_tq_block_size(                             \
-    type, k_cache_type, v_cache_type, num_threads, num_simd_lanes,             \
-    partition_size)                                                            \
-  instantiate_paged_attention_tq_heads(type, k_cache_type, v_cache_type, 8,    \
-                                       num_threads, num_simd_lanes,            \
-                                       partition_size);                        \
-  instantiate_paged_attention_tq_heads(type, k_cache_type, v_cache_type, 16,   \
-                                       num_threads, num_simd_lanes,            \
-                                       partition_size);                        \
-  instantiate_paged_attention_tq_heads(type, k_cache_type, v_cache_type, 32,   \
-                                       num_threads, num_simd_lanes,            \
-                                       partition_size);
-
 #define instantiate_paged_attention_v1(type, k_cache_type, v_cache_type,       \
                                        num_simd_lanes)                         \
   instantiate_paged_attention_block_size(type, k_cache_type, v_cache_type,     \
@@ -2234,17 +1710,6 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE>
   instantiate_paged_attention_block_size(type, k_cache_type, v_cache_type,     \
                                          256, num_simd_lanes,                  \
                                          VLLM_METAL_PARTITION_SIZE);
-
-#define instantiate_paged_attention_tq_v1(type, k_cache_type, v_cache_type,    \
-                                          num_simd_lanes)                      \
-  instantiate_paged_attention_tq_block_size(type, k_cache_type, v_cache_type,  \
-                                            256, num_simd_lanes, 0);
-
-#define instantiate_paged_attention_tq_v2(type, k_cache_type, v_cache_type,    \
-                                          num_simd_lanes)                      \
-  instantiate_paged_attention_tq_block_size(type, k_cache_type, v_cache_type,  \
-                                            256, num_simd_lanes,               \
-                                            VLLM_METAL_PARTITION_SIZE);
 
 #define instantiate_paged_attention_v2_reduce(type, num_simd_lanes)            \
   instantiate_paged_attention_v2_reduce_heads(                                 \
@@ -2262,24 +1727,6 @@ instantiate_paged_attention_v2_reduce(half, 32);
 instantiate_paged_attention_v2(float, float, float, 32);
 instantiate_paged_attention_v2(bfloat16_t, bfloat16_t, bfloat16_t, 32);
 instantiate_paged_attention_v2(half, half, half, 32);
-
-// TurboQuant paged attention across FWHT power-of-two head sizes only:
-// unsigned/packed uint8 K (uchar) or int8 K (char), plus packed V (uchar).
-instantiate_paged_attention_tq_v1(float, uchar, uchar, 32);
-instantiate_paged_attention_tq_v1(bfloat16_t, uchar, uchar, 32);
-instantiate_paged_attention_tq_v1(half, uchar, uchar, 32);
-
-instantiate_paged_attention_tq_v2(float, uchar, uchar, 32);
-instantiate_paged_attention_tq_v2(bfloat16_t, uchar, uchar, 32);
-instantiate_paged_attention_tq_v2(half, uchar, uchar, 32);
-
-instantiate_paged_attention_tq_v1(float, char, uchar, 32);
-instantiate_paged_attention_tq_v1(bfloat16_t, char, uchar, 32);
-instantiate_paged_attention_tq_v1(half, char, uchar, 32);
-
-instantiate_paged_attention_tq_v2(float, char, uchar, 32);
-instantiate_paged_attention_tq_v2(bfloat16_t, char, uchar, 32);
-instantiate_paged_attention_tq_v2(half, char, uchar, 32);
 
 // Compile only the dispatch domain, in FP16/BF16: head128 at every native
 // block size (Inkling's distance-bias decode), head256 with block16, and the
@@ -2330,56 +1777,3 @@ instantiate_paged_attention_tq_v2(half, char, uchar, 32);
 
 instantiate_gqa_decode(bfloat16_t);
 instantiate_gqa_decode(half);
-
-// TurboQuant producers for the same geometry domain. K is signed int8 (q8_0,
-// int8) or unsigned/packed uint8 (uint8 and sub-8-bit types); V is packed
-// uint8. Bit widths are function constants, so one pipeline serves each type.
-#define instantiate_gqa_decode_tq_inner(type, k_cache_type, head_size,         \
-                                        block_size)                            \
-  template [[host_name("paged_attention_gqa_decode_tq_" #type                  \
-                       "_cache_" #k_cache_type "_hs" #head_size                \
-                       "_bs" #block_size)]]                                    \
-  [[kernel]] void paged_attention_gqa_decode_tq<type, k_cache_type, head_size, \
-                                                block_size>(                   \
-      device float *exp_sums [[buffer(0)]],                                    \
-      device float *max_logits [[buffer(1)]], device type *tmp_out             \
-      [[buffer(2)]],                                                           \
-      device const type *q [[buffer(3)]],                                      \
-      device const k_cache_type *k_cache [[buffer(4)]],                        \
-      device const uchar *v_cache [[buffer(5)]],                               \
-      const constant int &num_kv_heads [[buffer(8)]],                          \
-      const constant float &scale [[buffer(9)]],                               \
-      device const uint32_t *block_tables [[buffer(11)]],                      \
-      device const uint32_t *context_lens [[buffer(12)]],                      \
-      const constant int &max_num_blocks_per_seq [[buffer(13)]],               \
-      const constant int &q_stride [[buffer(15)]],                             \
-      const constant int &kv_block_stride [[buffer(16)]],                      \
-      const constant int &kv_head_stride [[buffer(17)]],                       \
-      const device int64_t *partition_offsets                                  \
-      [[buffer(18), function_constant(use_compact_scratch)]],                  \
-      const constant int &partition_size [[buffer(20)]],                       \
-      const device half *key_scale_cache [[buffer(22)]],                       \
-      const device half *value_scale_cache [[buffer(23)]],                     \
-      const constant int &v_block_stride [[buffer(24)]],                       \
-      const constant int &v_head_stride [[buffer(25)]],                        \
-      const device half *key_zero_cache [[buffer(26)]],                        \
-      const device float *v_centroids [[buffer(27)]],                          \
-      constant int64_t &scale_block_stride [[buffer(28)]],                     \
-      constant int64_t &scale_head_stride [[buffer(29)]],                      \
-      uint3 tg_pos [[threadgroup_position_in_grid]],                           \
-      uint3 tg_per_grid [[threadgroups_per_grid]],                             \
-      uint3 tptg [[threads_per_threadgroup]],                                  \
-      uint sg [[simdgroup_index_in_threadgroup]],                              \
-      uint lane [[thread_index_in_simdgroup]]);
-
-#define instantiate_gqa_decode_tq_cache(type, k_cache_type)                    \
-  instantiate_gqa_decode_tq_inner(type, k_cache_type, 128, 16);                \
-  instantiate_gqa_decode_tq_inner(type, k_cache_type, 256, 16);                \
-  instantiate_gqa_decode_tq_inner(type, k_cache_type, 256, 32);
-
-#define instantiate_gqa_decode_tq(type)                                        \
-  instantiate_gqa_decode_tq_cache(type, char);                                 \
-  instantiate_gqa_decode_tq_cache(type, uchar);
-
-instantiate_gqa_decode_tq(bfloat16_t);
-instantiate_gqa_decode_tq(half);
