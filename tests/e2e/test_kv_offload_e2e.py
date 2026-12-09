@@ -172,6 +172,10 @@ def test_restores_from_the_host_pool_and_from_disk(tmp_path) -> None:
     assert all(row["passed"] for row in result["restores"]), json.dumps(result)
 
 
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not MODEL and not os.getenv("CI"), reason="set QWEN3_MODEL_PATH to Qwen3-0.6B"
+)
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_host_restore_completes_while_another_request_is_decoding(
     tmp_path,
