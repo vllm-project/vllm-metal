@@ -63,6 +63,7 @@ from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
 from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.impls.mm_prefix import image_block_path
+from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.protocol import PagedAttentionRuntime
@@ -1500,7 +1501,8 @@ class MetalModelRunner:
         # or dropped when that step's verification resolved); start clean.
         hybrid_runtime = self._paged_attention_runtime
         if isinstance(hybrid_runtime, HybridPagedAttentionRuntime):
-            hybrid_runtime.state_cache.spec_verify_stash = None
+            for state_cache in hybrid_runtime.state_caches:
+                state_cache.spec_verify_stash = None
         num_decode_tokens = sum(segment.num_query_tokens for segment in decode_segments)
         has_pooling_work = self._has_paged_pooling_work(prefill_reqs, decode_reqs)
 
@@ -1851,7 +1853,7 @@ class MetalModelRunner:
             pp_active=self.pp is not None and self.pp.size > 1,
             hybrid_without_lazy_gdn=(
                 self.hybrid_runtime_plan is not None
-                and self.hybrid_runtime_plan.family.label == "gdn"
+                and self.hybrid_runtime_plan.state_kind(GDN_STATE_KIND) is not None
                 and not envs.VLLM_METAL_GDN_LAZY_KERNELS
             ),
             spec_decode_configured=(
@@ -2141,12 +2143,12 @@ class MetalModelRunner:
         # accepts its full span, the staged updates need no re-scan.
         hybrid_runtime = self._paged_attention_runtime
         if isinstance(hybrid_runtime, HybridPagedAttentionRuntime):
-            state_cache = hybrid_runtime.state_cache
-            if state_cache.spec_verify_stash is not None:
-                committed_rows = [len(ids) for ids in decode_token_ids]
-                apply_spec_decode_acceptance(
-                    state_cache, GDNLazyKernels.shared(), committed_rows
-                )
+            committed_rows = [len(ids) for ids in decode_token_ids]
+            for state_cache in hybrid_runtime.state_caches:
+                if state_cache.spec_verify_stash is not None:
+                    apply_spec_decode_acceptance(
+                        state_cache, GDNLazyKernels.shared(), committed_rows
+                    )
 
         # ---- prompt logprobs for requests that asked for them ----
         self._gather_prefill_prompt_logprobs(

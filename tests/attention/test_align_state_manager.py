@@ -65,7 +65,7 @@ class TestAlignStateManager:
 
     def test_fresh_request_zeroes_its_state_block(self) -> None:
         cache = _make_cache()
-        manager = AlignStateManager(cache, BLOCK)
+        manager = AlignStateManager((cache,), BLOCK)
         _fill_slab(cache, 0, 3, 7.0)  # stale bytes from a previous block life
 
         ctx = self._populate(
@@ -79,7 +79,7 @@ class TestAlignStateManager:
 
     def test_none_mode_keeps_compact_updates_between_decode_steps(self) -> None:
         cache = _make_cache()
-        manager = AlignStateManager(cache, 4096, prefix_caching=False)
+        manager = AlignStateManager((cache,), 4096, prefix_caching=False)
         self._populate(manager, ["a"], [[[3]]], [(0, 1)])
         cache.set_pending_recurrent_state(
             0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
@@ -120,7 +120,7 @@ class TestAlignStateManager:
 
     def test_boundary_crossing_copies_forward_and_keeps_checkpoint(self) -> None:
         cache = _make_cache()
-        manager = AlignStateManager(cache, BLOCK)
+        manager = AlignStateManager((cache,), BLOCK)
         _fill_slab(cache, 0, 2, 5.0)  # request's state after 4 tokens in block 2
         _fill_slab(cache, 1, 2, 5.0)
 
@@ -162,7 +162,7 @@ class TestHybridAlignRuntime:
     def test_storage_matches_upstream_allocation(self) -> None:
         runtime = self._make_runtime()
         config = initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
-        assert runtime.state_cache.conv_states[0].shape[0] == config.num_blocks
+        assert runtime.state_caches[0].conv_states[0].shape[0] == config.num_blocks
         assert runtime.storage.nbytes == config.kv_cache_tensors[0].size
         # One allocation supplies attention and state, with no extra state budget.
         assert runtime.kv_cache._storage is runtime.storage
@@ -192,7 +192,7 @@ class TestHybridAlignRuntime:
 
         assert ctx.state_group_slot_mappings == ([1],)
 
-        cache = runtime.state_cache
+        cache = runtime.state_caches[0]
         slot = ctx.state_group_slot_mappings[0][0]
         cache.set_pending_conv_state(0, [slot], mx.full((1, 1, 4), 7, dtype=mx.float32))
         cache.set_pending_recurrent_state(
@@ -212,7 +212,7 @@ class TestHybridAlignRuntime:
 def test_scheduler_copy_and_zero_preserve_unrelated_compact_updates():
     runtime = TestHybridAlignRuntime()._make_runtime()
     initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
-    cache = runtime.state_cache
+    cache = runtime.state_caches[0]
     cache.set_pending_recurrent_state(
         0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
     )
@@ -229,7 +229,7 @@ def test_scheduler_copy_and_zero_preserve_unrelated_compact_updates():
 def test_sleep_release_discards_pending_state_and_restore_zeroes_it():
     runtime = TestHybridAlignRuntime()._make_runtime()
     initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
-    cache = runtime.state_cache
+    cache = runtime.state_caches[0]
     cache.set_pending_recurrent_state(
         0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
     )

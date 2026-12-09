@@ -20,6 +20,8 @@ from vllm_metal.attention.runtime.hybrid_plan import (
     LayerRole,
     RecurrentStateGeometry,
     StateFamilySpec,
+    StateKindPlan,
+    StateKindSpec,
 )
 
 # mlx-lm's single-char block pattern; MLP and MoE blocks keep no cache.
@@ -110,15 +112,18 @@ class NemotronHHybridConfig:
 
 NEMOTRON_H_MODEL_TYPES = frozenset({"nemotron_h"})
 
-NEMOTRON_H_FAMILY = StateFamilySpec(
-    label="nemotron_h",
+# Mamba-2 keeps the same conv tail and (heads, head_dim, state) pool as GDN.
+NEMOTRON_H_STATE_KIND = StateKindSpec(
     wrapper_cls=Mamba2PagedStateWrapper,
     is_state_module=is_mamba2_mixer,
     mamba_type=MambaAttentionBackendEnum.MAMBA2,
+    layer_name="mixer",
+)
+
+NEMOTRON_H_FAMILY = StateFamilySpec(
+    label="nemotron_h",
     # One private slot per resident request; state is not block-keyed.
     supports_prefix_caching=False,
-    layer_name="mixer",
-    # Mamba-2 keeps the same conv tail and (heads, head_dim, state) pool as GDN.
 )
 
 
@@ -129,9 +134,16 @@ def build_nemotron_h_hybrid_plan(
 ) -> HybridRuntimePlan:
     """Resolve Nemotron-H block roles and Mamba-2 geometry from model args."""
     nemotron_config = NemotronHHybridConfig.from_model_args(model_args)
+    layer_plan = HybridLayerPlan(layer_roles=nemotron_config.layer_roles())
     return HybridRuntimePlan(
-        layers=HybridLayerPlan(layer_roles=nemotron_config.layer_roles()),
+        layers=layer_plan,
         family=NEMOTRON_H_FAMILY,
-        geometry=nemotron_config.state_geometry(),
-        state_dtypes=state_dtypes,
+        state_kinds=(
+            StateKindPlan(
+                spec=NEMOTRON_H_STATE_KIND,
+                layer_indices=layer_plan.state_indices,
+                geometry=nemotron_config.state_geometry(),
+                state_dtypes=state_dtypes,
+            ),
+        ),
     )
