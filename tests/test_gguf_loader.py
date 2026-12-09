@@ -2623,7 +2623,7 @@ def test_inkling2_loads_the_model_it_was_converted_from(tmp_path, quant_type):
     expected = np.array(source(tokens).logits)
 
     model = GGUFModelLoader(
-        gguf_path, config_dir=tmp_path, target_dtype=mx.float32
+        gguf_path, config_dir=tmp_path, target_dtype=mx.float32, use_mlx_vlm=True
     ).load()
     logits = np.array(model.language_model(tokens).logits)
 
@@ -2636,7 +2636,7 @@ def test_inkling2_keeps_queries_and_router_float32_under_bfloat16(tmp_path):
     gguf_path, _ = _build_inkling2_fixture(tmp_path)
 
     model = GGUFModelLoader(
-        gguf_path, config_dir=tmp_path, target_dtype=mx.bfloat16
+        gguf_path, config_dir=tmp_path, target_dtype=mx.bfloat16, use_mlx_vlm=True
     ).load()
 
     kept = [
@@ -2677,7 +2677,7 @@ def test_inkling2_dequantizes_quantized_controllers_and_router(
     unquantized = np.array(dict(tree_flatten(source.parameters()))[param_path])
 
     model = GGUFModelLoader(
-        gguf_path, config_dir=tmp_path, target_dtype=mx.float32
+        gguf_path, config_dir=tmp_path, target_dtype=mx.float32, use_mlx_vlm=True
     ).load()
     loaded = dict(tree_flatten(model.language_model.parameters()))[param_path]
 

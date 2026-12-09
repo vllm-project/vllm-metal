@@ -113,6 +113,7 @@ class GGUFModelLoader:
         target_dtype: Compute dtype for dequantized embedding rows / activations.
         expert_cache_bytes: When nonzero, MoE experts stay on disk and are
             read through ``expert_store``, an LRU of this many bytes.
+        use_mlx_vlm: Build the skeleton with mlx-vlm instead of mlx-lm.
     """
 
     def __init__(
@@ -122,6 +123,7 @@ class GGUFModelLoader:
         config_dir: str | Path,
         target_dtype: mx.Dtype,
         expert_cache_bytes: int = 0,
+        use_mlx_vlm: bool = False,
     ) -> None:
         self._gguf_path = Path(gguf_path)
         self._config_dir = Path(config_dir)
@@ -131,6 +133,7 @@ class GGUFModelLoader:
             )
         self._target_dtype = target_dtype
         self._expert_cache_bytes = expert_cache_bytes
+        self._use_mlx_vlm = use_mlx_vlm
         self.expert_store: ExpertStore | None = None
 
     def load(self) -> nn.Module:
@@ -157,7 +160,7 @@ class GGUFModelLoader:
 
         # Build the skeleton lazily; the GGUF replaces every parameter of its text
         # model, so the skeleton's own weights are never materialized.
-        use_mlx_vlm = GGUFModelAdapter.builds_with_mlx_vlm(arch)
+        use_mlx_vlm = self._use_mlx_vlm
         model = self._build_skeleton(
             GGUFModelAdapter.skeleton_config(
                 config, arch=arch, embedding_rows=self._embedding_rows(reader)

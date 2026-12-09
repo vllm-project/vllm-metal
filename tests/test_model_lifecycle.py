@@ -1178,8 +1178,8 @@ class TestModelLifecycle:
         .gguf) delegates the whole load to ``GGUFModelLoader`` (lazily imported)
         and never calls generic ``mlx_lm.load`` — detection-routed like the AWQ
         branch, no env flag. The lifecycle threads the ``.gguf`` path from
-        ``model_config.model_weights``, the config directory, and derived dtype
-        to the owner. The frontend's tokenizer is not a model-loader input.
+        ``model_config.model_weights``, the config directory, derived dtype and
+        the mlx-vlm choice to the owner. The frontend's tokenizer is not a model-loader input.
         """
         fake_model = SimpleNamespace(config=_text_config())
         loader_calls: list[dict[str, object]] = []
@@ -1193,6 +1193,7 @@ class TestModelLifecycle:
                 config_dir: str,
                 target_dtype: object,
                 expert_cache_bytes: int,
+                use_mlx_vlm: bool,
             ) -> None:
                 self.expert_store = None
                 loader_calls.append(
@@ -1200,6 +1201,7 @@ class TestModelLifecycle:
                         "gguf_path": gguf_path,
                         "config_dir": config_dir,
                         "target_dtype": target_dtype,
+                        "use_mlx_vlm": use_mlx_vlm,
                     }
                 )
 
@@ -1242,6 +1244,7 @@ class TestModelLifecycle:
         call = loader_calls[0]
         assert call["gguf_path"] == "stub-model.gguf"
         assert call["config_dir"] == str(config_dir)
+        assert call["use_mlx_vlm"] is False
         assert call["target_dtype"] is not None, (
             "lifecycle must derive target_dtype from runner.model_config.dtype "
             "and thread it to the owner"
@@ -1258,6 +1261,7 @@ class TestModelLifecycle:
         model = SimpleNamespace(
             config=_text_config(model_type="inkling2_loop"), language_model=text_model
         )
+        loader_use_mlx_vlm: list[bool] = []
 
         class _StubGGUFLoader:
             def __init__(
@@ -1267,8 +1271,10 @@ class TestModelLifecycle:
                 config_dir: str,
                 target_dtype: object,
                 expert_cache_bytes: int,
+                use_mlx_vlm: bool,
             ) -> None:
                 self.expert_store = None
+                loader_use_mlx_vlm.append(use_mlx_vlm)
 
             def load(self) -> object:
                 return model
@@ -1299,6 +1305,7 @@ class TestModelLifecycle:
             lifecycle.load()
 
         assert runner.model is text_model
+        assert loader_use_mlx_vlm == [True]
 
     def test_non_gguf_model_does_not_route_or_import_gguf(
         self,

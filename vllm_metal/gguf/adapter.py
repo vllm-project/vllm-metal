@@ -147,8 +147,6 @@ class GGUFArchSpec:
     param_to_gguf: Mapping[str, str] = field(default_factory=dict)
     # Key of ``param_to_gguf`` -> its layout change (two keys can share a GGUF name).
     param_transforms: Mapping[str, GGUFPlainTransform] = field(default_factory=dict)
-    # mlx-vlm builds the model; mlx-lm has none for this arch.
-    builds_with_mlx_vlm: bool = False
 
 
 @dataclass(frozen=True)
@@ -317,7 +315,6 @@ class GGUFModelAdapter:
                 "attn_sconv.conv.weight": _SqueezedUnitAxis(),
                 "mlp_sconv.conv.weight": _SqueezedUnitAxis(),
             },
-            builds_with_mlx_vlm=True,
         ),
     }
 
@@ -401,11 +398,6 @@ class GGUFModelAdapter:
         """The tensor llama.cpp split this per-layer part from, and its row, or
         ``None``."""
         return self._split_parts.get(gguf_name)
-
-    @classmethod
-    def builds_with_mlx_vlm(cls, arch: str) -> bool:
-        """Whether ``arch``'s skeleton comes from mlx-vlm instead of mlx-lm."""
-        return cls._ARCH_SPECS[arch].builds_with_mlx_vlm
 
     @classmethod
     def resolve_arch(cls, *, gguf_arch: str, config_model_type: str) -> str:

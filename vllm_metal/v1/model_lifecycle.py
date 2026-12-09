@@ -434,6 +434,7 @@ class ModelLifecycle:
                 gguf_source,
                 target_dtype,
                 expert_cache_bytes,
+                use_mlx_vlm=use_mlx_vlm,
             )
             if inkling_text:
                 model = model.language_model
@@ -516,6 +517,8 @@ class ModelLifecycle:
         source: GGUFLoadSource,
         target_dtype: Any,
         expert_cache_bytes: int,
+        *,
+        use_mlx_vlm: bool,
     ) -> Any:
         """Load a GGUF checkpoint through the optional GGUF owner."""
         from vllm_metal.gguf.loader import GGUFModelLoader
@@ -525,6 +528,7 @@ class ModelLifecycle:
             config_dir=source.config_dir,
             target_dtype=target_dtype,
             expert_cache_bytes=expert_cache_bytes,
+            use_mlx_vlm=use_mlx_vlm,
         )
         model = loader.load()
         if loader.expert_store is not None:
