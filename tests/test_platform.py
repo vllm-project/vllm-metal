@@ -915,6 +915,16 @@ class TestMetalPlatform:
         with pytest.raises(NotImplementedError, match="async_scheduling_depth"):
             MetalPlatform.check_and_update_config(config)
 
+    def test_mlx_ignores_async_scheduling_depth_without_async(self, monkeypatch):
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        config = self._platform_config()
+        config.scheduler_config.async_scheduling_depth = 3
+        config.scheduler_config.async_scheduling = False
+
+        MetalPlatform.check_and_update_config(config)
+
+        assert config.scheduler_config.async_scheduling_depth == 3
+
     @pytest.mark.parametrize("backend", ["mlx", "mps"])
     def test_metal_rejects_prefill_context_parallelism(
         self, monkeypatch: pytest.MonkeyPatch, backend: str

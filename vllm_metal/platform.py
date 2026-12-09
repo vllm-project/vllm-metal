@@ -606,7 +606,11 @@ class MetalPlatform(Platform):
             raise NotImplementedError(
                 f"Metal does not support {', '.join(unsupported)}."
             )
-        if backend == "mlx" and vllm_config.scheduler_config.async_scheduling_depth > 2:
+        if (
+            backend == "mlx"
+            and vllm_config.scheduler_config.async_scheduling
+            and vllm_config.scheduler_config.async_scheduling_depth > 2
+        ):
             raise NotImplementedError(
                 "Metal MLX does not support async_scheduling_depth > 2."
             )
