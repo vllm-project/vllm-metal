@@ -203,8 +203,7 @@ class KVCacheStorage:
         ]
         self._residency = get_ops().KVCacheResidency(buffers)
         self.buffers = buffers
-        resident = self._residency.resident_bytes
-        if resident == sum(buffer.nbytes for buffer in buffers):
+        if self._residency.active:
             logger.info(
                 "Keeping %d KV cache regions (%.2f GiB) resident from first use",
                 len(buffers),
@@ -212,9 +211,8 @@ class KVCacheStorage:
             )
         else:
             logger.warning(
-                "Keeping %.2f of %.2f GiB of KV cache resident from first use; "
-                "macOS may page out the rest under memory pressure",
-                resident / 2**30,
+                "Metal residency sets are unavailable; macOS may page out the "
+                "%.2f GiB KV cache under memory pressure",
                 self.nbytes / 2**30,
             )
 

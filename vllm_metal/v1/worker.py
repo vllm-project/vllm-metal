@@ -48,7 +48,11 @@ from vllm_metal.distributed import PipelineGroup
 from vllm_metal.hub import HubCache
 from vllm_metal.platform import MetalPlatform
 from vllm_metal.utils import set_wired_limit
-from vllm_metal.v1.cache_policy import WorkerCachePlanner, uses_metal_offloading
+from vllm_metal.v1.cache_policy import (
+    ResidencySetSizePlan,
+    WorkerCachePlanner,
+    uses_metal_offloading,
+)
 
 if TYPE_CHECKING:
     from vllm_metal.profiler.wrapper import MetalProfilerWrapper
@@ -92,6 +96,8 @@ class MetalWorker(WorkerBase):
     # STT models are assigned an STTModelRunner at runtime (see init_device).
     model_runner: MetalModelRunner  # type: ignore[assignment]
     _kv_cache_released = False
+    # Set by the cache planner for paged attention.
+    rss_plan: ResidencySetSizePlan | None = None
 
     def __init__(
         self,
@@ -221,7 +227,10 @@ class MetalWorker(WorkerBase):
         Returns:
             Available memory in bytes
         """
-        return WorkerCachePlanner(self).determine_available_memory()
+        planner = WorkerCachePlanner(self)
+        available = planner.determine_available_memory()
+        self.rss_plan = planner.rss_plan
+        return available
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """Get KV cache specification.
@@ -249,6 +258,20 @@ class MetalWorker(WorkerBase):
         # layout through the config.
         if kv_cache_config.kv_cache_layout is not None:
             record_kv_cache_layout(self.cache_config, kv_cache_config.kv_cache_layout)
+
+        if self.rss_plan is not None and kv_cache_config.kv_cache_tensors:
+            # Valid because size is same for all items in kv_cache_tensors
+            kv_cache_size = kv_cache_config.kv_cache_tensors[0].size
+            rs_size = self.rss_plan.calc_mlx_rs_size(kv_cache_size)
+            # Lowering the limit drops arbitrary buffers from MLX's set; free the
+            # buffer cache first so only live memory stays in it.
+            mx.synchronize()
+            mx.clear_cache()
+            mx.set_wired_limit(rs_size)
+            logger.info(
+                "Set MLX wired limit to %.2fGB beside the KV cache residency set",
+                rs_size / 1e9,
+            )
 
         if not uses_metal_offloading(self.vllm_config):
             self.model_runner.initialize_kv_cache(kv_cache_config)

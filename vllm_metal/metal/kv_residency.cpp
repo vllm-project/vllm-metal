@@ -5,7 +5,6 @@
 #include "ops_internal.h"
 
 #include <cstddef>
-#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -25,11 +24,6 @@ std::mutex kv_mutex;
 NS::SharedPtr<MTL::ResidencySet> kv_set;
 size_t kv_owners = 0;
 bool kv_requested = false;
-// Bytes the set may hold across all pools. Every command buffer that declares
-// the set needs all of it resident, so a set past Metal's working set fails
-// with an out-of-memory error instead of running slowly.
-size_t kv_budget = std::numeric_limits<size_t>::max();
-size_t kv_resident_bytes = 0;
 
 MTL::Buffer* buffer_of(array& region) {
   return static_cast<MTL::Buffer*>(region.buffer().ptr());
@@ -48,6 +42,9 @@ NS::SharedPtr<MTL::ResidencySet> new_residency_set() {
   return set;
 }
 
+// Adds the given regions to the set. Every command buffer that declares the
+// set needs all of it resident, so the worker refuses a KV cache that does not
+// fit Metal's working set (MetalWorker.initialize_from_config).
 class KVCacheResidency {
  public:
   explicit KVCacheResidency(std::vector<array> regions) {
@@ -57,19 +54,6 @@ class KVCacheResidency {
     std::lock_guard lock(kv_mutex);
     if (!kv_set) {
       kv_set = new_residency_set();
-    }
-    // Add the longest prefix that fits the budget. Each decode step reads every
-    // layer, so which regions stay out matters less than how many bytes do.
-    size_t room = kv_budget > kv_resident_bytes ? kv_budget - kv_resident_bytes : 0;
-    size_t count = 0;
-    size_t bytes = 0;
-    while (count < regions.size() && regions[count].nbytes() <= room - bytes) {
-      bytes += regions[count].nbytes();
-      ++count;
-    }
-    regions.erase(regions.begin() + count, regions.end());
-    if (regions.empty()) {
-      return;
     }
     // Owners remove their own buffers on release, so a buffer must not be
     // registered twice.
@@ -84,8 +68,6 @@ class KVCacheResidency {
       kv_set->addAllocation(buffer);
     }
     kv_set->commit();
-    kv_resident_bytes += bytes;
-    resident_bytes_ = bytes;
     // A pool bound after the first request joins the live residency.
     if (kv_requested) {
       kv_set->requestResidency();
@@ -103,7 +85,6 @@ class KVCacheResidency {
       kv_set->removeAllocation(buffer_of(region));
     }
     kv_set->commit();
-    kv_resident_bytes -= resident_bytes_;
     if (--kv_owners == 0 && kv_requested) {
       kv_set->endResidency();
       kv_requested = false;
@@ -114,12 +95,10 @@ class KVCacheResidency {
   KVCacheResidency& operator=(const KVCacheResidency&) = delete;
 
   bool active() const { return !regions_.empty(); }
-  size_t resident_bytes() const { return resident_bytes_; }
 
  private:
   // Holding the imports keeps their buffers alive while they are in the set.
   std::vector<array> regions_;
-  size_t resident_bytes_ = 0;
 };
 
 size_t kv_residency_allocation_count() {
@@ -130,11 +109,6 @@ size_t kv_residency_allocation_count() {
 bool kv_residency_requested() {
   std::lock_guard lock(kv_mutex);
   return kv_requested;
-}
-
-void set_kv_residency_budget(size_t bytes) {
-  std::lock_guard lock(kv_mutex);
-  kv_budget = bytes;
 }
 
 void request_kv_residency() {
@@ -166,12 +140,9 @@ metal::CommandEncoder& kv_cache_command_encoder(Stream stream) {
 void register_kv_residency(nb::module_& m) {
   nb::class_<KVCacheResidency>(m, "KVCacheResidency")
       .def(nb::init<std::vector<array>>(), nb::arg("regions"))
-      .def_prop_ro("active", &KVCacheResidency::active)
-      .def_prop_ro("resident_bytes", &KVCacheResidency::resident_bytes);
+      .def_prop_ro("active", &KVCacheResidency::active);
   m.def("kv_residency_allocation_count", &kv_residency_allocation_count,
         "Buffers in the shared KV residency set across all bound pools.");
-  m.def("set_kv_residency_budget", &set_kv_residency_budget, nb::arg("bytes"),
-        "Cap the bytes later binds add to the set; pools already bound keep theirs.");
   m.def("request_kv_residency", &request_kv_residency,
         "Make the bound KV pools resident; does nothing once requested.");
   m.def("kv_residency_requested", &kv_residency_requested,

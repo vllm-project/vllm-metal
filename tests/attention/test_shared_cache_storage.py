@@ -285,13 +285,8 @@ def test_release_frees_the_backing_and_existing_views_see_reallocated_memory():
     np.testing.assert_array_equal(np.array(views[0]), 3)
 
 
-_UNLIMITED_BUDGET = 2**64 - 1
-
-
 @pytest.fixture
 def metal_residency_device():
-    # The planner sets a process-wide budget; earlier tests may have left one.
-    get_ops().set_kv_residency_budget(_UNLIMITED_BUDGET)
     probe = make_storage(with_state=False)
     active = probe._residency.active
     probe.release()
@@ -353,32 +348,6 @@ def test_kv_residency_lasts_until_the_last_pool_is_released(metal_residency_devi
     assert not ops.kv_residency_requested()
 
 
-def test_kv_residency_keeps_the_regions_that_fit_the_budget(metal_residency_device):
-    """A pool past the budget keeps whole regions up to it, shared by all pools.
-
-    Every KV command buffer needs the whole set resident, so a set past Metal's
-    working set would fail with an out-of-memory error instead of paging.
-    """
-    gc.collect()
-    ops = get_ops()
-    probe = make_storage()
-    region = probe.buffers[0].nbytes
-    probe.release()
-    ops.set_kv_residency_budget(region)
-    try:
-        owner = make_storage()
-        peer = make_storage()
-        assert owner._residency.resident_bytes == region
-        assert peer._residency.resident_bytes == 0
-        owner.release()
-        later = make_storage()
-        assert later._residency.resident_bytes == region
-        later.release()
-        peer.release()
-    finally:
-        ops.set_kv_residency_budget(_UNLIMITED_BUDGET)
-
-
 def test_kv_residency_rejects_buffers_already_in_the_set(metal_residency_device):
     """A buffer held twice would leave the set when either holder released it."""
     gc.collect()
@@ -396,7 +365,7 @@ def test_release_drops_residency_before_freeing_the_backing(monkeypatch):
     """Buffers leave the residency set while their memory still exists."""
 
     class Residency:
-        resident_bytes = 0
+        active = True
 
         def __init__(self, regions):
             pass

@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Literal
 
 import mlx.core as mx
 import torch
-from vllm.config import CacheConfig
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -46,7 +45,6 @@ from vllm_metal.config import (
     MetalConfig,
     get_config,
 )
-from vllm_metal.metal import get_ops
 from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
@@ -322,6 +320,40 @@ class _PagedAttentionPlan:
         if self.user_sized_pool:
             mitigations.insert(0, "lower --kv-offloading-size")
         return "Mitigations: " + "; ".join(mitigations) + "."
+
+
+@dataclass(frozen=True)
+class ResidencySetSizePlan:
+    """Stores info so MLX residency set size can be determined once KV cache size
+    is known.
+    """
+
+    metal_limit: int
+    model_memory: int
+    overhead: int
+
+    def calc_mlx_rs_size(self, kv_cache: int) -> int:
+        """Return MLX's residency set size beside a KV cache of ``kv_cache`` bytes.
+
+        Raises if the KV cache does not fit Metal's working set.
+        """
+        max_kv_cache = self.metal_limit - self.model_memory - self.overhead
+        if kv_cache > max_kv_cache:
+            # Round down so the suggested size itself fits.
+            fix = (
+                "Lower --kv-cache-memory-bytes or --num-gpu-blocks-override so "
+                f"the KV cache is at most {max_kv_cache // 10**7 / 100:.2f}GB."
+                if max_kv_cache > 0
+                else "The model and its overhead alone fill it."
+            )
+            raise ValueError(
+                f"Paged attention: the KV cache ({kv_cache / 1e9:.2f}GB) does not "
+                f"fit Metal's working set ({self.metal_limit / 1e9:.2f}GB) beside "
+                f"the model ({self.model_memory / 1e9:.2f}GB) and its overhead "
+                f"including activations ({self.overhead / 1e9:.2f}GB), so a "
+                f"forward pass could fail with a Metal out-of-memory error. {fix}"
+            )
+        return self.metal_limit - kv_cache
 
 
 # The commit probe (``vllm_metal.utils.probe_commit``) touches a bounded sample
@@ -921,6 +953,7 @@ class WorkerCachePlanner:
 
     def __init__(self, worker: MetalWorker) -> None:
         self._worker = worker
+        self.rss_plan: ResidencySetSizePlan | None = None
 
     def get_model_memory_usage(self) -> int:
         """Return current model memory usage in bytes."""
@@ -940,19 +973,10 @@ class WorkerCachePlanner:
             plan = self._paged_attention_plan(overhead=overhead)
             if self._worker.vllm_config.cache_config.num_gpu_blocks_override is None:
                 self._validate_paged_attention_plan(plan)
-            # Keep resident only what the default plan would allocate. Every KV
-            # kernel needs the whole set resident, so a larger pool would fail
-            # with a Metal out-of-memory error rather than page.
-            get_ops().set_kv_residency_budget(
-                max(
-                    0,
-                    self.base_kv_budget_bytes(
-                        plan.metal_limit,
-                        plan.model_memory,
-                        CacheConfig.DEFAULT_GPU_MEMORY_UTILIZATION,
-                        plan.overhead,
-                    ),
-                )
+            self.rss_plan = ResidencySetSizePlan(
+                metal_limit=plan.metal_limit,
+                model_memory=plan.model_memory,
+                overhead=plan.overhead,
             )
             budget = plan.kv_budget
             logger.info(
