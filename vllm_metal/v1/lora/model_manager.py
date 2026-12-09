@@ -220,6 +220,18 @@ class MLXLoRAModelManager:
         self._registered[adapter.lora_id] = adapter
         return True
 
+    def warn_disabled_embedding_modules(self, adapter: LoadedLoRA) -> None:
+        disabled = self._disabled_embedding_modules.intersection(
+            name.rsplit(".", 1)[-1] for name in adapter.weights
+        )
+        if disabled:
+            logger.warning(
+                "Ignoring weights for disabled embedding modules in LoRA adapter "
+                "ID %d: %s. Enable them with --enable-lora-embedding-modules.",
+                adapter.lora_id,
+                ", ".join(sorted(disabled)),
+            )
+
     def replace_adapter(self, adapter: LoadedLoRA) -> None:
         lora_id = adapter.lora_id
         if lora_id not in self._registered:

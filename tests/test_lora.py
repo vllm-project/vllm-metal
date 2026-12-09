@@ -1768,6 +1768,43 @@ def _active_fc1_lora_b(
     return np.array(manager._mm.modules["fc1"].lora_b_stacked[slot])[:, 0]
 
 
+@pytest.mark.parametrize("load_inplace", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_disabled_embedding_lora_weights_are_ignored_with_a_warning(
+    monkeypatch, caplog, enabled: bool, load_inplace: bool
+) -> None:
+    manager = worker_manager_mod.MetalWorkerLoRAManager(
+        model=_EmbeddingModel(),
+        lora_config=_lora_config_stub(
+            max_loras=1, max_lora_rank=_RANK, enable_embedding_modules=enabled
+        ),
+        max_num_seqs=1,
+        max_num_batched_tokens=2,
+        dtype=mx.float32,
+    )
+    adapter, _ = _embedding_adapter(1)
+    adapter.weights["model.fc"] = peft_loader_mod.LoRALayerWeightsMLX(
+        module_name="model.fc",
+        rank=_RANK,
+        lora_a=mx.ones((_RANK, _HIDDEN)),
+        lora_b=mx.ones((_HIDDEN, _RANK)),
+        scaling=1.0,
+    )
+    _patch_loader(monkeypatch, {1: adapter})
+    if load_inplace:
+        manager.add_adapter(_stub_lora_request(1))
+    warned = (
+        "Ignoring weights for disabled embedding modules in LoRA adapter ID 1: "
+        "embed_tokens. Enable them with --enable-lora-embedding-modules."
+    )
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger=model_manager_mod.__name__):
+        assert manager.add_adapter(_stub_lora_request(1, load_inplace=load_inplace))
+
+    assert (warned in caplog.messages) is not enabled
+
+
 def test_worker_manager_empty_batch_deactivates_stale_adapters(monkeypatch) -> None:
     """An empty lora_requests set must clear previously active slots so a
     subsequent load is not blocked by stale state."""

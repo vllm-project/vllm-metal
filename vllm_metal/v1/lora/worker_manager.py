@@ -73,6 +73,7 @@ class MetalWorkerLoRAManager:
             lora_config=self.lora_config,
             weights_mapper=self.weights_mapper,
         )
+        self._mm.warn_disabled_embedding_modules(adapter)
         if already_loaded:
             self._mm.replace_adapter(adapter)
             return True
