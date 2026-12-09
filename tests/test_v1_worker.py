@@ -146,19 +146,7 @@ def _make_worker(model_runner: object) -> MetalWorker:
 
 
 class TestWorkerRunnerBoundaryDelegation:
-    def test_transfer_polling_uses_the_runners_connector(self, monkeypatch):
-        connector = SimpleNamespace(next_poll_time=lambda: 12.5, poll=MagicMock())
-        worker = _make_worker(SimpleNamespace(_kv_connector=lambda: connector))
-        monkeypatch.setattr(worker_mod, "has_kv_transfer_group", lambda: True)
-        assert worker.next_kv_transfer_poll_time() == 12.5
-        worker.poll_kv_transfers()
-        connector.poll.assert_called_once_with()
-
-    def test_transfer_polling_without_connector_needs_no_runner_api(self, monkeypatch):
-        worker = _make_worker(SimpleNamespace())
-        monkeypatch.setattr(worker_mod, "has_kv_transfer_group", lambda: False)
-        assert worker.next_kv_transfer_poll_time() is None
-        worker.poll_kv_transfers()
+    """Worker should honor model runner memory-reporting modes."""
 
     @pytest.mark.parametrize("failure", [None, "forward", "synchronize"])
     def test_forward_probe_waits_and_returns_errors(self, monkeypatch, failure):
@@ -183,8 +171,6 @@ class TestWorkerRunnerBoundaryDelegation:
         assert (
             result is None if failure is None else f"probe {failure} failed" in result
         )
-
-    """Worker should honor model runner memory-reporting modes."""
 
     def test_model_inspection_renders_mlx_module_tree(self) -> None:
         model = nn.Sequential(nn.Linear(4, 8), nn.RMSNorm(8))

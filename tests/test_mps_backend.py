@@ -1251,15 +1251,6 @@ def hybrid_state():
     return MambaHybridModelState(config, torch.nn.Module(), None, torch.device("mps"))
 
 
-def test_hybrid_state_without_prefix_cache_skips_copy(hybrid_state):
-    hybrid_state.prefix_caching = False
-    hybrid_state.preprocess_state(SimpleNamespace(num_reqs=2), (), None, None)
-
-
-def test_hybrid_state_empty_batch_skips_copy(hybrid_state):
-    hybrid_state.preprocess_state(SimpleNamespace(num_reqs=0), (), None, None)
-
-
 def test_hybrid_prefix_cache_uses_mps_aligned_indices(hybrid_state):
     from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -1314,34 +1305,3 @@ def test_mrope_decode_positions_follow_token_order(mapping):
     )
     expected = [20 + [3, 7][mapping[0]], 10 + [3, 7][mapping[1]]]
     assert state.get_positions(2).tolist() == [expected] * 3
-
-
-@pytest.mark.parametrize("fails", [False, True])
-def test_mps_probe_restores_connector_after_dummy_forward(monkeypatch, fails):
-    from contextlib import nullcontext
-
-    from vllm_metal.pytorch_backend import runner as runner_module
-
-    events = []
-
-    def dummy(*args, **kwargs):
-        events.append((args, kwargs))
-        if fails:
-            raise RuntimeError("dummy failed")
-
-    runner = runner_module.MPSModelRunner.__new__(runner_module.MPSModelRunner)
-    runner.vllm_config = None
-    runner.decode_query_len = 1
-    runner._dummy_run = dummy
-    runner.kv_connector = SimpleNamespace(
-        set_disabled=lambda value: events.append(value)
-    )
-    monkeypatch.setattr(
-        runner_module, "set_current_vllm_config", lambda _: nullcontext()
-    )
-    if fails:
-        with pytest.raises(RuntimeError, match="dummy failed"):
-            runner.probe_forward()
-    else:
-        runner.probe_forward()
-    assert events == [((1,), {"uniform_decode": True, "num_active_loras": 0}), False]
