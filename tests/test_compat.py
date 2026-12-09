@@ -452,6 +452,89 @@ class TestNanbeigeCompat:
         assert configuration_auto.CONFIG_MAPPING["nanbeige"] is existing
 
 
+def _write_qwen4_moe_config(path) -> None:
+    text_config = {
+        "eos_token_id": 7,
+        "hidden_size": 64,
+        "num_hidden_layers": 4,
+        "layer_types": ["linear_attention"] * 3 + ["indexed_attention"],
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "vocab_size": 256,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "indexer_budget": 16,
+        "indexer_compress_ratio": 4,
+        "indexer_head_dim": 16,
+        "indexer_kv_heads": 1,
+        "indexer_n_heads": 2,
+        "ple_layer_ids": [2],
+    }
+    (path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "model_type": "qwen4_moe",
+                "text_config": {"model_type": "qwen4_moe_text", **text_config},
+                "vision_config": {"model_type": "qwen4_moe_vision", "depth": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+class TestQwen4MoeCompat:
+    @pytest.fixture(autouse=True)
+    def metal_mlx(self, monkeypatch):
+        import vllm.platforms as platforms
+
+        from vllm_metal.platform import MetalPlatform
+
+        monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
+        monkeypatch.setattr(platforms, "current_platform", MetalPlatform())
+
+    @pytest.fixture(autouse=True)
+    def without_qwen4_moe(self, monkeypatch):
+        """Hide any qwen4_moe config registration in Transformers."""
+        from transformers.models.auto import configuration_auto
+
+        config_mapping = configuration_auto.CONFIG_MAPPING
+        monkeypatch.setattr(config_mapping, "_mapping", dict(config_mapping._mapping))
+        monkeypatch.setattr(
+            config_mapping, "_extra_content", dict(config_mapping._extra_content)
+        )
+        config_mapping._mapping.pop("qwen4_moe", None)
+        config_mapping._extra_content.pop("qwen4_moe", None)
+
+    def test_checkpoint_config_loads_as_qwen4_exp_and_pickles(self, tmp_path) -> None:
+        """vllm.LLM sends the config to spawned EngineCore workers by pickle."""
+        import pickle
+
+        from transformers import AutoConfig
+
+        _write_qwen4_moe_config(tmp_path)
+        compat.register_model_compat()
+        config = pickle.loads(pickle.dumps(AutoConfig.from_pretrained(tmp_path)))
+
+        assert type(config).__name__ == "Qwen4ExpConfig"
+        assert config.model_type == "qwen4_exp"
+        assert config.text_config.model_type == "qwen4_exp_text"
+        assert config.text_config.ple_layer_ids == [2]
+
+    def test_existing_registration_is_kept(self) -> None:
+        """Once Transformers knows qwen4_moe, the hook must leave it alone."""
+        from transformers import AutoConfig
+        from transformers.models.auto import configuration_auto
+
+        existing = type("ExistingConfig", (), {"model_type": "qwen4_moe"})
+        AutoConfig.register("qwen4_moe", existing, exist_ok=True)
+
+        compat.register_model_compat()
+
+        assert configuration_auto.CONFIG_MAPPING["qwen4_moe"] is existing
+
+
 def _write_prism_hadamard_config(
     path,
     *,
