@@ -90,12 +90,6 @@ Pass `--enable-lora-embedding-modules`, or explicitly include these modules in
 `--lora-target-modules`, to apply their LoRA weights. Other supported linear
 modules retain their existing defaults.
 
-## Generation readiness
-
-`GET /health_generate` runs a small forward pass and waits for device completion.
-It returns 200 on success and 503 if the model cannot execute. This probe is
-available on both MLX and MPS; `/health` remains the basic liveness check.
-
 ## Sleep Mode
 
 Start with `--enable-sleep-mode` (or `LLM(..., enable_sleep_mode=True)`) to
