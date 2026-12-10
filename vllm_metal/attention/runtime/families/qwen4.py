@@ -120,9 +120,8 @@ def build_qwen4_hybrid_plan(
                 spec=PLE_STATE_KIND,
                 layer_indices=ple_config.layer_indices(),
                 geometry=ple_config.state_geometry(),
-                # The tail uses the GDN conv dtype, the short-conv policy upstream
-                # sizes both with. Token ids are float32, exact below 2**24, as
-                # the state scatter kernel moves floating-point pools.
+                # Token ids are float32, exact below 2**24, because the state
+                # scatter takes no int32 pools.
                 state_dtypes=(state_dtypes[0], torch.float32),
             )
         )
