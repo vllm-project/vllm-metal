@@ -507,12 +507,14 @@ class ModelCachePolicy:
         torch_dtype = MLX_TO_TORCH_DTYPE[self._require_kv_cache_dtype()]
         inkling_plan = getattr(self._runner, "inkling2_plan", None)
         if inkling_plan is not None:
-            configs = inkling_plan.cache_layer_configs(block_size, torch_dtype)
+            inkling_configs = inkling_plan.cache_layer_configs(block_size, torch_dtype)
             if self._runner._drafter is not None:
                 full = FullAttentionManager.config()
                 for name, spec in self._runner._drafter.kv_specs(block_size).items():
-                    configs[name] = KVCacheLayerConfig(full, spec, is_draft=True)
-            return configs
+                    inkling_configs[name] = KVCacheLayerConfig(
+                        full, spec, is_draft=True
+                    )
+            return inkling_configs
         config = get_config()
         use_turboquant = self._use_turboquant(config)
 

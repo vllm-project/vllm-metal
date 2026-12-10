@@ -208,9 +208,15 @@ class BlockDraftProposer:
                 "Inkling 2 DSpark does not support dspark_draft_topk or "
                 "dspark_draft_quantization"
             )
-        if (
-            spec.quantization is not None
-            or spec.draft_model_config.quantization is not None
+        bundled_inkling = is_inkling2 and (
+            spec.draft_model_config.model == runner.model_config.model
+        )
+        # The MLX loader reads draft weights as stored. A draft bundled in the
+        # target checkpoint inherits the target's method, which only describes
+        # that checkpoint; any other method would be silently ignored.
+        stored = runner.model_config.quantization if bundled_inkling else None
+        if spec.quantization not in (None, stored) or (
+            spec.draft_model_config.quantization not in (None, stored)
         ):
             raise NotImplementedError(
                 "DSpark on Metal requires an unquantized draft checkpoint"
@@ -224,9 +230,6 @@ class BlockDraftProposer:
                 raise NotImplementedError(
                     "DSpark on Metal requires draft KV in the target activation precision"
                 )
-        bundled_inkling = is_inkling2 and (
-            spec.draft_model_config.model == runner.model_config.model
-        )
         path = cls._checkpoint_path(
             runner,
             allow_patterns=["config.json", "mtp.safetensors"]
@@ -234,10 +237,9 @@ class BlockDraftProposer:
             else None,
         )
         if is_inkling2:
-            inkling_model = load_inkling2_dspark(
-                path,
-                target_config=runner.model_config.hf_config.to_dict(),
-            )
+            # Check the draft against the target as mlx-vlm loaded it: vLLM's
+            # Inkling config renormalizes fields such as vocab_size.
+            inkling_model = load_inkling2_dspark(path, target_config=runner.model_args)
             return cls._from_spec(
                 runner,
                 inkling2_dspark_spec(inkling_model, target_model=runner._forward_model),

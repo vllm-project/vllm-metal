@@ -50,19 +50,12 @@ def register_model_compat() -> None:
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm.model_executor.models import ModelRegistry
 
-    from vllm_metal.patches.inkling2_config import (
-        Inkling2DSparkHfConfig,
-        Inkling2LoopConfig,
-    )
     from vllm_metal.patches.nanbeige_config import NanbeigeConfig
     from vllm_metal.patches.prism_hadamard_config import PrismHadamardQwen35Config
 
-    # vLLM 0.34 predates Inkling Mini. The executable model and checkpoint
-    # loader stay in mlx-vlm; this registration supplies text-serving metadata.
-    if "inkling2_loop" not in CONFIG_MAPPING:
-        AutoConfig.register("inkling2_loop", Inkling2LoopConfig)
-    if "inkling2_dspark" not in CONFIG_MAPPING:
-        AutoConfig.register("inkling2_dspark", Inkling2DSparkHfConfig)
+    # vLLM supplies the Inkling configs, but its model implementations import
+    # NVIDIA-only operators. Keep text-serving and draft metadata for the MLX
+    # runner.
     ModelRegistry.register_model(
         "Inkling2LoopForConditionalGeneration",
         "vllm_metal.patches.inkling2_registry:Inkling2LoopForConditionalGeneration",
@@ -71,7 +64,6 @@ def register_model_compat() -> None:
         "Inkling2DSparkModel",
         "vllm_metal.patches.inkling2_registry:Inkling2DSparkModel",
     )
-    _patch_vllm_inkling2_dspark_config()
 
     # SCAFFOLDING: remove once the pinned Transformers registers nanbeige.
     # Without it, Nanbeige 4.2 checkpoints load only with --trust-remote-code.
@@ -109,61 +101,6 @@ def apply_compat_patches() -> None:
     _patch_mlx_lm_d3_weight_layout()
     _patch_mlx_lm_minicpm4_model_type()
     _patch_transformers_exaone4_config()
-
-
-# SCAFFOLDING: remove once upstream vLLM's DSparkSpeculatorConfig natively
-# supports inkling2_loop and inkling2_dspark checkpoints.
-def _patch_vllm_inkling2_dspark_config() -> None:
-    """Teach vLLM 0.34's DSpark config about Inkling 2's bundled BF16 drafter."""
-    from vllm.config.speculative import SpeculativeConfig
-    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
-
-    from vllm_metal.patches.inkling2_config import get_inkling2_dspark_config
-
-    if getattr(DSparkSpeculatorConfig, "_vllm_metal_inkling2_patched", False):
-        return
-
-    orig_hf_override = SpeculativeConfig.hf_config_override
-
-    @staticmethod  # type: ignore[misc]
-    def _hf_config_override(
-        hf_config: Any, transformers_mtp_overrides: dict[str, Any] | None = None
-    ) -> Any:
-        if getattr(hf_config, "model_type", None) in (
-            "inkling2_loop",
-            "inkling2_dspark",
-        ):
-            return get_inkling2_dspark_config(hf_config)
-        return orig_hf_override(hf_config, transformers_mtp_overrides)
-
-    orig_default_model = DSparkSpeculatorConfig.default_model.__func__  # type: ignore[attr-defined]
-
-    @classmethod  # type: ignore[misc]
-    def _default_model(cls: Any, spec: Any) -> str | None:
-        target = spec.target_model_config
-        if target is not None and getattr(target.hf_config, "model_type", None) in (
-            "inkling2_loop",
-            "inkling2",
-        ):
-            # Bundled mtp.safetensors ships in BF16 alongside the NVFP4 target.
-            return str(target.model)
-        return orig_default_model(cls, spec)
-
-    orig_lookahead = DSparkSpeculatorConfig.num_lookahead_tokens.fget
-    assert orig_lookahead is not None
-
-    def _num_lookahead_tokens(self: Any) -> int:
-        hf_config = self.spec_config.draft_model_config.hf_config
-        if getattr(hf_config, "model_type", None) == "inkling2_dspark":
-            trained = getattr(hf_config, "trained_block_size", None)
-            if type(trained) is int and trained >= 2:
-                return trained
-        return int(orig_lookahead(self))
-
-    SpeculativeConfig.hf_config_override = _hf_config_override  # type: ignore[method-assign]
-    DSparkSpeculatorConfig.default_model = _default_model  # type: ignore[method-assign]
-    DSparkSpeculatorConfig.num_lookahead_tokens = property(_num_lookahead_tokens)  # type: ignore[assignment]
-    DSparkSpeculatorConfig._vllm_metal_inkling2_patched = True  # type: ignore[attr-defined]
 
 
 def _patch_torch_mps_empty_host_cache() -> None:

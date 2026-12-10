@@ -47,7 +47,15 @@ def parse_inkling2_dspark_config(
         ):
             raise ValueError("Inkling 2 DSpark requires an Inkling 2 text target")
         parsed_target = TextConfig.from_dict(dict(target_text))
-        for field in ("hidden_size", "vocab_size", "num_hidden_layers", "loop_config"):
+        # Compare the tokenizer vocabulary: the runner and vLLM both rewrite
+        # vocab_size to the unpadded size, while the stored config pads it.
+        fields = (
+            "hidden_size",
+            "unpadded_vocab_size",
+            "num_hidden_layers",
+            "loop_config",
+        )
+        for field in fields:
             if field in target_text and getattr(parsed_target, field) != getattr(
                 cfg.text_config, field
             ):
