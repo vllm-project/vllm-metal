@@ -195,7 +195,7 @@ def run_vllm_child(
     state = None
     if check_state:
         llm.generate([PROMPTS[0]], sp)
-        cache = captured["runtime"].state_cache
+        cache = captured["runtime"].state_caches[0]
         slot = reach["slot"]
         state = (
             _to_numpy(cache.conv_states[0][slot]),
