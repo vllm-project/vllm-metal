@@ -245,20 +245,17 @@ class BlockDraftProposer(ABC):
                 is_prefill=True,
             )
         if spans:
-            coalesced: list[slice] = []
-            for s in slices:
-                if coalesced and coalesced[-1].stop == s.start:
-                    coalesced[-1] = slice(coalesced[-1].start, s.stop)
-                else:
-                    coalesced.append(s)
-            if len(coalesced) == 1 and coalesced[0] == slice(0, features[0].shape[0]):
-                selected = features
-            elif len(coalesced) == 1:
-                only = coalesced[0]
-                selected = [f[only] for f in features]
-            else:
-                selected = [mx.concatenate([f[s] for s in coalesced]) for f in features]
-            cache.write_context(selected, spans)
+            # The committed slices are ordered and do not overlap.
+            committed_row_count = sum(row_count for _, _, row_count in spans)
+            committed_features: Sequence[mx.array] = features
+
+            if committed_row_count != features[0].shape[0]:
+                committed_features = [
+                    mx.concatenate([feature[row_slice] for row_slice in slices], axis=0)
+                    for feature in features
+                ]
+
+            cache.write_context(committed_features, spans)
             self._valid_ends.update(updates)
 
         eligible = self.controller.draft_eligible_requests(
