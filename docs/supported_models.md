@@ -226,10 +226,10 @@ the server refuses to start with `VLLM_METAL_DISABLE_GQA_DECODE=1`.
 Qwen4-35B-A3B supports text generation from MLX-VLM-layout checkpoints such as
 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`; MLX-LM-layout checkpoints such as
 `mlx-community/Qwen4-35B-A3B-4bit` do not load. Pass `--max-model-len 2048` or
-less: longer contexts need sparse attention, and the server refuses to start
-above 2,048 tokens. The checkpoint ships no chat template, so chat requests
-need `--chat-template`. Images, speculative decoding (including MTP) and KV
-offloading are unsupported, and prefix caching is turned off.
+less; the server refuses to start above 2,048 tokens. The checkpoint ships no
+chat template, so chat requests need `--chat-template`. Images, speculative
+decoding (including MTP) and KV offloading are unsupported, and prefix caching
+is turned off.
 
 LFM3-Audio accepts waveform input through the offline API and audio chat
 requests, resampled to 16 kHz mono. Clips must be nonempty and at most
