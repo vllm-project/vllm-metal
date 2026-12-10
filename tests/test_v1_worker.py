@@ -334,13 +334,20 @@ class TestWorkerRunnerBoundaryDelegation:
 
 
 class TestSleepMode:
-    """Sleep frees the KV cache in place; weights stay in unified memory."""
+    """Sleep frees the KV cache (level 1) or KV + weights (level 2)."""
 
-    def _worker(self) -> tuple[MetalWorker, list[str]]:
+    def _worker(self, supported: bool = True) -> tuple[MetalWorker, list[str]]:
         calls: list[str] = []
+
+        def reload_weights(**kwargs) -> None:
+            calls.append("reload_weights")
+
         runner = SimpleNamespace(
-            release_kv_cache_memory=lambda: calls.append("release"),
-            restore_kv_cache_memory=lambda: calls.append("restore"),
+            release_kv_cache_memory=lambda: calls.append("release_kv"),
+            restore_kv_cache_memory=lambda: calls.append("restore_kv"),
+            release_weights=lambda: calls.append("release_weights"),
+            reload_weights=reload_weights,
+            supports_sleep_level_2=lambda: supported,
         )
         return _make_worker(runner), calls
 
@@ -350,7 +357,7 @@ class TestSleepMode:
         MetalWorker.sleep(worker, level=1)
         MetalWorker.wake_up(worker, tags=None)
 
-        assert calls == ["release", "restore"]
+        assert calls == ["release_kv", "restore_kv"]
 
     def test_waking_only_weights_keeps_the_kv_cache_released(self) -> None:
         worker, calls = self._worker()
@@ -358,26 +365,100 @@ class TestSleepMode:
         MetalWorker.sleep(worker, level=1)
         MetalWorker.wake_up(worker, tags=["weights"])
 
-        assert calls == ["release"]
+        assert calls == ["release_kv"]
 
-    def test_unsupported_level_is_rejected_and_wake_up_recovers(self) -> None:
-        # vLLM has already paused the scheduler when the worker refuses, so
-        # the error must point at wake_up() and wake_up() must not fail.
+    def test_level_two_releases_weights_and_reloads_them(self) -> None:
         worker, calls = self._worker()
 
-        with pytest.raises(NotImplementedError, match=r"level 1 only.*wake_up"):
+        MetalWorker.sleep(worker, level=2)
+        assert MetalWorker.has_incomplete_weight_update(worker) is True
+
+        # Upstream level-2 order: weights tag, reload, then KV tag.
+        MetalWorker.wake_up(worker, tags=["weights"])
+        MetalWorker.reload_weights(worker)
+        assert MetalWorker.has_incomplete_weight_update(worker) is False
+        MetalWorker.wake_up(worker, tags=["kv_cache"])
+
+        assert calls == [
+            "release_kv",
+            "release_weights",
+            "reload_weights",
+            "restore_kv",
+        ]
+
+    def test_plain_wake_up_reloads_weights_before_the_kv_cache(self) -> None:
+        # vLLM resumes the scheduler once nothing is asleep, and requests
+        # queued during sleep run at once: they must not reach released
+        # weights.
+        worker, calls = self._worker()
+        worker.model_runner.execute_model = MagicMock(return_value="ok")
+
+        MetalWorker.sleep(worker, level=2)
+        MetalWorker.wake_up(worker, tags=None)
+
+        assert calls == [
+            "release_kv",
+            "release_weights",
+            "reload_weights",
+            "restore_kv",
+        ]
+        assert MetalWorker.has_incomplete_weight_update(worker) is False
+        assert MetalWorker.execute_model(worker, MagicMock()) == "ok"
+
+    def test_reload_after_wake_is_a_no_op(self) -> None:
+        worker, calls = self._worker()
+
+        MetalWorker.sleep(worker, level=2)
+        MetalWorker.wake_up(worker, tags=None)
+        MetalWorker.reload_weights(worker)
+
+        assert calls.count("reload_weights") == 1
+
+    def test_waking_only_the_kv_cache_keeps_weights_released(self) -> None:
+        worker, calls = self._worker()
+
+        MetalWorker.sleep(worker, level=2)
+        MetalWorker.wake_up(worker, tags=["kv_cache"])
+
+        assert "reload_weights" not in calls
+        assert MetalWorker.has_incomplete_weight_update(worker) is True
+
+    def test_unsupported_level_two_is_rejected_before_releasing(self) -> None:
+        # vLLM has already paused the scheduler when the worker refuses, so
+        # the error must point at wake_up() and wake_up() must not fail.
+        worker, calls = self._worker(supported=False)
+
+        with pytest.raises(NotImplementedError, match=r"not supported.*wake_up"):
             MetalWorker.sleep(worker, level=2)
         MetalWorker.wake_up(worker, tags=None)
 
         assert calls == []
 
-    def test_discarding_weights_is_rejected(self) -> None:
+    def test_discarding_weights_uses_the_level_two_path(self) -> None:
         worker, calls = self._worker()
 
-        with pytest.raises(NotImplementedError, match="only discard the KV cache"):
+        MetalWorker.discard(worker, ("weights",))
+
+        assert calls == ["release_weights"]
+
+    def test_discarding_weights_is_rejected_when_unsupported(self) -> None:
+        worker, calls = self._worker(supported=False)
+
+        with pytest.raises(NotImplementedError, match="not supported"):
             MetalWorker.discard(worker, ("weights",))
 
         assert calls == []
+
+    def test_execute_model_is_rejected_until_weights_reload(self) -> None:
+        worker, calls = self._worker()
+        worker.model_runner.execute_model = MagicMock(return_value="ok")
+
+        MetalWorker.sleep(worker, level=2)
+        with pytest.raises(RuntimeError, match="reload_weights"):
+            MetalWorker.execute_model(worker, MagicMock())
+
+        MetalWorker.reload_weights(worker)
+        assert MetalWorker.execute_model(worker, MagicMock()) == "ok"
 
     def test_wake_after_a_failed_release_does_not_restore(self, monkeypatch) -> None:
         def release() -> None:

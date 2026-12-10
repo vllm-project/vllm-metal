@@ -110,10 +110,16 @@ Sleep levels mean something different on unified memory than on a GPU:
 | Level | vLLM on a GPU | vllm-metal |
 |---|---|---|
 | 1 | Copies weights to CPU memory, discards the KV cache | Discards the KV cache. Weights stay in place: unified memory has nowhere cheaper to copy them to. |
-| 2 | Discards weights and the KV cache | Not supported yet. The call fails after vLLM has paused the engine and, with the default `mode="abort"`, aborted running requests. `wake_up()` resumes the engine. |
+| 2 | Discards weights and the KV cache | Discards the KV cache and the parameters for supported MLX text models. Reload the recorded checkpoint before executing: `wake_up(tags=["weights"])` (no-op on unified memory), then `collective_rpc("reload_weights")`, then `wake_up(tags=["kv_cache"])`. |
 
 - `llm.sleep(level=1)` frees the KV cache. `llm.wake_up()` re-creates it in
   well under a second, and the prefix cache starts empty.
+- `llm.sleep(level=2)` currently supports plain MLX text generation (dense,
+  hybrid and MLA) without LoRA, model-based speculative decoding, VLM towers,
+  pooling, speech-to-text, MoE/offload, pipeline parallelism, diffusion, or
+  GGUF/AWQ loaders. Unsupported configurations fail before releasing state;
+  `wake_up()` recovers the engine. `reload_weights` reads the checkpoint path
+  recorded at load time; a custom `weights_iterator` is not supported yet.
 - `llm.sleep(level=0)` followed by `llm.release_kv_cache_memory()` also frees
   the KV cache. Restore it with `llm.wake_up(tags=["kv_cache"])`.
 - Either way the whole KV pool is freed. The pool takes that memory again at
@@ -124,9 +130,9 @@ Sleep levels mean something different on unified memory than on a GPU:
   after wake. On a Mac the host pool sits in the unified memory that sleep
   gives back. Prompts already on the disk tier still restore.
 
-Sleep mode supports dense, hybrid and MLA models on the MLX backend.
-Supported speculative decoding methods are `ngram`, `draft_model`, `dflash` and
-`dspark`.
+Sleep level 1 supports dense, hybrid and MLA models on the MLX backend, with
+the speculative decoding methods `ngram`, `draft_model`, `dflash` and `dspark`.
+Sleep level 2 allows `ngram` speculation (it holds no weights) and rejects model-based drafters.
 
 ## KV Cache Memory Settings
 

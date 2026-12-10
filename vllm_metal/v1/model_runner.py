@@ -706,6 +706,12 @@ class MetalModelRunner:
         # cache profiling materialize weights. No-op on the single-stage path.
         if self.pp is not None:
             self.apply_pipeline_split(self.pp)
+        # Record ownership while the bare mlx_lm tree is still addressable;
+        # install_decode_dispatch then hides some modules behind wrappers.
+        # Test doubles may provide a reduced lifecycle object.
+        record_owners = getattr(self._model_lifecycle, "record_weight_owners", None)
+        if callable(record_owners):
+            record_owners()
         # Wraps modules in place, so it runs after the split prunes
         # non-owned layers (load -> split -> install; ordering test pins it).
         self._model_lifecycle.install_decode_dispatch()
@@ -1126,6 +1132,61 @@ class MetalModelRunner:
             connector.restore_host_pool()
         if self._paged_attention_runtime is not None:
             self._paged_attention_runtime.restore_kv_memory()
+
+    def supports_sleep_level_2(self) -> bool:
+        """Whether this runner can release and reload its weights in place.
+
+        Kept conservative for the first implementation: plain MLX text
+        generation without LoRA, model-based speculation, MoE offload, VLM
+        towers, pooling, diffusion, pipeline parallelism, or GGUF/AWQ loaders.
+        """
+        if self._is_pooling or self._is_vlm:
+            return False
+        if self.pp is not None and self.pp.size > 1:
+            return False
+        if getattr(self, "_diffusion", None) is not None:
+            return False
+        drafter = getattr(self, "_drafter", None)
+        if drafter is not None:
+            spec = self.vllm_config.speculative_config
+            # ngram holds no model weights; model-based drafters do.
+            if spec is None or spec.method != "ngram":
+                return False
+        if getattr(self, "_expert_store", None) is not None:
+            return False
+        if getattr(getattr(self, "_lora", None), "enabled", False):
+            return False
+        if self._model_lifecycle.resolved_model_path is None:
+            return False
+        return (
+            self._model_lifecycle.has_weight_owners
+            and self._model_lifecycle.weights_match_checkpoint()
+        )
+
+    def release_weights(self) -> None:
+        """Drop the parameter arrays for sleep level 2."""
+        if not self.supports_sleep_level_2():
+            raise NotImplementedError(
+                "Sleep level 2 is not supported for this model/configuration."
+            )
+        self._model_lifecycle.release_weights()
+
+    def reload_weights(
+        self,
+        weights_iterator: Any = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reload the recorded checkpoint into the existing module tree."""
+        if not self.supports_sleep_level_2():
+            raise NotImplementedError(
+                "Sleep level 2 is not supported for this model/configuration."
+            )
+        self._model_lifecycle.reload_weights(
+            weights_iterator=weights_iterator,
+            weights_path=weights_path,
+            is_checkpoint_format=is_checkpoint_format,
+        )
 
     @staticmethod
     def _offloading_connector() -> "MetalOffloadingConnector | None":

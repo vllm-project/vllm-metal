@@ -98,6 +98,7 @@ class MetalWorker(WorkerBase):
     _kv_cache_released = False
     # Set by the cache planner for paged attention.
     rss_plan: ResidencySetSizePlan | None = None
+    _weights_released = False
 
     def __init__(
         self,
@@ -354,12 +355,22 @@ class MetalWorker(WorkerBase):
         Returns:
             Model runner output with generated tokens
         """
+        if self._weights_released:
+            raise RuntimeError(
+                "Metal model weights are released after sleep level 2; call "
+                "reload_weights() before executing a model step."
+            )
         return self.model_runner.execute_model(scheduler_output)
 
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         """Return sampled tokens for the previously executed batch."""
+        if self._weights_released:
+            raise RuntimeError(
+                "Metal model weights are released after sleep level 2; call "
+                "reload_weights() before sampling."
+            )
         return self.model_runner.sample_tokens(grammar_output)
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
@@ -419,25 +430,72 @@ class MetalWorker(WorkerBase):
         """Read draft-model counters through the engine's collective RPC API."""
         return self.model_runner.get_draft_model_stats()
 
+    def _supports_sleep_level_2(self) -> bool:
+        check = getattr(self.model_runner, "supports_sleep_level_2", None)
+        return bool(check()) if callable(check) else False
+
     def sleep(self, level: int = 1) -> None:
-        """Free the KV cache. Weights already live in unified memory, so
-        level 1 keeps them in place instead of copying them to the CPU.
+        """Free the KV cache (level 1) or KV + weights (level 2).
+
+        Level 1 keeps the weights in unified memory instead of copying them to
+        the CPU. Level 2 releases them and requires ``reload_weights()`` before
+        the next model step.
         """
-        if level != 1:
+        if level == 1:
+            self.discard(("kv_cache",))
+            return
+        if level == 2:
             # vLLM pauses the scheduler before it calls the worker, and a
-            # refused sleep leaves it paused until wake_up().
-            raise NotImplementedError(
-                f"Metal supports sleep level 1 only, got {level}. The engine "
-                "is paused; call wake_up() (POST /wake_up) to resume it."
-            )
-        self.discard(("kv_cache",))
+            # refused sleep leaves it paused until wake_up(). Check support
+            # before releasing anything so wake_up() always recovers.
+            if not self._supports_sleep_level_2():
+                raise NotImplementedError(
+                    "Metal sleep level 2 is not supported for this model or "
+                    "configuration. The engine is paused; call wake_up() "
+                    "(POST /wake_up) to resume it."
+                )
+            self.discard(("kv_cache", "weights"))
+            return
+        raise NotImplementedError(
+            f"Metal supports sleep levels 1 and 2 only, got {level}. The "
+            "engine is paused; call wake_up() (POST /wake_up) to resume it."
+        )
 
     def wake_up(self, tags: list[str] | None = None) -> None:
-        # vLLM marks the KV cache as sleeping even when discard() raised, so
-        # restore only what was actually released.
+        # vLLM resumes the scheduler as soon as no tag is asleep, and requests
+        # queued during sleep run at once. Reload released weights here, before
+        # the KV cache, so no step runs on them; reload_weights() is then a
+        # no-op. vLLM marks both tags as sleeping even when discard() raised,
+        # so restore only what was actually released.
+        if self._weights_released and (tags is None or "weights" in tags):
+            self.reload_weights()
         if self._kv_cache_released and (tags is None or "kv_cache" in tags):
             self.model_runner.restore_kv_cache_memory()
             self._kv_cache_released = False
+
+    def reload_weights(
+        self,
+        weights_iterator: Any = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reload the checkpoint after a level-2 sleep."""
+        if (
+            not self._weights_released
+            and weights_iterator is None
+            and weights_path is None
+        ):
+            return  # wake_up() already reloaded the weights.
+        self.model_runner.reload_weights(
+            weights_iterator=weights_iterator,
+            weights_path=weights_path,
+            is_checkpoint_format=is_checkpoint_format,
+        )
+        self._weights_released = False
+
+    def has_incomplete_weight_update(self) -> bool:
+        """Whether sleep level 2 released weights that are not reloaded yet."""
+        return self._weights_released
 
     def checkpoint_prepare(self) -> None:
         checkpoint_prepare_distributed_state()
@@ -446,19 +504,30 @@ class MetalWorker(WorkerBase):
         checkpoint_restore_distributed_state()
 
     def discard(self, tags: tuple[str, ...]) -> None:
-        if set(tags) != {"kv_cache"}:
+        requested = set(tags)
+        if not requested <= {"kv_cache", "weights"}:
             raise NotImplementedError(
-                f"Metal can only discard the KV cache, got tags {tags}."
+                f"Metal can discard the KV cache and weights, got tags {tags}."
+            )
+        if "weights" in requested and not self._supports_sleep_level_2():
+            raise NotImplementedError(
+                "Metal sleep level 2 is not supported for this model or configuration."
             )
         if not hasattr(self.model_runner, "release_kv_cache_memory"):
             raise NotImplementedError(
                 f"Sleep mode is not supported with {type(self.model_runner).__name__}."
             )
         before = mx.get_active_memory()
-        self.model_runner.release_kv_cache_memory()
-        self._kv_cache_released = True
+        if "kv_cache" in requested:
+            self.model_runner.release_kv_cache_memory()
+            self._kv_cache_released = True
+        if "weights" in requested:
+            self.model_runner.release_weights()
+            self._weights_released = True
         gc.collect()
         mx.clear_cache()
+        # Metal returns buffers only once a later command completes.
+        mx.eval(mx.array([1.0]))
         logger.info(
             "Sleep mode freed %.2f GiB; %.2f GiB of Metal memory is still in use.",
             (before - mx.get_active_memory()) / (1 << 30),
