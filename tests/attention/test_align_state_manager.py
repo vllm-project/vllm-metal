@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import mlx.core as mx
 import numpy as np
+import torch
 
 from tests.stub_runner import (
     initialize_hybrid_runtime,
@@ -11,7 +12,19 @@ from tests.stub_runner import (
 )
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import PagedAttentionContext
+from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
+from vllm_metal.attention.runtime.families.shortconv import SHORTCONV_STATE_KIND
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+from vllm_metal.attention.runtime.hybrid_plan import (
+    ATTENTION_LAYER,
+    STATE_LAYER,
+    ConvStateGeometry,
+    HybridLayerPlan,
+    HybridRuntimePlan,
+    RecurrentStateGeometry,
+    StateFamilySpec,
+    StateKindPlan,
+)
 from vllm_metal.attention.state import AlignStateManager
 
 BLOCK = 4
@@ -244,3 +257,54 @@ def test_sleep_release_discards_pending_state_and_restore_zeroes_it():
     cache.apply_pending_states()
     mx.eval(*runtime.storage.buffers)
     np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 0)
+
+
+def test_stale_update_never_overwrites_a_block_reused_by_another_kind():
+    plan = HybridRuntimePlan(
+        layers=HybridLayerPlan(layer_roles=(STATE_LAYER, STATE_LAYER, ATTENTION_LAYER)),
+        family=StateFamilySpec(label="gdn+conv", supports_prefix_caching=False),
+        state_kinds=(
+            StateKindPlan(
+                spec=GDN_STATE_KIND,
+                layer_indices=(0,),
+                geometry=RecurrentStateGeometry(
+                    conv_kernel_dim=2,
+                    conv_dim=4,
+                    num_v_heads=1,
+                    value_head_dim=4,
+                    key_head_dim=32,
+                ),
+                state_dtypes=(torch.float32, torch.float32),
+            ),
+            StateKindPlan(
+                spec=SHORTCONV_STATE_KIND,
+                layer_indices=(1,),
+                geometry=ConvStateGeometry(conv_kernel_dim=2, conv_dim=4),
+                state_dtypes=(torch.float32,),
+            ),
+        ),
+    )
+    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
+    initialize_hybrid_runtime(runtime, 8)
+    gdn, conv = runtime.state_caches
+    reused_block = 3
+    gdn.set_pending_conv_state(
+        0, [reused_block], mx.full((1, 1, 4), 9, dtype=mx.float32)
+    )
+    block_rows = [[6], [6]]
+    block_rows[conv.layer_group_ordinal(0)] = [reused_block]
+    ctx = PagedAttentionContext(slot_mapping=[])
+
+    runtime.populate_step_context(
+        req_ids=["fresh"],
+        ctx=ctx,
+        state_block_ids=[block_rows],
+        step_positions=[(0, 1)],
+    )
+    conv.write_conv_rows(
+        0, mx.full((1, 1, 4), 7, dtype=mx.float32), mx.array([reused_block])
+    )
+    gdn.apply_pending_states()
+    mx.eval(*runtime.storage.buffers)
+
+    np.testing.assert_array_equal(np.array(conv.conv_states[0][reused_block]), 7)

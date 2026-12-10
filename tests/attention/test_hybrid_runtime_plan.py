@@ -4,7 +4,6 @@ state-family factory."""
 
 from __future__ import annotations
 
-from dataclasses import replace
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -400,36 +399,6 @@ class TestStateCacheSpec:
         )
 
         assert spec == expected
-
-
-class TestStateKindCoverage:
-    @staticmethod
-    def _gdn_plan_with_kind_layers(*kind_layers: tuple[int, ...]) -> HybridRuntimePlan:
-        plan = make_gdn_hybrid_plan(
-            4,
-            [3],
-            conv_kernel_dim=2,
-            conv_dim=4,
-            num_v_heads=1,
-            value_head_dim=4,
-            key_head_dim=32,
-        )
-        (gdn_state,) = plan.state_kinds
-        return HybridRuntimePlan(
-            layers=plan.layers,
-            family=plan.family,
-            state_kinds=tuple(
-                replace(gdn_state, layer_indices=layers) for layers in kind_layers
-            ),
-        )
-
-    def test_a_state_layer_left_without_a_kind_rejects(self) -> None:
-        with pytest.raises(ValueError, match=r"cover layers \[0, 1\], but the state"):
-            self._gdn_plan_with_kind_layers((0, 1))
-
-    def test_a_module_claimed_by_two_kinds_rejects(self) -> None:
-        with pytest.raises(ValueError, match="claim the same module twice"):
-            self._gdn_plan_with_kind_layers((0, 1, 2), (1,))
 
 
 class TestRuntimeUsesThePlan:

@@ -135,6 +135,11 @@ class AlignStateManager:
                     copy_src.append(src)
                     copy_dst.append(dst)
 
+            # A freed block can come back in another kind's group, so every
+            # cache lands its deferred writes to these blocks before they move.
+            moved_ids = [*zero_ids, *copy_src, *copy_dst]
+            for state_cache in self._state_caches:
+                state_cache.apply_pending_states(moved_ids)
             for state_cache in self._state_caches:
                 layer_indices = state_cache.layers_for_group_ordinal(group)
                 state_cache.zero_slots(zero_ids, layer_indices)

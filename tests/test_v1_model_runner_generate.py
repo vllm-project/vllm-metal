@@ -10,6 +10,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 import torch
+from mlx_lm.models.granitemoehybrid import ModelArgs as GraniteModelArgs
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import (
@@ -5223,9 +5224,7 @@ class TestRequestAdmission:
 
 
 def _granite_tiny_plan() -> HybridRuntimePlan:
-    from mlx_lm.models.granitemoehybrid import ModelArgs
-
-    args = ModelArgs(
+    args = GraniteModelArgs(
         model_type="granitemoehybrid",
         vocab_size=128,
         hidden_size=128,
@@ -5322,10 +5321,11 @@ def test_paged_step_maps_every_state_group_for_each_hybrid_family(
     family, monkeypatch
 ) -> None:
     make_plan, init_kwargs = _HYBRID_FAMILY_RUNTIMES[family]
-    runtime = HybridPagedAttentionRuntime(hybrid_plan=make_plan(), dtype=mx.float16)
+    plan = make_plan()
+    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float16)
     initialize_hybrid_runtime(runtime, 8, **init_kwargs)
     runner = make_stub_runner(tokenizer=object(), is_hybrid=True)
-    runner.num_layers = len(runtime._hybrid_plan.layers.layer_roles)
+    runner.num_layers = len(plan.layers.layer_roles)
     runner.install_paged_attention_runtime(
         runtime, block_size=runtime.kv_group_block_sizes()[0]
     )
