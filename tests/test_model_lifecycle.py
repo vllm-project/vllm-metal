@@ -246,7 +246,7 @@ class TestModelLifecycle:
     def test_generation_loads_only_weights_at_requested_revision(
         self, monkeypatch: pytest.MonkeyPatch, revision: str | None, backend: str
     ) -> None:
-        model = object()
+        model = SimpleNamespace(parameters=Mock(return_value={}))
         loader = Mock(return_value=model)
         weights_loader = Mock(return_value=(model, {}))
         download = Mock(return_value=Path("cached-model"))
@@ -257,7 +257,7 @@ class TestModelLifecycle:
         monkeypatch.setattr(model_lifecycle, "mlx_lm_load_model", weights_loader)
         monkeypatch.setattr(model_lifecycle, "resolve_mlx_lm_model_path", download)
         monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", loader)
-        monkeypatch.setattr(model_lifecycle, "mlx_vlm_model_path", download)
+        monkeypatch.setattr("huggingface_hub.snapshot_download", download)
         lifecycle, runner = _make_lifecycle(
             model_config=_runner_model_config(
                 model="org/model",
@@ -280,8 +280,12 @@ class TestModelLifecycle:
             runner.vllm_config.additional_config = {
                 "moe_expert_offload": {"cache_gb": 4096 / 2**30}
             }
+            find_stacks = Mock(return_value={})
             install_experts = Mock(return_value=object())
-            monkeypatch.setattr(model_lifecycle.ExpertStore, "install", install_experts)
+            evaluate = Mock()
+            monkeypatch.setattr(model_lifecycle, "find_expert_stacks", find_stacks)
+            monkeypatch.setattr(model_lifecycle, "offload_experts", install_experts)
+            monkeypatch.setattr(model_lifecycle, "mx", SimpleNamespace(eval=evaluate))
         assert (
             lifecycle._load_generation_model(
                 request.model_name,
@@ -296,20 +300,29 @@ class TestModelLifecycle:
         if backend == "awq":
             loader.assert_called_once_with("resolved/model", revision=revision, **hub)
         else:
-            download.assert_called_once_with(
-                "resolved/model",
-                revision=revision,
-                **({} if backend in {"vlm", "lfm3"} else hub),
-            )
+            if backend in {"vlm", "lfm3"}:
+                download.assert_called_once()
+                options = download.call_args.kwargs
+                assert options["repo_id"] == "resolved/model"
+                assert options["revision"] == revision
+                assert options["cache_dir"] == hub["cache_dir"]
+                assert options["token"] == hub["token"]
+                assert "*.safetensors" in options["allow_patterns"]
+            else:
+                download.assert_called_once_with(
+                    "resolved/model", revision=revision, **hub
+                )
             selected_loader = loader if backend in {"vlm", "lfm3"} else weights_loader
             selected_loader.assert_called_once_with(
                 Path("cached-model"), lazy=backend == "offload"
             )
         if backend == "offload":
+            find_stacks.assert_called_once_with(model, Path("cached-model"))
             install_experts.assert_called_once_with(
-                model, "cached-model", revision, 4096
+                model, find_stacks.return_value, 4096
             )
             assert runner._expert_store is install_experts.return_value
+            evaluate.assert_called_once_with(model.parameters.return_value)
         if backend not in {"vlm", "lfm3"}:
             detect_awq.assert_called_once_with(
                 "resolved/model", revision=revision, **hub
@@ -528,6 +541,20 @@ class TestModelLifecycle:
 
         assert runner._is_vlm is False
 
+    def test_inkling_rejects_gqa_decode_kill_switch_at_load(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Inkling has no per-token decode kernel, so the GQA kill switch must
+        fail at load instead of at the first decode step."""
+        monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", "1")
+        _stub_generation_model(
+            monkeypatch, config=_text_config(model_type="inkling2_loop_text")
+        )
+        lifecycle, _ = _make_lifecycle()
+
+        with pytest.raises(NotImplementedError, match="VLLM_METAL_DISABLE_GQA_DECODE"):
+            lifecycle.load()
+
     def test_load_keeps_qwen35_mlx_quant_dense_wrapper_as_vlm(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -702,7 +729,7 @@ class TestModelLifecycle:
 
         monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", _load_vlm)
         monkeypatch.setattr(
-            model_lifecycle, "mlx_vlm_model_path", lambda name, **_: Path(name)
+            "huggingface_hub.snapshot_download", lambda repo_id, **_: str(repo_id)
         )
         monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", "multimodal-native")
         reset_config()
@@ -798,7 +825,9 @@ class TestModelLifecycle:
         )
         speculative_config = SimpleNamespace(
             method="mtp",
+            draft_load_config=None,
             draft_model_config=SimpleNamespace(
+                hf_token=None,
                 model="assistant",
                 revision=None,
                 hf_config=SimpleNamespace(model_type="gemma4_mtp"),
@@ -835,7 +864,9 @@ class TestModelLifecycle:
         )
         speculative_config = SimpleNamespace(
             method="mtp",
+            draft_load_config=None,
             draft_model_config=SimpleNamespace(
+                hf_token=None,
                 model="assistant",
                 revision=None,
                 hf_config=SimpleNamespace(model_type="gemma4_mtp"),
@@ -1147,8 +1178,8 @@ class TestModelLifecycle:
         .gguf) delegates the whole load to ``GGUFModelLoader`` (lazily imported)
         and never calls generic ``mlx_lm.load`` — detection-routed like the AWQ
         branch, no env flag. The lifecycle threads the ``.gguf`` path from
-        ``model_config.model_weights``, the config directory, and derived dtype
-        to the owner. The frontend's tokenizer is not a model-loader input.
+        ``model_config.model_weights``, the config directory, derived dtype and
+        the mlx-vlm choice to the owner. The frontend's tokenizer is not a model-loader input.
         """
         fake_model = SimpleNamespace(config=_text_config())
         loader_calls: list[dict[str, object]] = []
@@ -1161,12 +1192,16 @@ class TestModelLifecycle:
                 *,
                 config_dir: str,
                 target_dtype: object,
+                expert_cache_bytes: int,
+                use_mlx_vlm: bool,
             ) -> None:
+                self.expert_store = None
                 loader_calls.append(
                     {
                         "gguf_path": gguf_path,
                         "config_dir": config_dir,
                         "target_dtype": target_dtype,
+                        "use_mlx_vlm": use_mlx_vlm,
                     }
                 )
 
@@ -1209,10 +1244,68 @@ class TestModelLifecycle:
         call = loader_calls[0]
         assert call["gguf_path"] == "stub-model.gguf"
         assert call["config_dir"] == str(config_dir)
+        assert call["use_mlx_vlm"] is False
         assert call["target_dtype"] is not None, (
             "lifecycle must derive target_dtype from runner.model_config.dtype "
             "and thread it to the owner"
         )
+
+    def test_inkling_gguf_serves_its_language_model(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The GGUF loader builds the whole mlx-vlm model. The runner holds its
+        language model, as for the checkpoint, so Inkling's load checks run."""
+        text_model = SimpleNamespace(
+            config=_text_config(model_type="inkling2_loop_text")
+        )
+        model = SimpleNamespace(
+            config=_text_config(model_type="inkling2_loop"), language_model=text_model
+        )
+        loader_use_mlx_vlm: list[bool] = []
+
+        class _StubGGUFLoader:
+            def __init__(
+                self,
+                gguf_path: str,
+                *,
+                config_dir: str,
+                target_dtype: object,
+                expert_cache_bytes: int,
+                use_mlx_vlm: bool,
+            ) -> None:
+                self.expert_store = None
+                loader_use_mlx_vlm.append(use_mlx_vlm)
+
+            def load(self) -> object:
+                return model
+
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm_metal.gguf.loader",
+            SimpleNamespace(GGUFModelLoader=_StubGGUFLoader),
+        )
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        lifecycle, runner = _make_lifecycle(
+            model_config=_runner_model_config(
+                model=str(config_dir),
+                quantization="gguf",
+                model_weights="stub-model.gguf",
+                hf_config=SimpleNamespace(model_type="inkling2_loop"),
+            )
+        )
+        runner.vllm_config.speculative_config = SimpleNamespace(
+            method="ngram", draft_load_config=None, draft_model_config=None
+        )
+
+        with pytest.raises(
+            NotImplementedError,
+            match="Inkling Mini currently requires single-GPU text generation",
+        ):
+            lifecycle.load()
+
+        assert runner.model is text_model
+        assert loader_use_mlx_vlm == [True]
 
     def test_non_gguf_model_does_not_route_or_import_gguf(
         self,
@@ -1690,7 +1783,7 @@ class TestTextSidecarLifecycle:
         monkeypatch.setattr(
             model_adapter_module,
             "_resolve_cached_snapshot",
-            lambda model_config: _CACHED_SNAPSHOT,
+            lambda model_config, hub: _CACHED_SNAPSHOT,
         )
 
     def test_text_sidecar_loads_mlx_lm_backbone_and_sidecar(
@@ -1803,7 +1896,9 @@ class TestTextSidecarLifecycle:
         # process loads, the snapshot no longer resolves (cache cleared).
         self._force_mode(monkeypatch, "text_sidecar")
         monkeypatch.setattr(
-            model_adapter_module, "_resolve_cached_snapshot", lambda model_config: None
+            model_adapter_module,
+            "_resolve_cached_snapshot",
+            lambda model_config, hub: None,
         )
         runner = make_stub_runner(model_config=_gemma4_runner_config())
 

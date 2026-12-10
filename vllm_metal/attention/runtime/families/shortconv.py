@@ -26,7 +26,7 @@ SHORTCONV_FAMILY = StateFamilySpec(
     wrapper_cls=ShortConvPagedWrapper,
     is_state_module=is_shortconv,
     mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
-    supported_cache_modes=("none", "align"),
+    supports_prefix_caching=True,
     layer_name="conv",
 )
 

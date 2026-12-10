@@ -17,9 +17,19 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     TransferJob,
 )
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
+from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
+    LookupResult,
+    ReqContext,
+    StoreTrigger,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
+from tests.attention.test_shared_cache_storage import (
+    make_storage as make_hybrid_storage,
+)
 from tests.kv_offload_helpers import (
     device_ptrs,
     gpu_block_bytes,
@@ -102,7 +112,7 @@ def test_mla_latent_cache_reads_loaded_rows() -> None:
     storage = make_storage(mla=True, head_dim=36)
     cache = MLAPagedLatentCache.from_upstream(storage, list(storage.tensors))
     worker = make_worker(storage)
-    block, block_size = 2, storage.config.kv_cache_groups[0].kv_cache_spec.block_size
+    block, block_size = 2, storage.config.kv_cache_groups[0].block_size
     slots = mx.arange(block * block_size, (block + 1) * block_size)
     for layer in range(cache.num_layers):
         rows = mx.random.normal((block_size, cache.latent_dim)) + layer
@@ -321,8 +331,28 @@ def test_multi_group_device_pointers_raise() -> None:
     worker = make_worker(make_storage())
     ptrs = device_ptrs(worker, [1, 2])
     two_groups = replace(ptrs, group_block_counts=(2, 0), block_indices=(0, 0))
-    with pytest.raises(ValueError, match="single KV cache group"):
+    with pytest.raises(ValueError, match="cache group counts"):
         worker.submit_store(1, two_groups, CPULoadStoreSpec([0, 1]))
+
+
+def test_shared_pool_roundtrip_for_different_group_rows() -> None:
+    storage = make_storage()
+    worker = make_worker(storage, blocks_per_chunk=2)
+    first, second = worker.kv_caches.group_data_refs[0]
+    worker.kv_caches.group_data_refs = [[first, second], [second]]
+    randomize(storage)
+    block_ids = [5, 3, 6]
+    expected = snapshot_blocks(storage, block_ids)
+    gpu = GPULoadStoreSpec(block_ids, group_sizes=(1, 2), block_indices=(1, 0))
+    pointers = resolve_device_pointers(gpu, worker.kv_caches)
+    cpu = CPULoadStoreSpec([2, 1])
+
+    assert worker.submit_store(1, pointers, cpu)
+    zero_blocks(storage, block_ids)
+    assert worker.submit_load(2, cpu, pointers)
+
+    for actual, want in zip(snapshot_blocks(storage, block_ids), expected, strict=True):
+        np.testing.assert_array_equal(actual, want)
 
 
 def test_duplicate_load_destinations_raise() -> None:
@@ -520,8 +550,8 @@ class TestConnectorRegistration:
         ctx = ReqContext(req_id="r-sleep")
         manager.on_new_request(ctx)
         key = make_offload_key(hashlib.sha256(b"slept").digest(), 0)
-        manager.prepare_store([key], ctx)
-        manager.complete_store([key], ctx)
+        manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
         before = manager.lookup(key, ctx)
         region = connector.connector_worker.worker.region
         free_pages = region.release_pages
@@ -538,3 +568,24 @@ class TestConnectorRegistration:
         connector.release_host_pool()
 
         assert (before, at_release) == (LookupResult.HIT, [LookupResult.MISS])
+
+
+def test_hybrid_scheduler_warns_when_chunks_span_blocks(
+    tmp_path, monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """block_size counts tokens per chunk: 32 here is 2 blocks per chunk."""
+    monkeypatch.setattr(
+        "vllm_metal.platform.psutil.virtual_memory",
+        lambda: SimpleNamespace(total=64 * (1 << 30), available=48 * (1 << 30)),
+    )
+    vllm_config = _offloading_engine_config(tmp_path)
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_connector_extra_config["block_size"] = 32
+    storage = make_hybrid_storage(num_blocks=8)
+
+    scheduler = MetalOffloadingConnector(
+        vllm_config, KVConnectorRole.SCHEDULER, storage.config
+    )
+    scheduler.shutdown()
+
+    assert "other prompts restore nothing" in caplog.text

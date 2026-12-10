@@ -7,12 +7,13 @@ import mlx.core as mx
 import numpy as np
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheTensor,
-    UniformTypeKVCacheSpecs,
+    ManagerConfig,
 )
 
 from tests.test_dflash import _config, _torch_forward
@@ -60,7 +61,7 @@ def make_cache(
     model.set_dtype(dtype)
     if quantized:
         model.quantize_draft_linears()
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=2,
         head_size=64,
@@ -73,7 +74,13 @@ def make_cache(
         KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_groups=[
-                KVCacheGroupSpec(layer_names=list(names), kv_cache_spec=spec)
+                KVCacheGroup(
+                    kv_cache_specs=dict.fromkeys(list(names), spec),
+                    manager_config=ManagerConfig(
+                        FullAttentionManager, FullAttentionManager.Params()
+                    ),
+                    block_size=spec.block_size,
+                )
             ],
             kv_cache_tensors=[
                 KVCacheTensor(
@@ -507,20 +514,24 @@ def test_binding_rejects_layers_that_cannot_share_one_block_table(drafter, layou
         layer_bytes = 12 * spec.page_size_bytes
         if layout == "separate_groups":
             groups = [
-                KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)
+                KVCacheGroup(
+                    kv_cache_specs=dict.fromkeys([name], spec),
+                    manager_config=ManagerConfig(
+                        FullAttentionManager, FullAttentionManager.Params()
+                    ),
+                    block_size=spec.block_size,
+                )
                 for name in names
             ]
         else:
             groups = [
-                KVCacheGroupSpec(
-                    layer_names=list(names),
-                    kv_cache_spec=UniformTypeKVCacheSpecs(
-                        block_size=16,
-                        kv_cache_specs={
-                            names[0]: spec,
-                            names[1]: replace(spec, dtype=torch.bfloat16),
-                        },
-                    ),
+                KVCacheGroup(
+                    kv_cache_specs={
+                        names[0]: spec,
+                        names[1]: replace(spec, dtype=torch.bfloat16),
+                    },
+                    manager_config=FullAttentionManager.config(),
+                    block_size=16,
                 )
             ]
         storage = KVCacheStorage(

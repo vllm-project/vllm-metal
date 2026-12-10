@@ -7,10 +7,7 @@ import json
 import logging
 from pathlib import Path
 
-try:
-    from huggingface_hub import hf_hub_download
-except ImportError:  # pragma: no cover
-    hf_hub_download = None
+from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +16,7 @@ _STT_MODEL_TYPES = frozenset({"whisper", "qwen3_asr"})
 
 
 def _resolve_config_file(
-    model_path: str, *, revision: str | None = None
+    model_path: str, *, revision: str | None = None, hub: HubCache = DEFAULT_HUB_CACHE
 ) -> Path | None:
     """Return local or downloaded config.json path for *model_path*."""
     p = Path(model_path)
@@ -28,20 +25,10 @@ def _resolve_config_file(
         if config_file.exists():
             return config_file
         logger.debug("No config.json found in local model directory: %s", model_path)
-
-    if hf_hub_download is None:
-        logger.debug(
-            "huggingface_hub not installed; cannot resolve remote model config: %s",
-            model_path,
-        )
         return None
 
     try:
-        return Path(
-            hf_hub_download(
-                repo_id=model_path, filename="config.json", revision=revision
-            )
-        )
+        return hub.file(model_path, "config.json", revision=revision)
     except (OSError, ValueError) as exc:
         logger.debug("Failed to download config.json for %s: %s", model_path, exc)
         return None
@@ -63,13 +50,15 @@ def _read_model_type(config_file: Path) -> str | None:
     return model_type.lower()
 
 
-def is_stt_model(model_path: str, *, revision: str | None = None) -> bool:
+def is_stt_model(
+    model_path: str, *, revision: str | None = None, hub: HubCache = DEFAULT_HUB_CACHE
+) -> bool:
     """Return True when *model_path* resolves to a known STT model type.
 
     Detection is based on ``model_type`` in the model's ``config.json``.
     Falls back to ``False`` if the config cannot be read.
     """
-    config_file = _resolve_config_file(model_path, revision=revision)
+    config_file = _resolve_config_file(model_path, revision=revision, hub=hub)
     if config_file is None:
         return False
     model_type = _read_model_type(config_file)

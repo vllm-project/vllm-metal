@@ -32,6 +32,7 @@ def register_kernel_overrides():
 def _install_input_ops():
     from vllm.v1.worker.gpu import block_table, input_batch, model_runner
     from vllm.v1.worker.gpu.mm.rope import RopeState
+    from vllm.v1.worker.gpu.model_states import mamba_hybrid
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
     from vllm.v1.worker.gpu.sample import sampler
 
@@ -57,6 +58,7 @@ def _install_input_ops():
     block_table.BlockTables._make_ptr_tensor = input_ops.make_block_pointer_tensor
     MambaHybridModelState.preprocess_state = input_ops.preprocess_state
     MambaHybridModelState.postprocess_state = input_ops.postprocess_state
+    mamba_hybrid.MambaSpecDecodeGPUContext = input_ops.MPSMambaContext
 
 
 def _install_speculative_ops():
@@ -91,7 +93,7 @@ def install():
     from vllm.model_executor.layers.mamba.short_conv import ShortConv
     from vllm.v1.attention.ops import vit_attn_wrappers
     from vllm.v1.worker.gpu import buffer_utils, model_runner
-    from vllm.v1.worker.gpu.sample import prompt_logprob, sampler
+    from vllm.v1.worker.gpu.sample import prompt_logprob, sampler, states
 
     from vllm_metal.pytorch_backend import runtime, sampling
     from vllm_metal.pytorch_backend.models.qwen3_5 import install as install_qwen3_5
@@ -127,6 +129,8 @@ def install():
     _install_input_ops()
     _install_speculative_ops()
     sampler.gumbel_sample = sampling.gumbel_sample
+    sampler.apply_top_k_top_p = sampling.apply_top_k_top_p
+    states.apply_top_k_top_p = sampling.apply_top_k_top_p
     sampler.compute_topk_scores = runtime.compute_topk_scores
     prompt_logprob.compute_topk_scores = runtime.compute_topk_scores
     # Unlike upstream's Triton kernels, this scorer materializes fp32 logprobs:

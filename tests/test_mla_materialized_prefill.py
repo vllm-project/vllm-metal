@@ -709,3 +709,60 @@ def test_absorbed_attention_folds_query_heads(
     )
     assert out.shape == ref.shape == (b, _H, q_len, _VD)
     np.testing.assert_allclose(np.array(out), np.array(ref), atol=1e-2, rtol=1e-2)
+
+
+def test_batched_decode_matches_single_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batched MLA kernel decode must match decoding each request alone."""
+    monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    _, _, wrapper = _make(num_blocks=4)
+    pasts = [3, 5]
+    x_prefill = mx.random.normal((1, sum(pasts), _HID)).astype(mx.float16)
+    x_decode = mx.random.normal((1, 2, _HID)).astype(mx.float16)
+
+    pac.set_context(
+        pac.PagedAttentionContext(
+            slot_mapping=[*range(3), *range(_BLK, _BLK + 5)],
+            block_tables=[[0], [1]],
+            context_lens=pasts,
+            cu_seqlens=[0, 3, 8],
+            offsets=[0, 0],
+        )
+    )
+    mx.eval(wrapper(x_prefill, mask=None, cache=None))
+
+    pac.set_context(
+        pac.PagedAttentionContext(
+            slot_mapping=[3, _BLK + 5],
+            block_tables=[[0], [1]],
+            context_lens=[4, 6],
+            cu_seqlens=[0, 1, 2],
+            offsets=pasts,
+            num_decode_requests=2,
+        )
+    )
+    batched = wrapper(x_decode, mask=None, cache=None)
+    mx.eval(batched)
+
+    singles = []
+    for i, past in enumerate(pasts):
+        pac.set_context(
+            pac.PagedAttentionContext(
+                slot_mapping=[i * _BLK + past],
+                block_tables=[[i]],
+                context_lens=[past + 1],
+                cu_seqlens=[0, 1],
+                offsets=[past],
+                num_decode_requests=1,
+            )
+        )
+        singles.append(wrapper(x_decode[:, i : i + 1], mask=None, cache=None))
+
+    mx.eval(*singles)
+    np.testing.assert_allclose(
+        np.array(batched),
+        np.array(mx.concatenate(singles, axis=1)),
+        rtol=2e-3,
+        atol=2e-3,
+    )

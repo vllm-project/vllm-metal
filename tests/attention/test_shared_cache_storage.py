@@ -1,19 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """Physical sharing and native writes using vLLM-created cache views."""
 
+import gc
 from types import SimpleNamespace
+from weakref import finalize
 
 import mlx.core as mx
 import numpy as np
 import pytest
 import torch
 from vllm.config import AttentionConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheTensor,
     MambaSpec,
+    ManagerConfig,
 )
 
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
@@ -23,8 +27,30 @@ from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper, _GDNForw
 from vllm_metal.metal import get_ops
 
 
+@pytest.mark.parametrize("offset_limit", [32, 2**31 - 1])
+def test_gather_rows_from_padded_pages(monkeypatch, offset_limit):
+    from vllm_metal.attention.caches import storage
+
+    monkeypatch.setattr(storage, "_INT32_MAX", offset_limit)
+    values = mx.arange(64).reshape(4, 4, 4)
+    pages = values[:, :2, :3]
+    expected = [[0, 1, 2], [20, 21, 22], [48, 49, 50]]
+    np.testing.assert_array_equal(
+        np.array(storage.gather_cache_rows(pages, mx.array([0, 3, 6]), 16)),
+        expected,
+    )
+    np.testing.assert_array_equal(
+        np.array(
+            storage.gather_cache_coords(
+                pages, mx.array([0, 1, 3]), mx.array([0, 1, 0]), 16
+            )
+        ),
+        expected,
+    )
+
+
 def make_storage(num_blocks=4, *, with_state=True):
-    attention = FullAttentionSpec(
+    attention = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
     )
     state = MambaSpec(
@@ -32,12 +58,25 @@ def make_storage(num_blocks=4, *, with_state=True):
         shapes=((2, 4), (1, 4, 32)),
         dtypes=(torch.float16, torch.float32),
         page_size_padded=attention.page_size_bytes,
-        mamba_cache_mode="align",
     )
     page = attention.page_size_bytes
-    groups = [KVCacheGroupSpec(layer_names=["a0", "a1"], kv_cache_spec=attention)]
+    groups = [
+        KVCacheGroup(
+            dict.fromkeys(["a0", "a1"], attention),
+            ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+            attention.block_size,
+        )
+    ]
     if with_state:
-        groups.append(KVCacheGroupSpec(layer_names=["s0", "s1"], kv_cache_spec=state))
+        groups.append(
+            KVCacheGroup(
+                dict.fromkeys(["s0", "s1"], state),
+                ManagerConfig(
+                    MambaManager, MambaManager.Params(enable_prefix_caching=True)
+                ),
+                state.block_size,
+            )
+        )
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_groups=groups,
@@ -234,7 +273,10 @@ def test_budget_above_buffer_limit_uses_shared_regions(monkeypatch):
     )
 
     budget = planner.determine_available_memory()
-    planned = get_kv_cache_config_from_groups(config, groups, budget)
+    one_block = get_kv_cache_config_from_groups(config, groups, num_blocks=1)
+    planned = get_kv_cache_config_from_groups(
+        config, groups, num_blocks=budget // one_block.kv_cache_tensors[0].size
+    )
     planned.kv_cache_layout = config.cache_config.kv_cache_layout
     storage = KVCacheStorage(planned)
 
@@ -259,6 +301,100 @@ def test_release_frees_the_backing_and_existing_views_see_reallocated_memory():
     assert asleep == (True, 0)
     assert storage.region_offsets == offsets
     np.testing.assert_array_equal(np.array(views[0]), 3)
+
+
+@pytest.fixture
+def metal_residency_device():
+    probe = make_storage(with_state=False)
+    active = probe._residency.active
+    probe.release()
+    if not active:
+        pytest.skip("Requires Metal residency sets")
+
+
+def test_kv_residency_set_holds_the_buffers_of_each_bound_pool(
+    metal_residency_device,
+):
+    """Release drops one pool's buffers without evicting another live pool's."""
+    gc.collect()
+    count = get_ops().kv_residency_allocation_count
+    base = count()
+    owner = make_storage()
+    peer = make_storage()
+    # Each pool imports two physical regions, as two distinct Metal buffers.
+    assert count() == base + 4
+    owner.release()
+    assert count() == base + 2
+    owner.reallocate()
+    assert count() == base + 4
+    owner.release()
+    peer.release()
+    assert count() == base
+
+
+def test_kv_residency_is_requested_only_when_asked(metal_residency_device):
+    """A bound pool stays out of RAM until the first request, after wake too."""
+    gc.collect()
+    ops = get_ops()
+
+    ops.request_kv_residency()
+    assert not ops.kv_residency_requested()
+    storage = make_storage()
+    assert not ops.kv_residency_requested()
+    ops.request_kv_residency()
+    assert ops.kv_residency_requested()
+    storage.release()
+    assert not ops.kv_residency_requested()
+    storage.reallocate()
+    assert not ops.kv_residency_requested()
+    ops.request_kv_residency()
+    assert ops.kv_residency_requested()
+    storage.release()
+
+
+def test_kv_residency_lasts_until_the_last_pool_is_released(metal_residency_device):
+    """Releasing one pool must not end residency for another that is still live."""
+    gc.collect()
+    ops = get_ops()
+    owner = make_storage()
+    peer = make_storage()
+    ops.request_kv_residency()
+
+    owner.release()
+    assert ops.kv_residency_requested()
+    peer.release()
+    assert not ops.kv_residency_requested()
+
+
+def test_kv_residency_rejects_buffers_already_in_the_set(metal_residency_device):
+    """A buffer held twice would leave the set when either holder released it."""
+    gc.collect()
+    count = get_ops().kv_residency_allocation_count
+    base = count()
+    storage = make_storage()
+    with pytest.raises(ValueError, match="distinct Metal buffers"):
+        get_ops().KVCacheResidency(storage.buffers)
+    assert count() == base + 2
+    storage.release()
+    assert count() == base
+
+
+def test_release_drops_residency_before_freeing_the_backing(monkeypatch):
+    """Buffers leave the residency set while their memory still exists."""
+
+    class Residency:
+        active = True
+
+        def __init__(self, regions):
+            pass
+
+    monkeypatch.setattr(get_ops(), "KVCacheResidency", Residency)
+    storage = make_storage()
+    backing = storage.tensors["a0"].untyped_storage()
+    size_at_release = []
+    finalize(storage._residency, lambda: size_at_release.append(backing.nbytes()))
+    storage.release()
+    assert size_at_release == [storage.nbytes]
 
 
 def test_reallocate_zeroes_pages_when_vllm_needs_kv_cache_zeroing():
@@ -321,3 +457,46 @@ def test_state_gathers_read_slots_past_32_bit_offsets():
     cache.copy_slots([high], [1], [0])
     mx.eval(*storage.buffers)
     assert (raw[1, :32] == 9).all() and (raw[1, 64:96] == 10).all()
+
+
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_hybrid_layer_configs_publish_prefix_caching_policy(prefix_caching):
+    from tests.stub_runner import (
+        make_cache_config,
+        make_gdn_hybrid_plan,
+        make_stub_runner,
+    )
+
+    plan = make_gdn_hybrid_plan(
+        2,
+        [0],
+        conv_kernel_dim=3,
+        conv_dim=8,
+        num_v_heads=1,
+        value_head_dim=4,
+        key_head_dim=4,
+    )
+    runner = make_stub_runner(
+        is_hybrid=True,
+        num_layers=2,
+        num_kv_heads=1,
+        head_dim=32,
+        kv_cache_dtype=mx.float16,
+        hybrid_runtime_plan=plan,
+        cache_config=make_cache_config(
+            block_size=16,
+            mamba_block_size=16 if prefix_caching else 2048,
+            enable_prefix_caching=prefix_caching,
+        ),
+    )
+    layers = runner.get_kv_cache_layer_configs()
+    attention = layers["layers.0.self_attn"]
+    state = layers[f"layers.1.{plan.family.layer_name}"]
+    assert attention.manager_cls is FullAttentionManager
+    assert state.manager_cls is MambaManager
+    assert state.manager_config.params.enable_prefix_caching is prefix_caching
+    assert isinstance(state.spec, MambaSpec)
+    group = KVCacheGroup.from_layers({"state": state})
+    assert group.max_allocated_blocks_per_request(runner.vllm_config) == (
+        2 if prefix_caching else 1
+    )

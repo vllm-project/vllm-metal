@@ -21,7 +21,6 @@ from vllm.v1.core.sched.output import (
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.token_buffer import TokenBuffer
 
-import vllm_metal.attention.impls.mm_prefix as mm_prefix_module
 import vllm_metal.envs as metal_envs
 import vllm_metal.v1.model_runner as mr
 from tests.stub_runner import (
@@ -135,7 +134,6 @@ def test_gemma4_mtp_config_installs_gemma4_proposer() -> None:
     runner.vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
             method="mtp",
-            uses_draft_model=lambda: False,
             draft_model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(model_type="gemma4_mtp"),
             ),
@@ -157,8 +155,8 @@ def test_draft_model_loads_before_cache_binding(
     )
     spec = SimpleNamespace(
         method="draft_model",
-        uses_draft_model=lambda: True,
-        draft_model_config=SimpleNamespace(max_model_len=128),
+        draft_load_config=None,
+        draft_model_config=SimpleNamespace(max_model_len=128, hf_token=None),
     )
     runner = make_stub_runner(
         model_config=SimpleNamespace(runner_type="generate", hf_config=None),
@@ -230,6 +228,7 @@ class TestV1MetalModelRunnerGenerate:
             scheduler_config=SimpleNamespace(async_scheduling=False),
             speculative_config=None,
             num_speculative_tokens=0,
+            load_config=SimpleNamespace(download_dir=None),
         )
 
     @pytest.mark.parametrize(
@@ -317,7 +316,6 @@ class TestV1MetalModelRunnerGenerate:
         self,
         monkeypatch: pytest.MonkeyPatch,
         adapter,
-        ops,
         kv_dtype: mx.Dtype = mx.bfloat16,
     ) -> list[str]:
         """Warm up a stub runner; returns the runner's info log lines."""
@@ -327,7 +325,6 @@ class TestV1MetalModelRunnerGenerate:
         runner._multimodal_adapter = adapter
         runner.kv_cache_dtype = kv_dtype
         info = Mock()
-        monkeypatch.setattr(mr, "get_ops", lambda: ops)
         monkeypatch.setattr(mr.logger, "info", info)
         runner.warm_up()
         runner._paged_attention_runtime.warm_up.assert_called_once_with()
@@ -338,22 +335,9 @@ class TestV1MetalModelRunnerGenerate:
     ) -> None:
         monkeypatch.setenv("VLLM_METAL_MM_PREFIX_PATH", "kernle")
         adapter = SimpleNamespace(bidirectional_layer_kinds=frozenset({"sliding"}))
-        ops = SimpleNamespace(supports_mm_prefix=lambda: True)
 
         with pytest.raises(ValueError, match="VLLM_METAL_MM_PREFIX_PATH"):
-            self._warm_up(monkeypatch, adapter, ops)
-
-    def test_warm_up_warns_when_the_ops_predate_mm_prefix(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv("VLLM_METAL_MM_PREFIX_PATH", raising=False)
-        warn = Mock()
-        monkeypatch.setattr(mm_prefix_module, "_warn_kernel_path_unavailable", warn)
-        adapter = SimpleNamespace(bidirectional_layer_kinds=frozenset({"sliding"}))
-
-        self._warm_up(monkeypatch, adapter, SimpleNamespace())
-
-        warn.assert_called_once_with()
+            self._warm_up(monkeypatch, adapter)
 
     @pytest.mark.parametrize(
         "adapter",
@@ -365,58 +349,43 @@ class TestV1MetalModelRunnerGenerate:
     ) -> None:
         monkeypatch.setenv("VLLM_METAL_MM_PREFIX_PATH", "kernle")
 
-        lines = self._warm_up(monkeypatch, adapter, SimpleNamespace())
+        lines = self._warm_up(monkeypatch, adapter)
 
         assert not any("image blocks attend" in line for line in lines)
 
     @pytest.mark.parametrize(
-        ("path", "kv_dtype", "supported", "expected"),
+        ("path", "kv_dtype", "expected"),
         [
             (
                 None,
                 mx.bfloat16,
-                True,
                 "tiled prefill kernel (VLLM_METAL_MM_PREFIX_PATH=kernel, "
                 "bfloat16 KV cache)",
             ),
             (
                 "recompute",
                 mx.bfloat16,
-                True,
                 "MLX recompute (VLLM_METAL_MM_PREFIX_PATH=recompute, "
                 "bfloat16 KV cache)",
             ),
             (
                 None,
                 mx.float32,
-                True,
                 "MLX recompute (VLLM_METAL_MM_PREFIX_PATH=kernel, float32 KV cache)",
             ),
-            (
-                "kernel",
-                mx.float16,
-                False,
-                "MLX recompute (VLLM_METAL_MM_PREFIX_PATH=kernel, float16 KV cache)",
-            ),
         ],
-        ids=["kernel", "recompute-chosen", "float32-cache", "ops-predate-mm-prefix"],
+        ids=["kernel", "recompute-chosen", "float32-cache"],
     )
     def test_warm_up_logs_the_path_image_blocks_take(
-        self, monkeypatch: pytest.MonkeyPatch, path, kv_dtype, supported, expected
+        self, monkeypatch: pytest.MonkeyPatch, path, kv_dtype, expected
     ) -> None:
         if path is None:
             monkeypatch.delenv("VLLM_METAL_MM_PREFIX_PATH", raising=False)
         else:
             monkeypatch.setenv("VLLM_METAL_MM_PREFIX_PATH", path)
-        monkeypatch.setattr(mm_prefix_module, "_warn_kernel_path_unavailable", Mock())
         adapter = SimpleNamespace(bidirectional_layer_kinds=frozenset({"sliding"}))
-        ops = (
-            SimpleNamespace(supports_mm_prefix=lambda: True)
-            if supported
-            else SimpleNamespace()
-        )
 
-        lines = self._warm_up(monkeypatch, adapter, ops, kv_dtype)
+        lines = self._warm_up(monkeypatch, adapter, kv_dtype)
 
         assert f"Metal: image blocks attend through the {expected}" in lines
 
@@ -499,7 +468,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         self,
         num_scheduled_tokens: dict[str, int],
         scheduled_spec_decode_tokens: dict[str, list[int]],
-        num_invalid_spec_tokens: dict[str, int] | None = None,
         num_spec_tokens_to_schedule: int = 1,
     ) -> SchedulerOutput:
         return SchedulerOutput(
@@ -511,7 +479,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=num_invalid_spec_tokens,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
         )
 
@@ -1728,7 +1695,6 @@ class TestV1MetalModelRunnerExecuteModel:
         *,
         finished_req_ids: set[str] | None = None,
         scheduled_spec_decode_tokens: dict[str, list[int]] | None = None,
-        num_invalid_spec_tokens: dict[str, int] | None = None,
         scheduled_new_reqs: list[NewRequestData] | None = None,
     ) -> SchedulerOutput:
         req_ids = cached_req_ids or []
@@ -1744,7 +1710,6 @@ class TestV1MetalModelRunnerExecuteModel:
             num_scheduled_tokens=dict.fromkeys(req_ids, 1),
             total_num_scheduled_tokens=len(req_ids),
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens or {},
-            num_invalid_spec_tokens=num_invalid_spec_tokens,
             scheduled_encoder_inputs={},
             finished_req_ids=finished_req_ids or set(),
             free_encoder_mm_hashes=[],
@@ -1906,15 +1871,14 @@ class TestV1MetalModelRunnerExecuteModel:
         runner._request_states["r0"] = req_state
         scheduler_output = self._make_scheduler_output(
             ["r0"],
-            scheduled_spec_decode_tokens={"r0": [-1]},
-            num_invalid_spec_tokens={"r0": 1},
+            scheduled_spec_decode_tokens={"r0": [-2]},
             scheduled_new_reqs=[self._make_new_request()],
         )
         scheduler_output.num_scheduled_tokens = {"r0": 2, "new": 1}
         scheduler_output.total_num_scheduled_tokens = 3
         scheduler_output.scheduled_cached_reqs.new_block_ids = [([99],)]
 
-        with pytest.raises(NotImplementedError, match="scheduler-invalid"):
+        with pytest.raises(NotImplementedError, match="invalid draft-token"):
             runner.execute_model(scheduler_output)
 
         assert req_state.block_ids == [[0]]
@@ -2221,7 +2185,6 @@ class TestV1MetalModelRunnerGDNLifecycle:
             num_scheduled_tokens={},
             total_num_scheduled_tokens=0,
             scheduled_spec_decode_tokens={},
-            num_invalid_spec_tokens=None,
             scheduled_encoder_inputs=scheduled_encoder_inputs or {},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
@@ -2523,6 +2486,7 @@ class TestStartPagedForwardSelectiveLogits:
         prefill_reqs: list[mr.PrefillRequest],
         *,
         num_logits_rows: int,
+        head_width: int = 16,
         decode_reqs: list[tuple[str, mr.RequestState]] | None = None,
         spec_tokens: dict[str, list[int]] | None = None,
     ) -> dict[str, object]:
@@ -2536,7 +2500,10 @@ class TestStartPagedForwardSelectiveLogits:
                 None if logits_indices is None else logits_indices.tolist()
             )
             return mr.TargetModelForwardOutput(
-                logits=mx.zeros((1, num_logits_rows, 16)),
+                logits=mx.broadcast_to(
+                    mx.arange(head_width, dtype=mx.float32),
+                    (1, num_logits_rows, head_width),
+                ),
             )
 
         def capture_prepare_grouped(*_args, all_rows_consumed, **_kwargs):
@@ -2574,9 +2541,21 @@ class TestStartPagedForwardSelectiveLogits:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=1,
         )
+
+    def test_forward_excludes_padded_vocabulary_columns(self, monkeypatch) -> None:
+        runner = self._make_runner()
+        self._run(
+            runner,
+            monkeypatch,
+            [self._make_prefill("r0", [1])],
+            num_logits_rows=1,
+            head_width=17,
+        )
+        state = runner._execute_model_state
+        assert state is not None and state.logits is not None
+        assert state.logits.tolist() == [[list(range(16))]]
 
     def test_requests_only_the_sampled_prefill_rows(self, monkeypatch) -> None:
         # Two prefills of 3 and 2 tokens pack 5 rows; only rows 2 and 4 sample.
@@ -3408,7 +3387,6 @@ class TestPipelineGateSpecDecodeDerivation:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=0,
         )
 
@@ -3429,7 +3407,6 @@ class TestPipelineGateSpecDecodeDerivation:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=0,
         )
 
@@ -3673,7 +3650,6 @@ class TestDeferredDecodeSampleThreading:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=0,
         )
         return mr._PagedForwardState(
@@ -3922,26 +3898,6 @@ class TestDeferredDecodeSampleThreading:
         assert streams[0] == streams[1]
         assert len({row[0] for row in streams[0]}) > 1
 
-    def test_deferred_random_step_never_samples_padded_vocab(self) -> None:
-        """Columns past the model vocab must be unreachable even when a
-        padded column holds the largest logit."""
-        runner = make_stub_runner(model_args={"vocab_size": 4})
-        runner._native_sampling_enabled = True
-        state = self._random_decode_state()
-        runner._paged_request_seq_lens = {"r0": 1}
-        paged_state = self._paged_state(runner, [("r0", state)])._replace(
-            logits=mx.array([[[0.0, 10.0, 0.0, 0.0, 99.0]]])
-        )
-        runner._execute_model_state = paged_state
-        runner._decode_pipeline.begin_step(
-            mr.PipelineGateDecision(eligible=True, reason="eligible")
-        )
-
-        output = runner.sample_tokens(grammar_output=None)
-        result = output.get_output()
-
-        assert result.sampled_token_ids == [[1]]
-
     def test_submit_advances_bookkeeping_and_returns_async_output(self) -> None:
         # Arrange
         runner = make_stub_runner()
@@ -4063,7 +4019,6 @@ class TestDeferredDecodeSampleThreading:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=0,
         )
 
@@ -4322,7 +4277,6 @@ class TestIntermediateBodyOnlyForward:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=None,
             num_spec_tokens_to_schedule=0,
         )
 

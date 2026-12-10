@@ -9,11 +9,11 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import torch
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
@@ -23,27 +23,43 @@ from vllm_metal.tensor_bridge import (
 )
 
 _INT32_MAX = 2**31 - 1
+logger = init_logger(__name__)
+
+
+def gather_cache_coords(
+    cache: mx.array,
+    block_ids: mx.array,
+    row_ids: mx.array,
+    block_stride: int,
+) -> mx.array:
+    """Read ``cache[block_ids, row_ids]``; ``block_stride`` is in elements."""
+    # MLX selects offset width from logical size, which misses wide pool strides
+    # (#1081). Slice before indexing so each gather's offsets fit in 32 bits.
+    blocks_per_take = max(_INT32_MAX // block_stride, 1)
+    if cache.shape[0] <= blocks_per_take:
+        # Index both page axes directly: flattening padded pages materializes
+        # the entire pool even when a convolution needs only three rows.
+        return cache[block_ids, row_ids]
+
+    row_shape = cache.shape[2:]
+    rows = None
+    for first in range(0, cache.shape[0], blocks_per_take):
+        part = cache[first : first + blocks_per_take]
+        local = block_ids - first
+        inside = (local >= 0) & (local < part.shape[0])
+        taken = part[mx.where(inside, local, 0), row_ids]
+        mask = inside.reshape(*inside.shape, *([1] * len(row_shape)))
+        rows = taken if rows is None else mx.where(mask, taken, rows)
+    assert rows is not None
+    return rows
 
 
 def gather_cache_rows(cache: mx.array, ids: mx.array, block_stride: int) -> mx.array:
     """Read rows from ``(blocks, rows_per_block, ...)``; stride is in elements."""
-    # MLX selects offset width from logical size, which misses wide pool strides
-    # (#1081). Slice before flattening so each gather's offsets fit in 32 bits.
-    blocks_per_take = max(_INT32_MAX // block_stride, 1)
-    row_shape = cache.shape[2:]
-    if cache.shape[0] <= blocks_per_take:
-        return cache.reshape(-1, *row_shape)[ids]
-
-    rows = None
-    for first in range(0, cache.shape[0], blocks_per_take):
-        part = cache[first : first + blocks_per_take].reshape(-1, *row_shape)
-        local = ids - first * cache.shape[1]
-        inside = (local >= 0) & (local < part.shape[0])
-        taken = mx.take(part, mx.where(inside, local, 0), axis=0)
-        mask = inside.reshape(-1, *([1] * len(row_shape)))
-        rows = taken if rows is None else mx.where(mask, taken, rows)
-    assert rows is not None
-    return rows
+    rows_per_block = cache.shape[1]
+    return gather_cache_coords(
+        cache, ids // rows_per_block, ids % rows_per_block, block_stride
+    )
 
 
 def allocate_kv_cache_lazily(
@@ -130,13 +146,9 @@ class KVCacheStorage:
     def __init__(self, config: KVCacheConfig):
         self.config = config
         self.specs = {
-            name: (
-                group.kv_cache_spec.kv_cache_specs[name]
-                if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-                else group.kv_cache_spec
-            )
+            name: spec
             for group in config.kv_cache_groups
-            for name in group.layer_names
+            for name, spec in group.kv_cache_specs.items()
         }
         self._bind()
 
@@ -177,11 +189,27 @@ class KVCacheStorage:
         self.pages = CacheViews(self, list(regions.values()))
 
     def _wrap_buffers(self) -> None:
+        from vllm_metal.metal import get_ops
+
         ends = [*self.region_offsets[1:], self.nbytes]
-        self.buffers = [
+        buffers = [
             torch_to_mlx(self._raw[start:end].view(self.config.num_blocks, -1))
             for start, end in zip(self.region_offsets, ends, strict=True)
         ]
+        self._residency = get_ops().KVCacheResidency(buffers)
+        self.buffers = buffers
+        if self._residency.active:
+            logger.info(
+                "Keeping %d KV cache regions (%.2f GiB) resident from first use",
+                len(buffers),
+                self.nbytes / 2**30,
+            )
+        else:
+            logger.warning(
+                "Metal residency sets are unavailable; macOS may page out the "
+                "%.2f GiB KV cache under memory pressure",
+                self.nbytes / 2**30,
+            )
 
     @property
     def released(self) -> bool:
@@ -197,6 +225,7 @@ class KVCacheStorage:
         """
         self.buffers = []
         mx.synchronize()
+        self._residency = None
         self._backing.resize_(0)
 
     def reallocate(self) -> None:

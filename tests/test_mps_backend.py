@@ -10,12 +10,15 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.token_buffer import TokenBuffer
 from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.sample import sampler, states
 from vllm.v1.worker.gpu.states import RequestState
 
-from vllm_metal.pytorch_backend.bindings import install
+from vllm_metal.pytorch_backend.bindings import install, register_kernel_overrides
 from vllm_metal.pytorch_backend.input_ops import post_update
+from vllm_metal.pytorch_backend.sampling import apply_top_k_top_p
 
 pytestmark = pytest.mark.skipif(
     not torch.backends.mps.is_available(), reason="MPS required"
@@ -252,6 +255,7 @@ BUFFER_LIMITS = pytest.mark.parametrize(
         ("OPTConfig", {"hidden_size": 64, "ffn_dim": 192}, 192),
         ("GPT2Config", {"n_embd": 64, "n_inner": 192}, 192),
         ("GPT2Config", {"n_embd": 64}, 256),
+        ("WhisperConfig", {"d_model": 64, "decoder_ffn_dim": 192}, 192),
         ("PretrainedConfig", {"hidden_size": 64}, None),
     ],
 )
@@ -445,7 +449,7 @@ def test_residual_rms_norm_retains_native_fallback(case):
         )
 
 
-def test_shortconv_checkpoint_survives_resume():
+def test_shortconv_checkpoint_survives_resume(hybrid_state):
     from vllm_metal.pytorch_backend.input_ops import preprocess_state
     from vllm_metal.pytorch_backend.runner import MPSKVBlockZeroer
 
@@ -453,17 +457,14 @@ def test_shortconv_checkpoint_survives_resume():
     cache = torch.arange(12, dtype=torch.float16, device=device).reshape(3, 2, 2)
     checkpoint = cache[2].clone()
     zeroer = MPSKVBlockZeroer([cache.flatten()], num_blocks=3)
-    spec = SimpleNamespace(block_size=4)
     config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["conv"])])
     context = SimpleNamespace(
         static_forward_context={"conv": SimpleNamespace(kv_cache=[cache])}
     )
-    state = SimpleNamespace(
-        _align_mode=True,
-        _mamba_state_idx_gpu=torch.tensor([-1, 0], device=device, dtype=torch.int32),
-        _get_mamba_group_info=lambda _: ([0], spec),
-        vllm_config=SimpleNamespace(compilation_config=context),
-    )
+    state = hybrid_state
+    state._mamba_state_idx_gpu.copy_(torch.tensor([-1, 0], device=device))
+    state._mamba_ctx = SimpleNamespace(mamba_group_ids=[0], block_size=4)
+    state.vllm_config.compilation_config = context
     batch = SimpleNamespace(
         num_reqs=1,
         idx_mapping=torch.tensor([1], device=device, dtype=torch.int32),
@@ -804,7 +805,7 @@ def test_mrope_positions_preserve_ragged_prefill_and_decode():
         torch.tensor([3, 1], device="mps"),
         torch.tensor([0, 2, 5], device="mps"),
         torch.tensor([0, 4, 0, 3], device="mps"),
-        torch.tensor([0, 4, 0, 1], device="mps"),
+        torch.tensor([1, 2, 4, 5, 6, 999], device="mps"),
     )
     assert state.positions.cpu().tolist() == [
         [73, 74, 11, 12, 13, 0, -1],
@@ -1091,6 +1092,107 @@ def _check_mrv2_sampling_filters():
     assert torch.equal(sample(10)[0], first)
 
 
+@pytest.mark.parametrize(
+    "filters",
+    [
+        pytest.param({"k": [20, 2048, 7, 1]}, id="top-k"),
+        pytest.param({"p": [1.0, 0.9, 0.5, 0.75]}, id="top-p"),
+        pytest.param(
+            {"k": [20, 2048, 7, 1], "p": [1.0, 0.9, 0.5, 0.75]}, id="top-k-and-p"
+        ),
+    ],
+)
+@pytest.mark.parametrize("sampling_module", ["sampler", "states"])
+def test_mps_sampling_filter_matches_upstream_on_padded_rows_without_sort(
+    run_in_spawn_process, filters, sampling_module
+):
+    run_in_spawn_process(
+        _check_mps_sampling_filter_on_padded_rows, filters, sampling_module
+    )
+
+
+def _check_mps_sampling_filter_on_padded_rows(filters, sampling_module):
+    register_kernel_overrides()
+    install()
+    filter_logits = {
+        "sampler": sampler.apply_top_k_top_p,
+        "states": states.apply_top_k_top_p,
+    }[sampling_module]
+    logits = torch.randn((4, 2048), generator=torch.Generator().manual_seed(123)) * 2.5
+    cpu_filters = {
+        "k": None,
+        "p": None,
+        **{name: torch.tensor(values) for name, values in filters.items()},
+    }
+    mps_filters = {
+        "k": None,
+        "p": None,
+        **{
+            name: torch.tensor(values, device="mps") for name, values in filters.items()
+        },
+    }
+    expected = apply_top_k_top_p_pytorch(logits.clone(), **cpu_filters)
+    padded = torch.nn.functional.pad(logits.to("mps"), (1, 2), value=1000.0)
+    sliced = padded[:, 1:-2]
+
+    with patch.object(
+        torch.Tensor, "sort", side_effect=AssertionError("Unexpected sort")
+    ):
+        actual = filter_logits(sliced, **mps_filters)
+
+    assert torch.equal(actual.cpu(), expected)
+    assert actual.data_ptr() == sliced.data_ptr()
+    assert padded[:, 0].eq(1000.0).all()
+    assert padded[:, -2:].eq(1000.0).all()
+
+
+def test_mps_top_k_top_p_matches_upstream_with_one_dominant_token():
+    logits = torch.tensor(
+        [[0.0] + [tail] * 999 + [-40.0] * 3096 for tail in (-14.0, -15.9)]
+    )
+    top_k = torch.tensor([1000, 1000], dtype=torch.int32)
+    top_p = torch.full((2,), 0.999999)
+    expected = apply_top_k_top_p_pytorch(logits.clone(), top_k, top_p)
+
+    actual = apply_top_k_top_p(logits.to("mps"), top_k.to("mps"), top_p.to("mps")).cpu()
+
+    # Equal-score tokens can have different IDs across sort implementations.
+    assert torch.equal(actual.sort(dim=-1).values, expected.sort(dim=-1).values)
+
+
+def test_mps_top_p_keeps_half_the_candidates_when_all_logits_tie():
+    logits = torch.full((1, 2000), 1.5, device="mps")
+    expected = torch.tensor([[-torch.inf] * 1000 + [1.5] * 1000])
+
+    actual = apply_top_k_top_p(logits, None, torch.tensor([0.5], device="mps"))
+
+    assert torch.equal(actual.cpu().sort(dim=-1).values, expected)
+
+
+@pytest.mark.parametrize("row_stride", [0, 2], ids=["broadcast", "overlap"])
+def test_mps_sampling_filter_does_not_write_overlapping_rows(row_stride):
+    storage = torch.arange(6.0, 0.0, -1.0, device="mps")
+    logits = storage.as_strided((2, 4), (row_stride, 1))
+    top_k = torch.tensor([1, 3], dtype=torch.int32)
+    expected = apply_top_k_top_p_pytorch(logits.cpu().clone(), top_k, None)
+
+    actual = apply_top_k_top_p(logits, top_k.to("mps"), None)
+
+    assert torch.equal(actual.cpu(), expected)
+    assert storage.tolist() == [6.0, 5.0, 4.0, 3.0, 2.0, 1.0]
+
+
+def test_mps_top_p_preserves_top_k_for_positive_infinity():
+    logits = torch.tensor([[float("inf"), 3.0, 2.0, 1.0]])
+    top_k = torch.tensor([2], dtype=torch.int32)
+    top_p = torch.tensor([0.9])
+    expected = apply_top_k_top_p_pytorch(logits.clone(), top_k, top_p)
+
+    actual = apply_top_k_top_p(logits.to("mps"), top_k.to("mps"), top_p.to("mps"))
+
+    assert torch.equal(actual.cpu(), expected)
+
+
 def test_omni_platform_peak_memory_resets_per_interval():
     pytest.importorskip("vllm_omni")
     from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
@@ -1122,3 +1224,84 @@ def test_omni_platform_diffusion_defaults():
         MPSOmniPlatform.get_diffusion_attn_backend_cls(None, 64)
         == DiffusionAttentionBackendEnum.TORCH_SDPA.get_path()
     )
+
+
+@pytest.fixture
+def hybrid_state():
+    """Use the upstream constructor so deleted state fields cannot be faked."""
+    from vllm.config import CacheConfig
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    install()
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            get_inputs_embeds_size=lambda: 4,
+            dtype=torch.float16,
+            enable_prompt_embeds=False,
+            uses_mrope=False,
+            supports_multimodal_inputs=False,
+            max_model_len=16,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
+        cache_config=CacheConfig(enable_prefix_caching=True, mamba_block_size=4),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        num_speculative_tokens=0,
+        use_replayssm_trackers=False,
+    )
+    return MambaHybridModelState(config, torch.nn.Module(), None, torch.device("mps"))
+
+
+def test_hybrid_prefix_cache_uses_mps_aligned_indices(hybrid_state):
+    from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+
+    spec = MambaSpec(block_size=4, shapes=((2, 2),), dtypes=(torch.float16,))
+    hybrid_state.model.get_mamba_state_copy_funcs = lambda types: {
+        spec.mamba_type: (get_temporal_copy_spec,)
+    }
+    context = hybrid_state.vllm_config.compilation_config.static_forward_context
+    context["conv"] = SimpleNamespace(kv_cache=[torch.zeros((6, 2, 2), device="mps")])
+    config = KVCacheConfig(
+        num_blocks=6,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {"conv": MambaManager.layer_config(spec, enable_prefix_caching=True)}
+            )
+        ],
+    )
+    tables = BlockTables([4], 2, 8, [4], torch.device("mps"))
+    tables.append_block_ids(0, ([1, 2, 3, 4],), True)
+    tables.append_block_ids(1, ([4, 3, 2, 1],), True)
+    tables.apply_staged_writes()
+    tables.gather_block_tables(torch.tensor([1, 0], device="mps"), 2)
+    hybrid_state.initialize_kv_cache(config, tables)
+    indices = hybrid_state._mamba_ctx.compute_aligned_state_indices(
+        torch.tensor([5, 4], device="mps"), 2
+    )
+    assert indices.tolist() == [[[3], [1]]]
+    tables.gather_block_tables(torch.tensor([0], device="mps"), 1)
+    assert hybrid_state._mamba_ctx.compute_aligned_state_indices(
+        torch.tensor([9], device="mps"), 1
+    ).tolist() == [[[3]]]
+    assert hybrid_state._mamba_ctx.compute_aligned_state_indices(
+        torch.empty(0, device="mps"), 0
+    ).shape == (1, 0, 1)
+
+
+@pytest.mark.parametrize("mapping", [[0, 1], [1, 0]])
+def test_mrope_decode_positions_follow_token_order(mapping):
+    from vllm.v1.worker.gpu.mm.rope import RopeState
+
+    install()
+    state = RopeState(3, 2, 4, 32, torch.device("mps"))
+    state.prefill_delta.gpu.copy_(torch.tensor([3, 7], device="mps"))
+    state.prepare_positions(
+        torch.tensor(mapping, device="mps"),
+        torch.tensor([0, 1, 2], device="mps"),
+        torch.tensor([4, 4], device="mps"),
+        torch.tensor([20, 10], device="mps"),
+    )
+    expected = [20 + [3, 7][mapping[0]], 10 + [3, 7][mapping[1]]]
+    assert state.get_positions(2).tolist() == [expected] * 3

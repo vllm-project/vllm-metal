@@ -142,9 +142,17 @@ def _dispatch_family() -> str:
     return get_ops().last_paged_dispatch()
 
 
-def _assert_fallback() -> None:
+def _fallback_reason() -> str:
+    return get_ops().last_paged_fallback_reason()
+
+
+def _assert_fallback(reason: str | None = None) -> None:
     # Existing occupancy routing chooses ps0 or ps512 depending on the GPU.
     assert _dispatch_family() in {"per_token_ps0", "per_token_ps512"}
+    actual_reason = _fallback_reason()
+    assert actual_reason != ""
+    if reason is not None:
+        assert actual_reason == reason
 
 
 def _grouped_paged_reference(
@@ -158,6 +166,8 @@ def _grouped_paged_reference(
     scale: float,
     sliding_window: int | None = None,
     soft_cap: float = 0.0,
+    sinks: mx.array | None = None,
+    relative_bias: mx.array | None = None,
 ) -> mx.array:
     """FP32 attention without repeating K/V for each grouped query head.
 
@@ -207,13 +217,46 @@ def _grouped_paged_reference(
                 scores = soft_cap * mx.tanh(scores / soft_cap)
             query_positions = (kv_len - query_len + mx.arange(query_len))[:, None]
             key_positions = mx.arange(kv_len)[None, :]
+            if relative_bias is not None:
+                extent = relative_bias.shape[2]
+                distance = query_positions - key_positions
+                seq_bias = relative_bias[offset : offset + query_len].astype(mx.float32)
+                gathered = mx.take_along_axis(
+                    seq_bias,
+                    mx.broadcast_to(
+                        mx.clip(distance, 0, extent - 1)[:, None, :],
+                        (query_len, query_heads, kv_len),
+                    ),
+                    axis=2,
+                )
+                bias_term = mx.where(
+                    ((distance >= 0) & (distance < extent))[:, None, :], gathered, 0.0
+                )
+                scores = scores + bias_term.reshape(
+                    query_len, kv_heads, group, kv_len
+                ).transpose(1, 0, 2, 3)
             allowed = key_positions <= query_positions
             if sliding_window is not None:
                 allowed = allowed & (key_positions > query_positions - sliding_window)
             scores = mx.where(allowed[None, :, None, :], scores, float("-inf"))
-            probabilities = mx.softmax(scores, axis=-1).reshape(
-                kv_heads, query_len * group, kv_len
-            )
+            if sinks is not None:
+                seq_sinks = (
+                    mx.broadcast_to(
+                        sinks.astype(mx.float32)[None, :], (query_len, query_heads)
+                    )
+                    if sinks.ndim == 1
+                    else sinks[offset : offset + query_len].astype(mx.float32)
+                )
+                sink_col = seq_sinks.reshape(query_len, kv_heads, group, 1).transpose(
+                    1, 0, 2, 3
+                )
+                probabilities = mx.softmax(
+                    mx.concatenate([scores, sink_col], axis=-1), axis=-1
+                )[..., :kv_len].reshape(kv_heads, query_len * group, kv_len)
+            else:
+                probabilities = mx.softmax(scores, axis=-1).reshape(
+                    kv_heads, query_len * group, kv_len
+                )
             result = mx.einsum("krn,knd->krd", probabilities, values)
             outputs.append(
                 result.reshape(kv_heads, query_len, group, head_size)
@@ -243,6 +286,8 @@ def _run_primitive(
     softcap: float = 0.0,
     sliding_window: int = -1,
     sink_value: float | None = None,
+    query_sinks: bool = False,
+    bias_extent: int = 0,
     turboquant: bool = False,
     native_reference: bool = False,
     force_gqa: bool = False,
@@ -278,10 +323,23 @@ def _run_primitive(
     for qlen in query_lens:
         cu.append(cu[-1] + qlen)
     cu_seqlens_q = mx.array(cu, dtype=mx.int32)
-    sinks = (
-        None
-        if sink_value is None
-        else mx.full((num_query_heads,), sink_value, dtype=mx.float32)
+    if query_sinks:
+        sinks = (
+            mx.random.normal((sum(query_lens), num_query_heads)).astype(mx.float32)
+            * 1.5
+        )
+    else:
+        sinks = (
+            None
+            if sink_value is None
+            else mx.full((num_query_heads,), sink_value, dtype=mx.float32)
+        )
+    relative_bias = (
+        (
+            mx.random.normal((sum(query_lens), num_query_heads, bias_extent)) * 0.5
+        ).astype(dtype)
+        if bias_extent > 0
+        else None
     )
     mx.eval(key_cache, value_cache, query, block_tables, kv_lens_arr, cu_seqlens_q)
 
@@ -333,6 +391,8 @@ def _run_primitive(
             max_kv_len,
             gqa_length_plan=length_plan,
             sliding_window=sliding_window,
+            sinks=sinks,
+            relative_bias=relative_bias,
         )
     else:
         out = get_ops().paged_attention_primitive(
@@ -355,10 +415,11 @@ def _run_primitive(
             gqa_disabled=gqa_disabled,
             gqa_length_plan=length_plan,
             sinks=sinks,
+            relative_bias=relative_bias,
             **quant_kwargs,
         )
     mx.eval(out)
-    if sinks is None and not native_reference:
+    if not native_reference:
         ref = _grouped_paged_reference(
             query=query,
             key_cache=key_ref,
@@ -369,9 +430,17 @@ def _run_primitive(
             scale=scale,
             sliding_window=None if sliding_window < 0 else sliding_window,
             soft_cap=softcap,
+            sinks=sinks,
+            relative_bias=relative_bias,
         )
     else:
-        assert query_lens == [1] and softcap == 0 and sliding_window < 0
+        assert (
+            query_lens == [1]
+            and softcap == 0
+            and sliding_window < 0
+            and relative_bias is None
+            and not query_sinks
+        )
         flat_k = key_cache[block_tables[0]].reshape(-1, num_kv_heads, head_size)
         flat_v = value_cache[block_tables[0]].reshape(-1, num_kv_heads, head_size)
         ref = mx.fast.scaled_dot_product_attention(

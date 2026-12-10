@@ -44,27 +44,33 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         *,
         hybrid_plan: HybridRuntimePlan,
         dtype: mx.Dtype,
-        # Scheduler-side mamba caching strategy.
-        mamba_cache_mode: str = "none",
+        prefix_caching: bool = False,
     ) -> None:
         self._hybrid_plan = hybrid_plan
         self._dtype = dtype
+        self._prefix_caching = prefix_caching
         state_family = self._hybrid_plan.family
-        if mamba_cache_mode not in state_family.supported_cache_modes:
+        if prefix_caching and not state_family.supports_prefix_caching:
             raise NotImplementedError(
-                f"hybrid paged attention does not support mamba_cache_mode="
-                f"{mamba_cache_mode!r} for the {state_family.label!r} state "
-                f"family (supported: {state_family.supported_cache_modes})"
+                "hybrid paged attention does not support prefix caching for "
+                f"the {state_family.label!r} state family"
             )
         self._cache = None
         self._state_cache: PagedStateCache | None = None
         self._state_manager: AlignStateManager | None = None
         self._scheduler_group_indices: tuple[int, ...] = ()
         self._group_block_sizes: tuple[int, ...] = ()
+        self._storage: KVCacheStorage | None = None
+
+    @property
+    def storage(self) -> KVCacheStorage:
+        if self._storage is None:
+            raise RuntimeError("Shared KV storage has not been initialized")
+        return self._storage
 
     def initialize_from_config(self, config: KVCacheConfig) -> None:
         """Use the upstream allocation for both KV and recurrent state."""
-        self.storage = KVCacheStorage(config)
+        self._storage = KVCacheStorage(config)
         layer_plan = self._hybrid_plan.layers
         attention_names = [
             f"layers.{i}.self_attn" for i in layer_plan.attention_indices
@@ -93,8 +99,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             if any(name in attention_names for name in group.layer_names)
         )
         self._group_block_sizes = tuple(
-            config.kv_cache_groups[i].kv_cache_spec.block_size
-            for i in self._scheduler_group_indices
+            config.kv_cache_groups[i].block_size for i in self._scheduler_group_indices
         )
         self._state_group_indices = tuple(
             i
@@ -117,7 +122,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         self._state_manager = AlignStateManager(
             self._state_cache,
             state_spec.block_size,
-            mamba_cache_mode=state_spec.mamba_cache_mode,
+            prefix_caching=self._prefix_caching,
         )
         logger.info(
             "Hybrid shared cache: %d blocks, %.2f GiB backing for KV and state",

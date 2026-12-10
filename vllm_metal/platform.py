@@ -17,6 +17,7 @@ from vllm_metal.config import (
     get_config,
     moe_expert_cache_bytes,
 )
+from vllm_metal.hub import HubCache
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -74,9 +75,8 @@ def _apply_vision_sidecar_scheduler_policy(vllm_config: Any, model_config: Any) 
     # Same gate as upstream (vllm/platforms/cuda.py): only a prefix-LM
     # multimodal model needs its image block kept whole. vLLM derives the flag
     # for Gemma 4 from ``text_config.use_bidirectional_attention == "vision"``.
-    if (
-        getattr(model_config, "is_mm_prefix_lm", False)
-        and getattr(vllm_config.cache_config, "mamba_cache_mode", None) != "align"
+    if getattr(model_config, "is_mm_prefix_lm", False) and not (
+        model_config.is_hybrid and vllm_config.cache_config.enable_prefix_caching
     ):
         scheduler_config.disable_chunked_mm_input = True
         logger.info(
@@ -360,10 +360,9 @@ class MetalPlatform(Platform):
                 "prompt_logprob_start is not supported on the MLX backend.",
                 parameter="prompt_logprob_start",
             )
-        # vLLM admits logprobs=-1 when --max-logprobs is -1 or >= the vocab size.
-        if params.logprobs == -1 and envs.VLLM_METAL_BACKEND == "mlx":
+        if params.logprobs == -1 and cls._serves_diffusion:
             raise VLLMValidationError(
-                "logprobs=-1 is not supported on the MLX backend.",
+                "logprobs=-1 is not supported for diffusion models on Metal.",
                 parameter="logprobs",
             )
 
@@ -601,9 +600,33 @@ class MetalPlatform(Platform):
             )
             if getattr(model_config, name, False)
         ]
+        if backend == "mlx" and getattr(model_config, "masked_token_ids", None):
+            unsupported.append("masked_token_ids")
         if unsupported:
             raise NotImplementedError(
                 f"Metal does not support {', '.join(unsupported)}."
+            )
+        # Without a checkpoint quantization config, --quantization asks for
+        # online quantization, which the MLX loaders never apply.
+        quantization = getattr(model_config, "quantization", None)
+        if (
+            backend == "mlx"
+            and quantization not in (None, "gguf")
+            and not model_config.is_quantized
+        ):
+            raise NotImplementedError(
+                f"Metal MLX does not support online quantization "
+                f"(--quantization {quantization}). Remove --quantization, or "
+                "serve a pre-quantized MLX (for example `mlx_lm.convert -q`), "
+                "AWQ or GGUF checkpoint."
+            )
+        if (
+            backend == "mlx"
+            and vllm_config.scheduler_config.async_scheduling
+            and vllm_config.scheduler_config.async_scheduling_depth > 2
+        ):
+            raise NotImplementedError(
+                "Metal MLX does not support async_scheduling_depth > 2."
             )
         if vllm_config.watermark_config is not None:
             raise NotImplementedError("watermark_config is not supported on Metal.")
@@ -624,13 +647,7 @@ class MetalPlatform(Platform):
                     f"{DSPARK_DRAFT_QUANTIZATION_KEY} requires method='dspark'"
                 )
 
-        # Apply TurboQuant config from --additional-config
-        # Example: --additional-config '{"turboquant": true, "k_quant": "q4_0"}'
-        if isinstance(add, dict) and add.get("turboquant"):
-            config.turboquant = True
-            config.k_quant = add.get("k_quant", "q8_0")
-            config.v_quant = add.get("v_quant", "q3_0")
-            config._validate_turboquant()
+        if config.apply_turboquant(add):
             logger.info(
                 f"TurboQuant enabled via --additional-config: "
                 f"k_quant={config.k_quant}, v_quant={config.v_quant}"
@@ -833,15 +850,11 @@ class MetalPlatform(Platform):
                         "(VLLM_METAL_GDN_LAZY_KERNELS=0 disables them)."
                     )
             if cache_config.enable_prefix_caching:
-                if (
-                    cache_config.mamba_cache_mode
-                    not in state_family.supported_cache_modes
-                ):
+                if not state_family.supports_prefix_caching:
                     cls._disable_hybrid_prefix_caching(
                         vllm_config,
-                        f"the {state_family.label!r} state family supports "
-                        f"mamba_cache_mode {state_family.supported_cache_modes}, "
-                        f"not {cache_config.mamba_cache_mode!r}",
+                        f"the {state_family.label!r} state family does not "
+                        "support prefix caching",
                     )
                 # ngram+GDN is the one hybrid speculative configuration that
                 # keeps align-mode prefix caching: verification stages GDN
@@ -1039,8 +1052,9 @@ class MetalPlatform(Platform):
             if model_config is not None
             else None
         )
+        hub = HubCache.from_config(vllm_config)
         serves_stt_model = resolved_model is not None and is_stt_model(
-            resolved_model, revision=model_config.revision
+            resolved_model, revision=model_config.revision, hub=hub
         )
 
         # Let the adapter apply any model-specific normalisations (e.g. clearing
@@ -1049,10 +1063,11 @@ class MetalPlatform(Platform):
         if model_config is not None:
             from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
+            adapter = DefaultModelAdapter(hub)
             if backend == "mlx":
                 # The STT runner owns the audio input of STT checkpoints.
                 if not serves_stt_model:
-                    DefaultModelAdapter().normalize_model_config(
+                    adapter.normalize_model_config(
                         model_config,
                         speculative_config=vllm_config.speculative_config,
                     )
@@ -1075,7 +1090,7 @@ class MetalPlatform(Platform):
                 # MLX vision towers take the processor's normalized pixels;
                 # vLLM's device-side normalization only runs in its own models.
                 model_config.multimodal_config.mm_device_do_normalize = False
-                mode = DefaultModelAdapter().multimodal_backbone_mode(
+                mode = adapter.multimodal_backbone_mode(
                     model_config, speculative_config=vllm_config.speculative_config
                 )
                 if mode == "text_sidecar":
@@ -1098,6 +1113,11 @@ class MetalPlatform(Platform):
             if model_config.enable_sleep_mode:
                 raise NotImplementedError(
                     "Sleep mode is not supported for speech-to-text models on Metal."
+                )
+            # STTModelRunner has no LoRA interface; reject before workers spawn.
+            if vllm_config.lora_config is not None:
+                raise NotImplementedError(
+                    "LoRA is not supported for speech-to-text models on Metal."
                 )
             # STT checkpoints use a dedicated STTModelRunner with no pipeline-
             # split path. Reject PP here, with the other config-time PP guards,
@@ -1169,10 +1189,10 @@ class MetalPlatform(Platform):
     def _check_moe_expert_offload_config(
         cls, vllm_config: "VllmConfig", backend: str
     ) -> None:
-        """Expert offloading streams weights into mlx-lm's SwitchGLU layers of
-        one in-process generation model. Features that reshape those layers or
-        split the model are not covered, and the PyTorch MPS runner loads no
-        mlx-lm model.
+        """Expert offloading streams weights into mlx-lm's SwitchGLU and
+        SwitchMLP layers of one in-process generation model. Features that
+        reshape those layers or split the model are not covered, and the
+        PyTorch MPS runner loads no mlx-lm model.
         """
         if backend != "mlx":
             raise NotImplementedError(
@@ -1304,10 +1324,9 @@ class MetalPlatform(Platform):
         """Downgrade default-on prefix caching for a hybrid model.
 
         vLLM 0.28.0 enables prefix caching by default for hybrid models
-        (vllm#50991) and resolves ``mamba_cache_mode``/``mamba_block_size``
-        for the APC-on case before this platform hook runs. For hybrid
-        combinations Metal cannot serve, restore the APC-off resolution
-        (``mamba_cache_mode='none'``, ``mamba_block_size=max_model_len``)
+        (vllm#50991) and resolves ``mamba_block_size`` for the APC-on case
+        before this platform hook runs. For hybrid combinations Metal cannot
+        serve, restore the APC-off resolution (``mamba_block_size=max_model_len``)
         the way upstream's ``MambaModelConfig.verify_and_update_config``
         else-branch would have, instead of failing a default launch.
         """
@@ -1328,7 +1347,6 @@ class MetalPlatform(Platform):
             reason,
         )
         cache_config.enable_prefix_caching = False
-        cache_config.mamba_cache_mode = "none"
         # Restore upstream's APC-off resolution; validate_mamba_block_size
         # (a pydantic after-validator, so it runs after this hook) rejects
         # any other value once prefix caching is off.
@@ -1538,7 +1556,7 @@ class MetalPlatform(Platform):
         # size, or the hybrid KV coordinator's divisibility asserts fail at
         # startup (mirrors upstream's own re-sync in
         # Platform.update_block_size_for_backend).
-        if cache_config.mamba_cache_mode == "align":
+        if cache_config.enable_prefix_caching:
             cache_config.mamba_block_size = cache_config.block_size
 
         # Pad mamba page size to exactly match the packed attention page.

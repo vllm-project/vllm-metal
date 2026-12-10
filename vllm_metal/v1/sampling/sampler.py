@@ -9,13 +9,15 @@
 #     _aiter_raw_fused_sample) is omitted; it never triggers on Metal.
 #   * zip() calls carry an explicit strict=False (default semantics) to
 #     satisfy the repo linter; imports regrouped by the repo formatter.
+#   * specific-token gathering also accepts tensor indices from mixed batches.
 """A layer that samples the next tokens from the model's outputs."""
+
+from collections.abc import Mapping
 
 import torch
 import torch.nn as nn
 from vllm.config.model import LogprobsMode
 from vllm.platforms import current_platform
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.outputs import LogprobsTensors, SamplerOutput
 
@@ -161,7 +163,7 @@ class Sampler(nn.Module):
     def gather_specific_token_logprobs(
         self,
         logprobs: torch.Tensor,
-        logprob_token_ids: dict[int, list[int]],
+        logprob_token_ids: Mapping[int, list[int] | torch.Tensor],
         sampled: torch.Tensor,
     ) -> LogprobsTensors | None:
         """Gather logprobs for specific token IDs requested per request.
@@ -223,10 +225,6 @@ class Sampler(nn.Module):
         # Compute ranks for the sampled token. log_softmax is monotonic w.r.t.
         # the original logits, so ranks computed from logprobs are equivalent.
         sampled_logprobs = logprobs.gather(-1, sampled.unsqueeze(-1))
-        # Avoid 0/1 specialization recompile on the batch dimension of the
-        # compiled batched_count_greater_than. See gather_logprobs for context.
-        torch._dynamo.decorators.mark_unbacked(logprobs, 0)
-        torch._dynamo.decorators.mark_unbacked(sampled_logprobs, 0)
         token_ranks = batched_count_greater_than(logprobs, sampled_logprobs)
 
         return LogprobsTensors(
@@ -349,15 +347,7 @@ class Sampler(nn.Module):
         token_ids = token_ids.unsqueeze(-1)
         token_logprobs = logprobs.gather(-1, token_ids)
 
-        # Compute the ranks of the actual token.
-        # Avoid 0/1 specialization recompile on the batch dimension
-        # of the compiled batched_count_greater_than. mark_unbacked makes
-        # the size fully symbolic so dynamo doesn't specialize when
-        # batch_size transitions from 1 to >=2.
-        with gpu_sync_allowed(first_only=True):
-            torch._dynamo.decorators.mark_unbacked(logprobs, 0)
-            torch._dynamo.decorators.mark_unbacked(token_logprobs, 0)
-            token_ranks = batched_count_greater_than(logprobs, token_logprobs)
+        token_ranks = batched_count_greater_than(logprobs, token_logprobs)
 
         # Concatenate together with the topk.
         indices = torch.cat((token_ids, topk_indices), dim=1)

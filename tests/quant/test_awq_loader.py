@@ -46,7 +46,7 @@ class TestConfigDetection:
         config_dir = _write_config(tmp_path, {"quantization_config": _AWQ_INNER})
         download = Mock(return_value=str(config_dir / "config.json"))
         load = Mock(return_value=(nn.Module(), None))
-        monkeypatch.setattr("vllm_metal.quant.awq_loader.hf_hub_download", download)
+        monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
         resolve = Mock(return_value=config_dir)
         monkeypatch.setattr(
             "vllm_metal.quant.awq_loader.resolve_mlx_lm_model_path", resolve
@@ -59,7 +59,7 @@ class TestConfigDetection:
         loader.load("org/model", revision=revision, **hub)
 
         download.assert_called_once_with(
-            "org/model", "config.json", revision=revision, **hub
+            repo_id="org/model", filename="config.json", revision=revision, **hub
         )
         load.assert_called_once()
         resolve.assert_called_once_with("org/model", revision=revision, **hub)

@@ -42,6 +42,10 @@ class MPSAttentionBackend(AttentionBackend):
     def supports_sliding_window(cls):
         return True
 
+    @classmethod
+    def supports_attn_type(cls, attn_type: str) -> bool:
+        return attn_type in (AttentionType.DECODER, AttentionType.ENCODER_DECODER)
+
     @staticmethod
     def get_impl_cls():
         return MPSAttentionImpl
@@ -55,12 +59,38 @@ class MPSAttentionMetadataBuilder(AttentionMetadataBuilder[MPSAttentionMetadata]
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
-    def build(self, common_prefix_len, common_attn_metadata, **kwargs):
+    def build(
+        self,
+        common_prefix_len,
+        common_attn_metadata,
+        fast_build: bool = False,
+        **kwargs,
+    ):
+        del fast_build, kwargs
         m = common_attn_metadata
         # MRv2 supplies these flags on CPU. As on MLX, any true prefill keeps
         # the batch on the prefill route; only decode/verification uses windows.
         window_seqlen_q = 1
-        if (
+        block_tables = m.block_table_tensor
+        seq_lens = m.seq_lens
+        cu_seqlens = m.query_start_loc
+        if m.causal is False:
+            if m.max_query_len > 1:
+                # Causal kernels place q_len queries at the tail of seq_len keys,
+                # so splitting multi-token cross-attention queries into q_len=1
+                # rows makes every query attend to all encoder keys.
+                q_lens = m.query_start_loc_cpu[1:] - m.query_start_loc_cpu[:-1]
+                row_to_seq = torch.repeat_interleave(
+                    torch.arange(m.num_reqs, dtype=torch.long), q_lens
+                ).to(self.device)
+                block_tables = block_tables.index_select(0, row_to_seq)
+                seq_lens = seq_lens.index_select(0, row_to_seq)
+                cu_seqlens = torch.arange(
+                    row_to_seq.numel() + 1,
+                    dtype=cu_seqlens.dtype,
+                    device=self.device,
+                )
+        elif (
             m.max_query_len > 1
             and m.is_prefilling is not None
             and not m.is_prefilling.any()
@@ -68,9 +98,9 @@ class MPSAttentionMetadataBuilder(AttentionMetadataBuilder[MPSAttentionMetadata]
             window_seqlen_q = m.max_query_len
         return MPSAttentionMetadata(
             m.slot_mapping,
-            m.block_table_tensor,
-            m.seq_lens,
-            m.query_start_loc,
+            block_tables,
+            seq_lens,
+            cu_seqlens,
             m.max_seq_len,
             window_seqlen_q,
         )
@@ -94,12 +124,12 @@ class MPSAttentionImpl(AttentionImpl[MPSAttentionMetadata]):
         if (
             head_size not in MPSAttentionBackend.get_supported_head_sizes()
             or alibi_slopes is not None
-            or attn_type != AttentionType.DECODER
+            or attn_type not in (AttentionType.DECODER, AttentionType.ENCODER_DECODER)
             or kv_sharing_target_layer_name is not None
         ):
             raise NotImplementedError(
-                "MPS requires causal attention with a supported head size, "
-                "without ALiBi or cross-layer KV sharing"
+                "MPS requires decoder or encoder-decoder attention with a "
+                "supported head size, without ALiBi or cross-layer KV sharing"
             )
         self.num_heads = num_heads
         self.head_size = head_size

@@ -26,7 +26,7 @@ GRANITE_FAMILY = StateFamilySpec(
     wrapper_cls=Mamba2PagedStateWrapper,
     is_state_module=is_mamba2_mixer,
     mamba_type=MambaAttentionBackendEnum.MAMBA2,
-    supported_cache_modes=("none",),
+    supports_prefix_caching=False,
     layer_name="mamba",
 )
 

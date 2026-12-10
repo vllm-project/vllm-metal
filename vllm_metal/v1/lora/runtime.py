@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -111,6 +112,14 @@ class MetalLoRARuntime:
         return self._manager is not None and self._encoder_enabled
 
     @contextmanager
+    def dummy_mapping(self) -> Iterator[None]:
+        if self._manager is None:
+            yield
+        else:
+            with self._manager.dummy_mapping():
+                yield
+
+    @contextmanager
     def encoder_adapter(self, lora_request: LoRARequest | None) -> Iterator[None]:
         """Run the multimodal encoder through ``lora_request``'s adapter."""
         assert self._manager is not None
@@ -132,6 +141,11 @@ class MetalLoRARuntime:
             return False
         added = self._manager.add_adapter(lora_request)
         if added:
+            if lora_request.load_inplace:
+                # load_inplace is a one-shot reload. Cache a copy without it so
+                # prepare_step() does not reload from disk on every step.
+                lora_request = copy.copy(lora_request)
+                lora_request.load_inplace = False
             self._requests_by_id[lora_request.lora_int_id] = lora_request
         return added
 

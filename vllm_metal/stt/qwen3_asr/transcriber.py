@@ -98,16 +98,3 @@ class Qwen3ASRTranscriber:
                     break
 
         return output_tokens
-
-    @staticmethod
-    def post_process_output(text: str) -> str:
-        if not text:
-            return ""
-        if ASR_TEXT_TAG not in text:
-            return text
-        _, text_part = text.rsplit(ASR_TEXT_TAG, 1)
-        for marker in ("<|im_end|>", "<|im_start|>", "<|endoftext|>"):
-            idx = text_part.find(marker)
-            if idx >= 0:
-                text_part = text_part[:idx]
-        return text_part.strip()

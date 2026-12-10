@@ -38,6 +38,7 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_lm.kernels import rms_norm_sigmoid_gate
 from vllm.logger import init_logger
 
 from vllm_metal.attention.attention_contracts import (
@@ -66,11 +67,10 @@ from vllm_metal.attention.impls.varlen_rope_compat import (
     apply_attention_rope,
 )
 from vllm_metal.attention.nax_split import nax_split_kwargs, nax_tile_work
-from vllm_metal.metal import get_ops, paged_attention_capabilities
+from vllm_metal.metal import get_ops
 
 logger = init_logger(__name__)
 
-# Bound large, full-causal hybrid tiles without changing scheduler chunking.
 _TILED_PREFILL_KEY_RANGE = 32_768
 _TILED_PREFILL_MIN_QK_PAIRS = 32 * 1024 * 1024
 
@@ -263,7 +263,8 @@ def _apply_qk_norms(
 def _norm_then_scale_queries(
     q_norm: Callable[[mx.array], mx.array], scale: float, queries: mx.array
 ) -> mx.array:
-    """Normalize, then scale in fp32 and cast back (Muse Glimmer, before RoPE).
+    """Normalize, then scale in fp32 and cast back (Muse Glimmer and Spark,
+    before RoPE).
 
     vLLM and mlx-vlm apply Glimmer's query scale in this order.
     """
@@ -316,7 +317,8 @@ def prepare_sdpa_qkv(
         - ``queries``, ``keys``, ``values``: ``(B, H, L, head_dim)`` tensors
           ready for the Metal kernel.
         - ``gate``: optional gate tensor for gated attention (Qwen3.5
-          Qwen3Next style, or Muse Glimmer's ``gate_proj``), else ``None``.
+          Qwen3Next style, Muse Glimmer's ``gate_proj``, or the last slice of
+          Muse Spark's ``qkvg_proj``), else ``None``.
         - ``kv_for_sharing``: the post-norm+RoPE ``(keys, values)`` pair so
           the caller can forward them to the next YOCO layer.
 
@@ -338,13 +340,16 @@ def prepare_sdpa_qkv(
     if attention_contract.post_norm_query_scale:
         # From here on, q_norm also applies the query scale.
         q_norm = functools.partial(
-            _norm_then_scale_queries, q_norm, inner.qk_scale_factor
+            _norm_then_scale_queries,
+            q_norm,
+            getattr(inner, attention_contract.query_scale_attr),
         )
     if shared_kv is not None and read_existing_kv:
         raise ValueError("shared_kv and read_existing_kv are mutually exclusive")
 
     gate: mx.array | None = None
-    packed_qkv = _has_packed_qkv_sdpa_contract(inner)
+    packed_qkvg = attention_contract.packed_qkvg
+    packed_qkv = packed_qkvg or _has_packed_qkv_sdpa_contract(inner)
     if read_existing_kv and packed_qkv:
         raise NotImplementedError(
             "read_existing_kv requires split Q/K/V projections so Q can be "
@@ -369,7 +374,19 @@ def prepare_sdpa_qkv(
             "neither 'head_dim' nor 'k_proj' attribute present"
         )
 
-    if packed_qkv:
+    if packed_qkvg:
+        # Muse Spark: Q, K, V and the output gate from one projection.
+        q_width = n_heads * head_dim
+        kv_width = n_kv_heads * head_dim
+        queries, keys, values, gate = mx.split(
+            inner.qkvg_proj(x),
+            [q_width, q_width + kv_width, q_width + 2 * kv_width],
+            axis=-1,
+        )
+        queries = queries.reshape(B, L, n_heads, head_dim)
+        keys = keys.reshape(B, L, n_kv_heads, head_dim)
+        values = values.reshape(B, L, n_kv_heads, head_dim)
+    elif packed_qkv:
         qkv = inner.qkv_proj(x)
         q_width = n_heads * head_dim
         kv_width = n_kv_heads * head_dim
@@ -459,7 +476,7 @@ def prepare_sdpa_qkv(
         if norm_placement is QKNormPlacement.AFTER_ROPE:
             queries, keys = _apply_qk_norms(queries, keys, q_norm, k_norm)
 
-    if attention_contract.sigmoid_output_gate:
+    if attention_contract.sigmoid_output_gate and not packed_qkvg:
         gate = inner.gate_proj(x)
 
     kv_for_sharing = (keys, values)
@@ -607,38 +624,21 @@ def llama4_query_scale(
     return scale
 
 
-def _gqa_disabled_kwargs(ctx: PagedAttentionContext, ops: Any) -> dict[str, Any]:
-    """The GQA kill switch for any native call, gated on build support."""
-    if ctx.paged_native_capabilities is None:
-        ctx.paged_native_capabilities = paged_attention_capabilities(ops)
-    capabilities = ctx.paged_native_capabilities
-    if not ctx.gqa_disabled:
-        return {}
-    if capabilities["gqa_disable"]:
-        return {"gqa_disabled": True}
-    if capabilities["gqa_decode"]:
-        # Never silently ignore a kill switch on an unrecognized GQA build.
-        raise RuntimeError(
-            "Loaded native GQA build does not advertise disable support; "
-            "rebuild the vllm-metal native extension."
-        )
-    # Pre-GQA native builds already use the established attention path.
-    return {}
+def _gqa_disabled_kwargs(ctx: PagedAttentionContext) -> dict[str, Any]:
+    """The GQA kill switch for any native call."""
+    return {"gqa_disabled": True} if ctx.gqa_disabled else {}
 
 
 def _whole_batch_decode_routing_kwargs(
     ctx: PagedAttentionContext, num_query_rows: int, ops: Any
 ) -> dict[str, Any]:
     """Decode routing keywords for a call over every query row of the batch."""
-    kwargs = _gqa_disabled_kwargs(ctx, ops)
-    capabilities = ctx.paged_native_capabilities
-    assert capabilities is not None
-    if capabilities["decode_routing_metadata"]:
-        kwargs.update(
-            num_decode_requests=ctx.num_decode_requests,
-            num_decode_tokens=ctx.num_decode_tokens,
-            max_decode_context_len=ctx.max_decode_context_len,
-        )
+    kwargs = _gqa_disabled_kwargs(ctx)
+    kwargs.update(
+        num_decode_requests=ctx.num_decode_requests,
+        num_decode_tokens=ctx.num_decode_tokens,
+        max_decode_context_len=ctx.max_decode_context_len,
+    )
     num_decode = ctx.num_decode_requests
     ordinary_decode_rows = (
         not ctx.gqa_disabled
@@ -646,8 +646,7 @@ def _whole_batch_decode_routing_kwargs(
         and ctx.verify_window_q == 1
     )
     if (
-        capabilities["gqa_length_plan"]
-        and ordinary_decode_rows
+        ordinary_decode_rows
         and num_decode > 1
         and num_decode == num_query_rows == len(ctx.context_lens)
     ):
@@ -655,8 +654,7 @@ def _whole_batch_decode_routing_kwargs(
             ctx.gqa_length_plan = ops.gqa_decode_length_plan(ctx.context_lens)
         kwargs["gqa_length_plan"] = ctx.gqa_length_plan
     elif (
-        capabilities["gqa_mixed_decode_plan"]
-        and ordinary_decode_rows
+        ordinary_decode_rows
         and 0 < num_decode < len(ctx.context_lens)
         and num_query_rows > num_decode
     ):
@@ -928,7 +926,7 @@ def sdpa_forward(
             float32_cache = kernel_k_cache.dtype == mx.float32
             if kind == "sliding" and ctx.bidi_window_at_block_start:
                 recompute_after_kernel = True
-            elif image_block_path(ops, float32_cache=float32_cache) == "kernel":
+            elif image_block_path(float32_cache=float32_cache) == "kernel":
                 mm_prefix_ranges = _mm_prefix_rows(ctx)
                 if mm_prefix_ranges is not None and not ctx.bidi_logged:
                     ctx.bidi_logged = True
@@ -938,11 +936,6 @@ def sdpa_forward(
                     )
             else:
                 recompute_after_kernel = True
-    # Only the kernel path passes the ranges, so ops that predate the keyword
-    # still run the kernel for text rows and leave image rows to the recompute.
-    mm_kwargs = (
-        {} if mm_prefix_ranges is None else {"mm_prefix_ranges": mm_prefix_ranges}
-    )
     if kv_cache.turboquant:
         # Preserve the compressed primitive's layout and rejection contracts
         # for decode, short continuations, verification, sinks and image rows.
@@ -984,6 +977,7 @@ def sdpa_forward(
                 batch.max_seq_len,
                 layer_sliding_window,
                 sinks=sinks,
+                mm_prefix_ranges=mm_prefix_ranges,
                 key_scale_cache=kernel_key_scale,
                 value_scale_cache=kernel_value_scale,
                 key_zero_cache=kernel_key_zero,
@@ -992,7 +986,6 @@ def sdpa_forward(
                 quant_type=kv_cache.k_quant,
                 v_bits=kv_cache.v_bits,
                 window_seqlen_q=ctx.verify_window_q,
-                **mm_kwargs,
                 **routing,
             )
 
@@ -1011,7 +1004,7 @@ def sdpa_forward(
             has_prefill
             and ctx.verify_window_q == 1
             and sinks is None
-            and not mm_kwargs
+            and mm_prefix_ranges is None
             and not recompute_after_kernel
             # Windowed layers already skip old KV in the compressed path;
             # materializing that history would undo the saving.
@@ -1070,8 +1063,6 @@ def sdpa_forward(
             )
             batch = plan.prefill
             query = q_3d if batch.query_indices is None else q_3d[batch.query_indices]
-            if ctx.paged_native_capabilities is None:
-                ctx.paged_native_capabilities = paged_attention_capabilities(ops)
             out = ops.paged_attention_primitive(
                 query,
                 k16.reshape(-1, kernel_block_size, cache_kv_heads, q_3d.shape[2]),
@@ -1087,9 +1078,7 @@ def sdpa_forward(
                 layer_sliding_window,
                 window_seqlen_q=ctx.verify_window_q,
                 # The dequantized lane only admits full-attention layers.
-                **nax_split_kwargs(
-                    ctx.paged_native_capabilities, batch.nax_work, q_3d.shape[2]
-                ),
+                **nax_split_kwargs(batch.nax_work, q_3d.shape[2]),
             )
             if plan.fallback is not None:
                 fallback = plan.fallback
@@ -1098,7 +1087,7 @@ def sdpa_forward(
                 rest = quantized_attention(
                     q_3d[fallback.query_indices],
                     fallback,
-                    **_gqa_disabled_kwargs(ctx, ops),
+                    **_gqa_disabled_kwargs(ctx),
                 )
                 out = mx.concatenate((out, rest), axis=0)[plan.restore_indices]
             # Finish this lane before building the next layer. Otherwise MLX
@@ -1112,11 +1101,11 @@ def sdpa_forward(
             mx.synchronize()
             del k16, v16
     else:
-        paged_kwargs: dict[str, Any] = dict(mm_kwargs)
-        paged_kwargs.update(_whole_batch_decode_routing_kwargs(ctx, q_3d.shape[0], ops))
-        capabilities = ctx.paged_native_capabilities
+        paged_kwargs: dict[str, Any] = _whole_batch_decode_routing_kwargs(
+            ctx, q_3d.shape[0], ops
+        )
         num_decode = ctx.num_decode_requests
-        if capabilities["nax_split_hint"] and q_3d.shape[0] > len(ctx.context_lens):
+        if q_3d.shape[0] > len(ctx.context_lens):
             # Prefill batch: pick the NAX pipeline from per-sequence lengths
             # the kernel dispatcher could only read back from the GPU.
             # Native alone decides whether to split off ordinary decode rows.
@@ -1141,16 +1130,13 @@ def sdpa_forward(
 
                 work = tile_work(0)
                 if (
-                    capabilities["nax_prefill_split_hint"]
-                    and 0 < num_decode < len(ctx.context_lens)
+                    0 < num_decode < len(ctx.context_lens)
                     and num_decode == ctx.num_decode_tokens
                     and ctx.verify_window_q == 1
                 ):
                     prefill_work = tile_work(num_decode)
             paged_kwargs.update(
-                nax_split_kwargs(
-                    capabilities, work, q_3d.shape[2], prefill_work=prefill_work
-                )
+                nax_split_kwargs(work, q_3d.shape[2], prefill_work=prefill_work)
             )
         range_plan = None
         if (
@@ -1164,7 +1150,7 @@ def sdpa_forward(
             and ctx.context_lens[-1] > _TILED_PREFILL_KEY_RANGE
             and (q_3d.shape[0] - num_decode) * ctx.context_lens[-1]
             >= _TILED_PREFILL_MIN_QK_PAIRS
-            and not mm_kwargs
+            and mm_prefix_ranges is None
             and not attn_softcap
             and sinks is None
         ):
@@ -1198,8 +1184,6 @@ def sdpa_forward(
             range_query, range_tables = q_3d, block_tables
             range_lengths, range_offsets = seq_lens, cu_seqlens_q
             if split_decode:
-                # Preserve the native one-token decode route. Only prefill
-                # spans the long keys and needs separate command buffers.
                 decode_output = ops.paged_attention_primitive(
                     q_3d[:num_decode],
                     kernel_k_cache,
@@ -1236,7 +1220,6 @@ def sdpa_forward(
                     end == key_limit,
                     state,
                 )
-                # End the range outside native eval_gpu, where MLX owns the buffer.
                 mx.eval(state)
                 mx.synchronize(mx.default_stream(mx.gpu))
             assert state is not None
@@ -1261,6 +1244,7 @@ def sdpa_forward(
                 layer_sliding_window,
                 window_seqlen_q=ctx.verify_window_q,
                 sinks=sinks,
+                mm_prefix_ranges=mm_prefix_ranges,
                 **paged_kwargs,
             )
 
@@ -1293,7 +1277,11 @@ def sdpa_forward(
     if out.dtype != attention_output_dtype:
         out = out.astype(attention_output_dtype)
     if gate is not None:
-        if attention_contract.sigmoid_output_gate == "per_head":
+        if attention_contract.sigmoid_output_gate == "rms_normed":
+            # Upstream's kernel takes the heads as (B, H, L, D).
+            heads = mx.unflatten(out, -1, (n_heads, actual_head_dim)).swapaxes(1, 2)
+            out = rms_norm_sigmoid_gate(heads, gate, eps=inner.eps)
+        elif attention_contract.sigmoid_output_gate == "per_head":
             # Packed leading axes are (1, T); only split/rejoin the head channels.
             out = mx.unflatten(out, -1, (n_heads, actual_head_dim))
             out = (out * mx.sigmoid(gate)[..., None]).flatten(-2)
