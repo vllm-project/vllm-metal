@@ -108,9 +108,7 @@ def qualify(args):
     if not reference_file.is_file():
         raise ValueError("--reference must be a local DeepSpec checkout")
     sys.path.insert(0, str(reference_root))
-    module = importlib.import_module(
-        "deepspec.modeling.dspark/qwen3/modeling".replace("/", ".")
-    )
+    module = importlib.import_module("deepspec.modeling.dspark.qwen3.modeling")
     if Path(module.__file__).resolve() != reference_file:
         raise ValueError("Imported DeepSpec does not match the requested reference")
     torch_config = Qwen3Config.from_dict(raw)
