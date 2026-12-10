@@ -24,7 +24,6 @@ from tests.test_inkling2_dspark import (
     bind_to_inkling2_groups,
     propose_after_prefixes,
 )
-from vllm_metal.compat import register_model_compat
 from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.dflash2 import (
     DFlash2DraftModel,
@@ -252,12 +251,12 @@ def test_dflash2_mlx_lm_qwen3_capture_normalizes_final_tap(tmp_path: Path):
 
 def test_anchor_first_checkpoints_reserve_k_lookahead_slots():
     """Anchor-first blocks write K slots; mask-only blocks write K + 1."""
-    register_model_compat()
     from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
     for anchor_flag, expected in ((True, 8), (False, 9)):
         fake_spec = SimpleNamespace(
             num_speculative_tokens=8,
+            prefill_context_kv_only=False,
             draft_model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(
                     dflash_config={"sample_from_anchor": anchor_flag}

@@ -64,7 +64,6 @@ def register_model_compat() -> None:
         "Inkling2DSparkModel",
         "vllm_metal.patches.inkling2_registry:Inkling2DSparkModel",
     )
-    _patch_vllm_dflash_anchor_sampling()
 
     # SCAFFOLDING: remove once the pinned Transformers registers nanbeige.
     # Without it, Nanbeige 4.2 checkpoints load only with --trust-remote-code.
@@ -102,48 +101,6 @@ def apply_compat_patches() -> None:
     _patch_mlx_lm_d3_weight_layout()
     _patch_mlx_lm_minicpm4_model_type()
     _patch_transformers_exaone4_config()
-
-
-# SCAFFOLDING: remove once the pinned vLLM includes vllm-project/vllm#68827.
-def _patch_vllm_dflash_anchor_sampling() -> None:
-    """Use K lookahead slots for anchor-first (sample_from_anchor) DFlash/DFlash2."""
-    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
-
-    if getattr(DFlashSpeculatorConfig, "_vllm_metal_anchor_patched", False):
-        return
-
-    orig_lookahead = DFlashSpeculatorConfig.num_lookahead_tokens.fget
-    assert orig_lookahead is not None
-
-    def _sample_from_anchor(self: Any) -> bool:
-        draft_model_config = self.spec_config.draft_model_config
-        if draft_model_config is None:
-            return False
-        hf_config = draft_model_config.hf_config
-        dflash_config = getattr(hf_config, "dflash_config", None) or {}
-        nested = dflash_config.get("sample_from_anchor")
-        top_level = getattr(hf_config, "sample_from_anchor", None)
-        if (
-            nested is not None
-            and top_level is not None
-            and bool(nested) != bool(top_level)
-        ):
-            raise ValueError(
-                f"Conflicting sample_from_anchor: dflash_config has {nested!r} "
-                f"while the top-level config has {top_level!r}."
-            )
-        return bool(nested if nested is not None else top_level)
-
-    def _num_lookahead_tokens(self: Any) -> int:
-        if _sample_from_anchor(self):
-            num_drafts = getattr(
-                self, "num_scheduled_spec_tokens", self.num_speculative_tokens
-            )
-            return int(num_drafts)
-        return int(orig_lookahead(self))
-
-    DFlashSpeculatorConfig.num_lookahead_tokens = property(_num_lookahead_tokens)  # type: ignore[assignment]
-    DFlashSpeculatorConfig._vllm_metal_anchor_patched = True  # type: ignore[attr-defined]
 
 
 def _patch_torch_mps_empty_host_cache() -> None:
