@@ -15,20 +15,19 @@ from mlx.utils import tree_flatten
 from mlx_vlm.models.inkling2.config import TextConfig
 from mlx_vlm.models.inkling2.language import LanguageModel
 from safetensors.numpy import save_file
+from vllm.models.inkling2.configs import Inkling2DSparkConfig, Inkling2LoopMMConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 from tests.stub_runner import _grouping_config
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
-from vllm_metal.compat import register_model_compat
-from vllm_metal.patches.inkling2_config import (
-    Inkling2LoopConfig,
-    get_inkling2_dspark_config,
-)
+from vllm_metal.patches.inkling2_registry import MetalInkling2DSparkSpeculatorConfig
 from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.inkling2_dspark import (
     Inkling2DSparkModel,
@@ -74,6 +73,7 @@ def _tiny_raw_config(*, hidden_size: int = 128, intermediate_size: int = 256) ->
                 "core_end": 3,
                 "num_passes": 3,
                 "gate_rank": 8,
+                "is_varloop": False,
             },
         },
         "mtp_config": {
@@ -148,13 +148,13 @@ def tiny_inkling2_pair():
 def bind_to_inkling2_groups(proposer: BlockDraftProposer, raw: dict, dtype) -> int:
     """Bind the draft layers beside a tiny Inkling 2 target's scheduler groups."""
     plan = Inkling2Plan.from_config(TextConfig.from_dict(raw["text_config"]))
-    specs = plan.cache_specs(8, dtype)
-    specs.update(proposer.kv_specs(8))
+    configs = plan.cache_layer_configs(8, dtype)
+    full = FullAttentionManager.config()
+    for name, spec in proposer.kv_specs(8).items():
+        configs[name] = KVCacheLayerConfig(full, spec, is_draft=True)
     grouping = _grouping_config(8, 256)
     kv_cfg = get_kv_cache_config_from_groups(
-        grouping,
-        get_kv_cache_groups(grouping, specs),
-        256 * max(s.page_size_bytes for s in specs.values()) * len(specs),
+        grouping, get_kv_cache_groups(grouping, configs), num_blocks=256
     )
     kv_cfg.kv_cache_layout = "LBNHC"
     draft_groups = tuple(
@@ -315,14 +315,73 @@ def test_load_bundled_mtp_safetensors_and_profile(tmp_path: Path, tiny_inkling2_
 
 def test_vllm_dspark_config_reserves_full_block_lookahead():
     """The draft writes every trained block slot, so vLLM must reserve them."""
-    register_model_compat()
-    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
-
-    draft_hf = get_inkling2_dspark_config(Inkling2LoopConfig(**_tiny_raw_config()))
-    assert draft_hf.block_size == 5
+    draft_hf = Inkling2DSparkConfig.from_target(
+        Inkling2LoopMMConfig(**_tiny_raw_config())
+    )
+    assert draft_hf.dspark_block_size == 5
     fake_spec = SimpleNamespace(
         num_speculative_tokens=2,
+        prefill_context_kv_only=False,
         draft_model_config=SimpleNamespace(hf_config=draft_hf),
         enable_adaptive_verification=False,
     )
-    assert DSparkSpeculatorConfig(fake_spec).num_lookahead_tokens == 6
+    config = MetalInkling2DSparkSpeculatorConfig(fake_spec)
+    assert config.num_lookahead_tokens == 6
+
+
+@pytest.mark.parametrize(
+    "spec_quantization,draft_quantization,rejected",
+    [
+        (None, None, False),
+        ("inkling2", "inkling2", False),
+        ("fp8", "inkling2", True),
+        (None, "fp8", True),
+    ],
+)
+def test_bundled_draft_accepts_only_the_target_checkpoint_quantization(
+    monkeypatch, spec_quantization, draft_quantization, rejected
+):
+    """vLLM copies the target's method onto a bundled draft; nothing else passes."""
+    spec = SimpleNamespace(
+        method="dspark",
+        draft_model_config=SimpleNamespace(
+            model="inkling",
+            hf_config=SimpleNamespace(),
+            quantization=draft_quantization,
+        ),
+        enable_adaptive_verification=False,
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+        dspark_draft_topk=None,
+        quantization=spec_quantization,
+        kv_cache_dtype=None,
+    )
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(speculative_config=spec, additional_config={}),
+        model_config=SimpleNamespace(model="inkling", quantization="inkling2"),
+        inkling2_plan=object(),
+        kv_cache_dtype=mx.bfloat16,
+    )
+
+    class LoadingReachedError(Exception):
+        pass
+
+    def checkpoint_path(*args, **kwargs):
+        raise LoadingReachedError
+
+    monkeypatch.setattr(BlockDraftProposer, "_checkpoint_path", checkpoint_path)
+    with pytest.raises(NotImplementedError if rejected else LoadingReachedError):
+        BlockDraftProposer.build(runner)
+
+
+def test_target_check_compares_unpadded_vocabulary():
+    """The runner rewrites the target's vocab_size to the unpadded size."""
+    raw = _tiny_raw_config()
+    text = raw["text_config"]
+    runtime_args = {**text, "vocab_size": text["unpadded_vocab_size"]}
+    parse_inkling2_dspark_config(raw, target_config=runtime_args)
+    with pytest.raises(ValueError, match="unpadded_vocab_size"):
+        parse_inkling2_dspark_config(
+            raw,
+            target_config={**runtime_args, "vocab_size": 79, "unpadded_vocab_size": 79},
+        )
