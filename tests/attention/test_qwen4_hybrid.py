@@ -193,9 +193,11 @@ class TestQwen4Plan:
 
     def test_omitted_ple_key_rejects_with_the_key_name(self) -> None:
         args = {k: v for k, v in QWEN4_TINY_ARGS.items() if k != "ngram_size"}
+        expected = "Qwen4 hybrid model args are missing required 'ngram_size'."
 
-        with pytest.raises(ValueError, match="missing required 'ngram_size'"):
+        with pytest.raises(ValueError) as excinfo:
             build_hybrid_runtime_plan(args, 8, (torch.bfloat16, torch.float32))
+        assert str(excinfo.value) == expected
 
 
 class TestPLEPagedWrapper:

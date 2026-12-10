@@ -44,7 +44,7 @@ class Qwen4PLEConfig:
             )
         except KeyError as exc:
             raise ValueError(
-                f"Qwen4 model args are missing required {exc.args[0]!r}."
+                f"Qwen4 hybrid model args are missing required {exc.args[0]!r}."
             ) from exc
 
     def __post_init__(self) -> None:
@@ -61,7 +61,7 @@ class Qwen4PLEConfig:
         ]
         if invalid_fields:
             raise ValueError(
-                "Qwen4 PLE model args must be positive integers; invalid "
+                "Qwen4 hybrid model args must be positive integers; invalid "
                 f"{', '.join(invalid_fields)}."
             )
 
