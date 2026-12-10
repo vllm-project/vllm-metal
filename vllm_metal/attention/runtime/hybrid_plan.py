@@ -177,28 +177,15 @@ class StateKindPlan:
 
 @dataclass(frozen=True, slots=True)
 class HybridRuntimePlan:
-    """Everything the hybrid runtime and cache sizing need for one model."""
+    """Everything the hybrid runtime and cache sizing need for one model.
+
+    ``layers`` gives each layer's mixer role; each state kind lists the layers
+    hosting its module, so one layer can host several kinds.
+    """
 
     layers: HybridLayerPlan
     family: StateFamilySpec
     state_kinds: tuple[StateKindPlan, ...]
-
-    def __post_init__(self) -> None:
-        modules = [
-            (layer_idx, kind_plan.spec.layer_name)
-            for kind_plan in self.state_kinds
-            for layer_idx in kind_plan.layer_indices
-        ]
-        if len(set(modules)) != len(modules):
-            raise ValueError(
-                f"{self.family.label} state kinds claim the same module twice"
-            )
-        hosting_layers = sorted({layer_idx for layer_idx, _ in modules})
-        if hosting_layers != list(self.layers.state_indices):
-            raise ValueError(
-                f"{self.family.label} state kinds cover layers {hosting_layers}, "
-                f"but the state layers are {list(self.layers.state_indices)}"
-            )
 
     def state_kind(self, spec: StateKindSpec) -> StateKindPlan | None:
         """Return the plan for state kind ``spec``, or None when the model has none."""
