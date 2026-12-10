@@ -69,9 +69,11 @@ def register_model_compat() -> None:
     if "nanbeige" not in CONFIG_MAPPING:
         AutoConfig.register("nanbeige", NanbeigeConfig)
 
+    # SCAFFOLDING: remove once the pinned Transformers registers qwen4_moe.
+    _register_qwen4_moe_config()
+
     # SCAFFOLDING: remove when the vLLM pin includes vllm#71659, which maps
     # qwen4_moe checkpoints onto vLLM's own Qwen4Exp model and config hook.
-    _register_qwen4_moe_config()
     if "Qwen4MoeForConditionalGeneration" not in ModelRegistry.get_supported_archs():
         ModelRegistry.register_model(
             "Qwen4MoeForConditionalGeneration",
