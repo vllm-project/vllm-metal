@@ -98,6 +98,39 @@ class TestAlignStateManager:
         assert not cache.has_pending_recurrent_state(0)
         np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 9)
 
+    def test_prefix_mode_defers_materialization_until_block_is_full(self) -> None:
+        cache = _make_cache()
+        manager = AlignStateManager(cache, BLOCK, prefix_caching=True)
+
+        self._populate(manager, ["a"], [[[3]]], [(1, 1)])
+        cache.set_pending_recurrent_state(
+            0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
+        )
+        manager.materialize_pending_state()
+        assert cache.has_pending_recurrent_state(0)
+
+        # Reaching the end of the block creates a cacheable checkpoint.
+        self._populate(manager, ["a"], [[[3]]], [(3, 1)])
+        cache.set_pending_recurrent_state(
+            0, [3], mx.full((1, 1, 4, 32), 10, dtype=mx.float32)
+        )
+        manager.materialize_pending_state()
+        assert not cache.has_pending_recurrent_state(0)
+        np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 10)
+
+    def test_long_prefill_materializes_crossed_state_blocks(self) -> None:
+        cache = _make_cache()
+        manager = AlignStateManager(cache, BLOCK, prefix_caching=True)
+
+        self._populate(manager, ["a"], [[[3, 6]]], [(0, BLOCK + 1)])
+        cache.set_pending_recurrent_state(
+            0, [6], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
+        )
+        manager.materialize_pending_state()
+
+        assert not cache.has_pending_recurrent_state(0)
+        np.testing.assert_array_equal(np.array(cache.recurrent_states[0][6]), 9)
+
     def test_state_motion_flushes_only_intersecting_pending_updates(self) -> None:
         cache = _make_cache()
         for layer, slot, value in [(0, 3, 7), (1, 6, 9)]:
@@ -135,6 +168,13 @@ class TestAlignStateManager:
             np.testing.assert_array_equal(rec_src, 5.0)
             np.testing.assert_array_equal(conv_dst, 5.0)  # state moved forward
             np.testing.assert_array_equal(rec_dst, 5.0)
+
+        cache.set_pending_recurrent_state(
+            0, [6], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
+        )
+        manager.materialize_pending_state()
+        assert not cache.has_pending_recurrent_state(0)
+        np.testing.assert_array_equal(np.array(cache.recurrent_states[0][6]), 9)
 
         # Slabs belong to scheduler blocks, not requests: releasing the
         # request must leave the checkpoint readable for later restores.
