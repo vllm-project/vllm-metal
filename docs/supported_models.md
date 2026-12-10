@@ -46,7 +46,7 @@ and `/v1/systemone` usage.
 | d3 (Decision 3.0) | 🔵 | | `pooling` / `classify` + `/v1/systemone` (text-only) | `vllm-sr/d3-nano` |
 | BGE-M3 | 🔵 | | `pooling` / `embed`, `token_classify` (encoder) | `BAAI/bge-m3` |
 | Multilingual E5 Base | 🔵 | | `pooling` / `embed` (encoder) | `intfloat/multilingual-e5-base` |
-| EmbeddingGemma 2 | 🔵 | | `pooling` / `embed` (text encoder, `--language-model-only`) | `google/embeddinggemma-2` |
+| EmbeddingGemma 2 | 🔵 | | `pooling` / `embed` (text, image, audio, video) | `google/embeddinggemma-2` |
 
 ## Multimodal Language Models
 
@@ -131,16 +131,16 @@ vllm-metal's GGUF engine integration sets `quantization=gguf` from the file
 (vLLM 0.24 moved its in-tree GGUF support to the CUDA/ROCm-only
 [vllm-gguf-plugin](https://github.com/vllm-project/vllm-gguf-plugin)). Dense
 `qwen2`/`qwen3`/`llama`/`mistral`, Qwen3 MoE (`qwen3moe`), and text-only
-Qwen3.5 (`qwen35`), Qwen3.5 MoE (`qwen35moe`), Gemma 3 (`gemma3`) and dense
-Gemma 4 (`gemma4`) checkpoints load from a local `.gguf` (including llama.cpp's
-Q4_K_M and Q5_K_M exports) or a remote `repo_id:quant` reference and stay
-quantized in memory. See
+Qwen3.5 (`qwen35`), Qwen3.5 MoE (`qwen35moe`), Gemma 3 (`gemma3`), dense
+Gemma 4 (`gemma4`) and Inkling 2 Mini (`inkling2_loop`) checkpoints load from a
+local `.gguf` (including llama.cpp's Q4_K_M and Q5_K_M exports) or a remote
+`repo_id:quant` reference and stay quantized in memory. See
 [GGUF](gguf.md) for the supported qtypes, exclusions, and serve examples.
 Verified end-to-end on Qwen3-0.6B, Llama-3.2-1B-Instruct, and
 Mistral-7B-Instruct-v0.3 in Q8_0 and Q4_K_M, on Qwen3.5-0.8B Q8_0, 4B
-Q5_K_M, and 9B Q4_K_M, on Gemma 3 4B Q4_K_M, on Qwen3.6-35B-A3B Q4_K_M, and on
-Gemma 4 E2B Q4_0 and BF16 and 12B Q4_0
-([#415](https://github.com/vllm-project/vllm-metal/issues/415),
+Q5_K_M, and 9B Q4_K_M, on Gemma 3 4B Q4_K_M, on Qwen3.6-35B-A3B Q4_K_M, on
+Gemma 4 E2B Q4_0 and BF16 and 12B Q4_0, and on Inkling 2 Mini Q8_0, Q4_K_M and
+Q2_K ([#415](https://github.com/vllm-project/vllm-metal/issues/415),
 [#761](https://github.com/vllm-project/vllm-metal/issues/761)).
 
 Mistral Small 3.1 (`mlx-community/Mistral-Small-3.1-24B-Instruct-2503-4bit`) is
@@ -158,6 +158,9 @@ text backbone: auto mode loads the mlx-lm text model and the frontend rejects
 image input. DFlash and DSpark speculative decoding need a Qwen3 target, so
 Glimmer's DFlash assistant is not supported; n-gram and draft-model speculation
 and TurboQuant are not validated.
+
+Muse Spark has no multimodal adapter, so vllm-metal serves it through mlx-vlm
+and refuses image, video and audio input.
 
 | Model | MLX | PyTorch MPS | Attention Kernel | Automatic Prefix Cache | Example checkpoint |
 | --- | --- | --- | --- | --- | --- |
@@ -199,6 +202,7 @@ and TurboQuant are not validated.
 | OLMoE | ✅ | | MHA + full-projection QK norm (paged) | ✅ | `mlx-community/OLMoE-1B-7B-0125-Instruct-4bit` |
 | OLMo 3 | 🔵 | | MHA + per-layer sliding window (paged) | ✅ | `mlx-community/Olmo-3-7B-Instruct-4bit` |
 | Muse Glimmer | 🔵 | | GQA + per-layer sliding window, gated attention with QK norm (paged) | ✅ | `mlx-community/Muse-Glimmer-30B-4bit` |
+| Muse Spark | 🟡 | | GQA + per-layer sliding window, fused QKV and gate projection, gated attention with QK norm (paged) | Not verified | — |
 | Nanbeige 4.2 | 🔵 | | GQA, weight-tied looped decoder (paged) | ✅ | `mlx-community/Nanbeige4.2-3B-OptiQ-4bit` |
 | ERNIE 4.5 (dense) | ✅ | | GQA (paged) | ✅ | `baidu/ERNIE-4.5-0.3B-PT` |
 

@@ -8,11 +8,13 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheTensor,
+    ManagerConfig,
 )
 
 from tests.test_dflash import _config, _torch_forward
@@ -33,7 +35,7 @@ def make_cache(dtype=mx.float16, *, block_size=16):
     model.set_dtype(dtype)
     embed = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
     embed.set_dtype(dtype)
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=cfg.num_key_value_heads,
         head_size=cfg.head_dim,
@@ -46,7 +48,13 @@ def make_cache(dtype=mx.float16, *, block_size=16):
         KVCacheConfig(
             num_blocks=12,
             kv_cache_groups=[
-                KVCacheGroupSpec(layer_names=list(names), kv_cache_spec=spec)
+                KVCacheGroup(
+                    kv_cache_specs=dict.fromkeys(list(names), spec),
+                    manager_config=ManagerConfig(
+                        FullAttentionManager, FullAttentionManager.Params()
+                    ),
+                    block_size=spec.block_size,
+                )
             ],
             kv_cache_tensors=[
                 KVCacheTensor(

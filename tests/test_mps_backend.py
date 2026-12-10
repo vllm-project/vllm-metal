@@ -449,7 +449,7 @@ def test_residual_rms_norm_retains_native_fallback(case):
         )
 
 
-def test_shortconv_checkpoint_survives_resume():
+def test_shortconv_checkpoint_survives_resume(hybrid_state):
     from vllm_metal.pytorch_backend.input_ops import preprocess_state
     from vllm_metal.pytorch_backend.runner import MPSKVBlockZeroer
 
@@ -457,17 +457,14 @@ def test_shortconv_checkpoint_survives_resume():
     cache = torch.arange(12, dtype=torch.float16, device=device).reshape(3, 2, 2)
     checkpoint = cache[2].clone()
     zeroer = MPSKVBlockZeroer([cache.flatten()], num_blocks=3)
-    spec = SimpleNamespace(block_size=4)
     config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["conv"])])
     context = SimpleNamespace(
         static_forward_context={"conv": SimpleNamespace(kv_cache=[cache])}
     )
-    state = SimpleNamespace(
-        _align_mode=True,
-        _mamba_state_idx_gpu=torch.tensor([-1, 0], device=device, dtype=torch.int32),
-        _get_mamba_group_info=lambda _: ([0], spec),
-        vllm_config=SimpleNamespace(compilation_config=context),
-    )
+    state = hybrid_state
+    state._mamba_state_idx_gpu.copy_(torch.tensor([-1, 0], device=device))
+    state._mamba_ctx = SimpleNamespace(mamba_group_ids=[0], block_size=4)
+    state.vllm_config.compilation_config = context
     batch = SimpleNamespace(
         num_reqs=1,
         idx_mapping=torch.tensor([1], device=device, dtype=torch.int32),
@@ -808,7 +805,7 @@ def test_mrope_positions_preserve_ragged_prefill_and_decode():
         torch.tensor([3, 1], device="mps"),
         torch.tensor([0, 2, 5], device="mps"),
         torch.tensor([0, 4, 0, 3], device="mps"),
-        torch.tensor([0, 4, 0, 1], device="mps"),
+        torch.tensor([1, 2, 4, 5, 6, 999], device="mps"),
     )
     assert state.positions.cpu().tolist() == [
         [73, 74, 11, 12, 13, 0, -1],
@@ -1227,3 +1224,84 @@ def test_omni_platform_diffusion_defaults():
         MPSOmniPlatform.get_diffusion_attn_backend_cls(None, 64)
         == DiffusionAttentionBackendEnum.TORCH_SDPA.get_path()
     )
+
+
+@pytest.fixture
+def hybrid_state():
+    """Use the upstream constructor so deleted state fields cannot be faked."""
+    from vllm.config import CacheConfig
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    install()
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            get_inputs_embeds_size=lambda: 4,
+            dtype=torch.float16,
+            enable_prompt_embeds=False,
+            uses_mrope=False,
+            supports_multimodal_inputs=False,
+            max_model_len=16,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
+        cache_config=CacheConfig(enable_prefix_caching=True, mamba_block_size=4),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        num_speculative_tokens=0,
+        use_replayssm_trackers=False,
+    )
+    return MambaHybridModelState(config, torch.nn.Module(), None, torch.device("mps"))
+
+
+def test_hybrid_prefix_cache_uses_mps_aligned_indices(hybrid_state):
+    from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+
+    spec = MambaSpec(block_size=4, shapes=((2, 2),), dtypes=(torch.float16,))
+    hybrid_state.model.get_mamba_state_copy_funcs = lambda types: {
+        spec.mamba_type: (get_temporal_copy_spec,)
+    }
+    context = hybrid_state.vllm_config.compilation_config.static_forward_context
+    context["conv"] = SimpleNamespace(kv_cache=[torch.zeros((6, 2, 2), device="mps")])
+    config = KVCacheConfig(
+        num_blocks=6,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {"conv": MambaManager.layer_config(spec, enable_prefix_caching=True)}
+            )
+        ],
+    )
+    tables = BlockTables([4], 2, 8, [4], torch.device("mps"))
+    tables.append_block_ids(0, ([1, 2, 3, 4],), True)
+    tables.append_block_ids(1, ([4, 3, 2, 1],), True)
+    tables.apply_staged_writes()
+    tables.gather_block_tables(torch.tensor([1, 0], device="mps"), 2)
+    hybrid_state.initialize_kv_cache(config, tables)
+    indices = hybrid_state._mamba_ctx.compute_aligned_state_indices(
+        torch.tensor([5, 4], device="mps"), 2
+    )
+    assert indices.tolist() == [[[3], [1]]]
+    tables.gather_block_tables(torch.tensor([0], device="mps"), 1)
+    assert hybrid_state._mamba_ctx.compute_aligned_state_indices(
+        torch.tensor([9], device="mps"), 1
+    ).tolist() == [[[3]]]
+    assert hybrid_state._mamba_ctx.compute_aligned_state_indices(
+        torch.empty(0, device="mps"), 0
+    ).shape == (1, 0, 1)
+
+
+@pytest.mark.parametrize("mapping", [[0, 1], [1, 0]])
+def test_mrope_decode_positions_follow_token_order(mapping):
+    from vllm.v1.worker.gpu.mm.rope import RopeState
+
+    install()
+    state = RopeState(3, 2, 4, 32, torch.device("mps"))
+    state.prefill_delta.gpu.copy_(torch.tensor([3, 7], device="mps"))
+    state.prepare_positions(
+        torch.tensor(mapping, device="mps"),
+        torch.tensor([0, 1, 2], device="mps"),
+        torch.tensor([4, 4], device="mps"),
+        torch.tensor([20, 10], device="mps"),
+    )
+    expected = [20 + [3, 7][mapping[0]], 10 + [3, 7][mapping[1]]]
+    assert state.get_positions(2).tolist() == [expected] * 3

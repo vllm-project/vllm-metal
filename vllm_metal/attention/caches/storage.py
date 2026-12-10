@@ -14,7 +14,6 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
@@ -147,13 +146,9 @@ class KVCacheStorage:
     def __init__(self, config: KVCacheConfig):
         self.config = config
         self.specs = {
-            name: (
-                group.kv_cache_spec.kv_cache_specs[name]
-                if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-                else group.kv_cache_spec
-            )
+            name: spec
             for group in config.kv_cache_groups
-            for name in group.layer_names
+            for name, spec in group.kv_cache_specs.items()
         }
         self._bind()
 

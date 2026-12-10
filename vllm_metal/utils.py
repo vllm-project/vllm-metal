@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Metal utility functions for vLLM Metal plugin."""
 
+import json
 import logging
 import mmap
 import os
@@ -152,6 +153,13 @@ def get_model_download_path(
 
     # Fallback: Let mlx_lm or mlx_vlm handle the download natively from HuggingFace
     return model_repo_name
+
+
+def indexed_shard_names(index_path: Path) -> list[Path]:
+    """Read the unique shard names from a checkpoint weight map."""
+    with index_path.open() as handle:
+        weight_map = json.load(handle)["weight_map"]
+    return sorted({Path(name) for name in weight_map.values()})
 
 
 def resolve_mlx_lm_model_path(

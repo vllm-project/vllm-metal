@@ -22,10 +22,11 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheSpec,
+    KVCacheLayerConfig,
 )
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 
@@ -76,6 +77,12 @@ class STTModelRunner:
         self.model = model
         self._stt_runtime_adapter = model.create_runtime_adapter(model_name)
 
+    def probe_forward(self) -> None:
+        if self.model is None:
+            raise RuntimeError("Model is not loaded")
+        assert self._stt_runtime_adapter is not None
+        self._stt_runtime_adapter.warm_up()
+
     def warm_up(self) -> None:
         """Run a dummy encode so the model JIT-compiles before serving."""
         if self.model is None:
@@ -102,18 +109,20 @@ class STTModelRunner:
         """STT allocates no KV cache, so report nominal scheduler memory."""
         return "stt_nominal"
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        """Return a minimal placeholder spec.
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """Return a minimal placeholder layer.
 
         STT allocates no real KV cache; this only satisfies vLLM scheduler
-        initialization, which expects at least one attention layer spec.
+        initialization, which expects at least one attention layer.
         """
         return {
-            "layers.0.self_attn": FullAttentionSpec(
-                block_size=self.cache_config.block_size,
-                num_kv_heads=1,
-                head_size=STT_SCHED_NOMINAL_HEAD_SIZE,
-                dtype=torch.float16,
+            "layers.0.self_attn": FullAttentionManager.layer_config(
+                AttentionSpec(
+                    block_size=self.cache_config.block_size,
+                    num_kv_heads=1,
+                    head_size=STT_SCHED_NOMINAL_HEAD_SIZE,
+                    dtype=torch.float16,
+                )
             ),
         }
 

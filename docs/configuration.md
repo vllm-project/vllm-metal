@@ -8,7 +8,7 @@ vllm-metal validates these variables when the engine configuration is created an
 |----------|---------|-------------|
 | `VLLM_MLX_DEVICE` | `gpu` | MLX device (`gpu` or `cpu`) |
 | `VLLM_METAL_DISABLE_NAX` | `0` | Emergency override for automatic M5 NAX prefill attention. Set to `1` to force the non-NAX fallback. |
-| `VLLM_METAL_NAX_GQA_PREFILL` | `1` | Automatically select three- or six-head grouped NAX prefill on the MLX backend for single-sequence causal attention without sliding windows, softcap or sinks, using BF16, head dimension 256, GQA ratio 6 and 16-token kernel pages. The work-based selector compares query and KV lengths, query/KV heads, detected GPU cores and the actual upstream pipeline. Unsupported features, mixed batches/suffix offsets, unknown capacity or insufficient pipeline limits retain upstream. Extra six-head admission uses complete groups per GPU core and full-tile work coverage for power-of-two KV-head layouts; its guarded-query allowance is calibrated only at 10 cores. Other layouts retain the existing work score; total KV length has no fixed 32K admission cap. Complete tiles omit bounds checks while partial Q/KV tiles remain guarded. Set `0` to retain upstream NAX. Read once at worker startup; restart after changing it. `VLLM_METAL_DISABLE_NAX=1` disables all NAX. |
+| `VLLM_METAL_NAX_GQA_PREFILL` | `1` | Automatically select grouped NAX prefill (`BQ=16`, 2/3/4 query heads per threadgroup) on the MLX backend for single-sequence causal attention without sliding windows, softcap, or sinks when `head_size` is 128 or 256, `dtype` is FP16 or BF16, and the GQA ratio is divisible by 2, 3, or 4. Set to `0` before worker startup to retain ordinary `BQ=64` NAX. `VLLM_METAL_DISABLE_NAX=1` disables all NAX. |
 | `VLLM_METAL_DISABLE_GQA_DECODE` | `0` | The MLX backend automatically uses grouped-query attention (GQA) for eligible one-token decode rows, including the decode prefix of a mixed batch. Eligibility depends on the head layout and the amount of cached context. Set to `1` before starting the server to use the per-token or split-KV kernels for those rows. |
 | `VLLM_METAL_TQ_PREFILL` | `auto` | Materialize eligible TurboQuant prefills when NAX is available. `1` explicitly enables the tiled fallback on other GPUs; `0` keeps compressed attention. Set before worker startup. |
 | `VLLM_METAL_TQ_PREFILL_MAX_MIB` | `auto` | TurboQuant prefill workspace, reserved inside `gpu_memory_utilization` before KV sizing. `auto` caps the device allowance by model and scheduler limits for non-speculative serving, and can fall below 256 MiB. A number sets an explicit MiB limit; `0` disables materialization. See [automatic sizing and memory bounds](turboquant.md#prefill-acceleration). |
@@ -71,12 +71,29 @@ Exporting either `PYTORCH_MPS_LOW_WATERMARK_RATIO` or
 
 The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler config so an image block stays inside one prefill step wherever the scheduler allows (the image-block rows need their whole block in the batch). A block that still ends up split falls back to causal attention for that request, with a `falling back to causal attention` warning; see [Supported Models](supported_models.md).
 
+## Scheduling and sampling
+
+The MLX backend supports `--async-scheduling-depth 2` (the default); larger
+depths are rejected. `--masked-token-ids` is not supported on MLX.
+
+## Full-vocabulary output logprobs
+
+For MLX text generation, set `--max-logprobs -1` to allow full-vocabulary
+output logprobs (`logprobs=-1`). Diffusion models reject this request.
+
 ## Speculative Decoding
 
 Pass `--speculative-config` with a JSON object to enable speculative decoding.
 Use `--no-async-scheduling` (required for all spec-decode methods on Metal).
 See [Speculative Decoding](speculative_decoding.md) for supported methods,
 model pairing, and memory considerations.
+
+## LoRA embedding modules
+
+MLX follows vLLM's opt-in behavior for `embed_tokens` and `lm_head` adapters.
+Pass `--enable-lora-embedding-modules`, or explicitly include these modules in
+`--lora-target-modules`, to apply their LoRA weights. Other supported linear
+modules retain their existing defaults.
 
 ## Sleep Mode
 

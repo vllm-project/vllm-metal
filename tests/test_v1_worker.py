@@ -18,16 +18,17 @@ import vllm.v1.worker.worker_base as worker_base  # noqa: E402
 from vllm.config import AttentionConfig, CacheConfig, VllmConfig  # noqa: E402
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout  # noqa: E402
 from vllm.v1.core.kv_cache_planning import (  # noqa: E402
-    get_kv_cache_config_from_groups,
+    get_kv_cache_configs,
     get_kv_cache_groups,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager  # noqa: E402
 from vllm.v1.executor.abstract import UniProcExecutor  # noqa: E402
 from vllm.v1.kv_cache_interface import (  # noqa: E402
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheLayout,
     KVCacheTensor,
-    SlidingWindowSpec,
 )
 
 from tests.stub_runner import make_cache_config, make_stub_runner  # noqa: E402
@@ -62,15 +63,14 @@ class TestKVCacheLayoutRpcs:
     """The engine core resolves one KV layout from every worker's list."""
 
     _MIXED_ATTENTION_SPECS = (
-        FullAttentionSpec(
+        AttentionSpec(
             block_size=32, num_kv_heads=4, head_size=512, dtype=torch.bfloat16
         ),
-        SlidingWindowSpec(
+        AttentionSpec(
             block_size=16,
             num_kv_heads=16,
             head_size=256,
             dtype=torch.bfloat16,
-            sliding_window=1024,
         ),
     )
 
@@ -86,7 +86,10 @@ class TestKVCacheLayoutRpcs:
         layout = resolve_kv_cache_layout(
             vllm_config,
             [worker.get_supported_kv_cache_layouts()],
-            self._MIXED_ATTENTION_SPECS,
+            [
+                FullAttentionManager.layer_config(spec)
+                for spec in self._MIXED_ATTENTION_SPECS
+            ],
         )
 
         assert layout is KVCacheLayout.LBNHC
@@ -106,7 +109,10 @@ class TestKVCacheLayoutRpcs:
             resolve_kv_cache_layout(
                 VllmConfig(),
                 [worker.get_supported_kv_cache_layouts()],
-                self._MIXED_ATTENTION_SPECS,
+                [
+                    FullAttentionManager.layer_config(spec)
+                    for spec in self._MIXED_ATTENTION_SPECS
+                ],
             )
 
     def test_initialize_from_config_records_resolved_layout(self) -> None:
@@ -143,6 +149,30 @@ def _make_worker(model_runner: object) -> MetalWorker:
 
 class TestWorkerRunnerBoundaryDelegation:
     """Worker should honor model runner memory-reporting modes."""
+
+    @pytest.mark.parametrize("failure", [None, "forward", "synchronize"])
+    def test_forward_probe_waits_and_returns_errors(self, monkeypatch, failure):
+        events = []
+
+        def forward():
+            events.append("forward")
+            if failure == "forward":
+                raise RuntimeError("probe forward failed")
+
+        def synchronize():
+            events.append("synchronize")
+            if failure == "synchronize":
+                raise RuntimeError("probe synchronize failed")
+
+        worker = _make_worker(SimpleNamespace(probe_forward=forward))
+        monkeypatch.setattr(worker, "synchronize_device", synchronize)
+        result = worker.probe_forward()
+        assert events == (
+            ["forward"] if failure == "forward" else ["forward", "synchronize"]
+        )
+        assert (
+            result is None if failure is None else f"probe {failure} failed" in result
+        )
 
     def test_model_inspection_renders_mlx_module_tree(self) -> None:
         model = nn.Sequential(nn.Linear(4, 8), nn.RMSNorm(8))
@@ -729,11 +759,12 @@ class TestPagedAttentionPlanDiagnostics:
         config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
         config.model_config.is_deepseek_v4 = False
         config.model_config.max_model_len = 64
+        config.model_config.original_max_model_len = 64
+        config.max_in_flight_tokens = 0
+        config.parallel_config = VllmConfig().parallel_config
         config.kv_transfer_config = None
         # Draft-model KV binds into the target's shared storage.
-        config.speculative_config = SimpleNamespace(
-            method="draft_model", uses_draft_model=lambda: True
-        )
+        config.speculative_config = SimpleNamespace(method="draft_model")
         runner._draft_dims = DraftDims(1, 1, 64)
         drafter = DraftModelProposer(
             model=SimpleNamespace(),
@@ -770,8 +801,13 @@ class TestPagedAttentionPlanDiagnostics:
         )
 
         available_memory = worker.determine_available_memory()
-        groups = get_kv_cache_groups(config, worker.get_kv_cache_spec())
-        kv_config = get_kv_cache_config_from_groups(config, groups, available_memory)
+        groups = get_kv_cache_groups(config, worker.get_kv_cache_layer_configs())
+        kv_config = get_kv_cache_configs(
+            config,
+            [worker.get_kv_cache_layer_configs()],
+            [available_memory],
+            groups,
+        )[0]
         kv_config.kv_cache_layout = config.cache_config.kv_cache_layout
         worker.initialize_from_config(kv_config)
 
@@ -931,7 +967,18 @@ class TestKVConnectorLifecycle:
                 vllm_config, KVConnectorRole.WORKER, kv_cache_config
             ),
         )
-        group = SimpleNamespace(kv_cache_spec=None, layer_names=["layer0"])
+        group = KVCacheGroup.from_layers(
+            {
+                "layer0": FullAttentionManager.layer_config(
+                    AttentionSpec(
+                        block_size=16,
+                        num_kv_heads=1,
+                        head_size=64,
+                        dtype=torch.float16,
+                    )
+                )
+            }
+        )
         kv_cache_config = SimpleNamespace(
             kv_cache_layout=None, kv_cache_groups=[group, group]
         )

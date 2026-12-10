@@ -263,7 +263,7 @@ def test_mps_cross_attention_through_upstream_builder():
         create_cross_attention_backend,
     )
     from vllm.v1.attention.backend import AttentionType, CommonAttentionMetadata
-    from vllm.v1.kv_cache_interface import CrossAttentionSpec, get_kv_quant_mode
+    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
 
     from vllm_metal.pytorch_backend.attention import MPSAttentionBackend
 
@@ -275,7 +275,7 @@ def test_mps_cross_attention_through_upstream_builder():
     table = [[1, 2], [3, 4]]
 
     backend = create_cross_attention_backend(MPSAttentionBackend)
-    kv_cache_spec = CrossAttentionSpec(
+    kv_cache_spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=num_heads,
         head_size=head_size,

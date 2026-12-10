@@ -35,7 +35,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -429,7 +429,7 @@ class MetalModelRunner:
         # The paged cache binds after planning.
         self._draft_dims: DraftDims | None = None
         spec = vllm_config.speculative_config
-        if spec is not None and spec.uses_draft_model():
+        if spec is not None and spec.method == "draft_model":
             self._draft_dims = resolve_draft_dims(spec, vllm_config.parallel_config)
         self.encoder_cache: EncoderCache | None = None
 
@@ -757,7 +757,7 @@ class MetalModelRunner:
             proposer = DFlashProposer if spec.method == "dflash" else DSparkProposer
             self._drafter = proposer.build(self)
             self._aux_capture = self._drafter.target_capture(self._forward_model)
-        elif spec is not None and spec.uses_draft_model():
+        elif spec is not None and spec.method == "draft_model":
             self._drafter = DraftModelProposer.build(
                 hub=HubCache.from_config(self.vllm_config, draft=True),
                 speculative_config=spec,
@@ -1005,13 +1005,9 @@ class MetalModelRunner:
     def moe_expert_reserved_bytes(self) -> int:
         return 0 if self._expert_store is None else self._expert_store.reserved_bytes
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        """Get KV cache specification.
-
-        Returns:
-            Dictionary mapping attention layer names to KV cache specs
-        """
-        return self._cache_policy.get_kv_cache_spec()
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """Return each cache layer's layout and allocation policy."""
+        return self._cache_policy.get_kv_cache_layer_configs()
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """Initialize runtime caches from the engine's KV cache config."""
@@ -1107,9 +1103,12 @@ class MetalModelRunner:
     def _attach_kv_connector_output(
         self, output: ModelRunnerOutput
     ) -> ModelRunnerOutput:
+        take_results = self._kv_connector().transfer_results_taker()
         kv_connector_output = self.finish_kv_connector_step()
         if kv_connector_output is not None:
             output.kv_connector_output = kv_connector_output
+        if take_results is not None:
+            take_results(output)
         return output
 
     def release_kv_cache_memory(self) -> None:
@@ -1146,6 +1145,12 @@ class MetalModelRunner:
         """Clear cached multimodal encoder outputs when present."""
         if self.encoder_cache is not None:
             self.encoder_cache.reset_encoder_cache()
+        if (
+            self._pooling_backend is not None
+            and self._pooling_backend.capabilities.execution_kind == "encoder"
+        ):
+            backend = cast(EncoderPoolingBackend, self._pooling_backend)
+            backend.reset_encoder_cache()
 
     def get_cache_block_size_bytes(self) -> int:
         """Get the size of a single cache block in bytes.
@@ -1390,7 +1395,7 @@ class MetalModelRunner:
                 raise RuntimeError(
                     f"{spec.method} was not loaded and bound to scheduler KV"
                 )
-        elif spec.uses_draft_model():
+        elif spec.method == "draft_model":
             # Bound to the shared KV storage by _initialize_upstream_storage,
             # immediately before this call.
             pass
@@ -1412,6 +1417,13 @@ class MetalModelRunner:
         """Return ordinary draft-model statistics, or None for other methods."""
         get_stats = getattr(self._drafter, "get_stats", None)
         return get_stats() if callable(get_stats) else None
+
+    def probe_forward(self) -> None:
+        """Run a small uncached forward without changing serving cache state."""
+        if self.model is None:
+            raise RuntimeError("Model is not loaded")
+        with self._lora.dummy_mapping():
+            mx.eval(*self._dummy_forward_outputs(mx.zeros((1, 1), dtype=mx.int32)))
 
     def warm_up(self) -> None:
         """Warm up the model with a dummy forward pass, then load the kernels.
@@ -1774,6 +1786,8 @@ class MetalModelRunner:
             self._submit_paged_forward_outputs(pp_send_handle)
         else:
             assert logits is not None
+            if logits.shape[-1] > self._vocab_size:
+                logits = logits[..., : self._vocab_size]
             # Runtime-owned forward side effects may not be forced by
             # evaluating logits alone, so submit the complete output set.
             forward_outputs = [logits]
@@ -3355,7 +3369,6 @@ class MetalModelRunner:
         tokens = SamplingBatch.native_sample_tokens(
             logits[0, : len(decode_reqs), :],
             [state.sampling_params for _, state in decode_reqs],
-            vocab_size=self._vocab_size,
             next_native_rng_key=(
                 self._next_native_sample_key if self._native_sampling_enabled else None
             ),
@@ -3392,6 +3405,7 @@ class MetalModelRunner:
         # Close the connector step at submit, not resolve. The close queues this
         # step's stores, and the next step submits them before their blocks are
         # reused. See tests/test_kv_offload_connector_step_order.py.
+        take_results = self._kv_connector().transfer_results_taker()
         return self._decode_pipeline.submit(
             PendingSampleStep(
                 tokens=tokens,
@@ -3399,5 +3413,6 @@ class MetalModelRunner:
                 batch=batch,
                 scheduler_output=paged_state.scheduler_output,
                 kv_connector_output=self.finish_kv_connector_step(),
+                take_kv_transfer_results=take_results,
             )
         )

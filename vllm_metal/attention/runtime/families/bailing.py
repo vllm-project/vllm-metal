@@ -102,7 +102,7 @@ BAILING_FAMILY = StateFamilySpec(
     is_state_module=is_kda_attention,
     # vLLM exposes Bailing KDA through the GDN attention backend enum.
     mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-    supported_cache_modes=("none", "align"),
+    supports_prefix_caching=True,
     layer_name="linear_attn",
 )
 

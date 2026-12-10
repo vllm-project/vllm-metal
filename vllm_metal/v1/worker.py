@@ -34,7 +34,7 @@ from vllm.tasks import SupportedTask
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     DraftTokenIds,
@@ -232,13 +232,13 @@ class MetalWorker(WorkerBase):
         self.rss_plan = planner.rss_plan
         return available
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        """Get KV cache specification.
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """Get each KV cache layer's layout and allocation policy.
 
         Returns:
-            Dictionary mapping layer names to KV cache specs
+            Dictionary mapping layer names to KV cache layer configs
         """
-        return self.model_runner.get_kv_cache_spec()
+        return self.model_runner.get_kv_cache_layer_configs()
 
     def get_supported_kv_cache_layouts(self) -> list[str]:
         """Report Metal's own page order instead of the CPU backend's LBHNC."""
@@ -247,6 +247,25 @@ class MetalWorker(WorkerBase):
     def synchronize_device(self) -> None:
         """Wait for in-flight MLX work; Metal is outside ``torch.accelerator``."""
         mx.synchronize()
+
+    def probe_forward(self) -> str | None:
+        try:
+            self.model_runner.probe_forward()
+            self.synchronize_device()
+        except Exception as exc:
+            # Return failures so all workers' RPC replies are consumed.
+            logger.exception("Forward probe failed")
+            return repr(exc)
+        return None
+
+    def next_kv_transfer_poll_time(self) -> float | None:
+        if not has_kv_transfer_group():
+            return None
+        return self.model_runner._kv_connector().next_poll_time()
+
+    def poll_kv_transfers(self) -> None:
+        if has_kv_transfer_group():
+            self.model_runner._kv_connector().poll()
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Initialize from KV cache configuration.

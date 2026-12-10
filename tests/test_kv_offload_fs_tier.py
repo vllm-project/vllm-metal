@@ -390,7 +390,7 @@ def test_concurrent_store_reservations_count_each_new_path(
     def hold_store(*args, **kwargs):
         started.set()
         assert release.wait(timeout=10), "store worker did not get released"
-        real_store(*args, **kwargs)
+        return real_store(*args, **kwargs)
 
     try:
         a, b, c = _key(b"A"), _key(b"B"), _key(b"C")
@@ -631,7 +631,7 @@ def test_partial_store_failure_counts_written_files(
         calls += 1
         if calls == 2:
             raise OSError("disk full")
-        real_store(*args, **kwargs)
+        return real_store(*args, **kwargs)
 
     monkeypatch.setattr(upstream_io, "_HAS_FSIO_C", False)
     monkeypatch.setattr(upstream_io, "_store_block", fail_second)

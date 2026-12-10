@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Scheduler-owned operator-state lifecycle for none and align modes.
+"""Scheduler-owned operator-state lifecycle with and without prefix caching.
 
-With ``mamba_cache_mode="align"`` the scheduler's mamba cache groups carry a
+With prefix caching the scheduler's mamba cache groups carry a
 position-indexed block table per request, exactly like upstream: the state
 slab for a request is the block covering its last token, and prefix caching
 checkpoints a slab whenever a scheduler step ends on a block boundary.  The
@@ -47,11 +47,11 @@ class AlignStateManager:
         state_cache: PagedStateCache,
         block_size: int,
         *,
-        mamba_cache_mode: str = "align",
+        prefix_caching: bool = True,
     ) -> None:
         self._state_cache = state_cache
         self._block_size = block_size
-        self._mamba_cache_mode = mamba_cache_mode
+        self._prefix_caching = prefix_caching
         self._needs_materialize = False
 
     @property
@@ -61,7 +61,7 @@ class AlignStateManager:
     @property
     def checkpoint_stride(self) -> int | None:
         """State-checkpoint block stride, or None for per-request states."""
-        return self._block_size if self._mamba_cache_mode == "align" else None
+        return self._block_size if self._prefix_caching else None
 
     def populate_step_context(
         self,
@@ -76,8 +76,8 @@ class AlignStateManager:
         ``state_block_ids[i][g]`` is request *i*'s block-id row for mamba
         group *g* (position-indexed); ``step_positions[i]`` is its
         ``(num_computed, num_scheduled)`` for this step.  Both arguments are
-        required by this runtime. None mode uses the same lifecycle with one
-        state block covering the request.
+        required by this runtime. Without prefix caching the lifecycle is the
+        same, with one state block covering the request.
         """
         if state_block_ids is None or step_positions is None:
             raise RuntimeError(
@@ -92,9 +92,9 @@ class AlignStateManager:
             )
         num_groups = len(state_block_ids[0]) if state_block_ids else 0
 
-        # Align mode materializes prefix checkpoints. None mode keeps compact
-        # decode updates until a slot is copied, reset, or the request is released.
-        if self._mamba_cache_mode == "align":
+        # Prefix caching materializes checkpoints. Without it, compact decode
+        # updates stay pending until a slot is copied, reset, or released.
+        if self._prefix_caching:
             self._state_cache.apply_pending_states()
 
         group_mappings: list[list[int]] = []
@@ -135,7 +135,7 @@ class AlignStateManager:
             group_mappings.append(dst_ids)
 
         ctx.state_group_slot_mappings = tuple(group_mappings)
-        self._needs_materialize |= self._mamba_cache_mode == "align"
+        self._needs_materialize |= self._prefix_caching
 
     def extend_forward_eval_outputs(self, outputs: list[mx.array]) -> None:
         """Append authoritative state arrays that the forward mutates."""

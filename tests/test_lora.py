@@ -780,6 +780,7 @@ def _lora_config_stub(
     max_cpu_loras: int | None = None,
     target_modules: list[str] | None = None,
     lora_dtype: torch.dtype = torch.float32,
+    enable_embedding_modules: bool = False,
 ) -> SimpleNamespace:
     """Stand-in for ``vllm.config.lora.LoRAConfig`` — only the fields the manager reads."""
     return SimpleNamespace(
@@ -788,6 +789,7 @@ def _lora_config_stub(
         max_cpu_loras=max_cpu_loras,
         target_modules=target_modules,
         lora_dtype=lora_dtype,
+        enable_embedding_modules=enable_embedding_modules,
     )
 
 
@@ -1437,7 +1439,9 @@ def test_add_adapter_rejects_embedding_lora_metal_cannot_apply(extra: str) -> No
     return wrong outputs with no error, so the load must fail instead."""
     manager = model_manager_mod.MLXLoRAModelManager(
         model=_TwoLinearModel(),
-        lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1),
+        lora_config=_lora_config_stub(
+            max_loras=1, max_lora_rank=1, enable_embedding_modules=True
+        ),
         max_num_seqs=1,
         max_num_batched_tokens=2,
         dtype=mx.float32,
@@ -1488,7 +1492,10 @@ def test_add_adapter_accepts_lm_head_lora_it_places_or_is_told_to_skip(
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(
-            max_loras=1, max_lora_rank=1, target_modules=target_modules
+            max_loras=1,
+            max_lora_rank=1,
+            target_modules=target_modules,
+            enable_embedding_modules=True,
         ),
         max_num_seqs=1,
         max_num_batched_tokens=2,
@@ -1561,11 +1568,46 @@ def _embedding_adapter(
 def _embedding_manager(model: nn.Module) -> model_manager_mod.MLXLoRAModelManager:
     return model_manager_mod.MLXLoRAModelManager(
         model=model,
-        lora_config=_lora_config_stub(max_loras=2, max_lora_rank=_RANK),
+        lora_config=_lora_config_stub(
+            max_loras=2, max_lora_rank=_RANK, enable_embedding_modules=True
+        ),
         max_num_seqs=4,
         max_num_batched_tokens=4,
         dtype=mx.float32,
     )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("explicit_targets", [False, True])
+def test_embedding_modules_require_opt_in(enabled, explicit_targets):
+    from vllm.config import LoRAConfig
+
+    model = _EmbeddingModel()
+    model.lm_head = nn.Linear(_HIDDEN, _VOCAB, bias=False)
+    base_embedding = model.model.embed_tokens
+    base_head = model.lm_head
+    manager = model_manager_mod.MLXLoRAModelManager(
+        model=model,
+        lora_config=LoRAConfig(
+            max_loras=1,
+            max_lora_rank=8,
+            enable_embedding_modules=enabled,
+            target_modules=["fc", "embed_tokens", "lm_head"]
+            if explicit_targets
+            else None,
+        ),
+        max_num_seqs=1,
+        max_num_batched_tokens=2,
+        dtype=mx.float32,
+    )
+    if enabled or explicit_targets:
+        assert model.model.embed_tokens is not base_embedding
+        assert model.lm_head is not base_head
+        assert {"model.embed_tokens", "lm_head"} <= manager.modules.keys()
+    else:
+        assert model.model.embed_tokens is base_embedding
+        assert model.lm_head is base_head
+        assert set(manager.modules) == {"model.fc"}
 
 
 @pytest.mark.parametrize("quantized", [False, True], ids=["plain", "quantized"])
@@ -1724,6 +1766,43 @@ def _active_fc1_lora_b(
 ) -> np.ndarray:
     slot = manager._mm.lora_index_to_id.index(lora_id)
     return np.array(manager._mm.modules["fc1"].lora_b_stacked[slot])[:, 0]
+
+
+@pytest.mark.parametrize("load_inplace", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_disabled_embedding_lora_weights_are_ignored_with_a_warning(
+    monkeypatch, caplog, enabled: bool, load_inplace: bool
+) -> None:
+    manager = worker_manager_mod.MetalWorkerLoRAManager(
+        model=_EmbeddingModel(),
+        lora_config=_lora_config_stub(
+            max_loras=1, max_lora_rank=_RANK, enable_embedding_modules=enabled
+        ),
+        max_num_seqs=1,
+        max_num_batched_tokens=2,
+        dtype=mx.float32,
+    )
+    adapter, _ = _embedding_adapter(1)
+    adapter.weights["model.fc"] = peft_loader_mod.LoRALayerWeightsMLX(
+        module_name="model.fc",
+        rank=_RANK,
+        lora_a=mx.ones((_RANK, _HIDDEN)),
+        lora_b=mx.ones((_HIDDEN, _RANK)),
+        scaling=1.0,
+    )
+    _patch_loader(monkeypatch, {1: adapter})
+    if load_inplace:
+        manager.add_adapter(_stub_lora_request(1))
+    warned = (
+        "Ignoring weights for disabled embedding modules in LoRA adapter ID 1: "
+        "embed_tokens. Enable them with --enable-lora-embedding-modules."
+    )
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger=model_manager_mod.__name__):
+        assert manager.add_adapter(_stub_lora_request(1, load_inplace=load_inplace))
+
+    assert (warned in caplog.messages) is not enabled
 
 
 def test_worker_manager_empty_batch_deactivates_stale_adapters(monkeypatch) -> None:
@@ -2322,3 +2401,39 @@ def test_runner_text_only_vlm_tower_connector_flag_has_no_effect(
         encoder=encoder,
     )
     assert set(manager.modules) == {"fc1", "fc2"}
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_health_probe_after_lora_batch_preserves_adapter_routing(monkeypatch, fails):
+    from tests.stub_runner import make_stub_runner
+
+    model = _EmbeddingModel()
+    manager = worker_manager_mod.MetalWorkerLoRAManager(
+        model=model,
+        lora_config=_lora_config_stub(
+            max_loras=2, max_lora_rank=_RANK, enable_embedding_modules=True
+        ),
+        max_num_seqs=2,
+        max_num_batched_tokens=4,
+        dtype=mx.float32,
+    )
+    adapter, _ = _embedding_adapter(1)
+    manager._add_and_activate(adapter)
+    mapping = LoRAMapping(index_mapping=(1, 1), prompt_mapping=(1, 1))
+    manager._mm.set_adapter_mapping(mapping)
+    ids = mx.array([[1, 2]])
+    expected = np.array(model(ids))
+    runner = make_stub_runner(model=model)
+    runner._lora._manager = manager
+    if fails:
+
+        def fail(_):
+            raise RuntimeError("probe failed")
+
+        monkeypatch.setattr(runner, "_dummy_forward_outputs", fail)
+        with pytest.raises(RuntimeError, match="probe failed"):
+            runner.probe_forward()
+    else:
+        runner.probe_forward()
+    np.testing.assert_array_equal(np.array(model(ids)), expected)
+    assert manager._mm._last_mapping == mapping

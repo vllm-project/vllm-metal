@@ -10,7 +10,11 @@ import mlx.core as mx
 import mlx.nn as nn
 import torch
 from mlx_vlm.models.cache import ArraysCache
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.storage import KVCacheStorage, gather_cache_coords
@@ -66,7 +70,9 @@ class Inkling2Plan:
     def conv_name(visit: int, stream: int) -> str:
         return f"visits.{visit}.conv.{stream}"
 
-    def cache_specs(self, block_size: int, dtype: torch.dtype) -> dict[str, Any]:
+    def cache_layer_configs(
+        self, block_size: int, dtype: torch.dtype
+    ) -> dict[str, KVCacheLayerConfig]:
         if block_size not in KERNEL_BLOCK_SIZES:
             # Splitting a padded scheduler page with reshape can copy the pool.
             raise ValueError(
@@ -103,10 +109,11 @@ class Inkling2Plan:
                 "head_size": self.head_dims[visit],
                 "dtype": dtype,
             }
-            specs[self.attention_name(visit)] = (
-                SlidingWindowSpec(**attention, sliding_window=window)
+            specs[self.attention_name(visit)] = KVCacheLayerConfig(
+                SlidingWindowManager.config(sliding_window=window)
                 if window > 0
-                else FullAttentionSpec(**attention)
+                else FullAttentionManager.config(),
+                AttentionSpec(**attention),
             )
             kv_width = self.kv_heads[visit] * self.head_dims[visit]
             for stream, width in enumerate(
@@ -116,13 +123,15 @@ class Inkling2Plan:
                 # convolution restart point, including shared prefix blocks.
                 # Inputs arrive in the model dtype and upstream widens them to
                 # FP32 exactly, so a wider history dtype would only add bytes.
-                specs[self.conv_name(visit, stream)] = SlidingWindowSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=width,
-                    head_size_v=0,
-                    dtype=dtype,
-                    sliding_window=self.conv_kernel_size,
+                specs[self.conv_name(visit, stream)] = KVCacheLayerConfig(
+                    SlidingWindowManager.config(sliding_window=self.conv_kernel_size),
+                    AttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=width,
+                        head_size_v=0,
+                        dtype=dtype,
+                    ),
                 )
         return specs
 
@@ -522,9 +531,7 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
         return tuple(range(len(self.storage.config.kv_cache_groups)))
 
     def kv_group_block_sizes(self):
-        return tuple(
-            g.kv_cache_spec.block_size for g in self.storage.config.kv_cache_groups
-        )
+        return tuple(g.block_size for g in self.storage.config.kv_cache_groups)
 
     def extend_forward_eval_outputs(self, outputs):
         self.storage.depend(outputs)

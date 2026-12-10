@@ -1,10 +1,11 @@
 # GGUF
 
 vllm-metal supports dense decoder (including Gemma 3 and Gemma 4), Qwen3 MoE,
-Qwen3.5, and Qwen3.5 MoE GGUF checkpoints through the MLX runtime. A GGUF file
-carries weights only, so it needs a Hugging Face config and tokenizer source. That
-source can be a quantized checkpoint, such as an mlx-community 4-bit, FP8, or
-AWQ repository; vllm-metal reads only its config and tokenizer.
+Qwen3.5, Qwen3.5 MoE, and Inkling 2 Mini GGUF checkpoints through the MLX
+runtime. A GGUF file carries weights only, so it needs a Hugging Face config and
+tokenizer source. That source can be a quantized checkpoint, such as an
+mlx-community 4-bit, FP8, or AWQ repository; vllm-metal reads only its config
+and tokenizer.
 
 ## Local weights
 
@@ -48,7 +49,7 @@ missing, ambiguous, or shard-only matches also fail before model load.
 
 - Supported model families: Qwen2, Qwen3, Qwen3 MoE (`qwen3moe`), Llama,
   Mistral, Qwen3.5 (`qwen35`), Qwen3.5 MoE (`qwen35moe`), Gemma 3 (`gemma3`),
-  and dense Gemma 4 (`gemma4`).
+  dense Gemma 4 (`gemma4`), and Inkling 2 Mini (`inkling2_loop`).
 - Gemma 3 serves text only. Point `--tokenizer` at the 1B text config or a 4B+
   `Gemma3ForConditionalGeneration` repository, such as `google/gemma-3-4b-it`.
 - Gemma 4 serves text only, for the dense E2B, E4B, 12B and 31B checkpoints.
@@ -61,6 +62,9 @@ missing, ambiguous, or shard-only matches also fail before model load.
   vllm-metal does not load `mmproj` files. Files that embed a
   multi-token-prediction block, such as unsloth's `-MTP-GGUF` repos, load
   with that block skipped. MTP speculative decoding is not supported.
+- Inkling 2 Mini serves text only. Point `--tokenizer` at
+  `thinkingmachines/Inkling-2-Mini`. Files that keep NVFP4 experts, such as
+  ggml-org's NVFP4 and every unsloth UD file, do not load.
 - Supported qtypes: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K,
   Q6_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, and IQ2_XXS, plus plain
   F32/F16/BF16 tensors, mixed freely within one file, so llama.cpp's Q4_K_M,
@@ -81,6 +85,7 @@ missing, ambiguous, or shard-only matches also fail before model load.
   llama.cpp does: llama-quantize stores that table at the output qtype (for
   example Q6_K) even when `token_embd` uses a lower one. An `output.weight` in
   a qtype the loader cannot run is skipped and the head stays tied.
-- Unsupported: IQ1, MXFP4 and T-quants, MoE models other than Qwen3 MoE and
-  Qwen3.5 MoE, SSM or hybrid models other than Qwen3.5 and Qwen3.5 MoE,
-  vision input, sharded GGUF files, and LoRA (`--enable-lora`).
+- Unsupported: IQ1, Q2_0, MXFP4, NVFP4 and T-quants, MoE models other than
+  Qwen3 MoE, Qwen3.5 MoE and Inkling 2 Mini, SSM or hybrid models other than
+  Qwen3.5 and Qwen3.5 MoE, vision input, sharded GGUF files, and LoRA
+  (`--enable-lora`).

@@ -17,6 +17,8 @@ import torch
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from vllm_metal.hub import HubCache
 from vllm_metal.stt.audio import (
@@ -452,17 +454,19 @@ class TestExtractAudioFeaturesLeavesCachedInputsIntact:
 class TestKVCacheSTT:
     """Tests for KV cache methods when is_stt is True."""
 
-    def test_get_kv_cache_spec_returns_dummy(self) -> None:
+    def test_get_kv_cache_layer_configs_returns_dummy(self) -> None:
         """STT should return a single-entry dummy spec for scheduler init."""
         runner = _make_runner()
         runner.cache_config = MagicMock()
         runner.cache_config.block_size = 16
 
-        runner.get_kv_cache_spec = STTModelRunner.get_kv_cache_spec.__get__(runner)
-        spec = runner.get_kv_cache_spec()
+        configs = STTModelRunner.get_kv_cache_layer_configs(runner)
 
-        assert len(spec) == 1
-        assert "layers.0.self_attn" in spec
+        group = KVCacheGroup.from_layers(configs)
+        assert group.layer_names == ["layers.0.self_attn"]
+        assert group.manager_cls is FullAttentionManager
+        assert group.block_size == 16
+        assert group.page_size_bytes > 0
 
     def test_get_cache_block_size_bytes_returns_constant(self) -> None:
         """STT should return STT_SCHED_BLOCK_BYTES."""
