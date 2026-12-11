@@ -10,7 +10,6 @@ import mlx.core as mx
 import numpy as np
 import pytest
 import torch
-from mlx_lm.models.granitemoehybrid import ModelArgs as GraniteModelArgs
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import (
@@ -27,15 +26,14 @@ import vllm_metal.v1.model_runner as mr
 from tests.stub_runner import (
     admit_prefill_request,
     initialize_hybrid_runtime,
-    make_bailing_hybrid_plan,
     make_gdn_hybrid_plan,
+    make_gdn_shortconv_hybrid_plan,
     make_nemotron_hybrid_plan,
     make_state_cache,
     make_stub_runner,
 )
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import clear_context, get_context
-from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
@@ -5223,116 +5221,22 @@ class TestRequestAdmission:
         assert forward.call_args.args[2] == [("r", state)]
 
 
-def _granite_tiny_plan() -> HybridRuntimePlan:
-    args = GraniteModelArgs(
-        model_type="granitemoehybrid",
-        vocab_size=128,
-        hidden_size=128,
-        intermediate_size=128,
-        num_hidden_layers=2,
-        max_position_embeddings=128,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        attention_bias=False,
-        embedding_multiplier=2.0,
-        attention_multiplier=0.125,
-        logits_scaling=4.0,
-        residual_multiplier=0.22,
-        layer_types=["mamba", "attention"],
-        rms_norm_eps=1e-5,
-        rope_theta=10000.0,
-        position_embedding_type="nope",
-        mamba_n_heads=8,
-        mamba_d_head=32,
-        mamba_d_state=32,
-        mamba_d_conv=4,
-        mamba_n_groups=2,
-        mamba_proj_bias=False,
-        mamba_conv_bias=True,
-    )
-    return build_hybrid_runtime_plan(vars(args), 2, (torch.float32, torch.float32))
-
-
-def _shortconv_tiny_plan() -> HybridRuntimePlan:
-    return build_hybrid_runtime_plan(
-        {
-            "model_type": "lfm2",
-            "hidden_size": 64,
-            "conv_L_cache": 3,
-            "layer_types": ["conv", "full_attention"],
-        },
-        2,
-        (torch.float16,),
-    )
-
-
-def _qwen4_tiny_plan() -> HybridRuntimePlan:
-    return build_hybrid_runtime_plan(
-        {
-            "model_type": "qwen4_moe_text",
-            "full_attention_interval": 4,
-            "linear_num_key_heads": 1,
-            "linear_num_value_heads": 1,
-            "linear_key_head_dim": 4,
-            "linear_value_head_dim": 4,
-            "linear_conv_kernel_dim": 2,
-            "ple_layer_ids": [2],
-            "ngram_size": 3,
-            "ple_conv_kernel_size": 4,
-            "hidden_size": 16,
-            "hc_count": 4,
-        },
-        4,
-        (torch.float16, torch.float32),
-    )
-
-
-# Every hybrid family the table serves, as (plan factory, runtime init kwargs).
-_HYBRID_FAMILY_RUNTIMES = {
-    "gdn": (
-        lambda: make_gdn_hybrid_plan(
-            2,
-            [1],
-            conv_kernel_dim=2,
-            conv_dim=4,
-            num_v_heads=1,
-            value_head_dim=4,
-            key_head_dim=32,
-        ),
-        {},
-    ),
-    "nemotron_h": (lambda: make_nemotron_hybrid_plan("M*"), {}),
-    "granite": (_granite_tiny_plan, {}),
-    "shortconv": (_shortconv_tiny_plan, {}),
-    "kda": (
-        lambda: make_bailing_hybrid_plan(2),
-        {"block_size": 16, "head_dim": 8, "mla": True},
-    ),
-    "qwen4": (lambda: _qwen4_tiny_plan(), {}),
-}
-
-
 class _ForwardReachedError(Exception):
     pass
 
 
-@pytest.mark.parametrize("family", sorted(_HYBRID_FAMILY_RUNTIMES))
-def test_paged_step_maps_every_state_group_for_each_hybrid_family(
-    family, monkeypatch
-) -> None:
-    make_plan, init_kwargs = _HYBRID_FAMILY_RUNTIMES[family]
-    plan = make_plan()
-    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float16)
-    initialize_hybrid_runtime(runtime, 8, **init_kwargs)
+def test_paged_step_maps_each_state_kind_to_its_own_block(monkeypatch) -> None:
+    plan = make_gdn_shortconv_hybrid_plan()
+    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
+    initialize_hybrid_runtime(runtime, 8)
+    gdn, conv = runtime.state_caches
     runner = make_stub_runner(tokenizer=object(), is_hybrid=True)
     runner.num_layers = len(plan.layers.layer_roles)
     runner.install_paged_attention_runtime(
         runtime, block_size=runtime.kv_group_block_sizes()[0]
     )
-    state_block = 3
-    runner._state_block_ids_by_req["p0"] = [
-        [state_block] for _ in runtime.state_scheduler_group_indices()
-    ]
+    gdn_block, conv_block = 3, 5
+    runner._state_block_ids_by_req["p0"] = [[gdn_block], [conv_block]]
     prefill = mr.PrefillRequest(
         req_id="p0",
         token_ids=[9],
@@ -5346,7 +5250,8 @@ def test_paged_step_maps_every_state_group_for_each_hybrid_family(
     captured = {}
 
     def fake_target_forward(input_ids, **_kwargs):
-        captured["slots"] = get_context().state_group_slot_mappings
+        ctx = get_context()
+        captured["slots"] = [cache.step_slot_ids(ctx, 0, 1) for cache in (gdn, conv)]
         raise _ForwardReachedError
 
     monkeypatch.setattr(runner, "_target_forward", fake_target_forward)
@@ -5359,6 +5264,4 @@ def test_paged_step_maps_every_state_group_for_each_hybrid_family(
             scheduler_output=SchedulerOutput.make_empty(),
         )
 
-    assert captured["slots"] == tuple(
-        [state_block] for _ in runtime.state_scheduler_group_indices()
-    )
+    assert captured["slots"] == [[gdn_block], [conv_block]]
