@@ -928,6 +928,53 @@ def ensure_lfm2_vl_torch_outputs(model_type: str | None) -> None:
     logger.debug("LFM2-VL processor output will be converted to torch tensors")
 
 
+_MINICPMV_MODEL_TYPES = frozenset({"minicpmv4_6", "minicpmv4_7", "minicpm_ocr"})
+
+
+def ensure_minicpmv_transformers_processor(model_type: str | None) -> None:
+    """Make vLLM's MiniCPM-V processing load transformers' processor by class.
+
+    Importing mlx-vlm's MiniCPM-V packages wraps ``AutoProcessor.from_pretrained``
+    to return mlx-vlm's processor, whose image processor lacks the transformers
+    methods vLLM's MiniCPM-V processing calls (``find_best_resize``), so the
+    engine dies while the scheduler profiles the encoder budget. Naming the
+    class skips ``AutoProcessor``.
+
+    TODO: remove when mlx-vlm stops patching ``AutoProcessor`` on import.
+    """
+    if model_type not in _MINICPMV_MODEL_TYPES:
+        return
+
+    import numpy as np
+    import transformers
+    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
+    from vllm.model_executor.models.minicpmv4_6 import MiniCPMV4_6ProcessingInfo
+
+    original = MiniCPMV4_6ProcessingInfo.get_hf_processor
+    if getattr(original, "_metal_transformers_processor", False):
+        return
+
+    @wraps(original)
+    def get_hf_processor(self: Any, **kwargs: object) -> Any:
+        hf_model_type = self.get_hf_config().model_type
+        processor_cls = getattr(transformers, PROCESSOR_MAPPING_NAMES[hf_model_type])
+        hf_processor = self.ctx.get_hf_processor(processor_cls, **kwargs)
+        # As upstream does: transformers' image transforms reject NumPy
+        # mean/std arrays.
+        image_processor = getattr(hf_processor, "image_processor", None)
+        if image_processor is not None:
+            for attr in ("mean", "std", "image_mean", "image_std"):
+                value = getattr(image_processor, attr, None)
+                if isinstance(value, np.ndarray):
+                    setattr(image_processor, attr, value.tolist())
+        return hf_processor
+
+    get_hf_processor._metal_transformers_processor = True
+    # MiniCPM-V 4.7 and MiniCPM-OCR processing info inherit this method.
+    MiniCPMV4_6ProcessingInfo.get_hf_processor = get_hf_processor
+    logger.debug("MiniCPM-V processing will load transformers' processor class")
+
+
 def ensure_mlx_lm_gemma3_config_only_sanitize() -> None:
     """Let mlx-lm build a Gemma 3 multimodal model from its config alone.
 

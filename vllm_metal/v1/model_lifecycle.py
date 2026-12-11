@@ -22,6 +22,7 @@ from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.compat import (
     apply_compat_patches,
     ensure_lfm2_vl_torch_outputs,
+    ensure_minicpmv_transformers_processor,
     headless_load_scope,
 )
 from vllm_metal.compiled_mlp import CompiledMLPBlocks
@@ -464,9 +465,9 @@ class ModelLifecycle:
                     for layer in model.model.layers:
                         mx.eval(layer.parameters())
                     mx.eval(model.parameters())
-            ensure_lfm2_vl_torch_outputs(
-                getattr(model_config.hf_config, "model_type", None)
-            )
+            model_type = getattr(model_config.hf_config, "model_type", None)
+            ensure_lfm2_vl_torch_outputs(model_type)
+            ensure_minicpmv_transformers_processor(model_type)
 
         elif awq_loader is not None:
             load_label = "AWQ model"
