@@ -49,6 +49,11 @@ def register_model_compat() -> None:
     from transformers import AutoConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.config import (
+        MODELS_CONFIG_MAP,
+        Qwen3_5ForConditionalGenerationConfig,
+        register_model_config,
+    )
 
     from vllm_metal.patches.nanbeige_config import NanbeigeConfig
     from vllm_metal.patches.prism_hadamard_config import PrismHadamardQwen35Config
@@ -69,6 +74,17 @@ def register_model_compat() -> None:
     # the packs declare architectures.
     if "prism_hadamard_qwen35" not in CONFIG_MAPPING:
         AutoConfig.register("prism_hadamard_qwen35", PrismHadamardQwen35Config)
+
+    # SCAFFOLDING: remove when vLLM gives these architectures the Qwen3.5 config
+    # hook. Their Qwen3.5 text configs ask for a float32 recurrent state
+    # (mamba_ssm_dtype); without the hook it stays at the model dtype.
+    for architecture in (
+        "MiniCPMV4_6ForConditionalGeneration",
+        "MiniCPMV4_7ForConditionalGeneration",
+        "MiniCPMOcrForConditionalGeneration",
+    ):
+        if architecture not in MODELS_CONFIG_MAP:
+            register_model_config(architecture, Qwen3_5ForConditionalGenerationConfig)
 
     # SCAFFOLDING: remove when the MLX LFM3 adapters accept the placeholders and
     # processor outputs of vLLM's native LFM3-VL and LFM3-Audio classes; until
