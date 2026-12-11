@@ -191,11 +191,11 @@ class TestMLAKernelBlockSizes:
     _PAGED_ATTENTION_OPS = _MLA_OPS.with_name("paged_attention.cpp")
 
     def _instantiations(self) -> set[tuple[str, int, int, int, int, int, int]]:
-        """The full (type, kvr, pe, bs, g, nt, ps) tuple per call site.
+        """The full (type, kvr, pe, bs, bh, tk, ds) tuple per call site.
 
         ``instantiate_mla(type, kv_lora_rank, qk_rope_head_dim, block_size,
-        heads_per_tg, num_threads, partition_size)`` — a call at the start
-        of a line; the #define and comments are excluded by that anchor.
+        block_h, tile_kv, d_split)`` — a call at the start of a line; the
+        #define and comments are excluded by that anchor.
         """
         src = self._MLA_METAL.read_text()
         rows = {
@@ -210,6 +210,20 @@ class TestMLAKernelBlockSizes:
         assert rows, "no instantiate_mla call sites found in mla.metal"
         return rows
 
+    def _reduce_instantiations(self) -> set[tuple[str, int]]:
+        """The (type, kv_lora_rank) tuple per Stage 2 reducer instantiation."""
+        src = self._MLA_METAL.read_text()
+        rows = {
+            (m.group(1), int(m.group(2)))
+            for m in re.finditer(
+                r"^instantiate_mla_reduce\(\s*(\w+),\s*(\d+)\s*\)",
+                src,
+                re.M,
+            )
+        }
+        assert rows, "no instantiate_mla_reduce call sites found in mla.metal"
+        return rows
+
     @staticmethod
     def _fn_body(src: str, signature: str) -> str:
         """One top-level C++ function body: signature to its column-0 ``}``."""
@@ -217,11 +231,11 @@ class TestMLAKernelBlockSizes:
         return src[start : src.index("\n}\n", start)]
 
     def _gate_rows(self) -> list[tuple[int, int, int, int, int, int]]:
-        """The (kvr, pe, bs, g, nt, ps) rows of the shared spec table.
+        """The (kvr, pe, bs, bh, tk, ds) rows of the shared spec table.
 
         ``kMlaKernelSpecs`` in mla.cpp is the single source of truth
-        the dispatch gate validates against — one ``{kvr, pe, bs, g, nt,
-        ps}`` row per instantiated shape. A list (not a set) so duplicate
+        the dispatch gate validates against — one ``{kvr, pe, bs, bh, tk,
+        ds}`` row per instantiated shape. A list (not a set) so duplicate
         rows stay visible to the geometry-uniqueness check.
         """
         cpp = self._MLA_OPS.read_text()
@@ -242,15 +256,8 @@ class TestMLAKernelBlockSizes:
         assert instantiated == set(MLA_KERNEL_BLOCK_SIZES)
 
     def test_instantiations_match_the_cpp_dispatch_gate(self):
-        """Every instantiated specialization must be dispatchable.
-
-        ``dispatch_mla_paged_attention`` admits only the
-        (kv_lora_rank, qk_rope_head_dim, block_size, heads_per_tg,
-        num_threads, partition_size) rows in ``kMlaKernelSpecs``; an
-        instantiation beyond the table compiles dead binary and a table
-        row without an instantiation throws at runtime. The call sites
-        must be exactly the table's admitted space.
-        """
+        """Every instantiated Stage 1 and Stage 2 specialization must match
+        ``kMlaKernelSpecs`` and ``mla_validate_t_dtypes``."""
         cpp = self._MLA_OPS.read_text()
 
         # mla_validate_t_dtypes admits only fp16/bf16 for the T buffers; map
@@ -275,24 +282,15 @@ class TestMLAKernelBlockSizes:
 
         expected = {(t, *row) for t in gate_dtypes for row in self._gate_rows()}
         assert self._instantiations() == expected
-
-    def test_python_g_picker_stays_inside_the_gate(self):
-        """_pick_heads_per_tg may only return G values the gate maps."""
-        from vllm_metal.attention.impls.mla import MLAPagedAttentionWrapper
-
-        admitted = {g for _, _, _, g, _, _ in self._gate_rows()}
-        picked = {
-            MLAPagedAttentionWrapper._pick_heads_per_tg(num_heads, batch)
-            for num_heads in range(1, 65)
-            for batch in (1, 2, 8, 32)
+        expected_reduce = {
+            (t, row[0]) for t in gate_dtypes for row in self._gate_rows()
         }
-        assert picked <= admitted
+        assert self._reduce_instantiations() == expected_reduce
 
     def test_each_geometry_selects_one_table_row(self):
-        """dispatch_mla_paged_attention takes the first kMlaKernelSpecs row
-        whose (kv_lora_rank, qk_rope_head_dim, block_size, heads_per_tg)
-        matches; a second row with the same geometry could never dispatch."""
-        geometries = Counter(row[:4] for row in self._gate_rows())
+        """select_mla_kernel_spec takes the first kMlaKernelSpecs row whose
+        (kv_lora_rank, qk_rope_head_dim, block_size) matches."""
+        geometries = Counter(row[:3] for row in self._gate_rows())
         assert geometries and max(geometries.values()) == 1, geometries
 
 

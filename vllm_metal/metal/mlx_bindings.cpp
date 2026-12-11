@@ -529,13 +529,56 @@ NB_MODULE(_paged_ops, m) {
         "state output aliases its input. Callers must use both returned "
         "handles so output reads and state reuse depend on the native writes.");
 
-  m.def("mla_paged_attention_primitive", &mla_paged_attention_primitive_fn,
+  m.def("_mla_plan_num_kv_splits_for_test",
+        [](int gpu_cores, int sgs_per_tg, size_t static_shmem_bytes,
+           size_t max_shmem_bytes, int max_seq_len, int64_t total_ctx_tokens,
+           int per_seq_head_blocks, int num_seqs, int num_heads,
+           int kv_lora_rank, int num_kv_splits_override) {
+          auto p = compute_mla_num_kv_splits(
+              gpu_cores, sgs_per_tg, static_shmem_bytes, max_shmem_bytes,
+              max_seq_len, total_ctx_tokens, per_seq_head_blocks, num_seqs,
+              num_heads, kv_lora_rank, num_kv_splits_override);
+          return nb::make_tuple(p.num_kv_splits, p.split_len);
+        },
+        nb::arg("gpu_cores"), nb::arg("sgs_per_tg"),
+        nb::arg("static_shmem_bytes"), nb::arg("max_shmem_bytes"),
+        nb::arg("max_seq_len"), nb::arg("total_ctx_tokens"),
+        nb::arg("per_seq_head_blocks"), nb::arg("num_seqs"),
+        nb::arg("num_heads"), nb::arg("kv_lora_rank") = 512,
+        nb::arg("num_kv_splits_override") = 0,
+        "Test-only analytical Split-KV plan (num_kv_splits, split_len) for "
+        "MLA paged attention.");
+
+  m.def("mla_paged_attention_primitive",
+        [](const array& q_nope, const array& q_pe, const array& latent_cache,
+           const array& block_tables, const array& context_lens,
+           int block_size, float scale, int max_seq_len,
+           int64_t total_ctx_tokens, bool head_major_out) {
+          return mla_paged_attention_primitive_fn(
+              q_nope, q_pe, latent_cache, block_tables, context_lens,
+              block_size, scale, max_seq_len, total_ctx_tokens,
+              head_major_out, /*num_kv_splits_override=*/0);
+        },
         nb::arg("q_nope"), nb::arg("q_pe"),
         nb::arg("latent_cache"),
         nb::arg("block_tables"), nb::arg("context_lens"),
-        nb::arg("cu_seqlens_q"),
         nb::arg("block_size"), nb::arg("scale"),
-        nb::arg("heads_per_tg") = 1,
-        "Return a lazy MLA attention array.");
+        nb::arg("max_seq_len"),
+        nb::arg("total_ctx_tokens") = 0,
+        nb::arg("head_major_out") = false,
+        "Return a lazy head-tiled MLA paged decode attention array.");
+
+  // Private numerical-test entry: mirrors _gqa_paged_attention_for_test by
+  // keeping split-count overrides off the production API.
+  m.def("_mla_paged_attention_for_test", &mla_paged_attention_primitive_fn,
+        nb::arg("q_nope"), nb::arg("q_pe"),
+        nb::arg("latent_cache"),
+        nb::arg("block_tables"), nb::arg("context_lens"),
+        nb::arg("block_size"), nb::arg("scale"),
+        nb::arg("max_seq_len"),
+        nb::arg("total_ctx_tokens") = 0,
+        nb::arg("head_major_out") = false,
+        nb::arg("num_kv_splits") = 0,
+        "Test-only MLA paged attention entry exposing num_kv_splits override.");
 
 }

@@ -766,3 +766,341 @@ def test_batched_decode_matches_single_request(
         rtol=2e-3,
         atol=2e-3,
     )
+
+
+@pytest.mark.parametrize("quantize", [False, True], ids=["dense", "quantized-4bit"])
+@pytest.mark.parametrize("num_decode", [1, 15, 16])
+def test_mixed_prefill_decode_kernel_matches_sdpa(
+    quantize: bool, num_decode: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shuffled mixed materialized-prefill + singleton-decode (including a fresh
+    singleton and a >1024-token context) matches VLLM_METAL_MLA_KERNEL=0 and
+    leaves the paged cache consistent for the next decode step."""
+    # Give decode 0 a >1024 context (66 blocks = 1056 tokens), plus optional
+    # fresh singleton (past=0) and short-past singletons, interleaved around prefill.
+    long_past = 1030
+    dec_pasts = [long_past] + (
+        [0] + [(i * 5 + 3) % 24 + 1 for i in range(num_decode - 2)]
+        if num_decode > 1
+        else []
+    )
+    prefill_len = 20
+    # Interleave: first half of decodes, then prefill, then remaining decodes.
+    split_at = num_decode // 2
+    entries: list[tuple[int, int]] = (
+        [(p, 1) for p in dec_pasts[:split_at]]
+        + [(0, prefill_len)]
+        + [(p, 1) for p in dec_pasts[split_at:]]
+    )
+
+    total_blocks = sum((p + q + 1 + _BLK - 1) // _BLK for p, q in entries) + 2
+    inner, _, _ = _make(quantize=quantize, num_blocks=1)
+    tables: list[list[int]] = []
+    cur = 0
+    for p, q in entries:
+        nb = (p + q + 1 + _BLK - 1) // _BLK
+        tables.append(list(range(cur, cur + nb)))
+        cur += nb
+
+    mx.random.seed(11 + num_decode)
+    init_cache = (mx.random.normal((total_blocks, _BLK, _KVL + _ROPE)) * 0.1).astype(
+        mx.float16
+    )
+    x_mix = (mx.random.normal((1, sum(q for _, q in entries), _HID)) * 0.2).astype(
+        mx.float16
+    )
+    x_step2 = (mx.random.normal((1, len(entries), _HID)) * 0.2).astype(mx.float16)
+    mx.eval(init_cache, x_mix, x_step2)
+
+    mix_slots: list[int] = []
+    cu = [0]
+    for tbl, (p, q) in zip(tables, entries, strict=True):
+        mix_slots.extend(tbl[(p + k) // _BLK] * _BLK + (p + k) % _BLK for k in range(q))
+        cu.append(cu[-1] + q)
+    step2_slots = [
+        tbl[(p + q) // _BLK] * _BLK + (p + q) % _BLK
+        for tbl, (p, q) in zip(tables, entries, strict=True)
+    ]
+
+    def run(use_kernel: bool) -> tuple[mx.array, mx.array]:
+        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", use_kernel)
+        cache = MLAPagedLatentCache(
+            num_layers=1,
+            latent_dim=_KVL + _ROPE,
+            num_blocks=total_blocks,
+            block_size=_BLK,
+            dtype=mx.float16,
+        )
+        cache.latent_caches[0] = mx.array(init_cache)
+        wrapper = MLAPagedAttentionWrapper(inner, layer_idx=0, latent_cache=cache)
+        pac.set_context(
+            pac.PagedAttentionContext(
+                slot_mapping=mix_slots,
+                block_tables=tables,
+                context_lens=[p + q for p, q in entries],
+                cu_seqlens=cu,
+                offsets=[p for p, _ in entries],
+                num_decode_requests=0,  # deliberately stale: routing must use cu_seqlens
+            )
+        )
+        out1 = wrapper(x_mix, mask=None, cache=None)
+        pac.set_context(
+            pac.PagedAttentionContext(
+                slot_mapping=step2_slots,
+                block_tables=tables,
+                context_lens=[p + q + 1 for p, q in entries],
+                cu_seqlens=list(range(len(entries) + 1)),
+                offsets=[p + q for p, q in entries],
+            )
+        )
+        out2 = wrapper(x_step2, mask=None, cache=None)
+        mx.eval(out1, out2)
+        pac.clear_context()
+        return out1, out2
+
+    ref1, ref2 = run(False)
+    got1, got2 = run(True)
+    atol = 6e-2 if quantize else 2e-2
+    np.testing.assert_allclose(np.array(got1), np.array(ref1), rtol=1e-2, atol=atol)
+    np.testing.assert_allclose(np.array(got2), np.array(ref2), rtol=1e-2, atol=atol)
+
+
+def test_mixed_small_continuation_routes_singletons_to_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In non-materialized mixed batches (small cached continuation + shuffled
+    singletons), singleton rows use Metal MQA via one memoized plan per step."""
+    entries = [(7, 1), (18, 3), (12, 1), (0, 1)]  # past, num_new (3 < min_new)
+    tables = [[0], [1, 2], [3], [4]]
+    inner, _, _ = _make(quantize=False, num_blocks=1)
+    mx.random.seed(23)
+    init_cache = (mx.random.normal((6, _BLK, _KVL + _ROPE)) * 0.1).astype(mx.float16)
+    x = (mx.random.normal((1, sum(q for _, q in entries), _HID)) * 0.2).astype(
+        mx.float16
+    )
+    slots = [
+        tbl[(p + k) // _BLK] * _BLK + (p + k) % _BLK
+        for tbl, (p, q) in zip(tables, entries, strict=True)
+        for k in range(q)
+    ]
+    cu = [0, 1, 4, 5, 6]
+
+    def run(use_kernel: bool) -> tuple[mx.array, object]:
+        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", use_kernel)
+        cache = MLAPagedLatentCache(
+            num_layers=2,
+            latent_dim=_KVL + _ROPE,
+            num_blocks=6,
+            block_size=_BLK,
+            dtype=mx.float16,
+        )
+        cache.latent_caches[0] = mx.array(init_cache)
+        cache.latent_caches[1] = mx.array(init_cache)
+        w0 = MLAPagedAttentionWrapper(inner, layer_idx=0, latent_cache=cache)
+        w1 = MLAPagedAttentionWrapper(inner, layer_idx=1, latent_cache=cache)
+        ctx = pac.PagedAttentionContext(
+            slot_mapping=slots,
+            block_tables=tables,
+            context_lens=[p + q for p, q in entries],
+            cu_seqlens=cu,
+            offsets=[p for p, _ in entries],
+        )
+        pac.set_context(ctx)
+        o0 = w0(x, mask=None, cache=None)
+        plan0 = ctx.mla_metadata.mqa_plan if ctx.mla_metadata is not None else None
+        o1 = w1(x, mask=None, cache=None)
+        plan1 = ctx.mla_metadata.mqa_plan if ctx.mla_metadata is not None else None
+        mx.eval(o0, o1)
+        pac.clear_context()
+        assert plan0 is plan1
+        return o0, plan0
+
+    ref, ref_plan = run(False)
+    got, got_plan = run(True)
+    assert ref_plan is None
+    # Fresh singleton (past=0, ctx_len=1) stays off _MixedMQAPlan; only singletons
+    # with cached past context (indices 0 and 2) route to the Metal kernel.
+    assert got_plan is not None and got_plan.req_indices == (0, 2)
+    np.testing.assert_allclose(np.array(got), np.array(ref), rtol=1e-2, atol=2e-2)
+
+
+def test_fresh_singleton_policy_consistent_across_batch_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fresh 1-token prefills (ctx_len == 1, past == 0) stay off the Metal
+    decode kernel in both pure B=1 and mixed-materialized batches (tested
+    with 16 fresh singletons alongside a 16-token prefill), and the legacy
+    SDPA decode batcher never hijacks them when VLLM_METAL_MLA_KERNEL=1."""
+    monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    inner, _, wrapper = _make(quantize=False, num_blocks=20)
+
+    def fail_kernel(*args, **kwargs):
+        raise AssertionError(
+            "fresh singleton should not invoke metal_mla_paged_attention"
+        )
+
+    def fail_sdpa_batch(*args, **kwargs):
+        raise AssertionError(
+            "legacy SDPA decode batcher should not run when VLLM_METAL_MLA_KERNEL=1"
+        )
+
+    monkeypatch.setattr("vllm_metal.metal.metal_mla_paged_attention", fail_kernel)
+    monkeypatch.setattr(
+        MLAPagedAttentionWrapper, "_absorbed_decode_batch", fail_sdpa_batch
+    )
+
+    # 1. Pure 1-token cold prompt (ctx_len == 1) is a prefill, not decode.
+    pure_ctx = pac.PagedAttentionContext(
+        slot_mapping=[0],
+        block_tables=[[0]],
+        context_lens=[1],
+        cu_seqlens=[0, 1],
+        offsets=[0],
+    )
+    assert not wrapper._can_use_kernel(inner, wrapper._mla_latent_cache, pure_ctx)
+    pac.set_context(pure_ctx)
+    pure_out = wrapper(mx.random.normal((1, 1, _HID)).astype(mx.float16))
+    mx.eval(pure_out)
+    pac.clear_context()
+    assert pure_out.shape == (1, 1, _HID)
+
+    # 2. All-fresh materialized batch with 16 fresh singletons (>= _DECODE_BATCH_MIN_ROWS)
+    # beside a 16-token prefill: every fresh singleton stays on materialized MHA
+    # (consistent slot_mapping matching each request's block table).
+    n_fresh = 16
+    slot_mapping = [i * _BLK for i in range(n_fresh)] + list(
+        range(n_fresh * _BLK, (n_fresh + 1) * _BLK)
+    )
+    block_tables = [[i] for i in range(n_fresh)] + [[n_fresh]]
+    ctx = pac.PagedAttentionContext(
+        slot_mapping=slot_mapping,
+        block_tables=block_tables,
+        context_lens=[1] * n_fresh + [16],
+        cu_seqlens=[*range(n_fresh + 1), n_fresh + 16],
+        offsets=[0] * (n_fresh + 1),
+    )
+    x = (mx.random.normal((1, n_fresh + 16, _HID)) * 0.2).astype(mx.float16)
+    pac.set_context(ctx)
+    out = wrapper(x, mask=None, cache=None)
+    mx.eval(out)
+    pac.clear_context()
+    assert out.shape == (1, n_fresh + 16, _HID)
+    assert ctx.mla_metadata is not None and ctx.mla_metadata.mqa_plan is None
+
+
+def test_quantized_mixed_batch_shared_padded_cache_with_residency_matches_dense(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Focused integration regression: 4-bit quantized mixed prefill+decode and
+    follow-up decode on a real shared padded KV pool with Metal residency
+    requested match a private dense cache bit-for-bit."""
+    from tests.stub_runner import initialize_hybrid_runtime, make_bailing_hybrid_plan
+    from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+    from vllm_metal.metal import get_ops
+
+    monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    inner, dense_cache, dense_wrapper = _make(quantize=True, num_blocks=12)
+
+    runtime = HybridPagedAttentionRuntime(
+        hybrid_plan=make_bailing_hybrid_plan(2, head_dim=128),
+        dtype=mx.float16,
+    )
+    initialize_hybrid_runtime(
+        runtime, 12, block_size=_BLK, head_dim=_KVL + _ROPE, mla=True
+    )
+    shared_cache = runtime.kv_cache
+    assert shared_cache.has_strided_pages is True
+    assert not (
+        runtime.storage.tensors["layers.1.self_attn"]
+        .transpose(1, 2)
+        .squeeze(2)
+        .is_contiguous()
+    )
+    get_ops().request_kv_residency()
+    if runtime.storage._residency.active:
+        assert get_ops().kv_residency_requested()
+        assert get_ops().kv_residency_allocation_count() > 0
+
+    from vllm_metal.metal import metal_mla_paged_attention as real_mla_kernel
+
+    kernel_calls: list[tuple[int, int]] = []
+
+    def spy_mla_kernel(*args, **kwargs):
+        q_nope = args[0] if args else kwargs["q_nope"]
+        max_seq_len = args[6] if len(args) > 6 else kwargs["max_seq_len"]
+        kernel_calls.append((int(q_nope.shape[0]), int(max_seq_len)))
+        return real_mla_kernel(*args, **kwargs)
+
+    monkeypatch.setattr("vllm_metal.metal.metal_mla_paged_attention", spy_mla_kernel)
+    shared_wrapper = MLAPagedAttentionWrapper(
+        inner, layer_idx=0, latent_cache=shared_cache
+    )
+
+    def slots(block_ids: list[int], start: int, num: int) -> list[int]:
+        return [
+            block_ids[pos // _BLK] * _BLK + pos % _BLK
+            for pos in range(start, start + num)
+        ]
+
+    # Step 1: seed past context for two decode requests (past=20 and past=5).
+    ctx1 = pac.PagedAttentionContext(
+        slot_mapping=slots([0, 1], 0, 20) + slots([2], 0, 5),
+        block_tables=[[0, 1], [2]],
+        context_lens=[20, 5],
+        cu_seqlens=[0, 20, 25],
+        offsets=[0, 0],
+    )
+    # Step 2: mixed step — 16-token fresh prefill sandwiched between the two
+    # decode singletons + one fresh singleton (past=0).
+    ctx2 = pac.PagedAttentionContext(
+        slot_mapping=(
+            slots([0, 1], 20, 1)
+            + slots([3], 0, 16)
+            + slots([2], 5, 1)
+            + slots([4], 0, 1)
+        ),
+        block_tables=[[0, 1], [3], [2], [4]],
+        context_lens=[21, 16, 6, 1],
+        cu_seqlens=[0, 1, 17, 18, 19],
+        offsets=[20, 0, 5, 0],
+    )
+    # Step 3: pure decode for all four requests (verifies scatter + read).
+    ctx3 = pac.PagedAttentionContext(
+        slot_mapping=(
+            slots([0, 1], 21, 1)
+            + slots([3, 5], 16, 1)
+            + slots([2], 6, 1)
+            + slots([4], 1, 1)
+        ),
+        block_tables=[[0, 1], [3, 5], [2], [4]],
+        context_lens=[22, 17, 7, 2],
+        cu_seqlens=[0, 1, 2, 3, 4],
+        offsets=[21, 16, 6, 1],
+    )
+
+    mx.random.seed(77)
+    x1 = (mx.random.normal((1, 25, _HID)) * 0.2).astype(mx.float16)
+    x2 = (mx.random.normal((1, 19, _HID)) * 0.2).astype(mx.float16)
+    x3 = (mx.random.normal((1, 4, _HID)) * 0.2).astype(mx.float16)
+
+    def run(wrapper: MLAPagedAttentionWrapper) -> tuple[mx.array, mx.array]:
+        pac.set_context(ctx1)
+        mx.eval(wrapper(x1, mask=None, cache=None))
+        pac.set_context(ctx2)
+        o2 = wrapper(x2, mask=None, cache=None)
+        pac.set_context(ctx3)
+        o3 = wrapper(x3, mask=None, cache=None)
+        mx.eval(o2, o3)
+        pac.clear_context()
+        return o2, o3
+
+    try:
+        dense_o2, dense_o3 = run(dense_wrapper)
+        assert kernel_calls == [(2, 21), (4, 22)]
+        kernel_calls.clear()
+        shared_o2, shared_o3 = run(shared_wrapper)
+        assert kernel_calls == [(2, 21), (4, 22)]
+        np.testing.assert_array_equal(np.array(shared_o2), np.array(dense_o2))
+        np.testing.assert_array_equal(np.array(shared_o3), np.array(dense_o3))
+    finally:
+        runtime.release_kv_memory()

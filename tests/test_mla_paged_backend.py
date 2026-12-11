@@ -569,7 +569,13 @@ class TestMLAPagedAttentionWrapperPagedPath:
         runtime.zero_blocks([0, 1, 2])
         mx.eval(*runtime.storage.buffers)
         paged_cache = runtime.kv_cache
-        assert not paged_cache.has_dense_pages
+        assert not (
+            runtime.storage.tensors["layers.1.self_attn"]
+            .transpose(1, 2)
+            .squeeze(2)
+            .is_contiguous()
+        )
+        assert paged_cache.has_strided_pages
         wrapper = MLAPagedAttentionWrapper(inner, 0, paged_cache)
 
         def run_paged(tokens: mx.array, *, offset: int, context_len: int) -> mx.array:
@@ -620,7 +626,7 @@ _KERNEL_V_DIM = 128
 
 
 class _KernelDimsAbsorbedInner(nn.Module):
-    """Absorbed-MLA inner stub shaped to match the single-pass kernel
+    """Absorbed-MLA inner stub shaped to match the paged MLA kernel
     instantiation (kv_lora_rank=512, qk_rope_head_dim=64). Used by the
     routing admission tests so ``_can_use_kernel`` actually exercises
     the accept path."""
@@ -628,7 +634,7 @@ class _KernelDimsAbsorbedInner(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.q_lora_rank = None
-        self.num_heads = 8  # multiple of 2 so _pick_heads_per_tg returns 2
+        self.num_heads = 8
         self.q_head_dim = _KERNEL_NOPE_DIM + _KERNEL_ROPE_DIM
         self.qk_nope_head_dim = _KERNEL_NOPE_DIM
         self.qk_rope_head_dim = _KERNEL_ROPE_DIM
@@ -665,7 +671,7 @@ def _make_decode_ctx(num_seqs: int = 1) -> SimpleNamespace:
 
 
 class TestDecodePathLog:
-    """At warm-up the MLA runtime says whether decode takes the single-pass
+    """At warm-up the MLA runtime says whether decode takes the paged MLA
     kernel, and why not when it doesn't."""
 
     def _warm_up(
@@ -699,15 +705,16 @@ class TestDecodePathLog:
     def test_logs_the_kernel(self, monkeypatch) -> None:
         lines = self._warm_up(monkeypatch, kernel_env=True)
 
-        assert "Metal: MLA decode-only batches take the single-pass Metal kernel" in (
-            lines
-        )
+        assert (
+            "Metal: MLA decode rows (pure and mixed batches) take the "
+            "paged MLA Metal kernel"
+        ) in lines
 
     def test_logs_the_env_switch_when_off(self, monkeypatch) -> None:
         lines = self._warm_up(monkeypatch, kernel_env=False)
 
         assert (
-            "Metal: MLA decode-only batches take the MLX SDPA path on 2 of 2 layers "
+            "Metal: MLA decode rows take the MLX SDPA path on 2 of 2 layers "
             "(VLLM_METAL_MLA_KERNEL is off)"
         ) in lines
 
@@ -715,7 +722,7 @@ class TestDecodePathLog:
         lines = self._warm_up(monkeypatch, kernel_env=False, patches=2)
 
         assert (
-            "Metal: MLA decode-only batches take the MLX SDPA path on 2 of 2 layers "
+            "Metal: MLA decode rows take the MLX SDPA path on 2 of 2 layers "
             "(VLLM_METAL_MLA_KERNEL is off)"
         ) in lines
 
@@ -723,13 +730,13 @@ class TestDecodePathLog:
         lines = self._warm_up(monkeypatch, kernel_env=True, kv_lora_rank=256)
 
         assert (
-            "Metal: MLA decode-only batches take the MLX SDPA path on 2 of 2 layers "
+            "Metal: MLA decode rows take the MLX SDPA path on 2 of 2 layers "
             "(kv_lora_rank 256, the kernel takes 512)"
         ) in lines
 
 
 class TestSinglePassRouting:
-    """Focused tests for the env-gated single-pass kernel fast path.
+    """Focused tests for the env-gated paged MLA kernel fast path.
     Each test exercises one admission rule of ``_can_use_kernel`` —
     no exhaustive cell sweeps. Per the alignment with reviewers on
     ``Ship one kernel, prove it wins'', the kernel routing is a
@@ -756,7 +763,7 @@ class TestSinglePassRouting:
         )
 
     @pytest.mark.parametrize("padded", [False, True])
-    def test_shared_cache_requires_dense_pages(self, monkeypatch, padded) -> None:
+    def test_shared_cache_accepts_strided_pages(self, monkeypatch, padded) -> None:
         monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
         runtime = HybridPagedAttentionRuntime(
             hybrid_plan=make_bailing_hybrid_plan(2, head_dim=128 if padded else 4),
@@ -766,11 +773,21 @@ class TestSinglePassRouting:
             runtime, 2, block_size=16, head_dim=_LATENT_DIM, mla=True
         )
         cache = runtime.kv_cache
+        assert cache.has_strided_pages is True
         wrapper = MLAPagedAttentionWrapper(_KernelDimsAbsorbedInner(), 0, cache)
-
         assert (
-            wrapper._can_use_kernel(wrapper._inner, cache, _make_decode_ctx())
-            is not padded
+            wrapper._can_use_kernel(wrapper._inner, cache, _make_decode_ctx()) is True
+        )
+
+    def test_non_strided_cache_rejects(self, monkeypatch) -> None:
+        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+        wrapper = _make_kernel_dims_wrapper()
+        wrapper._mla_latent_cache.has_strided_pages = False
+        assert (
+            wrapper._can_use_kernel(
+                wrapper._inner, wrapper._mla_latent_cache, _make_decode_ctx()
+            )
+            is False
         )
 
     def test_non_absorbed_rejects(self, monkeypatch) -> None:
@@ -851,23 +868,6 @@ class TestSinglePassRouting:
                 wrapper._inner, wrapper._mla_latent_cache, prefill_ctx
             )
             is False
-        )
-
-    @pytest.mark.parametrize(
-        "num_heads,batch_size,expected_g",
-        [
-            (1, 1, 1),  # odd num_heads → fall back to G=1
-            (16, 1, 1),  # B=1 small H → G=1 (better single-TG utilization)
-            (16, 8, 2),  # B*H ≳ 30 → G=2 wins
-            (32, 1, 2),  # B=1 but H≥32 → G=2 saturates GPU
-        ],
-    )
-    def test_pick_heads_per_tg(
-        self, num_heads: int, batch_size: int, expected_g: int
-    ) -> None:
-        assert (
-            MLAPagedAttentionWrapper._pick_heads_per_tg(num_heads, batch_size)
-            == expected_g
         )
 
 
@@ -993,7 +993,9 @@ class TestMLAPerForwardMetadata:
 
         def fake_kernel(**kwargs):
             calls.append(kwargs)
-            return mx.zeros(kwargs["q_nope"].shape, dtype=kwargs["q_nope"].dtype)
+            t, h, d = kwargs["q_nope"].shape
+            shape = (h, t, d) if kwargs.get("head_major_out") else (t, h, d)
+            return mx.zeros(shape, dtype=kwargs["q_nope"].dtype)
 
         monkeypatch.setattr("vllm_metal.metal.metal_mla_paged_attention", fake_kernel)
 
@@ -1022,28 +1024,25 @@ class TestMLAPerForwardMetadata:
         q_pe = mx.random.normal((1, 8, 2, _KERNEL_ROPE_DIM)).astype(mx.float16)
 
         mx.eval(
-            wrapper0._kernel_fast_path_single_pass(
-                inner, cache, 0, q_nope, q_pe, ctx, seq_len=2
-            )
+            wrapper0._kernel_mqa_forward(inner, cache, 0, q_nope, q_pe, ctx, seq_len=2)
         )
         mx.eval(
-            wrapper1._kernel_fast_path_single_pass(
-                inner, cache, 1, q_nope, q_pe, ctx, seq_len=2
-            )
+            wrapper1._kernel_mqa_forward(inner, cache, 1, q_nope, q_pe, ctx, seq_len=2)
         )
 
         assert len(calls) == 2
         first, second = calls
-        for key in ("block_tables", "context_lens", "cu_seqlens_q"):
+        for key in ("block_tables", "context_lens"):
             assert second[key] is first[key]
+        assert first["max_seq_len"] == 20
+        assert first["total_ctx_tokens"] == 25
+        assert first["head_major_out"] is True
 
         block_tables = first["block_tables"]
         assert block_tables.dtype == mx.int32
         assert block_tables.tolist() == [[0, 0], [1, 2]]
         assert first["context_lens"].dtype == mx.uint32
         assert first["context_lens"].tolist() == [5, 20]
-        assert first["cu_seqlens_q"].dtype == mx.int32
-        assert first["cu_seqlens_q"].tolist() == [0, 1, 2]
 
     def test_fresh_context_rebuilds(self) -> None:
         inner = _MinimalMLAInner()

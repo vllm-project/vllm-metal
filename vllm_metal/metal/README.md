@@ -67,7 +67,7 @@ pure decode retains its existing kernel. There is no separate packed user switch
 | `pagedattention_tiled.metal` | Tiled Flash-Attention-style kernel using simdgroup 8×8 MMA; shares the paged-attention library. |
 | `pagedattention_nax.metal` | Optional M5 NAX paged-prefill kernel using MPP tensor operations. |
 | `turboquant.metal` | TurboQuant encode/scatter and dequantization helpers: asymmetric uniform K quantization and Lloyd-Max V quantization with FWHT rotation. |
-| `mla.metal` | Single-pass paged Multi-head Latent Attention. |
+| `mla.metal` | Head-tiled `simdgroup_matrix` paged Multi-head Latent Attention with analytical Split-KV and LSE reduce. |
 | `gdn_linear_attention.metal` | GDN (gated delta-net) linear-attention kernel for hybrid models. |
 | `gdn_state_scatter.metal` | Scatter or zero cache/state rows, including updates to shared upstream storage. |
 | `gdn_conv1d_silu_decode.metal` | Lazy GDN decode: causal conv1d + SiLU. |

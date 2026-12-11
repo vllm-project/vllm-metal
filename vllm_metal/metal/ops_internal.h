@@ -209,16 +209,34 @@ std::tuple<array, array> reshape_and_cache_primitive_fn(
 array gdn_state_scatter_primitive_fn(
     const array& pool, const array& src, const array& dst_ids,
     bool zero = false, bool paged = false);
+struct MlaSplitPlan {
+  int num_kv_splits;
+  int split_len;
+};
+MlaSplitPlan compute_mla_num_kv_splits(
+    int gpu_cores,
+    int sgs_per_tg,
+    size_t static_shmem_bytes,
+    size_t max_shmem_bytes,
+    int max_seq_len,
+    int64_t total_ctx_tokens,
+    int per_seq_head_blocks,
+    int num_seqs,
+    int num_heads,
+    int kv_lora_rank,
+    int num_kv_splits_override = 0);
 array mla_paged_attention_primitive_fn(
     const array& q_nope,
     const array& q_pe,
     const array& latent_cache,
     const array& block_tables,
     const array& context_lens,
-    const array& cu_seqlens_q,
     int block_size,
     float scale,
-    int heads_per_tg);
+    int max_seq_len,
+    int64_t total_ctx_tokens = 0,
+    bool head_major_out = false,
+    int num_kv_splits_override = 0);
 std::tuple<array, array> gdn_linear_attention_primitive_fn(
     const array& q, const array& k, const array& v,
     const array& g, const array& beta, const array& state_pool,
