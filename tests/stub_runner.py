@@ -16,12 +16,16 @@ from vllm.v1.core.sched.output import NewRequestData
 import vllm_metal.v1.model_runner as mr
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
+from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
+from vllm_metal.attention.runtime.families.shortconv import SHORTCONV_STATE_KIND
 from vllm_metal.attention.runtime.hybrid_plan import (
     ATTENTION_LAYER,
     STATE_LAYER,
+    ConvStateGeometry,
     HybridLayerPlan,
     HybridRuntimePlan,
     RecurrentStateGeometry,
+    StateFamilySpec,
     StateKindPlan,
 )
 from vllm_metal.v1.cache_policy import ModelCachePolicy
@@ -513,6 +517,34 @@ def make_nemotron_hybrid_plan(
         {**NEMOTRON_H_TINY_ARGS, "hybrid_override_pattern": pattern},
         len(pattern),
         state_dtypes,
+    )
+
+
+def make_gdn_shortconv_hybrid_plan() -> HybridRuntimePlan:
+    """Build a plan with GDN state on layer 0 and ShortConv state on layer 1."""
+    return HybridRuntimePlan(
+        layers=HybridLayerPlan(layer_roles=(STATE_LAYER, STATE_LAYER, ATTENTION_LAYER)),
+        family=StateFamilySpec(label="gdn+conv", supports_prefix_caching=False),
+        state_kinds=(
+            StateKindPlan(
+                spec=GDN_STATE_KIND,
+                layer_indices=(0,),
+                geometry=RecurrentStateGeometry(
+                    conv_kernel_dim=2,
+                    conv_dim=4,
+                    num_v_heads=1,
+                    value_head_dim=4,
+                    key_head_dim=32,
+                ),
+                state_dtypes=(torch.float32, torch.float32),
+            ),
+            StateKindPlan(
+                spec=SHORTCONV_STATE_KIND,
+                layer_indices=(1,),
+                geometry=ConvStateGeometry(conv_kernel_dim=2, conv_dim=4),
+                state_dtypes=(torch.float32,),
+            ),
+        ),
     )
 
 

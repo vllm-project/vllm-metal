@@ -3,28 +3,16 @@ from __future__ import annotations
 
 import mlx.core as mx
 import numpy as np
-import torch
 
 from tests.stub_runner import (
     initialize_hybrid_runtime,
     make_gdn_hybrid_plan,
+    make_gdn_shortconv_hybrid_plan,
     make_state_cache,
 )
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import PagedAttentionContext
-from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
-from vllm_metal.attention.runtime.families.shortconv import SHORTCONV_STATE_KIND
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
-from vllm_metal.attention.runtime.hybrid_plan import (
-    ATTENTION_LAYER,
-    STATE_LAYER,
-    ConvStateGeometry,
-    HybridLayerPlan,
-    HybridRuntimePlan,
-    RecurrentStateGeometry,
-    StateFamilySpec,
-    StateKindPlan,
-)
 from vllm_metal.attention.state import AlignStateManager
 
 BLOCK = 4
@@ -260,31 +248,9 @@ def test_sleep_release_discards_pending_state_and_restore_zeroes_it():
 
 
 def test_stale_update_never_overwrites_a_block_reused_by_another_kind():
-    plan = HybridRuntimePlan(
-        layers=HybridLayerPlan(layer_roles=(STATE_LAYER, STATE_LAYER, ATTENTION_LAYER)),
-        family=StateFamilySpec(label="gdn+conv", supports_prefix_caching=False),
-        state_kinds=(
-            StateKindPlan(
-                spec=GDN_STATE_KIND,
-                layer_indices=(0,),
-                geometry=RecurrentStateGeometry(
-                    conv_kernel_dim=2,
-                    conv_dim=4,
-                    num_v_heads=1,
-                    value_head_dim=4,
-                    key_head_dim=32,
-                ),
-                state_dtypes=(torch.float32, torch.float32),
-            ),
-            StateKindPlan(
-                spec=SHORTCONV_STATE_KIND,
-                layer_indices=(1,),
-                geometry=ConvStateGeometry(conv_kernel_dim=2, conv_dim=4),
-                state_dtypes=(torch.float32,),
-            ),
-        ),
+    runtime = HybridPagedAttentionRuntime(
+        hybrid_plan=make_gdn_shortconv_hybrid_plan(), dtype=mx.float32
     )
-    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
     initialize_hybrid_runtime(runtime, 8)
     gdn, conv = runtime.state_caches
     reused_block = 3
