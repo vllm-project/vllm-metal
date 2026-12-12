@@ -148,8 +148,8 @@ def test_single_request_with_head_major_projections(
     table, anchor = [5, 2, 7, 1], mx.array([11])
     for length in (7, 17, 41):
         features = [mx.random.normal((1, length, 64)).astype(dtype) for _ in range(3)]
-        cache.write_context([f[0] for f in features], [(table, 0, length)])
-        actual = draft(anchor, [(table, length)])
+        cache.write_context([f[0] for f in features], [((table,), 0, length)])
+        actual = draft(anchor, [((table,), length)])
         hidden = _torch_forward(
             reference.backbone, reference.block_embeddings(anchor, width), features
         )
@@ -218,7 +218,7 @@ def _check_ragged_proposals(
                     for n in lengths
                 ]
             tails = features
-            spans = [(t, 0, n) for t, n in zip(tables, lengths, strict=True)]
+            spans = [((t,), 0, n) for t, n in zip(tables, lengths, strict=True)]
         else:
             # Only the anchor + accepted target rows become committed features.
             counts = [1, min(width + 1, 3)]
@@ -227,7 +227,7 @@ def _check_ragged_proposals(
                 for n in counts
             ]
             spans = [
-                (t, start, n)
+                ((t,), start, n)
                 for t, start, n in zip(tables, lengths, counts, strict=True)
             ]
             features = [
@@ -242,7 +242,9 @@ def _check_ragged_proposals(
             [mx.concatenate([f[i][0] for f in tails]) for i in range(3)], spans
         )
         anchors = mx.array([11 + step, 21 + step])
-        actual = draft(anchors, list(zip(tables, lengths, strict=True)))
+        actual = draft(
+            anchors, [((t,), n) for t, n in zip(tables, lengths, strict=True)]
+        )
         mx.eval(actual, *cache.storage.buffers)
         for row, feature in enumerate(features):
             anchor = anchors[row : row + 1]
@@ -314,8 +316,8 @@ def test_ragged_proposals_without_corrected_logits(draft_topk):
 def test_one_token_proposal_uses_one_lookahead_slot_at_page_boundary():
     model, cache = make_cache()
     features = [mx.random.normal((1, 15, 64)).astype(mx.float16) for _ in range(3)]
-    cache.write_context([f[0] for f in features], [([2], 0, 15)])
-    actual = cache.compile_draft(num_draft_tokens=1)(mx.array([4]), [([2], 15)])
+    cache.write_context([f[0] for f in features], [(([2],), 0, 15)])
+    actual = cache.compile_draft(num_draft_tokens=1)(mx.array([4]), [(([2],), 15)])
     mx.eval(actual, *cache.storage.buffers)
     hidden = _torch_forward(
         model.backbone, model.block_embeddings(mx.array([4]), 1), features
@@ -343,7 +345,9 @@ def test_one_token_proposal_uses_one_lookahead_slot_at_page_boundary():
 def test_invalid_lookahead_rejected_before_writing(width, blocks, length):
     _, cache = make_cache()
     with pytest.raises((ValueError, RuntimeError)):
-        cache.compile_draft(num_draft_tokens=width)(mx.array([4]), [(blocks, length)])
+        cache.compile_draft(num_draft_tokens=width)(
+            mx.array([4]), [((blocks,), length)]
+        )
     assert torch.all(cache.storage.tensors["target"] == 7)
     for name in ("dspark_layers.0.self_attn", "dspark_layers.1.self_attn"):
         assert torch.all(torch.isnan(cache.storage.tensors[name]))
@@ -368,7 +372,7 @@ def test_invalid_candidate_limit_rejected_before_compilation(draft_topk):
 def test_feature_precision_rejected_before_any_cache_write():
     _, cache = make_cache()
     with pytest.raises(ValueError, match="precision"):
-        cache.write_context([mx.zeros((1, 64), dtype=mx.float32)] * 3, [([2], 0, 1)])
+        cache.write_context([mx.zeros((1, 64), dtype=mx.float32)] * 3, [(([2],), 0, 1)])
     for name in ("dspark_layers.0.self_attn", "dspark_layers.1.self_attn"):
         assert torch.all(torch.isnan(cache.storage.tensors[name]))
 
@@ -395,9 +399,9 @@ def test_compiled_block_replays_without_retracing_as_context_grows(
         features = [
             mx.random.normal((1, length, 64)).astype(mx.float16) for _ in range(3)
         ]
-        cache.write_context([f[0] for f in features], [(tables, 0, length)])
+        cache.write_context([f[0] for f in features], [((tables,), 0, length)])
         anchor = mx.array([step + 4])
-        result = draft(anchor, [(tables, length)])
+        result = draft(anchor, [((tables,), length)])
         mx.eval(result, *cache.storage.buffers)
         hidden = _torch_forward(
             model.backbone,
@@ -450,10 +454,13 @@ def test_block_anchored_windows_preserve_ragged_attention_during_growth_and_reus
             ]
             cache.write_context(
                 [mx.concatenate([row[i][0] for row in features]) for i in range(3)],
-                [(table, 0, n) for table, n in zip(tables, lengths, strict=True)],
+                [((table,), 0, n) for table, n in zip(tables, lengths, strict=True)],
             )
             anchors = mx.array([11, 12])
-            actual = draft(anchors, list(zip(tables, lengths, strict=True)))
+            actual = draft(
+                anchors,
+                [((table,), n) for table, n in zip(tables, lengths, strict=True)],
+            )
             mx.eval(actual, *cache.storage.buffers)
             for row, feature in enumerate(features):
                 hidden = _torch_forward(
@@ -563,5 +570,16 @@ def test_binding_rejects_layers_that_cannot_share_one_block_table(drafter, layou
     draft_spec = (
         dspark_spec(model) if drafter == "dspark" else dflash_spec(model.backbone)
     )
-    with pytest.raises(ValueError):
-        BlockDraftPagedCache(draft_spec, storage, names, max_model_len=64)
+    if layout == "separate_groups":
+        from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
+        from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+
+        proposer = BlockDraftProposer(
+            draft_spec, num_draft_tokens=3, controller=SpeculativeDecodeController()
+        )
+        proposer.layer_names = names
+        with pytest.raises(ValueError, match="group_index count"):
+            proposer.bind_cache(storage, group_index=0, max_model_len=64)
+    else:
+        with pytest.raises(ValueError):
+            BlockDraftPagedCache(draft_spec, storage, names, max_model_len=64)

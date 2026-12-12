@@ -142,7 +142,7 @@ def qualify(args):
         features = [mx.array(f).astype(mlx_dtype) for f in feature_values]
         cache.write_context(
             [f.reshape(-1, f.shape[-1]) for f in features],
-            [(tables[row], 0, length) for row in range(batch)],
+            [((tables[row],), 0, length) for row in range(batch)],
         )
         torch_features = torch.from_numpy(np.concatenate(feature_values, axis=-1)).to(
             torch_dtype
@@ -176,7 +176,7 @@ def qualify(args):
                     hidden, prev_token_ids=previous
                 )
             actual_tokens, actual_logits, actual_confidence = compiled[width](
-                anchors, [(tables[row], length) for row in range(batch)]
+                anchors, [((tables[row],), length) for row in range(batch)]
             )
             check_tokens(actual_tokens, tokens, actual_logits, logits)
             checks = {

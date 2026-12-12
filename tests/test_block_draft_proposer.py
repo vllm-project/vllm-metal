@@ -349,7 +349,7 @@ def test_exhausted_row_does_not_suppress_live_drafts(
     monkeypatch.setitem(proposer._drafts, 3, record_forward)
     result = proposer.propose(ctx)
     assert result is not None and result.req_ids == ["live"]
-    assert calls == [([2], [(live.block_ids[1], 15)])]
+    assert calls == [([2], [((live.block_ids[1],), 15)])]
     expected = _dense_tokens(
         proposer, mx.array([2]), [f[None, 15:] for f in features], 3
     )
@@ -444,7 +444,7 @@ def test_mixed_output_budgets_share_one_bounded_draft_batch(
     monkeypatch.setattr(proposer, "_compile_draft", record_compile)
     result = proposer.propose(ctx)
     assert result.req_ids == ["short", "long"]
-    assert calls == [(width, [3, 4], [([2, 3], 15), ([4, 5], 15)])]
+    assert calls == [(width, [3, 4], [(([2, 3],), 15), (([4, 5],), 15)])]
     expected = _dense_tokens(
         proposer, mx.array([3, 4]), [f[15:].reshape(2, 15, 64) for f in features], width
     ).tolist()
@@ -516,7 +516,7 @@ def test_first_prefill_draft_uses_sampled_anchor_at_absolute_position(
     features = _features(31)
     if start:
         proposer.cache.write_context(
-            [f[:start] for f in features], [(state.block_ids[1], 0, start)]
+            [f[:start] for f in features], [((state.block_ids[1],), 0, start)]
         )
     compile_draft = proposer._compile_draft
     calls = []
@@ -538,7 +538,7 @@ def test_first_prefill_draft_uses_sampled_anchor_at_absolute_position(
     # The final prompt token is 1; the target has already emitted anchor 2 at
     # position 31. A cached suffix must preserve that absolute position and
     # must not draft from the final prompt token or ingest anchor 2 twice.
-    assert calls == [([2], [(state.block_ids[1], 31)])]
+    assert calls == [([2], [((state.block_ids[1],), 31)])]
 
 
 @pytest.mark.parametrize("prefix_caching", [False, True])
@@ -593,7 +593,9 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
         block_ids=[[0, 1], [5, 2, 7, 1]],
     )
     features = _features(31)
-    built.cache.write_context([f[:16] for f in features], [(state.block_ids[1], 0, 16)])
+    built.cache.write_context(
+        [f[:16] for f in features], [((state.block_ids[1],), 0, 16)]
+    )
     ctx = _prefill(state, [f[16:] for f in features], 16, True)
     if prefix_caching:
         assert built.propose(ctx) is not None

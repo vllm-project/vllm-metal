@@ -189,6 +189,7 @@ def load_draft_weights(
     path: Path,
     *,
     model_name: str,
+    weight_file: str | None = None,
     strip_prefix: str = "",
     skip: frozenset[str] = frozenset(),
 ) -> None:
@@ -198,12 +199,19 @@ def load_draft_weights(
     ``strip_prefix`` removes a model-side namespace when deriving checkpoint names;
     DSpark's shared backbone is nested under ``backbone.`` only in the model.
     ``skip`` names checkpoint tensors the model deliberately does not own.
+    ``weight_file`` selects one named file instead of requiring a single file.
     """
-    files = sorted(path.glob("*.safetensors"))
-    if len(files) != 1 or (path / "model.safetensors.index.json").exists():
-        raise ValueError(
-            f"{model_name} qualification requires one unsharded safetensors file"
-        )
+    if weight_file is not None:
+        candidate = path / weight_file
+        if not candidate.is_file():
+            raise ValueError(f"{model_name} checkpoint is missing {weight_file}")
+        files = [candidate]
+    else:
+        files = sorted(path.glob("*.safetensors"))
+        if len(files) != 1 or (path / "model.safetensors.index.json").exists():
+            raise ValueError(
+                f"{model_name} qualification requires one unsharded safetensors file"
+            )
     parameters = cast(list[tuple[str, mx.array]], tree_flatten(model.parameters()))
     names = {name.removeprefix(strip_prefix): name for name, _ in parameters}
     if len(names) != len(parameters):
