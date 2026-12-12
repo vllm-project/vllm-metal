@@ -45,9 +45,7 @@ the work, particularly speculative acceptance or MoE routing.
 
 With `--ignore-eos` and one output length, concurrent closed-loop requests
 that start together finish on the same decode step, and their replacements
-then arrive and prefill together. In
-[#1540](https://github.com/vllm-project/vllm-metal/issues/1540) this raised
-target-only median TTFT several-fold and its throughput by a few percent.
+then arrive and prefill together, which inflates target-only TTFT.
 Speculative decoding staggers requests because accepted lengths differ, so the
 two arms run under different arrival patterns. For concurrent comparisons, vary
 the output length with the same seed in each arm, for example
