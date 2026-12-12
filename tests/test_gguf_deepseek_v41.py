@@ -582,3 +582,71 @@ def test_mxfp4_tensor_is_lossless():
 
     assert np.array_equal(np.array(rows), dense)
     np.testing.assert_allclose(np.array(out), np.array(want), rtol=1e-5, atol=1e-5)
+
+
+def _packed_step(runtime, model, segments, req_ids, offsets):
+    """Run one packed step the way the runner does; return per-request logits."""
+    from vllm_metal.attention.context import (
+        PagedAttentionContext,
+        clear_context,
+        set_context,
+    )
+
+    bounds = [0]
+    for tokens in segments:
+        bounds.append(bounds[-1] + len(tokens))
+    ctx = PagedAttentionContext(
+        slot_mapping=[], offsets=list(offsets), cu_seqlens=bounds
+    )
+    set_context(ctx)
+    try:
+        runtime.populate_step_context(req_ids=list(req_ids), ctx=ctx)
+        ids = mx.array([[t for tokens in segments for t in tokens]])
+        logits = model(ids, cache=None).logits
+        outputs = [logits]
+        runtime.extend_forward_eval_outputs(outputs)
+        mx.eval(outputs)
+    finally:
+        clear_context()
+    return [logits[:, lo:hi] for lo, hi in zip(bounds[:-1], bounds[1:], strict=True)]
+
+
+def test_runtime_keeps_one_cache_per_request(tiny_gguf):
+    from vllm_metal.attention.runtime.deepseek_v41 import (
+        DeepseekV41Plan,
+        DeepseekV41Runtime,
+        DeepseekV41TextModel,
+    )
+
+    tmp_path, _ = tiny_gguf
+    lm = (
+        ds.DeepseekV41GGUFLoader(
+            tmp_path / "tiny-00001-of-00002.gguf", config_dir=tmp_path
+        )
+        .load()
+        .language_model
+    )
+    model = DeepseekV41TextModel(lm)
+    runtime = DeepseekV41Runtime(DeepseekV41Plan(max_num_seqs=2, max_model_len=64))
+    runtime.patch_model(model)
+    a = list(range(10, 30))
+    b = list(range(100, 107))
+
+    # Step 1: a's first chunk and b's whole prompt; step 2: a's rest and b's decode.
+    step1 = _packed_step(runtime, model, [a[:12], b], ["a", "b"], [0, 0])
+    step2 = _packed_step(runtime, model, [[5], a[12:]], ["b", "a"], [7, 12])
+
+    def alone(prompt_chunks):
+        cache = lm.make_cache()
+        return [lm(mx.array([c]), cache=cache).logits for c in prompt_chunks]
+
+    want_a = alone([a[:12], a[12:]])
+    want_b = alone([b, [5]])
+    assert mx.array_equal(step1[0], want_a[0])
+    assert mx.array_equal(step2[1], want_a[1])
+    assert mx.array_equal(step1[1], want_b[0])
+    assert mx.array_equal(step2[0], want_b[1])
+
+    runtime.release_requests({"a"})
+    with pytest.raises(RuntimeError, match="cannot be rebuilt"):
+        _packed_step(runtime, model, [[1]], ["a"], [20])
