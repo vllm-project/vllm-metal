@@ -67,6 +67,7 @@ At `max_model_len=32768` on Llama-3.2-1B, the default `q8_0/q3_0` configuration 
 
 - **MHA and hybrid (SDPA + GDN linear attention) models are supported.** In hybrid models, only the SDPA layers are compressed; GDN recurrent state retains its configured state dtypes and is not quantized by TurboQuant.
 - **MLA models are not supported.** Enabling `turboquant` on an MLA model raises `NotImplementedError` at startup rather than silently falling back.
+- **Models with attention sinks (GPT-OSS, Flint) are not supported.** Enabling `turboquant` on them raises `NotImplementedError` at startup.
 - **Head dim must be 64, 128, 256, or 512** — sizes supported by the FWHT Metal kernel. Models outside this set are not supported yet.
 - Quality is model-dependent. For production use, spot-check perplexity with your target config before rolling out aggressive settings (`int2`, `q2_0`).
 
