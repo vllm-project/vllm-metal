@@ -89,6 +89,25 @@ _TINY_QWEN3_5_TEXT_CONFIG = {
     "linear_conv_kernel_dim": 4,
     "full_attention_interval": 4,
 }
+# MiniCPM-V 4.7 puts a Qwen3.5 text config, fp32 recurrent state included,
+# behind its own architecture name.
+_TINY_MINICPMV4_7_CONFIG = {
+    "architectures": ["MiniCPMV4_7ForConditionalGeneration"],
+    "model_type": "minicpmv4_7",
+    "text_config": {
+        **{k: v for k, v in _TINY_QWEN3_5_TEXT_CONFIG.items() if k != "architectures"},
+        "mamba_ssm_dtype": "float32",
+    },
+    "vision_config": {
+        "model_type": "minicpmv4_7_vision",
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "patch_size": 14,
+        "image_size": 70,
+    },
+}
 
 
 @pytest.fixture(autouse=True)
@@ -2019,6 +2038,20 @@ class TestMetalPlatform:
             cache_config.block_size,
             cache_config.mamba_block_size,
         ) == (16, CacheConfig.DEFAULT_BLOCK_SIZE)
+
+    def test_minicpmv_keeps_its_float32_recurrent_state(self, tmp_path) -> None:
+        """vLLM applies a Qwen3.5 config's mamba_ssm_dtype only for Qwen3.5
+        architecture names; MiniCPM-V needs the same hook."""
+        (tmp_path / "config.json").write_text(json.dumps(_TINY_MINICPMV4_7_CONFIG))
+        reset_config()
+        try:
+            vllm_config = EngineArgs(
+                model=str(tmp_path), skip_tokenizer_init=True, max_model_len=2048
+            ).create_engine_config()
+        finally:
+            reset_config()
+
+        assert vllm_config.cache_config.mamba_ssm_cache_dtype == "float32"
 
     @pytest.mark.parametrize("model_type", ["nemotron_h", "granitemoehybrid"])
     def test_check_and_update_config_downgrades_prefix_caching_for_slot_keyed_families(

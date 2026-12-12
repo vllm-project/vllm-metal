@@ -23,6 +23,7 @@ from vllm_metal.hub import HubCache
 from vllm_metal.multimodal.lfm2_vl import Lfm2VlMultimodalAdapter
 from vllm_metal.multimodal.lfm3_audio import Lfm3AudioMultimodalAdapter
 from vllm_metal.multimodal.lfm3_vl import Lfm3VlMultimodalAdapter
+from vllm_metal.multimodal.minicpmv import MiniCPMVMultimodalAdapter
 from vllm_metal.multimodal.paddleocr_vl import PaddleOCRVLMultimodalAdapter
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 from vllm_metal.v1.model_adapter import (
@@ -882,6 +883,8 @@ class TestNormalizeModelConfig:
             ("auto", "idefics3", "Idefics3ForConditionalGeneration"),
             # d1 checkpoints share LFM3-VL's model_type but have no adapter.
             ("auto", "lfm3_vl", "D1Model"),
+            # MiniCPM-V 2.x-4.5: mlx-vlm has no model for them.
+            ("auto", "minicpmv", "MiniCPMV"),
             ("multimodal-native", "gemma4", "Gemma4ForConditionalGeneration"),
         ],
     )
@@ -923,6 +926,9 @@ class TestNormalizeModelConfig:
             ("lfm2_vl", "Lfm2VlForConditionalGeneration"),
             ("lfm3_vl", "Lfm3VlForConditionalGeneration"),
             ("lfm3_audio", "Lfm3AudioForConditionalGeneration"),
+            ("minicpmv4_6", "MiniCPMV4_6ForConditionalGeneration"),
+            ("minicpmv4_7", "MiniCPMV4_7ForConditionalGeneration"),
+            ("minicpm_ocr", "MiniCPMOcrForConditionalGeneration"),
         ],
     )
     def test_native_adapter_family_keeps_media_limits(
@@ -1171,6 +1177,31 @@ class TestBuildMultimodalAdapter:
         adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
 
         assert isinstance(adapter, Lfm2VlMultimodalAdapter)
+        assert adapter.text_model() is language_model
+
+    @pytest.mark.parametrize(
+        ("model_type", "architecture"),
+        [
+            ("minicpmv4_6", "custom"),
+            ("minicpm_ocr", "custom"),
+            ("custom", "MiniCPMV4_7ForConditionalGeneration"),
+        ],
+    )
+    def test_builds_minicpmv_adapter(self, model_type: str, architecture: str) -> None:
+        language_model = _PaddleOCRLanguageModelStub()
+        model = SimpleNamespace(
+            config=SimpleNamespace(vision_config=SimpleNamespace(patch_size=14)),
+            vision_tower=object(),
+            vit_merger=object(),
+            merger=object(),
+            language_model=language_model,
+            get_vision_embedding=lambda *a, **k: [],
+        )
+        hf_config = SimpleNamespace(model_type=model_type, architectures=[architecture])
+
+        adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
+
+        assert isinstance(adapter, MiniCPMVMultimodalAdapter)
         assert adapter.text_model() is language_model
 
     def test_builds_lfm2_vl_adapter_from_architecture(self) -> None:
