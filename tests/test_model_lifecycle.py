@@ -228,6 +228,99 @@ def _make_lifecycle(
     return lifecycle, runner
 
 
+class TestDtypeDiagnostics:
+    def test_disjoint_parameter_and_kv_dtypes_warn_without_evaluating_weights(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        model = nn.Linear(2, 2)
+        model.set_dtype(mx.float16)
+        model.packed_weight = mx.zeros((1,), dtype=mx.uint32)
+        monkeypatch.setattr(
+            model_lifecycle.mx,
+            "eval",
+            Mock(side_effect=AssertionError("dtype inspection evaluated weights")),
+        )
+        caplog.set_level("INFO")
+
+        model_lifecycle._log_parameter_and_kv_dtypes(
+            model, torch.bfloat16, mx.bfloat16, mx.bfloat16
+        )
+
+        assert "model config=bfloat16; load target=bfloat16" in caplog.text
+        assert "floating parameters [float16=2]" in caplog.text
+        assert "KV cache=bfloat16" in caplog.text
+        assert "No loaded model-weight dtype matches the bfloat16 KV" in caplog.text
+        assert "mlx.core." not in caplog.text
+        assert "torch." not in caplog.text
+        assert "packed_weight" not in caplog.text
+
+    def test_norm_dtype_match_does_not_hide_matrix_kv_mismatch(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        model = nn.Linear(2, 2, bias=False)
+        model.weight = model.weight.astype(mx.float16)
+        model.norm = mx.zeros((2,), dtype=mx.bfloat16)
+        caplog.set_level("INFO")
+
+        model_lifecycle._log_parameter_and_kv_dtypes(
+            model, torch.bfloat16, mx.bfloat16, mx.bfloat16
+        )
+
+        assert "bfloat16=1" in caplog.text
+        assert "float16=1" in caplog.text
+        assert "No loaded model-weight dtype matches" in caplog.text
+
+    def test_matrix_kv_match_does_not_warn_for_other_float_parameters(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        model = nn.Linear(2, 2)
+        model.weight = model.weight.astype(mx.bfloat16)
+        model.bias = model.bias.astype(mx.float32)
+        caplog.set_level("INFO")
+
+        model_lifecycle._log_parameter_and_kv_dtypes(
+            model, torch.bfloat16, mx.bfloat16, mx.bfloat16
+        )
+
+        assert "bfloat16=1" in caplog.text
+        assert "float32=1" in caplog.text
+        assert "No loaded model-weight dtype matches" not in caplog.text
+
+    def test_non_module_model_stubs_skip_diagnostics(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level("INFO")
+
+        model_lifecycle._log_parameter_and_kv_dtypes(
+            SimpleNamespace(), torch.float16, mx.float16, mx.float16
+        )
+
+        assert caplog.text == ""
+
+    def test_generation_load_logs_against_effective_kv_dtype(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        model = nn.Linear(2, 2)
+        model.set_dtype(mx.float16)
+        model.args = _TEXT_MODEL_ARGS
+        _stub_generation_model(monkeypatch, config=_text_config(), model=model)
+        lifecycle, runner = _make_lifecycle(
+            model_config=_runner_model_config(dtype=torch.bfloat16)
+        )
+        caplog.set_level("INFO")
+
+        lifecycle.load()
+
+        assert runner.kv_cache_dtype == mx.bfloat16
+        assert "model config=bfloat16; load target=bfloat16" in caplog.text
+        assert "floating parameters [float16=2]" in caplog.text
+        assert "No loaded model-weight dtype matches" in caplog.text
+
+
 class TestModelLifecycle:
     def test_cache_dimensions_come_from_nested_language_config(self):
         lifecycle, _ = _make_lifecycle()
