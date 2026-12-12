@@ -92,8 +92,10 @@ class AlignStateManager:
             )
         num_groups = len(state_block_ids[0]) if state_block_ids else 0
 
-        # Prefix caching materializes checkpoints. Without it, compact decode
-        # updates stay pending until a slot is copied, reset, or released.
+        # Publish prefix-cache updates before planning slot motion. Their
+        # evaluation is deferred to the checkpoint boundaries below. Without
+        # prefix caching, compact updates stay pending until a slot is copied,
+        # reset, or released.
         if self._prefix_caching:
             self._state_cache.apply_pending_states()
 
@@ -120,14 +122,22 @@ class AlignStateManager:
                     )
                 dst = row[dst_idx]
                 dst_ids.append(dst)
+                crosses_block = False
                 if num_computed == 0:
                     zero_ids.append(dst)
-                    continue
-                src_idx = (num_computed - 1) // self._block_size
-                src = row[src_idx]
-                if src != dst:
-                    copy_src.append(src)
-                    copy_dst.append(dst)
+                else:
+                    src_idx = (num_computed - 1) // self._block_size
+                    crosses_block = src_idx != dst_idx
+                    src = row[src_idx]
+                    if src != dst:
+                        copy_src.append(src)
+                        copy_dst.append(dst)
+                if self._prefix_caching and (
+                    crosses_block
+                    or num_scheduled > self._block_size
+                    or (num_computed + num_scheduled) % self._block_size == 0
+                ):
+                    self._needs_materialize = True
 
             layer_indices = self._state_cache.layers_for_group_ordinal(group)
             self._state_cache.zero_slots(zero_ids, layer_indices)
@@ -135,7 +145,6 @@ class AlignStateManager:
             group_mappings.append(dst_ids)
 
         ctx.state_group_slot_mappings = tuple(group_mappings)
-        self._needs_materialize |= self._prefix_caching
 
     def extend_forward_eval_outputs(self, outputs: list[mx.array]) -> None:
         """Append authoritative state arrays that the forward mutates."""
