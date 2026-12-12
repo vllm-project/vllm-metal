@@ -6,8 +6,8 @@
 #   * metadata / ops.penalties / ops.bad_words / ops.logprobs /
 #     ops.topk_topp_sampler import from the sibling vendored copies.
 #   * the ROCm-only aiter fused sample path (mixed_sample_eligible /
-#     _aiter_raw_fused_sample), speculative bonus-token combining, and the
-#     thinking-budget hook are omitted (unused on Metal).
+#     _aiter_raw_fused_sample), CPU-platform greedy_argmax, speculative bonus
+#     token combining, and thinking-budget hook are omitted (unused on Metal).
 #   * imports regrouped by the repo formatter.
 #   * specific-token gathering also accepts tensor indices from mixed batches.
 """A layer that samples the next tokens from the model's outputs."""
@@ -17,7 +17,6 @@ from collections.abc import Mapping
 import torch
 import torch.nn as nn
 from vllm.config.model import LogprobsMode
-from vllm.platforms import current_platform
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.outputs import LogprobsTensors, SamplerOutput
 
@@ -244,8 +243,6 @@ class Sampler(nn.Module):
 
     @staticmethod
     def greedy_sample(logits: torch.Tensor) -> torch.Tensor:
-        if current_platform.is_cpu():
-            return torch.ops._C.greedy_argmax(logits)
         return logits.argmax(dim=-1).view(-1)
 
     def sample(
