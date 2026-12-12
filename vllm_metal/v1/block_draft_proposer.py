@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
@@ -25,6 +27,7 @@ from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import get_model_download_path
 from vllm_metal.v1.block_draft_paged import BlockDraftPagedCache, BlockDraftSpec
 from vllm_metal.v1.dflash import dflash_spec, load_dflash
+from vllm_metal.v1.dflash2 import dflash2_spec, is_dflash2_checkpoint, load_dflash2
 from vllm_metal.v1.draft_checkpoint import validate_num_draft_tokens
 from vllm_metal.v1.dspark import DSparkModel, dspark_spec, load_dspark
 from vllm_metal.v1.inkling2_dspark import inkling2_dspark_spec, load_inkling2_dspark
@@ -160,12 +163,75 @@ class BlockDraftProposer:
         raise NotImplementedError(f"Unsupported block draft method {method!r}")
 
     @classmethod
+    def _validate_sampling_options(cls, runner: MetalModelRunner, *, name: str) -> None:
+        spec = runner.vllm_config.speculative_config
+        assert spec is not None and spec.draft_model_config is not None
+        if (
+            spec.enable_adaptive_verification
+            or spec.draft_sample_method != "greedy"
+            or spec.rejection_sample_method != "standard"
+        ):
+            raise NotImplementedError(
+                f"{name} on Metal requires greedy drafting and standard verification "
+                "without adaptive verification"
+            )
+
+    @classmethod
+    def _validate_checkpoint_options(
+        cls, runner: MetalModelRunner, *, name: str, bundled: bool = False
+    ) -> None:
+        spec = runner.vllm_config.speculative_config
+        assert spec is not None and spec.draft_model_config is not None
+        # The MLX loader reads draft weights as stored. A draft bundled in the
+        # target checkpoint inherits the target's method, which only describes
+        # that checkpoint; any other method would be silently ignored.
+        stored = runner.model_config.quantization if bundled else None
+        if spec.quantization not in (None, stored) or (
+            spec.draft_model_config.quantization not in (None, stored)
+        ):
+            raise NotImplementedError(
+                f"{name} on Metal requires an unquantized draft checkpoint"
+            )
+        if spec.kv_cache_dtype not in (None, "auto"):
+            requested_dtype = {
+                "float16": mx.float16,
+                "bfloat16": mx.bfloat16,
+            }.get(spec.kv_cache_dtype)
+            if requested_dtype is None or requested_dtype != runner.kv_cache_dtype:
+                raise NotImplementedError(
+                    f"{name} on Metal requires draft KV in the target activation precision"
+                )
+
+    @classmethod
+    def _is_dflash2(cls, runner: MetalModelRunner, checkpoint_path: str) -> bool:
+        spec = runner.vllm_config.speculative_config
+        assert spec is not None and spec.draft_model_config is not None
+        hf_config = spec.draft_model_config.hf_config
+        if getattr(hf_config, "architectures", None) == ["DFlash2DraftModel"]:
+            return True
+        config_file = Path(checkpoint_path) / "config.json"
+        if not config_file.is_file():
+            return False
+        raw = json.loads(config_file.read_text(encoding="utf-8"))
+        return isinstance(raw, dict) and is_dflash2_checkpoint(raw)
+
+    @classmethod
     def _build_dflash(cls, runner: MetalModelRunner) -> BlockDraftProposer:
+        cls._validate_sampling_options(runner, name="DFlash")
+        cls._validate_checkpoint_options(runner, name="DFlash")
         path = cls._checkpoint_path(runner)
-        model = load_dflash(
-            path,
-            target_config=runner.model_config.hf_config.to_dict(),
-        )
+        target_cfg = runner.model_config.hf_config.to_dict()
+        if cls._is_dflash2(runner, path):
+            dflash2_model = load_dflash2(path, target_config=target_cfg)
+            return cls._from_spec(
+                runner,
+                dflash2_spec(dflash2_model, target_model=runner._forward_model),
+            )
+        if getattr(runner, "inkling2_plan", None) is not None:
+            raise NotImplementedError(
+                "Inkling 2 targets support only DFlash2 checkpoints for method='dflash'"
+            )
+        model = load_dflash(path, target_config=target_cfg)
         target = runner._forward_model
         project = (
             target.model.embed_tokens.as_linear
@@ -181,15 +247,7 @@ class BlockDraftProposer:
     def _build_dspark(cls, runner: MetalModelRunner) -> BlockDraftProposer:
         spec = runner.vllm_config.speculative_config
         assert spec is not None and spec.draft_model_config is not None
-        if (
-            spec.enable_adaptive_verification
-            or spec.draft_sample_method != "greedy"
-            or spec.rejection_sample_method != "standard"
-        ):
-            raise NotImplementedError(
-                "DSpark on Metal requires greedy drafting and standard verification "
-                "without adaptive verification"
-            )
+        cls._validate_sampling_options(runner, name="DSpark")
         hf_config = spec.draft_model_config.hf_config
         draft_topk = spec.dspark_draft_topk
         if draft_topk is None:
@@ -211,25 +269,7 @@ class BlockDraftProposer:
         bundled_inkling = is_inkling2 and (
             spec.draft_model_config.model == runner.model_config.model
         )
-        # The MLX loader reads draft weights as stored. A draft bundled in the
-        # target checkpoint inherits the target's method, which only describes
-        # that checkpoint; any other method would be silently ignored.
-        stored = runner.model_config.quantization if bundled_inkling else None
-        if spec.quantization not in (None, stored) or (
-            spec.draft_model_config.quantization not in (None, stored)
-        ):
-            raise NotImplementedError(
-                "DSpark on Metal requires an unquantized draft checkpoint"
-            )
-        if spec.kv_cache_dtype not in (None, "auto"):
-            requested_dtype = {
-                "float16": mx.float16,
-                "bfloat16": mx.bfloat16,
-            }.get(spec.kv_cache_dtype)
-            if requested_dtype is None or requested_dtype != runner.kv_cache_dtype:
-                raise NotImplementedError(
-                    "DSpark on Metal requires draft KV in the target activation precision"
-                )
+        cls._validate_checkpoint_options(runner, name="DSpark", bundled=bundled_inkling)
         path = cls._checkpoint_path(
             runner,
             allow_patterns=["config.json", "mtp.safetensors"]

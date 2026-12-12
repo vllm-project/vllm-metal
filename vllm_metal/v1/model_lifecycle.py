@@ -612,7 +612,10 @@ class ModelLifecycle:
             config = runner.vllm_config
             spec = config.speculative_config
             if (
-                (spec is not None and getattr(spec, "method", None) != "dspark")
+                (
+                    spec is not None
+                    and getattr(spec, "method", None) not in ("dflash", "dspark")
+                )
                 or config.lora_config is not None
                 or config.parallel_config.pipeline_parallel_size != 1
                 or config.kv_transfer_config is not None
@@ -621,7 +624,7 @@ class ModelLifecycle:
                 raise NotImplementedError(
                     "Inkling Mini currently requires single-GPU text generation "
                     "without LoRA, KV transfer, TurboQuant, or unsupported "
-                    "speculative methods (only dspark is supported)."
+                    "speculative methods (only dflash and dspark are supported)."
                 )
             runner.inkling2_plan = Inkling2Plan.from_config(runner.model.config)
             runner.model_args["vocab_size"] = runner.model.config.unpadded_vocab_size
