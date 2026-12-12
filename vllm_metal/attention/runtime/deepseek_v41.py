@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import mlx.core as mx
@@ -70,12 +71,244 @@ class _Pool:
     block_size: int
 
 
+def compile_decode_moe(language_model: nn.Module) -> int:
+    """Run every MoE block's one-token call as one compiled graph.
+
+    A decode step is launch-bound: each MoE block is ~40 small kernels (gate,
+    top-k, three expert gathers, SwiGLU, FP8 fake-quant, shared expert), and
+    ``mx.compile`` fuses its elementwise chains. Only the ``(batch, 1, hidden)``
+    shape is compiled, so prefill chunks of every length stay eager instead of
+    compiling a graph per length. Returns how many blocks were wrapped.
+    """
+    wrapped = 0
+    for layer in language_model.layers:
+        moe = getattr(layer, "ffn", None)
+        if moe is None or isinstance(moe, _DecodeCompiledMoE):
+            continue
+        moe.__class__ = _make_decode_compiled(type(moe))
+        wrapped += 1
+    return wrapped
+
+
+class _DecodeCompiledMoE:
+    """Marker base for MoE blocks whose decode call is compiled."""
+
+
+_COMPILED_CLASSES: dict[type, type] = {}
+
+
+def _make_decode_compiled(base: type) -> type:
+    cls = _COMPILED_CLASSES.get(base)
+    if cls is not None:
+        return cls
+
+    def call(self, x: mx.array, image_mask: mx.array | None = None) -> mx.array:
+        if x.ndim != 3 or x.shape[1] != 1:
+            return base.__call__(self, x, image_mask)
+        fn = self.__dict__.get("_decode_fn")
+        if fn is None:
+            fn = mx.compile(lambda x, m: base.__call__(self, x, m))
+            object.__setattr__(self, "_decode_fn", fn)
+        if image_mask is None:
+            image_mask = mx.zeros(x.shape[:2], dtype=mx.bool_)
+        return fn(x, image_mask)
+
+    cls = type(
+        f"DecodeCompiled{base.__name__}",
+        (_DecodeCompiledMoE, base),
+        {"__call__": call},
+    )
+    _COMPILED_CLASSES[base] = cls
+    return cls
+
+
+# One decode query against the sliding window plus the indexer's Top-K pooled
+# latents, as mlx-vlm's ``_sparse_pooled_attention`` computes it for one token
+# (FP32 scores, a per-head sink in the softmax denominator, masked keys
+# weighted zero), fused into one kernel: one 256-thread threadgroup per head.
+# The eager graph is ~15 small kernels per layer.
+_SPARSE_DECODE_SOURCE = """
+    // One pass, online softmax: each of the 8 simdgroups folds every 8th key
+    // into its own running max / sum / output (lane holds dims lane + 32*i),
+    // then the threadgroup merges the 8 partial states with the sink.
+    constexpr uint D = 512;
+    uint h = threadgroup_position_in_grid.x;
+    uint t = thread_position_in_threadgroup.x;
+    uint lane = t & 31u;
+    uint sg = t >> 5;
+    uint n_window = uint(window_shape[1]);
+    uint n_topk = uint(topk_shape[0]);
+    uint n = n_window + n_topk;
+    threadgroup float part_out[8 * D];
+    threadgroup float part_m[8];
+    threadgroup float part_l[8];
+
+    float qv[16];
+    float acc[16];
+    for (uint i = 0; i < 16; ++i) {
+        qv[i] = q[h * D + i * 32u + lane] * scale[0];
+        acc[i] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (uint j = sg; j < n; j += 8u) {
+        device const T* kp;
+        bool valid;
+        if (j < n_window) {
+            valid = window_valid[j] != 0;
+            kp = window + (size_t)j * D;
+        } else {
+            int r = topk[j - n_window];
+            valid = r >= 0;
+            kp = pooled + (size_t)(valid ? r : 0) * D;
+        }
+        if (!valid) continue;  // uniform across the simdgroup
+        float kv[16];
+        float dot = 0.0f;
+        for (uint i = 0; i < 16; ++i) {
+            kv[i] = float(kp[i * 32u + lane]);
+            dot += qv[i] * kv[i];
+        }
+        dot = simd_sum(dot);
+        float m_new = max(m, dot);
+        float corr = exp(m - m_new);
+        float p = exp(dot - m_new);
+        l = l * corr + p;
+        for (uint i = 0; i < 16; ++i) acc[i] = acc[i] * corr + p * kv[i];
+        m = m_new;
+    }
+    for (uint i = 0; i < 16; ++i) part_out[sg * D + i * 32u + lane] = acc[i];
+    if (lane == 0) {
+        part_m[sg] = m;
+        part_l[sg] = l;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float sink = sinks[h];
+    float big = sink;
+    for (uint s = 0; s < 8; ++s) big = max(big, part_m[s]);
+    float w[8];
+    float total = exp(sink - big);
+    for (uint s = 0; s < 8; ++s) {
+        w[s] = part_l[s] > 0.0f ? exp(part_m[s] - big) : 0.0f;
+        total += w[s] * part_l[s];
+    }
+    for (uint d = t; d < D; d += 256u) {
+        float o = 0.0f;
+        for (uint s = 0; s < 8; ++s) o += w[s] * part_out[s * D + d];
+        out[h * D + d] = o / total;
+    }
+"""
+_SPARSE_DECODE_MAX_KEYS = 1024
+
+
+@lru_cache(maxsize=1)
+def _sparse_decode_kernel() -> Any:
+    return mx.fast.metal_kernel(
+        name="deepseek_v41_sparse_decode_attention",
+        input_names=["q", "window", "window_valid", "pooled", "topk", "sinks", "scale"],
+        output_names=["out"],
+        source=_SPARSE_DECODE_SOURCE,
+    )
+
+
+def sparse_decode_attention(
+    q: mx.array,
+    window: mx.array,
+    pool: mx.array,
+    indices: mx.array,
+    window_mask: mx.array,
+    scale: float,
+    sinks: mx.array,
+) -> mx.array | None:
+    """Fused one-token sparse attention, or None when the shapes don't fit it.
+
+    ``q`` is ``(1, heads, 1, 512)``, ``window`` ``(1, W, 512)``, ``pool``
+    ``(1, P, 512)``, ``indices`` ``(1, 1, K)`` (-1 = no key) and
+    ``window_mask`` broadcasts to ``(1, 1, 1, W)``. Returns float32
+    ``(1, heads, 1, 512)``.
+    """
+    batch, heads, length, dim = q.shape
+    if (
+        batch != 1
+        or length != 1
+        or dim != 512
+        or window.shape[0] != 1
+        or pool.shape[0] != 1
+        or indices.shape[:2] != (1, 1)
+        or window.shape[1] + indices.shape[2] > _SPARSE_DECODE_MAX_KEYS
+        or window.dtype != pool.dtype
+        or window_mask.size != window.shape[1]
+    ):
+        return None
+    (out,) = _sparse_decode_kernel()(
+        inputs=[
+            q.astype(mx.float32).reshape(heads, dim),
+            window,
+            window_mask.reshape(-1).astype(mx.uint8),
+            pool,
+            indices.reshape(-1).astype(mx.int32),
+            sinks.astype(mx.float32),
+            mx.array([scale], dtype=mx.float32),
+        ],
+        template=[("T", window.dtype)],
+        output_shapes=[(heads, dim)],
+        output_dtypes=[mx.float32],
+        grid=(heads * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+    )
+    return out.reshape(1, heads, 1, dim)
+
+
+def fuse_decode_sparse_attention(language_model: nn.Module) -> int:
+    """Route each attention layer's one-token sparse attention to the fused kernel."""
+    wrapped = 0
+    for layer in language_model.layers:
+        attn = getattr(layer, "attn", None)
+        if attn is None or isinstance(attn, _FusedSparseAttention):
+            continue
+        attn.__class__ = _make_fused_attention(type(attn))
+        wrapped += 1
+    return wrapped
+
+
+class _FusedSparseAttention:
+    """Marker base for attention layers using the fused decode kernel."""
+
+
+_FUSED_CLASSES: dict[type, type] = {}
+
+
+def _make_fused_attention(base: type) -> type:
+    cls = _FUSED_CLASSES.get(base)
+    if cls is not None:
+        return cls
+
+    def _sparse_attention(self, q, window, pool, indices, window_mask):
+        out = sparse_decode_attention(
+            q, window, pool, indices, window_mask, self.scale, self.attn_sink
+        )
+        if out is None:
+            return base._sparse_attention(self, q, window, pool, indices, window_mask)
+        return out.astype(q.dtype)
+
+    cls = type(
+        f"FusedSparse{base.__name__}",
+        (_FusedSparseAttention, base),
+        {"_sparse_attention": _sparse_attention},
+    )
+    _FUSED_CLASSES[base] = cls
+    return cls
+
+
 class DeepseekV41TextModel(nn.Module):
     """The text model the runner calls; routes packed steps through the runtime."""
 
     def __init__(self, language_model: nn.Module) -> None:
         super().__init__()
         self.language_model = language_model
+        compile_decode_moe(language_model)
+        fuse_decode_sparse_attention(language_model)
         object.__setattr__(self, "_runtime", None)
 
     @property

@@ -650,3 +650,83 @@ def test_runtime_keeps_one_cache_per_request(tiny_gguf):
     runtime.release_requests({"a"})
     with pytest.raises(RuntimeError, match="cannot be rebuilt"):
         _packed_step(runtime, model, [[1]], ["a"], [20])
+
+
+def test_compiled_decode_moe_matches_eager(tiny_gguf):
+    from vllm_metal.attention.runtime.deepseek_v41 import compile_decode_moe
+
+    tmp_path, _ = tiny_gguf
+    lm = (
+        ds.DeepseekV41GGUFLoader(
+            tmp_path / "tiny-00001-of-00002.gguf", config_dir=tmp_path
+        )
+        .load()
+        .language_model
+    )
+
+    def run():
+        cache = lm.make_cache()
+        out = [lm(mx.array([list(range(10, 30))]), cache=cache).logits]
+        for tok in (5, 77, 3, 41):
+            out.append(lm(mx.array([[tok]]), cache=cache).logits)
+        mx.eval(out)
+        return out
+
+    eager = run()
+    assert compile_decode_moe(lm) == len(lm.layers)
+    assert compile_decode_moe(lm) == 0  # idempotent
+    compiled = run()
+    # The prompt runs eager either way; decode steps go through the compiled MoE.
+    assert mx.array_equal(compiled[0], eager[0])
+    for got, want in zip(compiled[1:], eager[1:], strict=True):
+        np.testing.assert_allclose(
+            np.array(got.astype(mx.float32)),
+            np.array(want.astype(mx.float32)),
+            rtol=0,
+            atol=1e-3 * float(mx.max(mx.abs(want))),
+        )
+
+
+@pytest.mark.parametrize(
+    ("n_window", "n_pool", "n_topk", "dtype"),
+    [(128, 300, 128, mx.bfloat16), (37, 2000, 512, mx.bfloat16), (5, 9, 4, mx.float32)],
+)
+def test_sparse_decode_attention_matches_eager(n_window, n_pool, n_topk, dtype):
+    from mlx_vlm.models.deepseek_v4.language import _sparse_pooled_attention
+
+    from vllm_metal.attention.runtime.deepseek_v41 import sparse_decode_attention
+
+    heads, dim, scale = 64, 512, 512**-0.5
+    mx.random.seed(n_window)
+    q = mx.random.normal((1, heads, 1, dim)) * 3
+    window = mx.random.normal((1, n_window, dim)).astype(dtype)
+    pool = mx.random.normal((1, n_pool, dim)).astype(dtype)
+    topk = mx.random.randint(0, n_pool, (1, 1, n_topk)).astype(mx.int32)
+    # Some unfilled Top-K slots and some out-of-window positions.
+    topk = mx.where(mx.arange(n_topk) % 7 == 3, -1, topk)
+    window_mask = (mx.arange(n_window) % 5 != 1)[None, None, None]
+    sinks = mx.random.normal((heads,))
+
+    got = sparse_decode_attention(q, window, pool, topk, window_mask, scale, sinks)
+    want = _sparse_pooled_attention(
+        q,
+        window[:, None],
+        pool,
+        topk,
+        window_mask,
+        (topk != -1)[:, None],
+        scale,
+        sinks,
+    )
+    assert got is not None and got.shape == want.shape
+    np.testing.assert_allclose(np.array(got), np.array(want), rtol=0, atol=2e-5)
+
+
+def test_sparse_decode_attention_declines_prefill_shapes():
+    from vllm_metal.attention.runtime.deepseek_v41 import sparse_decode_attention
+
+    q = mx.zeros((1, 64, 3, 512))
+    kv = mx.zeros((1, 8, 512))
+    idx = mx.zeros((1, 3, 4), dtype=mx.int32)
+    mask = mx.ones((1, 1, 3, 8), dtype=mx.bool_)
+    assert sparse_decode_attention(q, kv, kv, idx, mask, 1.0, mx.zeros(64)) is None
