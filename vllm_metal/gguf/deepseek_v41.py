@@ -22,6 +22,7 @@ stores each one in the original orientation, so no tensor is permuted.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -253,12 +254,63 @@ class GGUFMultiLinear(nn.Module):
         self.tensor.eval_arrays()
 
 
-@dataclass(frozen=True)
+_READ_CHUNK = 1 << 30
+# F_NOCACHE only keeps page-aligned reads out of the page cache (measured on
+# studio2: an unaligned 1 GB read cached 1.07 GB, an aligned one none), so
+# reads cover whole pages and the tensor is a view into that buffer.
+_PAGE = 16384
+
+
+def _pread_aligned(fd: int, offset: int, nbytes: int) -> np.ndarray:
+    """Bytes ``[offset, offset + nbytes)`` of ``fd``, read in whole pages."""
+    start = offset - offset % _PAGE
+    end = -(-(offset + nbytes) // _PAGE) * _PAGE
+    buf = np.empty(end - start, np.uint8)
+    view = memoryview(buf)
+    done = 0
+    while done < len(view):
+        n = os.preadv(fd, [view[done : done + _READ_CHUNK]], start + done)
+        if n <= 0:
+            break  # end of file inside the last page
+        done += n
+    if start + done < offset + nbytes:
+        raise GGUFLoadError(f"Short GGUF read at byte {start + done}")
+    head = offset - start
+    return buf[head : head + nbytes]
+
+
+def _open_uncached(path: Path) -> int:
+    """Open a shard so loading reads bypass the page cache (macOS F_NOCACHE).
+
+    Each weight is read once into its own buffer; caching the file pages on
+    top would double the load's footprint until the kernel reclaims them.
+    """
+    fd = os.open(path, os.O_RDONLY)
+    nocache = getattr(fcntl, "F_NOCACHE", None)
+    if nocache is not None:
+        fcntl.fcntl(fd, nocache, 1)
+    return fd
+
+
+@dataclass
 class _Tensor:
     name: str
     qtype: QT
     shape: tuple[int, ...]  # logical, outermost first
-    data: np.ndarray
+    fd: int
+    offset: int  # absolute byte offset in the shard
+    raw_shape: tuple[int, ...]
+    raw_dtype: np.dtype
+    _data: np.ndarray | None = None
+
+    @property
+    def data(self) -> np.ndarray:
+        """The tensor's bytes, read on first use into one private buffer."""
+        if self._data is None:
+            nbytes = int(np.prod(self.raw_shape)) * self.raw_dtype.itemsize
+            raw = _pread_aligned(self.fd, self.offset, nbytes)
+            self._data = raw.view(self.raw_dtype).reshape(self.raw_shape)
+        return self._data
 
 
 def _decode_linear(t: _Tensor) -> Any:
@@ -440,14 +492,21 @@ class DeepseekV41GGUFLoader:
 
     # ---- tensors ----------------------------------------------------------
     def _tensors(self, readers: list[gguf.GGUFReader]) -> Iterator[_Tensor]:
-        for reader in readers:
-            for t in reader.tensors:
-                yield _Tensor(
-                    name=t.name,
-                    qtype=QT(t.tensor_type),
-                    shape=tuple(int(d) for d in reversed(t.shape)),
-                    data=t.data,
-                )
+        for reader, path in zip(readers, self._paths, strict=True):
+            fd = _open_uncached(path)
+            try:
+                for t in reader.tensors:
+                    yield _Tensor(
+                        name=t.name,
+                        qtype=QT(t.tensor_type),
+                        shape=tuple(int(d) for d in reversed(t.shape)),
+                        fd=fd,
+                        offset=int(t.data_offset),
+                        raw_shape=tuple(t.data.shape),
+                        raw_dtype=t.data.dtype,
+                    )
+            finally:
+                os.close(fd)
 
     @staticmethod
     def _resolve(root: Any, path: str) -> tuple[Any, str]:
