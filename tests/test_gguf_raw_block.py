@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for the raw-block GGUF tensor and its K-quant, IQ3_XXS and IQ2 kernels.
+"""Tests for the raw-block GGUF tensor and its K-quant, IQ3 and IQ2 kernels.
 
 K-quant fixtures are built as raw blocks field-by-field because gguf-py
 cannot quantize K-quants; ``gguf.quants.dequantize`` stays the authoritative
@@ -26,11 +26,15 @@ _RAW_QTYPES = [
     GGMLQuantizationType.IQ2_S,
     GGMLQuantizationType.IQ2_XS,
     GGMLQuantizationType.IQ2_XXS,
+    GGMLQuantizationType.IQ3_S,
 ]
 _FAST_QTYPES = (
     GGMLQuantizationType.Q2_K,
     GGMLQuantizationType.Q3_K,
     GGMLQuantizationType.Q6_K,
+    GGMLQuantizationType.IQ3_XXS,
+    GGMLQuantizationType.IQ3_S,
+    GGMLQuantizationType.IQ2_S,
 )
 
 
@@ -63,6 +67,7 @@ def _make_raw_tensor(
         GGMLQuantizationType.IQ2_S,
         GGMLQuantizationType.IQ2_XS,
         GGMLQuantizationType.IQ2_XXS,
+        GGMLQuantizationType.IQ3_S,
     ):
         raw = build_iq_grid_blocks(rows, cols, qtype)
     else:
@@ -82,6 +87,7 @@ def _make_raw_tensor(
         (GGMLQuantizationType.IQ2_S, 2, 82),
         (GGMLQuantizationType.IQ2_XS, 2, 74),
         (GGMLQuantizationType.IQ2_XXS, 2, 66),
+        (GGMLQuantizationType.IQ3_S, 3, 110),
     ],
 )
 def test_contract_matches_logical_shape(qtype, bits, block_bytes):
@@ -354,8 +360,8 @@ def _assert_close_to(out: mx.array, expected: mx.array) -> None:
 )
 def test_gather_matmul_matches_expert_oracle(monkeypatch, qtype, fast_flag, tokens):
     # SwitchGLU's unsorted call: x (B, L, 1, 1, in) routed by indices (B, L, k).
-    # Fast SIMD K-quants switch to dense above 8 assignments/expert; legacy and
-    # IQ raw-block qtypes keep the 2 assignments/expert cutoff even with =1.
+    # Fast SIMD qtypes switch to dense above 8 assignments/expert; legacy
+    # kernels (and IQ2_XS/IQ2_XXS) keep the 2 assignments/expert cutoff.
     monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", fast_flag)
     uses_fast = fast_flag == "1" and qtype in _FAST_QTYPES
     dequantizes = (tokens * 2) > (8 if uses_fast else 2) * _NUM_EXPERTS
