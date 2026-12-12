@@ -1,6 +1,7 @@
 # Override vLLM's Torch pin for upstream MPS submission improvements:
 # https://github.com/pytorch/pytorch/pull/200181
+# Nightlies leave the index after about 60 days; pin torch 2.16.0 once it is on PyPI.
 --extra-index-url https://download.pytorch.org/whl/nightly/cpu
-torch==2.16.0.dev20261013
-torchvision==0.30.0.dev20261013
-torchaudio==2.11.0.dev20261013
+torch==2.16.0.dev20261130
+torchvision==0.30.0.dev20261130
+torchaudio==2.11.0.dev20261130
