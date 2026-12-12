@@ -19,8 +19,8 @@ from vllm.v1.kv_cache_interface import (
 
 from tests.test_dflash import _config, _torch_forward
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.v1.dflash import DFlashModel
-from vllm_metal.v1.dflash_paged import DFlashPagedCache
+from vllm_metal.v1.block_draft_paged import BlockDraftPagedCache
+from vllm_metal.v1.dflash import DFlashModel, dflash_spec
 
 
 def make_cache(dtype=mx.float16, *, block_size=16):
@@ -69,7 +69,12 @@ def make_cache(dtype=mx.float16, *, block_size=16):
     )
     for tensor in storage.tensors.values():
         tensor.fill_(7)
-    cache = DFlashPagedCache(model, storage, names[1:], max_model_len=64)
+    cache = BlockDraftPagedCache(
+        dflash_spec(model, embed=embed, project=embed.as_linear),
+        storage,
+        names[1:],
+        max_model_len=64,
+    )
     return model, embed, cache
 
 
@@ -105,8 +110,8 @@ def test_compiled_ragged_blocks_rejection_and_page_reuse(
         actual = draft(anchors, list(zip(tables, lengths, strict=True)))
         mx.eval(actual, *cache.storage.buffers)
         for row, feature in enumerate(features):
-            embedding = model._draft_embeddings(
-                anchors[row : row + 1], num_draft_tokens, embed
+            embedding = cache.spec.head.embed_block(
+                anchors[row : row + 1], num_draft_tokens, embed=embed
             )
             reference = _torch_forward(model, embedding, feature)[:, 1:]
             expected = embed.as_linear(mx.array(reference).astype(dtype))

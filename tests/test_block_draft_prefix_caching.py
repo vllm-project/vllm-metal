@@ -30,8 +30,9 @@ from tests.test_block_draft_proposer import (
 from tests.test_dflash_paged import make_cache
 from tests.test_dspark_paged import make_cache as make_dspark_cache
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.v1.dflash_proposer import DFlashProposer
-from vllm_metal.v1.dspark_proposer import DSparkProposer
+from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
+from vllm_metal.v1.dflash import dflash_spec
+from vllm_metal.v1.dspark import dspark_spec
 from vllm_metal.v1.model_runner import RequestState
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 
@@ -45,10 +46,12 @@ def runtime(request):
     }
     if request.param == "dspark":
         model, cache = make_dspark_cache()
-        proposer = DSparkProposer(model, **common)
+        proposer = BlockDraftProposer(dspark_spec(model), **common)
     else:
         model, embed, cache = make_cache()
-        proposer = DFlashProposer(model, embed=embed, project=embed.as_linear, **common)
+        proposer = BlockDraftProposer(
+            dflash_spec(model, embed=embed, project=embed.as_linear), **common
+        )
     # Distinct target/draft groups make a partial group miss observable.
     spec = cache.storage.specs["target"]
     names = ["target", *proposer.layer_names]

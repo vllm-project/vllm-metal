@@ -145,6 +145,45 @@ def speculators_layout(
     return merged, windows, not non_causal
 
 
+def validate_anchor_metadata(anchors: mx.array, *, name: str = "Block draft") -> None:
+    """Check shape/dtype without reading token values; safe during compilation."""
+    if (
+        anchors.ndim != 1
+        or anchors.size < 1
+        or not mx.issubdtype(anchors.dtype, mx.integer)
+    ):
+        raise ValueError(f"{name} anchors must be a nonempty integer vector")
+
+
+def validate_anchors(
+    anchors: mx.array, vocab_size: int, *, name: str = "Block draft"
+) -> None:
+    """Synchronously validate external anchor token IDs against vocab_size."""
+    validate_anchor_metadata(anchors, name=name)
+    # Python integers avoid narrowing the vocabulary bound. Check wide IDs
+    # before the block embedding converts them, so overflow cannot hide invalid IDs.
+    min_anchor = cast(int, anchors.min().item())
+    max_anchor = cast(int, anchors.max().item())
+    if min_anchor < 0 or max_anchor >= vocab_size:
+        raise ValueError(f"{name} anchor token is outside the target vocabulary")
+
+
+def validate_num_draft_tokens(
+    num_draft_tokens: int,
+    block_size: int,
+    *,
+    extra_slots: int = 0,
+    name: str = "Block draft",
+) -> None:
+    if (
+        type(num_draft_tokens) is not int
+        or not 1 <= num_draft_tokens <= block_size - extra_slots
+    ):
+        raise ValueError(
+            f"{name} num_draft_tokens must fit the trained block_size ({block_size})"
+        )
+
+
 def load_draft_weights(
     model: nn.Module,
     path: Path,

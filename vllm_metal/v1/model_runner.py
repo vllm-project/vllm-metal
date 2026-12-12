@@ -749,13 +749,11 @@ class MetalModelRunner:
 
         spec = self.vllm_config.speculative_config
         if spec is not None and spec.method in ("dflash", "dspark"):
-            from vllm_metal.v1.dflash_proposer import DFlashProposer
-            from vllm_metal.v1.dspark_proposer import DSparkProposer
+            from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
 
             # Load before memory profiling so draft weights count against the
             # same device budget. Cache views bind after scheduler planning.
-            proposer = DFlashProposer if spec.method == "dflash" else DSparkProposer
-            self._drafter = proposer.build(self)
+            self._drafter = BlockDraftProposer.build(self)
             self._aux_capture = self._drafter.target_capture(self._forward_model)
         elif spec is not None and spec.method == "draft_model":
             self._drafter = DraftModelProposer.build(

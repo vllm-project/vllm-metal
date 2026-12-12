@@ -8,7 +8,6 @@ import mlx.core as mx
 import pytest
 
 import tools.dflash_parity as dflash_parity
-import tools.dspark_paged_parity as dspark_paged_parity
 import tools.dspark_parity as dspark_parity
 from tools.attention_bench_utils import (
     compare,
@@ -47,9 +46,8 @@ def test_compare_distinguishes_exact_and_tolerated_matches():
     [
         dflash_parity.NATIVE_SOURCES,
         dspark_parity.NATIVE_SOURCES,
-        dspark_paged_parity.NATIVE_SOURCES,
     ],
-    ids=["dflash", "dspark", "dspark-paged"],
+    ids=["dflash", "dspark"],
 )
 def test_reports_hash_the_module_that_admits_the_weights(sources) -> None:
     # The report offers these hashes as evidence for the numbers it records.
