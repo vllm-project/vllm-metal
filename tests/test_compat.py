@@ -287,6 +287,17 @@ _VLLM_LFM3 = {
 }
 
 
+@pytest.fixture
+def metal_mlx_platform(monkeypatch):
+    import vllm.platforms as platforms
+
+    from vllm_metal.platform import MetalPlatform
+
+    monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
+    monkeypatch.setattr(platforms, "current_platform", MetalPlatform())
+
+
+@pytest.mark.usefixtures("metal_mlx_platform")
 class TestModelMetadataCompat:
     def test_inkling_config_uses_upstream_loop_validation(self, tmp_path):
         from vllm.models.inkling2.configs import Inkling2LoopMMConfig
@@ -311,15 +322,6 @@ class TestModelMetadataCompat:
         loaded = get_config(str(tmp_path), trust_remote_code=False)
         assert isinstance(loaded, Inkling2LoopMMConfig)
         assert loaded.get_text_config().num_loop_passes == 2
-
-    @pytest.fixture(autouse=True)
-    def metal_mlx(self, monkeypatch):
-        import vllm.platforms as platforms
-
-        from vllm_metal.platform import MetalPlatform
-
-        monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
-        monkeypatch.setattr(platforms, "current_platform", MetalPlatform())
 
     @pytest.fixture
     def registry(self, monkeypatch):
@@ -384,6 +386,38 @@ class TestModelMetadataCompat:
         assert registered == _VLLM_LFM3
 
 
+def _hide_config_registration(monkeypatch, model_type: str) -> None:
+    """Hide any Transformers config registration for ``model_type``."""
+    from transformers.models.auto import configuration_auto
+
+    config_mapping = configuration_auto.CONFIG_MAPPING
+    monkeypatch.setattr(config_mapping, "_mapping", dict(config_mapping._mapping))
+    monkeypatch.setattr(
+        config_mapping, "_extra_content", dict(config_mapping._extra_content)
+    )
+    config_mapping._mapping.pop(model_type, None)
+    config_mapping._extra_content.pop(model_type, None)
+
+
+@pytest.mark.parametrize(
+    "model_type", ["nanbeige", "qwen4_moe", "prism_hadamard_qwen35"]
+)
+def test_existing_config_registration_is_kept(
+    metal_mlx_platform, monkeypatch, model_type: str
+) -> None:
+    """Once Transformers knows a shimmed model type, the hook leaves it alone."""
+    from transformers import AutoConfig
+    from transformers.models.auto import configuration_auto
+
+    _hide_config_registration(monkeypatch, model_type)
+    existing = type("ExistingConfig", (), {"model_type": model_type})
+    AutoConfig.register(model_type, existing, exist_ok=True)
+
+    compat.register_model_compat()
+
+    assert configuration_auto.CONFIG_MAPPING[model_type] is existing
+
+
 def _write_nanbeige_config(path) -> None:
     (path / "config.json").write_text(
         json.dumps(
@@ -404,26 +438,8 @@ def _write_nanbeige_config(path) -> None:
 
 class TestNanbeigeCompat:
     @pytest.fixture(autouse=True)
-    def metal_mlx(self, monkeypatch):
-        import vllm.platforms as platforms
-
-        from vllm_metal.platform import MetalPlatform
-
-        monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
-        monkeypatch.setattr(platforms, "current_platform", MetalPlatform())
-
-    @pytest.fixture(autouse=True)
-    def without_nanbeige(self, monkeypatch):
-        """Hide any Nanbeige config registration in Transformers."""
-        from transformers.models.auto import configuration_auto
-
-        config_mapping = configuration_auto.CONFIG_MAPPING
-        monkeypatch.setattr(config_mapping, "_mapping", dict(config_mapping._mapping))
-        monkeypatch.setattr(
-            config_mapping, "_extra_content", dict(config_mapping._extra_content)
-        )
-        config_mapping._mapping.pop("nanbeige", None)
-        config_mapping._extra_content.pop("nanbeige", None)
+    def without_nanbeige(self, metal_mlx_platform, monkeypatch):
+        _hide_config_registration(monkeypatch, "nanbeige")
 
     def test_checkpoint_config_loads_and_pickles(self, tmp_path) -> None:
         """vllm.LLM sends the config to spawned EngineCore workers by pickle."""
@@ -439,17 +455,58 @@ class TestNanbeigeCompat:
         assert config.num_hidden_layers == 22
         assert config.num_loops == 2
 
-    def test_existing_registration_is_kept(self) -> None:
-        """Once Transformers knows nanbeige, the hook must leave it alone."""
+
+def _write_qwen4_moe_config(path) -> None:
+    text_config = {
+        "eos_token_id": 7,
+        "hidden_size": 64,
+        "num_hidden_layers": 4,
+        "layer_types": ["linear_attention"] * 3 + ["indexed_attention"],
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "vocab_size": 256,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "indexer_budget": 16,
+        "indexer_compress_ratio": 4,
+        "indexer_head_dim": 16,
+        "indexer_kv_heads": 1,
+        "indexer_n_heads": 2,
+        "ple_layer_ids": [2],
+    }
+    (path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "model_type": "qwen4_moe",
+                "text_config": {"model_type": "qwen4_moe_text", **text_config},
+                "vision_config": {"model_type": "qwen4_moe_vision", "depth": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+class TestQwen4MoeCompat:
+    @pytest.fixture(autouse=True)
+    def without_qwen4_moe(self, metal_mlx_platform, monkeypatch):
+        _hide_config_registration(monkeypatch, "qwen4_moe")
+
+    def test_checkpoint_config_loads_as_qwen4_exp_and_pickles(self, tmp_path) -> None:
+        """vllm.LLM sends the config to spawned EngineCore workers by pickle."""
+        import pickle
+
         from transformers import AutoConfig
-        from transformers.models.auto import configuration_auto
 
-        existing = type("ExistingConfig", (), {"model_type": "nanbeige"})
-        AutoConfig.register("nanbeige", existing, exist_ok=True)
-
+        _write_qwen4_moe_config(tmp_path)
         compat.register_model_compat()
+        config = pickle.loads(pickle.dumps(AutoConfig.from_pretrained(tmp_path)))
 
-        assert configuration_auto.CONFIG_MAPPING["nanbeige"] is existing
+        assert type(config).__name__ == "Qwen4ExpConfig"
+        assert config.model_type == "qwen4_exp"
+        assert config.text_config.model_type == "qwen4_exp_text"
+        assert config.text_config.ple_layer_ids == [2]
 
 
 def _write_prism_hadamard_config(
@@ -472,26 +529,8 @@ def _write_prism_hadamard_config(
 
 class TestPrismHadamardQwen35Compat:
     @pytest.fixture(autouse=True)
-    def metal_mlx(self, monkeypatch):
-        import vllm.platforms as platforms
-
-        from vllm_metal.platform import MetalPlatform
-
-        monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
-        monkeypatch.setattr(platforms, "current_platform", MetalPlatform())
-
-    @pytest.fixture(autouse=True)
-    def without_prism_hadamard(self, monkeypatch):
-        """Hide any prism_hadamard_qwen35 config registration in Transformers."""
-        from transformers.models.auto import configuration_auto
-
-        config_mapping = configuration_auto.CONFIG_MAPPING
-        monkeypatch.setattr(config_mapping, "_mapping", dict(config_mapping._mapping))
-        monkeypatch.setattr(
-            config_mapping, "_extra_content", dict(config_mapping._extra_content)
-        )
-        config_mapping._mapping.pop("prism_hadamard_qwen35", None)
-        config_mapping._extra_content.pop("prism_hadamard_qwen35", None)
+    def without_prism_hadamard(self, metal_mlx_platform, monkeypatch):
+        _hide_config_registration(monkeypatch, "prism_hadamard_qwen35")
 
     def test_vlm_config_loads_defaults_and_pickles(self, tmp_path) -> None:
         """vllm.LLM sends the config to spawned EngineCore workers by pickle."""
@@ -526,18 +565,6 @@ class TestPrismHadamardQwen35Compat:
         assert AutoConfig.from_pretrained(tmp_path).architectures == [
             "CustomQwen3_5Arch"
         ]
-
-    def test_existing_registration_is_kept(self) -> None:
-        """Once Transformers knows prism_hadamard_qwen35, leave it alone."""
-        from transformers import AutoConfig
-        from transformers.models.auto import configuration_auto
-
-        existing = type("ExistingConfig", (), {"model_type": "prism_hadamard_qwen35"})
-        AutoConfig.register("prism_hadamard_qwen35", existing, exist_ok=True)
-
-        compat.register_model_compat()
-
-        assert configuration_auto.CONFIG_MAPPING["prism_hadamard_qwen35"] is existing
 
 
 def _install_fake_qwen35_modules(monkeypatch, *, include_moe: bool):

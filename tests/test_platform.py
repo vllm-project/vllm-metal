@@ -91,6 +91,62 @@ _TINY_QWEN3_5_TEXT_CONFIG = {
 }
 
 
+# A shrunken qwen4_moe checkpoint config: vllm-metal's shim maps it onto
+# vLLM's Qwen4Exp model, as vllm#71659 does upstream.
+_TINY_QWEN4_MOE_CONFIG = {
+    "architectures": ["Qwen4MoeForConditionalGeneration"],
+    "model_type": "qwen4_moe",
+    "tie_word_embeddings": False,
+    "text_config": {
+        "model_type": "qwen4_moe_text",
+        "eos_token_id": 7,
+        "hidden_size": 64,
+        "num_hidden_layers": 4,
+        "layer_types": ["linear_attention"] * 3 + ["indexed_attention"],
+        "full_attention_interval": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "vocab_size": 256,
+        "max_position_embeddings": 4096,
+        "mamba_ssm_dtype": "float32",
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_conv_kernel_dim": 4,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 32,
+        "shared_expert_intermediate_size": 32,
+        "hc_count": 4,
+        "hc_lowrank": 16,
+        "indexer_budget": 16,
+        "indexer_compress_ratio": 4,
+        "indexer_head_dim": 16,
+        "indexer_kv_heads": 1,
+        "indexer_n_heads": 2,
+        "ple_layer_ids": [2],
+        "ple_embed_dim": 64,
+        "ple_conv_kernel_size": 4,
+        "ngram_size": 3,
+        "heads_per_ngram": 2,
+        "ngram_vocab_size_base": 101,
+        "split_ngram_parts": 2,
+        "make_ngram_vocab_size_divisible_by": 8,
+    },
+    "vision_config": {
+        "model_type": "qwen4_moe_vision",
+        "depth": 1,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_heads": 2,
+        "out_hidden_size": 64,
+        "num_position_embeddings": 16,
+    },
+}
+
+
 @pytest.fixture(autouse=True)
 def _isolate_mb_buffer_default(monkeypatch):
     """``check_and_update_config`` installs an env default when the machine
@@ -2672,6 +2728,45 @@ class TestMetalPlatform:
         )
         MetalPlatform.check_and_update_config(vllm_config)
         assert vllm_config.scheduler_config.disable_chunked_mm_input is False
+
+
+class TestQwen4HybridHook:
+    @pytest.mark.parametrize(("max_model_len", "shown"), [(None, 4096), (2049, 2049)])
+    def test_context_above_the_qwen4_cap_rejects(
+        self, tmp_path, max_model_len, shown
+    ) -> None:
+        (tmp_path / "config.json").write_text(json.dumps(_TINY_QWEN4_MOE_CONFIG))
+        engine_args = EngineArgs(
+            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=max_model_len
+        )
+        reset_config()
+        try:
+            with pytest.raises(NotImplementedError) as excinfo:
+                engine_args.create_engine_config()
+        finally:
+            reset_config()
+
+        assert str(excinfo.value) == (
+            f"vllm-metal does not support max_model_len={shown} for the 'qwen4' "
+            "hybrid family: it serves at most 2048 tokens per request. Pass "
+            "--max-model-len 2048 or less."
+        )
+
+    def test_qwen4_moe_resolves_to_qwen4_exp_with_float32_state(self, tmp_path) -> None:
+        (tmp_path / "config.json").write_text(json.dumps(_TINY_QWEN4_MOE_CONFIG))
+        reset_config()
+        try:
+            vllm_config = EngineArgs(
+                model=str(tmp_path), skip_tokenizer_init=True, max_model_len=2048
+            ).create_engine_config()
+        finally:
+            reset_config()
+
+        model_config = vllm_config.model_config
+        assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
+        assert model_config.hf_text_config.model_type == "qwen4_exp_text"
+        assert vllm_config.cache_config.mamba_ssm_cache_dtype == "float32"
+        assert vllm_config.cache_config.enable_prefix_caching is False
 
 
 class TestKvBudgetBytes:

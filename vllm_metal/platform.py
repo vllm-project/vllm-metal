@@ -823,6 +823,14 @@ class MetalPlatform(Platform):
             state_family = state_family_for_model_type(
                 model_config.hf_text_config.model_type
             )
+            max_model_len = state_family.max_model_len
+            if max_model_len is not None and model_config.max_model_len > max_model_len:
+                raise NotImplementedError(
+                    "vllm-metal does not support max_model_len="
+                    f"{model_config.max_model_len} for the {state_family.label!r} "
+                    f"hybrid family: it serves at most {max_model_len} tokens per "
+                    f"request. Pass --max-model-len {max_model_len} or less."
+                )
             if vllm_config.speculative_config is not None:
                 spec_method = vllm_config.speculative_config.method
                 if spec_method != "ngram" or state_family.label != "gdn":
