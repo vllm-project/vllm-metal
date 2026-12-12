@@ -387,12 +387,7 @@ class MetalPlatform(Platform):
                         "repetition_penalty",
                         params.repetition_penalty != 1 and not cls._serves_omni,
                     ),
-                    ("allowed_token_ids", bool(params.allowed_token_ids)),
                     ("bad_words", bool(params.bad_words)),
-                    # Both controls need an MPS override for MRv2's logit-bias kernel.
-                    # https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/gpu/sample/logit_bias.py#L225-L246
-                    ("logit_bias", bool(params.logit_bias)),
-                    ("min_tokens", params.min_tokens > 0),
                 )
                 if enabled
             ]
