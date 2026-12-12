@@ -73,7 +73,7 @@ from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
 from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
-from vllm_metal.v1.proposer import (
+from vllm_metal.v1.spec_decode.proposer import (
     _DECODE_INGEST_MAX_TOKENS,
     NoOwnKVProposer,
     validate_scheduler_blocks,
@@ -93,8 +93,8 @@ if TYPE_CHECKING:
         PrefillRequest,
         RequestState,
     )
-    from vllm_metal.v1.proposer import ProposeContext
     from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+    from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 logger = init_logger(__name__)
 
@@ -135,7 +135,7 @@ _SELECTIVE_LOGITS_MIN_ROWS = 16
 
 
 class DraftModelProposer(NoOwnKVProposer):
-    """:class:`vllm_metal.v1.proposer.MetalProposer` backed by a separate model."""
+    """:class:`vllm_metal.v1.spec_decode.proposer.MetalProposer` backed by a separate model."""
 
     def __init__(
         self,

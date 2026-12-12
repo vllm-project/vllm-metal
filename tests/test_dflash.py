@@ -14,7 +14,7 @@ from mlx.utils import tree_flatten
 from mlx_lm.models import qwen3
 
 from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture
-from vllm_metal.v1.dflash import (
+from vllm_metal.v1.spec_decode.dflash import (
     DFlashConfig,
     DFlashModel,
     DFlashTargetCapture,

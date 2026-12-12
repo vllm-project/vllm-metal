@@ -28,16 +28,16 @@ from tests.stub_runner import _grouping_config
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
 from vllm_metal.patches.inkling2_registry import MetalInkling2DSparkSpeculatorConfig
-from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
-from vllm_metal.v1.inkling2_dspark import (
+from vllm_metal.v1.model_runner import RequestState
+from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
+from vllm_metal.v1.spec_decode.inkling2_dspark import (
     Inkling2DSparkModel,
     inkling2_dspark_spec,
     load_inkling2_dspark,
     parse_inkling2_dspark_config,
 )
-from vllm_metal.v1.model_runner import RequestState
-from vllm_metal.v1.proposer import ProposeContext
-from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
 def _tiny_raw_config(*, hidden_size: int = 128, intermediate_size: int = 256) -> dict:

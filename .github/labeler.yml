@@ -18,10 +18,7 @@ kernel:
 speculative-decoding:
   - changed-files:
       - any-glob-to-any-file:
-          - 'vllm_metal/v1/{dflash,dspark,block_draft,draft_}*.py'
-          - 'vllm_metal/v1/*proposer.py'
-          - 'vllm_metal/v1/spec_decode.py'
-          - 'vllm_metal/spec_decode/**'
+          - 'vllm_metal/v1/spec_decode/**'
           - 'tools/{dflash,dspark,spec_decode,speculative,ngram}*.py'
           - 'docs/{dflash,dspark,speculative_decoding}.md'
 

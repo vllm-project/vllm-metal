@@ -25,14 +25,24 @@ from vllm_metal.metal.constants import KERNEL_BLOCK_SIZES
 from vllm_metal.patches.aux_hidden_states import TargetAuxCapture
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import get_model_download_path
-from vllm_metal.v1.block_draft_paged import BlockDraftPagedCache, BlockDraftSpec
-from vllm_metal.v1.dflash import dflash_spec, load_dflash
-from vllm_metal.v1.dflash2 import dflash2_spec, is_dflash2_checkpoint, load_dflash2
-from vllm_metal.v1.draft_checkpoint import validate_num_draft_tokens
-from vllm_metal.v1.dspark import DSparkModel, dspark_spec, load_dspark
-from vllm_metal.v1.inkling2_dspark import inkling2_dspark_spec, load_inkling2_dspark
-from vllm_metal.v1.proposer import ProposeContext
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.block_draft_paged import (
+    BlockDraftPagedCache,
+    BlockDraftSpec,
+)
+from vllm_metal.v1.spec_decode.dflash import dflash_spec, load_dflash
+from vllm_metal.v1.spec_decode.dflash2 import (
+    dflash2_spec,
+    is_dflash2_checkpoint,
+    load_dflash2,
+)
+from vllm_metal.v1.spec_decode.draft_checkpoint import validate_num_draft_tokens
+from vllm_metal.v1.spec_decode.dspark import DSparkModel, dspark_spec, load_dspark
+from vllm_metal.v1.spec_decode.inkling2_dspark import (
+    inkling2_dspark_spec,
+    load_inkling2_dspark,
+)
+from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 if TYPE_CHECKING:
     from vllm_metal.v1.model_runner import MetalModelRunner

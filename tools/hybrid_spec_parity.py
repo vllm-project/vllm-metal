@@ -99,8 +99,8 @@ def run_child(model, enable_spec, prefix_caching, queue, canonical_prompts=None)
     _child_env()
     from vllm import LLM, SamplingParams
 
-    import vllm_metal.v1.ngram_proposer as ng_mod
     import vllm_metal.v1.spec_decode as sd_mod
+    import vllm_metal.v1.spec_decode.ngram_proposer as ng_mod
 
     active_tag = "initialization"
     verify_stats: list[dict] = []

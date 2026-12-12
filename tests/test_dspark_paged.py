@@ -18,9 +18,9 @@ from vllm.v1.kv_cache_interface import (
 
 from tests.test_dflash import _config, _torch_forward
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.v1.block_draft_paged import BlockDraftPagedCache
-from vllm_metal.v1.dflash import dflash_spec
-from vllm_metal.v1.dspark import DSparkConfig, DSparkModel, dspark_spec
+from vllm_metal.v1.spec_decode.block_draft_paged import BlockDraftPagedCache
+from vllm_metal.v1.spec_decode.dflash import dflash_spec
+from vllm_metal.v1.spec_decode.dspark import DSparkConfig, DSparkModel, dspark_spec
 
 
 def make_cache(
@@ -571,8 +571,8 @@ def test_binding_rejects_layers_that_cannot_share_one_block_table(drafter, layou
         dspark_spec(model) if drafter == "dspark" else dflash_spec(model.backbone)
     )
     if layout == "separate_groups":
-        from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
         from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+        from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
 
         proposer = BlockDraftProposer(
             draft_spec, num_draft_tokens=3, controller=SpeculativeDecodeController()
