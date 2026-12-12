@@ -978,6 +978,24 @@ class TestIntermediateForward:
         adapter = DefaultModelAdapter()
         assert not adapter.supports_intermediate_forward(SimpleNamespace())
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # mlx-vlm's MiniCPM5 body: extra required arguments, tuple output.
+            lambda inputs, cache, capture_layers, input_embeddings: (
+                mx.zeros((1, 1, 8)),
+                None,
+            ),
+            lambda inputs, cache=None: (mx.zeros((1, 1, 8)), None),
+        ],
+        ids=["extra-required-arguments", "tuple-output"],
+    )
+    def test_body_that_cannot_run_alone_is_unsupported(self, body) -> None:
+        # Callable is not enough: the runner must keep the full forward
+        # rather than fail mid-request on the first long prompt.
+        adapter = DefaultModelAdapter()
+        assert not adapter.supports_intermediate_forward(SimpleNamespace(model=body))
+
     def test_runs_body_and_returns_typed_hidden_states(self) -> None:
         # Arrange
         captured: dict[str, object] = {}
