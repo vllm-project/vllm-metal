@@ -491,7 +491,7 @@ def test_hybrid_layer_configs_publish_prefix_caching_policy(prefix_caching):
     )
     layers = runner.get_kv_cache_layer_configs()
     attention = layers["layers.0.self_attn"]
-    state = layers[f"layers.1.{plan.family.layer_name}"]
+    state = layers[f"layers.1.{plan.state_kinds[0].spec.layer_name}"]
     assert attention.manager_cls is FullAttentionManager
     assert state.manager_cls is MambaManager
     assert state.manager_config.params.enable_prefix_caching is prefix_caching

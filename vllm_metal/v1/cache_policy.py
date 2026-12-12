@@ -39,7 +39,7 @@ from vllm_metal.attention.impls.turboquant_prefill import (
     workspace_upper_bound,
 )
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
-from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
+from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan, StateKindPlan
 from vllm_metal.attention.runtime.mla import MLAPagedAttentionRuntime
 from vllm_metal.attention.runtime.protocol import PagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
@@ -547,19 +547,25 @@ class ModelCachePolicy:
 
         if self._runner.is_hybrid:
             hybrid_plan = self._hybrid_plan()
-            state_config = MambaManager.layer_config(
-                self._state_layer_spec(hybrid_plan),
-                enable_prefix_caching=self._runner.cache_config.enable_prefix_caching,
-            )
+            state_configs = [
+                MambaManager.layer_config(
+                    self._state_layer_spec(kind),
+                    enable_prefix_caching=self._runner.cache_config.enable_prefix_caching,
+                )
+                for kind in hybrid_plan.state_kinds
+            ]
             for layer_idx in range(num_spec_layers):
-                if hybrid_plan.layers.is_state_layer(layer_idx):
-                    configs[f"layers.{layer_idx}.{hybrid_plan.family.layer_name}"] = (
-                        state_config
-                    )
-                elif hybrid_plan.layers.is_attention_layer(layer_idx):
+                if hybrid_plan.layers.is_attention_layer(layer_idx):
                     configs[f"layers.{layer_idx}.self_attn"] = attention_config(
                         layer_idx
                     )
+                for kind, state_config in zip(
+                    hybrid_plan.state_kinds, state_configs, strict=True
+                ):
+                    if layer_idx in kind.layer_indices:
+                        configs[f"layers.{layer_idx}.{kind.spec.layer_name}"] = (
+                            state_config
+                        )
         else:
             for layer_idx in range(num_spec_layers):
                 configs[f"layers.{layer_idx}.self_attn"] = attention_config(layer_idx)
@@ -573,13 +579,13 @@ class ModelCachePolicy:
             configs[name] = KVCacheLayerConfig(full, spec, is_draft=True)
         return configs
 
-    def _state_layer_spec(self, hybrid_plan: HybridRuntimePlan) -> MambaSpec:
-        """Build the scheduler-visible spec shared by every state layer."""
+    def _state_layer_spec(self, kind: StateKindPlan) -> MambaSpec:
+        """Build the scheduler-visible spec shared by one kind's state layers."""
         cache_config = self._runner.cache_config
         mamba_block_size = cache_config.mamba_block_size
         # Upstream resolves this during config setup and asserts it here.
         assert mamba_block_size is not None
-        return hybrid_plan.state_cache_spec(
+        return kind.state_cache_spec(
             mamba_block_size=mamba_block_size,
             page_size_padded=cache_config.mamba_page_size_padded,
         )
