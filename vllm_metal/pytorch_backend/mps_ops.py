@@ -66,14 +66,19 @@ def get_mps_ops():
 
 
 @cache
-def _gdn_kernel(input_dtype, output_dtype):
+def _load_gdn_library():
     from vllm_metal import envs
     from vllm_metal.metal.build import prepare_metallib
 
     path = prepare_metallib(
         "gdn_kern", build_from_source=envs.VLLM_METAL_BUILD_FROM_SOURCE
     )
-    library = torch.mps.load_metallib(path)
+    return torch.mps.load_metallib(path)
+
+
+@cache
+def _gdn_kernel(input_dtype, output_dtype):
+    library = _load_gdn_library()
     types = {
         torch.float32: "float",
         torch.float16: "half",
