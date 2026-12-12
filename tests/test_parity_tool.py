@@ -218,7 +218,7 @@ class TestParityTool:
             extra_args=None,
         ):
             assert speculative_config == spec
-            assert extra_args is None
+            assert extra_args == ["--max-logprobs", "32"]
             assert not trust_remote_code
             assert max_num_seqs == 2
             assert gpu_memory_utilization == 0.65
@@ -231,6 +231,7 @@ class TestParityTool:
             events.append("server stopped")
 
         def generate(base_url, model, reference, max_tokens, top_k, batch_size):
+            assert top_k == 32
             events.append(f"batch size {batch_size}")
             return [self._result([3], [[3, 2]])]
 
@@ -241,7 +242,7 @@ class TestParityTool:
             str(tmp_path),
             ["test prompt"],
             1,
-            top_k=2,
+            top_k=32,
             output_dir=tmp_path,
             speculative_config=spec,
         )
