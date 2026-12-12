@@ -620,6 +620,16 @@ class MetalPlatform(Platform):
                 "serve a pre-quantized MLX (for example `mlx_lm.convert -q`), "
                 "AWQ or GGUF checkpoint."
             )
+        # The MLX loaders never load the class vLLM resolves, so only MPS can
+        # honor an explicit implementation.
+        model_impl = getattr(model_config, "model_impl", "auto")
+        if backend == "mlx" and model_impl not in ("auto", "vllm"):
+            raise NotImplementedError(
+                f"Metal MLX does not support --model-impl {model_impl}: the MLX "
+                "backend always loads its own model implementation. Remove "
+                "--model-impl, or set VLLM_METAL_BACKEND=mps to use vLLM's "
+                "model implementation resolver."
+            )
         if (
             backend == "mlx"
             and vllm_config.scheduler_config.async_scheduling

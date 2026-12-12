@@ -918,6 +918,37 @@ class TestMetalPlatform:
         with pytest.raises(NotImplementedError, match="online quantization"):
             MetalPlatform.check_and_update_config(config)
 
+    @staticmethod
+    def _model_impl_engine_config(tmp_path, model_impl: str) -> VllmConfig:
+        (tmp_path / "config.json").write_text(json.dumps(TINY_QWEN3_CONFIG))
+        engine_args = EngineArgs(
+            model=str(tmp_path),
+            max_model_len=128,
+            skip_tokenizer_init=True,
+            model_impl=model_impl,
+        )
+        reset_config()
+        try:
+            return engine_args.create_engine_config()
+        finally:
+            reset_config()
+
+    def test_mlx_rejects_transformers_model_impl(self, monkeypatch, tmp_path):
+        """The MLX worker loads its own model whatever implementation vLLM resolved."""
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        with pytest.raises(NotImplementedError, match="--model-impl transformers"):
+            self._model_impl_engine_config(tmp_path, "transformers")
+
+    @pytest.mark.parametrize(
+        ("backend", "model_impl"),
+        [("mlx", "auto"), ("mlx", "vllm"), ("mps", "transformers")],
+    )
+    def test_model_impl_accepted(self, monkeypatch, tmp_path, backend, model_impl):
+        """MPS loads the class vLLM resolves, so it honors --model-impl."""
+        monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
+        config = self._model_impl_engine_config(tmp_path, model_impl)
+        assert config.model_config.model_impl == model_impl
+
     @pytest.mark.parametrize("depth", [3, 4])
     def test_mlx_rejects_excess_async_scheduling_depth(self, monkeypatch, depth):
         monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
