@@ -92,6 +92,13 @@ test('unchecked, missing, quoted, or hidden confirmations do not qualify', async
   }
 });
 
+test('a bot PR without the human checklist stays ready', async () => {
+  const f = fixture([pr(1, { user: { id: 9, type: 'Bot' }, body: 'Update the formula.' })]);
+  await f.run(1);
+  assert.deepEqual(f.converted, []);
+  assert.deepEqual(f.comments, []);
+});
+
 test('a closed PR or a PR returned to draft while waiting is left alone', async () => {
   for (const change of [{ state: 'closed' }, { draft: true }]) {
     const current = pr(1);

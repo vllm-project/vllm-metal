@@ -34,7 +34,7 @@ function confirmed(body) {
 module.exports = async function enforce({ github, context }) {
   const target = { ...context.repo, pull_number: context.issue.number };
   const { data: initial } = await github.rest.pulls.get(target);
-  if (initial.state !== 'open' || initial.draft) return;
+  if (initial.state !== 'open' || initial.draft || initial.user.type === 'Bot') return;
 
   const open = await github.paginate(github.rest.pulls.list, {
     ...context.repo,
