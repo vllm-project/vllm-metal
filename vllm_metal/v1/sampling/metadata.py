@@ -4,7 +4,7 @@
 # vllm/v1/sample/metadata.py,
 # which vllm-project/vllm#63373 removes. Local modifications:
 #   * LogitsProcessors type comes from vllm_metal.v1.logits_processors.
-#   * Unused thinking_budget_state_holder field omitted.
+#   * Unused spec_token_ids and thinking_budget_state_holder fields omitted.
 
 from __future__ import annotations
 
@@ -51,6 +51,3 @@ class SamplingMetadata:
     # When set, logprobs are computed only for these token IDs using gather
     # req_index -> list of token IDs to get logprobs for
     logprob_token_ids: dict[int, list[int]] | None = None
-
-    # Speculative token ids
-    spec_token_ids: list[list[int]] | None = None
