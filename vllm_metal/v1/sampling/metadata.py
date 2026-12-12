@@ -4,9 +4,7 @@
 # vllm/v1/sample/metadata.py,
 # which vllm-project/vllm#63373 removes. Local modifications:
 #   * LogitsProcessors type comes from vllm_metal.v1.logits_processors.
-#   * thinking_budget_state_holder is typed as the local ThinkingBudgetState
-#     protocol; the hook is kept (None today), so a future thinking-budget
-#     implementation only needs to satisfy the protocol.
+#   * Unused thinking_budget_state_holder field omitted.
 
 from __future__ import annotations
 
@@ -15,7 +13,6 @@ from dataclasses import dataclass
 import torch
 
 from vllm_metal.v1.logits_processors import LogitsProcessors
-from vllm_metal.v1.sampling.thinking_budget import ThinkingBudgetState
 
 
 @dataclass
@@ -57,6 +54,3 @@ class SamplingMetadata:
 
     # Speculative token ids
     spec_token_ids: list[list[int]] | None = None
-    # When non-None, use ``holder.has_tracked_requests()`` to see if this batch applies
-    # thinking-token-budget logits (holder may exist with an empty tracking set).
-    thinking_budget_state_holder: ThinkingBudgetState | None = None

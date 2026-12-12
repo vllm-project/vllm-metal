@@ -10,6 +10,7 @@
 #   * zip() calls carry an explicit strict=False (default semantics) to
 #     satisfy the repo linter; imports regrouped by the repo formatter.
 #   * specific-token gathering also accepts tensor indices from mixed batches.
+#   * unused thinking-budget hook omitted.
 """A layer that samples the next tokens from the model's outputs."""
 
 from collections.abc import Mapping
@@ -403,21 +404,7 @@ class Sampler(nn.Module):
             logits = processor.apply(logits)
 
         # Apply penalties (e.g., freq_penalties).
-        logits = self.apply_penalties(logits, sampling_metadata, output_token_ids)
-        holder = sampling_metadata.thinking_budget_state_holder
-        if holder is not None and holder.has_tracked_requests():
-            # Committed outputs only; spec drafts live in ``spec_token_ids``.
-            holder.update_state(
-                sampling_metadata.output_token_ids,
-                sampling_metadata.spec_token_ids,
-                repeat_indices=None,
-            )
-            logits = holder.apply_to_logits(
-                logits,
-                predict_bonus_token,
-                sampling_metadata.spec_token_ids,
-            )
-        return logits
+        return self.apply_penalties(logits, sampling_metadata, output_token_ids)
 
     @staticmethod
     def apply_penalties(
