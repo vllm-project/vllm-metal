@@ -9,6 +9,7 @@ Owns xgrammar bridging, bitmask application, and request-to-logit-row remapping.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import cache
 from typing import Any
 
 import mlx.core as mx
@@ -24,6 +25,22 @@ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 from vllm_metal.tensor_bridge import torch_to_mlx
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
+
+
+@cache
+def _grammar_bitmask_kernel() -> Any:
+    return mx.fast.metal_kernel(
+        name="vllm_apply_grammar_bitmask",
+        input_names=["scores", "words"],
+        output_names=["masked"],
+        source="""
+            const uint token = thread_position_in_grid.x;
+            const size_t row = thread_position_in_grid.y;
+            const size_t i = row * scores_shape[1] + token;
+            const uint word = uint(words[row * words_shape[1] + (token >> 5)]);
+            masked[i] = (word & (1u << (token & 31u))) ? scores[i] : T(-INFINITY);
+        """,
+    )
 
 
 class MetalStructuredOutputApplier:
@@ -56,9 +73,8 @@ class MetalStructuredOutputApplier:
         - Decode request i  → row cu_seqlens[i] of logits[0]
         - Prefill request j → last-token row per sequence (from cu_seqlens)
 
-        The CPU/xgrammar bridge copies only the constrained rows (n_constrained × vocab)
-        rather than the full (total_tokens × vocab) plane, then scatters the
-        modified rows back into logits via MLX indexed assignment.
+        Metal applies packed masks directly to the selected rows. Other layouts
+        use the CPU/xgrammar bridge.
 
         Args:
             scheduler_output: Used to guard against spec-decode requests when no
@@ -229,30 +245,42 @@ class MetalStructuredOutputApplier:
         if not constrained:
             return logits
 
-        # --- CPU/xgrammar bridge: operate only on constrained rows ---
-        #
-        # Copy only the n_constrained rows (not total_tokens) to CPU float32.
-        # Explicit float32 cast: numpy has no bfloat16 dtype, and np.array()
-        # forces MLX evaluation, producing an independent writable copy.
-        original_dtype = logits.dtype
         logit_rows = [logit_row for logit_row, _ in constrained]
-        rows_np = np.array(
-            logits[0, logit_rows, :].astype(mx.float32)
-        )  # (n_constrained, vocab)
-        rows_torch = torch.from_numpy(rows_np)
-
         bitmask_rows = [bitmask_row for _, bitmask_row in constrained]
-        rows_bitmask = torch.from_numpy(grammar_bitmask[bitmask_rows])
-        # Both tensors are compact CPU batches with matching row order.
-        xgr.apply_token_bitmask_inplace(rows_torch, rows_bitmask)
+        # Advanced indexing snapshots the packed words before the scheduler
+        # reuses its buffer. Metal may only evaluate the mask at sampling time.
+        masks = grammar_bitmask[bitmask_rows]
+        vocab = logits.shape[-1]
+        if (
+            vocab > 0
+            and masks.shape == (len(constrained), (vocab + 31) // 32)
+            and masks.dtype == np.int32
+            and logits.dtype in (mx.float16, mx.bfloat16, mx.float32)
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        ):
+            # Skip both gather and scatter for an ordered, fully constrained batch.
+            dense = len(logit_rows) == logits.shape[1] and logit_rows == list(
+                range(len(logit_rows))
+            )
+            rows = logits[0] if dense else logits[0, logit_rows, :]
+            (masked,) = _grammar_bitmask_kernel()(
+                inputs=[rows, mx.array(masks)],
+                template=[("T", logits.dtype)],
+                grid=(vocab, len(logit_rows), 1),
+                threadgroup=(min(vocab, 256), 1, 1),
+                output_shapes=[rows.shape],
+                output_dtypes=[logits.dtype],
+            )
+            if dense:
+                return masked[None]
+        else:
+            # xgrammar needs a writable CPU copy. NumPy has no native bfloat16.
+            rows_np = np.array(logits[0, logit_rows, :].astype(mx.float32))
+            rows_torch = torch.from_numpy(rows_np)
+            xgr.apply_token_bitmask_inplace(rows_torch, torch.from_numpy(masks))
+            masked = torch_to_mlx(rows_torch).astype(logits.dtype)
 
-        # xgrammar has finished writing these local rows; MLX can share them.
-        rows_mlx = torch_to_mlx(rows_torch).astype(
-            original_dtype
-        )  # (n_constrained, vocab)
-
-        # logits[0] produces a new lazy computation node (not a Python alias of
-        # logits), so __setitem__ here does not mutate the caller-held logits array.
-        result_2d = logits[0]
-        result_2d[logit_rows] = rows_mlx
-        return result_2d[None]  # Restore (1, total_tokens, vocab) shape
+        result = logits[0]
+        result[logit_rows] = masked
+        return result[None]
