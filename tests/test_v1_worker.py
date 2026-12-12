@@ -28,6 +28,7 @@ from vllm.v1.kv_cache_interface import (  # noqa: E402
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayout,
+    KVCacheTensor,
 )
 
 from tests.stub_runner import make_cache_config, make_stub_runner  # noqa: E402
@@ -43,6 +44,7 @@ from vllm_metal.v1.cache_policy import (  # noqa: E402
     KV_COMMIT_SAMPLE_BYTES,
     KV_COMMIT_SWAP_TOLERANCE_DIVISOR,
     KV_COMMIT_SWAP_TOLERANCE_FLOOR_BYTES,
+    ResidencySetSizePlan,
     WorkerCachePlanner,
     kv_pool_bytes_after_probe,
     kv_swap_tolerance_bytes,
@@ -273,6 +275,12 @@ class TestWorkerRunnerBoundaryDelegation:
 
         assert available == expected
         worker.model_runner.profile_run.assert_called_once_with()
+        # Without a plan, initialize_from_config skips the working-set check.
+        assert worker.rss_plan == ResidencySetSizePlan(
+            metal_limit=10_000_000_000,
+            model_memory=2_000_000_000,
+            overhead=100_000_000,
+        )
 
     @pytest.mark.parametrize("explicit", [0, -1])
     def test_explicit_cache_bytes_must_be_positive(self, monkeypatch, explicit):
@@ -1209,6 +1217,51 @@ class TestCommitProbeBudget:
         plan = planner._paged_attention_plan(overhead=100_000_000)
 
         assert plan.kv_budget == _PLANNED_KV_BUDGET
+
+
+_GB = 10**9
+
+
+class TestMlxRsSize:
+    """The KV cache and MLX residency sets share Metal's working set.
+
+    A command buffer needs both sets resident; past the working set it fails
+    with a Metal out-of-memory error instead of paging.
+    """
+
+    @staticmethod
+    def _worker(runner: object) -> MetalWorker:
+        worker = _make_worker(runner)
+        worker.rss_plan = ResidencySetSizePlan(
+            metal_limit=10 * _GB, model_memory=_GB, overhead=_GB
+        )
+        return worker
+
+    @staticmethod
+    def _kv_cache_config(size: int) -> SimpleNamespace:
+        tensor = KVCacheTensor(
+            size=size, layers=["a", "b"], layer_stride=size // 2, block_stride=1
+        )
+        return SimpleNamespace(kv_cache_layout=None, kv_cache_tensors=[tensor])
+
+    def test_mlx_gets_what_the_kv_cache_leaves(self, monkeypatch) -> None:
+        limits: list[int] = []
+        monkeypatch.setattr(worker_mod.mx, "set_wired_limit", limits.append)
+        worker = self._worker(SimpleNamespace(initialize_kv_cache=lambda _cfg: None))
+
+        MetalWorker.initialize_from_config(worker, self._kv_cache_config(8 * _GB))
+
+        assert limits == [2 * _GB]
+
+    def test_a_kv_cache_past_the_working_set_is_refused_before_allocating(
+        self,
+    ) -> None:
+        allocated: list[object] = []
+        worker = self._worker(SimpleNamespace(initialize_kv_cache=allocated.append))
+
+        with pytest.raises(ValueError, match=r"at most 8\.00GB"):
+            MetalWorker.initialize_from_config(worker, self._kv_cache_config(9 * _GB))
+        assert allocated == []
 
 
 class TestKvPoolBytesAfterProbe:

@@ -193,7 +193,7 @@ static void dispatch_mla_paged_attention(
       plan.hash_name,
       {{&plan.use_partitioning, MTL::DataType::DataTypeBool, NS::UInteger(10)}});
 
-  auto& enc = metal::get_command_encoder(s);
+  auto& enc = kv_cache_command_encoder(s);
   enc.set_compute_pipeline_state(kernel);
   enc.set_threadgroup_memory_length(plan.shmem, 0);
 

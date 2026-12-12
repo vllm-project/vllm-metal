@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import torch
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -22,6 +23,7 @@ from vllm_metal.tensor_bridge import (
 )
 
 _INT32_MAX = 2**31 - 1
+logger = init_logger(__name__)
 
 
 def gather_cache_coords(
@@ -187,11 +189,27 @@ class KVCacheStorage:
         self.pages = CacheViews(self, list(regions.values()))
 
     def _wrap_buffers(self) -> None:
+        from vllm_metal.metal import get_ops
+
         ends = [*self.region_offsets[1:], self.nbytes]
-        self.buffers = [
+        buffers = [
             torch_to_mlx(self._raw[start:end].view(self.config.num_blocks, -1))
             for start, end in zip(self.region_offsets, ends, strict=True)
         ]
+        self._residency = get_ops().KVCacheResidency(buffers)
+        self.buffers = buffers
+        if self._residency.active:
+            logger.info(
+                "Keeping %d KV cache regions (%.2f GiB) resident from first use",
+                len(buffers),
+                self.nbytes / 2**30,
+            )
+        else:
+            logger.warning(
+                "Metal residency sets are unavailable; macOS may page out the "
+                "%.2f GiB KV cache under memory pressure",
+                self.nbytes / 2**30,
+            )
 
     @property
     def released(self) -> bool:
@@ -207,6 +225,7 @@ class KVCacheStorage:
         """
         self.buffers = []
         mx.synchronize()
+        self._residency = None
         self._backing.resize_(0)
 
     def reallocate(self) -> None:
