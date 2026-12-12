@@ -28,6 +28,7 @@ from vllm_metal.v1.sampling.builtin_logits_processors import (
     LogitBiasLogitsProcessor,
     MinTokensLogitsProcessor,
 )
+from vllm_metal.v1.sampling.thinking_budget import ForcedTokenLogits
 from vllm_metal.v1.sampling.torch_utils import make_tensor_with_pad
 
 GREEDY_TEMPERATURE_EPS = 1e-5
@@ -63,6 +64,7 @@ class SamplingBatch:
         *,
         vocab_size: int,
         generators: dict[int, torch.Generator] | None = None,
+        forced_token_ids: Sequence[int | None] | None = None,
     ) -> None:
         batch_size = len(sampling_params_list)
         if len(prompt_token_id_lists) != batch_size:
@@ -83,6 +85,21 @@ class SamplingBatch:
         self.output_token_id_lists = list(output_token_id_lists)
         self.vocab_size = vocab_size
         self.generators = {} if generators is None else generators
+        # Per row, the token a thinking-token budget forces this step, or
+        # None (see vllm_metal.v1.sampling.thinking_budget). ``None`` when no
+        # row is forced.
+        if forced_token_ids is not None and len(forced_token_ids) != batch_size:
+            raise ValueError(
+                "Expected one forced token entry per request in the batch "
+                f"(len(forced_token_ids)={len(forced_token_ids)} "
+                f"!= batch_size={batch_size})."
+            )
+        self.forced_token_ids: list[int | None] | None = (
+            list(forced_token_ids)
+            if forced_token_ids is not None
+            and any(t is not None for t in forced_token_ids)
+            else None
+        )
         self.all_greedy = all(
             sampling_params.temperature < GREEDY_TEMPERATURE_EPS
             for sampling_params in self.sampling_params_list
@@ -718,7 +735,26 @@ class SamplingBatch:
             bad_words_token_ids=self._make_bad_words_token_ids(),
             logitsprocs=self._make_logitsprocs(),
             logprob_token_ids=logprob_token_ids,
+            thinking_budget_state_holder=(
+                ForcedTokenLogits(self.forced_token_ids)
+                if self.forced_token_ids is not None
+                else None
+            ),
         )
+
+    def apply_forced_tokens(self, token_ids: list[int]) -> list[int]:
+        """Replace the sampled id of every forced row, in place.
+
+        Upstream writes a ``1e9`` logit for the forced token after the
+        penalties and before temperature and the top-k/top-p/min-p filters,
+        so that token is the sample whatever the row's other settings; the
+        native paths sample as usual and take the forced id instead.
+        """
+        if self.forced_token_ids is not None:
+            for i, forced in enumerate(self.forced_token_ids):
+                if forced is not None:
+                    token_ids[i] = forced
+        return token_ids
 
 
 # ---------------------------------------------------------------------------
@@ -791,8 +827,8 @@ def sample_from_logits(
         tokens = mlx_greedy_tokens(logits_2d)
         mx.eval(tokens)
         if tokens.ndim == 0:
-            return _SamplingResult([int(tokens.item())])
-        return _SamplingResult(tokens.tolist())  # type: ignore[arg-type]
+            return _SamplingResult(batch.apply_forced_tokens([int(tokens.item())]))
+        return _SamplingResult(batch.apply_forced_tokens(tokens.tolist()))  # type: ignore[arg-type]
 
     if (
         next_native_rng_key is not None
@@ -809,7 +845,7 @@ def sample_from_logits(
             output_lengths=batch.output_lengths,
         )
         mx.eval(tokens)
-        return _SamplingResult(tokens.tolist())
+        return _SamplingResult(batch.apply_forced_tokens(tokens.tolist()))  # type: ignore[arg-type]
 
     mx.eval(logits_2d)
     logits_torch = mlx_to_torch(
@@ -834,6 +870,7 @@ def sample_decode_tokens(
     *,
     vocab_size: int,
     next_native_rng_key: Callable[[], mx.array] | None = None,
+    forced_token_ids: Sequence[int | None] | None = None,
 ) -> _SamplingResult:
     """Sample one token per decode request from evaluated logits.
 
@@ -843,6 +880,8 @@ def sample_decode_tokens(
         num_decode: Number of decode requests (prefix of the token dimension).
         sampler: vLLM Sampler instance.
         vocab_size: Model vocabulary size.
+        forced_token_ids: Per decode request, the token a thinking-token
+            budget forces, or ``None``.
     Returns:
         Sampled token IDs and optional logprobs, one row per decode request.
     """
@@ -870,6 +909,7 @@ def sample_decode_tokens(
         output_tokens_list,
         vocab_size=vocab_size,
         generators=generators,
+        forced_token_ids=forced_token_ids,
     )
     return sample_from_logits(
         decode_logits, batch, sampler, next_native_rng_key=next_native_rng_key
@@ -885,6 +925,7 @@ def sample_prefill_tokens(
     *,
     vocab_size: int,
     next_native_rng_key: Callable[[], mx.array] | None = None,
+    forced_token_ids: Sequence[int | None] | None = None,
 ) -> _SamplingResult:
     """Sample from the last logit position of each completed prefill.
 
@@ -895,6 +936,8 @@ def sample_prefill_tokens(
         num_decode: Number of decode requests (offset into cu_seqlens).
         sampler: vLLM Sampler instance.
         vocab_size: Model vocabulary size.
+        forced_token_ids: Aligned to ``prefill_reqs``: the token a
+            thinking-token budget forces on a completed prefill, or ``None``.
     Returns:
         Sampled token IDs and optional logprobs, aligned to ``prefill_reqs``.
         Intermediate chunks have an unused zero token placeholder; they must
@@ -932,6 +975,11 @@ def sample_prefill_tokens(
             for j, pr in enumerate(final_reqs)
             if pr.generator is not None
         },
+        forced_token_ids=(
+            [forced_token_ids[i] for i in final_indices]
+            if forced_token_ids is not None
+            else None
+        ),
     )
     result = sample_from_logits(
         last_logits, batch, sampler, next_native_rng_key=next_native_rng_key

@@ -3513,6 +3513,62 @@ class TestPipelineGateSpecDecodeDerivation:
         assert decision.eligible is False
         assert decision.reason == "non-native sampling"
 
+    @pytest.mark.parametrize(
+        ("token_ids", "budget", "expected_eligible"),
+        [
+            # <think>=5, </think>=6. Thinking, 1 reasoning token, budget 3:
+            # the next sample (even one ahead) is free.
+            ([1, 5, 7], 3, True),
+            # A placeholder ahead: the sample being built is the third
+            # reasoning position, which a budget of 3 does not force yet...
+            ([1, 5, 7, -1], 3, True),
+            # ...but a budget of 2 does.
+            ([1, 5, 7, -1], 2, False),
+            # Reasoning closed: only a budget of 0 can force after an unseen
+            # token that reopens it.
+            ([1, 5, 6, 7], 1, True),
+            ([1, 5, 6, 7], 0, False),
+            # No budget: never blocked.
+            ([1, 5, 7, 7, 7], None, True),
+        ],
+        ids=[
+            "thinking-under",
+            "placeholder-under",
+            "placeholder-at-budget",
+            "closed",
+            "closed-budget-0",
+            "no-budget",
+        ],
+    )
+    def test_thinking_budget_blocks_pipeline_only_when_it_may_force(
+        self,
+        token_ids: list[int],
+        budget: int | None,
+        expected_eligible: bool,
+    ) -> None:
+        from vllm_metal.v1.sampling.thinking_budget import ThinkingMarkers
+
+        runner = self._runner(drafter=None)
+        runner._thinking_markers = ThinkingMarkers((5,), (6,), (6,))
+        runner._request_states = {
+            "r0": mr.RequestState(
+                token_ids=token_ids,
+                prompt_len=2,
+                sampling_params=SamplingParams(
+                    temperature=0.0, thinking_token_budget=budget
+                ),
+                generator=None,
+                generated_tokens=len(token_ids) - 2,
+            )
+        }
+
+        decision = runner._evaluate_pipeline_gate(self._cached_decode_output("r0"))
+
+        assert decision.eligible is expected_eligible
+        assert decision.reason == (
+            "eligible" if expected_eligible else "thinking budget may force a token"
+        )
+
     def test_clean_decode_step_is_eligible(self) -> None:
         # Arrange
         runner = self._runner(drafter=None)

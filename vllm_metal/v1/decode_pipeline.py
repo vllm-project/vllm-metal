@@ -128,6 +128,10 @@ class SamplingShape:
 
     native_greedy: bool
     native_random: bool
+    # A decode row's thinking-token budget may force its next token: the
+    # forcing decision needs the previous token, which a deferred step has
+    # not resolved yet.
+    thinking_budget_forcing: bool = False
 
     def block_reason(self) -> str | None:
         """First sampling fact that rules the pipeline out, or ``None``.
@@ -139,6 +143,8 @@ class SamplingShape:
         """
         if not (self.native_greedy or self.native_random):
             return "non-native sampling"
+        if self.thinking_budget_forcing:
+            return "thinking budget may force a token"
         return None
 
 

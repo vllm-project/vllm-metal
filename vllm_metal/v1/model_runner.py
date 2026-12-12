@@ -126,6 +126,12 @@ from vllm_metal.v1.proposer import (
     ProposeContext,
 )
 from vllm_metal.v1.sampling import Sampler
+from vllm_metal.v1.sampling.thinking_budget import (
+    ThinkingMarkers,
+    ThinkingScanCache,
+    budget_may_force_next,
+    forced_thinking_token,
+)
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
     create_request_generator,
@@ -189,6 +195,9 @@ class RequestState:
     # boundary instead of self-tracking it, so a cache hit shared across
     # requests skips re-ingest for the draft's KV too (#482).
     num_computed_tokens: int = 0
+    # Think-marker scan of ``token_ids`` for a request with a
+    # ``thinking_token_budget``; created on first use.
+    thinking_scan: ThinkingScanCache | None = None
 
 
 @dataclass
@@ -444,6 +453,11 @@ class MetalModelRunner:
         # vLLM Sampler for token sampling with temperature, top_k, top_p support.
         # It takes the configured logprobs mode, as vLLM's GPU runner does.
         self._sampler = Sampler(logprobs_mode=self.model_config.logprobs_mode)
+        # Reasoning markers for ``thinking_token_budget`` (None without a
+        # reasoning parser; vLLM then rejects budgeted requests).
+        self._thinking_markers = ThinkingMarkers.from_reasoning_config(
+            getattr(vllm_config, "reasoning_config", None)
+        )
 
         self._draft_token_ids: DraftTokenIds | None = None
         # KV connector driver, built by register_kv_connector_caches.
@@ -1827,6 +1841,7 @@ class MetalModelRunner:
         decode_req_ids: list[str] = []
         decode_params: list[SamplingParams] = []
         decode_output_lengths: list[int] = []
+        thinking_budget_forcing = False
         for req_id in cached_reqs.req_ids:
             state = self._request_states.get(req_id)
             if state is None:
@@ -1841,6 +1856,8 @@ class MetalModelRunner:
             if state.sampling_params is not None:
                 decode_params.append(state.sampling_params)
                 decode_output_lengths.append(len(state.token_ids) - state.prompt_len)
+                if not thinking_budget_forcing:
+                    thinking_budget_forcing = self._thinking_budget_may_force(state)
 
         adapter = self._multimodal_adapter
         mm_forward_forced = self._mm_forward_forced(adapter)
@@ -1891,8 +1908,53 @@ class MetalModelRunner:
                     decode_params, decode_output_lengths
                 )
             ),
+            thinking_budget_forcing=thinking_budget_forcing,
         )
         return self._decode_pipeline.evaluate_gate(capabilities, step, sampling)
+
+    def _thinking_scan(self, state: RequestState) -> ThinkingScanCache:
+        if state.thinking_scan is None:
+            state.thinking_scan = ThinkingScanCache()
+        return state.thinking_scan
+
+    def _thinking_budget_may_force(self, state: RequestState) -> bool:
+        """Whether the request's next sample may be forced by its budget.
+
+        Such a step must sample synchronously: the decode pipeline builds a
+        sample before the previous token reaches the host.
+        """
+        budget = state.sampling_params.thinking_token_budget
+        if budget is None or self._thinking_markers is None:
+            return False
+        return budget_may_force_next(
+            self._thinking_markers, budget, state.token_ids, self._thinking_scan(state)
+        )
+
+    def _forced_thinking_token(
+        self,
+        state: RequestState | None,
+        sampling_params: SamplingParams | None,
+        token_ids: list[int],
+        draft_token_ids: Sequence[int] = (),
+    ) -> int | None:
+        """Token a thinking-token budget forces at the next position, if any.
+
+        ``token_ids`` is the request's history (prompt and committed
+        outputs) and ``draft_token_ids`` any drafts assumed to follow it.
+        """
+        if (
+            sampling_params is None
+            or sampling_params.thinking_token_budget is None
+            or self._thinking_markers is None
+        ):
+            return None
+        return forced_thinking_token(
+            self._thinking_markers,
+            sampling_params.thinking_token_budget,
+            token_ids,
+            self._thinking_scan(state) if state is not None else ThinkingScanCache(),
+            draft_token_ids,
+        )
 
     def _next_native_sample_key(self) -> mx.array:
         """Derive a fresh key without retaining a lazy MLX RNG dependency.
@@ -2039,10 +2101,27 @@ class MetalModelRunner:
                 if segment.draft_token_ids
             ]
             if spec_items:
+                spec_forced = [
+                    [
+                        self._forced_thinking_token(
+                            state,
+                            state.sampling_params,
+                            state.token_ids,
+                            segment.draft_token_ids[:position],
+                        )
+                        for position in range(segment.num_query_tokens)
+                    ]
+                    for _, (_, state), segment in spec_items
+                ]
                 spec_token_ids = self._spec_decode_controller.verify_greedy(
                     logits,
                     [req for _, req, _ in spec_items],
                     [segment for _, _, segment in spec_items],
+                    forced_token_ids=(
+                        spec_forced
+                        if any(t is not None for row in spec_forced for t in row)
+                        else None
+                    ),
                 )
                 for (decode_index, _, _), sampled_ids in zip(
                     spec_items,
@@ -2083,6 +2162,12 @@ class MetalModelRunner:
                     output_tokens_list,
                     vocab_size=vocab_size,
                     generators=generators,
+                    forced_token_ids=[
+                        self._forced_thinking_token(
+                            state, state.sampling_params, state.token_ids
+                        )
+                        for _, state in plain_reqs
+                    ],
                 )
                 plain_result = sample_from_logits(
                     plain_logits,
@@ -2107,6 +2192,12 @@ class MetalModelRunner:
                 self._sampler,
                 vocab_size=vocab_size,
                 next_native_rng_key=next_native_rng_key,
+                forced_token_ids=[
+                    self._forced_thinking_token(
+                        state, state.sampling_params, state.token_ids
+                    )
+                    for _, state in decode_reqs
+                ],
             )
             decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
             decode_logprobs = decode_result.logprobs
@@ -2118,6 +2209,18 @@ class MetalModelRunner:
             self._sampler,
             vocab_size=vocab_size,
             next_native_rng_key=next_native_rng_key,
+            forced_token_ids=[
+                None
+                if pr.prompt_len is None
+                else self._forced_thinking_token(
+                    None,
+                    pr.sampling_params,
+                    pr.full_prompt_token_ids
+                    if pr.full_prompt_token_ids is not None
+                    else pr.token_ids,
+                )
+                for pr in prefill_reqs
+            ],
         )
 
         # ---- update decode state ----

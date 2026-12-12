@@ -217,6 +217,7 @@ class TestGate:
         ("flag", "value", "reason"),
         [
             ("native_greedy", False, "non-native sampling"),
+            ("thinking_budget_forcing", True, "thinking budget may force a token"),
         ],
     )
     def test_each_sampling_blocker_rejects_with_its_reason(self, flag, value, reason):
