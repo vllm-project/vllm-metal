@@ -4,10 +4,10 @@ class VllmMetal < Formula
   desc "LLM inference server for Apple Silicon using vLLM"
   homepage "https://github.com/vllm-project/vllm-metal"
   # Pin a stable release; old development release assets are deleted.
-  url "https://github.com/vllm-project/vllm-metal/releases/download/v0.34.0/vllm_metal-0.34.0-cp312-cp312-macosx_15_0_arm64.whl",
+  url "https://github.com/vllm-project/vllm-metal/releases/download/v0.35.0/vllm_metal-0.35.0-cp312-cp312-macosx_15_0_arm64.whl",
       using: :nounzip
-  version "0.34.0"
-  sha256 "27141e0134e92358b494b3609df3a3f4be611852a9201b34ad7dbc0cbad8029f"
+  version "0.35.0"
+  sha256 "71ae9c25f49e533e223bd4e1a7abababe79c968ec80389b7acd899ea66e352dc"
   license "Apache-2.0"
 
   depends_on arch: :arm64
@@ -21,9 +21,9 @@ class VllmMetal < Formula
   # Match .github/vllm-release-tag.commit at the plugin tag when updating.
   # The macOS CPU wheel supplies vLLM; this plugin provides Metal execution.
   resource "vllm" do
-    url "https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0%2Bcpu-cp38-abi3-macosx_11_0_arm64.whl"
-    version "0.34.0"
-    sha256 "cd0abe2a9d698bc0bef36ac9aa38da34307c53572ddee60ca35faef280af99d2"
+    url "https://github.com/vllm-project/vllm/releases/download/v0.35.0/vllm-0.35.0%2Bcpu-cp38-abi3-macosx_11_0_arm64.whl"
+    version "0.35.0"
+    sha256 "31e7b8ca7809374be4040c48911f433a8e8a1a27909e7f96231585a0388653c7"
   end
 
   def install
