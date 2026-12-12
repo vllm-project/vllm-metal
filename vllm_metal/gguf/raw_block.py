@@ -666,6 +666,10 @@ _GATHER_QMV_KERNELS: dict[GGMLQuantizationType, Any] = {
 
 # The SIMD gather kernel handles more assignments before dequantization wins.
 _GATHER_QMV_MAX_ASSIGNMENTS_PER_EXPERT = 8
+# Largest expert stack (in weights) the batched arm dequantizes whole. Larger
+# stacks (DeepSeek-V4.1: 384 x 2304 x 5120 = 4.5G weights, 9 GB in bf16) are
+# dequantized a few selected experts at a time instead.
+_GATHER_DENSE_MAX_ELEMENTS = 1 << 28
 _GATHER_QMV_LEGACY_MAX_ASSIGNMENTS_PER_EXPERT = 2
 
 _SIMD_LANES = 32
@@ -1049,6 +1053,8 @@ class GGUFRawBlockTensor:
                 rows_per_expert,
             )
             return out.reshape(*assignment_shape, 1, rows_per_expert).astype(x.dtype)
+        elif self.out_features * self.in_features > _GATHER_DENSE_MAX_ELEMENTS:
+            return self._gather_matmul_expert_groups(x, indices, rows_per_expert)
         else:
             # This arm runs when it's likely more efficient to dequantize the
             # whole tensor first
@@ -1064,6 +1070,42 @@ class GGUFRawBlockTensor:
             # memory longer than necessary
             mx.eval(out)
             return out
+
+    def _gather_matmul_expert_groups(
+        self, x: mx.array, indices: mx.array, rows_per_expert: int
+    ) -> mx.array:
+        """Batched arm for stacks too large to dequantize whole.
+
+        Dequantizes only the experts the batch uses, a group at a time, each
+        group at most ``_GATHER_DENSE_MAX_ELEMENTS`` weights, and runs each
+        group's assignments through ``gather_mm``. Reads the indices on the
+        host, which a prefill-sized batch can afford.
+        """
+        *batch_dims, m, in_features = x.shape
+        shape = mx.broadcast_shapes(tuple(batch_dims), indices.shape)
+        idx = np.array(mx.broadcast_to(indices, shape)).reshape(-1)
+        xs = mx.broadcast_to(x, (*shape, m, in_features)).reshape(-1, m, in_features)
+        out = mx.zeros((idx.size, m, rows_per_expert), dtype=x.dtype)
+        per_group = max(
+            1, _GATHER_DENSE_MAX_ELEMENTS // (rows_per_expert * in_features)
+        )
+        experts = np.unique(idx)
+        row_offsets = np.arange(rows_per_expert)
+        for start in range(0, experts.size, per_group):
+            group = experts[start : start + per_group]
+            sel = np.nonzero(np.isin(idx, group))[0]
+            rows = (group[:, None] * rows_per_expert + row_offsets).reshape(-1)
+            dense = self._dequantize_rows(
+                self.qweight[mx.array(rows)], x.dtype
+            ).reshape(group.size, rows_per_expert, in_features)
+            local = mx.array(np.searchsorted(group, idx[sel]).astype(np.uint32))
+            picked = mx.array(sel.astype(np.uint32))
+            out[picked] = mx.gather_mm(
+                xs[picked], dense.swapaxes(-1, -2), rhs_indices=local
+            )
+            # Free each group's dequantized experts before the next one.
+            mx.eval(out)
+        return out.reshape(*shape, m, rows_per_expert)
 
     def _gather_qmv_fast(
         self,

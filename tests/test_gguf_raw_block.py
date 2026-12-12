@@ -377,6 +377,31 @@ def test_gather_matmul_matches_expert_oracle(monkeypatch, qtype, fast_flag, toke
     _assert_close_to(out, _gather_oracle(x, indices, experts))
 
 
+@pytest.mark.parametrize(
+    "qtype", [GGMLQuantizationType.Q6_K, GGMLQuantizationType.IQ3_S]
+)
+@pytest.mark.parametrize("group_experts", [1, 3])
+def test_gather_matmul_expert_groups_match_oracle(monkeypatch, qtype, group_experts):
+    # Stacks above the dense limit dequantize only the used experts, a group
+    # at a time; shrink the limit so the small fixture takes that arm.
+    import vllm_metal.gguf.raw_block as raw_block
+
+    qt, experts = _make_expert_tensor(qtype)
+    rows_per_expert = qt.out_features // _NUM_EXPERTS
+    monkeypatch.setattr(
+        raw_block,
+        "_GATHER_DENSE_MAX_ELEMENTS",
+        group_experts * rows_per_expert * qt.in_features,
+    )
+    x = mx.random.normal((1, 40, 1, 1, qt.in_features))
+    indices = mx.random.randint(0, _NUM_EXPERTS - 1, (1, 40, 2))  # one expert unused
+
+    out = qt.gather_matmul(x, indices, num_experts=_NUM_EXPERTS)
+
+    assert out.shape == (1, 40, 2, 1, rows_per_expert)
+    _assert_close_to(out, _gather_oracle(x, indices, experts))
+
+
 # 4 tokens: gather both arms; 16: fast K-quant gather; 17: dense.
 @pytest.mark.parametrize("fast_flag", ["0", "1"])
 @pytest.mark.parametrize("tokens", [4, 16, 17])
