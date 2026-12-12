@@ -4,13 +4,15 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import mlx.core as mx
 import torch
+from mlx.utils import tree_flatten
 from mlx_lm.utils import load_model as mlx_lm_load_model
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
 from vllm.logger import init_logger
@@ -64,6 +66,56 @@ if TYPE_CHECKING:
     from vllm_metal.v1.model_runner import MetalModelRunner
 
 logger = init_logger(__name__)
+
+
+def _log_parameter_and_kv_dtypes(
+    model: Any,
+    model_config_dtype: torch.dtype,
+    target_dtype: mx.Dtype,
+    kv_cache_dtype: mx.Dtype,
+) -> None:
+    """Report loaded floating parameter dtypes without evaluating lazy weights."""
+    parameters_method = getattr(model, "parameters", None)
+    if not callable(parameters_method):
+        return
+    parameters = cast(list[tuple[str, Any]], tree_flatten(parameters_method()))
+    floating = [
+        array
+        for _, array in parameters
+        if isinstance(array, mx.array) and mx.issubdtype(array.dtype, mx.floating)
+    ]
+    dtype_counts = Counter(array.dtype for array in floating)
+    if not dtype_counts:
+        return
+    matrix_counts = Counter(array.dtype for array in floating if array.ndim >= 2)
+    weight_counts = matrix_counts or dtype_counts
+
+    def dtype_name(dtype: torch.dtype | mx.Dtype) -> str:
+        return str(dtype).removeprefix("mlx.core.").removeprefix("torch.")
+
+    distribution = ", ".join(
+        f"{dtype_name(dtype)}={count}"
+        for dtype, count in sorted(dtype_counts.items(), key=str)
+    )
+    logger.info(
+        "Metal dtype layout: model config=%s; load target=%s; "
+        "loaded floating parameters [%s]; KV cache=%s",
+        dtype_name(model_config_dtype),
+        dtype_name(target_dtype),
+        distribution,
+        dtype_name(kv_cache_dtype),
+    )
+    if kv_cache_dtype not in weight_counts:
+        logger.warning(
+            "No loaded model-weight dtype matches the %s KV cache dtype "
+            "(floating parameters: %s). Attention inputs and outputs may be "
+            "cast at the cache boundary; this does not change model loading. "
+            "If the checkpoint stores a different floating dtype than the vLLM "
+            "model config, compare with an explicit --dtype float16 or "
+            "--dtype bfloat16.",
+            dtype_name(kv_cache_dtype),
+            distribution,
+        )
 
 
 def load_stt_model(model_name: str, dtype: torch.dtype) -> Any:
@@ -795,6 +847,12 @@ class ModelLifecycle:
             hub=HubCache.from_config(runner.vllm_config, draft=True),
         )
         runner.kv_cache_dtype = request.target_dtype
+        _log_parameter_and_kv_dtypes(
+            runner.model,
+            runner.model_config.dtype,
+            request.target_dtype,
+            runner.kv_cache_dtype,
+        )
         runner._gemma4_mtp_assistant = gemma4_mtp_assistant
 
     def _extract_model_args(self, model: Any, is_vlm: bool) -> dict[str, Any]:
