@@ -194,7 +194,8 @@ array paged_attention_primitive_fn(
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
     int nax_split_hint = -1, int nax_prefill_split_hint = -1,
     int forced_gqa_partition_size = 0,
-    const array* relative_bias = nullptr);
+    const array* relative_bias = nullptr,
+    bool block_anchored_window = false);
 std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
     const array& key, const array& value,
     const array& key_cache, const array& value_cache,

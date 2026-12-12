@@ -486,6 +486,7 @@ struct TiledAttentionPlan {
   bool use_sinks;
   bool query_sinks;
   bool use_mm_prefix;
+  bool block_anchored_window;
   int bias_extent;
   int q_blocks;
   int num_threads;
@@ -496,7 +497,7 @@ static TiledAttentionPlan make_tiled_attention_plan(
     Dtype dtype, int total_q_tokens, int head_size, int num_seqs,
     int block_size, int q_block_offset, kernels::TileConfig cfg,
     int t_size, bool use_sinks, bool query_sinks, bool use_mm_prefix,
-    int bias_extent) {
+    bool block_anchored_window, int bias_extent) {
   int total_q_blocks = total_q_tokens / cfg.BQ + num_seqs;
   if (q_block_offset < 0 || q_block_offset > total_q_blocks) {
     throw std::invalid_argument(
@@ -510,9 +511,11 @@ static TiledAttentionPlan make_tiled_attention_plan(
   std::string hash_name = base_kname + "_sk" + (use_sinks ? "1" : "0")
                           + "_qs" + (query_sinks ? "1" : "0")
                           + "_mp" + (use_mm_prefix ? "1" : "0")
+                          + "_bw" + (block_anchored_window ? "1" : "0")
                           + "_rb" + std::to_string(bias_extent);
   return {std::move(base_kname), std::move(hash_name), use_sinks, query_sinks,
-          use_mm_prefix, bias_extent, total_q_blocks - q_block_offset,
+          use_mm_prefix, block_anchored_window, bias_extent,
+          total_q_blocks - q_block_offset,
           cfg.NUM_THREADS, kernels::tiled_shared_bytes(cfg, head_size, t_size)};
 }
 
@@ -524,7 +527,8 @@ static void dispatch_paged_attention_tiled(
     const array& cu_seqlens_q,
     int block_size, int max_seq_len, int sliding_window, int q_block_offset,
     kernels::TileConfig cfg, Stream s, const array* sinks,
-    const array* mm_prefix_ranges, const array* relative_bias = nullptr) {
+    const array* mm_prefix_ranges, const array* relative_bias = nullptr,
+    bool block_anchored_window = false) {
   auto& d = metal::device(s.device);
 
   int total_q_tokens = static_cast<int>(query.shape(0));
@@ -536,7 +540,8 @@ static void dispatch_paged_attention_tiled(
   auto plan = make_tiled_attention_plan(
       query.dtype(), total_q_tokens, head_size, num_seqs,
       block_size, q_block_offset, cfg, static_cast<int>(query.itemsize()),
-      sinks != nullptr, query_sinks, mm_prefix_ranges != nullptr, bias_extent);
+      sinks != nullptr, query_sinks, mm_prefix_ranges != nullptr,
+      block_anchored_window, bias_extent);
 
   auto* lib = d.get_library("paged_attention_v2_kern");
   // Every referenced function constant is set on every dispatch; MLX caches
@@ -545,6 +550,7 @@ static void dispatch_paged_attention_tiled(
       plan.base_kname, lib, plan.hash_name,
       {{&plan.use_sinks, MTL::DataType::DataTypeBool, NS::UInteger(40)},
        {&plan.use_mm_prefix, MTL::DataType::DataTypeBool, NS::UInteger(120)},
+       {&plan.block_anchored_window, MTL::DataType::DataTypeBool, NS::UInteger(121)},
        {&plan.bias_extent, MTL::DataType::DataTypeInt, NS::UInteger(140)},
        {&plan.query_sinks, MTL::DataType::DataTypeBool, NS::UInteger(141)}});
 
@@ -681,6 +687,7 @@ struct PagedAttentionMetadata {
   int k_bits;
   int v_bits;
   bool use_mm_prefix;
+  bool block_anchored_window;
   bool use_sinks;
   bool query_sinks;
   bool use_relative_bias;
@@ -874,10 +881,11 @@ static PagedAttentionPlan select_paged_attention_route(
 
   const bool gqa_score_terms = m.use_relative_bias || m.query_sinks;
   const bool use_nax = has_prefill && !window_batch && !m.use_turboquant
-      && dtype_ok && !m.use_mm_prefix && !gqa_score_terms
+      && dtype_ok && !m.use_mm_prefix && !m.block_anchored_window && !gqa_score_terms
       && nax_eligible(m.query_dtype, m.head_size, m.block_size, m.nax_ready, m.nax_enabled);
-  const auto tile_config = has_prefill && !window_batch && !m.use_turboquant
-      && dtype_ok ? kernels::select_tile_config(m.head_size) : std::nullopt;
+  const auto tile_config = (has_prefill || m.block_anchored_window) && !window_batch
+      && !m.use_turboquant && dtype_ok
+      ? kernels::select_tile_config(m.head_size) : std::nullopt;
 
   // Split ordinary decode rows from NAX or tiled prefill: a one-row decode
   // sequence would otherwise occupy a whole BQ-row prefill tile with no
@@ -895,6 +903,7 @@ static PagedAttentionPlan select_paged_attention_route(
   const bool split_mixed_batch = m.num_decode_requests > 0
       && m.num_decode_requests < num_seqs
       && m.num_decode_tokens == m.num_decode_requests
+      && !m.block_anchored_window
       && gqa_prefix_supported
       && (use_nax || tile_config.has_value());
   PagedAttentionPlan plan;
@@ -941,13 +950,13 @@ static PagedAttentionPlan select_paged_attention_route(
         ? PagedAttentionRoute::MixedTiled : PagedAttentionRoute::Tiled;
     return plan;
   }
-  if (m.use_mm_prefix) {
+  if (m.use_mm_prefix || m.block_anchored_window) {
     // paged_attention_primitive_fn already rejects every such batch eagerly;
     // this guard keeps the mask from being dropped silently should a new
     // routing condition appear above.
     throw std::invalid_argument(
-        "mm_prefix ranges need the tiled prefill kernel, but this batch was "
-        "routed to the per-token kernel");
+        "mm_prefix ranges and block_anchored_window need the tiled prefill "
+        "kernel, but this batch was routed to the per-token kernel");
   }
   if (gqa_score_terms && has_prefill) {
     throw std::invalid_argument(
@@ -1328,7 +1337,8 @@ static PreparedPagedAttention plan_paged_attention(
     const GqaDecodeLengthPlan& gqa_length_plan = {},
     int nax_split_hint = -1, int nax_prefill_split_hint = -1,
     int forced_gqa_partition_size = 0,
-    const array* relative_bias = nullptr) {
+    const array* relative_bias = nullptr,
+    bool block_anchored_window = false) {
   int head_size = static_cast<int>(query.shape(2));
   PagedAttentionMetadata metadata{
       gqa_length_plan, query.dtype(), key_cache.dtype(), value_cache.dtype()};
@@ -1348,6 +1358,7 @@ static PreparedPagedAttention plan_paged_attention(
   metadata.k_bits = k_bits;
   metadata.v_bits = v_bits;
   metadata.use_mm_prefix = mm_prefix_ranges != nullptr;
+  metadata.block_anchored_window = block_anchored_window;
   metadata.use_sinks = sinks != nullptr;
   metadata.query_sinks = sinks != nullptr && sinks->ndim() == 2;
   metadata.use_relative_bias = relative_bias != nullptr;
@@ -1437,7 +1448,7 @@ static void encode_paged_attention(const PreparedPagedAttention& prepared) {
           arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
           metadata.block_size, metadata.max_seq_len, metadata.sliding_window,
           0, *plan.tile_config, arrays.s, arrays.sinks, arrays.mm_prefix_ranges,
-          arrays.relative_bias);
+          arrays.relative_bias, metadata.block_anchored_window);
       return;
     case PagedAttentionRoute::GqaDecode:
       dispatch_paged_attention_gqa_decode(arrays, metadata, plan, encoding, gqa_rkernel);
@@ -1558,7 +1569,8 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
       bool gqa_disabled = false, bool force_gqa = false,
       const GqaDecodeLengthPlan& gqa_length_plan = {},
       int nax_split_hint = -1, int nax_prefill_split_hint = -1,
-      int forced_gqa_partition_size = 0, bool use_relative_bias = false)
+      int forced_gqa_partition_size = 0, bool use_relative_bias = false,
+      bool block_anchored_window = false)
       : UnaryPrimitive(stream),
         num_kv_heads_(num_kv_heads), scale_(scale), softcap_(softcap),
         block_size_(block_size), max_seq_len_(max_seq_len),
@@ -1573,7 +1585,8 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
         gqa_length_plan_(gqa_length_plan), nax_split_hint_(nax_split_hint),
         nax_prefill_split_hint_(nax_prefill_split_hint),
         forced_gqa_partition_size_(forced_gqa_partition_size),
-        use_relative_bias_(use_relative_bias) {}
+        use_relative_bias_(use_relative_bias),
+        block_anchored_window_(block_anchored_window) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error(
@@ -1609,7 +1622,7 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
         num_decode_requests_, num_decode_tokens_, max_decode_context_len_,
         0, gqa_disabled_, force_gqa_, gqa_length_plan_,
         nax_split_hint_, nax_prefill_split_hint_,
-        forced_gqa_partition_size_, rb));
+        forced_gqa_partition_size_, rb, block_anchored_window_));
   }
 
   const char* name() const override { return "PagedAttention"; }
@@ -1636,7 +1649,8 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
         && rhs->nax_split_hint_ == nax_split_hint_
         && rhs->nax_prefill_split_hint_ == nax_prefill_split_hint_
         && rhs->forced_gqa_partition_size_ == forced_gqa_partition_size_
-        && rhs->use_relative_bias_ == use_relative_bias_;
+        && rhs->use_relative_bias_ == use_relative_bias_
+        && rhs->block_anchored_window_ == block_anchored_window_;
   }
 
  private:
@@ -1662,6 +1676,7 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
   int nax_prefill_split_hint_;
   int forced_gqa_partition_size_;
   bool use_relative_bias_;
+  bool block_anchored_window_;
 };
 
 array paged_attention_primitive_fn(
@@ -1686,7 +1701,8 @@ array paged_attention_primitive_fn(
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
     int nax_split_hint, int nax_prefill_split_hint,
     int forced_gqa_partition_size,
-    const array* relative_bias) {
+    const array* relative_bias,
+    bool block_anchored_window) {
   if (nax_split_hint < -1 || nax_split_hint > 1)
     throw std::invalid_argument("nax_split_hint must be -1, 0 or 1");
   if (nax_prefill_split_hint < -1 || nax_prefill_split_hint > 1)
@@ -1807,6 +1823,25 @@ array paged_attention_primitive_fn(
       }
     }
   }
+  if (block_anchored_window) {
+    if (use_turboquant) {
+      throw std::invalid_argument(
+          "block_anchored_window is not supported with TurboQuant quantized KV");
+    }
+    if (sliding_window < 0) {
+      throw std::invalid_argument(
+          "block_anchored_window requires a non-negative sliding_window");
+    }
+    const int head_size_q = static_cast<int>(query.shape(2));
+    if (query.dtype() == float32 || query.dtype() != key_cache.dtype()
+        || window_seqlen_q > 1 || num_decode_requests > 0
+        || !kernels::select_tile_config(head_size_q)) {
+      throw std::invalid_argument(
+          "block_anchored_window needs the tiled kernel: a non-float32 query "
+          "matching the KV cache dtype, no spec-decode verification window or "
+          "mixed decode prefix, and a head size in {64, 96, 128, 256, 512}");
+    }
+  }
   if (mm_prefix_ranges != nullptr) {
     // Every routing condition of select_paged_attention_route that
     // would bypass the tiled kernel is rejected here, eagerly, so a caller
@@ -1914,7 +1949,7 @@ array paged_attention_primitive_fn(
       mm_prefix_ranges != nullptr, num_decode_requests, num_decode_tokens,
       max_decode_context_len, gqa_disabled, force_gqa, lengths,
       nax_split_hint, nax_prefill_split_hint, forced_gqa_partition_size,
-      relative_bias != nullptr);
+      relative_bias != nullptr, block_anchored_window);
   std::vector<array> inputs = {query, key_cache, value_cache,
                                block_tables, seq_lens, cu_seqlens_q};
   if (use_turboquant) {
