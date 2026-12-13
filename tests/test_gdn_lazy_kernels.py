@@ -11,6 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx_lm.models.gated_delta import gated_delta_ops
 
 from tests.stub_runner import make_state_cache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
@@ -370,6 +371,33 @@ def _recurrent_prefill_request(
     )
 
 
+def _reference_recurrence(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    pool: mx.array,
+    cu_seqlens: list[int],
+    slot_ids: list[int],
+) -> tuple[mx.array, mx.array]:
+    """Run mlx_lm's ops recurrence in fp32, one request segment at a time.
+
+    Returns the packed output as ``[tokens, Hv, Dv]`` and the updated pool.
+    """
+    ys = []
+    pool = pool.astype(mx.float32)
+    for row, slot in enumerate(slot_ids):
+        span = slice(cu_seqlens[row], cu_seqlens[row + 1])
+        y, state = gated_delta_ops(
+            *(t[:, span].astype(mx.float32) for t in (q, k, v, g, beta)),
+            pool[slot : slot + 1],
+        )
+        ys.append(y[0])
+        pool[slot] = state[0]
+    return mx.concatenate(ys, axis=0), pool
+
+
 class TestLazyConvDecode:
     def test_matches_eager_per_request_conv(self) -> None:
         # Arrange
@@ -402,9 +430,7 @@ class TestLazyConvDecode:
         expected = mx.concatenate(expected_outputs, axis=1)
 
         # Act
-        actual = GDNLazyKernels(enabled=True).try_conv_decode(
-            mixed_qkv, inner, cache, 0, slot_ids
-        )
+        actual = GDNLazyKernels().try_conv_decode(mixed_qkv, inner, cache, 0, slot_ids)
 
         # Assert
         assert actual is not None
@@ -441,7 +467,6 @@ class TestLazyConvDecode:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=fake_kernel,
             recurrent_decode_kernel=_RaisingKernel(),
         ).try_conv_decode(
@@ -498,9 +523,7 @@ class TestLazyConvDecode:
         expected = mx.concatenate(expected_outputs, axis=1)
 
         # Act
-        actual = GDNLazyKernels(enabled=True).try_conv_decode(
-            mixed_qkv, inner, cache, 0, slot_ids
-        )
+        actual = GDNLazyKernels().try_conv_decode(mixed_qkv, inner, cache, 0, slot_ids)
 
         # Assert
         assert actual is not None
@@ -539,7 +562,6 @@ class TestLazyConvDecode:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=fake_kernel,
             recurrent_decode_kernel=_RaisingKernel(),
         ).try_conv_decode(mx.zeros((1, 1, 4), dtype=mx.float32), inner, cache, 0, [0])
@@ -588,7 +610,7 @@ class TestLazyConvPrefill:
         expected = mx.concatenate(expected_outputs, axis=1)
 
         # Act
-        actual = GDNLazyKernels(enabled=True).try_conv_prefill(
+        actual = GDNLazyKernels().try_conv_prefill(
             mixed_qkv, inner, cache, 0, slot_ids, cu_seqlens
         )
 
@@ -625,7 +647,6 @@ class TestLazyConvPrefill:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             conv_prefill_kernel=fake_kernel,
             recurrent_decode_kernel=_RaisingKernel(),
@@ -678,7 +699,6 @@ class TestLazyConvPrefill:
         )
         slot_ids = [3, 1]
         kernels = GDNLazyKernels(
-            enabled=True,
             conv_kernel=decode_kernel,
             conv_prefill_kernel=prefill_kernel,
             recurrent_decode_kernel=_RaisingKernel(),
@@ -729,7 +749,6 @@ class TestLazyConvPrefill:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=decode_kernel,
             conv_prefill_kernel=_RaisingKernel(),
             recurrent_decode_kernel=_RaisingKernel(),
@@ -770,7 +789,6 @@ class TestLazyConvPrefill:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             conv_prefill_kernel=prefill_kernel,
             recurrent_decode_kernel=_RaisingKernel(),
@@ -807,7 +825,6 @@ class TestLazyConvPrefill:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             conv_prefill_kernel=_RaisingKernel(),
             recurrent_decode_kernel=_RaisingKernel(),
@@ -865,7 +882,6 @@ class TestLazyRecurrentDecode:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=fake_kernel,
         ).try_recurrent_decode(request)
@@ -904,7 +920,6 @@ class TestLazyRecurrentDecode:
         cache.recurrent_states[0] = mx.array(initial_state)
         slot_ids = [3, 1]
         kernels = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=decode_kernel,
         )
@@ -980,7 +995,6 @@ class TestLazyRecurrentDecode:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=fake_kernel,
         ).try_recurrent_decode(request)
@@ -991,7 +1005,7 @@ class TestLazyRecurrentDecode:
 
     @pytest.mark.parametrize("input_dtype", [mx.float32, mx.bfloat16, mx.float16])
     @pytest.mark.parametrize("state_dtype", [mx.float32, mx.bfloat16, mx.float16])
-    def test_matches_cpp_recurrent_path(self, input_dtype, state_dtype) -> None:
+    def test_matches_reference_recurrence(self, input_dtype, state_dtype) -> None:
         # Arrange
         _require_metal()
         mx.random.seed(0)
@@ -1001,17 +1015,13 @@ class TestLazyRecurrentDecode:
         d_k = 32
         d_v = 4
         slot_ids = [1, 0]
-        cache_lazy = _make_state_cache(
+        cache = _make_state_cache(
             value_head_dim=d_v, key_head_dim=d_k, recurrent_dtype=state_dtype
         )
-        cache_cpp = _make_state_cache(
-            value_head_dim=d_v, key_head_dim=d_k, recurrent_dtype=state_dtype
-        )
-        initial_state = mx.random.normal(cache_lazy.recurrent_states[0].shape).astype(
-            state_dtype
-        )
-        cache_lazy.recurrent_states[0] = mx.array(initial_state)
-        cache_cpp.recurrent_states[0] = mx.array(initial_state)
+        cache.recurrent_states[0] = mx.random.normal(
+            cache.recurrent_states[0].shape
+        ).astype(state_dtype)
+        initial_pool = mx.array(cache.recurrent_states[0])
 
         q = mx.random.normal((1, total_tokens, n_hk, d_k)).astype(input_dtype)
         k = mx.random.normal((1, total_tokens, n_hk, d_k)).astype(input_dtype)
@@ -1024,62 +1034,37 @@ class TestLazyRecurrentDecode:
             v=v,
             g=g,
             beta=beta,
-            cache=cache_lazy,
+            cache=cache,
             slot_ids=slot_ids,
             output_dtype=input_dtype,
         )
 
         # Act
-        lazy_out = GDNLazyKernels(enabled=True).try_recurrent_decode(request)
+        lazy_out = GDNLazyKernels().try_recurrent_decode(request)
 
         # Assert
         assert lazy_out is not None
-        # The lazy decode path parks its state update; drain it so the pool
-        # can be compared against the C++ oracle's in-place pool.
-        cache_lazy.apply_pending_recurrent_state(0)
-        mx.eval(lazy_out, cache_lazy.recurrent_states[0])
-
-        _get_native_ops_or_skip()
-        fallback = GDNPagedAttentionWrapper(
-            _TinyGDNInner(), layer_idx=0, cache_idx=0, state_cache=cache_cpp
+        # The lazy decode path parks its state update; drain it to compare pools.
+        cache.apply_pending_recurrent_state(0)
+        ref_out, ref_pool = _reference_recurrence(
+            q, k, v, g, beta, initial_pool, [0, 1, 2], slot_ids
         )
-        fallback_args = (
-            q,
-            k,
-            v,
-            g,
-            beta,
-            _GDNForwardState(
-                x=mx.zeros((1, total_tokens, 68), dtype=input_dtype),
-                cu_seqlens=[0, 1, 2],
-                num_requests=2,
-                total_tokens=total_tokens,
-                slot_ids=slot_ids,
-                num_decode_requests=2,
-            ),
-        )
-        if mx.result_type(input_dtype, state_dtype) != state_dtype:
-            with pytest.raises(RuntimeError, match="--mamba-ssm-cache-dtype float32"):
-                fallback._run_recurrent_fallback(*fallback_args)
-            return
-        cpp_out = fallback._run_recurrent_fallback(*fallback_args)
-        mx.eval(
-            lazy_out,
-            cpp_out,
-            cache_lazy.recurrent_states[0],
-            cache_cpp.recurrent_states[0],
-        )
+        mx.eval(lazy_out, cache.recurrent_states[0], ref_out, ref_pool)
+        assert cache.recurrent_states[0].dtype == state_dtype
+        # Both sides accumulate in fp32; the tolerance covers rounding the
+        # output and the stored state to their own dtypes.
+        tol = {mx.float32: 1e-4, mx.float16: 2e-3, mx.bfloat16: 2e-2}
         np.testing.assert_allclose(
             np.array(lazy_out.astype(mx.float32)),
-            np.array(cpp_out.astype(mx.float32)),
-            atol=1e-4,
+            np.array(ref_out),
+            rtol=tol[input_dtype],
+            atol=tol[input_dtype],
         )
-        assert cache_lazy.recurrent_states[0].dtype == state_dtype
-        assert cache_cpp.recurrent_states[0].dtype == state_dtype
         np.testing.assert_allclose(
-            np.array(cache_lazy.recurrent_states[0].astype(mx.float32)),
-            np.array(cache_cpp.recurrent_states[0].astype(mx.float32)),
-            atol=1e-3,
+            np.array(cache.recurrent_states[0].astype(mx.float32)),
+            np.array(ref_pool),
+            rtol=tol[state_dtype],
+            atol=tol[state_dtype],
         )
 
 
@@ -1112,7 +1097,6 @@ class TestLazyRecurrentPrefill:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=_RaisingKernel(),
             recurrent_prefill_kernel=fake_kernel,
@@ -1154,7 +1138,6 @@ class TestLazyRecurrentPrefill:
             )
             cache = _make_state_cache(value_head_dim=d_v, key_head_dim=d_k)
             result = GDNLazyKernels(
-                enabled=True,
                 conv_kernel=_RaisingKernel(),
                 conv_prefill_kernel=_RaisingKernel(),
                 recurrent_decode_kernel=_RaisingKernel(),
@@ -1223,7 +1206,7 @@ class TestLazyRecurrentPrefill:
         initial[:, width:] = 99
         results = []
         for packed in (False, True):
-            kernels = GDNLazyKernels(enabled=True)
+            kernels = GDNLazyKernels()
             if not packed:
                 _force_generic_prefill(kernels)
             cache = _make_state_cache(
@@ -1298,7 +1281,7 @@ class TestLazyRecurrentPrefill:
         ]
         for cache in (full_cache, chunked_cache):
             cache.recurrent_states[0] = mx.array(initial)
-        generic_kernels = GDNLazyKernels(enabled=True)
+        generic_kernels = GDNLazyKernels()
         _force_generic_prefill(generic_kernels)
         expected = generic_kernels.try_recurrent_prefill(
             _recurrent_prefill_request(
@@ -1314,7 +1297,7 @@ class TestLazyRecurrentPrefill:
         )
         assert expected is not None
         mx.eval(expected, full_cache.recurrent_states[0])
-        kernels = GDNLazyKernels(enabled=True)
+        kernels = GDNLazyKernels()
         for indices, slots, lengths in (
             ([0, 1, 7, 8], [3, 1], [0, 2, 4]),
             ([9, 10, 2, 3, 4, 5], [1, 3], [0, 2, 6]),
@@ -1383,7 +1366,6 @@ class TestLazyRecurrentPrefill:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=_RaisingKernel(),
             recurrent_prefill_kernel=prefill_kernel,
@@ -1420,7 +1402,6 @@ class TestLazyRecurrentPrefill:
         cache.recurrent_states[0] = mx.array(initial_state)
         slot_ids = [3, 1]
         kernels = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=decode_kernel,
             recurrent_prefill_kernel=prefill_kernel,
@@ -1504,7 +1485,6 @@ class TestLazyRecurrentPrefill:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=_RaisingKernel(),
             recurrent_prefill_kernel=prefill_kernel,
@@ -1557,7 +1537,6 @@ class TestLazyRecurrentPrefill:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=_RaisingKernel(),
             recurrent_prefill_kernel=prefill_kernel,
@@ -1585,7 +1564,6 @@ class TestLazyRecurrentPrefill:
         initial_state = mx.ones_like(cache.recurrent_states[0])
         cache.recurrent_states[0] = initial_state
         kernels = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=_RaisingKernel(),
             recurrent_prefill_kernel=_RaisingKernel(),
@@ -1644,7 +1622,6 @@ class TestLazyRecurrentPrefill:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=_RaisingKernel(),
             recurrent_prefill_kernel=fake_kernel,
@@ -1689,7 +1666,6 @@ class TestLazyRecurrentPrefill:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=_RaisingKernel(),
             recurrent_prefill_kernel=fake_kernel,
@@ -1709,9 +1685,10 @@ class TestLazyRecurrentPrefill:
             (256, 7, 1, 1, [0, 1, 3]),
             (128, 24, 1, 1, [0, 1, 4]),
             pytest.param(128, 128, 2, 6, [0, 1, 4], id="gqa3-fp32"),
+            pytest.param(32, 4, 1, 1, [0, 1, 2], id="one-token-rows"),
         ],
     )
-    def test_matches_cpp_recurrent_path_for_prefill(
+    def test_matches_reference_recurrence_for_prefill(
         self,
         d_k: int,
         d_v: int,
@@ -1724,15 +1701,11 @@ class TestLazyRecurrentPrefill:
         mx.random.seed(2)
         total_tokens = cu_seqlens[-1]
         slot_ids = [1, 0]
-        cache_lazy = _make_state_cache(
+        cache = _make_state_cache(
             num_v_heads=n_hv, value_head_dim=d_v, key_head_dim=d_k
         )
-        cache_cpp = _make_state_cache(
-            num_v_heads=n_hv, value_head_dim=d_v, key_head_dim=d_k
-        )
-        initial_state = np.array(mx.random.normal(cache_lazy.recurrent_states[0].shape))
-        cache_lazy.recurrent_states[0] = mx.array(initial_state)
-        cache_cpp.recurrent_states[0] = mx.array(initial_state)
+        initial_pool = mx.random.normal(cache.recurrent_states[0].shape)
+        cache.recurrent_states[0] = mx.array(initial_pool)
 
         q = mx.random.normal((1, total_tokens, n_hk, d_k))
         k = mx.random.normal((1, total_tokens, n_hk, d_k))
@@ -1747,68 +1720,30 @@ class TestLazyRecurrentPrefill:
             v=v,
             g=g,
             beta=beta,
-            cache=cache_lazy,
+            cache=cache,
             slot_ids=slot_ids,
             cu_seqlens=cu_seqlens,
         )
 
         # Act
-        lazy_out = GDNLazyKernels(enabled=True).try_recurrent_prefill(request)
+        lazy_out = GDNLazyKernels().try_recurrent_prefill(request)
 
         # Assert
         assert lazy_out is not None
-        mx.eval(lazy_out, cache_lazy.recurrent_states[0])
-
-        q_flat = mx.contiguous(q.reshape(total_tokens, n_hk, d_k))
-        k_flat = mx.contiguous(k.reshape(total_tokens, n_hk, d_k))
-        v_flat = mx.contiguous(v.reshape(total_tokens, n_hv, d_v))
-        g_flat = mx.contiguous(g.reshape(total_tokens, n_hv))
-        beta_flat = mx.contiguous(beta.reshape(total_tokens, n_hv))
-        mx.eval(
-            q_flat,
-            k_flat,
-            v_flat,
-            g_flat,
-            beta_flat,
-            cache_cpp.recurrent_states[0],
+        ref_out, ref_pool = _reference_recurrence(
+            q, k, v, g, beta, initial_pool, cu_seqlens, slot_ids
         )
-        cpp_out, cpp_state = _get_native_ops_or_skip().gdn_linear_attention(
-            q_flat,
-            k_flat,
-            v_flat,
-            g_flat,
-            beta_flat,
-            cache_cpp.recurrent_states[0],
-            mx.array(cu_seqlens, dtype=mx.int32),
-            mx.array(slot_ids, dtype=mx.int32),
-            n_hk,
-            n_hv,
-            d_k,
-            d_v,
-        )
-        cache_cpp.store_recurrent_state(0, cpp_state)
-        mx.eval(
-            lazy_out,
-            cpp_out,
-            cache_lazy.recurrent_states[0],
-            cache_cpp.recurrent_states[0],
-        )
-        np.testing.assert_allclose(np.array(lazy_out), np.array(cpp_out), atol=1e-4)
-        # The lazy typed prefill path intentionally runs the recurrence at the
-        # requested output dtype to avoid extra graph casts.  The fallback C++
-        # oracle above runs in fp32, so the state can differ slightly more than
-        # the rounded y output while still remaining numerically close.
+        mx.eval(lazy_out, cache.recurrent_states[0], ref_out, ref_pool)
+        np.testing.assert_allclose(np.array(lazy_out), np.array(ref_out), atol=1e-4)
         np.testing.assert_allclose(
-            np.array(cache_lazy.recurrent_states[0]),
-            np.array(cache_cpp.recurrent_states[0]),
-            atol=1e-3,
+            np.array(cache.recurrent_states[0]), np.array(ref_pool), atol=1e-3
         )
 
     @pytest.mark.parametrize(
         ("d_k", "d_v", "compute_dtype"),
         [(32, 4, None), (128, 128, mx.float32)],
     )
-    def test_prefill_uses_requested_output_dtype_without_losing_fallback_parity(
+    def test_prefill_uses_requested_output_dtype_without_losing_parity(
         self,
         d_k: int,
         d_v: int,
@@ -1822,13 +1757,9 @@ class TestLazyRecurrentPrefill:
         n_hv = 1
         slot_ids = [1, 0]
         cu_seqlens = [0, 2, 5]
-        cache_lazy = _make_state_cache(value_head_dim=d_v, key_head_dim=d_k)
-        cache_cpp = _make_state_cache(value_head_dim=d_v, key_head_dim=d_k)
-        initial_state = np.array(
-            mx.random.normal(cache_lazy.recurrent_states[0].shape) * 0.01
-        )
-        cache_lazy.recurrent_states[0] = mx.array(initial_state)
-        cache_cpp.recurrent_states[0] = mx.array(initial_state)
+        cache = _make_state_cache(value_head_dim=d_v, key_head_dim=d_k)
+        initial_pool = mx.random.normal(cache.recurrent_states[0].shape) * 0.01
+        cache.recurrent_states[0] = mx.array(initial_pool)
 
         q = (mx.random.normal((1, total_tokens, n_hk, d_k)) * 0.01).astype(mx.bfloat16)
         k = (mx.random.normal((1, total_tokens, n_hk, d_k)) * 0.01).astype(mx.bfloat16)
@@ -1841,7 +1772,7 @@ class TestLazyRecurrentPrefill:
             v=v,
             g=g,
             beta=beta,
-            cache=cache_lazy,
+            cache=cache,
             slot_ids=slot_ids,
             cu_seqlens=cu_seqlens,
             output_dtype=mx.bfloat16,
@@ -1849,57 +1780,23 @@ class TestLazyRecurrentPrefill:
         )
 
         # Act
-        lazy_out = GDNLazyKernels(enabled=True).try_recurrent_prefill(request)
+        lazy_out = GDNLazyKernels().try_recurrent_prefill(request)
 
         # Assert
         assert lazy_out is not None
         assert lazy_out.dtype == mx.bfloat16
 
-        q_flat = mx.contiguous(q.reshape(total_tokens, n_hk, d_k).astype(mx.float32))
-        k_flat = mx.contiguous(k.reshape(total_tokens, n_hk, d_k).astype(mx.float32))
-        v_flat = mx.contiguous(v.reshape(total_tokens, n_hv, d_v).astype(mx.float32))
-        g_flat = mx.contiguous(g.reshape(total_tokens, n_hv).astype(mx.float32))
-        beta_flat = mx.contiguous(beta.reshape(total_tokens, n_hv).astype(mx.float32))
-        mx.eval(
-            q_flat,
-            k_flat,
-            v_flat,
-            g_flat,
-            beta_flat,
-            cache_cpp.recurrent_states[0],
+        ref_out, ref_pool = _reference_recurrence(
+            q, k, v, g, beta, initial_pool, cu_seqlens, slot_ids
         )
-        cpp_out, cpp_state = _get_native_ops_or_skip().gdn_linear_attention(
-            q_flat,
-            k_flat,
-            v_flat,
-            g_flat,
-            beta_flat,
-            cache_cpp.recurrent_states[0],
-            mx.array(cu_seqlens, dtype=mx.int32),
-            mx.array(slot_ids, dtype=mx.int32),
-            n_hk,
-            n_hv,
-            d_k,
-            d_v,
-        )
-        cache_cpp.store_recurrent_state(0, cpp_state)
         lazy_cmp = lazy_out.astype(mx.float32)
-        cpp_cmp = cpp_out.astype(mx.bfloat16).astype(mx.float32)
-        mx.eval(
-            lazy_cmp,
-            cpp_cmp,
-            cache_lazy.recurrent_states[0],
-            cache_cpp.recurrent_states[0],
-        )
-        np.testing.assert_allclose(np.array(lazy_cmp), np.array(cpp_cmp), atol=1e-4)
-        # The lazy typed prefill path intentionally runs the recurrence at the
-        # requested output dtype to avoid extra graph casts.  The fallback C++
-        # oracle above runs in fp32, so the state can differ slightly more than
-        # the rounded y output while still remaining numerically close.
+        ref_cmp = ref_out.astype(mx.bfloat16).astype(mx.float32)
+        mx.eval(lazy_cmp, ref_cmp, cache.recurrent_states[0], ref_pool)
+        np.testing.assert_allclose(np.array(lazy_cmp), np.array(ref_cmp), atol=1e-4)
+        # Without a compute dtype the recurrence runs at the bf16 output dtype,
+        # so the fp32 state can drift slightly further than the rounded output.
         np.testing.assert_allclose(
-            np.array(cache_lazy.recurrent_states[0]),
-            np.array(cache_cpp.recurrent_states[0]),
-            atol=1e-3,
+            np.array(cache.recurrent_states[0]), np.array(ref_pool), atol=1e-3
         )
 
 
@@ -1939,7 +1836,7 @@ class TestGDNPrecision:
         inner = SimpleNamespace(conv_kernel_size=4, conv1d=conv)
         expected = nn.silu(conv(mx.concatenate([cache.conv_states[0], x], axis=1)))
         mx.eval(expected)
-        kernels = GDNLazyKernels(enabled=True)
+        kernels = GDNLazyKernels()
         if prefill:
             actual = kernels.try_conv_prefill(x, inner, cache, 0, [0], [0, tokens])
         else:
@@ -2006,7 +1903,7 @@ class TestGDNPrecision:
             "slot_ids": [0],
             "output_dtype": dtype,
         }
-        kernels = GDNLazyKernels(enabled=True)
+        kernels = GDNLazyKernels()
         if route == "decode":
             output = kernels.try_recurrent_decode(_recurrent_request(**common))
             updated = cache.pending_recurrent_state(0, [0])
@@ -2030,30 +1927,6 @@ class TestGDNPrecision:
         )
         assert expected < 1.0
 
-    @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-    def test_fallback_casts_fp32_gate_to_half_cache(self, dtype: mx.Dtype) -> None:
-        _get_native_ops_or_skip()
-        cache = _make_state_cache(max_seqs=1, dtype=dtype, recurrent_dtype=dtype)
-        cache.recurrent_states[0] = mx.ones_like(cache.recurrent_states[0])
-        wrapper = GDNPagedAttentionWrapper(_TinyGDNInner(), 0, 0, cache)
-        q = mx.zeros((1, 1, 1, 32), dtype=dtype)
-        state = _GDNForwardState(
-            mx.zeros((1, 1, 68), dtype=dtype), [0, 1], 1, 1, [0], 1
-        )
-        out = wrapper._run_recurrent_fallback(
-            q,
-            mx.zeros_like(q),
-            mx.zeros((1, 1, 1, 4), dtype=dtype),
-            mx.full((1, 1, 1), 0.5, dtype=mx.float32),
-            mx.zeros((1, 1, 1), dtype=dtype),
-            state,
-        )
-        assert out.dtype == dtype
-        assert cache.recurrent_states[0].dtype == dtype
-        np.testing.assert_array_equal(
-            np.array(cache.recurrent_states[0][0].astype(mx.float32)), 0.5
-        )
-
 
 class TestLazyDecodeFallbacks:
     def test_falls_back_for_multi_token_requests(self) -> None:
@@ -2064,7 +1937,6 @@ class TestLazyDecodeFallbacks:
         cache.conv_states[0] = conv_state
         cache.recurrent_states[0] = recurrent_state
         kernels = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=_RaisingKernel(),
             recurrent_prefill_kernel=_RaisingKernel(),
@@ -2120,7 +1992,6 @@ class TestLazyDecodeFallbacks:
 
         # Act
         result = GDNLazyKernels(
-            enabled=True,
             conv_kernel=_RaisingKernel(),
             recurrent_decode_kernel=_RaisingKernel(),
             recurrent_prefill_kernel=_RaisingKernel(),
@@ -2132,41 +2003,6 @@ class TestLazyDecodeFallbacks:
             np.array(cache.recurrent_states[0]), np.array(initial_state)
         )
 
-    def test_kill_switch_disables_kernel_construction(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Arrange
-        def fail_make_kernel(*_: Any) -> None:
-            raise AssertionError("disabled lazy GDN should not construct kernels")
-
-        monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "0")
-        monkeypatch.setattr(
-            GDNLazyKernels,
-            "_make_kernel",
-            staticmethod(fail_make_kernel),
-        )
-        kernels = GDNLazyKernels.from_env()
-        cache = _make_state_cache()
-        request = _recurrent_request(
-            q=mx.zeros((1, 1, 1, 32), dtype=mx.float32),
-            k=mx.zeros((1, 1, 1, 32), dtype=mx.float32),
-            v=mx.zeros((1, 1, 1, 4), dtype=mx.float32),
-            g=mx.zeros((1, 1, 1), dtype=mx.float32),
-            beta=mx.zeros((1, 1, 1), dtype=mx.float32),
-            cache=cache,
-            slot_ids=[0],
-        )
-
-        # Act
-        conv_result = kernels.try_conv_decode(
-            mx.zeros((1, 1, cache.conv_dim), dtype=mx.float32), object(), cache, 0, [0]
-        )
-        recurrent_result = kernels.try_recurrent_decode(request)
-
-        # Assert
-        assert conv_result is None
-        assert recurrent_result is None
-
 
 class TestGDNLazySharedOwner:
     def test_reuses_kernel_construction(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2177,7 +2013,6 @@ class TestGDNLazySharedOwner:
             calls.append(name)
             return object()
 
-        monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "1")
         monkeypatch.setattr(
             GDNLazyKernels,
             "_make_kernel",
@@ -2196,78 +2031,6 @@ class TestGDNLazySharedOwner:
             "gdn_recurrent_decode_v2",
             "gdn_recurrent_prefill_v2",
         ]
-
-        monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "0")
-        disabled = GDNLazyKernels.shared()
-        assert disabled is not first
-        assert calls == [
-            "gdn_conv1d_silu_decode_v2",
-            "gdn_conv1d_silu_prefill_v2",
-            "gdn_recurrent_decode_v2",
-            "gdn_recurrent_prefill_v2",
-        ]
-
-
-class TestNativeGDNRecurrent:
-    @pytest.mark.parametrize("compiled", [False, True])
-    def test_consecutive_recurrences_keep_distinct_outputs(self, compiled):
-        _require_metal()
-        ops = _get_native_ops_or_skip()
-
-        def two_steps(q, v, g, beta, state, cu_seqlens, slots):
-            first, state = ops.gdn_linear_attention(
-                q, q, v, g, beta, state, cu_seqlens, slots, 1, 1, 32, 4
-            )
-            second, state = ops.gdn_linear_attention(
-                q, q, v, g, beta, state, cu_seqlens, slots, 1, 1, 32, 4
-            )
-            return first, second, state
-
-        run = mx.compile(two_steps) if compiled else two_steps
-        first, second, state = run(
-            mx.array([1.0] + [0.0] * 31).reshape(1, 1, 32),
-            mx.full((1, 1, 4), 2, dtype=mx.float32),
-            mx.ones((1, 1)),
-            mx.full((1, 1), 0.5),
-            mx.zeros((3, 1, 4, 32)),
-            mx.array([0, 1], dtype=mx.int32),
-            mx.array([2], dtype=mx.int32),
-        )
-        mx.eval(first, second, state)
-        # The selected column follows s <- (s + 2) / 2 from an initial zero.
-        np.testing.assert_array_equal(np.array(first), 1)
-        np.testing.assert_array_equal(np.array(second), 1.5)
-        expected = np.zeros((3, 1, 4, 32), dtype=np.float32)
-        expected[2, ..., 0] = 1.5
-        np.testing.assert_array_equal(np.array(state), expected)
-
-    def test_pad_and_empty_requests_leave_state_untouched(self) -> None:
-        _require_metal()
-        ops = _get_native_ops_or_skip()
-        q = mx.array(([1.0] + [0.0] * 31) * 2).reshape(2, 1, 32)
-        initial_state = np.full((3, 1, 1, 32), 3, dtype=np.float32)
-
-        out, state = ops.gdn_linear_attention(
-            q,
-            q,
-            mx.full((2, 1, 1), 2, dtype=mx.float32),
-            mx.ones((2, 1)),
-            mx.full((2, 1), 0.5),
-            mx.array(initial_state),
-            mx.array([0, 1, 2, 2], dtype=mx.int32),
-            mx.array([1, -1, 2], dtype=mx.int32),
-            1,
-            1,
-            32,
-            1,
-        )
-        mx.eval(out, state)
-
-        # Only slot 1 advances: s <- (3 + 2) / 2 in the selected column.
-        np.testing.assert_array_equal(np.array(out[0]), 2.5)
-        expected = initial_state.copy()
-        expected[1, ..., 0] = 2.5
-        np.testing.assert_array_equal(np.array(state), expected)
 
 
 class TestNativeGDNStateScatter:

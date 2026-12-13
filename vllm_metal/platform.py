@@ -840,15 +840,6 @@ class MetalPlatform(Platform):
                         f"{spec_method!r} with the {state_family.label!r} "
                         "state family."
                     )
-                if not envs.VLLM_METAL_GDN_LAZY_KERNELS:
-                    # Hybrid GDN verification runs multi-token spans through
-                    # the variable-length lazy scan kernels; the eager path
-                    # only implements single-row decode.
-                    raise NotImplementedError(
-                        "ngram speculative decoding on hybrid GDN targets "
-                        "requires the lazy GDN kernels "
-                        "(VLLM_METAL_GDN_LAZY_KERNELS=0 disables them)."
-                    )
             if cache_config.enable_prefix_caching:
                 if not state_family.supports_prefix_caching:
                     cls._disable_hybrid_prefix_caching(

@@ -63,7 +63,6 @@ from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
 from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.impls.mm_prefix import image_block_path
-from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.protocol import PagedAttentionRuntime
@@ -1852,11 +1851,6 @@ class MetalModelRunner:
             paged_runtime_active=self._paged_attention_runtime is not None,
             is_pooling=self._is_pooling,
             pp_active=self.pp is not None and self.pp.size > 1,
-            hybrid_without_lazy_gdn=(
-                self.hybrid_runtime_plan is not None
-                and self.hybrid_runtime_plan.state_kind(GDN_STATE_KIND) is not None
-                and not envs.VLLM_METAL_GDN_LAZY_KERNELS
-            ),
             spec_decode_configured=(
                 self.vllm_config.speculative_config is not None
                 or self._drafter is not None

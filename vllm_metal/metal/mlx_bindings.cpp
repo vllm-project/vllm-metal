@@ -519,16 +519,6 @@ NB_MODULE(_paged_ops, m) {
       "to paged_attention instead of gqa_decode, or empty when prefill/gqa_decode "
       "handled the whole batch (or diagnostics are disabled).");
 
-  m.def("gdn_linear_attention", &gdn_linear_attention_primitive_fn,
-        nb::arg("q"), nb::arg("k"), nb::arg("v"),
-        nb::arg("g"), nb::arg("beta"),
-        nb::arg("state_pool"), nb::arg("cu_seqlens"),
-        nb::arg("slot_mapping"),
-        nb::arg("Hk"), nb::arg("Hv"), nb::arg("Dk"), nb::arg("Dv"),
-        "Lazy GDN recurrence returning (y, updated_state_pool). Only the "
-        "state output aliases its input. Callers must use both returned "
-        "handles so output reads and state reuse depend on the native writes.");
-
   m.def("mla_paged_attention_primitive", &mla_paged_attention_primitive_fn,
         nb::arg("q_nope"), nb::arg("q_pe"),
         nb::arg("latent_cache"),

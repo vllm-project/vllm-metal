@@ -175,7 +175,7 @@ class TestAcceptanceFixup:
         """Keep other requests' states across two mixed chunks."""
         _require_metal()
         mx.random.seed(0)
-        lazy = GDNLazyKernels(enabled=True)
+        lazy = GDNLazyKernels()
         cache = _state_cache(max_seqs=7)
         reference = _state_cache(max_seqs=7)
         cache.conv_states[0] = mx.random.normal(cache.conv_states[0].shape).astype(
@@ -282,7 +282,7 @@ class TestAcceptanceFixup:
     def test_partial_accept_rescans_to_accepted_depth(self) -> None:
         _require_metal()
         mx.random.seed(0)
-        lazy = GDNLazyKernels(enabled=True)
+        lazy = GDNLazyKernels()
         cache = _state_cache()
         slot_ids = [1, 3]
         span = 5  # [last, d1..d4]
@@ -350,7 +350,7 @@ class TestAcceptanceFixup:
     def test_full_accept_keeps_staged_state(self) -> None:
         _require_metal()
         mx.random.seed(1)
-        lazy = GDNLazyKernels(enabled=True)
+        lazy = GDNLazyKernels()
         cache = _state_cache()
         slot_ids = [0]
         span = 4
@@ -391,7 +391,7 @@ class TestAcceptanceFixup:
     def test_conv_tail_rolls_back_by_slicing(self) -> None:
         _require_metal()
         mx.random.seed(2)
-        lazy = GDNLazyKernels(enabled=True)
+        lazy = GDNLazyKernels()
         cache = _state_cache()
         slot = 2
         slot_ids = [slot]
@@ -434,7 +434,7 @@ class TestAcceptanceFixup:
     def test_mixed_accept_depths_rescan_batched(self) -> None:
         _require_metal()
         mx.random.seed(3)
-        lazy = GDNLazyKernels(enabled=True)
+        lazy = GDNLazyKernels()
         cache = _state_cache()
         slot_ids = [0, 1]
         cu = [0, 4, 6]
@@ -485,7 +485,7 @@ class TestAcceptanceFixup:
     def test_all_first_reject_rescans_via_decode_kernel(self) -> None:
         _require_metal()
         mx.random.seed(4)
-        lazy = GDNLazyKernels(enabled=True)
+        lazy = GDNLazyKernels()
         cache = _state_cache()
         slot_ids = [1, 3]
         span = 4

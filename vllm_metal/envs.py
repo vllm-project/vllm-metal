@@ -116,7 +116,6 @@ if TYPE_CHECKING:
     VLLM_METAL_MULTIMODAL_MODE: str = "auto"
     VLLM_METAL_MM_PREFIX_PATH: str | None = None
     VLLM_METAL_MODELSCOPE_CACHE: str | None = None
-    VLLM_METAL_GDN_LAZY_KERNELS: bool = True
     VLLM_METAL_GGUF_FAST_QMV: bool = True
     VLLM_METAL_DECODE_PIPELINE: bool = True
     VLLM_METAL_COMPILED_MLP: bool = False
@@ -157,9 +156,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Custom cache directory for ModelScope downloads (None if unset).
     "VLLM_METAL_MODELSCOPE_CACHE": lambda: os.getenv("VLLM_METAL_MODELSCOPE_CACHE"),
-    # Enable lazy GDN kernels by default.
-    # Set to "0" to force the eager conv / C++ recurrent fallback path.
-    "VLLM_METAL_GDN_LAZY_KERNELS": _bool("VLLM_METAL_GDN_LAZY_KERNELS", True),
     # Temporary kill switch for GGUF Q2_K/Q3_K/Q6_K SIMD kernels (default on,
     # read on tensor load); set to "0" to restore the previous per-row kernels.
     "VLLM_METAL_GGUF_FAST_QMV": _bool("VLLM_METAL_GGUF_FAST_QMV", True),

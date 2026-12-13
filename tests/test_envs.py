@@ -124,7 +124,6 @@ def test_a_good_value_parses(
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
-        ("VLLM_METAL_GDN_LAZY_KERNELS", True),
         ("VLLM_METAL_GGUF_FAST_QMV", True),
         ("VLLM_METAL_DECODE_PIPELINE", True),
         ("VLLM_METAL_COMPILED_MLP", False),
