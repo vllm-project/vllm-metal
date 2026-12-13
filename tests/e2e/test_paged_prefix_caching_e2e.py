@@ -7,16 +7,9 @@ first ``generate`` populates the cache; the second triggers cache hits
 that walk the model_runner's ``start_pos > 0`` path because the upstream
 scheduler reports ``num_computed_tokens > 0``.
 
-Three assertions (in code order):
-  0. Spy reach — the ``model_runner.prepare_grouped`` patch fired during
-     priming.
-  1. Cache-hit reach — at least one prefill in the second pass is issued
-     with ``start_pos > 0``.  Verified by spying on ``prepare_grouped``
-     (which receives per-prefill ``start_pos`` tuples).  Fails fast if
-     the cache-hit branch was never taken.
-  2. Determinism — second pass produces identical tokens to the first
-     (greedy, same prompts).  A broken cache-hit path that still
-     reaches the branch surfaces as a token mismatch.
+Exercise both single-step and chunked prefill. The first prompt is cold
+during priming. On replay its first prefill must start at the reported
+prefix hit, and all prompts must produce the same greedy tokens.
 
 The LLM body runs in a spawned child process (``multiprocessing`` with
 the ``spawn`` start method) so Metal device init happens in a fresh
@@ -52,7 +45,7 @@ PROMPTS = [
 MAX_TOKENS = 10
 
 
-def _run_prefix_cache_correctness() -> None:
+def _run_prefix_cache_correctness(chunked: bool) -> None:
     """Body of the e2e test — runs in a spawned child process."""
     os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
@@ -60,7 +53,7 @@ def _run_prefix_cache_correctness() -> None:
 
     from vllm_metal.v1 import model_runner
 
-    seen_start_pos: list[int] = []
+    prefills: list[tuple[int, int]] = []
     orig_prepare = model_runner.prepare_grouped
 
     # Only the leading two arguments are this spy's contract; the rest pass
@@ -68,8 +61,8 @@ def _run_prefix_cache_correctness() -> None:
     # silently unhook the test again (#534 added merge_verify_windows and
     # did exactly that).
     def patched_prepare(decode_requests, prefill_requests, *args, **kwargs):
-        for _, _, start_pos in prefill_requests:
-            seen_start_pos.append(start_pos)
+        for _, num_tokens, start_pos in prefill_requests:
+            prefills.append((start_pos, num_tokens))
         return orig_prepare(decode_requests, prefill_requests, *args, **kwargs)
 
     model_runner.prepare_grouped = patched_prepare
@@ -79,26 +72,31 @@ def _run_prefix_cache_correctness() -> None:
             model=MODEL_NAME,
             max_model_len=512,
             max_num_seqs=1,
+            max_num_batched_tokens=16 if chunked else 512,
             enable_prefix_caching=True,
             gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         )
         sp = SamplingParams(temperature=0, max_tokens=MAX_TOKENS)
         out_first = llm.generate(PROMPTS, sp)
-        if not seen_start_pos:
-            raise AssertionError("model_runner.prepare_grouped spy missed priming pass")
-        prime_count = len(seen_start_pos)
+        # With max_num_seqs=1, the first prefill belongs to the first prompt.
+        assert prefills, "Missing prefill during priming"
+        start, size = prefills[0]
+        assert start == 0
+        assert out_first[0].num_cached_tokens == 0
+        prompt_ids = out_first[0].prompt_token_ids
+        assert prompt_ids is not None
+        assert (size < len(prompt_ids)) == chunked
+
+        prefills.clear()
         out_second = llm.generate(PROMPTS, sp)
     finally:
         model_runner.prepare_grouped = orig_prepare
 
-    # Cache-hit reach: at least one prefill in the second pass must
-    # advance past the cached prefix.
-    second_pass = seen_start_pos[prime_count:]
-    if not any(sp > 0 for sp in second_pass):
-        raise AssertionError(
-            f"Second pass should issue at least one prefill with start_pos "
-            f"> 0 (cache-hit path), but saw start_pos values: {second_pass}"
-        )
+    # Later chunks can have positive start positions even without cache hits.
+    cached = out_second[0].num_cached_tokens
+    assert cached is not None and cached > 0, f"Expected a prefix hit, got {cached=}"
+    assert prefills, "Missing prefill during replay"
+    assert prefills[0][0] == cached
 
     # Determinism: greedy decode of the same prompts must produce the
     # same tokens whether or not the prefix was served from cache.
@@ -120,5 +118,6 @@ def _run_prefix_cache_correctness() -> None:
 
 
 @pytest.mark.slow
-def test_prefix_cache_hit_path_correctness(run_in_spawn_process) -> None:
-    run_in_spawn_process(_run_prefix_cache_correctness)
+@pytest.mark.parametrize("chunked", [False, True], ids=["single-step", "chunked"])
+def test_prefix_cache_hit_path_correctness(run_in_spawn_process, chunked: bool) -> None:
+    run_in_spawn_process(_run_prefix_cache_correctness, chunked)
