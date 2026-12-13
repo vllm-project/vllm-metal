@@ -86,23 +86,33 @@ def _run_prefix_cache_correctness(chunked: bool) -> None:
         )
         sp = SamplingParams(temperature=0, max_tokens=MAX_TOKENS)
         out_first = llm.generate(PROMPTS, sp)
+
         # With max_num_seqs=1, the first prefill belongs to the first prompt.
         assert prefills, "Missing prefill during priming"
         start, size = prefills[0]
+        # Only the first prompt is guaranteed to start cold. Later prompts
+        # can already reuse its shared prefix during this same generate() call.
         assert start == 0
         assert out_first[0].num_cached_tokens == 0
+
+        # A shorter first step leaves prompt tokens for a later chunk.
         prompt_ids = out_first[0].prompt_token_ids
         assert prompt_ids is not None
         assert (size < len(prompt_ids)) == chunked
 
+        # Keep only replay observations so prefills[0] is the first replay step.
         prefills.clear()
         out_second = llm.generate(PROMPTS, sp)
     finally:
         model_runner.prepare_grouped = orig_prepare
 
-    # Later chunks can have positive start positions even without cache hits.
+    # Require a reported prefix hit. Later chunks can start past zero
+    # even when the request computed every token itself.
     cached = out_second[0].num_cached_tokens
     assert cached is not None and cached > 0, f"Expected a prefix hit, got {cached=}"
+
+    # The first start_pos observed by Metal must skip exactly the number
+    # of tokens vLLM reports as cached.
     assert prefills, "Missing prefill during replay"
     assert prefills[0][0] == cached
 
