@@ -522,6 +522,9 @@ class ModelLifecycle:
         use_mlx_vlm: bool,
     ) -> Any:
         """Load a GGUF checkpoint through the optional GGUF owner."""
+        hf_config = getattr(self._runner.model_config, "hf_config", None)
+        if getattr(hf_config, "model_type", None) == "deepseek_v41":
+            return self._load_deepseek_v41_gguf(source, expert_cache_bytes)
         from vllm_metal.gguf.loader import GGUFModelLoader
 
         loader = GGUFModelLoader(
@@ -535,6 +538,22 @@ class ModelLifecycle:
         if loader.expert_store is not None:
             self._runner._expert_store = loader.expert_store
         return model
+
+    def _load_deepseek_v41_gguf(
+        self, source: GGUFLoadSource, expert_cache_bytes: int
+    ) -> Any:
+        """DeepSeek-V4.1 GGUF: its own loader, text model only."""
+        from vllm_metal.attention.runtime.deepseek_v41 import DeepseekV41TextModel
+        from vllm_metal.gguf.deepseek_v41 import DeepseekV41GGUFLoader
+
+        if expert_cache_bytes:
+            raise NotImplementedError(
+                "MoE expert offloading does not support DeepSeek-V4.1 GGUF yet."
+            )
+        loader = DeepseekV41GGUFLoader(
+            source.weights_path, config_dir=source.config_dir
+        )
+        return DeepseekV41TextModel(loader.load().language_model)
 
     def _load_awq_text_model(
         self,
@@ -624,8 +643,36 @@ class ModelLifecycle:
                 )
             runner.inkling2_plan = Inkling2Plan.from_config(runner.model.config)
             runner.model_args["vocab_size"] = runner.model.config.unpadded_vocab_size
+        if runner.model_args.get("model_type") == "deepseek_v41":
+            runner.deepseek_v41_plan = self._deepseek_v41_plan()
         runner._vocab_size = int(loaded_model.model_args["vocab_size"])
         logger.debug("Model args: %s", loaded_model.model_args)
+
+    def _deepseek_v41_plan(self) -> Any:
+        """Check the serving options DeepSeek-V4.1's per-request runtime supports."""
+        from vllm_metal.attention.runtime.deepseek_v41 import DeepseekV41Plan
+
+        config = self._runner.vllm_config
+        if (
+            config.speculative_config is not None
+            or config.lora_config is not None
+            or config.parallel_config.pipeline_parallel_size != 1
+            or config.kv_transfer_config is not None
+            or get_config().turboquant
+        ):
+            raise NotImplementedError(
+                "DeepSeek-V4.1 currently requires single-GPU text generation "
+                "without speculation, LoRA, KV transfer, or TurboQuant."
+            )
+        if config.cache_config.enable_prefix_caching:
+            raise NotImplementedError(
+                "DeepSeek-V4.1 keeps its attention state per request and cannot "
+                "rebuild it from cached blocks; pass --no-enable-prefix-caching."
+            )
+        return DeepseekV41Plan(
+            max_num_seqs=config.scheduler_config.max_num_seqs,
+            max_model_len=config.model_config.max_model_len,
+        )
 
     def _install_runner_attention_dims(
         self, args: dict[str, Any], num_loops: int = 1

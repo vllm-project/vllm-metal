@@ -65,6 +65,16 @@ missing, ambiguous, or shard-only matches also fail before model load.
 - Inkling 2 Mini serves text only. Point `--tokenizer` at
   `thinkingmachines/Inkling-2-Mini`. Files that keep NVFP4 experts, such as
   ggml-org's NVFP4 and every unsloth UD file, do not load.
+- DeepSeek-V4.1 (`deepseek41`) serves text only, from a local file or shard
+  set: point `vllm serve` at the first shard (`-00001-of-0000N.gguf`) and
+  `--tokenizer`/`--hf-config-path` at the `deepseek-ai/DeepSeek-V4.1-Flash-1017`
+  config and tokenizer. Its IQ experts stay raw, MXFP4 experts load losslessly
+  as MLX `mxfp4`, and the IQ4_NL Engram table stays in the file and is read
+  per token. Each request keeps its own attention cache, so
+  `--no-enable-prefix-caching` is required, and speculative decoding, LoRA,
+  pipeline parallelism, KV transfer, TurboQuant and MoE expert offloading are
+  rejected. vLLM's `deepseek_v41` tokenizer mode, reasoning parser and tool
+  parser apply as usual.
 - Supported qtypes: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K,
   Q6_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, and IQ2_XXS, plus plain
   F32/F16/BF16 tensors, mixed freely within one file, so llama.cpp's Q4_K_M,
@@ -81,11 +91,14 @@ missing, ambiguous, or shard-only matches also fail before model load.
   blocks and run on custom Metal kernels. Small batches use a fused kernel on
   the packed blocks, and larger ones, such as a prefill, dequantize a
   transient dense copy of the weight for one GEMM and free it afterwards.
+  Expert stacks above 2^28 weights dequantize only the experts the batch
+  routes to, a group at a time.
 - When a tied model's file also carries `output.weight`, logits use it, as
   llama.cpp does: llama-quantize stores that table at the output qtype (for
   example Q6_K) even when `token_embd` uses a lower one. An `output.weight` in
   a qtype the loader cannot run is skipped and the head stays tied.
-- Unsupported: IQ1, Q2_0, MXFP4, NVFP4 and T-quants, MoE models other than
-  Qwen3 MoE, Qwen3.5 MoE and Inkling 2 Mini, SSM or hybrid models other than
-  Qwen3.5 and Qwen3.5 MoE, vision input, sharded GGUF files, and LoRA
+- Unsupported: IQ1, Q2_0, MXFP4 (except DeepSeek-V4.1's experts), NVFP4 and
+  T-quants, MoE models other than Qwen3 MoE, Qwen3.5 MoE, Inkling 2 Mini and
+  DeepSeek-V4.1, SSM or hybrid models other than Qwen3.5 and Qwen3.5 MoE,
+  vision input, sharded GGUF files (except DeepSeek-V4.1), and LoRA
   (`--enable-lora`).
