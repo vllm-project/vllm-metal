@@ -7,9 +7,17 @@ first ``generate`` populates the cache; the second triggers cache hits
 that walk the model_runner's ``start_pos > 0`` path because the upstream
 scheduler reports ``num_computed_tokens > 0``.
 
-Exercise both single-step and chunked prefill. The first prompt is cold
-during priming. On replay its first prefill must start at the reported
-prefix hit, and all prompts must produce the same greedy tokens.
+Three assertions (in code order) for both single-step and chunked prefill:
+  0. Spy reach — the ``model_runner.prepare_grouped`` patch fired during
+     priming. The first cold prefill's size confirms whether the prompt
+     was split across steps.
+  1. Cache-hit reach — the first prefill in the second pass is issued
+     with ``start_pos > 0``. The position observed by ``prepare_grouped``
+     must match the first replayed request's ``num_cached_tokens``.
+     Later chunks can start past zero even without a prefix cache hit.
+  2. Determinism — second pass produces identical tokens to the first
+     (greedy, same prompts).  A broken cache-hit path that still
+     reaches the branch surfaces as a token mismatch.
 
 The LLM body runs in a spawned child process (``multiprocessing`` with
 the ``spawn`` start method) so Metal device init happens in a fresh
