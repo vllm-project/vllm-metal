@@ -17,6 +17,7 @@ from mlx_lm.models import qwen3
 from mlx_vlm.models.inkling2.config import TextConfig
 from mlx_vlm.models.inkling2.language import LanguageModel
 from safetensors.numpy import save_file
+from vllm.models.inkling2.configs import Inkling2LoopMMConfig
 
 from tests.test_inkling2_dspark import (
     _keep_target_fp32,
@@ -135,20 +136,10 @@ def _reference_dflash2_proposals(
     return np.array(out)[0]
 
 
-@pytest.mark.parametrize(
-    ("sample_from_anchor", "widths"),
-    [
-        (True, (6, 5, 1)),
-        (False, (5, 2)),
-    ],
-)
-def test_paged_dflash2_matches_unpaged_mlx_vlm_on_inkling2(
-    tmp_path: Path, sample_from_anchor: bool, widths: tuple[int, ...]
-):
+def _tiny_inkling2_target() -> tuple[dict, nn.Module]:
     target_raw = _tiny_raw_config()
-    target_cfg = TextConfig.from_dict(target_raw["text_config"])
+    target = LanguageModel(TextConfig.from_dict(target_raw["text_config"]))
     mx.random.seed(19)
-    target = LanguageModel(target_cfg)
     # Boost padded vocabulary rows (80..95, including mask_token_id=80) in lm_head
     # so any failure to mask unary proposals to unpadded_vocab_size=80 is caught.
     weights = []
@@ -166,7 +157,115 @@ def test_paged_dflash2_matches_unpaged_mlx_vlm_on_inkling2(
     target.load_weights(weights)
     target.eval()
     mx.eval(target.parameters())
+    return target_raw, target
 
+
+def _tiny_native_dflash2_raw() -> dict:
+    """The native (mlx-vlm) checkpoint layout, as in incoai/Inkling-2-Mini-DFlash2."""
+    return {
+        "architectures": ["DFlash2DraftModel"],
+        "model_type": "qwen3",
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+        "vocab_size": 96,
+        "max_position_embeddings": 64,
+        "rms_norm_eps": 1e-6,
+        "is_causal": False,
+        "layer_types": ["sliding_attention", "sliding_attention"],
+        "sliding_window": 8,
+        "use_sliding_window": True,
+        "rope_parameters": {"rope_theta": 1000000.0, "rope_type": "default"},
+        "dflash_config": {
+            "block_size": 6,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "mask_token_id": 80,
+            "selector_rank": 16,
+            "selector_top_k": 8,
+            "target_layer_ids": [1, 4, 7, 8],
+        },
+    }
+
+
+def _assert_paged_matches_mlx_vlm(
+    spec, draft, target_raw, *, lengths, widths, sample_from_anchor
+):
+    features_by_req = [
+        [
+            (mx.random.normal((1, length, 128)) * 0.2).astype(mx.float16)
+            for _ in range(4)
+        ]
+        for length in lengths
+    ]
+    anchors = [13, 41, 22][: len(lengths)]
+    for width in widths:
+        expected = [
+            _reference_dflash2_proposals(
+                draft,
+                anchor,
+                mx.concatenate(feats, axis=-1),
+                num_draft_tokens=width,
+                sample_from_anchor=sample_from_anchor,
+                proposal_vocab_size=80,
+            )
+            for anchor, feats in zip(anchors, features_by_req, strict=True)
+        ]
+        proposer = BlockDraftProposer(
+            spec, num_draft_tokens=width, controller=SpeculativeDecodeController()
+        )
+        num_groups = bind_to_inkling2_groups(proposer, target_raw, torch.float16)
+        proposed = propose_after_prefixes(
+            proposer, num_groups, features_by_req, anchors, width
+        )
+        assert proposed is not None
+        assert all(max(tokens) < 80 for tokens in proposed.draft_token_ids)
+        for got, want in zip(proposed.draft_token_ids, expected, strict=True):
+            np.testing.assert_array_equal(got, want)
+
+
+def test_native_dflash2_matches_mlx_vlm_on_inkling2(tmp_path: Path):
+    """Native ``dflash_config`` drafts match mlx-vlm within W - 1 = 7 prefix rows."""
+    target_raw, target = _tiny_inkling2_target()
+    draft = _save_dflash2_checkpoint(tmp_path, _tiny_native_dflash2_raw(), target_raw)
+    spec = dflash2_spec(draft, target_model=target)
+    _assert_paged_matches_mlx_vlm(
+        spec,
+        draft,
+        target_raw,
+        lengths=(7, 5),
+        widths=(5, 2),
+        sample_from_anchor=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "raw", [_tiny_speculators_dflash2_raw(), _tiny_native_dflash2_raw()]
+)
+def test_parser_accepts_vllm_serialized_inkling2_target(raw):
+    """vLLM 0.35 serializes the target as inkling2_model with an unpadded vocab_size."""
+    target = Inkling2LoopMMConfig(**_tiny_raw_config()).to_dict()
+    assert target["text_config"]["model_type"] == "inkling2_model"
+    assert target["text_config"]["vocab_size"] == 80
+    meta = parse_dflash2_config(raw, target_config=target)
+    assert meta.proposal_vocab_size == 80
+    assert max(meta.capture_layer_ids) == 8  # a loop visit past num_hidden_layers=4
+
+
+@pytest.mark.parametrize(
+    ("sample_from_anchor", "widths"),
+    [
+        (True, (6, 5, 1)),
+        (False, (5, 2)),
+    ],
+)
+def test_paged_dflash2_matches_unpaged_mlx_vlm_on_inkling2(
+    tmp_path: Path, sample_from_anchor: bool, widths: tuple[int, ...]
+):
+    target_raw, target = _tiny_inkling2_target()
     raw = _tiny_speculators_dflash2_raw(sample_from_anchor=sample_from_anchor)
     draft = _save_dflash2_checkpoint(tmp_path, raw, target_raw)
     spec = dflash2_spec(draft, target_model=target)

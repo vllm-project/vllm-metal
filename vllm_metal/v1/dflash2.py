@@ -57,8 +57,14 @@ _INKLING2_MODEL_TYPES = frozenset(
         "inkling2_text",
         "inkling2_loop",
         "inkling2_loop_text",
+        # vLLM's Inkling2ModelConfig, as serialized by to_dict().
+        "inkling2_model",
     }
 )
+
+
+def _greedy_scores(scores: mx.array) -> mx.array:
+    return mx.argmax(scores, axis=-1)
 
 
 def is_dflash2_checkpoint(raw: Mapping[str, Any]) -> bool:
@@ -331,7 +337,10 @@ def parse_dflash2_config(
     target_text = nested_target if isinstance(nested_target, Mapping) else target_config
     if target_text.get("hidden_size") != hidden_size:
         raise ValueError("DFlash2 target hidden_size mismatch")
-    if target_text.get("vocab_size") != vocab_size:
+    # vLLM's Inkling config moves the stored (padded) size to padded_vocab_size
+    # and rewrites vocab_size to the unpadded size.
+    target_vocab = target_text.get("padded_vocab_size", target_text.get("vocab_size"))
+    if target_vocab != vocab_size:
         raise ValueError("DFlash2 target vocab_size mismatch")
     unpadded_vocab = target_text.get("unpadded_vocab_size")
     if unpadded_vocab is None:
@@ -587,32 +596,9 @@ class CandidateSelectorProposalHead:
         sliced = state[:, self.extra_slots : self.extra_slots + num_draft_tokens]
         hidden = self.model.norm(sliced)
         logits = self.model._logits(hidden)[..., : self.proposal_vocab_size]
-        selector = self.model.candidate_selector
-        top_k = selector.top_k
-        candidates = mx.argpartition(-logits, top_k - 1, axis=-1)[..., :top_k]
-        unary = mx.take_along_axis(logits, candidates, axis=-1)
-        order = mx.argsort(-unary, axis=-1)
-        candidates = mx.take_along_axis(candidates, order, axis=-1).astype(mx.int32)
-        unary_f32 = mx.take_along_axis(unary, order, axis=-1).astype(mx.float32)
-        hidden_proj = selector.hidden_projection(hidden).astype(mx.float32)
-        predecessor = anchors.reshape(-1).astype(mx.int32)
-        steps: list[mx.array] = []
-        for pos in range(num_draft_tokens):
-            pred_emb = selector.predecessor_codebook(predecessor).astype(mx.float32)
-            succ_emb = selector.successor_codebook(candidates[:, pos]).astype(
-                mx.float32
-            )
-            edges = mx.sum(
-                pred_emb[:, None, :] * hidden_proj[:, pos, None, :] * succ_emb,
-                axis=-1,
-            )
-            scores = unary_f32[:, pos] + edges
-            selected = mx.argmax(scores, axis=-1).astype(mx.int32)
-            predecessor = mx.take_along_axis(
-                candidates[:, pos], selected[:, None], axis=-1
-            )[:, 0]
-            steps.append(predecessor)
-        return mx.stack(steps, axis=1)
+        return self.model.candidate_selector.select(
+            hidden, logits, anchors.reshape(-1), _greedy_scores
+        ).astype(mx.int32)
 
     def extract_tokens(self, output: mx.array) -> mx.array:
         return output
