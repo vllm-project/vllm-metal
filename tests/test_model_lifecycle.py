@@ -1363,7 +1363,7 @@ class TestResolveModelDims:
 
         assert runner.hybrid_runtime_plan.family.label == "gdn"
         assert runner.hybrid_runtime_plan.layers.attention_indices == (3, 7)
-        assert runner.hybrid_runtime_plan.state_dtypes == (
+        assert runner.hybrid_runtime_plan.state_kinds[0].state_dtypes == (
             torch.bfloat16,
             torch.bfloat16,
         )
@@ -1383,7 +1383,7 @@ class TestResolveModelDims:
 
         lifecycle.resolve_model_dims()
 
-        assert runner.hybrid_runtime_plan.state_dtypes == state_dtypes
+        assert runner.hybrid_runtime_plan.state_kinds[0].state_dtypes == state_dtypes
 
     @pytest.mark.parametrize(
         ("model_dtype", "conv_dtype", "ssm_dtype", "supported"),
@@ -1439,7 +1439,10 @@ class TestResolveModelDims:
 
         if supported:
             lifecycle.resolve_model_dims()
-            assert runner.hybrid_runtime_plan.state_dtypes[1] == torch.float32
+            assert (
+                runner.hybrid_runtime_plan.state_kinds[0].state_dtypes[1]
+                == torch.float32
+            )
         else:
             with pytest.raises(
                 NotImplementedError, match="--mamba-ssm-cache-dtype float32"
@@ -1469,7 +1472,7 @@ class TestResolveModelDims:
         lifecycle.resolve_model_dims()
 
         assert runner.cache_config.mamba_ssm_cache_dtype == "auto"
-        assert runner.hybrid_runtime_plan.state_dtypes == (
+        assert runner.hybrid_runtime_plan.state_kinds[0].state_dtypes == (
             torch.bfloat16,
             torch.float32,
         )

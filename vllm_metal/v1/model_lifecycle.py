@@ -19,6 +19,7 @@ from vllm_metal import envs
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.patching import find_num_loops
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
+from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
 from vllm_metal.compat import (
     apply_compat_patches,
     ensure_lfm2_vl_torch_outputs,
@@ -758,8 +759,9 @@ class ModelLifecycle:
                 self._runner.num_layers,
                 model_cls.get_mamba_state_dtype_from_config(self._runner.vllm_config),
             )
-            if plan.family.label == "gdn":
-                conv, ssm = plan.state_dtypes
+            gdn_state = plan.state_kind(GDN_STATE_KIND)
+            if gdn_state is not None:
+                conv, ssm = gdn_state.state_dtypes
                 if ssm != torch.float32 and not (model_config.dtype == conv == ssm):
                     raise ValueError(
                         "GDN requires matching model/cache dtypes or "
