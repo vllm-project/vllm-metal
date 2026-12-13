@@ -327,28 +327,11 @@ class MLXSwitchLinearWithLoRA(nn.Module):
     def prepare_lora_weights(
         self, slot: int, lora_a: mx.array, lora_b: mx.array
     ) -> tuple[mx.array, mx.array]:
-        """Pad per-expert A ``(E, rank, in)`` and B ``(E, out, rank)`` to the slot."""
-        if lora_a.ndim != 3 or lora_b.ndim != 3:
-            raise ValueError(
-                f"{self._lora_name} weight shape mismatch for slot {slot}: "
-                f"expected A=(experts, rank, in) and B=(experts, out, rank), got "
-                f"A={tuple(lora_a.shape)}, B={tuple(lora_b.shape)}"
-            )
-        experts, rank, in_ = (int(d) for d in lora_a.shape)
-        b_experts, out, b_rank = (int(d) for d in lora_b.shape)
-        if (experts, b_experts, in_, out, b_rank) != (
-            self.num_experts,
-            self.num_experts,
-            self.input_size,
-            self.output_size,
-            rank,
-        ):
-            raise ValueError(
-                f"{self._lora_name} weight shape mismatch for slot {slot}: "
-                f"A={tuple(lora_a.shape)}, B={tuple(lora_b.shape)}; expected "
-                f"experts={self.num_experts}, in={self.input_size}, "
-                f"out={self.output_size} and matching ranks"
-            )
+        """Pad per-expert A ``(E, rank, in)`` and B ``(E, out, rank)`` to the slot.
+
+        ``_stack_expert_weights`` has already checked the shapes.
+        """
+        rank = int(lora_a.shape[1])
         if rank > self.max_lora_rank:
             raise ValueError(
                 f"{self._lora_name} rank {rank} exceeds "

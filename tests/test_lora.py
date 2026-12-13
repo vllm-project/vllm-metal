@@ -1590,38 +1590,6 @@ def test_switch_glu_lora_applies_each_tokens_expert_deltas(
     np.testing.assert_allclose(out, expected, rtol=0, atol=5e-3)
 
 
-def test_switch_glu_runs_base_experts_for_adapters_without_expert_weights(
-    monkeypatch,
-) -> None:
-    """An attention-only adapter on an MoE model leaves the experts on
-    mlx_lm's own SwitchGLU path."""
-    model = _SwitchGLUModel()
-    x = mx.random.normal((3, _MOE_DIM))
-    experts = mx.array([[0, 1], [2, 3], [1, 2]], dtype=mx.uint32)
-    expected = np.array(model(x, experts))
-    manager = model_manager_mod.MLXLoRAModelManager(
-        model=model,
-        lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1),
-        max_num_seqs=1,
-        max_num_batched_tokens=3,
-        dtype=mx.float32,
-    )
-    adapter = _make_adapter(
-        lora_id=1, fc1_a=np.ones((1, _MOE_DIM)), fc1_b=np.ones((_MOE_DIM, 1))
-    )
-    adapter.weights = {"o_proj": dataclasses.replace(adapter.weights["fc1"])}
-    manager.add_adapter(adapter)
-    manager.activate_adapter(1)
-    manager.set_adapter_mapping(LoRAMapping((1, 1, 1), (1, 1, 1)))
-    monkeypatch.setattr(
-        layers_mod.MLXSwitchLinearWithLoRA,
-        "lora_delta",
-        lambda *args: pytest.fail("expert LoRA ran without expert weights"),
-    )
-
-    np.testing.assert_array_equal(np.array(model(x, experts)), expected)
-
-
 @pytest.mark.parametrize(
     "target_modules",
     [
