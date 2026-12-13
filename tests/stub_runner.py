@@ -16,12 +16,17 @@ from vllm.v1.core.sched.output import NewRequestData
 import vllm_metal.v1.model_runner as mr
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
+from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
+from vllm_metal.attention.runtime.families.shortconv import SHORTCONV_STATE_KIND
 from vllm_metal.attention.runtime.hybrid_plan import (
     ATTENTION_LAYER,
     STATE_LAYER,
+    ConvStateGeometry,
     HybridLayerPlan,
     HybridRuntimePlan,
     RecurrentStateGeometry,
+    StateFamilySpec,
+    StateKindPlan,
 )
 from vllm_metal.v1.cache_policy import ModelCachePolicy
 from vllm_metal.v1.decode_pipeline import DecodePipeline
@@ -95,23 +100,20 @@ def initialize_hybrid_runtime(
         head_size=head_dim,
         dtype=MLX_TO_TORCH_DTYPE[runtime._dtype],
     )
-    state = plan.state_cache_spec(
-        mamba_block_size=block_size if prefix_caching else 4096,
-        page_size_padded=None,
-    )
-    page = max(attention.page_size_bytes, state.page_size_bytes)
+    states = [
+        kind.state_cache_spec(
+            mamba_block_size=block_size if prefix_caching else 4096,
+            page_size_padded=None,
+        )
+        for kind in plan.state_kinds
+    ]
+    page = max(spec.page_size_bytes for spec in (attention, *states))
     page = (page + 15) // 16 * 16
-    attention, state = (
-        replace(attention, page_size_padded=page),
-        replace(state, page_size_padded=page),
-    )
+    attention = replace(attention, page_size_padded=page)
     specs = {f"layers.{i}.self_attn": attention for i in plan.layers.attention_indices}
-    specs.update(
-        {
-            f"layers.{i}.{plan.family.layer_name}": state
-            for i in plan.layers.state_indices
-        }
-    )
+    for kind, state in zip(plan.state_kinds, states, strict=True):
+        state = replace(state, page_size_padded=page)
+        specs.update(dict.fromkeys(kind.layer_names, state))
     config = _grouping_config(block_size, num_blocks)
     layers = {
         name: KVCacheLayerConfig(
@@ -423,9 +425,10 @@ NEMOTRON_H_TINY_ARGS: dict[str, Any] = {
 }
 
 
-# Production family policy, resolved through the family table from the
-# smallest valid hybrid layout so tests cannot drift from what production installs.
-_GDN_FAMILY_SPEC = build_hybrid_runtime_plan(
+# Production family policy and state kind, resolved through the family table from
+# the smallest valid hybrid layout so tests cannot drift from what production
+# installs.
+_GDN_PLAN = build_hybrid_runtime_plan(
     {
         "model_type": "qwen3_5",
         "full_attention_interval": 2,
@@ -437,7 +440,9 @@ _GDN_FAMILY_SPEC = build_hybrid_runtime_plan(
     },
     2,
     (torch.float16, torch.float32),
-).family
+)
+_GDN_FAMILY_SPEC = _GDN_PLAN.family
+(_GDN_STATE,) = _GDN_PLAN.state_kinds
 
 
 def make_bailing_hybrid_plan(
@@ -476,19 +481,28 @@ def make_gdn_hybrid_plan(
 ) -> HybridRuntimePlan:
     """Build a GDN hybrid plan with explicit topology and geometry."""
     attention = frozenset(attention_indices)
-    layer_roles = tuple(
-        ATTENTION_LAYER if i in attention else STATE_LAYER for i in range(num_layers)
+    layer_plan = HybridLayerPlan(
+        layer_roles=tuple(
+            ATTENTION_LAYER if i in attention else STATE_LAYER
+            for i in range(num_layers)
+        )
     )
     return HybridRuntimePlan(
-        layers=HybridLayerPlan(layer_roles=layer_roles),
+        layers=layer_plan,
         family=_GDN_FAMILY_SPEC,
-        state_dtypes=state_dtypes,
-        geometry=RecurrentStateGeometry(
-            conv_kernel_dim=conv_kernel_dim,
-            conv_dim=conv_dim,
-            num_v_heads=num_v_heads,
-            value_head_dim=value_head_dim,
-            key_head_dim=key_head_dim,
+        state_kinds=(
+            StateKindPlan(
+                spec=_GDN_STATE.spec,
+                layer_indices=layer_plan.state_indices,
+                geometry=RecurrentStateGeometry(
+                    conv_kernel_dim=conv_kernel_dim,
+                    conv_dim=conv_dim,
+                    num_v_heads=num_v_heads,
+                    value_head_dim=value_head_dim,
+                    key_head_dim=key_head_dim,
+                ),
+                state_dtypes=state_dtypes,
+            ),
         ),
     )
 
@@ -503,6 +517,34 @@ def make_nemotron_hybrid_plan(
         {**NEMOTRON_H_TINY_ARGS, "hybrid_override_pattern": pattern},
         len(pattern),
         state_dtypes,
+    )
+
+
+def make_gdn_shortconv_hybrid_plan() -> HybridRuntimePlan:
+    """Build a plan with GDN state on layer 0 and ShortConv state on layer 1."""
+    return HybridRuntimePlan(
+        layers=HybridLayerPlan(layer_roles=(STATE_LAYER, STATE_LAYER, ATTENTION_LAYER)),
+        family=StateFamilySpec(label="gdn+conv", supports_prefix_caching=False),
+        state_kinds=(
+            StateKindPlan(
+                spec=GDN_STATE_KIND,
+                layer_indices=(0,),
+                geometry=RecurrentStateGeometry(
+                    conv_kernel_dim=2,
+                    conv_dim=4,
+                    num_v_heads=1,
+                    value_head_dim=4,
+                    key_head_dim=32,
+                ),
+                state_dtypes=(torch.float32, torch.float32),
+            ),
+            StateKindPlan(
+                spec=SHORTCONV_STATE_KIND,
+                layer_indices=(1,),
+                geometry=ConvStateGeometry(conv_kernel_dim=2, conv_dim=4),
+                state_dtypes=(torch.float32,),
+            ),
+        ),
     )
 
 
