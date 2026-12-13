@@ -230,6 +230,27 @@ class BlockDraftProposer:
                 raise NotImplementedError(
                     "DSpark on Metal requires draft KV in the target activation precision"
                 )
+        if is_inkling2:
+            # The Markov head folds the target's vocabulary projection weights.
+            target = getattr(
+                runner._forward_model, "language_model", runner._forward_model
+            )
+            if not isinstance(
+                getattr(target, "lm_head", None), (nn.Linear, nn.QuantizedLinear)
+            ):
+                raise NotImplementedError(
+                    "Inkling 2 DSpark folds the target's lm_head into its Markov "
+                    "head, which needs a dense or MLX-quantized lm_head"
+                )
+        if bundled_inkling:
+            # vLLM builds the bundled draft config without the target revision.
+            target_revision = runner.model_config.revision
+            if spec.draft_model_config.revision != target_revision:
+                raise ValueError(
+                    "Inkling 2 DSpark loads its draft from the target checkpoint; "
+                    f'pass "revision": "{target_revision}" in --speculative-config '
+                    "so the draft comes from the same revision"
+                )
         path = cls._checkpoint_path(
             runner,
             allow_patterns=["config.json", "mtp.safetensors"]

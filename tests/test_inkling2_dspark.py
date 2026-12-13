@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 import torch
@@ -342,12 +343,70 @@ def test_bundled_draft_accepts_only_the_target_checkpoint_quantization(
     monkeypatch, spec_quantization, draft_quantization, rejected
 ):
     """vLLM copies the target's method onto a bundled draft; nothing else passes."""
+    runner = _bundled_runner(
+        spec_quantization=spec_quantization,
+        draft_quantization=draft_quantization,
+        target_quantization="inkling2",
+    )
+    _stop_at_checkpoint_loading(monkeypatch)
+    with pytest.raises(NotImplementedError if rejected else _LoadingReachedError):
+        BlockDraftProposer.build(runner)
+
+
+class _NoWeightProjection(nn.Module):
+    """Stands in for a GGUF projection, which exposes no ``weight``."""
+
+    def __call__(self, x):
+        return x
+
+
+@pytest.mark.parametrize(
+    "lm_head,target_revision,draft_revision,error",
+    [
+        (_NoWeightProjection(), None, None, NotImplementedError),
+        (nn.Linear(4, 4), "abc123", None, ValueError),
+        (nn.Linear(4, 4), "abc123", "abc123", None),
+    ],
+)
+def test_bundled_draft_checks_target_head_and_revision_before_loading(
+    monkeypatch, lm_head, target_revision, draft_revision, error
+):
+    runner = _bundled_runner(
+        lm_head=lm_head, target_revision=target_revision, draft_revision=draft_revision
+    )
+    _stop_at_checkpoint_loading(monkeypatch)
+    with pytest.raises(error or _LoadingReachedError):
+        BlockDraftProposer.build(runner)
+
+
+class _LoadingReachedError(Exception):
+    pass
+
+
+def _stop_at_checkpoint_loading(monkeypatch):
+    def checkpoint_path(*args, **kwargs):
+        raise _LoadingReachedError
+
+    monkeypatch.setattr(BlockDraftProposer, "_checkpoint_path", checkpoint_path)
+
+
+def _bundled_runner(
+    *,
+    spec_quantization=None,
+    draft_quantization=None,
+    target_quantization=None,
+    lm_head=None,
+    target_revision=None,
+    draft_revision=None,
+):
+    """A runner whose DSpark draft ships inside its Inkling 2 target checkpoint."""
     spec = SimpleNamespace(
         method="dspark",
         draft_model_config=SimpleNamespace(
             model="inkling",
             hf_config=SimpleNamespace(),
             quantization=draft_quantization,
+            revision=draft_revision,
         ),
         enable_adaptive_verification=False,
         draft_sample_method="greedy",
@@ -356,22 +415,17 @@ def test_bundled_draft_accepts_only_the_target_checkpoint_quantization(
         quantization=spec_quantization,
         kv_cache_dtype=None,
     )
-    runner = SimpleNamespace(
+    return SimpleNamespace(
         vllm_config=SimpleNamespace(speculative_config=spec, additional_config={}),
-        model_config=SimpleNamespace(model="inkling", quantization="inkling2"),
+        model_config=SimpleNamespace(
+            model="inkling", quantization=target_quantization, revision=target_revision
+        ),
         inkling2_plan=object(),
         kv_cache_dtype=mx.bfloat16,
+        _forward_model=SimpleNamespace(
+            lm_head=lm_head if lm_head is not None else nn.Linear(4, 4)
+        ),
     )
-
-    class LoadingReachedError(Exception):
-        pass
-
-    def checkpoint_path(*args, **kwargs):
-        raise LoadingReachedError
-
-    monkeypatch.setattr(BlockDraftProposer, "_checkpoint_path", checkpoint_path)
-    with pytest.raises(NotImplementedError if rejected else LoadingReachedError):
-        BlockDraftProposer.build(runner)
 
 
 def test_target_check_compares_unpadded_vocabulary():
