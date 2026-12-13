@@ -252,6 +252,10 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("temperatures"), nb::arg("token_ids") = nb::none(),
         "Return one int64 token ID per row. Divide logits by each positive temperature. "
         "Pass 1 for pre-scaled logits and 0 for greedy selection.");
+  m.def("gdn_conv1d_update", &gdn_conv1d_update_primitive_fn,
+        nb::arg("x"), nb::arg("pool"), nb::arg("weight"), nb::arg("slots"),
+        "Decode one token per distinct, valid slot. Rebind the returned pool "
+        "to order later reads of its in-place history update.");
   m.def("gdn_state_scatter", &gdn_state_scatter_primitive_fn,
         nb::arg("pool"), nb::arg("src"), nb::arg("dst_ids"), nb::arg("zero") = false,
         nb::arg("paged") = false,

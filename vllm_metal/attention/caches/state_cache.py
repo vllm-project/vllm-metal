@@ -186,25 +186,6 @@ class PagedStateCache:
         """Return whether a layer has deferred conv updates."""
         return self.pending_conv_states[layer_idx] is not None
 
-    def conv_state_for_decode(
-        self, layer_idx: int, slot_ids: list[int]
-    ) -> GDNDecodeStateView:
-        """Return authoritative conv state and slot ids for a decode kernel."""
-        self.require_allocated_slots(slot_ids)
-        if not self.has_pending_conv_state(layer_idx):
-            return self._decode_state_view(
-                self.conv_states[layer_idx], slot_ids, uses_compact_state=False
-            )
-        pending_state = self.pending_conv_state(layer_idx, slot_ids)
-        if pending_state is not None:
-            return self._decode_state_view(
-                pending_state, slot_ids, uses_compact_state=True
-            )
-        self.apply_pending_conv_state(layer_idx)
-        return self._decode_state_view(
-            self.conv_states[layer_idx], slot_ids, uses_compact_state=False
-        )
-
     def set_pending_recurrent_state(
         self, layer_idx: int, slot_ids: list[int], state_updates: mx.array
     ) -> None:

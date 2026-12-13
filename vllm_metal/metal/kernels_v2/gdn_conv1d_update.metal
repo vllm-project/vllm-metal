@@ -2,40 +2,68 @@
 #include <metal_stdlib>
 using namespace metal;
 
-#define GDN_CONV_ARGS(T) \
+// MLX rounds sigmoid before multiplying. Match its BF16 math overloads.
+template <typename T>
+inline T gdn_sigmoid(T x) {
+    auto tail = 1 / (1 + precise::exp(metal::abs(x)));
+    return T(x < 0 ? tail : 1 - tail);
+}
+
+inline bfloat gdn_sigmoid(bfloat x) {
+    bfloat e = bfloat(precise::exp(metal::abs(float(x))));
+    bfloat tail = bfloat(1) / (bfloat(1) + e);
+    return x < bfloat(0) ? tail : bfloat(1) - tail;
+}
+
+#define GDN_CONV_ARGS(T, S) \
     const device T* x [[buffer(0)]], \
-    device T* state [[buffer(1)]], \
+    device S* state [[buffer(1)]], \
     const device T* weight [[buffer(2)]], \
     const device int* slots [[buffer(3)]], \
     device T* out [[buffer(4)]], \
-    constant long* strides [[buffer(5)]], \
+    constant long* layout [[buffer(5)]], \
     uint2 index [[thread_position_in_grid]]
 
-// The scheduler gives each live request a distinct slot. One thread owns its
-// four-tap depthwise dot product and the three corresponding history values.
-template <typename T>
-kernel void gdn_conv1d_update(GDN_CONV_ARGS(T)) {
+// Both launchers pass the slot, channel, tap, input and output strides.
+// MLX appends the filter width. MPS specializes bias-free four-tap decode.
+template <typename T, typename S, bool mlx>
+kernel void gdn_conv1d_update(GDN_CONV_ARGS(T, S)) {
     const uint channel = index.x, row = index.y;
     const int slot = slots[row];
     if (slot < 0) return;
 
-    device T* history = state + long(slot) * strides[0] + long(channel) * strides[1];
-    const long tap = strides[2];
-    const T h0 = history[0], h1 = history[tap], h2 = history[2 * tap];
-    const T next = x[long(row) * strides[3] + channel];
-    const device T* w = weight + long(channel) * 4;
-    const float acc = float(h0) * float(w[0]) + float(h1) * float(w[1]) +
-                      float(h2) * float(w[2]) + float(next) * float(w[3]);
-    // Torch conv1d rounds before SiLU. SiLU uses opmath precision.
-    const float conv = float(T(acc));
-    out[long(row) * strides[4] + channel] = T(conv / (1.0f + precise::exp(-conv)));
-    history[0] = h1;
-    history[tap] = h2;
-    history[2 * tap] = next;
+    const int width = mlx ? int(layout[5]) : 4;
+    const long tap = layout[2];
+    device S* history = state + long(slot) * layout[0] + long(channel) * layout[1];
+    const device T* w = weight + long(channel) * width;
+    const T next = x[long(row) * layout[3] + channel];
+
+    // Each live row owns a distinct slot. Read each tap before shifting it.
+    float acc = 0.0f;
+    for (int i = 0; i < width - 1; ++i) {
+        const S prev = history[i * tap];
+        acc += float(prev) * float(w[i]);
+        if (i > 0) history[(i - 1) * tap] = prev;
+    }
+    acc += float(next) * float(w[width - 1]);
+    if (width > 1) history[(width - 2) * tap] = S(next);
+
+    const T conv = T(acc);
+    out[long(row) * layout[4] + channel] = mlx
+        ? conv * gdn_sigmoid(conv)
+        : T(float(conv) / (1.0f + precise::exp(-float(conv))));
 }
 
-template [[host_name("gdn_conv1d_update_fp16")]]
-kernel void gdn_conv1d_update<half>(GDN_CONV_ARGS(half));
-template [[host_name("gdn_conv1d_update_bf16")]]
-kernel void gdn_conv1d_update<bfloat>(GDN_CONV_ARGS(bfloat));
+#define GDN_CONV_INSTANCE(name, T, S, mlx) \
+    template [[host_name("gdn_conv1d_update_" #name)]] \
+    kernel void gdn_conv1d_update<T, S, mlx>(GDN_CONV_ARGS(T, S));
+
+GDN_CONV_INSTANCE(fp16, half, half, false)
+GDN_CONV_INSTANCE(bf16, bfloat, bfloat, false)
+GDN_CONV_INSTANCE(half, half, half, true)
+GDN_CONV_INSTANCE(bfloat16_t, bfloat, bfloat, true)
+GDN_CONV_INSTANCE(float, float, float, true)
+GDN_CONV_INSTANCE(float_state_half, float, half, true)
+GDN_CONV_INSTANCE(float_state_bfloat16_t, float, bfloat, true)
+#undef GDN_CONV_INSTANCE
 #undef GDN_CONV_ARGS

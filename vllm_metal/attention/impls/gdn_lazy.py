@@ -11,9 +11,8 @@ import mlx.core as mx
 
 import vllm_metal.envs as envs
 from vllm_metal.attention.caches.state_cache import PagedStateCache
-from vllm_metal.metal import _read_v2_metal_source
+from vllm_metal.metal import _read_v2_metal_source, get_ops
 
-_GDN_CONV1D_V2_SOURCE = _read_v2_metal_source("gdn_conv1d_silu_decode.metal")
 _GDN_CONV1D_PREFILL_V2_SOURCE = _read_v2_metal_source("gdn_conv1d_silu_prefill.metal")
 _GDN_RECURRENT_DECODE_V2_SOURCE = _read_v2_metal_source("gdn_recurrent_decode.metal")
 _GDN_RECURRENT_PREFILL_V2_SOURCE = _read_v2_metal_source("gdn_recurrent_prefill.metal")
@@ -81,13 +80,9 @@ class GDNRecurrentPrefillRequest(GDNRecurrentRequest):
 class GDNLazyKernels:
     """Owner for lazy GDN fast-path policy and kernels.
 
-    The fast path uses ``mx.fast.metal_kernel`` source snippets from
-    ``kernels_v2``.  Unlike the legacy recurrent C++ path, these kernels
-    materialize compact conv/recurrent state updates.  Conv decode scatters
-    updates back into the stable cache pool; recurrent decode and eligible
-    prefill defer compact updates until the next slot-order change, fallback,
-    materialize, or release boundary.  Callers fall back to the legacy path
-    when a request shape is ineligible.
+    Decode convolution uses the shared Metal shader through an in-place MLX
+    Primitive. Deferred convolution history is flushed to its paged slot before
+    decoding. Prefill and recurrent operations retain their compact updates.
     """
 
     _shared: ClassVar[GDNLazyKernels | None] = None
@@ -111,16 +106,9 @@ class GDNLazyKernels:
             self._recurrent_prefill_kernel = None
             return
 
-        self._conv_kernel = (
-            conv_kernel
-            if conv_kernel is not None
-            else self._make_kernel(
-                "gdn_conv1d_silu_decode_v2",
-                ["input", "conv_state_in", "weights", "slot_mapping", "num_requests"],
-                ["output", "conv_state_out"],
-                _GDN_CONV1D_V2_SOURCE,
-            )
-        )
+        if conv_kernel is None and mx.metal.is_available():
+            conv_kernel = get_ops().gdn_conv1d_update
+        self._conv_kernel = conv_kernel
         self._conv_prefill_kernel = (
             conv_prefill_kernel
             if conv_prefill_kernel is not None
@@ -257,45 +245,19 @@ class GDNLazyKernels:
             return None
 
         conv_dim = state_cache.conv_dim
-        kernel_size = inner.conv_kernel_size
-        state_view = state_cache.conv_state_for_decode(cache_idx, slot_ids)
-        conv_state_in = state_view.state
-        weight = inner.conv1d.weight
-        output_dtype = mx.result_type(mixed_qkv, conv_state_in, weight)
-
-        mixed_qkv_2d = mixed_qkv.reshape(num_requests, conv_dim)
-        slot_ids_arr = state_view.cache_slot_ids
-        state_slot_ids_arr = state_view.state_slot_ids
-
-        grid_size = num_requests * conv_dim
-        tg_size = min(256, grid_size)
-        state_updates_shape = (num_requests, kernel_size - 1, conv_dim)
-
-        kernel_inputs = [
-            mixed_qkv_2d,
-            conv_state_in,
-            weight,
-            state_slot_ids_arr,
-            num_requests,
-        ]
-        template = [
-            ("T", output_dtype),
-            ("StT", conv_state_in.dtype),
-            ("CONV_DIM", conv_dim),
-            ("KERNEL_SIZE", kernel_size),
-        ]
-        conv_silu_out, conv_state_updates = self._conv_kernel(
-            inputs=kernel_inputs,
-            template=template,
-            grid=(grid_size, 1, 1),
-            threadgroup=(tg_size, 1, 1),
-            output_shapes=[(num_requests, conv_dim), state_updates_shape],
-            output_dtypes=[output_dtype, conv_state_in.dtype],
+        state_cache.require_allocated_slots(slot_ids)
+        state_cache.apply_pending_conv_state(cache_idx)
+        pool = state_cache.conv_states[cache_idx]
+        weight = inner.conv1d.weight.reshape(conv_dim, inner.conv_kernel_size)
+        dtype = mx.result_type(mixed_qkv, pool, weight)
+        out, updated = self._conv_kernel(
+            mixed_qkv.reshape(num_requests, conv_dim).astype(dtype),
+            pool,
+            weight.astype(dtype),
+            mx.array(slot_ids, dtype=mx.int32),
         )
-        state_cache.write_conv_rows(cache_idx, conv_state_updates, slot_ids_arr)
-        if state_view.uses_compact_state:
-            state_cache.clear_pending_conv_state(cache_idx)
-        return conv_silu_out.reshape(1, total_tokens, conv_dim)
+        state_cache.store_conv_state(cache_idx, updated)
+        return out.reshape(1, total_tokens, conv_dim)
 
     def try_conv_prefill(
         self,
