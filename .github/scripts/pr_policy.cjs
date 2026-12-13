@@ -4,6 +4,7 @@ const HUMAN_ITEMS = [
   'I (a human) understand the code changes and can explain their behavior and design choices.',
 ];
 const MARKER = '<!-- vllm-metal-pr-readiness -->';
+const HOMEBREW_BOT = 'vllm-metal[bot]';
 
 function confirmed(body) {
   const checked = new Set();
@@ -34,7 +35,7 @@ function confirmed(body) {
 module.exports = async function enforce({ github, context }) {
   const target = { ...context.repo, pull_number: context.issue.number };
   const { data: initial } = await github.rest.pulls.get(target);
-  if (initial.state !== 'open' || initial.draft || initial.user.type === 'Bot') return;
+  if (initial.state !== 'open' || initial.draft) return;
 
   const open = await github.paginate(github.rest.pulls.list, {
     ...context.repo,
@@ -51,7 +52,7 @@ module.exports = async function enforce({ github, context }) {
     && !other.draft
   );
   const reasons = [];
-  if (!confirmed(pr.body)) {
+  if (pr.user.login !== HOMEBREW_BOT && !confirmed(pr.body)) {
     reasons.push('Manually check both human checklist items in the PR description.');
   }
   if (others.length >= 2) {
