@@ -95,12 +95,20 @@ def test_mlx_lm_snapshot_preserves_provider_revision_and_filters(
     assert resolve_mlx_lm_model_path(
         "org/model", revision="release-tag", **hub
     ) == Path(expected.return_value)
-    expected.assert_called_once_with(
-        "org/model",
-        revision="release-tag",
-        allow_patterns=[*DEFAULT_ALLOW_PATTERNS, "readout.safetensors"],
-        **({} if modelscope_flag == "TrUe" else hub),
-    )
+    options = {
+        "revision": "release-tag",
+        "allow_patterns": [*DEFAULT_ALLOW_PATTERNS, "readout.safetensors"],
+    }
+    if modelscope_flag == "TrUe":
+        expected.assert_called_once_with("org/model", **options)
+    else:
+        expected.assert_called_once_with(
+            repo_id="org/model",
+            local_files_only=False,
+            ignore_patterns=None,
+            **options,
+            **hub,
+        )
     unused.assert_not_called()
 
 

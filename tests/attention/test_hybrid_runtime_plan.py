@@ -167,11 +167,11 @@ class TestGdnPlanDecision:
         plan = build_gdn_hybrid_plan(GDN_ARGS, 8, STATE_DTYPES)
 
         # conv_dim = 2*32*2 + 4*16 = 192, hand-written.
-        assert plan.geometry.conv_kernel_dim == 3
-        assert plan.geometry.conv_dim == 192
-        assert plan.geometry.num_v_heads == 4
-        assert plan.geometry.value_head_dim == 16
-        assert plan.geometry.key_head_dim == 32
+        assert plan.state_kinds[0].geometry.conv_kernel_dim == 3
+        assert plan.state_kinds[0].geometry.conv_dim == 192
+        assert plan.state_kinds[0].geometry.num_v_heads == 4
+        assert plan.state_kinds[0].geometry.value_head_dim == 16
+        assert plan.state_kinds[0].geometry.key_head_dim == 32
 
 
 class TestGdnPlanRejection:
@@ -261,7 +261,7 @@ class TestStateFamilyFactory:
         assert plan.family.label == "kda"
         assert plan.layers.attention_indices == (1, 3, 4)
         assert plan.layers.state_indices == (0, 2)
-        assert plan.geometry.state_shapes == ((2, 24), (2, 4, 4))
+        assert plan.state_kinds[0].geometry.state_shapes == ((2, 24), (2, 4, 4))
 
 
 class TestNemotronHPlanDecision:
@@ -286,13 +286,11 @@ class TestNemotronHPlanDecision:
             block_size=2048,
             page_size_padded=None,
             mamba_type=MambaAttentionBackendEnum.MAMBA2,
-            mamba_cache_mode="none",
         )
 
-        spec = plan.state_cache_spec(
+        spec = plan.state_kinds[0].state_cache_spec(
             mamba_block_size=2048,
             page_size_padded=None,
-            mamba_cache_mode="none",
         )
 
         assert spec == expected
@@ -301,7 +299,7 @@ class TestNemotronHPlanDecision:
         plan = build_nemotron_h_hybrid_plan(NEMOTRON_H_TINY_ARGS, 2, STATE_DTYPES)
         mixer = NemotronHMamba2Mixer(ModelArgs(**NEMOTRON_H_TINY_ARGS))
 
-        geometry = plan.geometry
+        geometry = plan.state_kinds[0].geometry
 
         assert geometry.conv_kernel_dim == mixer.conv_kernel_size
         assert geometry.conv_dim == mixer.conv_dim
@@ -323,10 +321,9 @@ class TestNemotronHPlanDecision:
             conv_kernel=4,
         )
 
-        spec = plan.state_cache_spec(
+        spec = plan.state_kinds[0].state_cache_spec(
             mamba_block_size=2048,
             page_size_padded=None,
-            mamba_cache_mode="none",
         )
 
         assert spec.shapes == expected
@@ -378,7 +375,7 @@ class TestNemotronHPlanRejection:
 
 
 class TestStateCacheSpec:
-    def test_spec_threads_geometry_family_and_mode(self) -> None:
+    def test_spec_threads_geometry_and_family(self) -> None:
         plan = make_gdn_hybrid_plan(
             4,
             [1, 3],
@@ -394,30 +391,30 @@ class TestStateCacheSpec:
             block_size=2048,
             page_size_padded=None,
             mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-            mamba_cache_mode="align",
         )
 
-        spec = plan.state_cache_spec(
+        spec = plan.state_kinds[0].state_cache_spec(
             mamba_block_size=2048,
             page_size_padded=None,
-            mamba_cache_mode="align",
         )
 
         assert spec == expected
 
 
 class TestRuntimeUsesThePlan:
-    def test_unsupported_cache_mode_rejects_with_the_family_label(self) -> None:
+    def test_prefix_caching_rejects_a_family_without_it(self) -> None:
         expected = (
-            "hybrid paged attention does not support mamba_cache_mode='all' "
-            "for the 'gdn' state family (supported: ('none', 'align'))"
+            "hybrid paged attention does not support prefix caching for "
+            "the 'nemotron_h' state family"
         )
 
         with pytest.raises(NotImplementedError) as excinfo:
             HybridPagedAttentionRuntime(
-                hybrid_plan=_make_tiny_plan(),
+                hybrid_plan=make_nemotron_hybrid_plan(
+                    "M-*M", state_dtypes=(torch.float32, torch.float32)
+                ),
                 dtype=mx.float32,
-                mamba_cache_mode="all",
+                prefix_caching=True,
             )
         assert str(excinfo.value) == expected
 
@@ -426,7 +423,7 @@ class TestRuntimeUsesThePlan:
 
         initialize_hybrid_runtime(runtime, 2)
 
-        state_cache = runtime.state_cache
+        state_cache = runtime.state_caches[0]
         assert state_cache.conv_states[0].dtype == mx.float32
         assert state_cache.recurrent_states[0].dtype == mx.bfloat16
         assert state_cache.num_layers == 2
@@ -455,8 +452,8 @@ class TestHybridPatchModel:
         assert sdpa_3._mk_cache_idx == 1
         assert gdn_0._gdn_cache_idx == 0
         assert gdn_2._gdn_cache_idx == 1
-        assert gdn_0._gdn_state_cache is runtime.state_cache
-        assert gdn_2._gdn_state_cache is runtime.state_cache
+        assert gdn_0._gdn_state_cache is runtime.state_caches[0]
+        assert gdn_2._gdn_state_cache is runtime.state_caches[0]
 
     def test_bailing_patches_mla_and_kda_on_shared_storage(self) -> None:
         args = BailingModelArgs(
@@ -501,8 +498,8 @@ class TestHybridPatchModel:
         assert kda._kda_cache_idx == 0
         assert mla._mla_layer_idx == 0
         assert runtime.kv_cache.latent_caches.storage is runtime.storage
-        assert runtime.state_cache.conv_states.storage is runtime.storage
-        assert runtime.state_cache.recurrent_states.storage is runtime.storage
+        assert runtime.state_caches[0].conv_states.storage is runtime.storage
+        assert runtime.state_caches[0].recurrent_states.storage is runtime.storage
 
     def test_repatch_rebinds_cached_wrappers_through_owner_methods(self) -> None:
         runtime_a = _make_runtime()
@@ -517,8 +514,8 @@ class TestHybridPatchModel:
 
         assert patched == 4
         assert model.layers[0].linear_attn is wrapper_before
-        assert wrapper_before._gdn_state_cache is runtime_b.state_cache
-        assert wrapper_before._gdn_state_cache is not runtime_a.state_cache
+        assert wrapper_before._gdn_state_cache is runtime_b.state_caches[0]
+        assert wrapper_before._gdn_state_cache is not runtime_a.state_caches[0]
         assert wrapper_before._gdn_cache_idx == 0
 
     def test_nemotron_layout_wraps_only_attention_and_mixers(self) -> None:
@@ -526,7 +523,7 @@ class TestHybridPatchModel:
             ModelArgs(**{**NEMOTRON_H_TINY_ARGS, "hybrid_override_pattern": "M-*M"})
         )
         runtime = _make_nemotron_runtime()
-        initialize_hybrid_runtime(runtime, 2, num_kv_heads=2, head_dim=8)
+        initialize_hybrid_runtime(runtime, 2, num_kv_heads=2)
 
         patched = runtime.patch_model(model)
 
@@ -537,24 +534,24 @@ class TestHybridPatchModel:
         assert isinstance(model.layers[3].mixer, Mamba2PagedStateWrapper)
         assert model.layers[0].mixer._mamba2_cache_idx == 0
         assert model.layers[3].mixer._mamba2_cache_idx == 1
-        assert model.layers[3].mixer._mamba2_state_cache is runtime.state_cache
+        assert model.layers[3].mixer._mamba2_state_cache is runtime.state_caches[0]
 
     def test_nemotron_repatch_rebinds_the_mixer_wrappers(self) -> None:
         model = Model(
             ModelArgs(**{**NEMOTRON_H_TINY_ARGS, "hybrid_override_pattern": "M-*M"})
         )
         runtime_a = _make_nemotron_runtime()
-        initialize_hybrid_runtime(runtime_a, 2, num_kv_heads=2, head_dim=8)
+        initialize_hybrid_runtime(runtime_a, 2, num_kv_heads=2)
         runtime_a.patch_model(model)
         wrapper_before = model.layers[3].mixer
         runtime_b = _make_nemotron_runtime()
-        initialize_hybrid_runtime(runtime_b, 2, num_kv_heads=2, head_dim=8)
+        initialize_hybrid_runtime(runtime_b, 2, num_kv_heads=2)
 
         patched = runtime_b.patch_model(model)
 
         assert patched == 3
         assert model.layers[3].mixer is wrapper_before
-        assert wrapper_before._mamba2_state_cache is runtime_b.state_cache
+        assert wrapper_before._mamba2_state_cache is runtime_b.state_caches[0]
         assert wrapper_before._mamba2_cache_idx == 1
 
     def test_nemotron_state_pool_dtype_mismatch_rejects_at_patch_time(self) -> None:
@@ -564,7 +561,7 @@ class TestHybridPatchModel:
             ),
             dtype=mx.bfloat16,
         )
-        initialize_hybrid_runtime(runtime, 2, num_kv_heads=2, head_dim=8)
+        initialize_hybrid_runtime(runtime, 2, num_kv_heads=2)
         model = Model(
             ModelArgs(**{**NEMOTRON_H_TINY_ARGS, "hybrid_override_pattern": "M-*M"})
         )

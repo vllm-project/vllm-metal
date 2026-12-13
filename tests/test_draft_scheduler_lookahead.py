@@ -9,10 +9,13 @@ from vllm import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
 )
 from vllm.v1.request import Request
 
@@ -36,14 +39,18 @@ def _manager(*, num_blocks=16, max_model_len=128, caching=False):
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["layers.0.self_attn", "draft_layers.0.self_attn"],
-                kv_cache_spec=FullAttentionSpec(
-                    block_size=BLOCK_SIZE,
-                    num_kv_heads=1,
-                    head_size=64,
-                    dtype=torch.bfloat16,
-                ),
+            KVCacheGroup.from_layers(
+                {
+                    name: FullAttentionManager.layer_config(
+                        AttentionSpec(
+                            block_size=BLOCK_SIZE,
+                            num_kv_heads=1,
+                            head_size=64,
+                            dtype=torch.bfloat16,
+                        )
+                    )
+                    for name in ["layers.0.self_attn", "draft_layers.0.self_attn"]
+                }
             )
         ],
         kv_cache_layout="LBNHC",

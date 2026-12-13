@@ -68,7 +68,7 @@ class PagedAttentionContext:
     # (length = num_requests + 1).
     cu_seqlens: list[int] | None = None
     # State slot mappings — exactly one of the two is set for hybrid
-    # models (both None for non-hybrid).  In mamba_cache_mode "none" the
+    # models (both None for non-hybrid).  Without prefix caching the
     # state manager sets ``state_slot_mapping`` (request batch position →
     # private stable slot, shared by every state layer); under align-mode
     # prefix caching it sets ``state_group_slot_mappings`` instead (one list
@@ -151,8 +151,6 @@ class PagedAttentionContext:
     gqa_disabled: bool = field(
         default_factory=lambda: envs.VLLM_METAL_DISABLE_GQA_DECODE
     )
-    # Public native ABI capabilities, queried once for this forward's layers.
-    paged_native_capabilities: dict[str, bool] | None = None
     # Immutable native length statistics, shared by all KV groups/layers.
     gqa_length_plan: Any = None
     # NAX tile counts keyed by (sliding window, first sequence), so whole

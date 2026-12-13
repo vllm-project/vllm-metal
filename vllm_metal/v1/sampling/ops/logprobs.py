@@ -1,21 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Vendored verbatim from vllm b46907cce0f7 (== v0.33.0), Apache-2.0:
+# Vendored from vllm b46907cce0f7 (== v0.33.0), Apache-2.0:
 # vllm/v1/sample/ops/logprobs.py,
-# which vllm-project/vllm#63373 removes. No local modifications beyond
-# import grouping by the repo formatter.
+# which vllm-project/vllm#63373 removes. Local change: drop @torch.compile.
 """Some utilities for logprobs, including logits."""
 
 import torch
-from vllm.platforms import current_platform
 
 
-@torch.compile(backend=current_platform.simple_compile_backend)
 def batched_count_greater_than(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-    """Counts elements in each row of x that are greater than the corresponding
-    value in values.  Use torch.compile to generate an optimized kernel for
-    this function. otherwise, it will create additional copies of the input
-    tensors and cause memory issues.
+    """Counts elements in each row of x that are greater than or equal to the
+    corresponding value in values.
 
     Args:
         x (torch.Tensor): A 2D tensor of shape (batch_size, n_elements).

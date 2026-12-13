@@ -23,13 +23,15 @@ from __future__ import annotations
 import mlx.core as mx
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheLayout,
     KVCacheTensor,
     MambaSpec,
+    ManagerConfig,
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
@@ -42,14 +44,20 @@ BLOCK_SIZE = 16
 
 def _attention_config(num_blocks: int = 4, layer_names=("k0", "k1")) -> KVCacheConfig:
     """A uniform-precision (attention-only) config: zeroing is not required."""
-    attention = FullAttentionSpec(
+    attention = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=2,
         head_size=32,
         dtype=torch.float16,
     )
     page = attention.page_size_bytes
-    group = KVCacheGroupSpec(layer_names=list(layer_names), kv_cache_spec=attention)
+    group = KVCacheGroup(
+        kv_cache_specs=dict.fromkeys(list(layer_names), attention),
+        manager_config=ManagerConfig(
+            FullAttentionManager, FullAttentionManager.Params()
+        ),
+        block_size=attention.block_size,
+    )
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_groups=[group],
@@ -67,7 +75,7 @@ def _attention_config(num_blocks: int = 4, layer_names=("k0", "k1")) -> KVCacheC
 
 def _hybrid_config(num_blocks: int = 4) -> KVCacheConfig:
     """The Mamba-bearing config from test_shared_cache_storage: zeroing required."""
-    attention = FullAttentionSpec(
+    attention = AttentionSpec(
         block_size=BLOCK_SIZE, num_kv_heads=1, head_size=32, dtype=torch.float16
     )
     state = MambaSpec(
@@ -75,12 +83,23 @@ def _hybrid_config(num_blocks: int = 4) -> KVCacheConfig:
         shapes=((2, 4), (1, 4, 32)),
         dtypes=(torch.float16, torch.float32),
         page_size_padded=attention.page_size_bytes,
-        mamba_cache_mode="align",
     )
     page = attention.page_size_bytes
     groups = [
-        KVCacheGroupSpec(layer_names=["a0", "a1"], kv_cache_spec=attention),
-        KVCacheGroupSpec(layer_names=["s0", "s1"], kv_cache_spec=state),
+        KVCacheGroup(
+            kv_cache_specs=dict.fromkeys(["a0", "a1"], attention),
+            manager_config=ManagerConfig(
+                FullAttentionManager, FullAttentionManager.Params()
+            ),
+            block_size=attention.block_size,
+        ),
+        KVCacheGroup(
+            kv_cache_specs=dict.fromkeys(["s0", "s1"], state),
+            manager_config=ManagerConfig(
+                MambaManager, MambaManager.Params(enable_prefix_caching=True)
+            ),
+            block_size=state.block_size,
+        ),
     ]
     return KVCacheConfig(
         num_blocks=num_blocks,

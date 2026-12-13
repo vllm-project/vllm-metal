@@ -16,6 +16,7 @@ import mlx.core as mx
 from vllm.logger import init_logger
 
 from vllm_metal.attention.context import clear_context, prepare_grouped
+from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
 
 logger = init_logger(__name__)
@@ -240,7 +241,9 @@ class Gemma4MTPKVSharingPlan:
 class Gemma4MTPAssistantLoader:
     """Loads and validates a Gemma4 MTP assistant runtime."""
 
-    _CACHE: ClassVar[dict[tuple[str, str | None], Gemma4MTPAssistantRuntime]] = {}
+    _CACHE: ClassVar[
+        dict[tuple[str, str | None, HubCache], Gemma4MTPAssistantRuntime]
+    ] = {}
     _CACHE_LOCK: ClassVar[Lock] = Lock()
 
     def __init__(
@@ -259,12 +262,15 @@ class Gemma4MTPAssistantLoader:
         *,
         speculative_config: SpeculativeConfig | None,
         target_model_args: Mapping[str, Any],
+        hub: HubCache = DEFAULT_HUB_CACHE,
     ) -> Gemma4MTPAssistantRuntime | None:
         """Load the Gemma4 MTP assistant configured for this target model."""
         if not Gemma4MTPAssistantSource.is_gemma4_mtp(speculative_config):
             return None
 
-        source = Gemma4MTPAssistantSource.from_speculative_config(speculative_config)
+        source = Gemma4MTPAssistantSource.from_speculative_config(
+            speculative_config, hub
+        )
         if self._model_path_resolver is not None:
             source = source.resolve(self._model_path_resolver)
         target_metadata = Gemma4MTPTargetMetadata.from_model_args(target_model_args)
@@ -360,18 +366,10 @@ class Gemma4MTPAssistantLoader:
         if self._download is not None:
             return Path(self._download(source.model_name, source.revision))
 
-        model_path = Path(source.model_name)
-        if model_path.exists():
-            return model_path
-
-        from huggingface_hub import snapshot_download
-
-        return Path(
-            snapshot_download(
-                source.model_name,
-                revision=source.revision,
-                allow_patterns=_ASSISTANT_DOWNLOAD_ALLOW_PATTERNS,
-            )
+        return source.hub.snapshot(
+            source.model_name,
+            revision=source.revision,
+            allow_patterns=_ASSISTANT_DOWNLOAD_ALLOW_PATTERNS,
         )
 
     @staticmethod
@@ -427,6 +425,7 @@ class Gemma4MTPAssistantSource:
 
     model_name: str
     revision: str | None
+    hub: HubCache = DEFAULT_HUB_CACHE
 
     @classmethod
     def is_gemma4_mtp(cls, speculative_config: SpeculativeConfig | None) -> bool:
@@ -445,6 +444,7 @@ class Gemma4MTPAssistantSource:
     def from_speculative_config(
         cls,
         speculative_config: SpeculativeConfig,
+        hub: HubCache = DEFAULT_HUB_CACHE,
     ) -> Gemma4MTPAssistantSource:
         draft_model_config: ModelConfig = speculative_config.draft_model_config
         model_name = draft_model_config.model
@@ -455,20 +455,18 @@ class Gemma4MTPAssistantSource:
         return cls(
             model_name=str(model_name),
             revision=str(revision) if revision else None,
+            hub=hub,
         )
 
     def resolve(
         self,
         model_path_resolver: Callable[[str], str],
     ) -> Gemma4MTPAssistantSource:
-        return Gemma4MTPAssistantSource(
-            model_name=model_path_resolver(self.model_name),
-            revision=self.revision,
-        )
+        return replace(self, model_name=model_path_resolver(self.model_name))
 
     @property
-    def cache_key(self) -> tuple[str, str | None]:
-        return (self.model_name, self.revision)
+    def cache_key(self) -> tuple[str, str | None, HubCache]:
+        return (self.model_name, self.revision, self.hub)
 
 
 @dataclass(frozen=True, slots=True)

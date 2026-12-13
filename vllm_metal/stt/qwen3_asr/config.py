@@ -41,17 +41,6 @@ class Qwen3ASRAudioConfig:
             length = (length - 1) // 2 + 1
         return int(length)
 
-    def feat_extract_output_length(self, num_mel_frames: int) -> int:
-        """Return number of audio tokens produced from a mel with N time frames."""
-        chunk_size = self.n_window * 2
-        frames_per_full_chunk = self.cnn_output_length(chunk_size)
-        full_chunks, remainder = divmod(num_mel_frames, chunk_size)
-        if remainder == 0:
-            return int(full_chunks * frames_per_full_chunk)
-        return int(
-            full_chunks * frames_per_full_chunk + self.cnn_output_length(remainder)
-        )
-
 
 @dataclass
 class Qwen3ASRTextConfig:

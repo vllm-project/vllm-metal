@@ -163,6 +163,11 @@ static void dispatch_mla_paged_attention(
     Stream s) {
   auto& d = metal::device(s.device);
 
+  if (!latent_cache.flags().row_contiguous) {
+    throw std::runtime_error(
+        "MLA kernel: latent_cache must be row-contiguous");
+  }
+
   int total_q_tokens = static_cast<int>(q_nope.shape(0));
   int num_heads = static_cast<int>(q_nope.shape(1));
   int kv_lora_rank = static_cast<int>(q_nope.shape(2));
@@ -188,7 +193,7 @@ static void dispatch_mla_paged_attention(
       plan.hash_name,
       {{&plan.use_partitioning, MTL::DataType::DataTypeBool, NS::UInteger(10)}});
 
-  auto& enc = metal::get_command_encoder(s);
+  auto& enc = kv_cache_command_encoder(s);
   enc.set_compute_pipeline_state(kernel);
   enc.set_threadgroup_memory_length(plan.shmem, 0);
 
@@ -268,12 +273,42 @@ array mla_paged_attention_primitive_fn(
     int block_size,
     float scale,
     int heads_per_tg) {
+  if (q_nope.ndim() != 3 || q_pe.ndim() != 3 || latent_cache.ndim() != 3 ||
+      block_tables.ndim() != 2 || context_lens.ndim() != 1 ||
+      cu_seqlens_q.ndim() != 1) {
+    throw std::runtime_error(
+        "MLA kernel: unexpected tensor rank (expected 3D q_nope/q_pe/"
+        "latent_cache, 2D block_tables, 1D context_lens/cu_seqlens_q)");
+  }
+  const int64_t total_q_tokens = q_nope.shape(0);
+  const int64_t num_heads = q_nope.shape(1);
+  const int64_t num_seqs = cu_seqlens_q.shape(0) - 1;
+  if (q_pe.shape(0) != total_q_tokens || q_pe.shape(1) != num_heads ||
+      num_seqs < 0 || total_q_tokens != num_seqs ||
+      block_tables.shape(0) != num_seqs || context_lens.shape(0) != num_seqs) {
+    throw std::runtime_error(
+        "MLA kernel: decode inputs must agree on batch size and heads "
+        "(expected total_q_tokens == num_seqs)");
+  }
+  if ((block_tables.dtype() != int32 && block_tables.dtype() != uint32) ||
+      (context_lens.dtype() != uint32 && context_lens.dtype() != int32) ||
+      cu_seqlens_q.dtype() != int32) {
+    throw std::runtime_error(
+        "MLA kernel: metadata buffers must be int32/uint32 block_tables and "
+        "context_lens and int32 cu_seqlens_q");
+  }
   auto prim = std::make_shared<MlaPagedAttentionPrimitive>(
       default_stream(Device::gpu), block_size, scale, heads_per_tg);
   // Output shape matches q_nope: (total_q_tokens, num_heads, kv_lora_rank).
+  // Keep latent_cache uncopied (dispatch rejects non-contiguous shared views).
   return array(
       q_nope.shape(),
       q_nope.dtype(),
       std::move(prim),
-      {q_nope, q_pe, latent_cache, block_tables, context_lens, cu_seqlens_q});
+      {contiguous(q_nope),
+       contiguous(q_pe),
+       latent_cache,
+       contiguous(block_tables),
+       contiguous(context_lens),
+       contiguous(cu_seqlens_q)});
 }

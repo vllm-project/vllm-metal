@@ -24,6 +24,7 @@ from vllm.utils.math_utils import cdiv
 from tests.stub_draft_model import VOCAB_SIZE, StubDraftModel
 from tests.stub_runner import adopt_draft_group
 from vllm_metal.attention.context import OffsetCache, get_context
+from vllm_metal.hub import HubCache
 from vllm_metal.v1 import draft_model_proposer
 from vllm_metal.v1.draft_model_proposer import DraftDims, DraftModelProposer
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
@@ -144,9 +145,13 @@ def test_draft_load_preserves_revision(monkeypatch, revision):
     monkeypatch.setattr(draft_model_proposer, "resolve_mlx_lm_model_path", download)
     monkeypatch.setattr(draft_model_proposer, "mlx_lm_load_model", load)
 
-    assert draft_model_proposer._load_draft_model(config, None) == (model, dims)
+    assert draft_model_proposer._load_draft_model(
+        config, None, HubCache("/draft-cache", "test-token")
+    ) == (model, dims)
     resolve_path.assert_called_once_with("org/draft", revision=revision)
-    download.assert_called_once_with("org/draft", revision=revision)
+    download.assert_called_once_with(
+        "org/draft", revision=revision, cache_dir="/draft-cache", token="test-token"
+    )
     load.assert_called_once_with("cached-draft")
 
 

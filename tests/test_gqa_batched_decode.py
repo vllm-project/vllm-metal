@@ -13,7 +13,7 @@ from tests.gqa_test_utils import (
     _primitive,
     _run_primitive,
 )
-from tests.test_gqa_paged_decode import GQA_GEOMETRIES
+from tests.test_gqa_paged_decode import GQA_GEOMETRIES, GQA_SIMD_GROUPS_PER_CORE
 from vllm_metal.metal import get_ops
 
 
@@ -33,16 +33,17 @@ def _diagnostics_and_cores():
 @pytest.mark.parametrize(
     "lengths,expected",
     [
-        ([5375, 5375], 0),
+        ([5375, 5375], 128),
         ([5376, 5376], 256),
-        ([5375, 5631], 0),  # Summing tokens before flooring overcounts tails.
+        ([5375, 5631], 128),  # Summing tokens before flooring overcounts tails.
         ([5375, 5632], 256),
-        ([1, 10751], 0),  # A short row adds no complete partition.
+        ([1, 10751], 128),  # A short row adds no complete P256 partition.
         ([1, 10752], 256),
         ([65536] * 10, 256),  # Batch size alone must not veto long GQA decode.
-        ([1279] * 10, 0),
+        ([1279] * 10, 128),
         ([1280] * 10, 256),
-        ([255] * 128, 0),  # Partial tails do not become complete partitions.
+        ([255] * 128, 128),  # Rows shorter than P256 add no work toward its budget.
+        ([511] * 40, 128),  # Partial tails do not count as a second full P256.
         ([256] * 64, 256),
         ([], 0),
         ([0, 21504], 0),
@@ -135,7 +136,7 @@ def test_generic_admission_counts_static_reducer_memory(dtype, maximum, expected
 def test_cross_device_batch_boundaries(cores, q, kv, head, batch, entry):
     # Fixed expectations independent of the planner, including integer rounding
     # at the first batch admitted above the former unsplit-grid veto.
-    for length, expected in ((entry - 1, 0), (entry, 256)):
+    for length, expected in ((entry - 1, 128), (entry, 256)):
         assert (
             get_ops().gqa_decode_batch_partition_size(
                 q, kv, head, [length] * batch, cores
@@ -331,8 +332,8 @@ def test_forced_batched_kernels_with_ragged_tails(q, kv, head, block, dtype):
 
 @pytest.mark.parametrize("q,kv,head,block", GQA_GEOMETRIES)
 def test_automatic_batch_route_matches_reference(q, kv, head, block):
-    # 40 cores, two rows: 21 / 28 / 42 full partitions per row for Q32/24/16.
-    per_row = {32: 21, 24: 28, 16: 42}[q]
+    # 40 cores, two rows: the fewest full partitions per row that meet the budget.
+    per_row = -(-GQA_SIMD_GROUPS_PER_CORE * 40 // (2 * q))
     full_tokens = GQA_PARTITION_SIZE * per_row
     lengths = [full_tokens + 1, full_tokens + 3]
     out, ref = _run_primitive(
@@ -364,7 +365,6 @@ def test_automatic_batch_route_matches_reference(q, kv, head, block):
         {"num_decode_tokens": 0},
         {"num_decode_tokens": 3},
         {"softcap": 2.0},
-        {"sliding_window": 1024},
     ],
 )
 def test_batch_gate_keeps_excluded_routes(kwargs):

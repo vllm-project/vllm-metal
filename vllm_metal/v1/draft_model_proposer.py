@@ -69,6 +69,7 @@ from vllm_metal.attention.context import (
     prepare_unified,
 )
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
+from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
 from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
@@ -218,9 +219,10 @@ class DraftModelProposer(NoOwnKVProposer):
         max_num_seqs: int,
         block_size: int,
         allow_deferred_zero_k_ingest: bool,
+        hub: HubCache = DEFAULT_HUB_CACHE,
     ) -> DraftModelProposer:
         """Load draft weights without binding the paged cache."""
-        model, dims = _load_draft_model(speculative_config, parallel_config)
+        model, dims = _load_draft_model(speculative_config, parallel_config, hub)
         # The capability probe uses isolated native caches and must run before
         # patch_model() installs attention wrappers that require a paged
         # context. Unsupported model heads retain the full-logits fallback.
@@ -888,7 +890,7 @@ def resolve_draft_dims(
     """Resolve the draft model's cache shape from its HF config alone.
 
     Config-only and weight-free, so this can run early in the runner
-    lifecycle (before ``determine_available_memory()``/``get_kv_cache_spec()``)
+    lifecycle (before ``determine_available_memory()``/``get_kv_cache_layer_configs()``)
     to size a scheduler-visible KV-cache group for the draft model, well
     before its MLX weights are actually loaded in ``DraftModelProposer.build``.
 
@@ -898,8 +900,8 @@ def resolve_draft_dims(
     MLA-becomes-MQA case).
 
     Raises :class:`NotImplementedError` if the draft model uses sliding-window
-    or hybrid attention.  ``_draft_layer_specs`` unconditionally emits
-    ``FullAttentionSpec`` for every draft layer, so a sliding-window draft
+    or hybrid attention. The cache policy assigns ``FullAttentionManager``
+    to every draft layer, so a sliding-window draft
     would silently get the wrong spec and corrupt KV cache sizing.
     """
     draft_model_config = speculative_config.draft_model_config
@@ -919,7 +921,7 @@ def _require_full_attention_draft(draft_model_config: Any) -> None:
     """Reject draft models that are not plain full-attention transformers.
 
     The scheduler-managed draft KV cache (``_draft_layer_specs``) registers
-    every draft layer as a ``FullAttentionSpec``.  A draft model whose HF
+    every draft layer with ``FullAttentionManager``.  A draft model whose HF
     config declares sliding-window attention or mixed layer types (e.g.
     Gemma4's ``sliding_attention`` / ``full_attention`` hybrid) would be
     silently misrepresented, leading to incorrect KV cache sizing and
@@ -951,6 +953,7 @@ def _require_full_attention_draft(draft_model_config: Any) -> None:
 def _load_draft_model(
     speculative_config: SpeculativeConfig,
     parallel_config: ParallelConfig,
+    hub: HubCache = DEFAULT_HUB_CACHE,
 ) -> tuple[Any, DraftDims]:
     dims = resolve_draft_dims(speculative_config, parallel_config)
     draft_model_config = speculative_config.draft_model_config
@@ -964,7 +967,10 @@ def _load_draft_model(
     )
     with mlx_lm_compatible_model_path(model_path) as compatible_path:
         resolved_path = resolve_mlx_lm_model_path(
-            str(compatible_path), revision=draft_model_config.revision
+            str(compatible_path),
+            revision=draft_model_config.revision,
+            token=hub.token,
+            cache_dir=hub.cache_dir,
         )
         model, _ = mlx_lm_load_model(resolved_path)
 

@@ -4,399 +4,352 @@
 Experts are the bulk of an MoE checkpoint, but each token uses only ``top_k``
 of them. With offloading enabled, the expert tensors stay on disk and each
 MoE layer reads the experts its tokens route to, through a byte-bounded LRU
-cache. The layer stacks the selected weights and runs mlx-lm's own
-``SwitchGLU`` forward with remapped expert indices.
+cache. The layer stacks the selected experts and runs mlx-lm's own
+``SwitchGLU`` or ``SwitchMLP`` forward with remapped expert indices.
 
-Two checkpoint layouts are read in place: experts stacked under
-``<block>.switch_mlp`` (mlx-community conversions) and one tensor per expert
-under ``<block>.experts.<j>`` (the Hugging Face layout mlx-lm stacks at load
-time). mlx-vlm's ``moe_offload`` needs a repacked copy of the checkpoint and
-computes each expert separately, so its outputs differ from ``SwitchGLU``.
+This module is format-agnostic. A checkpoint format implements
+``OffloadedExpertStack`` for each projection that ``find_expert_projections``
+finds: ``vllm_metal.safetensors_offload`` for mlx-lm safetensors and
+``vllm_metal.gguf.offload`` for GGUF. ``offload_experts`` then swaps each
+projection for an ``OffloadedSwitchLinear`` reading its stack, and makes each
+switch layer load its experts into all projections at once.
 """
 
 from __future__ import annotations
 
-import json
 import os
-import struct
+from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Callable, Hashable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
 from dataclasses import dataclass
-from itertools import batched, chain
+from itertools import batched, chain, islice
 from pathlib import Path
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from huggingface_hub import snapshot_download
-from mlx.utils import tree_unflatten
-from mlx_lm.models.switch_layers import SwitchGLU
+from mlx_lm.models.switch_layers import (
+    QuantizedSwitchLinear,
+    SwitchGLU,
+    SwitchLinear,
+    SwitchMLP,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 
 logger = init_logger(__name__)
 
-ExpertWeights = dict[str, dict[str, mx.array]]
+# Parallel preads; SSD reads are latency bound.
+READ_THREADS = 8
 
 
 @dataclass(frozen=True, slots=True)
-class TensorLocation:
+class ByteRange:
     path: Path
     offset: int
-    shape: tuple[int, ...]
-    dtype: str
-
-
-@dataclass(frozen=True, slots=True)
-class ExpertSlice:
-    """Byte range of one expert's tensor inside a safetensors file."""
-
-    location: TensorLocation
-    offset: int
     nbytes: int
-    shape: tuple[int, ...]
 
 
 class ExpertStore:
-    """Byte-bounded LRU of expert weights, read from the checkpoint on a miss.
+    """Byte-bounded LRU cache of decoded experts, read from files on a miss."""
 
-    ``ExpertStore.install()`` is the entry point: it swaps every ``SwitchGLU``
-    of a lazily loaded mlx-lm model for an ``OffloadedSwitchGLU`` reading
-    through one shared store.
-    """
-
-    # safetensors dtype -> (numpy dtype that reads the raw bytes, MLX dtype).
-    DTYPES: dict[str, tuple[type, mx.Dtype]] = {
-        "U32": (np.uint32, mx.uint32),
-        "U8": (np.uint8, mx.uint8),
-        "F16": (np.float16, mx.float16),
-        "F32": (np.float32, mx.float32),
-        "BF16": (np.uint16, mx.bfloat16),
-    }
-    PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
-    COMPONENTS = ("weight", "scales", "biases", "bias")
-    # Parallel preads per batch of cache misses; SSD reads are latency bound.
-    READ_THREADS = 8
-
-    def __init__(
-        self,
-        index: dict[str, TensorLocation],
-        cache_bytes: int,
-        stack_bytes: int,
-    ) -> None:
-        self._index = index
+    def __init__(self, cache_bytes: int, stack_bytes: int) -> None:
         self._cache_bytes = cache_bytes
-        # A prefill can need every expert in one layer. The input slices
+        # A prefill can need every expert in one layer. Its decoded experts
         # survive eviction until MLX materializes their stacked projections.
         self.reserved_bytes = max(cache_bytes, stack_bytes) + stack_bytes
-        self._entries: OrderedDict[tuple[str, int], ExpertWeights] = OrderedDict()
-        # Opened up front: reads run on pool threads.
-        with ExitStack() as resources:
-            self._handles = {
-                path: resources.enter_context(path.open("rb", buffering=0))
-                for path in {location.path for location in index.values()}
-            }
-            self._pool = resources.enter_context(ThreadPoolExecutor(self.READ_THREADS))
-            self._resources = resources.pop_all()
+        self._entries: OrderedDict[Hashable, tuple[Any, int]] = OrderedDict()
+        self._handles: dict[Path, int] = {}
+        self._pool = ThreadPoolExecutor(max_workers=READ_THREADS)
         self.bytes = 0
         self.hits = 0
         self.misses = 0
 
-    @classmethod
-    def install(
-        cls,
-        model: nn.Module,
-        model_name: str,
-        revision: str | None,
-        cache_bytes: int,
-    ) -> ExpertStore:
-        """Stream the experts of a lazily loaded model and load everything else.
+    def fetch(
+        self, stack: OffloadedExpertStack, experts: list[int]
+    ) -> Callable[[], list[Any]]:
+        """Start reading the ``stack``'s uncached ``experts``.
 
-        The expert arrays are dropped without being read, then the remaining
-        parameters are evaluated.
+        The returned function waits for the reads, caches each expert as the
+        ``stack`` decodes it, and returns every expert in order.
         """
-        index = cls._index_checkpoint(cls._checkpoint_dir(model_name, revision))
-        targets = cls._switch_layers(model)
-        for path, module in targets:
-            cls._validate_layer(index, path, module)
-        stack_bytes = max(
-            cls._layer_bytes(index, path, module.gate_proj.num_experts)
-            for path, module in targets
-        )
-        store = cls(index, cache_bytes, stack_bytes)
-        try:
-            model.update_modules(
-                tree_unflatten(
-                    [
-                        (path, OffloadedSwitchGLU(module, path, store))
-                        for path, module in targets
-                    ]
-                )
-            )
-            mx.eval(model.parameters())
-        except BaseException:
-            store.close()
-            raise
-        logger.info(
-            "MoE expert offloading: %d layers stream experts from %s with a "
-            "%.2f GiB cache.",
-            len(targets),
-            model_name,
-            cache_bytes / 2**30,
-        )
-        return store
+        keys = [(stack, expert) for expert in experts]
+        values = {key: self._get(key) for key in keys}
+        ranges = {
+            key: stack.byte_ranges_in_file(key[1])
+            for key, value in values.items()
+            if value is None
+        }
+        raws = self._read_all([piece for pieces in ranges.values() for piece in pieces])
 
-    def get(self, module_path: str, experts: Iterable[int]) -> list[ExpertWeights]:
-        """Return ``{projection: {component: array}}`` per expert, in order."""
-        experts = list(experts)
-        missing, bytes_read = self._load_missing_experts(
-            module_path,
-            (
-                expert
-                for expert in experts
-                if (module_path, expert) not in self._entries
-            ),
-        )
-        # Publish only complete reads so a failed batch can be retried.
-        for expert, entry in missing.items():
-            self._entries[(module_path, expert)] = entry
-        self.bytes += bytes_read
-        self.misses += len(missing)
-        self.hits += len(experts) - len(missing)
-        batch = []
-        for expert in experts:
-            key = (module_path, expert)
-            batch.append(self._entries[key])
-            self._entries.move_to_end(key)
-        self._evict()
-        return batch
+        def wait() -> list[Any]:
+            for key, pieces in ranges.items():
+                value, nbytes = stack.decode(key[1], list(islice(raws, len(pieces))))
+                # Cached only once decoded, so a failed read is retried.
+                values[key] = value
+                self._entries[key] = (value, nbytes)
+                self.bytes += nbytes
+                self.misses += 1
+            # The returned values outlive their eviction until the layer
+            # stacks them.
+            self._trim()
+            return [values[key] for key in keys]
 
-    def close(self) -> None:
-        """Wait for pending reads and close all checkpoint files."""
-        self._resources.close()
-        self.clear()
+        return wait
 
     def clear(self) -> None:
         self._entries.clear()
         self.bytes = 0
 
-    def _load_missing_experts(
-        self, module_path: str, experts: Iterable[int]
-    ) -> tuple[dict[int, ExpertWeights], int]:
-        """Read and convert expert weights without changing the cache."""
-        weights: dict[int, ExpertWeights] = {
-            expert: {projection: {} for projection in self.PROJECTIONS}
-            for expert in experts
-        }
-        jobs = [
-            (expert, projection, component, piece)
-            for expert in weights
-            for projection in self.PROJECTIONS
-            for component in self.COMPONENTS
-            if (
-                piece := self._expert_slice(
-                    self._index, module_path, projection, component, expert
-                )
-            )
-            is not None
-        ]
-        # Let each I/O worker read a batch of components. A wide prefill
-        # otherwise schedules hundreds of futures for one layer.
-        batch_size = max(1, cdiv(len(jobs), self.READ_THREADS))
-        reads = self._pool.map(
-            lambda pieces: [self._read(piece) for piece in pieces],
-            batched((piece for _, _, _, piece in jobs), batch_size),
-        )
-        bytes_read = 0
-        for (expert, projection, component, piece), raw in zip(
-            jobs, chain.from_iterable(reads), strict=True
-        ):
-            weights[expert][projection][component] = self._to_array(piece, raw)
-            bytes_read += len(raw)
-        return weights, bytes_read
+    def close(self) -> None:
+        """Wait for pending reads and close all checkpoint files."""
+        self._pool.shutdown()
+        for handle in self._handles.values():
+            os.close(handle)
+        self._handles.clear()
+        self.clear()
 
-    def _read(self, piece: ExpertSlice) -> bytes:
-        return os.pread(
-            self._handles[piece.location.path].fileno(), piece.nbytes, piece.offset
-        )
+    def _get(self, key: Hashable) -> Any | None:
+        if key not in self._entries:
+            return None
+        self.hits += 1
+        self._entries.move_to_end(key)
+        return self._entries[key][0]
 
-    def _evict(self) -> None:
+    def _trim(self) -> None:
+        """Evict the least recently used entries down to the budget."""
         while self.bytes > self._cache_bytes:
-            _, entry = self._entries.popitem(last=False)
-            self.bytes -= sum(
-                array.nbytes
-                for components in entry.values()
-                for array in components.values()
-            )
+            _, (_, nbytes) = self._entries.popitem(last=False)
+            self.bytes -= nbytes
 
-    @staticmethod
-    def _checkpoint_dir(model_name: str, revision: str | None) -> Path:
-        """Local directory holding the safetensors shards mlx-lm just loaded."""
-        path = Path(model_name)
-        if path.is_dir():
-            return path
-        return Path(
-            snapshot_download(
-                model_name, revision=revision, allow_patterns=["*.safetensors"]
-            )
-        )
+    def _read_all(self, pieces: list[ByteRange]) -> Iterator[bytes]:
+        """Start reading ``pieces``; the result yields their bytes in order."""
+        for piece in pieces:
+            if piece.path not in self._handles:
+                # Opened here: reads run on pool threads.
+                self._handles[piece.path] = os.open(piece.path, os.O_RDONLY)
+        # One batch per I/O worker: a wide prefill otherwise schedules
+        # hundreds of reads for one projection.
+        batch_size = max(1, cdiv(len(pieces), READ_THREADS))
+        futures = [
+            self._pool.submit(self._read_batch, batch)
+            for batch in batched(pieces, batch_size)
+        ]
+        return chain.from_iterable(future.result() for future in futures)
 
-    @classmethod
-    def _index_checkpoint(cls, model_dir: Path) -> dict[str, TensorLocation]:
-        index: dict[str, TensorLocation] = {}
-        for path in sorted(model_dir.glob("*.safetensors")):
-            with path.open("rb") as handle:
-                (header_len,) = struct.unpack("<Q", handle.read(8))
-                header = json.loads(handle.read(header_len))
-            data_start = 8 + header_len
-            for name, meta in header.items():
-                # An expert tensor in another dtype fails _validate_layer
-                # with its name.
-                if name == "__metadata__" or meta["dtype"] not in cls.DTYPES:
-                    continue
-                index[name] = TensorLocation(
-                    path,
-                    data_start + meta["data_offsets"][0],
-                    tuple(meta["shape"]),
-                    meta["dtype"],
-                )
-        return index
-
-    @staticmethod
-    def _switch_layers(model: nn.Module) -> list[tuple[str, SwitchGLU]]:
-        targets = sorted(
-            (path, module)
-            for path, module in model.named_modules()
-            if isinstance(module, SwitchGLU)
-        )
-        if not targets:
-            raise ValueError(
-                "MoE expert offloading requires a model with mlx-lm SwitchGLU experts."
-            )
-        return targets
-
-    @classmethod
-    def _validate_layer(
-        cls, index: dict[str, TensorLocation], module_path: str, module: SwitchGLU
-    ) -> None:
-        last = module.gate_proj.num_experts - 1
-        for projection in cls.PROJECTIONS:
-            for component in cls.COMPONENTS:
-                if module[projection].get(component) is None:
-                    continue
-                for expert in (0, last):
-                    piece = cls._expert_slice(
-                        index, module_path, projection, component, expert
-                    )
-                    if piece is None:
-                        raise KeyError(
-                            "MoE expert offloading found no checkpoint tensor for "
-                            f"{module_path}.{projection}.{component} expert "
-                            f"{expert}. Supported layouts: stacked "
-                            "'<block>.switch_mlp.<proj>.<component>' and "
-                            "per-expert '<block>.experts.<j>.<proj>.<component>'."
-                        )
-
-    @classmethod
-    def _layer_bytes(
-        cls, index: dict[str, TensorLocation], module_path: str, num_experts: int
-    ) -> int:
-        return sum(
-            piece.nbytes
-            for expert in range(num_experts)
-            for projection in cls.PROJECTIONS
-            for component in cls.COMPONENTS
-            if (
-                piece := cls._expert_slice(
-                    index, module_path, projection, component, expert
-                )
-            )
-            is not None
-        )
-
-    @classmethod
-    def _expert_slice(
-        cls,
-        index: dict[str, TensorLocation],
-        module_path: str,
-        projection: str,
-        component: str,
-        expert: int,
-    ) -> ExpertSlice | None:
-        stacked = index.get(f"{module_path}.{projection}.{component}")
-        if stacked is not None:
-            nbytes = cls._nbytes(stacked.shape[1:], stacked.dtype)
-            return ExpertSlice(
-                stacked, stacked.offset + expert * nbytes, nbytes, stacked.shape[1:]
-            )
-        block_path = module_path.rsplit(".", 1)[0]
-        single = index.get(f"{block_path}.experts.{expert}.{projection}.{component}")
-        if single is not None:
-            return ExpertSlice(
-                single,
-                single.offset,
-                cls._nbytes(single.shape, single.dtype),
-                single.shape,
-            )
-        return None
-
-    @classmethod
-    def _nbytes(cls, shape: tuple[int, ...], dtype: str) -> int:
-        return int(np.prod(shape)) * np.dtype(cls.DTYPES[dtype][0]).itemsize
-
-    @classmethod
-    def _to_array(cls, piece: ExpertSlice, raw: bytes) -> mx.array:
-        np_dtype, mx_dtype = cls.DTYPES[piece.location.dtype]
-        array = mx.array(np.frombuffer(raw, dtype=np_dtype).reshape(piece.shape))
-        return array.view(mx_dtype) if array.dtype != mx_dtype else array
+    def _read_batch(self, pieces: tuple[ByteRange, ...]) -> list[bytes]:
+        return [
+            os.pread(self._handles[piece.path], piece.nbytes, piece.offset)
+            for piece in pieces
+        ]
 
 
-class OffloadedSwitchGLU(nn.Module):
-    """``SwitchGLU`` whose expert weights are gathered per call from an ``ExpertStore``.
+class OffloadedExpertStack(ABC):
+    """One projection's experts in a checkpoint file: where each sits, how to
+    decode it, and how to assemble the decoded experts for a call."""
 
-    The projection modules keep their quantization settings and are given
-    zero-expert placeholders between calls, so the module tree stays valid for
-    ``parameters()`` and ``mx.eval`` without holding expert weights.
+    num_experts: int
+    # One expert's decoded bytes.
+    expert_bytes: int
+
+    @abstractmethod
+    def byte_ranges_in_file(self, expert: int) -> list[ByteRange]: ...
+
+    @abstractmethod
+    def decode(self, expert: int, raws: list[bytes]) -> tuple[Any, int]:
+        """The expert decoded from its ``ranges``' bytes, and its byte size."""
+
+    @abstractmethod
+    def assemble(self, replaced: nn.Module, parts: list[Any]) -> nn.Module:
+        """A module computing ``parts`` as experts 0.., in place of
+        ``replaced``."""
+
+
+class OffloadedSwitchLinear(nn.Module):
+    """An expert projection whose experts stay in the checkpoint.
+
+    It stands in for the ``SwitchLinear`` or ``QuantizedSwitchLinear`` it
+    replaces. For each call, its ``OffloadedSwitchLayer`` calls ``load`` with
+    the experts the call routes to, which ``__call__`` then numbers 0.. in
+    that order, and ``unload`` after.
     """
 
-    def __init__(self, inner: SwitchGLU, module_path: str, store: ExpertStore) -> None:
+    def __init__(self, replaced: nn.Module, expert_stack: OffloadedExpertStack) -> None:
         super().__init__()
-        self.gate_proj = inner.gate_proj
-        self.up_proj = inner.up_proj
-        self.down_proj = inner.down_proj
-        self.activation = inner.activation
-        placeholders: dict[tuple[str, str], mx.array] = {}
-        for projection in ExpertStore.PROJECTIONS:
-            module = self[projection]
-            for component in ExpertStore.COMPONENTS:
-                array = module.get(component)
-                if array is not None:
-                    placeholders[(projection, component)] = mx.zeros(
-                        (0, *array.shape[1:]), array.dtype
-                    )
-        object.__setattr__(self, "_module_path", module_path)
-        object.__setattr__(self, "_store", store)
-        object.__setattr__(self, "_num_experts", inner.gate_proj.num_experts)
-        object.__setattr__(self, "_placeholders", placeholders)
-        self._reset()
+        self.expert_stack = expert_stack
+        self._pending: Callable[[], list[Any]] | None = None
+        _strip_arrays(replaced)
+        # Hidden from the module tree: experts are stacked onto it only
+        # during a call.
+        object.__setattr__(self, "_replaced", replaced)
+
+    @property
+    def num_experts(self) -> int:
+        return self.expert_stack.num_experts
+
+    def load(self, touched: list[int], store: ExpertStore) -> None:
+        """Start fetching the ``touched`` experts from ``store``; ``__call__``
+        waits for them."""
+        self._pending = store.fetch(self.expert_stack, touched)
+
+    def __call__(
+        self, x: mx.array, indices: mx.array, sorted_indices: bool = False
+    ) -> mx.array:
+        assert self._pending is not None, "load must precede each call"
+        stacked = self.expert_stack.assemble(self._replaced, self._pending())
+        return stacked(x, indices, sorted_indices=sorted_indices)
+
+    def unload(self) -> None:
+        self._pending = None
+        _strip_arrays(self._replaced)
+
+
+class OffloadedSwitchLayer:
+    """Mixin for an mlx-lm switch layer whose projections are
+    ``OffloadedSwitchLinear``.
+
+    Each call loads the experts it routes to into every projection, then runs
+    mlx-lm's own forward. It syncs with the host mid-forward to read its
+    routing.
+    """
+
+    _store: ExpertStore
 
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
+        projections = _offloaded_projections(self)
         # Routing must be known on the host to pick the experts to read.
         touched = np.unique(np.asarray(indices)).tolist()
-        entries = self._store.get(self._module_path, touched)
-        for projection, component in self._placeholders:
-            self[projection][component] = mx.stack(
-                [entry[projection][component] for entry in entries]
-            )
-        compact = mx.zeros((self._num_experts,), dtype=indices.dtype)
+        # Every projection starts its reads before any waits on them.
+        for projection in projections:
+            projection.load(touched, self._store)
+        compact = mx.zeros((projections[0].num_experts,), dtype=indices.dtype)
         compact[mx.array(touched)] = mx.arange(len(touched), dtype=indices.dtype)
         try:
-            return SwitchGLU.__call__(self, x, compact[indices])
+            return super().__call__(x, compact[indices])
         finally:
-            self._reset()
+            for projection in projections:
+                projection.unload()
 
-    def _reset(self) -> None:
-        for (projection, component), placeholder in self._placeholders.items():
-            self[projection][component] = placeholder
+
+class OffloadedSwitchGLU(OffloadedSwitchLayer, SwitchGLU):
+    """``SwitchGLU`` reading its experts per call."""
+
+
+class OffloadedSwitchMLP(OffloadedSwitchLayer, SwitchMLP):
+    """``SwitchMLP`` reading its experts per call."""
+
+
+_OFFLOADED_LAYERS: dict[type[nn.Module], type[OffloadedSwitchLayer]] = {
+    SwitchGLU: OffloadedSwitchGLU,
+    SwitchMLP: OffloadedSwitchMLP,
+}
+
+
+def stack_arrays(module: nn.Module, parts: list[dict[str, mx.array]]) -> nn.Module:
+    """``module`` holding ``parts`` stacked, one per expert."""
+    for name in parts[0]:
+        module[name] = mx.stack([part[name] for part in parts])
+    return module
+
+
+def find_expert_projections(model: nn.Module) -> dict[str, nn.Module]:
+    """The resident expert projections of every ``SwitchGLU`` and ``SwitchMLP``
+    of ``model``, by module path.
+
+    Only switch layer children count: DeepSeek V4.1 also runs attention through
+    a ``SwitchLinear``.
+    """
+    return {
+        f"{path}.{name}": projection
+        for path, layer in _switch_layers(model).items()
+        for name, projection in _resident_projections(layer).items()
+    }
+
+
+def offload_experts(
+    model: nn.Module, stacks: Mapping[str, OffloadedExpertStack], cache_bytes: int
+) -> ExpertStore:
+    """Replace each expert projection of ``model`` with an
+    ``OffloadedSwitchLinear`` reading its stack in ``stacks``, and each switch
+    layer with its ``OffloadedSwitchLayer``, reading through one new store of
+    ``cache_bytes``.
+
+    ``stacks`` is keyed like ``find_expert_projections``. Nothing is evaluated.
+    """
+    layers = _switch_layers(model)
+    for path, layer in layers.items():
+        if type(layer) not in _OFFLOADED_LAYERS:
+            raise TypeError(f"No offloaded layer for {type(layer).__name__}.")
+        projections = _resident_projections(layer)
+        if not projections:
+            raise ValueError(f"MoE expert offloading found no projections of {path}.")
+        for name, projection in projections.items():
+            stack = stacks.get(f"{path}.{name}")
+            if stack is None:
+                raise ValueError(
+                    f"MoE expert offloading found no experts for {path}.{name}."
+                )
+            if stack.num_experts != projection.num_experts:
+                raise ValueError(
+                    f"MoE expert offloading found {stack.num_experts} experts for "
+                    f"{path}.{name}, the model has {projection.num_experts}."
+                )
+            layer[name] = OffloadedSwitchLinear(projection, stack)
+    stack_bytes = max(
+        sum(
+            p.num_experts * p.expert_stack.expert_bytes
+            for p in _offloaded_projections(layer)
+        )
+        for layer in layers.values()
+    )
+    store = ExpertStore(cache_bytes, stack_bytes)
+    for layer in layers.values():
+        # In place: the layer keeps its children, so parameter paths hold.
+        layer.__class__ = _OFFLOADED_LAYERS[type(layer)]
+        layer._store = store
+    files = {piece.path for s in stacks.values() for piece in s.byte_ranges_in_file(0)}
+    logger.info(
+        "MoE expert offloading: %d layers stream experts from %s with a "
+        "%.2f GiB cache.",
+        len(layers),
+        os.path.commonpath(files),
+        cache_bytes / 2**30,
+    )
+    return store
+
+
+def _switch_layers(model: nn.Module) -> dict[str, nn.Module]:
+    layers: dict[str, nn.Module] = {
+        path: module
+        for path, module in sorted(model.named_modules())
+        if isinstance(module, SwitchGLU | SwitchMLP)
+    }
+    if not layers:
+        raise ValueError(
+            "MoE expert offloading requires a model with mlx-lm SwitchGLU or "
+            "SwitchMLP experts."
+        )
+    return layers
+
+
+def _resident_projections(layer: nn.Module) -> dict[str, nn.Module]:
+    return {
+        name: child
+        for name, child in layer.children().items()
+        if isinstance(child, SwitchLinear | QuantizedSwitchLinear)
+    }
+
+
+def _strip_arrays(module: nn.Module) -> None:
+    for key in [k for k, v in module.items() if isinstance(v, mx.array)]:
+        del module[key]
+
+
+def _offloaded_projections(layer: Any) -> list[OffloadedSwitchLinear]:
+    return [
+        child
+        for child in layer.children().values()
+        if isinstance(child, OffloadedSwitchLinear)
+    ]

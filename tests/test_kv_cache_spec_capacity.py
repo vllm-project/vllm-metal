@@ -8,8 +8,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import torch
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_planning import get_uniform_page_size
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
 from tests.stub_runner import (
     make_bailing_hybrid_plan,
@@ -26,7 +25,9 @@ POOL_BLOCKS = 1000
 def _engine_blocks(specs: dict, metal_per_block: int) -> int:
     """Replicate vLLM's sizing: available_memory // page_size // group_size."""
     available = POOL_BLOCKS * metal_per_block
-    return available // get_uniform_page_size(list(specs.values())) // len(specs)
+    page_sizes = {spec.page_size_bytes for spec in specs.values()}
+    assert len(page_sizes) == 1
+    return available // page_sizes.pop() // len(specs)
 
 
 def _policy(
@@ -89,20 +90,20 @@ def test_yoco_shared_layers_get_no_spec() -> None:
     specs = policy.get_kv_cache_spec()
 
     assert len(specs) == owned
-    assert all(type(s) is FullAttentionSpec for s in specs.values())
+    assert all(type(s) is AttentionSpec for s in specs.values())
 
     metal_per_block = 2 * BLOCK_SIZE * DTYPE.itemsize * owned * 4 * 256
     assert _engine_blocks(specs, metal_per_block) == POOL_BLOCKS
 
 
 def test_plain_attention_spec_is_unchanged() -> None:
-    """Non-MLA, non-YOCO models keep emitting one FullAttentionSpec per layer."""
+    """Non-MLA, non-YOCO models keep emitting one AttentionSpec per layer."""
     layers = 36
     policy = _policy(num_layers=layers)
     specs = policy.get_kv_cache_spec()
 
     assert len(specs) == layers
-    assert all(type(s) is FullAttentionSpec for s in specs.values())
+    assert all(type(s) is AttentionSpec for s in specs.values())
 
     metal_per_block = 2 * BLOCK_SIZE * DTYPE.itemsize * layers * 4 * 256
     assert _engine_blocks(specs, metal_per_block) == POOL_BLOCKS
@@ -125,7 +126,7 @@ def test_hybrid_spec_omits_stateless_layers() -> None:
             block_size=544,
             mamba_page_size_padded=None,
             mamba_block_size=2048,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
         ),
     )
 
@@ -165,7 +166,7 @@ def test_hybrid_mamba_spec_reserves_one_state_block_per_request() -> None:
             block_size=attention_block_size,
             mamba_page_size_padded=None,
             mamba_block_size=max_model_len,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
         ),
     )
 
@@ -195,7 +196,7 @@ def test_bailing_hybrid_emits_mla_and_kda_specs() -> None:
             block_size=BLOCK_SIZE,
             mamba_page_size_padded=None,
             mamba_block_size=2048,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
         ),
     )
 

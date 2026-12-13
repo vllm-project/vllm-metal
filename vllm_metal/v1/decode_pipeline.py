@@ -174,6 +174,7 @@ class PendingSampleStep:
     # Collected at submit, because the connector step must close before the
     # next step runs. None when no KV connector is configured.
     kv_connector_output: KVConnectorOutput | None
+    take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None
 
 
 class MetalAsyncModelRunnerOutput(AsyncModelRunnerOutput):
@@ -386,4 +387,6 @@ class DecodePipeline:
         output = self._build_output(pending.batch)
         if pending.kv_connector_output is not None:
             output.kv_connector_output = pending.kv_connector_output
+        if pending.take_kv_transfer_results is not None:
+            pending.take_kv_transfer_results(output)
         self._resolved = (self._pending_serial, output)

@@ -284,9 +284,9 @@ def check_parity(
     reference = json.loads(reference_path.read_text())
     max_model_len = max(len(row["input_ids"]) for row in reference) + max_tokens
     # vllm-metal reads a GGUF model's config from --tokenizer.
-    tokenizer_args = (
-        ["--tokenizer", reference_model] if reference_model != model else None
-    )
+    server_args = ["--tokenizer", reference_model] if reference_model != model else []
+    if top_k is not None:
+        server_args.extend(["--max-logprobs", str(top_k)])
     passed = True
     print("Starting vLLM server...", flush=True)
     with serving(
@@ -299,7 +299,7 @@ def check_parity(
         additional_config,
         trust_remote_code,
         speculative_config=speculative_config,
-        extra_args=tokenizer_args,
+        extra_args=server_args,
     ) as base_url:
         for size in batch_sizes:
             print(f"Prompts/request: {size}", flush=True)

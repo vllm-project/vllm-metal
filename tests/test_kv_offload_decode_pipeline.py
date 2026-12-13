@@ -37,7 +37,6 @@ def _scheduler_output(req_ids: list[str]) -> SchedulerOutput:
         scheduled_encoder_inputs={},
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
-        num_invalid_spec_tokens=None,
         num_spec_tokens_to_schedule=0,
     )
     # The scheduler sets this whenever a KV connector is configured.

@@ -9,8 +9,9 @@ silently skips itself is worse than no check. Run it on an M5 before touching
     python tools/nax_prefill_parity.py
     VLLM_METAL_NAX_GQA_PREFILL=0 python tools/nax_prefill_parity.py
 
-The default run includes GQA6 head groups and tails. Run the second command
-in a fresh process for the upstream control; the feature flag is read at load.
+The default run includes grouped head widths (h2/h3/h4) and tails. Run the
+second command in a fresh process for the upstream control; the feature flag is
+read at load.
 
 Covers every compiled specialization -- {float16, bfloat16} x head_size
 {64, 96, 128, 256, 512} x block_size {8, 16, 32} -- in both masking regimes:
@@ -194,7 +195,7 @@ def _boundary_cases() -> list[Case]:
 
 
 def _grouped_cases() -> list[Case]:
-    """GQA6 group widths, tails, translated pages and feature fallbacks."""
+    """Grouped widths (h2/h3/h4), tails, translated pages and fallbacks."""
     cases = [
         Case(
             mx.bfloat16,
@@ -213,32 +214,88 @@ def _grouped_cases() -> list[Case]:
             (24, 4, 65, 31360),
             (24, 4, 128, 31681),
             (24, 4, 144, 31361),
+            (24, 4, 784, 31360),
             (24, 4, 1328, 31360),
             (24, 4, 2048, 0),
             (12, 2, 240, 31360),
             (48, 8, 1280, 8193),
-            (96, 16, 1281, 8192),
         ]
     ]
-    cases.append(
+    cases.extend(
         Case(
             mx.bfloat16,
             256,
-            16,
-            "grouped-required-h3-h6",
-            seqs=((1328, 31360),),
+            32,
+            f"gqa8-geometry-q{q}-p{prefix}",
+            seqs=((q, prefix),),
             poison_padding=True,
-            q_heads=24,
-            kv_heads=4,
-            cache_page=784,
-            expected_widths=(3, 6),
+            q_heads=h,
+            kv_heads=k,
         )
+        for h, k, q, prefix in [
+            (16, 2, 16, 31680),
+            (16, 2, 65, 31680),
+            (16, 2, 128, 31681),
+            (16, 2, 144, 31680),
+            (32, 4, 256, 31680),
+            (16, 2, 2048, 0),
+        ]
+    )
+    cases.extend(
+        [
+            Case(
+                mx.bfloat16,
+                256,
+                16,
+                "grouped-required-h2",
+                seqs=((144, 31360),),
+                poison_padding=True,
+                q_heads=24,
+                kv_heads=4,
+                cache_page=784,
+                expected_widths=(2, 2),
+            ),
+            Case(
+                mx.bfloat16,
+                256,
+                16,
+                "grouped-required-h3",
+                seqs=((784, 31360),),
+                poison_padding=True,
+                q_heads=24,
+                kv_heads=4,
+                cache_page=784,
+                expected_widths=(3, 3),
+            ),
+            Case(
+                mx.bfloat16,
+                256,
+                32,
+                "grouped-required-h4",
+                seqs=((2048, 0),),
+                poison_padding=True,
+                q_heads=16,
+                kv_heads=2,
+                cache_page=1056,
+                expected_widths=(4, 4),
+            ),
+            Case(
+                mx.float16,
+                128,
+                8,
+                "grouped-required-fp16-d128-bs8-h2",
+                seqs=((144, 8192),),
+                poison_padding=True,
+                q_heads=32,
+                kv_heads=8,
+                expected_widths=(2, 2),
+            ),
+        ]
     )
     for dtype, d, page, window, softcap, sinks in [
-        (mx.float16, 256, 16, -1, 0.0, False),
-        (mx.bfloat16, 128, 16, -1, 0.0, False),
+        (mx.bfloat16, 64, 16, -1, 0.0, False),
+        (mx.bfloat16, 96, 16, -1, 0.0, False),
         (mx.bfloat16, 512, 16, -1, 0.0, False),
-        (mx.bfloat16, 256, 32, -1, 0.0, False),
         (mx.bfloat16, 256, 16, 31, 0.0, False),
         (mx.bfloat16, 256, 16, -1, SOFTCAP, False),
         (mx.bfloat16, 256, 16, -1, 0.0, True),
@@ -293,7 +350,7 @@ def _build_case(case: Case):
         padding = mx.array(float("nan"), dtype=case.dtype)
         key_cache = mx.where(valid, key_cache, padding)
         value_cache = mx.where(valid, value_cache, padding)
-    if case.q_heads // case.kv_heads == 6:
+    if case.q_heads // case.kv_heads in (6, 8):
         kv = mx.stack((key_cache, value_cache), axis=3)
         key_cache, value_cache = kv[:, :, :, 0, :], kv[:, :, :, 1, :]
     max_blocks = max(blocks_per)
@@ -365,7 +422,7 @@ def _compare(case: Case, nax: mx.array, tiled: mx.array) -> tuple[bool, str]:
 
 def _forced_hints(case: Case) -> bool:
     return (
-        case.regime.startswith(("boundary", "grouped", "gqa6"))
+        case.regime.startswith(("boundary", "grouped", "gqa"))
         or case.head_size == 512
         or (case.block_size == 16 and case.head_size >= 128)
     )
@@ -392,7 +449,7 @@ def _check_case(ops, case: Case) -> tuple[bool, str]:
         nax, nax_dispatch, pipeline = _run(
             ops, case, built, enabled=True, split_hint=hint
         )
-        grouped = nax_dispatch == "nax_gqa6_prefill"
+        grouped = nax_dispatch == "nax_grouped_prefill"
         if grouped and os.environ.get("VLLM_METAL_NAX_GQA_PREFILL", "1") != "1":
             return False, "Grouped route ran with the feature disabled"
         width = ops.last_nax_heads_per_threadgroup()
@@ -406,9 +463,9 @@ def _check_case(ops, case: Case) -> tuple[bool, str]:
             if width != expected:
                 return False, f"hint={hint}: executed h{width}, expected h{expected}"
         can_group = (
-            case.regime.startswith(("grouped-", "gqa6-"))
-            and case.regime != "grouped-fallback"
-        )
+            case.regime.startswith(("boundary-fast", "grouped-", "gqa"))
+            or (case.regime == "fast" and len(case.seqs) == 1)
+        ) and case.regime != "grouped-fallback"
         if nax_dispatch != "nax_prefill" and not (can_group and grouped):
             return False, f"hint={hint}: unexpected dispatch NAX={nax_dispatch}"
         if hint is not None and not grouped:

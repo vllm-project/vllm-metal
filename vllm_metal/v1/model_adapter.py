@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 import mlx.core as mx
 from vllm.logger import init_logger
 
+from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
+
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
 
@@ -22,12 +24,14 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-BackboneMode = Literal["native", "text_sidecar", "text_only"]
+BackboneMode = Literal["native", "pooling_multimodal", "text_sidecar", "text_only"]
 """How a multimodal checkpoint is served.
 
 - ``native``: the mlx-vlm composite runs both towers for the families
   ``build_multimodal_adapter`` has an adapter for; other checkpoints load the
   same way with their media inputs refused.
+- ``pooling_multimodal``: an encoder pooling backend owns the checkpoint's
+  multimodal towers (EmbeddingGemma 2).
 - ``text_sidecar``: the mlx_lm text model serves text, a
   :class:`Gemma4VisionSidecar` serves images (Gemma 4).
 - ``text_only``: ``multimodal_config`` is cleared and images are refused.
@@ -53,7 +57,7 @@ def _probe_processor(model_config: Any) -> None:
     cached_processor_from_config(model_config)
 
 
-def _resolve_cached_snapshot(model_config: Any) -> Path | None:
+def _resolve_cached_snapshot(model_config: Any, hub: HubCache) -> Path | None:
     """Resolve a fully cached Hugging Face snapshot for a repo id, offline.
 
     Returns ``None`` on a cache miss, while offline, or when ``model_config.model``
@@ -62,21 +66,19 @@ def _resolve_cached_snapshot(model_config: Any) -> Path | None:
     a best-effort activation check for the sidecar.
     """
     try:
-        from huggingface_hub import snapshot_download
-
-        resolved = Path(
-            snapshot_download(
-                model_config.model,
-                revision=getattr(model_config, "revision", None),
-                local_files_only=True,
-            )
+        resolved = hub.snapshot(
+            model_config.model,
+            revision=getattr(model_config, "revision", None),
+            local_files_only=True,
         )
     except Exception:  # cache miss, offline, or not a repo id: fall back
         return None
     return resolved if resolved.is_dir() else None
 
 
-def _local_checkpoint_dir(model_config: Any) -> Path | None:
+def _local_checkpoint_dir(
+    model_config: Any, hub: HubCache = DEFAULT_HUB_CACHE
+) -> Path | None:
     from vllm_metal.utils import get_model_download_path
 
     path = Path(
@@ -86,7 +88,7 @@ def _local_checkpoint_dir(model_config: Any) -> Path | None:
     )
     if path.is_dir():
         return path
-    return _resolve_cached_snapshot(model_config)
+    return _resolve_cached_snapshot(model_config, hub)
 
 
 def _has_vision_weights(model_path: Path) -> bool:
@@ -95,7 +97,9 @@ def _has_vision_weights(model_path: Path) -> bool:
     return has_vision_weights(model_path)
 
 
-def _gemma4_text_only_reason(model_config: Any, speculative_config: Any) -> str | None:
+def _gemma4_text_only_reason(
+    model_config: Any, speculative_config: Any, hub: HubCache
+) -> str | None:
     """Why a Gemma 4 checkpoint must stay text-only, or ``None`` for the sidecar."""
     hf_config = getattr(model_config, "hf_config", None)
     if speculative_config is not None:
@@ -108,7 +112,7 @@ def _gemma4_text_only_reason(model_config: Any, speculative_config: Any) -> str 
     )
     if quant_method == "awq":
         return "vision needs a safetensors checkpoint (AWQ)"
-    checkpoint = _local_checkpoint_dir(model_config)
+    checkpoint = _local_checkpoint_dir(model_config, hub)
     if checkpoint is None:
         return (
             "vision needs a local checkpoint directory or a fully cached "
@@ -463,10 +467,16 @@ _NATIVE_MM_RULES: dict[
 class DefaultModelAdapter(ModelAdapter):
     """Default adapter implementation for known model quirks."""
 
+    def __init__(self, hub: HubCache = DEFAULT_HUB_CACHE) -> None:
+        self._hub = hub
+
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
     ) -> Literal["mlx-lm", "mlx-vlm"]:
-        if is_multimodal or getattr(hf_config, "model_type", None) == "lfm3":
+        if is_multimodal or getattr(hf_config, "model_type", None) in (
+            "lfm3",
+            "inkling2_loop",
+        ):
             return "mlx-vlm"
         return "mlx-lm"
 
@@ -571,6 +581,11 @@ class DefaultModelAdapter(ModelAdapter):
         mode_env = self._multimodal_mode()
         if mode_env == "text-only":
             return "text_only"
+        if (
+            getattr(hf_config, "model_type", None) == "embedding_gemma2"
+            and model_config.runner_type == "pooling"
+        ):
+            return "pooling_multimodal"
         if mode_env == "multimodal-native":
             return "native"
         # A .gguf carries only the text model; mmproj weights ship as their own file.
@@ -582,6 +597,7 @@ class DefaultModelAdapter(ModelAdapter):
             )
 
         key = (
+            self._hub.cache_dir,
             str(getattr(model_config, "model", "")),
             getattr(model_config, "revision", None),
             bool(getattr(model_config, "trust_remote_code", False)),
@@ -597,7 +613,7 @@ class DefaultModelAdapter(ModelAdapter):
         if cached is not None:
             _backbone_mode_cache.move_to_end(key)
             return cached
-        reason = _gemma4_text_only_reason(model_config, speculative_config)
+        reason = _gemma4_text_only_reason(model_config, speculative_config, self._hub)
         mode: BackboneMode
         if reason is None:
             mode = "text_sidecar"
@@ -612,7 +628,7 @@ class DefaultModelAdapter(ModelAdapter):
         return mode
 
     def sidecar_checkpoint_dir(self, model_config: ModelConfig) -> Path | None:
-        return _local_checkpoint_dir(model_config)
+        return _local_checkpoint_dir(model_config, self._hub)
 
     def normalize_model_config(
         self, model_config: ModelConfig, *, speculative_config: Any | None = None
@@ -669,6 +685,19 @@ class DefaultModelAdapter(ModelAdapter):
                 keep_audio,
                 keep_video,
             )
+            return
+        if mode == "pooling_multimodal":
+            self._restrict_modalities(
+                model_config.multimodal_config,
+                keep_image=getattr(hf_config, "vision_config", None) is not None,
+                keep_audio=getattr(hf_config, "audio_config", None) is not None,
+                keep_video=getattr(hf_config, "vision_config", None) is not None,
+            )
+            if model_config.multimodal_config.enable_mm_embeds:
+                raise NotImplementedError(
+                    "Metal EmbeddingGemma 2 does not support precomputed "
+                    "multimodal embeddings."
+                )
             return
         if self._native_multimodal_family(hf_config) is None:
             self._restrict_modalities(
@@ -978,6 +1007,10 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         text_model = self.text_model(model)
         if hasattr(text_model, "compute_logits"):
             return text_model.compute_logits(hidden_states)
+
+        if getattr(text_model, "model_type", None) == "inkling2_loop_text":
+            # Keep the upstream FP32 head, vocabulary truncation, and softcap.
+            return text_model._logits_from_norm(hidden_states)
 
         args = getattr(text_model, "args", None)
         tie_word_embeddings = bool(

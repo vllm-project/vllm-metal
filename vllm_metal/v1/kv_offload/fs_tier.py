@@ -129,6 +129,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         max_size_gib: float | None = None,
         *,
         gguf_weights_path: str | None = None,
+        hybrid_layout: str = "",
         **kwargs,
     ) -> None:
         # The factory passes the class name; report "fs" like the CUDA path.
@@ -137,14 +138,19 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         signature = layout_signature()
         if signature:
             store_dir = os.path.join(store_dir, signature)
-        _make_private_dir(store_dir)
-        if store_dir != root_dir:
-            logger.info("KV store blocks live under %s (Spotlight-excluded)", store_dir)
+        layout_dir = (
+            os.path.join(store_dir, hybrid_layout) if hybrid_layout else store_dir
+        )
+        _make_private_dir(layout_dir)
+        if layout_dir != root_dir:
+            logger.info(
+                "KV store blocks live under %s (Spotlight-excluded)", layout_dir
+            )
         super().__init__(
             offloading_spec,
             primary_kv_view,
             tier_type,
-            os.path.join(store_dir, _weights_namespace(gguf_weights_path)),
+            os.path.join(layout_dir, _weights_namespace(gguf_weights_path)),
             **kwargs,
         )
         # Scheduler-thread bookkeeping. Paths of in-flight jobs pin their files.
@@ -382,10 +388,13 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     def submit_store(self, job_metadata: TransferJob) -> None:
         paths = {self.file_mapper.get_file_name(key): key for key in job_metadata.keys}
         self._store_job_paths[job_metadata.job_id] = paths
-        # Make room first so the store never crosses the cap. Deduped files
-        # over-reserve by their size for one step.
         if self._max_store_bytes:
-            self._evict_to(self._max_store_bytes - len(paths) * self._block_size)
+            reserved_blocks = sum(
+                path not in self._store_index
+                for job_paths in self._store_job_paths.values()
+                for path in job_paths
+            )
+            self._evict_to(self._max_store_bytes - reserved_blocks * self._block_size)
         super().submit_store(job_metadata)
 
     def submit_load(self, job_metadata: TransferJob) -> None:

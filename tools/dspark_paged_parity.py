@@ -18,11 +18,13 @@ if __name__ == "__main__":
 import mlx.core as mx
 import numpy as np
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheTensor,
+    ManagerConfig,
 )
 
 from tools.attention_bench_utils import (
@@ -101,7 +103,7 @@ def make_cache(model, max_length, block_size):
     pages_per_row = (max_length + block_size - 1) // block_size
     num_blocks = pages_per_row * 2 + 1
     names = [f"dspark_layers.{i}.self_attn" for i in range(cfg.num_hidden_layers)]
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=cfg.num_key_value_heads,
         head_size=cfg.head_dim,
@@ -113,7 +115,15 @@ def make_cache(model, max_length, block_size):
     storage = KVCacheStorage(
         KVCacheConfig(
             num_blocks=num_blocks,
-            kv_cache_groups=[KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
+            kv_cache_groups=[
+                KVCacheGroup(
+                    kv_cache_specs=dict.fromkeys(names, spec),
+                    manager_config=ManagerConfig(
+                        FullAttentionManager, FullAttentionManager.Params()
+                    ),
+                    block_size=spec.block_size,
+                )
+            ],
             kv_cache_tensors=[
                 KVCacheTensor(
                     size=len(names) * size,

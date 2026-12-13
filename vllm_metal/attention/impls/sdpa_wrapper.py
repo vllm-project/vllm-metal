@@ -181,20 +181,12 @@ class SDPAPagedAttentionWrapper(nn.Module):
         ctx = get_context()
         if ctx is None:
             # No paged context → delegate to original attention.
-            if position_embeddings is not None:
-                return self._inner(
-                    x,
-                    mask=mask,
-                    cache=cache,
-                    position_embeddings=position_embeddings,
-                    **kwargs,
-                )
             # Only pass position_ids when provided (mlx_vlm models);
             # mlx_lm models (e.g. Gemma4) use offset via **kwargs instead.
             if position_ids is not None:
-                return self._inner(
-                    x, mask=mask, cache=cache, position_ids=position_ids, **kwargs
-                )
+                kwargs["position_ids"] = position_ids
+            if position_embeddings is not None:
+                kwargs["position_embeddings"] = position_embeddings
             return self._inner(x, mask=mask, cache=cache, **kwargs)
 
         inner = self._inner

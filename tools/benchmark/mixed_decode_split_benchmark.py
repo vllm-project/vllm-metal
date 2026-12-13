@@ -12,19 +12,23 @@ script times both at controlled decode lengths:
   split_native    one primitive with the production decode metadata, as
                   ``sdpa_forward`` passes it; native code splits the batch.
   split_emulated  the same split as two primitives over sliced inputs: the
-                  decode rows as a pure decode batch, then the prefill rows.
-                  Native code runs exactly these two kernels in one
-                  primitive. Use ``--compare split_emulated`` to measure a
-                  build whose native split has a context threshold, such as
-                  the former 4096-token rule.
+                  decode rows as a pure decode batch, then the prefill rows,
+                  concatenated so the next layer can read them. Native code
+                  runs exactly these two kernels in one primitive. Use
+                  ``--compare split_emulated`` to measure a build whose native
+                  split has a context threshold, such as the former
+                  4096-token rule.
 
 ``split_emulated_pertoken`` (opt-in) repeats the emulated split with GQA
 disabled for the decode rows. Every arm records its executed dispatch family.
 
-Each timed evaluation queues ``--layers`` independent attention calls, as one
-forward pass does, and reports milliseconds per layer. Arms are interleaved
-in random order each rep. Outputs of all arms are checked against each other
-before timing.
+Each timed evaluation runs ``--layers`` attention calls as a forward pass
+does: every layer reads its own KV cache, and its query is the previous
+layer's output, so no layer starts before the previous one finishes.
+Independent calls over one cache would let MLX overlap kernels of different
+layers and keep K/V warm across them, which a forward pass never does. Reports
+milliseconds per layer. Arms are interleaved in random order each rep.
+Outputs of all arms are checked against each other before timing.
 
 Run from the repository root (rebuild native artifacts first when testing a
 kernel change, e.g. ``python -m vllm_metal.metal.build``):
@@ -49,7 +53,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 # Match the plugin's decode-step command-buffer default before MLX loads.
@@ -69,7 +73,7 @@ from vllm_metal.attention.nax_split import (  # noqa: E402
     nax_split_kwargs,
     nax_tile_work,
 )
-from vllm_metal.metal import get_ops, paged_attention_capabilities  # noqa: E402
+from vllm_metal.metal import get_ops  # noqa: E402
 
 ARMS = ("unsplit", "split_native", "split_emulated", "split_emulated_pertoken")
 DEFAULT_ARMS = ("unsplit", "split_native")
@@ -169,13 +173,14 @@ def _build_inputs(shape: Shape, seed: int) -> Inputs:
 
 
 class Arms:
-    """Lazy primitive builders for one shape, mirroring ``sdpa_forward``."""
+    """Lazy primitive builders for one shape, mirroring ``sdpa_forward``.
 
-    def __init__(self, shape: Shape, inputs: Inputs, capabilities: dict[str, bool]):
+    Each arm maps one layer's inputs to that layer's full-batch output.
+    """
+
+    def __init__(self, shape: Shape):
         self.shape = shape
-        self.x = inputs
         self.ops = get_ops()
-        self.caps = capabilities
         self.scale = shape.head_size**-0.5
         d = shape.num_decode
         cu = _cumsum(shape.query_lens)
@@ -185,24 +190,31 @@ class Arms:
         self.work_prefill = nax_tile_work(cu[d:], shape.kv_lens[d:])
         prefill_cu = [c - cu[d] for c in cu[d:]]
         self.work_prefill_only = nax_tile_work(prefill_cu, shape.kv_lens[d:])
-        x = inputs
-        self.decode_x = Inputs(
+        self.decode_cu = mx.arange(d + 1, dtype=mx.int32)
+        self.prefill_cu = mx.array(prefill_cu, dtype=mx.int32)
+        mx.eval(self.decode_cu, self.prefill_cu)
+
+    def _decode_rows(self, x: Inputs) -> Inputs:
+        d = self.shape.num_decode
+        return Inputs(
             query=x.query[:d],
             key_cache=x.key_cache,
             value_cache=x.value_cache,
             block_tables=x.block_tables[:d],
             seq_lens=x.seq_lens[:d],
-            cu_seqlens=mx.arange(d + 1, dtype=mx.int32),
+            cu_seqlens=self.decode_cu,
         )
-        self.prefill_x = Inputs(
+
+    def _prefill_rows(self, x: Inputs) -> Inputs:
+        d = self.shape.num_decode
+        return Inputs(
             query=x.query[d:],
             key_cache=x.key_cache,
             value_cache=x.value_cache,
             block_tables=x.block_tables[d:],
             seq_lens=x.seq_lens[d:],
-            cu_seqlens=mx.array(prefill_cu, dtype=mx.int32),
+            cu_seqlens=self.prefill_cu,
         )
-        mx.eval(*vars(self.decode_x).values(), *vars(self.prefill_x).values())
 
     def _call(self, x: Inputs, max_seq_len: int, **kwargs) -> mx.array:
         return self.ops.paged_attention_primitive(
@@ -222,16 +234,14 @@ class Arms:
         )
 
     def _nax(self, work, prefill_work=None) -> dict[str, int]:
-        return nax_split_kwargs(
-            self.caps, work, self.shape.head_size, prefill_work=prefill_work
-        )
+        return nax_split_kwargs(work, self.shape.head_size, prefill_work=prefill_work)
 
-    def unsplit(self) -> list[mx.array]:
+    def unsplit(self, x: Inputs) -> mx.array:
         kwargs = {"num_decode_requests": 0, "num_decode_tokens": 0}
         kwargs.update(self._nax(self.work_all))
-        return [self._call(self.x, max(self.shape.kv_lens), **kwargs)]
+        return self._call(x, max(self.shape.kv_lens), **kwargs)
 
-    def split_native(self) -> list[mx.array]:
+    def split_native(self, x: Inputs) -> mx.array:
         d = self.shape.num_decode
         kwargs = {
             "num_decode_requests": d,
@@ -240,9 +250,9 @@ class Arms:
             "gqa_length_plan": self.ops.gqa_decode_length_plan(self.decode_lens),
         }
         kwargs.update(self._nax(self.work_all, self.work_prefill))
-        return [self._call(self.x, max(self.shape.kv_lens), **kwargs)]
+        return self._call(x, max(self.shape.kv_lens), **kwargs)
 
-    def _decode_only(self, gqa_disabled: bool) -> mx.array:
+    def _decode_only(self, x: Inputs, gqa_disabled: bool) -> mx.array:
         d = self.shape.num_decode
         kwargs: dict = {
             "num_decode_requests": d,
@@ -256,46 +266,43 @@ class Arms:
             kwargs["gqa_length_plan"] = self.ops.gqa_decode_length_plan(
                 self.decode_lens
             )
-        return self._call(self.decode_x, max(self.decode_lens), **kwargs)
+        return self._call(self._decode_rows(x), max(self.decode_lens), **kwargs)
 
-    def _prefill_only(self) -> mx.array:
+    def _prefill_only(self, x: Inputs) -> mx.array:
         kwargs = {"num_decode_requests": 0, "num_decode_tokens": 0}
         kwargs.update(self._nax(self.work_prefill_only))
-        return self._call(self.prefill_x, self.shape.prefill_len, **kwargs)
+        return self._call(self._prefill_rows(x), self.shape.prefill_len, **kwargs)
 
-    def split_emulated(self) -> list[mx.array]:
-        return [self._decode_only(False), self._prefill_only()]
+    def split_emulated(self, x: Inputs) -> mx.array:
+        return mx.concatenate([self._decode_only(x, False), self._prefill_only(x)])
 
-    def split_emulated_pertoken(self) -> list[mx.array]:
-        return [self._decode_only(True), self._prefill_only()]
+    def split_emulated_pertoken(self, x: Inputs) -> mx.array:
+        return mx.concatenate([self._decode_only(x, True), self._prefill_only(x)])
 
 
-def _route(arms: Arms, name: str) -> tuple[str, int]:
+def _route(arms: Arms, name: str, x: Inputs) -> tuple[str, int]:
     """Native dispatch family (decode part first for emulated arms)."""
     ops = arms.ops
     mx.synchronize()
     previous = ops._set_paged_dispatch_diagnostics(True)
     try:
         if name.startswith("split_emulated"):
-            mx.eval(arms._decode_only(name.endswith("pertoken")))
+            mx.eval(arms._decode_only(x, name.endswith("pertoken")))
             decode_family = ops.last_paged_dispatch()
             partition = ops.last_gqa_partition_size()
-            mx.eval(arms._prefill_only())
+            mx.eval(arms._prefill_only(x))
             return f"{decode_family}+{ops.last_paged_dispatch()}", partition
-        mx.eval(getattr(arms, name)())
+        mx.eval(getattr(arms, name)(x))
         return ops.last_paged_dispatch(), ops.last_gqa_partition_size()
     finally:
         mx.synchronize()
         ops._set_paged_dispatch_diagnostics(previous)
 
 
-def _check_outputs(arms: Arms, names: Sequence[str]) -> None:
+def _check_outputs(arms: Arms, names: Sequence[str], x: Inputs) -> None:
     dtype = DTYPES[arms.shape.dtype]
     atol, rtol = attention_tolerances(dtype)
-    outputs = {}
-    for name in names:
-        parts = getattr(arms, name)()
-        outputs[name] = parts[0] if len(parts) == 1 else mx.concatenate(parts)
+    outputs = {name: getattr(arms, name)(x) for name in names}
     reference_name = names[0]
     reference = outputs[reference_name].astype(mx.float32)
     for name, out in outputs.items():
@@ -310,8 +317,8 @@ def _check_outputs(arms: Arms, names: Sequence[str]) -> None:
 
 
 def _time(
-    builders: dict[str, Callable[[], list[mx.array]]],
-    layers: int,
+    builders: dict[str, Callable[[Inputs], mx.array]],
+    layer_inputs: Sequence[Inputs],
     warmup: int,
     reps: int,
     rng: random.Random,
@@ -322,12 +329,15 @@ def _time(
     thermal drift and ordering affect every arm alike.
     """
 
-    def one(build: Callable[[], list[mx.array]]) -> float:
-        outs = [o for _ in range(layers) for o in build()]
+    def one(build: Callable[[Inputs], mx.array]) -> float:
+        # Each layer's query is the previous layer's output.
+        out = layer_inputs[0].query
+        for x in layer_inputs:
+            out = build(replace(x, query=out))
         mx.synchronize()
         t0 = time.perf_counter()
-        mx.eval(outs)
-        return (time.perf_counter() - t0) * 1e3 / layers
+        mx.eval(out)
+        return (time.perf_counter() - t0) * 1e3 / len(layer_inputs)
 
     names = list(builders)
     samples: dict[str, list[float]] = {name: [] for name in names}
@@ -430,7 +440,7 @@ def _parse_args() -> argparse.Namespace:
         "--max-cache-gib",
         type=float,
         default=8.0,
-        help="skip shapes whose K+V cache exceeds this size",
+        help="skip shapes whose K+V caches, one per layer, exceed this size",
     )
     p.add_argument(
         "--min-gain",
@@ -480,15 +490,6 @@ def _break_even(results: list[Result], arm: str, min_gain: float) -> int | None:
 def main() -> int:
     args = _parse_args()
     ops = get_ops()
-    caps = paged_attention_capabilities(ops)
-    missing = [
-        k
-        for k in ("decode_routing_metadata", "gqa_mixed_decode_plan")
-        if not caps.get(k)
-    ]
-    if missing:
-        print(f"Native extension lacks {missing}; rebuild it from this checkout.")
-        return 1
     if args.disable_nax:
         ops.set_nax_enabled(False)
 
@@ -525,23 +526,26 @@ def main() -> int:
                     prefill_tokens,
                     args.prefill_context,
                 )
-                if _cache_bytes(shape) > args.max_cache_gib * 2**30:
+                if _cache_bytes(shape) * args.layers > args.max_cache_gib * 2**30:
                     print(
-                        f"{decode_len:>10}  skipped: cache exceeds "
+                        f"{decode_len:>10}  skipped: caches exceed "
                         f"{args.max_cache_gib} GiB"
                     )
                     continue
-                inputs = _build_inputs(shape, args.seed)
-                arms = Arms(shape, inputs, caps)
-                _check_outputs(arms, args.arms)
+                layer_inputs = [
+                    _build_inputs(shape, args.seed + layer)
+                    for layer in range(args.layers)
+                ]
+                arms = Arms(shape)
+                _check_outputs(arms, args.arms, layer_inputs[0])
                 result = Result(shape)
                 for name in args.arms:
-                    route, partition = _route(arms, name)
+                    route, partition = _route(arms, name, layer_inputs[0])
                     result.routes[name] = route
                     result.gqa_partition[name] = partition
                 timings = _time(
                     {name: getattr(arms, name) for name in args.arms},
-                    args.layers,
+                    layer_inputs,
                     args.warmup,
                     args.reps,
                     rng,
@@ -560,7 +564,7 @@ def main() -> int:
                 if sink:
                     sink.write(json.dumps({"kind": "result", **asdict(result)}) + "\n")
                     sink.flush()
-                del arms, inputs
+                del arms, layer_inputs
                 mx.clear_cache()
             if group:
                 be = _break_even(group, args.compare, args.min_gain)

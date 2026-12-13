@@ -306,32 +306,20 @@ def nax_policy_binary(tmp_path_factory):
     source = directory / "check.cpp"
     source.write_text(
         '#include "paged_attention_kernels.h"\n'
-        "#include <cstdlib>\n#include <iostream>\n#include <iomanip>\n"
+        "#include <cstdlib>\n#include <iostream>\n"
         "int main(int argc, char** argv) {\n"
         "  using namespace vllm_metal::kernels;\n"
-        '  if (argc == 2 && std::string(argv[1]) == "work") {\n'
-        "    int q, prefix, heads, kv, bq, split;\n"
-        "    std::cout << std::setprecision(17);\n"
-        "    while (std::cin >> q >> prefix >> heads >> kv >> bq >> split) {\n"
-        "      auto w = nax_prefill_work(q, prefix, heads, kv, bq, split);\n"
-        "      std::cout << w.issued << ' ' << w.active << ' ' << w.guarded\n"
-        "        << ' ' << w.guarded_q << ' ' << w.kv_edge << ' ' << w.fast\n"
-        "        << ' ' << w.stream << ' ' << w.tail_stream << ' ' << w.groups\n"
-        "        << ' ' << w.full_blocks << '\\n';\n"
-        "    }\n"
-        "    return 0;\n"
-        "  }\n"
-        "  if (argc != 15) return 2;\n"
+        "  if (argc != 16) return 2;\n"
         "  auto cfg = select_nax_config(\n"
         "      std::atoi(argv[1]), std::atoi(argv[2]), std::atoi(argv[3]),\n"
         "      std::atoi(argv[4]), std::atoi(argv[5]), std::atoi(argv[6]),\n"
         "      std::atoi(argv[7]), std::atoi(argv[8]), std::atoi(argv[9]),\n"
-        "      std::atoi(argv[10]), std::atoi(argv[11]), std::atoi(argv[12]), std::atoi(argv[14]));\n"
+        "      std::atoi(argv[10]), std::atoi(argv[11]), std::atoi(argv[12]),\n"
+        "      std::atoi(argv[14]));\n"
         "  cfg = nax_config_for_pipeline(cfg, std::strtoul(argv[13], nullptr, 10));\n"
         "  std::cout << cfg.BQ << ' ' << cfg.HEADS_PER_TG << ' '\n"
         "      << cfg.NUM_THREADS << ' '\n"
-        '      << nax_name(std::atoi(argv[10]) ? "bfloat16_t" : "half",\n'
-        "          std::atoi(argv[3]), std::atoi(argv[4]), cfg);\n"
+        "      << nax_name(argv[15], std::atoi(argv[3]), std::atoi(argv[4]), cfg);\n"
         "}\n"
     )
     binary = directory / "check"
@@ -358,11 +346,12 @@ def nax_config_runner(nax_policy_binary):
         prefix=31360,
         offset=0,
         enabled=1,
-        bf16=1,
+        dtype_ok=1,
         unmasked=1,
         upstream_split=0,
         capacity=1024,
         cores=40,
+        metal_dtype="bfloat16_t",
     ):
         args = (
             heads,
@@ -374,11 +363,12 @@ def nax_config_runner(nax_policy_binary):
             prefix + q,
             offset,
             enabled,
-            bf16,
+            dtype_ok,
             unmasked,
             upstream_split,
             capacity,
             cores,
+            metal_dtype,
         )
         result = subprocess.run(
             [str(nax_policy_binary), *map(str, args)],
@@ -392,78 +382,18 @@ def nax_config_runner(nax_policy_binary):
     return run
 
 
-def _nax_work_loop(q, prefix, heads, kv_heads, bq, split):
-    """Count causal KV visits per Q block, without the closed-form sums."""
-    visits = active = fast = edges = tail = full = blocks = 0
-    for start in range(0, q, bq):
-        valid_q = min(bq, q - start)
-        tiles = len(range(0, prefix + start + valid_q, 32))
-        visits += tiles
-        active += len(range(0, valid_q, 16)) * tiles
-        blocks += 1
-        if valid_q == bq:
-            full += 1
-            edge = int(tiles * 32 > prefix + q)
-            edges += edge
-            if split:
-                fast += tiles - edge
-        else:
-            tail = tiles
-    scale = heads * (bq // 16)
-    return (
-        scale * visits,
-        heads * active,
-        scale * (visits - fast),
-        scale * tail,
-        scale * edges,
-        scale * fast,
-        visits / blocks,
-        tail,
-        (heads if bq == 64 else kv_heads) * blocks,
-        full,
-    )
-
-
-def test_nax_work_counts_match_independent_causal_loop(nax_policy_binary):
-    """Protect every prefix/Q residue and longer full/tail/edge combinations."""
-    lengths = [(q, prefix) for prefix in range(32) for q in range(1, 65)]
-    lengths += [
-        (q, prefix)
-        for prefix in (31, 32, 33, 31360, 65535, 65536, 65537)
-        for q in (127, 128, 129, 1327, 1328, 1329, 32767, 32768, 32769)
-    ]
-    cases = [
-        (q, prefix, heads, kv, bq, split)
-        for q, prefix in lengths
-        for heads, kv in ((24, 4), (54, 9))
-        for bq in (16, 64)
-        for split in (0, 1)
-    ]
-    result = subprocess.run(
-        [str(nax_policy_binary), "work"],
-        input="\n".join(" ".join(map(str, case)) for case in cases) + "\n",
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    rows = result.stdout.splitlines()
-    assert len(rows) == len(cases)
-    for case, row in zip(cases, rows, strict=True):
-        actual = tuple(map(float, row.split()))
-        assert actual == _nax_work_loop(*case), case
-
-
 @pytest.mark.parametrize(
     "changes",
     [
         {"enabled": 0},
-        {"bf16": 0},
+        {"dtype_ok": 0},
         {"unmasked": 0},
         {"seqs": 2},
         {"offset": 1},
+        {"head_dim": 64},
+        {"head_dim": 96},
         {"head_dim": 512},
-        {"page": 8},
-        {"page": 32},
+        {"page": 12},
         {"cores": 0},
         {"q": 0},
         {"q": 1},
@@ -471,157 +401,91 @@ def test_nax_work_counts_match_independent_causal_loop(nax_policy_binary):
         {"heads": 0},
         {"kv_heads": 0},
         {"heads": 25},
+        {"heads": 35, "kv_heads": 7},
+        {"q": 63, "upstream_split": 0},
+        {"q": 65, "upstream_split": 0},
+        {"q": 512, "prefix": 31360, "upstream_split": 1},
+        {"q": 2048, "prefix": 31360, "upstream_split": 1},
     ],
 )
-def test_nax_grouped_preserves_unsupported_and_unknown_fallbacks(
+def test_nax_grouped_preserves_unsupported_and_saturated_fallbacks(
     nax_config_runner, changes
 ):
     cfg, name = nax_config_runner(**changes)
     assert cfg == (64, 1, 128)
-    assert "_gqa" not in name
+    assert re.search(r"_h\d+$", name) is None
 
 
 @pytest.mark.parametrize(
-    ("changes", "group", "suffix"),
+    ("changes", "group"),
     [
-        ({"q": 144}, 3, "_gqa6_sub_full"),
-        ({"q": 144, "cores": 10}, 6, "_gqa6_full"),
-        ({"q": 128, "cores": 10}, 6, "_gqa6_full"),
-        ({"q": 2048, "prefix": 0, "cores": 10, "upstream_split": 1}, 6, "_gqa6_full"),
-        (
-            {"q": 2049, "prefix": 30719, "cores": 10, "upstream_split": 1},
-            6,
-            "_gqa6_full",
-        ),
+        # GQA=6 (24/4, D256, BS16): h2 below 2 full waves/core, h3 at/above.
+        ({"q": 16}, 2),
+        ({"q": 144}, 2),
+        ({"q": 256, "upstream_split": 1}, 2),
+        ({"q": 257, "upstream_split": 1}, 2),
+        ({"q": 784, "upstream_split": 1}, 3),
+        ({"q": 1328, "upstream_split": 1}, 3),
+        ({"q": 144, "cores": 10}, 3),
+        ({"q": 2048, "prefix": 0, "upstream_split": 1}, 3),
+        # GQA=8 (16/2, D256, BS32): h2 below 2 full waves/core, h4 at/above.
+        ({"heads": 16, "kv_heads": 2, "page": 32, "q": 16}, 2),
+        ({"heads": 16, "kv_heads": 2, "page": 32, "q": 128}, 2),
+        ({"heads": 16, "kv_heads": 2, "page": 32, "q": 160, "cores": 10}, 4),
         (
             {
-                "heads": 48,
-                "kv_heads": 8,
+                "heads": 16,
+                "kv_heads": 2,
+                "page": 32,
                 "q": 2048,
                 "prefix": 0,
-                "cores": 20,
                 "upstream_split": 1,
             },
-            6,
-            "_gqa6_full",
+            4,
         ),
+        # GQA=4 (32/8, D128, FP16, BS8) and odd GQA=3 (12/4).
         (
             {
-                "heads": 96,
-                "kv_heads": 16,
-                "q": 1280,
-                "prefix": 8192,
-                "cores": 40,
-                "upstream_split": 1,
-            },
-            6,
-            "_gqa6_full",
-        ),
-        (
-            {
-                "heads": 96,
-                "kv_heads": 16,
-                "q": 1280,
-                "prefix": 8192,
-                "cores": 80,
-                "upstream_split": 1,
-            },
-            1,
-            "",
-        ),
-        (
-            {"heads": 18, "kv_heads": 3, "q": 208, "prefix": 24577, "cores": 10},
-            3,
-            "_gqa6_sub_full",
-        ),
-        (
-            {"heads": 30, "kv_heads": 5, "q": 144, "prefix": 24577, "cores": 10},
-            3,
-            "_gqa6_sub_full",
-        ),
-        (
-            {"heads": 48, "kv_heads": 8, "q": 144, "prefix": 24577, "cores": 20},
-            3,
-            "_gqa6_sub_full",
-        ),
-        (
-            {"heads": 96, "kv_heads": 16, "q": 144, "prefix": 24577, "cores": 40},
-            3,
-            "_gqa6_sub_full",
-        ),
-        (
-            {"q": 2048, "prefix": 32768, "cores": 10, "upstream_split": 1},
-            6,
-            "_gqa6_full",
-        ),
-        ({"q": 144, "prefix": 31361}, 3, "_gqa6_sub_full"),
-        ({"q": 16}, 3, "_gqa6_sub_full"),
-        ({"q": 144, "prefix": 65536, "cores": 10}, 6, "_gqa6_full"),
-        (
-            {
-                "heads": 48,
+                "heads": 32,
                 "kv_heads": 8,
-                "q": 1281,
-                "prefix": 65537,
-                "cores": 20,
-                "upstream_split": 1,
+                "head_dim": 128,
+                "page": 8,
+                "q": 144,
+                "metal_dtype": "half",
             },
-            6,
-            "_gqa6_full",
+            2,
         ),
-        (
-            {
-                "heads": 96,
-                "kv_heads": 16,
-                "q": 1280,
-                "prefix": 129792,
-                "cores": 40,
-                "upstream_split": 1,
-            },
-            6,
-            "_gqa6_full",
-        ),
-        ({"q": 64, "cores": 10}, 3, "_gqa6_sub_full"),
-        ({"q": 64, "cores": 20}, 1, ""),
-        ({"q": 63}, 1, ""),
-        ({"q": 65}, 1, ""),
-        ({"q": 143}, 1, ""),
-        ({"q": 145}, 1, ""),
-        ({"q": 1568, "prefix": 31199, "upstream_split": 1}, 6, "_gqa6_full"),
-        ({"heads": 12, "kv_heads": 2, "q": 144}, 3, "_gqa6_sub_full"),
-        (
-            {
-                "heads": 90,
-                "kv_heads": 15,
-                "q": 415,
-                "prefix": 32258,
-                "upstream_split": 1,
-            },
-            6,
-            "_gqa6_full",
-        ),
-        ({"heads": 16, "kv_heads": 2, "page": 32, "q": 128}, 1, ""),
-        ({"q": 2048, "prefix": 0, "upstream_split": 1}, 1, ""),
+        ({"heads": 12, "kv_heads": 4, "q": 16}, 3),
     ],
 )
-def test_nax_grouped_selects_width_from_capacity_and_real_work(
-    nax_config_runner, changes, group, suffix
+def test_nax_grouped_selects_width_from_waves_and_head_ratio(
+    nax_config_runner, changes, group
 ):
-    """Core count, absolute heads and guarded tails can change the route."""
     cfg, name = nax_config_runner(**changes)
-    assert cfg == ((64, 1, 128) if group == 1 else (16, group, 32 * group))
-    assert name == (
-        f"paged_attention_nax_bfloat16_t_hs256_bs{changes.get('page', 16)}{suffix}"
-    )
+    dtype = changes.get("metal_dtype", "bfloat16_t")
+    hs = changes.get("head_dim", 256)
+    bs = changes.get("page", 16)
+    assert cfg == (16, group, 32 * group)
+    assert name == f"paged_attention_nax_{dtype}_hs{hs}_bs{bs}_h{group}"
 
 
 @pytest.mark.parametrize(
     ("changes", "capacity", "expected"),
     [
-        ({}, 95, (64, 1, 128)),
-        ({}, 96, (16, 3, 96)),
-        ({"q": 1568, "prefix": 31199, "upstream_split": 1}, 191, (64, 1, 128)),
-        ({"q": 1568, "prefix": 31199, "upstream_split": 1}, 192, (16, 6, 192)),
+        ({"q": 144}, 63, (64, 1, 128)),
+        ({"q": 144}, 64, (16, 2, 64)),
+        ({"q": 784, "upstream_split": 1}, 95, (64, 1, 128)),
+        ({"q": 784, "upstream_split": 1}, 96, (16, 3, 96)),
+        (
+            {"heads": 16, "kv_heads": 2, "page": 32, "q": 2048, "prefix": 0},
+            127,
+            (64, 1, 128),
+        ),
+        (
+            {"heads": 16, "kv_heads": 2, "page": 32, "q": 2048, "prefix": 0},
+            128,
+            (16, 4, 128),
+        ),
     ],
 )
 def test_nax_grouped_capacity_falls_back_at_the_pipeline_limit(
@@ -629,7 +493,7 @@ def test_nax_grouped_capacity_falls_back_at_the_pipeline_limit(
 ):
     cfg, name = nax_config_runner(**changes, capacity=capacity)
     assert cfg == expected
-    assert ("_gqa" in name) == (expected[1] > 1)
+    assert (re.search(r"_h\d+$", name) is not None) == (expected[1] > 1)
 
 
 class TestNaxKernelInstantiations:

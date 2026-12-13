@@ -50,6 +50,7 @@ def _lora_config_stub(
         max_lora_rank=max_lora_rank,
         max_cpu_loras=max_cpu_loras,
         target_modules=target_modules,
+        enable_embedding_modules=False,
     )
 
 

@@ -91,6 +91,84 @@ class TestMetalConfig:
                 v_quant="fp16",
             )
 
+    @pytest.mark.parametrize(
+        "additional_config,k_quant,v_quant",
+        [
+            ({"turboquant": True}, "q8_0", "q3_0"),
+            (
+                {"turboquant": True, "k_quant": "q4_0", "v_quant": "q5_0"},
+                "q4_0",
+                "q5_0",
+            ),
+        ],
+    )
+    def test_turboquant_applies_defaults_and_explicit_formats(
+        self, additional_config: dict[str, object], k_quant: str, v_quant: str
+    ) -> None:
+        config = MetalConfig(mlx_device="gpu")
+
+        enabled = config.apply_turboquant(additional_config)
+
+        assert enabled
+        assert (config.turboquant, config.k_quant, config.v_quant) == (
+            True,
+            k_quant,
+            v_quant,
+        )
+
+    @pytest.mark.parametrize(
+        "additional_config",
+        [{}, {"turboquant": False}, {"moe_expert_offload": {"cache_gb": 2}}],
+    )
+    def test_options_without_turboquant_keep_the_default_config(
+        self, additional_config: dict[str, object]
+    ) -> None:
+        config = MetalConfig(mlx_device="gpu")
+
+        enabled = config.apply_turboquant(additional_config)
+
+        assert not enabled
+        assert config == MetalConfig(mlx_device="gpu")
+
+    @pytest.mark.parametrize("field", ["k_quant", "v_quant"])
+    @pytest.mark.parametrize("value", ["bogus", ["q4_0"], {}, None])
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_invalid_quant_format_leaves_existing_config_unchanged(
+        self, field: str, value: object, enabled: bool
+    ) -> None:
+        config = MetalConfig(
+            mlx_device="gpu", turboquant=enabled, k_quant="q5_0", v_quant="q4_0"
+        )
+
+        with pytest.raises(ValueError, match=f"Invalid {field}"):
+            config.apply_turboquant({"turboquant": True, field: value})
+
+        assert config == MetalConfig(
+            mlx_device="gpu", turboquant=enabled, k_quant="q5_0", v_quant="q4_0"
+        )
+
+    @pytest.mark.parametrize("value", ["false", "true", 1, None])
+    def test_turboquant_non_bool_rejected(self, value: object) -> None:
+        config = MetalConfig(mlx_device="gpu")
+
+        with pytest.raises(ValueError, match="turboquant must be true or false"):
+            config.apply_turboquant({"turboquant": value})
+
+        assert config.turboquant is False
+
+    @pytest.mark.parametrize(
+        "additional_config",
+        [
+            {"k_quant": "q4_0"},
+            {"turboquant": False, "v_quant": "q4_0"},
+        ],
+    )
+    def test_turboquant_quant_keys_require_turboquant(
+        self, additional_config: dict[str, object]
+    ) -> None:
+        with pytest.raises(ValueError, match="turboquant must be true to set"):
+            MetalConfig(mlx_device="gpu").apply_turboquant(additional_config)
+
     def test_text_only_multimodal_mode_is_accepted(self, monkeypatch) -> None:
         monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", "text-only")
         reset_config()

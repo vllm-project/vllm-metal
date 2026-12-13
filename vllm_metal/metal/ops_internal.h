@@ -23,6 +23,8 @@ namespace kernels = vllm_metal::kernels;
 namespace hardware = vllm_metal::hardware;
 using namespace mlx::core;
 
+metal::CommandEncoder& kv_cache_command_encoder(Stream stream);
+
 #ifndef VLLM_METAL_PARTITION_SIZE
 #define VLLM_METAL_PARTITION_SIZE 512
 #endif
@@ -31,7 +33,26 @@ constexpr int kPartitionSize = VLLM_METAL_PARTITION_SIZE;
 enum class PagedDispatch {
   None, GqaDecode, PerToken, SplitKv, Window, WindowSplitKv, NaxPrefill,
   TiledPrefill, MixedPrefillDecode, MixedNaxPrefillDecode,
-  NaxGqa6Prefill, Count
+  NaxGroupedPrefill, Count
+};
+// Process-wide test diagnostic naming why a non-NAX/non-Tiled batch ran
+// `paged_attention` instead of `GqaDecode`.
+enum class PagedFallbackReason {
+  None,
+  SpecVerifyWindow,
+  NonTiledPrefill,
+  Disabled,
+  UnmarkedDecodeRows,
+  UnsupportedDtype,
+  LogitSoftcap,
+  ZeroSlidingWindow,
+  TurboQuantSlidingWindow,
+  UnsupportedGeometry,
+  MissingLengthPlan,
+  UnknownGpuCores,
+  BelowWorkBudget,
+  ScratchLimit,
+  ReducerThreadgroupMemory,
 };
 using hardware::detected_gpu_core_count;
 using hardware::gpu_core_count;
@@ -45,7 +66,7 @@ struct GqaDecodeGeometry {
   int head_size;
   int block_size;
 };
-constexpr std::array<GqaDecodeGeometry, 7> kGqaDecodeGeometries = {{
+constexpr std::array<GqaDecodeGeometry, 11> kGqaDecodeGeometries = {{
     {32, 8, 128, 16},
     {24, 8, 128, 16},
     {24, 4, 256, 16},
@@ -53,11 +74,16 @@ constexpr std::array<GqaDecodeGeometry, 7> kGqaDecodeGeometries = {{
     {16, 2, 128, 16},
     {16, 2, 256, 16},
     {16, 2, 256, 32},
+    {8, 4, 256, 16},
+    {8, 2, 256, 16},
+    {16, 8, 256, 16},
+    {32, 16, 128, 16},
 }};
 
-// One size: a query head walks its partition serially, so partitions are the
-// producer's only parallelism over context length, and 256 fills the GPU
-// sooner than the 512-token split-KV partition.
+// A query head walks its partition serially, so partitions are the producer's
+// only parallelism over context length: 128 tokens below the work budget, 256
+// at it. A span that fits in one partition runs in a single pass.
+constexpr int kGqaMinPartitionSize = 128;
 constexpr int kGqaPartitionSize = 256;
 constexpr int64_t kGqaSimdGroupsPerCore = 33;
 
@@ -66,25 +92,35 @@ constexpr int64_t kGqaSimdGroupsPerCore = 33;
 constexpr size_t kGqaMaxScratchBytes = 512 * 1024 * 1024;
 // Immutable CPU metadata shared by every attention layer of one forward.
 // No device reads or geometry-dependent policy are captured here.
+// Lengths are whole contexts. The planner applies a sliding layer's window,
+// so one plan serves every layer of the forward.
 struct GqaDecodeLengthPlan {
   int num_requests = 0;
   int max_length = 0;
-  int64_t total_length = 0;
   int64_t full_partitions = 0;
   std::shared_ptr<const std::vector<int64_t>> partition_offsets;
+  // Each row's context length, for counting a sliding layer's visible work.
+  std::shared_ptr<const std::vector<int>> lengths;
 
   bool operator==(const GqaDecodeLengthPlan& other) const {
     return num_requests == other.num_requests && max_length == other.max_length &&
-        total_length == other.total_length &&
         full_partitions == other.full_partitions &&
-        (partition_offsets == other.partition_offsets ||
-         (partition_offsets && other.partition_offsets &&
-          *partition_offsets == *other.partition_offsets));
+        same(partition_offsets, other.partition_offsets) &&
+        same(lengths, other.lengths);
+  }
+
+ private:
+  template <typename T>
+  static bool same(const std::shared_ptr<const std::vector<T>>& a,
+                   const std::shared_ptr<const std::vector<T>>& b) {
+    return a == b || (a && b && *a == *b);
   }
 };
 
 extern std::atomic<PagedDispatch> g_last_dispatch;
+extern std::atomic<PagedFallbackReason> g_last_fallback_reason;
 extern std::atomic<int> g_last_gqa_partition;
+extern std::atomic<int> g_last_gqa_partitions;
 extern std::atomic<int> g_last_gqa_requests;
 extern std::atomic<bool> g_dispatch_diagnostics_enabled;
 extern std::atomic<int> g_last_nax_split;
@@ -94,6 +130,8 @@ extern bool nax_enabled_;
 template <typename Lengths>
 static GqaDecodeLengthPlan gqa_decode_length_plan(const Lengths& context_lens) {
   GqaDecodeLengthPlan plan;
+  auto lengths = std::make_shared<std::vector<int>>();
+  lengths->reserve(context_lens.size());
   auto offsets = context_lens.size() > 1
       ? std::make_shared<std::vector<int64_t>>() : nullptr;
   if (offsets) {
@@ -104,28 +142,33 @@ static GqaDecodeLengthPlan gqa_decode_length_plan(const Lengths& context_lens) {
     if (length <= 0) return {};
     ++plan.num_requests;
     plan.max_length = std::max(plan.max_length, length);
-    plan.total_length += length;
     plan.full_partitions += length / kGqaPartitionSize;
+    lengths->push_back(length);
     if (offsets) {
       offsets->push_back(offsets->back() +
           (int64_t(length) + kGqaPartitionSize - 1) / kGqaPartitionSize);
     }
   }
-  if (plan.num_requests > 0) plan.partition_offsets = std::move(offsets);
+  if (plan.num_requests > 0) {
+    plan.partition_offsets = std::move(offsets);
+    plan.lengths = std::move(lengths);
+  }
   return plan;
 }
 
 bool gqa_decode_geometry_supported(int num_heads, int num_kv_heads,
                                    int head_size, int block_size);
+bool gqa_decode_kernel_supported(int num_heads, int num_kv_heads,
+                                 int head_size, int block_size);
 std::string gqa_decode_kernel_name(
-    const std::string& dtype, int head_size, int block_size, int partition_size);
+    const std::string& dtype, int head_size, int block_size);
 std::string gqa_decode_tq_kernel_name(
     const std::string& dtype, const std::string& k_cache_dtype, int head_size,
-    int block_size, int partition_size);
+    int block_size);
 int gqa_decode_plan_for_lengths(
     int num_heads, int num_kv_heads, int head_size,
     const GqaDecodeLengthPlan& plan, int gpu_cores, int block_size,
-    int max_seq_len = 0);
+    int max_seq_len = 0, int sliding_window = -1);
 void init_library_path(const std::string& name, const std::string& path);
 void init_nax_library_path(const std::string& path);
 std::string dtype_to_metal(Dtype dt);
@@ -149,7 +192,9 @@ array paged_attention_primitive_fn(
     int max_decode_context_len = 0, bool gqa_disabled = false,
     bool force_gqa = false,
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
-    int nax_split_hint = -1, int nax_prefill_split_hint = -1);
+    int nax_split_hint = -1, int nax_prefill_split_hint = -1,
+    int forced_gqa_partition_size = 0,
+    const array* relative_bias = nullptr);
 std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
     const array& key, const array& value,
     const array& key_cache, const array& value_cache,
@@ -180,29 +225,10 @@ std::tuple<array, array> gdn_linear_attention_primitive_fn(
     const array& cu_seqlens, const array& slot_mapping,
     int Hk, int Hv, int Dk, int Dv);
 
-struct NaxPrefillDispatchEvent {
-  const char* family;
-  const char* dtype;
-  int q, hq, hkv, d, page, numseq, gridx, gridy, threads, bq, heads_per_tg;
-  int32_t q_stride, key_block_stride, key_head_stride;
-  int64_t key_stride0, key_stride1, key_stride2;
-  int key_page_tokens, sliding_window;
-  float softcap;
-  bool use_sinks;
-  int value_slices, grouped_skip_bounds;
-  std::string function;
-  bool split_full;
-  int max_seq_len, q_block_offset;
-};
-struct NaxPrefillTraceResult {
-  std::vector<NaxPrefillDispatchEvent> events;
-  size_t capacity;
-  uint64_t dropped;
-  uint64_t append_ns;
-};
-void start_nax_prefill_dispatch_trace();
-NaxPrefillTraceResult take_nax_prefill_dispatch_trace();
-
 array gumbel_sample_primitive_fn(
     const array& logits, const array& seeds, const array& positions,
     const array& temperatures, const std::optional<array>& token_ids);
+
+array sampling_filter_primitive_fn(
+    const array& logits, const array& temperatures, const array& top_k,
+    const array& top_p, const array& min_p);

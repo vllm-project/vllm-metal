@@ -10,12 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
-from huggingface_hub import HfApi, get_cached_repo_tree, snapshot_download
+from huggingface_hub import HfApi, get_cached_repo_tree
 from huggingface_hub import constants as hf_constants
 from huggingface_hub.errors import IncompleteSnapshotError
 from huggingface_hub.utils import filter_repo_objects
 
 from vllm_metal.gguf.adapter import GGUFLoadError, GGUFModelAdapter
+from vllm_metal.hub import HubCache
 
 _GGUF_SUFFIX = ".gguf"
 _REMOTE_REF_RE = re.compile(
@@ -62,6 +63,9 @@ _SUPPORTED_REMOTE_TAGS = frozenset(
         "IQ3_XS",
         "IQ3_XXS",
         "IQ2_M",
+        "IQ2_S",
+        "IQ2_XS",
+        "IQ2_XXS",
         "F16",
         "F32",
         "BF16",
@@ -126,16 +130,13 @@ class RemoteGGUFReference:
         snapshot_dir = None
         if hf_constants.HF_HUB_OFFLINE:
             try:
-                snapshot_dir = Path(
-                    snapshot_download(
-                        repo_id=self.repo_id,
-                        cache_dir=cache_dir,
-                        allow_patterns=list(self.allow_patterns),
-                        ignore_patterns=ignore_patterns,
-                        revision=revision,
-                        token=token,
-                        local_files_only=True,
-                    )
+                snapshot_dir = HubCache(cache_dir, token).snapshot(
+                    self.repo_id,
+                    repo_only=True,
+                    allow_patterns=list(self.allow_patterns),
+                    ignore_patterns=ignore_patterns,
+                    revision=revision,
+                    local_files_only=True,
                 )
             except IncompleteSnapshotError:
                 # Raised only with a cached repo listing; select from it like online.
@@ -167,15 +168,12 @@ class RemoteGGUFReference:
             )
         )
         if snapshot_dir is None:
-            snapshot_dir = Path(
-                snapshot_download(
-                    repo_id=self.repo_id,
-                    cache_dir=cache_dir,
-                    allow_patterns=[filename],
-                    revision=revision,
-                    token=token,
-                    local_files_only=hf_constants.HF_HUB_OFFLINE,
-                )
+            snapshot_dir = HubCache(cache_dir, token).snapshot(
+                self.repo_id,
+                repo_only=True,
+                allow_patterns=[filename],
+                revision=revision,
+                local_files_only=hf_constants.HF_HUB_OFFLINE,
             )
         return str(snapshot_dir / filename)
 
@@ -246,10 +244,8 @@ class GGUFLoadSource:
         if remote_ref is None:
             weights_path = weights_ref
         else:
-            # The loader rejects the same families, but only after the download.
-            GGUFModelAdapter.validate_config_model_type(
-                cls._read_config_model_type(config_dir)
-            )
+            # The loader rejects the same configs, but only after the download.
+            GGUFModelAdapter.validate_config(cls._read_config(config_dir))
             weights_path = remote_ref.resolve(
                 cache_dir=cache_dir,
                 revision=model_config.revision,
@@ -323,12 +319,10 @@ class GGUFLoadSource:
         source_path = Path(source)
         if source_path.exists() or source_path.is_absolute():
             return source
-        return snapshot_download(
-            repo_id=source,
-            cache_dir=cache_dir,
-            allow_patterns=list(allow_patterns),
-            revision=revision,
-            token=token,
+        return str(
+            HubCache(cache_dir, token).snapshot(
+                source, allow_patterns=list(allow_patterns), revision=revision
+            )
         )
 
     @staticmethod
@@ -337,7 +331,3 @@ class GGUFLoadSource:
         if not config_file.is_file():
             raise GGUFLoadError(f"No config.json in config_dir {config_dir!r}")
         return json.loads(config_file.read_text())
-
-    @classmethod
-    def _read_config_model_type(cls, config_dir: str) -> str:
-        return str(cls._read_config(config_dir).get("model_type", ""))

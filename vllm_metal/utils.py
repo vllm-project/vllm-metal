@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Metal utility functions for vLLM Metal plugin."""
 
+import json
 import logging
 import mmap
 import os
@@ -10,6 +11,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
+
+from vllm_metal.hub import HubCache
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +155,13 @@ def get_model_download_path(
     return model_repo_name
 
 
+def indexed_shard_names(index_path: Path) -> list[Path]:
+    """Read the unique shard names from a checkpoint weight map."""
+    with index_path.open() as handle:
+        weight_map = json.load(handle)["weight_map"]
+    return sorted({Path(name) for name in weight_map.values()})
+
+
 def resolve_mlx_lm_model_path(
     model_name: str | Path,
     *,
@@ -183,16 +193,8 @@ def resolve_mlx_lm_model_path(
                 allow_patterns=allow_patterns,
             )
         )
-    from huggingface_hub import snapshot_download
-
-    return Path(
-        snapshot_download(
-            str(model_name),
-            revision=revision,
-            token=token,
-            cache_dir=cache_dir,
-            allow_patterns=allow_patterns,
-        )
+    return HubCache(cache_dir, token).snapshot(
+        model_name, revision=revision, allow_patterns=allow_patterns
     )
 
 

@@ -32,7 +32,6 @@ def configure_mps(config, *, omni=False):
     state_layers = set(getattr(model.hf_text_config, "layer_types", None) or ())
     if (
         model.get_head_size() not in MPSAttentionBackend.get_supported_head_sizes()
-        or model.is_encoder_decoder
         or model.is_diffusion
         # MPS attention is causal only; prefix LMs attend bidirectionally
         # over image tokens.
@@ -59,8 +58,8 @@ def configure_mps(config, *, omni=False):
     ):
         raise NotImplementedError(
             "Experimental MPS requires an unquantized dense autoregressive "
-            "causal decoder with a supported attention head size, optional "
-            "ShortConv or Gated DeltaNet state, fp16/bf16, "
+            "decoder or encoder-decoder model with a supported attention head "
+            "size, optional ShortConv or Gated DeltaNet state, fp16/bf16, "
             "one GPU, and no LoRA/KV transfer."
         )
     spec = config.speculative_config
@@ -70,6 +69,7 @@ def configure_mps(config, *, omni=False):
         or spec.rejection_sample_method != "standard"
         or spec.enable_adaptive_verification
         or model.has_inner_state
+        or model.is_encoder_decoder
         or config.watermark_config is not None
     ):
         raise NotImplementedError("MPS speculation currently supports greedy EAGLE3")
@@ -139,7 +139,7 @@ class MPSWorker(MetalWorker):
         hf = self.model_config.hf_text_config
         hidden_size = self.model_config.get_hidden_size()
         intermediate_size = getattr_iter(
-            hf, ("intermediate_size", "ffn_dim", "n_inner")
+            hf, ("intermediate_size", "ffn_dim", "n_inner", "decoder_ffn_dim")
         )
         if intermediate_size is None and hasattr(hf, "n_inner"):
             # Upstream GPT-2/GPT-J use 4 * hidden_size when n_inner is None.

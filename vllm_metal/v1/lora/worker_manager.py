@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
@@ -47,6 +49,17 @@ class MetalWorkerLoRAManager:
             encoder=encoder,
         )
 
+    @contextmanager
+    def dummy_mapping(self) -> Iterator[None]:
+        """Run the base model without disturbing the serving batch's routing."""
+        previous = self._mm._last_mapping
+        empty = LoRAMapping(index_mapping=(), prompt_mapping=())
+        self._mm.set_adapter_mapping(empty)
+        try:
+            yield
+        finally:
+            self._mm.set_adapter_mapping(previous if previous is not None else empty)
+
     def add_adapter(self, lora_request: LoRARequest) -> bool:
         lora_id = lora_request.lora_int_id
         already_loaded = lora_id in self._mm.list_adapters()
@@ -60,6 +73,7 @@ class MetalWorkerLoRAManager:
             lora_config=self.lora_config,
             weights_mapper=self.weights_mapper,
         )
+        self._mm.warn_disabled_embedding_modules(adapter)
         if already_loaded:
             self._mm.replace_adapter(adapter)
             return True

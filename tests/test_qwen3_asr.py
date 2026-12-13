@@ -20,6 +20,7 @@ from vllm.sampling_params import SamplingParams
 from vllm_metal.stt.audio import load_audio
 from vllm_metal.stt.detection import is_stt_model
 from vllm_metal.stt.loader import load_model
+from vllm_metal.stt.qwen3_asr.adapter import Qwen3ASRRuntimeAdapter
 from vllm_metal.stt.qwen3_asr.config import (
     Qwen3ASRAudioConfig,
     Qwen3ASRConfig,
@@ -154,24 +155,6 @@ class TestCNNOutputLengths:
         assert Qwen3ASRAudioConfig.cnn_output_length(2) == 1
         # 3 -> 2 -> 1 -> 1 after 3x stride-2
         assert Qwen3ASRAudioConfig.cnn_output_length(3) == 1
-
-    def test_feat_extract_full_chunks(self) -> None:
-        """Full chunks of 100 frames each produce 13 frames per chunk."""
-        cfg = Qwen3ASRAudioConfig()
-        assert cfg.feat_extract_output_length(100) == 13
-        assert cfg.feat_extract_output_length(200) == 26
-        assert cfg.feat_extract_output_length(300) == 39
-
-    def test_feat_extract_with_remainder(self) -> None:
-        """Partial chunk adds its CNN output to full chunks."""
-        # 150 = 1 full chunk (13) + 50 remainder
-        cfg = Qwen3ASRAudioConfig()
-        remainder_out = Qwen3ASRAudioConfig.cnn_output_length(50)
-        assert cfg.feat_extract_output_length(150) == 13 + remainder_out
-
-    def test_feat_extract_3000_frames(self) -> None:
-        """30 seconds at 16kHz/hop160 = 3000 frames → 30 * 13 = 390."""
-        assert Qwen3ASRAudioConfig().feat_extract_output_length(3000) == 390
 
 
 class TestAudioEncoderShapes:
@@ -614,45 +597,6 @@ class TestGreedyDecodeStopping:
         assert model.decode_step.call_count == 2
 
 
-class TestPostProcessOutput:
-    """Tests for Qwen3ASRTranscriber.post_process_output."""
-
-    def test_strips_asr_text_tag(self) -> None:
-        text = "language english<asr_text>Hello world"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_no_tag_passthrough(self) -> None:
-        text = "Hello world"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_empty_string(self) -> None:
-        assert Qwen3ASRTranscriber.post_process_output("") == ""
-
-
-class TestPostProcessOutputTruncation:
-    """Tests for special token truncation in post_process_output."""
-
-    def test_truncates_at_im_end(self) -> None:
-        text = "language english<asr_text>Hello world<|im_end|>"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_truncates_at_endoftext(self) -> None:
-        text = "language english<asr_text>Hello world<|endoftext|>"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_truncates_at_im_start(self) -> None:
-        text = "language english<asr_text>Hello world<|im_start|>system"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_multiple_asr_text_uses_last(self) -> None:
-        text = "language english<asr_text>wrong<asr_text>Hello world<|im_end|>"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_strips_whitespace(self) -> None:
-        text = "language english<asr_text>  Hello world  <|im_end|>"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-
 class TestConfigDetection:
     """Tests for is_stt_model with Qwen3-ASR config."""
 
@@ -687,37 +631,34 @@ class TestModelLoad:
     def test_encode_dummy_mel(self) -> None:
         """Should encode a dummy mel spectrogram."""
         model = load_model(self._MODEL_PATH)
-        mel = mx.random.normal((128, 300))
+        audio_config = model.config.audio_config
+        chunk_size = audio_config.n_window * 2
+        num_chunks = 3
+        mel = mx.zeros((audio_config.num_mel_bins, num_chunks * chunk_size))
+
         embeddings = model.encode(mel)
         mx.eval(embeddings)
-        expected = model.config.audio_config.feat_extract_output_length(300)
-        assert embeddings.shape == (expected, 1024)
+
+        expected_frames = num_chunks * audio_config.cnn_output_length(chunk_size)
+        assert embeddings.shape == (expected_frames, audio_config.output_dim)
 
     def test_greedy_decode(self) -> None:
-        """Should encode + decode a real audio file using WhisperFeatureExtractor."""
+        """Transcribe a real audio file through the runtime adapter."""
         audio_path = os.environ.get("QWEN3_ASR_AUDIO_PATH")
         if not audio_path or not Path(audio_path).exists():
             pytest.skip("QWEN3_ASR_AUDIO_PATH not set or file not found")
 
         model = load_model(self._MODEL_PATH)
-        transcriber = Qwen3ASRTranscriber(model, model_path=self._MODEL_PATH)
-
-        # Use WhisperFeatureExtractor (same as real pipeline)
+        adapter = Qwen3ASRRuntimeAdapter(model, model_path=self._MODEL_PATH)
         feature_extractor = WhisperFeatureExtractor(
-            feature_size=128, sampling_rate=16000
+            feature_size=model.config.audio_config.num_mel_bins, sampling_rate=16000
         )
         audio = load_audio(audio_path)
         audio_np = np.array(audio.tolist(), dtype=np.float32)
         features = feature_extractor(audio_np, sampling_rate=16000, return_tensors="np")
-        mel = mx.array(features["input_features"][0])  # (128, time)
-
-        # Encode
-        audio_emb = model.encode(mel)
-        mx.eval(audio_emb)
-
-        # Build prompt
-        n_audio = audio_emb.shape[0]
-        tokenizer = transcriber.tokenizer
+        audio_embeddings = adapter.extract_audio_features(features["input_features"])
+        num_audio_tokens = audio_embeddings.shape[0]
+        tokenizer = adapter.transcriber.tokenizer
         audio_start_token_id = tokenizer.convert_tokens_to_ids(
             tokenizer.audio_bos_token
         )
@@ -727,7 +668,7 @@ class TestModelLoad:
             tokenizer.encode("<|im_start|>", add_special_tokens=False)
             + tokenizer.encode("user\n", add_special_tokens=False)
             + [audio_start_token_id]
-            + [audio_token_id] * n_audio
+            + [audio_token_id] * num_audio_tokens
             + [audio_end_token_id]
             + tokenizer.encode("\n", add_special_tokens=False)
             + tokenizer.encode("<|im_end|>", add_special_tokens=False)
@@ -736,15 +677,11 @@ class TestModelLoad:
             + tokenizer.encode("assistant\n", add_special_tokens=False)
         )
 
-        # Decode
-        tokens = transcriber.decode_tokens(
-            audio_emb, prompt, STTSampling.from_request(None, Sampler()), max_tokens=100
+        sampling = STTSampling.from_request(
+            SamplingParams(temperature=0.0, max_tokens=100), Sampler()
         )
-        assert isinstance(tokens, list)
-        assert len(tokens) > 0
+        transcript_tokens = adapter.decode_tokens(audio_embeddings, prompt, sampling)
 
-        # Decode to text
-        text = transcriber.tokenizer.decode(tokens, skip_special_tokens=True)
-        text = Qwen3ASRTranscriber.post_process_output(text)
-        assert isinstance(text, str)
-        assert len(text) > 0
+        assert transcript_tokens[-1] == adapter.eot_token
+        transcript = tokenizer.decode(transcript_tokens[:-1], skip_special_tokens=True)
+        assert transcript.strip()

@@ -53,6 +53,13 @@ def register_model_compat() -> None:
     from vllm_metal.patches.nanbeige_config import NanbeigeConfig
     from vllm_metal.patches.prism_hadamard_config import PrismHadamardQwen35Config
 
+    # vLLM supplies the Inkling config, but its model implementation imports
+    # NVIDIA-only operators. Keep text-serving metadata for the MLX runner.
+    ModelRegistry.register_model(
+        "Inkling2LoopForConditionalGeneration",
+        "vllm_metal.patches.inkling2_registry:Inkling2LoopForConditionalGeneration",
+    )
+
     # SCAFFOLDING: remove once the pinned Transformers registers nanbeige.
     # Without it, Nanbeige 4.2 checkpoints load only with --trust-remote-code.
     if "nanbeige" not in CONFIG_MAPPING:
@@ -379,21 +386,6 @@ def _cached_tokenizer_json_path(
 
     try:
         cached = cached_file(path_or_repo_id, "tokenizer.json", **cached_kwargs)
-    except TypeError:
-        # Older transformers releases have a narrower cached_file signature.
-        fallback_kwargs = {
-            key: value
-            for key, value in cached_kwargs.items()
-            if not key.startswith("_") and key != "token"
-        }
-        try:
-            cached = cached_file(
-                path_or_repo_id,
-                "tokenizer.json",
-                **fallback_kwargs,
-            )
-        except Exception:
-            return None
     except Exception:
         return None
 

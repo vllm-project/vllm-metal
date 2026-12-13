@@ -250,7 +250,7 @@ class TestPagedStateCache:
         )
 
     def test_identity_layout_still_drains_every_layer(self) -> None:
-        # mamba_cache_mode="none" never calls set_layer_layout: every layer is
+        # Without prefix caching nothing calls set_layer_layout: every layer is
         # its own pool and must still be drained.
         cache = _make_state_cache(num_layers=3, max_seqs=4)
         for layer_idx in range(3):

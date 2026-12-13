@@ -10,7 +10,8 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheGroup, ManagerConfig
 
 from vllm_metal.attention.block_tables import build_block_tables
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
@@ -145,8 +146,16 @@ def build_case(
     record_kv_cache_layout(config.cache_config, KV_CACHE_LAYOUT)
     layout = get_kv_cache_config_from_groups(
         config,
-        [KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=spec)],
-        spec.page_size_bytes * pool_blocks,
+        [
+            KVCacheGroup(
+                kv_cache_specs=dict.fromkeys(["attn"], spec),
+                manager_config=ManagerConfig(
+                    FullAttentionManager, FullAttentionManager.Params()
+                ),
+                block_size=spec.block_size,
+            )
+        ],
+        num_blocks=pool_blocks,
     )
     layout.kv_cache_layout = config.cache_config.kv_cache_layout
     storage = KVCacheStorage(layout)

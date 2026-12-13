@@ -17,7 +17,10 @@ import torch
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
+from vllm_metal.hub import HubCache
 from vllm_metal.stt.audio import (
     N_FRAMES,
     SAMPLE_RATE,
@@ -451,17 +454,19 @@ class TestExtractAudioFeaturesLeavesCachedInputsIntact:
 class TestKVCacheSTT:
     """Tests for KV cache methods when is_stt is True."""
 
-    def test_get_kv_cache_spec_returns_dummy(self) -> None:
+    def test_get_kv_cache_layer_configs_returns_dummy(self) -> None:
         """STT should return a single-entry dummy spec for scheduler init."""
         runner = _make_runner()
         runner.cache_config = MagicMock()
         runner.cache_config.block_size = 16
 
-        runner.get_kv_cache_spec = STTModelRunner.get_kv_cache_spec.__get__(runner)
-        spec = runner.get_kv_cache_spec()
+        configs = STTModelRunner.get_kv_cache_layer_configs(runner)
 
-        assert len(spec) == 1
-        assert "layers.0.self_attn" in spec
+        group = KVCacheGroup.from_layers(configs)
+        assert group.layer_names == ["layers.0.self_attn"]
+        assert group.manager_cls is FullAttentionManager
+        assert group.block_size == 16
+        assert group.page_size_bytes > 0
 
     def test_get_cache_block_size_bytes_returns_constant(self) -> None:
         """STT should return STT_SCHED_BLOCK_BYTES."""
@@ -495,7 +500,7 @@ class TestSTTRunnerWorkerContract:
         download = MagicMock(return_value=str(tmp_path))
         config_download = MagicMock(return_value=str(tmp_path / "config.json"))
         monkeypatch.setattr("huggingface_hub.snapshot_download", download)
-        monkeypatch.setattr("vllm_metal.stt.detection.hf_hub_download", config_download)
+        monkeypatch.setattr("huggingface_hub.hf_hub_download", config_download)
         monkeypatch.setattr("vllm.envs.VLLM_USE_MODELSCOPE", source == "modelscope")
         monkeypatch.setenv("VLLM_METAL_MODELSCOPE_CACHE", "/model-cache")
         monkeypatch.setitem(
@@ -514,8 +519,12 @@ class TestSTTRunnerWorkerContract:
 
         vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(
-                model=model_name, revision=revision, dtype=torch.bfloat16
+                model=model_name,
+                revision=revision,
+                dtype=torch.bfloat16,
+                hf_token="test-token",
             ),
+            load_config=SimpleNamespace(download_dir="/speech-cache"),
             cache_config=SimpleNamespace(),
             scheduler_config=SimpleNamespace(),
         )
@@ -530,7 +539,15 @@ class TestSTTRunnerWorkerContract:
         )
         constructor.assert_called_once_with({"model_type": "whisper"}, mx.bfloat16)
         if source == "huggingface":
-            download.assert_called_once_with(repo_id=model_name, revision=revision)
+            download.assert_called_once_with(
+                repo_id=model_name,
+                revision=revision,
+                cache_dir="/speech-cache",
+                token="test-token",
+                allow_patterns=None,
+                ignore_patterns=None,
+                local_files_only=False,
+            )
         elif source == "modelscope":
             kwargs = {"revision": revision} if revision is not None else {}
             download.assert_called_once_with(
@@ -540,10 +557,16 @@ class TestSTTRunnerWorkerContract:
             download.assert_not_called()
 
         detection_path = model_name if source == "huggingface" else str(tmp_path)
-        assert is_stt_model(detection_path, revision=revision)
+        assert is_stt_model(
+            detection_path, revision=revision, hub=HubCache.from_config(vllm_config)
+        )
         if source == "huggingface":
             config_download.assert_called_once_with(
-                repo_id=model_name, filename="config.json", revision=revision
+                repo_id=model_name,
+                filename="config.json",
+                revision=revision,
+                cache_dir="/speech-cache",
+                token="test-token",
             )
         else:
             config_download.assert_not_called()

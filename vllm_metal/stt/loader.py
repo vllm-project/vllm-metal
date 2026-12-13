@@ -10,6 +10,7 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
+from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.stt.registry import get_stt_model_constructor
 from vllm_metal.utils import get_model_download_path
 
@@ -73,21 +74,16 @@ def _load_weights(model_path: Path) -> dict[str, mx.array]:
     return weights
 
 
-def resolve_model_path(model_path: str | Path, *, revision: str | None = None) -> Path:
+def resolve_model_path(
+    model_path: str | Path,
+    *,
+    revision: str | None = None,
+    hub: HubCache = DEFAULT_HUB_CACHE,
+) -> Path:
     """Resolve a local snapshot for STT weights and tokenizer assets."""
     model_path = Path(get_model_download_path(str(model_path), revision=revision))
-    if model_path.exists():
-        return model_path
-
     try:
-        from huggingface_hub import snapshot_download
-    except ImportError as e:  # pragma: no cover
-        raise ValueError(
-            f"Could not download model {model_path}: huggingface_hub is not installed"
-        ) from e
-
-    try:
-        return Path(snapshot_download(repo_id=str(model_path), revision=revision))
+        return hub.snapshot(model_path, revision=revision)
     except OSError as e:
         raise ValueError(f"Could not download model: {model_path}") from e
 
