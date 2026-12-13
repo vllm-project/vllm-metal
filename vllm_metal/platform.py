@@ -366,16 +366,14 @@ class MetalPlatform(Platform):
                 parameter="logprobs",
             )
 
-        unsupported_controls = [
-            name
-            for name, enabled in (
-                (
-                    "thinking_token_budget",
-                    getattr(params, "thinking_token_budget", None) is not None,
-                ),
-            )
-            if enabled
-        ]
+        # The MLX generation runner forces the end of reasoning for
+        # thinking_token_budget (vllm_metal.v1.sampling.thinking_budget); the
+        # MPS and diffusion runners do not.
+        unsupported_controls: list[str] = []
+        if getattr(params, "thinking_token_budget", None) is not None and (
+            envs.VLLM_METAL_BACKEND == "mps" or cls._serves_diffusion
+        ):
+            unsupported_controls.append("thinking_token_budget")
         if envs.VLLM_METAL_BACKEND == "mps":
             unsupported_controls += [
                 name
