@@ -92,6 +92,32 @@ test('unchecked, missing, quoted, or hidden confirmations do not qualify', async
   }
 });
 
+const homebrewBot = { id: 9, login: 'vllm-metal[bot]', type: 'Bot' };
+const copilot = { id: 8, login: 'Copilot', type: 'Bot' };
+
+test('a Homebrew bot PR without the human checklist stays ready', async () => {
+  const f = fixture([pr(1, { user: homebrewBot, body: 'Update the formula.' })]);
+  await f.run(1);
+  assert.deepEqual(f.converted, []);
+  assert.deepEqual(f.comments, []);
+});
+
+test('a third ready Homebrew bot PR returns to draft', async () => {
+  const pulls = [1, 2, 3].map((number) => pr(number, { user: homebrewBot, body: '' }));
+  const f = fixture(pulls);
+  await f.run(3);
+  assert.deepEqual(f.converted, ['3']);
+  assert.doesNotMatch(f.comments[0].body, /Manually check both/);
+  assert.match(f.comments[0].body, /#1.*#2/);
+});
+
+test('a Copilot PR without the human checklist returns to draft', async () => {
+  const f = fixture([pr(1, { user: copilot, body: 'Fix the docs.' })]);
+  await f.run(1);
+  assert.deepEqual(f.converted, ['1']);
+  assert.match(f.comments[0].body, /Manually check both/);
+});
+
 test('a closed PR or a PR returned to draft while waiting is left alone', async () => {
   for (const change of [{ state: 'closed' }, { draft: true }]) {
     const current = pr(1);
