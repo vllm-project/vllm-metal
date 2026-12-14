@@ -111,8 +111,11 @@ def _build_normalization_source() -> str:
 
 
 def _build_nax_source() -> str:
-    """Read the self-contained NAX prefill attention source."""
-    return _read_metal_source(_KERNELS_V2_DIR / "pagedattention_nax.metal")
+    """Build the optional NAX prefill library with shared sequence lookup."""
+    return "\n".join(
+        _read_v2_metal_source(name)
+        for name in ("utils.metal", "pagedattention_nax.metal")
+    )
 
 
 def _try_init_nax_library(
