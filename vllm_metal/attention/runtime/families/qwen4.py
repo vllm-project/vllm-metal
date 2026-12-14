@@ -90,10 +90,23 @@ PLE_STATE_KIND = StateKindSpec(
     tp_replicated=True,
 )
 
-# QSA selects every key while a query sees at most 2,051 tokens, so the paged
-# runtime serves its indexed attention as dense attention up to this length.
+
+def _max_model_len(text_config: Any) -> int:
+    """Return the longest context QSA attends in full, from its indexer settings.
+
+    A query drops keys once it sees more than budget // ratio complete blocks,
+    so the paged runtime's dense attention matches QSA up to this length.
+    """
+    if text_config.indexer_budget is None:
+        raise NotImplementedError(
+            "Qwen4 hybrid requires indexer_budget and indexer_compress_ratio to "
+            "cap the context length, got indexer_budget=None."
+        )
+    return text_config.indexer_budget + text_config.indexer_compress_ratio - 1
+
+
 QWEN4_FAMILY = StateFamilySpec(
-    label="qwen4", supports_prefix_caching=False, max_model_len=2048
+    label="qwen4", supports_prefix_caching=False, max_model_len=_max_model_len
 )
 
 

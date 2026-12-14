@@ -2731,7 +2731,7 @@ class TestMetalPlatform:
 
 
 class TestQwen4HybridHook:
-    @pytest.mark.parametrize(("max_model_len", "shown"), [(None, 4096), (2049, 2049)])
+    @pytest.mark.parametrize(("max_model_len", "shown"), [(None, 4096), (20, 20)])
     def test_context_above_the_qwen4_cap_rejects(
         self, tmp_path, max_model_len, shown
     ) -> None:
@@ -2748,8 +2748,31 @@ class TestQwen4HybridHook:
 
         assert str(excinfo.value) == (
             f"vllm-metal does not support max_model_len={shown} for the 'qwen4' "
-            "hybrid family: it serves at most 2048 tokens per request. Pass "
-            "--max-model-len 2048 or less."
+            "hybrid family: it serves at most 19 tokens per request. Pass "
+            "--max-model-len 19 or less."
+        )
+
+    def test_qwen4_without_indexer_settings_rejects(self, tmp_path) -> None:
+        text_config = {
+            key: value
+            for key, value in _TINY_QWEN4_MOE_CONFIG["text_config"].items()
+            if not key.startswith("indexer_")
+        }
+        config = {**_TINY_QWEN4_MOE_CONFIG, "text_config": text_config}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        engine_args = EngineArgs(
+            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=19
+        )
+        reset_config()
+        try:
+            with pytest.raises(NotImplementedError) as excinfo:
+                engine_args.create_engine_config()
+        finally:
+            reset_config()
+
+        assert str(excinfo.value) == (
+            "Qwen4 hybrid requires indexer_budget and indexer_compress_ratio to cap "
+            "the context length, got indexer_budget=None."
         )
 
     def test_qwen4_moe_resolves_to_qwen4_exp_with_float32_state(self, tmp_path) -> None:
@@ -2757,7 +2780,7 @@ class TestQwen4HybridHook:
         reset_config()
         try:
             vllm_config = EngineArgs(
-                model=str(tmp_path), skip_tokenizer_init=True, max_model_len=2048
+                model=str(tmp_path), skip_tokenizer_init=True, max_model_len=19
             ).create_engine_config()
         finally:
             reset_config()
