@@ -241,6 +241,14 @@ class TestMetalPlatform:
         MetalPlatform.check_and_update_config(first)
         MetalPlatform.check_and_update_config(second)
 
+    def test_moe_offload_is_accepted_on_the_draft_runner(self, monkeypatch) -> None:
+        """Metal runs the draft runner on the generate path."""
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        config = self._detection_platform_config(model="llama", model_type="llama")
+        config.model_config.runner_type = "draft"
+        config.additional_config = {"moe_expert_offload": {"cache_gb": 0.125}}
+        MetalPlatform.check_and_update_config(config)
+
     def test_turboquant_is_scoped_to_its_engine(self, monkeypatch) -> None:
         """An earlier engine's TurboQuant does not refuse a speech-to-text one."""
         first = self._detection_platform_config(model="llama", model_type="llama")
