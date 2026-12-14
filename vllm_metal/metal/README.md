@@ -87,7 +87,10 @@ for shared build parameters.
 
 MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
 
-- [gdn_lazy.py](../attention/impls/gdn_lazy.py) loads `gdn_conv1d_silu_prefill.metal`,
+- [packed_conv.py](../attention/impls/packed_conv.py) loads `packed_conv1d.metal`
+  with `utils.metal` for GDN prefill (SiLU) and LFM ShortConv (B and C gates).
+  Both paths return one updated history per request.
+- [gdn_lazy.py](../attention/impls/gdn_lazy.py) loads
   `gdn_recurrent_decode.metal` and `gdn_recurrent_prefill.metal`. Recurrent
   prefill packs eight value rows per SIMD group when the key dimension is
   128 and the value dimension is divisible by eight. Other shapes use one row.

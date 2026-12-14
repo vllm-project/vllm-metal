@@ -1911,7 +1911,6 @@ class TestGDNLazySharedOwner:
         # Assert
         assert first is second
         assert calls == [
-            "gdn_conv1d_silu_prefill_v2",
             "gdn_recurrent_decode_v2",
             "gdn_recurrent_prefill_v2",
         ]
