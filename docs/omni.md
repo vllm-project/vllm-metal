@@ -67,7 +67,7 @@ curl --fail --show-error http://127.0.0.1:8093/v1/audio/speech \
   }' --output song.wav
 ```
 
-The profile allows four active sequences and a 16,384-token context shared
+The profile allows two active sequences and a 10,240-token context shared
 by the prompt, optional ABC score and audio tokens for each song. Acoustic
 synthesis runs synchronously on the same worker, so other requests wait
 while each song is rendered. The endpoint returns a complete 48 kHz stereo
