@@ -38,8 +38,8 @@ def test_punica_add_lora_linear_no_lora_is_a_passthrough() -> None:
 
     x = mx.array(np.ones((2, 3), dtype=np.float32))
     y = mx.array(np.full((2, 4), 5.0, dtype=np.float32))
-    a_stacked = mx.array(np.ones((2, 1, 3), dtype=np.float32))
-    b_stacked = mx.array(np.ones((2, 4, 1), dtype=np.float32))
+    a_stacked = mx.array(np.ones((1, 1, 3), dtype=np.float32))
+    b_stacked = mx.array(np.ones((1, 4, 1), dtype=np.float32))
 
     out = wrapper.add_lora_linear(y, x, a_stacked, b_stacked, scale=1.0)
     np.testing.assert_array_equal(np.array(out), np.array(y))
@@ -294,6 +294,8 @@ def test_linear_wrapper_set_lora_writes_into_correct_slot() -> None:
 
     a_stacked = np.array(wrapper.lora_a_stacked)
     b_stacked = np.array(wrapper.lora_b_stacked)
+    assert a_stacked.shape == (2, 4, 3)
+    assert b_stacked.shape == (2, 4, 4)
     assert not a_stacked[0].any()
     np.testing.assert_array_equal(a_stacked[1, :2, :], np.ones((2, 3)))
     np.testing.assert_array_equal(a_stacked[1, 2:, :], np.zeros((2, 3)))
@@ -1683,7 +1685,7 @@ def test_manager_allocates_slots_before_the_first_activation() -> None:
     manager.activate_adapter(1)
     mx.synchronize()
 
-    embedding_slot_bytes = (manager.lora_slots + 1) * _RANK * vocab * 4
+    embedding_slot_bytes = manager.lora_slots * _RANK * vocab * 4
     assert mx.get_active_memory() - after_setup < embedding_slot_bytes // 4
 
 

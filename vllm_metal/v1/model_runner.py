@@ -75,6 +75,7 @@ from vllm_metal.distributed import (
     pipeline_send,
 )
 from vllm_metal.hub import HubCache
+from vllm_metal.metal import get_ops
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.multimodal import merge_multimodal_embeddings
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
@@ -3160,6 +3161,8 @@ class MetalModelRunner:
             return self._run_encoder_pooling_batch(scheduler_output)
         if self._diffusion is not None:
             return self._diffusion.execute_model(scheduler_output)
+        # Pin the KV pool from the first request, not at startup or wake.
+        get_ops().request_kv_residency()
 
         # Gate the decode pipeline for this step BEFORE any state mutation:
         # an ineligible step must resolve the pending deferred sample first so

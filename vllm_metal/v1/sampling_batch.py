@@ -383,6 +383,7 @@ class SamplingBatch:
         """
         from vllm_metal.metal import get_ops
 
+        vocab_size = logits_2d.shape[1]
         temperatures: list[float] = []
         top_k: list[int] = []
         top_p: list[float] = []
@@ -395,7 +396,9 @@ class SamplingBatch:
                 min_p.append(0.0)
             else:
                 temperatures.append(sp.temperature)
-                top_k.append(sp.top_k)
+                # A top_k at or above the vocabulary disables top-k; the
+                # kernel takes int32, which a larger request value overflows.
+                top_k.append(sp.top_k if 0 < sp.top_k < vocab_size else 0)
                 top_p.append(sp.top_p)
                 min_p.append(sp.min_p)
         # Keep request-key ownership above the lazy primitive. Seeded rows use
@@ -408,10 +411,7 @@ class SamplingBatch:
             [0 if k is not None else i for i, k in enumerate(row_keys)], dtype=mx.int64
         )
         needs_min_p = any(m > 0.0 for m in min_p)
-        needs_filter = any(
-            0 < k < logits_2d.shape[1] or p != 1.0
-            for k, p in zip(top_k, top_p, strict=True)
-        )
+        needs_filter = any(0 < k or p != 1.0 for k, p in zip(top_k, top_p, strict=True))
         if needs_filter:
             values = cls._filter_candidate_logits(
                 logits_2d, top_k, top_p, min_p, temperatures=temperatures

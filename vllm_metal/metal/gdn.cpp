@@ -65,7 +65,7 @@ class GDNStateScatterPrimitive : public Primitive {
     auto* lib = d.get_library("gdn_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
 
-    auto& enc = metal::get_command_encoder(s);
+    auto& enc = kv_cache_command_encoder(s);
     enc.set_compute_pipeline_state(kernel);
     enc.set_output_array(outputs[0], 0);
     enc.set_input_array(src,         1);
@@ -237,7 +237,7 @@ class GDNLinearAttentionPrimitive : public Primitive {
     auto* kernel = d.get_kernel(
         plan.kernel_name, lib, plan.kernel_name, {});
 
-    auto& enc = metal::get_command_encoder(s);
+    auto& enc = kv_cache_command_encoder(s);
     enc.set_compute_pipeline_state(kernel);
 
     enc.set_input_array(q, 0);

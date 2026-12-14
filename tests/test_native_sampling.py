@@ -574,6 +574,23 @@ class TestMlxRandomTokens:
         assert all(0 <= token < candidate_count for token in sampled)
         assert len(set(sampled)) > 1
 
+    @pytest.mark.parametrize("top_k", [2**31, 2**63 - 1])
+    def test_top_k_beyond_int32_matches_disabled_top_k(self, top_k: int) -> None:
+        """vLLM accepts any positive top_k; one past the vocabulary disables it."""
+        logits = mx.random.normal((BATCH_SIZE, VOCAB_SIZE), key=mx.random.key(5))
+        mx.eval(logits)
+        key = mx.random.key(13)
+
+        huge = SamplingBatch._native_random_tokens(
+            logits, [_random_params(top_k=top_k)] * BATCH_SIZE, key
+        )
+        disabled = SamplingBatch._native_random_tokens(
+            logits, [_random_params(top_k=0)] * BATCH_SIZE, key
+        )
+        mx.eval(huge, disabled)
+
+        assert huge.tolist() == disabled.tolist()
+
     def test_same_key_is_deterministic(self) -> None:
         logits = mx.random.normal((BATCH_SIZE, VOCAB_SIZE), key=mx.random.key(3))
         mx.eval(logits)

@@ -461,7 +461,7 @@ static void dispatch_paged_attention_nax(
     g_last_nax_heads_per_tg.store(cfg.HEADS_PER_TG, std::memory_order_relaxed);
   }
 
-  auto& enc = metal::get_command_encoder(s);
+  auto& enc = kv_cache_command_encoder(s);
   enc.set_compute_pipeline_state(kernel);
 
   bind_paged_attn_buffers(enc, out, query, key_cache, value_cache,
@@ -549,7 +549,7 @@ static void dispatch_paged_attention_tiled(
        {&plan.query_sinks, MTL::DataType::DataTypeBool, NS::UInteger(141)}});
 
   int num_heads = static_cast<int>(query.shape(1));
-  auto& enc = metal::get_command_encoder(s);
+  auto& enc = kv_cache_command_encoder(s);
   enc.set_compute_pipeline_state(kernel);
   enc.set_threadgroup_memory_length(plan.shmem, 0);
 
@@ -1377,7 +1377,7 @@ static PreparedPagedAttention plan_paged_attention(
       },
       [&]() {
         encoding.library = encoding.device->get_library("paged_attention_v2_kern");
-        encoding.encoder = &metal::get_command_encoder(s);
+        encoding.encoder = &kv_cache_command_encoder(s);
       },
       gpu_core_count, detected_gpu_core_count);
 
@@ -2045,7 +2045,7 @@ class TQEncodePrimitive : public Primitive {
     int32_t num_kv_heads_i = static_cast<int32_t>(num_kv_heads);
     int32_t block_size_i   = static_cast<int32_t>(block_size);
 
-    auto& enc = metal::get_command_encoder(s);
+    auto& enc = kv_cache_command_encoder(s);
     enc.set_compute_pipeline_state(kernel);
     enc.set_input_array(key,                0);
     enc.set_input_array(value,              1);
@@ -2211,7 +2211,7 @@ class ReshapeAndCachePrimitive : public Primitive {
     int32_t head_size_i    = static_cast<int32_t>(head_size);
     int32_t block_size_i   = static_cast<int32_t>(block_size);
 
-    auto& enc = metal::get_command_encoder(s);
+    auto& enc = kv_cache_command_encoder(s);
     enc.set_compute_pipeline_state(kernel);
     enc.set_input_array(key,          0);
     enc.set_input_array(value,        1);

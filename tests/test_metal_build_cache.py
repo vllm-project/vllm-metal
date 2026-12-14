@@ -43,6 +43,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
     gdn = tmp_path / "gdn.cpp"
     sampling = tmp_path / "sampling.cpp"
     mla = tmp_path / "mla.cpp"
+    kv_residency = tmp_path / "kv_residency.cpp"
     internal = tmp_path / "ops_internal.h"
     patch = tmp_path / "mlx_patch.cpp"
     kernels = tmp_path / "paged_attention_kernels.h"
@@ -69,6 +70,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
         ("_GDN", gdn),
         ("_SAMPLING", sampling),
         ("_MLA", mla),
+        ("_KV_RESIDENCY", kv_residency),
         ("_INTERNAL", internal),
     ):
         path.write_bytes(b"// source v1")
