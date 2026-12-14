@@ -147,7 +147,7 @@ def serving(
     model: str,
     max_model_len: int,
     max_num_seqs: int,
-    gpu_memory_utilization: float,
+    gpu_memory_utilization: float | None,
     log_path: Path,
     env: dict,
     additional_config: str | None = None,
@@ -177,8 +177,6 @@ def serving(
                 str(max_model_len),
                 "--max-num-seqs",
                 str(max_num_seqs),
-                "--gpu-memory-utilization",
-                str(gpu_memory_utilization),
                 (
                     "--enable-prefix-caching"
                     if prefix_caching
@@ -187,6 +185,11 @@ def serving(
                 "--generation-config",
                 "vllm",
             ]
+            + (
+                ["--gpu-memory-utilization", str(gpu_memory_utilization)]
+                if gpu_memory_utilization is not None
+                else []
+            )
             + (["--trust-remote-code"] if trust_remote_code else [])
             + (["--additional-config", additional_config] if additional_config else [])
             + (
