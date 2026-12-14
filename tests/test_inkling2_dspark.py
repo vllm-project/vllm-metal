@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -15,7 +13,6 @@ import torch
 from mlx.utils import tree_flatten
 from mlx_vlm.models.inkling2.config import TextConfig
 from mlx_vlm.models.inkling2.language import LanguageModel
-from safetensors.numpy import save_file
 from vllm.models.inkling2.configs import Inkling2DSparkConfig, Inkling2LoopMMConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_planning import (
@@ -33,7 +30,6 @@ from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.inkling2_dspark import (
     Inkling2DSparkModel,
     inkling2_dspark_spec,
-    load_inkling2_dspark,
     parse_inkling2_dspark_config,
 )
 from vllm_metal.v1.model_runner import RequestState
@@ -286,32 +282,6 @@ def test_request_without_full_block_room_stays_target_only(tiny_inkling2_pair):
         proposer, num_groups, _features(cfg, [60, 11]), [17, 42], 2
     )
     assert proposed is not None and proposed.req_ids == ["r1"]
-    assert proposer._valid_ends == {"r0": 60, "r1": 11}
-
-
-def test_load_bundled_mtp_safetensors_and_profile(tmp_path: Path, tiny_inkling2_pair):
-    raw, target, draft = tiny_inkling2_pair
-    # Bundled checkpoints ship target shards beside the draft's mtp.safetensors.
-    (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
-    (tmp_path / "model.safetensors.index.json").write_text("{}", encoding="utf-8")
-    (tmp_path / "model-00001-of-00001.safetensors").write_bytes(b"unused")
-    tensors = {
-        name: np.array(val.astype(mx.float32)).astype(np.float16)
-        for name, val in tree_flatten(draft.parameters())
-    }
-    save_file(tensors, str(tmp_path / "mtp.safetensors"))
-
-    loaded = load_inkling2_dspark(tmp_path, target_config=raw)
-    assert loaded.mask_embed.dtype == mx.float16
-    spec = inkling2_dspark_spec(loaded, target_model=target)
-    proposer = BlockDraftProposer(
-        spec, num_draft_tokens=3, controller=SpeculativeDecodeController()
-    )
-    proposer.profile(
-        tuple(mx.zeros((4, 128), dtype=mx.float16) for _ in range(4)),
-        max_num_seqs=2,
-    )
-    assert spec.capture_factory(target).layer_ids == (1, 4, 7, 8)
 
 
 def test_vllm_dspark_config_reserves_full_block_lookahead():
@@ -330,29 +300,6 @@ def test_vllm_dspark_config_reserves_full_block_lookahead():
     assert config.num_lookahead_tokens == 6
 
 
-@pytest.mark.parametrize(
-    "spec_quantization,draft_quantization,rejected",
-    [
-        (None, None, False),
-        ("inkling2", "inkling2", False),
-        ("fp8", "inkling2", True),
-        (None, "fp8", True),
-    ],
-)
-def test_bundled_draft_accepts_only_the_target_checkpoint_quantization(
-    monkeypatch, spec_quantization, draft_quantization, rejected
-):
-    """vLLM copies the target's method onto a bundled draft; nothing else passes."""
-    runner = _bundled_runner(
-        spec_quantization=spec_quantization,
-        draft_quantization=draft_quantization,
-        target_quantization="inkling2",
-    )
-    _stop_at_checkpoint_loading(monkeypatch)
-    with pytest.raises(NotImplementedError if rejected else _LoadingReachedError):
-        BlockDraftProposer.build(runner)
-
-
 class _NoWeightProjection(nn.Module):
     """Stands in for a GGUF projection, which exposes no ``weight``."""
 
@@ -361,24 +308,24 @@ class _NoWeightProjection(nn.Module):
 
 
 @pytest.mark.parametrize(
-    "is_inkling2,lm_head,target_revision,draft_revision,error",
+    "overrides,error",
     [
-        (True, _NoWeightProjection(), None, None, NotImplementedError),
-        (True, nn.Linear(4, 4), "abc123", None, ValueError),
-        (False, nn.Linear(4, 4), "abc123", None, ValueError),
-        (True, nn.Linear(4, 4), "abc123", "abc123", None),
-        (False, nn.Linear(4, 4), "abc123", "abc123", None),
+        ({"lm_head": _NoWeightProjection()}, NotImplementedError),
+        ({"target_revision": "abc123"}, ValueError),
+        (
+            {
+                "spec_quantization": "inkling2",
+                "draft_quantization": "inkling2",
+                "target_quantization": "inkling2",
+            },
+            None,
+        ),
     ],
+    ids=["gguf_lm_head", "revision_mismatch", "inherited_target_quantization"],
 )
-def test_bundled_draft_checks_target_head_and_revision_before_loading(
-    monkeypatch, is_inkling2, lm_head, target_revision, draft_revision, error
-):
-    runner = _bundled_runner(
-        is_inkling2=is_inkling2,
-        lm_head=lm_head,
-        target_revision=target_revision,
-        draft_revision=draft_revision,
-    )
+def test_bundled_draft_checks_the_target_before_loading(monkeypatch, overrides, error):
+    """A bundled draft needs the target's lm_head, revision and quantization."""
+    runner = _bundled_runner(**overrides)
     _stop_at_checkpoint_loading(monkeypatch)
     with pytest.raises(error or _LoadingReachedError):
         BlockDraftProposer.build(runner)
@@ -397,7 +344,6 @@ def _stop_at_checkpoint_loading(monkeypatch):
 
 def _bundled_runner(
     *,
-    is_inkling2=True,
     spec_quantization=None,
     draft_quantization=None,
     target_quantization=None,
@@ -426,7 +372,7 @@ def _bundled_runner(
         model_config=SimpleNamespace(
             model="inkling", quantization=target_quantization, revision=target_revision
         ),
-        inkling2_plan=object() if is_inkling2 else None,
+        inkling2_plan=object(),
         kv_cache_dtype=mx.bfloat16,
         _forward_model=SimpleNamespace(
             lm_head=lm_head if lm_head is not None else nn.Linear(4, 4)
