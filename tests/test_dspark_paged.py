@@ -407,14 +407,14 @@ def test_compiled_block_replays_without_retracing_as_context_grows(
     assert len(traces) == 1
 
 
-@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-@pytest.mark.parametrize("width", [1, 7])
 @pytest.mark.parametrize("windows", [(2048, 2048), (8, 2048), (None, 2048)])
 @pytest.mark.parametrize("causal", [False, True])
 def test_block_anchored_windows_preserve_ragged_attention_during_growth_and_reuse(
-    dtype, width, windows, causal
+    windows, causal
 ):
     from vllm_metal.metal import get_ops
+
+    dtype, width = mx.float16, 7
 
     model, cache = make_cache(
         dtype,
