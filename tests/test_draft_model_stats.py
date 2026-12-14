@@ -46,7 +46,7 @@ def test_counter_is_cumulative_after_cleanup_and_independent_of_log_level(caplog
     proposer = _proposer(StubDraftModel(), max_model_len=32, min_speculative_tokens=3)
     runner = make_stub_runner(_drafter=proposer)
     worker = _worker(runner)
-    caplog.set_level("ERROR", logger="vllm_metal.v1.draft_model_proposer")
+    caplog.set_level("ERROR", logger="vllm_metal.v1.spec_decode.draft_model_proposer")
     for expected_count in (1, 2):
         state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(31)))
         runner._request_states["r"] = state

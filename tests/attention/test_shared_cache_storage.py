@@ -23,8 +23,10 @@ from vllm.v1.kv_cache_interface import (
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
-from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper, _GDNForwardState
+from vllm_metal.attention.impls.gdn_lazy import (
+    GDNLazyKernels,
+    GDNRecurrentPrefillRequest,
+)
 from vllm_metal.metal import get_ops
 
 
@@ -113,28 +115,26 @@ def test_strided_state_writes_share_upstream_backing():
 
 
 @pytest.mark.parametrize("reader", ["storage", "cross_stream"])
-def test_native_gdn_write_reaches_shared_state_readers(reader):
+def test_gdn_state_write_reaches_shared_state_readers(reader):
     storage = make_storage()
     cache = PagedStateCache(storage.state_views(["s0", "s1"]))
-    inner = SimpleNamespace(num_k_heads=1, num_v_heads=1, head_k_dim=32, head_v_dim=4)
-    wrapper = GDNPagedAttentionWrapper(inner, 0, 0, cache)
     mx.eval(*storage.buffers)
     q = mx.broadcast_to(mx.array([1.0] + [0.0] * 31), (1, 2, 1, 32))
-    output = wrapper._run_recurrent_fallback(
-        q,
-        q,
-        mx.full((1, 2, 1, 4), 2, dtype=mx.float32),
-        mx.ones((1, 2, 1)),
-        mx.full((1, 2, 1), 0.5),
-        _GDNForwardState(
-            x=mx.zeros((1, 2, 4)),
-            cu_seqlens=[0, 1, 2],
-            num_requests=2,
-            total_tokens=2,
+    output = GDNLazyKernels().try_recurrent_prefill(
+        GDNRecurrentPrefillRequest(
+            q=q,
+            k=q,
+            v=mx.full((1, 2, 1, 4), 2, dtype=mx.float32),
+            g=mx.ones((1, 2, 1)),
+            beta=mx.full((1, 2, 1), 0.5),
+            state_cache=cache,
+            cache_idx=0,
             slot_ids=[2, 0],
-            num_decode_requests=2,
-        ),
+            output_dtype=mx.float32,
+            cu_seqlens=[0, 1, 2],
+        )
     )
+    assert output is not None
     expected = np.zeros((4, 1, 4, 32), dtype=np.float32)
     expected[[2, 0], ..., 0] = 1
     if reader == "storage":
@@ -322,7 +322,7 @@ def test_decode_conv_declares_residency_and_rebinds_the_layer(metal_residency_de
     inner = SimpleNamespace(
         conv_kernel_size=3, conv1d=SimpleNamespace(weight=mx.ones((4, 3), mx.float16))
     )
-    kernels = GDNLazyKernels(enabled=True)
+    kernels = GDNLazyKernels()
 
     def write_and_release(value):
         assert not ops.kv_residency_requested()

@@ -1,6 +1,8 @@
 name: Homebrew
 
 on:
+  schedule:
+    - cron: '17 4 * * *' # Torch nightly pins in the shipped formula expire.
   pull_request:
     paths:
       - 'Formula/**'

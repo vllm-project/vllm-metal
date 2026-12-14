@@ -823,6 +823,16 @@ class MetalPlatform(Platform):
             state_family = state_family_for_model_type(
                 model_config.hf_text_config.model_type
             )
+            if state_family.max_model_len is not None:
+                max_model_len = state_family.max_model_len(model_config.hf_text_config)
+                if model_config.max_model_len > max_model_len:
+                    raise NotImplementedError(
+                        "vllm-metal does not support max_model_len="
+                        f"{model_config.max_model_len} for the "
+                        f"{state_family.label!r} hybrid family: it serves at most "
+                        f"{max_model_len} tokens per request. Pass --max-model-len "
+                        f"{max_model_len} or less."
+                    )
             if vllm_config.speculative_config is not None:
                 spec_method = vllm_config.speculative_config.method
                 if spec_method != "ngram" or state_family.label != "gdn":
@@ -839,15 +849,6 @@ class MetalPlatform(Platform):
                         "targets only; this configuration pairs method "
                         f"{spec_method!r} with the {state_family.label!r} "
                         "state family."
-                    )
-                if not envs.VLLM_METAL_GDN_LAZY_KERNELS:
-                    # Hybrid GDN verification runs multi-token spans through
-                    # the variable-length lazy scan kernels; the eager path
-                    # only implements single-row decode.
-                    raise NotImplementedError(
-                        "ngram speculative decoding on hybrid GDN targets "
-                        "requires the lazy GDN kernels "
-                        "(VLLM_METAL_GDN_LAZY_KERNELS=0 disables them)."
                     )
             if cache_config.enable_prefix_caching:
                 if not state_family.supports_prefix_caching:

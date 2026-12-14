@@ -35,14 +35,13 @@ from tests.stub_runner import (
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import clear_context, get_context
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
-from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.distributed.pipeline import PipelineGroup
-from vllm_metal.v1.draft_model_proposer import DraftModelProposer
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
-from vllm_metal.v1.proposer import Gemma4MTPProposer
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.spec_decode import PagedDecodeSegment
+from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 
@@ -153,7 +152,7 @@ def test_draft_model_loads_before_cache_binding(
     proposer = Mock(spec=DraftModelProposer)
     build = Mock(return_value=proposer)
     monkeypatch.setattr(
-        "vllm_metal.v1.draft_model_proposer.DraftModelProposer.build", build
+        "vllm_metal.v1.spec_decode.draft_model_proposer.DraftModelProposer.build", build
     )
     spec = SimpleNamespace(
         method="draft_model",
@@ -3526,42 +3525,6 @@ class TestPipelineGateSpecDecodeDerivation:
         # Assert
         assert decision.eligible is True
         assert decision.reason == "eligible"
-
-    @pytest.mark.parametrize(
-        ("hybrid_plan", "expected_eligible", "expected_reason"),
-        [
-            (
-                make_gdn_hybrid_plan(
-                    2,
-                    [1],
-                    conv_kernel_dim=4,
-                    conv_dim=64,
-                    num_v_heads=1,
-                    value_head_dim=64,
-                    key_head_dim=64,
-                ),
-                False,
-                "hybrid model without lazy GDN kernels",
-            ),
-            (make_nemotron_hybrid_plan("M*"), True, "eligible"),
-        ],
-    )
-    def test_gdn_lazy_kernel_flag_only_blocks_gdn(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        hybrid_plan: HybridRuntimePlan,
-        expected_eligible: bool,
-        expected_reason: str,
-    ) -> None:
-        monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "0")
-        runner = self._runner(drafter=None)
-        runner.model_config.is_hybrid = True
-        runner.hybrid_runtime_plan = hybrid_plan
-
-        decision = runner._evaluate_pipeline_gate(self._scheduler_output({}))
-
-        assert decision.eligible is expected_eligible
-        assert decision.reason == expected_reason
 
     @pytest.mark.parametrize("backend", ["mp", "ray", "external_launcher", None])
     def test_non_uniproc_executor_backend_disables_pipeline(self, backend) -> None:

@@ -401,7 +401,8 @@ NB_MODULE(_paged_ops, m) {
            int max_decode_context_len, bool gqa_disabled,
            const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
            int nax_split_hint, int nax_prefill_split_hint,
-           const array* relative_bias) {
+           const array* relative_bias,
+           bool block_anchored_window) {
           return paged_attention_primitive_fn(
               query, key_cache, value_cache,
               num_kv_heads, scale, softcap,
@@ -413,7 +414,7 @@ NB_MODULE(_paged_ops, m) {
               num_decode_tokens, max_decode_context_len, gqa_disabled,
               /*force_gqa=*/false, gqa_length_plan, nax_split_hint,
               nax_prefill_split_hint, /*forced_gqa_partition_size=*/0,
-              relative_bias);
+              relative_bias, block_anchored_window);
         },
         nb::arg("query"),
         nb::arg("key_cache"), nb::arg("value_cache"),
@@ -440,6 +441,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("nax_split_hint") = -1,
         nb::arg("nax_prefill_split_hint") = -1,
         nb::arg("relative_bias").none() = nb::none(),
+        nb::arg("block_anchored_window") = false,
         // Window validation may evaluate metadata with a Python-backed reader.
         nb::call_guard<nb::gil_scoped_release>(),
         "Return a lazy paged attention array (read-only). Cache writes are handled "
@@ -522,16 +524,6 @@ NB_MODULE(_paged_ops, m) {
       "Reason the most recent recorded paged_attention_primitive eval fell back "
       "to paged_attention instead of gqa_decode, or empty when prefill/gqa_decode "
       "handled the whole batch (or diagnostics are disabled).");
-
-  m.def("gdn_linear_attention", &gdn_linear_attention_primitive_fn,
-        nb::arg("q"), nb::arg("k"), nb::arg("v"),
-        nb::arg("g"), nb::arg("beta"),
-        nb::arg("state_pool"), nb::arg("cu_seqlens"),
-        nb::arg("slot_mapping"),
-        nb::arg("Hk"), nb::arg("Hv"), nb::arg("Dk"), nb::arg("Dv"),
-        "Lazy GDN recurrence returning (y, updated_state_pool). Only the "
-        "state output aliases its input. Callers must use both returned "
-        "handles so output reads and state reuse depend on the native writes.");
 
   m.def("mla_paged_attention_primitive", &mla_paged_attention_primitive_fn,
         nb::arg("q_nope"), nb::arg("q_pe"),

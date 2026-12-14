@@ -4,6 +4,7 @@ const HUMAN_ITEMS = [
   'I (a human) understand the code changes and can explain their behavior and design choices.',
 ];
 const MARKER = '<!-- vllm-metal-pr-readiness -->';
+const HOMEBREW_BOT = 'vllm-metal[bot]';
 
 function confirmed(body) {
   const checked = new Set();
@@ -51,7 +52,7 @@ module.exports = async function enforce({ github, context }) {
     && !other.draft
   );
   const reasons = [];
-  if (!confirmed(pr.body)) {
+  if (pr.user.login !== HOMEBREW_BOT && !confirmed(pr.body)) {
     reasons.push('Manually check both human checklist items in the PR description.');
   }
   if (others.length >= 2) {
