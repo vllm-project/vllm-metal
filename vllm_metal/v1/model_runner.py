@@ -1996,13 +1996,11 @@ class MetalModelRunner:
 
         # ---- wait for MLX forward to complete ----
         # Only force logits here when something before sampling consumes them
-        # eagerly: the Gemma4 MTP drafter (target_hidden_states) or the
-        # structured-output bitmask. Otherwise the sampler's own eval pulls the
-        # forward through, so a separate wait here is a redundant per-step sync.
+        # eagerly: the Gemma4 MTP drafter (target_hidden_states). Otherwise the
+        # sampler's own eval pulls the forward through, so a separate wait here
+        # is a redundant per-step sync.
         if target_hidden_states is not None:
             mx.eval(logits, target_hidden_states)
-        elif grammar_output is not None:
-            mx.eval(logits)
 
         # ---- apply structured output bitmask if present ----
         if grammar_output is not None:
