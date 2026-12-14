@@ -113,6 +113,7 @@ def test_candidate_limit_resolves_explicit_option_before_checkpoint(
     spec = SimpleNamespace(
         method="dspark",
         draft_model_config=SimpleNamespace(
+            model="draft",
             hf_config=SimpleNamespace(vocab_size=64, dspark_draft_topk=checkpoint),
             quantization=None,
             max_model_len=32,
@@ -131,7 +132,9 @@ def test_candidate_limit_resolves_explicit_option_before_checkpoint(
             cache_config=SimpleNamespace(enable_prefix_caching=False),
             additional_config={},
         ),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(to_dict=dict)),
+        model_config=SimpleNamespace(
+            model="target", hf_config=SimpleNamespace(to_dict=dict)
+        ),
         kv_cache_dtype=mx.float16,
         _spec_decode_controller=SpeculativeDecodeController(),
     )
@@ -185,7 +188,7 @@ def test_draft_precision_options_checked_before_loading(
     spec = SimpleNamespace(
         method="dspark",
         draft_model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(), quantization=model_quantization
+            model="draft", hf_config=SimpleNamespace(), quantization=model_quantization
         ),
         enable_adaptive_verification=False,
         draft_sample_method="greedy",
@@ -196,6 +199,7 @@ def test_draft_precision_options_checked_before_loading(
     )
     runner = SimpleNamespace(
         vllm_config=SimpleNamespace(speculative_config=spec),
+        model_config=SimpleNamespace(model="target"),
         kv_cache_dtype=target_dtype,
     )
 
