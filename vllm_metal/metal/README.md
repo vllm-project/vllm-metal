@@ -36,15 +36,15 @@ Source builds require the `build` extra and the Xcode Metal toolchain.
 | **Sampling** | `_build_sampling_source` | `sampling.metal` · `sampling_filter.metal` |
 | **NAX prefill** | `_build_nax_source` | `utils.metal` · `pagedattention_nax.metal` (optional; macOS 26.2 SDK or newer to build) |
 
-### 2. `mx.fast.metal_kernel` snippets: `attention/impls/gdn_lazy.py`
+### 2. `mx.fast.metal_kernel` snippets
 
-The lazy GDN decode/prefill paths and GGUF helpers compile the following shaders
+The lazy GDN and ShortConv paths and GGUF helpers compile the following shaders
 directly through MLX, via `_read_v2_metal_source`:
 
 | Shader | Compiled kernel name |
 |--------|----------------------|
 | `gdn_conv1d_silu_decode.metal` | `gdn_conv1d_silu_decode_v2` |
-| `gdn_conv1d_silu_prefill.metal` | `gdn_conv1d_silu_prefill_v2` |
+| `packed_conv1d.metal` (header `utils.metal`) | `packed_conv1d` |
 | `gdn_recurrent_decode.metal` | `gdn_recurrent_decode_v2` |
 | `gdn_recurrent_prefill.metal` | `gdn_recurrent_prefill_v2` |
 | `gguf_raw_block.metal` | `gguf_raw_simd_{dequant,qmv,gather_qmv}` |
@@ -71,7 +71,7 @@ pure decode retains its existing kernel. There is no separate packed user switch
 | `gdn_linear_attention.metal` | GDN (gated delta-net) recurrence kernel for the PyTorch MPS backend. |
 | `gdn_state_scatter.metal` | Scatter or zero cache/state rows, including updates to shared upstream storage. |
 | `gdn_conv1d_silu_decode.metal` | Lazy GDN decode: causal conv1d + SiLU. |
-| `gdn_conv1d_silu_prefill.metal` | Lazy GDN prefill: causal conv1d + SiLU. |
+| `packed_conv1d.metal` | Packed causal conv1d with compact history updates for GDN (SiLU) and LFM (B and C gates). |
 | `gdn_recurrent_decode.metal` | Lazy GDN decode: recurrent state update. |
 | `gdn_recurrent_prefill.metal` | Lazy GDN prefill: recurrent state updates over packed sequences. |
 | `gguf_raw_block.metal` | SIMD-cooperative GGUF Q2_K/Q3_K/Q6_K dequant, QMV, and MoE gather-QMV kernels. |

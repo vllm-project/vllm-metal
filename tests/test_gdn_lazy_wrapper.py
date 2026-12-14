@@ -31,7 +31,7 @@ def _reset_lazy_gdn_kernels() -> Iterator[None]:
 
 class _LastTokenConv1D:
     def __init__(self, conv_dim: int) -> None:
-        self.weight = mx.ones((conv_dim, 1), dtype=mx.float32)
+        self.weight = mx.broadcast_to(mx.array([0.0, 1.0]), (conv_dim, 2))
 
     def __call__(self, x: mx.array) -> mx.array:
         return x[:, -1:, :]
