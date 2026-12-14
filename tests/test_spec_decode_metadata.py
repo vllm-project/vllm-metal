@@ -11,11 +11,11 @@ import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
 )
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 
 
 def _state(token_ids: list[int], block_ids: list[int]) -> SimpleNamespace:

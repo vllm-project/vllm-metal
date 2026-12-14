@@ -19,6 +19,7 @@ from vllm_metal import envs
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.patching import find_num_loops
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
+from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
 from vllm_metal.compat import (
     apply_compat_patches,
     ensure_lfm2_vl_torch_outputs,
@@ -35,7 +36,6 @@ from vllm_metal.safetensors_offload import find_expert_stacks
 from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
 from vllm_metal.v1.cache_policy import uses_metal_offloading
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPAssistantLoader
 from vllm_metal.v1.mlx_lm_paths import (
     mlx_lm_compatible_model_path as _mlx_lm_compatible_model_path,
 )
@@ -53,6 +53,7 @@ from vllm_metal.v1.pooling.backends.encoder.factory import (
     supports_encoder_pooling_backend,
 )
 from vllm_metal.v1.pooling.contract import LoadedEncoderBackend
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantLoader
 
 # Engine-core subprocesses don't always re-invoke `vllm_metal._register()`,
 # so the compat patches applied there may be missing here. Reapply on import
@@ -610,8 +611,12 @@ class ModelLifecycle:
                     "VLLM_METAL_DISABLE_GQA_DECODE to serve it."
                 )
             config = runner.vllm_config
+            spec = config.speculative_config
             if (
-                config.speculative_config is not None
+                (
+                    spec is not None
+                    and getattr(spec, "method", None) not in ("dflash", "dspark")
+                )
                 or config.lora_config is not None
                 or config.parallel_config.pipeline_parallel_size != 1
                 or config.kv_transfer_config is not None
@@ -619,7 +624,8 @@ class ModelLifecycle:
             ):
                 raise NotImplementedError(
                     "Inkling Mini currently requires single-GPU text generation "
-                    "without speculation, LoRA, KV transfer, or TurboQuant."
+                    "without LoRA, KV transfer, TurboQuant, or unsupported "
+                    "speculative methods (only dflash and dspark are supported)."
                 )
             runner.inkling2_plan = Inkling2Plan.from_config(runner.model.config)
             runner.model_args["vocab_size"] = runner.model.config.unpadded_vocab_size
@@ -758,8 +764,9 @@ class ModelLifecycle:
                 self._runner.num_layers,
                 model_cls.get_mamba_state_dtype_from_config(self._runner.vllm_config),
             )
-            if plan.family.label == "gdn":
-                conv, ssm = plan.state_dtypes
+            gdn_state = plan.state_kind(GDN_STATE_KIND)
+            if gdn_state is not None:
+                conv, ssm = gdn_state.state_dtypes
                 if ssm != torch.float32 and not (model_config.dtype == conv == ssm):
                     raise ValueError(
                         "GDN requires matching model/cache dtypes or "

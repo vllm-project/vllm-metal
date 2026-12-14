@@ -691,6 +691,8 @@ class TestMetalPlatform:
                     ),
                     is_hybrid=False,
                     quantization=quantization,
+                    # AWQ checkpoints carry a quantization config; GGUF has none.
+                    is_quantized=quantization == "auto_awq",
                 ),
                 scheduler_config=SimpleNamespace(
                     async_scheduling=False,
@@ -904,6 +906,16 @@ class TestMetalPlatform:
             model_config=SimpleNamespace(masked_token_ids=[0])
         )
         with pytest.raises(NotImplementedError, match="masked_token_ids"):
+            MetalPlatform.check_and_update_config(config)
+
+    @pytest.mark.parametrize("quantization", ["fp8", "fp8_per_tensor", "mxfp4"])
+    def test_mlx_rejects_online_quantization(self, monkeypatch, quantization):
+        """Online quantization of an unquantized checkpoint is never applied."""
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        config = self._platform_config(
+            model_config=SimpleNamespace(quantization=quantization, is_quantized=False)
+        )
+        with pytest.raises(NotImplementedError, match="online quantization"):
             MetalPlatform.check_and_update_config(config)
 
     @pytest.mark.parametrize("depth", [3, 4])

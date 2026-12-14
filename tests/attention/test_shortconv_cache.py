@@ -50,7 +50,7 @@ def _populate(manager, req_ids, tables, positions) -> PagedAttentionContext:
 def test_partial_prefix_cow_preserves_producer_and_consumer_checkpoint() -> None:
     cache = _cache(num_layers=1)
     _write(cache, 0, 2, 5)  # state after six tokens, inside scheduler block 1
-    manager = AlignStateManager(cache, block_size=4)
+    manager = AlignStateManager((cache,), block_size=4)
 
     # A producer keeps its append-only running table; scheduler moves the
     # partial cache entry to block 5 before another token overwrites block 2.
@@ -76,7 +76,7 @@ def test_partial_prefix_cow_preserves_producer_and_consumer_checkpoint() -> None
 
 def test_none_mode_recycled_request_slot_is_reset_in_every_layer() -> None:
     cache = _cache()
-    manager = AlignStateManager(cache, 4096)
+    manager = AlignStateManager((cache,), 4096)
     _populate(manager, ["a", "b"], [[[0]], [[1]]], [(0, 1), (0, 1)])
     for layer in range(cache.num_layers):
         _write(cache, layer, 0, 5 + layer)

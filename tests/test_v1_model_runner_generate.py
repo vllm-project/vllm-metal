@@ -25,7 +25,9 @@ import vllm_metal.envs as metal_envs
 import vllm_metal.v1.model_runner as mr
 from tests.stub_runner import (
     admit_prefill_request,
+    initialize_hybrid_runtime,
     make_gdn_hybrid_plan,
+    make_gdn_shortconv_hybrid_plan,
     make_nemotron_hybrid_plan,
     make_state_cache,
     make_stub_runner,
@@ -36,11 +38,11 @@ from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.distributed.pipeline import PipelineGroup
-from vllm_metal.v1.draft_model_proposer import DraftModelProposer
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
-from vllm_metal.v1.proposer import Gemma4MTPProposer
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.spec_decode import PagedDecodeSegment
+from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 
@@ -151,7 +153,7 @@ def test_draft_model_loads_before_cache_binding(
     proposer = Mock(spec=DraftModelProposer)
     build = Mock(return_value=proposer)
     monkeypatch.setattr(
-        "vllm_metal.v1.draft_model_proposer.DraftModelProposer.build", build
+        "vllm_metal.v1.spec_decode.draft_model_proposer.DraftModelProposer.build", build
     )
     spec = SimpleNamespace(
         method="draft_model",
@@ -5217,3 +5219,49 @@ class TestRequestAdmission:
 
         assert state.token_ids == [1, 2, 3, 4, 5, 6, 7]
         assert forward.call_args.args[2] == [("r", state)]
+
+
+class _ForwardReachedError(Exception):
+    pass
+
+
+def test_paged_step_maps_each_state_kind_to_its_own_block(monkeypatch) -> None:
+    plan = make_gdn_shortconv_hybrid_plan()
+    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
+    initialize_hybrid_runtime(runtime, 8)
+    gdn, conv = runtime.state_caches
+    runner = make_stub_runner(tokenizer=object(), is_hybrid=True)
+    runner.num_layers = len(plan.layers.layer_roles)
+    runner.install_paged_attention_runtime(
+        runtime, block_size=runtime.kv_group_block_sizes()[0]
+    )
+    gdn_block, conv_block = 3, 5
+    runner._state_block_ids_by_req["p0"] = [[gdn_block], [conv_block]]
+    prefill = mr.PrefillRequest(
+        req_id="p0",
+        token_ids=[9],
+        sampling_params=SamplingParams(),
+        block_ids=[[1]],
+        generator=None,
+        prompt_len=1,
+        start_pos=0,
+        full_prompt_token_ids=[9],
+    )
+    captured = {}
+
+    def fake_target_forward(input_ids, **_kwargs):
+        ctx = get_context()
+        captured["slots"] = [cache.step_slot_ids(ctx, 0, 1) for cache in (gdn, conv)]
+        raise _ForwardReachedError
+
+    monkeypatch.setattr(runner, "_target_forward", fake_target_forward)
+
+    with pytest.raises(_ForwardReachedError):
+        runner._start_paged_forward(
+            mr._ExecutionBatch(),
+            prefill_reqs=[prefill],
+            decode_reqs=[],
+            scheduler_output=SchedulerOutput.make_empty(),
+        )
+
+    assert captured["slots"] == [[gdn_block], [conv_block]]

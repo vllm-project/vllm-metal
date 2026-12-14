@@ -49,12 +49,12 @@ from vllm_metal.v1.cache_policy import (  # noqa: E402
     kv_pool_bytes_after_probe,
     kv_swap_tolerance_bytes,
 )
-from vllm_metal.v1.draft_model_proposer import (  # noqa: E402
-    DraftDims,
-    DraftModelProposer,
-)
 from vllm_metal.v1.kv_offload.connector import (  # noqa: E402
     MetalOffloadingConnector,
+)
+from vllm_metal.v1.spec_decode.draft_model_proposer import (  # noqa: E402
+    DraftDims,
+    DraftModelProposer,
 )
 from vllm_metal.v1.worker import MetalWorker  # noqa: E402
 

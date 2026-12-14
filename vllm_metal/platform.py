@@ -606,6 +606,20 @@ class MetalPlatform(Platform):
             raise NotImplementedError(
                 f"Metal does not support {', '.join(unsupported)}."
             )
+        # Without a checkpoint quantization config, --quantization asks for
+        # online quantization, which the MLX loaders never apply.
+        quantization = getattr(model_config, "quantization", None)
+        if (
+            backend == "mlx"
+            and quantization not in (None, "gguf")
+            and not model_config.is_quantized
+        ):
+            raise NotImplementedError(
+                f"Metal MLX does not support online quantization "
+                f"(--quantization {quantization}). Remove --quantization, or "
+                "serve a pre-quantized MLX (for example `mlx_lm.convert -q`), "
+                "AWQ or GGUF checkpoint."
+            )
         if (
             backend == "mlx"
             and vllm_config.scheduler_config.async_scheduling

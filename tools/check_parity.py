@@ -63,7 +63,11 @@ def mlx_generate(
         from mlx_vlm.utils import load_model
         from transformers import AutoTokenizer
 
-        model = load_model(Path(model_path))
+        model = load_model(Path(model_path), lazy=True)
+        lm = getattr(model, "language_model", model)
+        for layer in getattr(getattr(lm, "model", lm), "layers", ()):
+            mx.eval(layer.parameters())
+        mx.eval(model.parameters())
         tokenizer = AutoTokenizer.from_pretrained(
             model_path, trust_remote_code=trust_remote_code
         )
@@ -284,9 +288,9 @@ def check_parity(
     reference = json.loads(reference_path.read_text())
     max_model_len = max(len(row["input_ids"]) for row in reference) + max_tokens
     # vllm-metal reads a GGUF model's config from --tokenizer.
-    tokenizer_args = (
-        ["--tokenizer", reference_model] if reference_model != model else None
-    )
+    server_args = ["--tokenizer", reference_model] if reference_model != model else []
+    if top_k is not None:
+        server_args.extend(["--max-logprobs", str(top_k)])
     passed = True
     print("Starting vLLM server...", flush=True)
     with serving(
@@ -299,7 +303,7 @@ def check_parity(
         additional_config,
         trust_remote_code,
         speculative_config=speculative_config,
-        extra_args=tokenizer_args,
+        extra_args=server_args,
     ) as base_url:
         for size in batch_sizes:
             print(f"Prompts/request: {size}", flush=True)
@@ -513,8 +517,8 @@ def main() -> None:
     ):
         parser.error("--speculative-config must be a JSON object")
     if args.method is not None:
-        if args.reference_backend != "mlx-lm":
-            parser.error("--method requires the mlx-lm reference backend")
+        if args.audit_continuations and args.reference_backend != "mlx-lm":
+            parser.error("--audit-continuations requires the mlx-lm reference backend")
         if args.speculative_config is not None:
             parser.error("--method cannot be combined with --speculative-config")
         if os.environ.get("VLLM_METAL_BACKEND", "mlx") != "mlx":

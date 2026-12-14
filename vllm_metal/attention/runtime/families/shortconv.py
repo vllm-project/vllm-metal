@@ -17,18 +17,20 @@ from vllm_metal.attention.runtime.hybrid_plan import (
     HybridLayerPlan,
     HybridRuntimePlan,
     StateFamilySpec,
+    StateKindPlan,
+    StateKindSpec,
 )
 
 SHORTCONV_MODEL_TYPES = frozenset({"lfm2", "lfm2_moe", "lfm3"})
 
-SHORTCONV_FAMILY = StateFamilySpec(
-    label="shortconv",
+SHORTCONV_STATE_KIND = StateKindSpec(
     wrapper_cls=ShortConvPagedWrapper,
     is_state_module=is_shortconv,
     mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
-    supports_prefix_caching=True,
     layer_name="conv",
 )
+
+SHORTCONV_FAMILY = StateFamilySpec(label="shortconv", supports_prefix_caching=True)
 
 
 def build_shortconv_hybrid_plan(
@@ -73,14 +75,21 @@ def build_shortconv_hybrid_plan(
         raise ValueError("ShortConv conv_L_cache must be an integer >= 2")
     if type(width) is not int or width <= 0:
         raise ValueError("ShortConv hidden_size must be a positive integer")
+    layer_plan = HybridLayerPlan(
+        layer_roles=tuple(
+            ATTENTION_LAYER if role in attention_types else STATE_LAYER
+            for role in layer_types
+        )
+    )
     return HybridRuntimePlan(
-        layers=HybridLayerPlan(
-            layer_roles=tuple(
-                ATTENTION_LAYER if role in attention_types else STATE_LAYER
-                for role in layer_types
-            )
-        ),
+        layers=layer_plan,
         family=SHORTCONV_FAMILY,
-        geometry=ConvStateGeometry(conv_kernel_dim=kernel, conv_dim=width),
-        state_dtypes=state_dtypes,
+        state_kinds=(
+            StateKindPlan(
+                spec=SHORTCONV_STATE_KIND,
+                layer_indices=layer_plan.state_indices,
+                geometry=ConvStateGeometry(conv_kernel_dim=kernel, conv_dim=width),
+                state_dtypes=state_dtypes,
+            ),
+        ),
     )

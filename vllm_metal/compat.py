@@ -53,11 +53,16 @@ def register_model_compat() -> None:
     from vllm_metal.patches.nanbeige_config import NanbeigeConfig
     from vllm_metal.patches.prism_hadamard_config import PrismHadamardQwen35Config
 
-    # vLLM supplies the Inkling config, but its model implementation imports
-    # NVIDIA-only operators. Keep text-serving metadata for the MLX runner.
+    # vLLM supplies the Inkling configs, but its model implementations import
+    # NVIDIA-only operators. Keep text-serving and draft metadata for the MLX
+    # runner.
     ModelRegistry.register_model(
         "Inkling2LoopForConditionalGeneration",
         "vllm_metal.patches.inkling2_registry:Inkling2LoopForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
+        "Inkling2DSparkModel",
+        "vllm_metal.patches.inkling2_registry:Inkling2DSparkModel",
     )
 
     # SCAFFOLDING: remove once the pinned Transformers registers nanbeige.
