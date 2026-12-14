@@ -139,62 +139,45 @@ def apply_logit_bias(
     check_all_masked_rows: bool = False,
 ) -> None:
     """Apply allowed_token_ids, logit_bias, and min_tokens in place on MPS."""
-    if logits.shape[0] == 0:
-        return
-    req_indices = expanded_idx_mapping.long()
-    n_allowed = num_allowed_token_ids[req_indices]
-    n_bias = num_logit_bias[req_indices]
-    n_stop = torch.where(
-        (pos + 1) < min_lens[req_indices],
-        num_stop_token_ids[req_indices],
-        0,
+    neg = -float("inf")
+    req = expanded_idx_mapping.long()
+
+    def pad_ids(buf: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        # Pad inactive lanes with each row's first valid ID (or 0 when empty)
+        # so duplicate scatter targets write the same value with no host sync.
+        ids = buf[req].long()
+        mask = torch.arange(ids.shape[1], device=logits.device) < counts[:, None]
+        first = torch.where(counts[:, None] > 0, ids[:, :1], 0)
+        return torch.where(mask, ids, first)
+
+    n_allowed = num_allowed_token_ids[req]
+    ids = pad_ids(allowed_token_ids, n_allowed)
+    saved = logits.gather(1, ids)
+    logits.masked_fill_((n_allowed > 0)[:, None], neg)
+    logits.scatter_(1, ids, saved)
+
+    bias_ids = logit_bias_token_ids[req].long()
+    mask = (
+        torch.arange(bias_ids.shape[1], device=logits.device)
+        < num_logit_bias[req, None]
     )
-    max_allowed, max_bias, max_stop = torch.stack(
-        (n_allowed.amax(), n_bias.amax(), n_stop.amax())
-    ).tolist()
+    bias = torch.where(mask, logit_bias[req].to(logits.dtype), 0.0)
+    logits.scatter_add_(1, torch.where(mask, bias_ids, 0), bias)
 
-    if max_allowed > 0:
-        active = torch.nonzero(n_allowed > 0, as_tuple=False).flatten()
-        counts = n_allowed[active]
-        ids = allowed_token_ids[req_indices[active], :max_allowed].long()
-        mask = (
-            torch.arange(max_allowed, device=logits.device)[None, :] < counts[:, None]
+    n_stop = torch.where((pos + 1) < min_lens[req], num_stop_token_ids[req], 0)
+    ids = pad_ids(stop_token_ids, n_stop)
+    active = (n_stop > 0)[:, None]
+    saved = logits.gather(1, ids)
+    masked = torch.where(active, neg, saved)
+    logits.scatter_(1, ids, masked)
+    if check_all_masked_rows:
+        restore = (
+            (restore_when_all_masked[req] != 0)[:, None]
+            & active
+            & (logits.amax(dim=-1, keepdim=True) == neg)
         )
-        # Pad with each row's first valid ID so scatter_ writes the same saved logit.
-        safe_ids = torch.where(mask, ids, ids[:, :1])
-        saved = logits[active].gather(1, safe_ids)
-        rows = torch.full_like(logits[active], -float("inf"))
-        rows.scatter_(1, safe_ids, saved)
-        logits[active] = rows
-
-    if max_bias > 0:
-        active = torch.nonzero(n_bias > 0, as_tuple=False).flatten()
-        counts = n_bias[active]
-        ids = logit_bias_token_ids[req_indices[active], :max_bias].long()
-        bias = logit_bias[req_indices[active], :max_bias].to(logits.dtype)
-        mask = torch.arange(max_bias, device=logits.device)[None, :] < counts[:, None]
-        safe_ids = torch.where(mask, ids, 0)
-        safe_bias = torch.where(mask, bias, 0.0)
-        logits[active] = logits[active].scatter_add(1, safe_ids, safe_bias)
-
-    if max_stop > 0:
-        active = torch.nonzero(n_stop > 0, as_tuple=False).flatten()
-        counts = n_stop[active]
-        ids = stop_token_ids[req_indices[active], :max_stop].long()
-        mask = torch.arange(max_stop, device=logits.device)[None, :] < counts[:, None]
-        safe_ids = torch.where(mask, ids, ids[:, :1])
-        rows = logits[active]
-        if check_all_masked_rows:
-            saved_stop = rows.gather(1, safe_ids)
-        rows.scatter_(1, safe_ids, -float("inf"))
-        if check_all_masked_rows:
-            should_restore = (restore_when_all_masked[req_indices[active]] != 0) & (
-                rows.amax(dim=-1) == -float("inf")
-            )
-            restore_vals = torch.where(saved_stop.isfinite(), saved_stop, -float("inf"))
-            restored = rows.scatter(1, safe_ids, restore_vals)
-            rows = torch.where(should_restore[:, None], restored, rows)
-        logits[active] = rows
+        restored = torch.where(saved.isfinite(), saved, neg)
+        logits.scatter_(1, ids, torch.where(restore, restored, masked))
 
 
 def gumbel_sample(
