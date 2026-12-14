@@ -31,8 +31,9 @@ inline int first_q_block(int seq_start, int seq_idx) {
 
 // Like vLLM's Triton find_seq_idx: search packed token starts by default,
 // or query-block starts for find_seq_idx<BQ>. Equal starts skip empty sequences.
-template <int BQ = 0>
-inline int find_seq_idx(const device int* cu_seqlens, int target, int num_seqs) {
+// Deduce the address space for MLX constant buffers and native device buffers.
+template <int BQ = 0, typename SeqStarts>
+inline int find_seq_idx(SeqStarts cu_seqlens, int target, int num_seqs) {
   int lo = 0, hi = num_seqs - 1;
   while (lo < hi) {
     const int mid = (lo + hi + 1) / 2;
