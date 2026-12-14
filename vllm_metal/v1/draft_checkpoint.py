@@ -24,7 +24,7 @@
 Extracted from the MIT-licensed loader in dflash.py.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -192,6 +192,7 @@ def load_draft_weights(
     weight_file: str | None = None,
     strip_prefix: str = "",
     skip: frozenset[str] = frozenset(),
+    key_map: Callable[[str], str] | None = None,
 ) -> None:
     """Load one unsharded checkpoint, preserving its uniform floating precision.
 
@@ -200,6 +201,7 @@ def load_draft_weights(
     DSpark's shared backbone is nested under ``backbone.`` only in the model.
     ``skip`` names checkpoint tensors the model deliberately does not own.
     ``weight_file`` selects one named file instead of requiring a single file.
+    ``key_map`` normalizes checkpoint tensor names into model parameter keys.
     """
     if weight_file is not None:
         candidate = path / weight_file
@@ -219,29 +221,50 @@ def load_draft_weights(
     expected = {
         name.removeprefix(strip_prefix): tuple(t.shape) for name, t in parameters
     }
+    remap = (lambda key: key) if key_map is None else key_map
+    raw_to_mapped: dict[str, str] = {}
+    seen_mapped: set[str] = set()
     # Check headers before evaluating any checkpoint or randomly initialized weight.
     with safe_open(files[0], framework="numpy") as stream:
-        if set(stream.keys()) - skip != expected.keys():
+        for raw_name in stream.keys():
+            if raw_name in skip:
+                continue
+            mapped_name = remap(raw_name)
+            if mapped_name in seen_mapped:
+                raise ValueError(
+                    f"{model_name} checkpoint tensor names collide after renaming"
+                )
+            seen_mapped.add(mapped_name)
+            raw_to_mapped[raw_name] = mapped_name
+        if seen_mapped != expected.keys():
             raise ValueError(
                 f"{model_name} checkpoint tensor names do not match the model"
             )
         dtypes = set()
-        for name, shape in expected.items():
-            tensor = stream.get_slice(name)
+        for raw_name, mapped_name in raw_to_mapped.items():
+            tensor = stream.get_slice(raw_name)
             dtypes.add(tensor.get_dtype())
-            if tuple(tensor.get_shape()) != shape or tensor.get_dtype() not in {
+            if tuple(tensor.get_shape()) != expected[
+                mapped_name
+            ] or tensor.get_dtype() not in {
                 "F16",
                 "BF16",
                 "F32",
             }:
-                raise ValueError(f"Invalid {model_name} tensor shape or dtype: {name}")
+                raise ValueError(
+                    f"Invalid {model_name} tensor shape or dtype: {raw_name}"
+                )
         if len(dtypes) != 1:
             raise ValueError(
                 f"{model_name} qualification requires uniform checkpoint precision"
             )
     weights = cast(dict[str, mx.array], mx.load(files[0]))
     model.load_weights(
-        [(names[name], value) for name, value in weights.items() if name not in skip],
+        [
+            (names[raw_to_mapped[raw_name]], value)
+            for raw_name, value in weights.items()
+            if raw_name in raw_to_mapped
+        ],
         strict=True,
     )
     model.eval()

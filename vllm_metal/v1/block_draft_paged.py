@@ -55,6 +55,7 @@ class BlockDraftGeometry:
     context_windows: tuple[int | None, ...]
     causal_blocks: bool
     activation_dtype: mx.Dtype
+    block_anchored_window: bool = True
 
 
 class FeatureMixer(Protocol):
@@ -363,8 +364,8 @@ class BlockDraftPagedCache:
                     values[i],
                     slots[group_slot],
                 )
-                # Speculators anchors its prefix window at the block start.
-                # Its sliding layers may also use causal attention inside a block.
+                # DFlash v1 and DSpark anchor prefix windows at the block start;
+                # DFlash2 applies per-query sliding windows.
                 window = cfg.context_windows[i]
                 bidi_block = width > 1 and not (
                     window is not None and cfg.causal_blocks
@@ -384,7 +385,9 @@ class BlockDraftPagedCache:
                     -1 if window is None else window,
                     # A one-position block has no future block rows.
                     mm_prefix_ranges=ranges if bidi_block else None,
-                    block_anchored_window=window is not None,
+                    block_anchored_window=(
+                        window is not None and cfg.block_anchored_window
+                    ),
                 )
                 state = spec.layers.end_block_layer(
                     i, saved, out.reshape(batch, width, -1)
