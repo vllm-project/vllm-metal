@@ -482,6 +482,30 @@ def test_pooling_rejected_at_config_time() -> None:
         MetalPlatform.check_and_update_config(vllm_config)
 
 
+def test_mps_backend_rejected_at_config_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refused in the frontend, not when the MPS worker starts."""
+    monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mps")
+    with pytest.raises(NotImplementedError, match="KV offloading with the PyTorch"):
+        MetalPlatform.check_and_update_config(_base_config(kv_offloading_size=1.0))
+
+
+def test_diffusion_rejected_at_config_time() -> None:
+    """Refused before the weights load, not at KV cache registration."""
+    vllm_config = _base_config(kv_offloading_size=1.0)
+    vllm_config.model_config.is_diffusion = True
+    with pytest.raises(NotImplementedError, match="KV offloading with diffusion"):
+        MetalPlatform.check_and_update_config(vllm_config)
+
+
+def test_stt_rejected_at_config_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refused before the weights load, not at KV cache registration."""
+    monkeypatch.setattr(
+        "vllm_metal.stt.detection.is_stt_model", lambda *_args, **_kwargs: True
+    )
+    with pytest.raises(NotImplementedError, match="KV offloading with speech-to"):
+        MetalPlatform.check_and_update_config(_base_config(kv_offloading_size=1.0))
+
+
 @pytest.mark.parametrize(
     ("model_type", "state_family"),
     [

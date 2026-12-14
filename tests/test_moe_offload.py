@@ -336,7 +336,6 @@ class TestPlatformGuards:
     @pytest.mark.parametrize(
         ("field", "value", "match"),
         [
-            ("pipeline_parallel_size", 2, "pipeline parallelism"),
             ("lora_config", SimpleNamespace(), "LoRA"),
             ("speculative_config", SimpleNamespace(method="ngram"), "speculative"),
         ],
@@ -344,29 +343,8 @@ class TestPlatformGuards:
     def test_unsupported_features_are_rejected(self, field, value, match) -> None:
         from vllm_metal.platform import MetalPlatform
 
-        vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(runner_type="generate"),
-            parallel_config=SimpleNamespace(pipeline_parallel_size=1),
-            lora_config=None,
-            speculative_config=None,
-        )
-        if field == "pipeline_parallel_size":
-            vllm_config.parallel_config.pipeline_parallel_size = value
-        else:
-            setattr(vllm_config, field, value)
+        vllm_config = SimpleNamespace(lora_config=None, speculative_config=None)
+        setattr(vllm_config, field, value)
 
         with pytest.raises(NotImplementedError, match=match):
-            MetalPlatform._check_moe_expert_offload_config(vllm_config, "mlx")
-
-    def test_mps_backend_is_rejected(self) -> None:
-        from vllm_metal.platform import MetalPlatform
-
-        vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(runner_type="generate"),
-            parallel_config=SimpleNamespace(pipeline_parallel_size=1),
-            lora_config=None,
-            speculative_config=None,
-        )
-
-        with pytest.raises(NotImplementedError, match="MLX backend only"):
-            MetalPlatform._check_moe_expert_offload_config(vllm_config, "mps")
+            MetalPlatform._check_moe_expert_offload_config(vllm_config)

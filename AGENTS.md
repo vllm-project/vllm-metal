@@ -9,6 +9,11 @@ For Omni additions, follow the [model ownership and layout](docs/pytorch-mps.md#
 - State the motivation clearly in the PR description: the current behavior, the affected use case, and why the issue matters in practice.
 - When creating an issue, always use available templates from `.github/ISSUE_TEMPLATE/`, following its structure and required fields.
 
+## Unsupported options and combinations
+
+- A vLLM option that has no effect on MLX is expected and needs no startup rejection. MLX replaces vLLM's worker, model runner and loader, and most options only tune those. Reject one only when ignoring it changes results, the API contract, or the process topology.
+- Metal features are refused by default outside the generate runner. To support a feature on another path (speech-to-text, diffusion, pooling, MPS, pipeline or data parallelism), add the path to the feature's row in [the feature table](vllm_metal/feature_support.py) with a test. Register a new feature there too. An unlisted combination needs no rejection of its own.
+
 ## Duplicate-work checks
 
 Before opening a PR, search open PRs by topic. When working from an issue, read its comments and search for PRs referencing it:
