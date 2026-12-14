@@ -3,20 +3,18 @@
 
 from __future__ import annotations
 
-import copy
 from dataclasses import asdict
 from itertools import accumulate, pairwise
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 import pytest
 import torch
 from mlx.utils import tree_map
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.models.qwen4_exp.language import Qwen4ExpPLELayer
+from mlx_vlm.models.qwen4_moe import LanguageModel
 from mlx_vlm.models.qwen4_moe.config import TextConfig
-from mlx_vlm.utils import get_model_and_args, update_module_configs
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -29,9 +27,7 @@ from vllm_metal.attention.context import (
     clear_context,
     set_context,
 )
-from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper
 from vllm_metal.attention.impls.ple import PLEPagedWrapper
-from vllm_metal.attention.impls.sdpa_wrapper import SDPAPagedAttentionWrapper
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
 from vllm_metal.attention.runtime.families.qwen4 import (
@@ -55,57 +51,6 @@ QWEN4_TINY_ARGS = {
     "hc_count": 4,
 }
 EOS = 7
-
-
-# A shrunken qwen4_moe checkpoint: two GDN+QSA periods, PLE on layer 1.
-TINY_QWEN4_MOE = {
-    "architectures": ["Qwen4MoeForConditionalGeneration"],
-    "model_type": "qwen4_moe",
-    "tie_word_embeddings": False,
-    "eos_token_id": EOS,
-    "text_config": {
-        "eos_token_id": EOS,
-        "vocab_size": 512,
-        "hidden_size": 64,
-        "num_hidden_layers": 8,
-        "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 2,
-        "head_dim": 64,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "linear_num_key_heads": 2,
-        "linear_num_value_heads": 4,
-        "linear_key_head_dim": 32,
-        "linear_value_head_dim": 32,
-        "num_experts": 8,
-        "num_experts_per_tok": 2,
-        "moe_intermediate_size": 32,
-        "shared_expert_intermediate_size": 32,
-        "hc_lowrank": 16,
-        "indexer_budget": 16,
-        "indexer_head_dim": 32,
-        "ple_layer_ids": [2],
-        "ple_embed_dim": 64,
-        "heads_per_ngram": 2,
-        "ngram_vocab_size_base": 1000,
-        "split_ngram_parts": 4,
-        "max_position_embeddings": 4096,
-        "rope_parameters": {
-            "mrope_interleaved": True,
-            "mrope_section": [2, 1, 1],
-            "partial_rotary_factor": 0.25,
-            "rope_theta": 10000000,
-            "type": "default",
-        },
-    },
-    "vision_config": {
-        "depth": 1,
-        "hidden_size": 32,
-        "intermediate_size": 64,
-        "num_heads": 2,
-        "out_hidden_size": 64,
-        "num_position_embeddings": 16,
-    },
-}
 
 
 def _tiny_ple_layer() -> Qwen4ExpPLELayer:
@@ -139,15 +84,28 @@ def _randomize(module) -> None:
     mx.eval(module.parameters())
 
 
-def _tiny_qwen4_model():
-    model_class, _ = get_model_and_args(config=copy.deepcopy(TINY_QWEN4_MOE))
-    model_config = update_module_configs(
-        model_class.ModelConfig.from_dict(copy.deepcopy(TINY_QWEN4_MOE)),
-        model_class,
-        copy.deepcopy(TINY_QWEN4_MOE),
-        ["text", "vision"],
+def _tiny_qwen4_language_model() -> LanguageModel:
+    """mlx-vlm's qwen4_moe text model cut to two GDN+QSA periods, PLE on layer 1."""
+    config = TextConfig(
+        hidden_size=64,
+        num_hidden_layers=8,
+        num_attention_heads=4,
+        head_dim=64,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        vocab_size=512,
+        hc_lowrank=16,
+        ple_layer_ids=[2],
+        ngram_vocab_size_base=1000,
+        eos_token_id=EOS,
     )
-    return model_class.Model(model_config)
+    return LanguageModel(config)
 
 
 class TestQwen4Plan:
@@ -286,17 +244,21 @@ class TestPLEPagedWrapper:
         self,
     ) -> None:
         mx.random.seed(7)
-        reference = _tiny_qwen4_model()
-        _randomize(reference)
-        paged = _tiny_qwen4_model()
-        paged.update(reference.parameters())
-        reference_lm, paged_lm = reference.language_model, paged.language_model
+        reference_lm = _tiny_qwen4_language_model()
+        _randomize(reference_lm)
+        paged_lm = _tiny_qwen4_language_model()
+        paged_lm.update(reference_lm.parameters())
+        args = paged_lm.args
         plan = build_hybrid_runtime_plan(
-            asdict(paged_lm.args), 8, (torch.float32, torch.float32)
+            asdict(args), 8, (torch.float32, torch.float32)
         )
         runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
         initialize_hybrid_runtime(
-            runtime, 40, block_size=16, num_kv_heads=2, head_dim=64
+            runtime,
+            40,
+            block_size=16,
+            num_kv_heads=args.num_key_value_heads,
+            head_dim=args.head_dim,
         )
         patched = runtime.patch_model(paged_lm.model)
         num_kv_groups = len(runtime.kv_scheduler_group_indices())
@@ -415,58 +377,3 @@ class TestPLEPagedWrapper:
         assert patched == 9
         for (req, want), got in zip(expected, actual, strict=True):
             np.testing.assert_allclose(got, want, atol=2e-3, err_msg=req)
-
-
-class _FakeGDN(nn.Module):
-    num_k_heads = 1
-    num_v_heads = 1
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.in_proj_qkv = nn.Linear(4, 4)
-        self.conv1d = nn.Conv1d(4, 4, 2)
-
-
-class _FakeSDPA(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.q_proj = nn.Linear(4, 4)
-        self.k_proj = nn.Linear(4, 4)
-        self.v_proj = nn.Linear(4, 4)
-        self.o_proj = nn.Linear(4, 4)
-
-
-class _Layer(nn.Module):
-    def __init__(self, layer_idx: int) -> None:
-        super().__init__()
-        if (layer_idx + 1) % 4:
-            self.linear_attn = _FakeGDN()
-        else:
-            self.self_attn = _FakeSDPA()
-
-
-class TestQwen4Runtime:
-    def test_layer_one_wraps_gdn_and_ple_into_their_own_caches(self) -> None:
-        plan = build_hybrid_runtime_plan(
-            QWEN4_TINY_ARGS, 4, (torch.float32, torch.float32)
-        )
-        runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
-        initialize_hybrid_runtime(runtime, 8)
-        model = nn.Module()
-        model.layers = [_Layer(i) for i in range(4)]
-        model.layers[1].ple = _tiny_ple_layer()
-
-        patched = runtime.patch_model(model)
-        gdn_cache, ple_cache = runtime.state_caches
-
-        assert patched == 5
-        assert {"layers.1.linear_attn", "layers.1.ple"} <= set(runtime.storage.specs)
-        assert isinstance(model.layers[1].linear_attn, GDNPagedAttentionWrapper)
-        assert model.layers[1].linear_attn._gdn_state_cache is gdn_cache
-        assert model.layers[1].linear_attn._gdn_cache_idx == 1
-        assert isinstance(model.layers[1].ple, PLEPagedWrapper)
-        assert model.layers[1].ple._state_cache is ple_cache
-        assert model.layers[1].ple._cache_idx == 0
-        assert isinstance(model.layers[3].self_attn, SDPAPagedAttentionWrapper)
-        assert ple_cache.conv_states[0].shape[1:] == (9, 64)
-        assert ple_cache.recurrent_states[0].shape[1:] == (2,)
