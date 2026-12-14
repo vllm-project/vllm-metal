@@ -64,6 +64,12 @@ class Qwen4PLEConfig:
                 "Qwen4 hybrid model args must be positive integers; invalid "
                 f"{', '.join(invalid_fields)}."
             )
+        if self.layer_ids and self.conv_kernel_size < 2:
+            raise ValueError(
+                "Qwen4 hybrid requires ple_conv_kernel_size >= 2 when ple_layer_ids "
+                "is not empty so each PLE layer keeps a convolution tail, got "
+                f"ple_conv_kernel_size={self.conv_kernel_size}."
+            )
 
     def layer_indices(self) -> tuple[int, ...]:
         """Return the decoder layers hosting PLE; the config counts from 1."""

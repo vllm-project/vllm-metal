@@ -178,10 +178,17 @@ class TestQwen4Plan:
             == expected_ple_spec
         )
 
-    def test_empty_ple_layer_ids_leave_only_gdn_state(self) -> None:
-        plan = build_hybrid_runtime_plan(
-            {**QWEN4_TINY_ARGS, "ple_layer_ids": []}, 8, (torch.bfloat16, torch.float32)
-        )
+    @pytest.mark.parametrize("ple_conv_kernel_size", [4, 1])
+    def test_empty_ple_layer_ids_leave_only_gdn_state(
+        self, ple_conv_kernel_size: int
+    ) -> None:
+        args = {
+            **QWEN4_TINY_ARGS,
+            "ple_layer_ids": [],
+            "ple_conv_kernel_size": ple_conv_kernel_size,
+        }
+
+        plan = build_hybrid_runtime_plan(args, 8, (torch.bfloat16, torch.float32))
 
         assert [kind.spec for kind in plan.state_kinds] == [GDN_STATE_KIND]
 
@@ -194,6 +201,18 @@ class TestQwen4Plan:
     def test_omitted_ple_key_rejects_with_the_key_name(self) -> None:
         args = {k: v for k, v in QWEN4_TINY_ARGS.items() if k != "ngram_size"}
         expected = "Qwen4 hybrid model args are missing required 'ngram_size'."
+
+        with pytest.raises(ValueError) as excinfo:
+            build_hybrid_runtime_plan(args, 8, (torch.bfloat16, torch.float32))
+        assert str(excinfo.value) == expected
+
+    def test_ple_conv_kernel_size_one_rejects(self) -> None:
+        args = {**QWEN4_TINY_ARGS, "ple_conv_kernel_size": 1}
+        expected = (
+            "Qwen4 hybrid requires ple_conv_kernel_size >= 2 when ple_layer_ids is "
+            "not empty so each PLE layer keeps a convolution tail, got "
+            "ple_conv_kernel_size=1."
+        )
 
         with pytest.raises(ValueError) as excinfo:
             build_hybrid_runtime_plan(args, 8, (torch.bfloat16, torch.float32))
