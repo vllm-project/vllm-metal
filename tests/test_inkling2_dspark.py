@@ -361,18 +361,23 @@ class _NoWeightProjection(nn.Module):
 
 
 @pytest.mark.parametrize(
-    "lm_head,target_revision,draft_revision,error",
+    "is_inkling2,lm_head,target_revision,draft_revision,error",
     [
-        (_NoWeightProjection(), None, None, NotImplementedError),
-        (nn.Linear(4, 4), "abc123", None, ValueError),
-        (nn.Linear(4, 4), "abc123", "abc123", None),
+        (True, _NoWeightProjection(), None, None, NotImplementedError),
+        (True, nn.Linear(4, 4), "abc123", None, ValueError),
+        (False, nn.Linear(4, 4), "abc123", None, ValueError),
+        (True, nn.Linear(4, 4), "abc123", "abc123", None),
+        (False, nn.Linear(4, 4), "abc123", "abc123", None),
     ],
 )
 def test_bundled_draft_checks_target_head_and_revision_before_loading(
-    monkeypatch, lm_head, target_revision, draft_revision, error
+    monkeypatch, is_inkling2, lm_head, target_revision, draft_revision, error
 ):
     runner = _bundled_runner(
-        lm_head=lm_head, target_revision=target_revision, draft_revision=draft_revision
+        is_inkling2=is_inkling2,
+        lm_head=lm_head,
+        target_revision=target_revision,
+        draft_revision=draft_revision,
     )
     _stop_at_checkpoint_loading(monkeypatch)
     with pytest.raises(error or _LoadingReachedError):
@@ -392,6 +397,7 @@ def _stop_at_checkpoint_loading(monkeypatch):
 
 def _bundled_runner(
     *,
+    is_inkling2=True,
     spec_quantization=None,
     draft_quantization=None,
     target_quantization=None,
@@ -399,7 +405,7 @@ def _bundled_runner(
     target_revision=None,
     draft_revision=None,
 ):
-    """A runner whose DSpark draft ships inside its Inkling 2 target checkpoint."""
+    """A runner whose DSpark draft ships inside its target checkpoint."""
     spec = SimpleNamespace(
         method="dspark",
         draft_model_config=SimpleNamespace(
@@ -420,7 +426,7 @@ def _bundled_runner(
         model_config=SimpleNamespace(
             model="inkling", quantization=target_quantization, revision=target_revision
         ),
-        inkling2_plan=object(),
+        inkling2_plan=object() if is_inkling2 else None,
         kv_cache_dtype=mx.bfloat16,
         _forward_model=SimpleNamespace(
             lm_head=lm_head if lm_head is not None else nn.Linear(4, 4)

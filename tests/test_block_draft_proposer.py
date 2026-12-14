@@ -545,7 +545,11 @@ def test_first_prefill_draft_uses_sampled_anchor_at_absolute_position(
 def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
     spec = SimpleNamespace(
         draft_model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(), quantization=None, max_model_len=64
+            model="draft",
+            revision=None,
+            hf_config=SimpleNamespace(),
+            quantization=None,
+            max_model_len=64,
         ),
         num_speculative_tokens=3,
         enable_adaptive_verification=False,
@@ -561,7 +565,11 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
             cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
             additional_config={},
         ),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(to_dict=dict)),
+        model_config=SimpleNamespace(
+            model="target",
+            revision=None,
+            hf_config=SimpleNamespace(to_dict=dict),
+        ),
         kv_cache_dtype=mx.float16,
         _spec_decode_controller=SpeculativeDecodeController(),
     )
@@ -612,7 +620,10 @@ def test_unsupported_configuration_fails_before_loading(restriction, method):
         speculative_config=SimpleNamespace(
             method=method,
             draft_model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(), quantization=None
+                model="draft",
+                revision=None,
+                hf_config=SimpleNamespace(),
+                quantization=None,
             ),
             enable_adaptive_verification=False,
             draft_sample_method="greedy",
@@ -629,6 +640,7 @@ def test_unsupported_configuration_fails_before_loading(restriction, method):
     )
     runner = SimpleNamespace(
         vllm_config=config,
+        model_config=SimpleNamespace(model="target", revision=None),
         is_hybrid=False,
         is_mla=False,
         _is_vlm=False,

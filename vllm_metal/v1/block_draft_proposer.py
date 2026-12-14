@@ -208,13 +208,11 @@ class BlockDraftProposer:
                 "Inkling 2 DSpark does not support dspark_draft_topk or "
                 "dspark_draft_quantization"
             )
-        bundled_inkling = is_inkling2 and (
-            spec.draft_model_config.model == runner.model_config.model
-        )
+        bundled = spec.draft_model_config.model == runner.model_config.model
         # The MLX loader reads draft weights as stored. A draft bundled in the
         # target checkpoint inherits the target's method, which only describes
         # that checkpoint; any other method would be silently ignored.
-        stored = runner.model_config.quantization if bundled_inkling else None
+        stored = runner.model_config.quantization if bundled else None
         if spec.quantization not in (None, stored) or (
             spec.draft_model_config.quantization not in (None, stored)
         ):
@@ -230,6 +228,15 @@ class BlockDraftProposer:
                 raise NotImplementedError(
                     "DSpark on Metal requires draft KV in the target activation precision"
                 )
+        if bundled:
+            # vLLM builds the bundled draft config without the target revision.
+            target_revision = runner.model_config.revision
+            if spec.draft_model_config.revision != target_revision:
+                raise ValueError(
+                    "DSpark loads its draft from the target checkpoint; "
+                    f'pass "revision": "{target_revision}" in --speculative-config '
+                    "so the draft comes from the same revision"
+                )
         if is_inkling2:
             # The Markov head folds the target's vocabulary projection weights.
             target = getattr(
@@ -242,19 +249,10 @@ class BlockDraftProposer:
                     "Inkling 2 DSpark folds the target's lm_head into its Markov "
                     "head, which needs a dense or MLX-quantized lm_head"
                 )
-        if bundled_inkling:
-            # vLLM builds the bundled draft config without the target revision.
-            target_revision = runner.model_config.revision
-            if spec.draft_model_config.revision != target_revision:
-                raise ValueError(
-                    "Inkling 2 DSpark loads its draft from the target checkpoint; "
-                    f'pass "revision": "{target_revision}" in --speculative-config '
-                    "so the draft comes from the same revision"
-                )
         path = cls._checkpoint_path(
             runner,
             allow_patterns=["config.json", "mtp.safetensors"]
-            if bundled_inkling
+            if bundled and is_inkling2
             else None,
         )
         if is_inkling2:
