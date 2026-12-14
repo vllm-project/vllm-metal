@@ -220,11 +220,6 @@ array mla_paged_attention_primitive_fn(
     int block_size,
     float scale,
     int heads_per_tg);
-std::tuple<array, array> gdn_linear_attention_primitive_fn(
-    const array& q, const array& k, const array& v,
-    const array& g, const array& beta, const array& state_pool,
-    const array& cu_seqlens, const array& slot_mapping,
-    int Hk, int Hv, int Dk, int Dv);
 
 array gumbel_sample_primitive_fn(
     const array& logits, const array& seeds, const array& positions,

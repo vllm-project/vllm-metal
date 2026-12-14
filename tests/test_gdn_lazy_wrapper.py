@@ -110,13 +110,9 @@ def _make_state_cache(
 
 
 class TestGDNPagedAttentionWrapperLazyKernels:
-    def test_mixed_batch_with_prefill_tries_recurrent_lazy_path(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_mixed_batch_with_prefill_tries_recurrent_lazy_path(self) -> None:
         # Arrange
         class FakeLazy:
-            enabled = True
-
             def __init__(self) -> None:
                 self.prefill_called = False
                 self.prefill_request: Any | None = None
@@ -143,13 +139,6 @@ class TestGDNPagedAttentionWrapperLazyKernels:
             inner, layer_idx=0, cache_idx=0, state_cache=cache
         )
         object.__setattr__(wrapper, "_gdn_lazy", fake_lazy)
-        monkeypatch.setattr(
-            wrapper,
-            "_run_recurrent_fallback",
-            lambda *_: (_ for _ in ()).throw(
-                AssertionError("mixed prefill should use lazy recurrent prefill")
-            ),
-        )
         state = attention_linear._GDNForwardState(
             x=mx.zeros((1, 3, inner.conv_dim), dtype=mx.float32),
             cu_seqlens=[0, 1, 3],
@@ -176,24 +165,20 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         assert fake_lazy.prefill_request.cu_seqlens == [0, 1, 3]
         assert fake_lazy.prefill_request.slot_ids == [0, 1]
 
-    def test_all_one_token_mixed_batch_does_not_try_decode_lazy_path(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_all_one_token_mixed_batch_uses_recurrent_lazy_prefill(self) -> None:
         # Arrange
         class FakeLazy:
-            enabled = True
-
             def __init__(self) -> None:
                 self.prefill_called = False
 
             def try_recurrent_decode(self, *_: Any) -> None:
                 raise AssertionError("mixed batch is not decode-only")
 
-            def try_recurrent_prefill(self, *_: Any) -> None:
+            def try_recurrent_prefill(self, *_: Any) -> mx.array:
                 self.prefill_called = True
-                return None
+                return lazy_out
 
-        fallback_out = mx.zeros((2, 1, 4), dtype=mx.float32)
+        lazy_out = mx.zeros((2, 1, 4), dtype=mx.float32)
         fake_lazy = FakeLazy()
         inner = _TinyGDNInner()
         cache = _make_state_cache(
@@ -207,11 +192,6 @@ class TestGDNPagedAttentionWrapperLazyKernels:
             inner, layer_idx=0, cache_idx=0, state_cache=cache
         )
         object.__setattr__(wrapper, "_gdn_lazy", fake_lazy)
-        monkeypatch.setattr(
-            wrapper,
-            "_run_recurrent_fallback",
-            lambda *_: fallback_out,
-        )
         state = attention_linear._GDNForwardState(
             x=mx.zeros((1, 2, inner.conv_dim), dtype=mx.float32),
             cu_seqlens=[0, 1, 2],
@@ -232,14 +212,12 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         )
 
         # Assert
-        assert result is fallback_out
-        assert not fake_lazy.prefill_called
+        assert result is lazy_out
+        assert fake_lazy.prefill_called
 
     def test_one_token_prefill_does_not_try_decode_lazy_conv(self) -> None:
         # Arrange
         class FakeLazy:
-            enabled = True
-
             def try_conv_decode(self, *_: Any) -> None:
                 raise AssertionError("pure prefill is not decode-only")
 
@@ -276,8 +254,6 @@ class TestGDNPagedAttentionWrapperLazyKernels:
     def test_mixed_batch_with_prefill_tries_lazy_conv(self) -> None:
         # Arrange
         class FakeLazy:
-            enabled = True
-
             def __init__(self) -> None:
                 self.prefill_called = False
 
@@ -320,24 +296,20 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         assert result is lazy_out
         assert fake_lazy.prefill_called
 
-    def test_one_token_prefill_uses_recurrent_fallback_without_lazy_attempt(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_one_token_prefill_uses_recurrent_lazy_prefill(self) -> None:
         # Arrange
         class FakeLazy:
-            enabled = True
-
             def __init__(self) -> None:
                 self.prefill_called = False
 
             def try_recurrent_decode(self, *_: Any) -> None:
                 raise AssertionError("pure prefill is not decode-only")
 
-            def try_recurrent_prefill(self, *_: Any) -> None:
+            def try_recurrent_prefill(self, *_: Any) -> mx.array:
                 self.prefill_called = True
-                return None
+                return lazy_out
 
-        fallback_out = mx.zeros((1, 1, 4), dtype=mx.float32)
+        lazy_out = mx.zeros((1, 1, 4), dtype=mx.float32)
         fake_lazy = FakeLazy()
         inner = _TinyGDNInner()
         cache = _make_state_cache(
@@ -351,11 +323,6 @@ class TestGDNPagedAttentionWrapperLazyKernels:
             inner, layer_idx=0, cache_idx=0, state_cache=cache
         )
         object.__setattr__(wrapper, "_gdn_lazy", fake_lazy)
-        monkeypatch.setattr(
-            wrapper,
-            "_run_recurrent_fallback",
-            lambda *_: fallback_out,
-        )
         state = attention_linear._GDNForwardState(
             x=mx.zeros((1, 1, inner.conv_dim), dtype=mx.float32),
             cu_seqlens=[0, 1],
@@ -376,16 +343,14 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         )
 
         # Assert
-        assert result is fallback_out
-        assert not fake_lazy.prefill_called
+        assert result is lazy_out
+        assert fake_lazy.prefill_called
 
     def test_multi_request_prefill_separate_projection_defers_compact_state(
-        self, monkeypatch: pytest.MonkeyPatch
+        self,
     ) -> None:
         # Arrange
         class FakeLazy:
-            enabled = True
-
             def __init__(self) -> None:
                 self.prefill_called = False
                 self.prefill_request: Any | None = None
@@ -412,13 +377,6 @@ class TestGDNPagedAttentionWrapperLazyKernels:
             inner, layer_idx=0, cache_idx=0, state_cache=cache
         )
         object.__setattr__(wrapper, "_gdn_lazy", fake_lazy)
-        monkeypatch.setattr(
-            wrapper,
-            "_run_recurrent_fallback",
-            lambda *_: (_ for _ in ()).throw(
-                AssertionError("lazy recurrent prefill should handle pure prefill")
-            ),
-        )
         state = attention_linear._GDNForwardState(
             x=mx.zeros((1, 4, inner.conv_dim), dtype=mx.float32),
             cu_seqlens=[0, 2, 4],
@@ -445,13 +403,9 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         assert fake_lazy.prefill_request.compute_dtype is None
         assert fake_lazy.prefill_request.defer_state_scatter
 
-    def test_multi_request_prefill_expanded_value_state_scatters_state(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_multi_request_prefill_expanded_value_state_scatters_state(self) -> None:
         # Arrange
         class FakeLazy:
-            enabled = True
-
             def __init__(self) -> None:
                 self.prefill_called = False
                 self.prefill_request: Any | None = None
@@ -478,13 +432,6 @@ class TestGDNPagedAttentionWrapperLazyKernels:
             inner, layer_idx=0, cache_idx=0, state_cache=cache
         )
         object.__setattr__(wrapper, "_gdn_lazy", fake_lazy)
-        monkeypatch.setattr(
-            wrapper,
-            "_run_recurrent_fallback",
-            lambda *_: (_ for _ in ()).throw(
-                AssertionError("lazy recurrent prefill should handle pure prefill")
-            ),
-        )
         state = attention_linear._GDNForwardState(
             x=mx.zeros((1, 4, inner.conv_dim), dtype=mx.float32),
             cu_seqlens=[0, 2, 4],
@@ -562,13 +509,9 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         assert compact._recurrent_decode_threadgroup_dv() == 4
         assert combined._recurrent_decode_threadgroup_dv() == 4
 
-    def test_single_request_prefill_scatters_recurrent_state(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_single_request_prefill_scatters_recurrent_state(self) -> None:
         # Arrange
         class FakeLazy:
-            enabled = True
-
             def __init__(self) -> None:
                 self.prefill_request: Any | None = None
 
@@ -710,8 +653,6 @@ class TestGDNPagedAttentionWrapperLazyKernels:
     ) -> None:
         # Arrange
         class FakeLazy:
-            enabled = True
-
             def try_conv_decode(self, *_: Any) -> None:
                 raise AssertionError("pure prefill is not decode-only")
 
@@ -752,8 +693,6 @@ class TestGDNPagedAttentionWrapperLazyKernels:
     ) -> None:
         # Arrange
         class FakeLazy:
-            enabled = True
-
             def __init__(self) -> None:
                 self.prefill_called = False
 
@@ -832,13 +771,9 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         # Assert
         assert eval_args == []
 
-    def test_multi_request_prefill_qwen3_next_style_tries_lazy_prefill(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_multi_request_prefill_qwen3_next_style_tries_lazy_prefill(self) -> None:
         # Arrange
         class FakeLazy:
-            enabled = True
-
             def __init__(self) -> None:
                 self.prefill_called = False
                 self.prefill_request: Any | None = None
@@ -865,13 +800,6 @@ class TestGDNPagedAttentionWrapperLazyKernels:
             inner, layer_idx=0, cache_idx=0, state_cache=cache
         )
         object.__setattr__(wrapper, "_gdn_lazy", fake_lazy)
-        monkeypatch.setattr(
-            wrapper,
-            "_run_recurrent_fallback",
-            lambda *_: (_ for _ in ()).throw(
-                AssertionError("lazy recurrent prefill should handle pure prefill")
-            ),
-        )
         state = attention_linear._GDNForwardState(
             x=mx.zeros((1, 4, inner.conv_dim), dtype=mx.float32),
             cu_seqlens=[0, 2, 4],
@@ -899,12 +827,10 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         assert fake_lazy.prefill_request.defer_state_scatter
 
     def test_long_multi_request_prefill_qwen3_next_style_tries_lazy_prefill(
-        self, monkeypatch: pytest.MonkeyPatch
+        self,
     ) -> None:
         # Arrange
         class FakeLazy:
-            enabled = True
-
             def __init__(self) -> None:
                 self.prefill_called = False
 
@@ -930,13 +856,6 @@ class TestGDNPagedAttentionWrapperLazyKernels:
             inner, layer_idx=0, cache_idx=0, state_cache=cache
         )
         object.__setattr__(wrapper, "_gdn_lazy", fake_lazy)
-        monkeypatch.setattr(
-            wrapper,
-            "_run_recurrent_fallback",
-            lambda *_: (_ for _ in ()).throw(
-                AssertionError("lazy recurrent prefill should handle pure prefill")
-            ),
-        )
         state = attention_linear._GDNForwardState(
             x=mx.zeros((1, total_tokens, inner.conv_dim), dtype=mx.float32),
             cu_seqlens=[0, 2048, total_tokens],
@@ -1072,38 +991,26 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         finally:
             clear_context()
 
-    def test_kill_switch_uses_recurrent_fallback(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("head_k_dim", [16, 48, 288])
+    def test_rejects_key_head_dim_the_recurrent_kernels_cannot_run(
+        self, head_k_dim: int
     ) -> None:
         # Arrange
-        class FakeOps:
-            def __init__(self) -> None:
-                self.called = False
-                self.args: tuple[Any, ...] | None = None
+        inner = _TinyGDNInner()
+        inner.head_k_dim = head_k_dim
 
-            def gdn_linear_attention(self, *args: Any) -> tuple[mx.array, mx.array]:
-                self.called = True
-                self.args = args
-                state_pool = args[5]
-                q, hv, dv = args[0], args[9], args[11]
-                return (
-                    mx.zeros((q.shape[0], hv, dv), dtype=q.dtype),
-                    mx.full_like(state_pool, 7),
-                )
-
-        def fail_make_kernel(*_: Any) -> None:
-            raise AssertionError(
-                "disabled lazy GDN wrapper path should not construct kernels"
+        # Act / Assert
+        with pytest.raises(ValueError, match=f"key head dim {head_k_dim}"):
+            GDNPagedAttentionWrapper(
+                inner, layer_idx=0, cache_idx=0, state_cache=_make_state_cache()
             )
 
-        fake_ops = FakeOps()
-        monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "0")
-        monkeypatch.setattr(attention_linear, "get_ops", lambda: fake_ops)
-        monkeypatch.setattr(
-            GDNLazyKernels,
-            "_make_kernel",
-            staticmethod(fail_make_kernel),
-        )
+    def test_raises_when_no_recurrent_kernel_accepts_the_batch(self) -> None:
+        # Arrange
+        class FakeLazy:
+            def try_recurrent_decode(self, *_: Any) -> None:
+                return None
+
         inner = _TinyGDNInner()
         cache = _make_state_cache(
             conv_kernel_dim=inner.conv_kernel_size,
@@ -1115,40 +1022,27 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         wrapper = GDNPagedAttentionWrapper(
             inner, layer_idx=0, cache_idx=0, state_cache=cache
         )
-        set_context(
-            PagedAttentionContext(
-                slot_mapping=[0, 1],
-                cu_seqlens=[0, 1, 2],
-                state_slot_mapping=[0, 1],
+        object.__setattr__(wrapper, "_gdn_lazy", FakeLazy())
+        state = attention_linear._GDNForwardState(
+            x=mx.zeros((1, 1, inner.conv_dim), dtype=mx.float32),
+            cu_seqlens=[0, 1],
+            num_requests=1,
+            total_tokens=1,
+            slot_ids=[0],
+            num_decode_requests=1,
+        )
+        q = mx.zeros((1, 1, 1, 32), dtype=mx.float32)
+
+        # Act / Assert
+        with pytest.raises(RuntimeError, match="No Metal recurrent kernel"):
+            wrapper._run_recurrent(
+                q=q,
+                k=q,
+                v=mx.zeros((1, 1, 1, 4), dtype=mx.float32),
+                g=mx.zeros((1, 1, 1), dtype=mx.float32),
+                beta=mx.zeros((1, 1, 1), dtype=mx.float32),
+                state=state,
             )
-        )
-
-        # Act
-        try:
-            out = wrapper(mx.ones((1, 2, inner.conv_dim), dtype=mx.float32))
-        finally:
-            clear_context()
-
-        # Assert
-        assert fake_ops.called
-        assert fake_ops.args is not None
-        np.testing.assert_array_equal(np.array(fake_ops.args[6]), np.array([0, 1, 2]))
-        np.testing.assert_array_equal(np.array(fake_ops.args[7]), np.array([0, 1]))
-        pending_conv = cache.pending_conv_state(0, [0, 1])
-        assert pending_conv is None
-        np.testing.assert_array_equal(
-            np.array(cache.conv_states[0][:2]),
-            np.ones((2, inner.conv_kernel_size - 1, inner.conv_dim), dtype=np.float32),
-        )
-        np.testing.assert_array_equal(
-            np.array(cache.conv_states[0][2:]),
-            np.zeros((1, inner.conv_kernel_size - 1, inner.conv_dim), dtype=np.float32),
-        )
-        np.testing.assert_array_equal(
-            np.array(cache.recurrent_states[0]),
-            np.full(cache.recurrent_states[0].shape, 7, dtype=np.float32),
-        )
-        assert out.shape == (1, 2, inner.num_v_heads * inner.head_v_dim)
 
 
 class TestSplitAndNormalize:

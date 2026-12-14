@@ -1895,36 +1895,6 @@ class TestMetalPlatform:
         finally:
             reset_config()
 
-    def test_check_and_update_config_hybrid_ngram_requires_lazy_gdn_kernels(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Hybrid GDN verification runs multi-token spans through the lazy
-        scan kernels; disabling them must fail at config time, not mid-forward."""
-        monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "0")
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
-        reset_config()
-        try:
-            vllm_config = self._hybrid_vllm_config(
-                SimpleNamespace(
-                    block_size=16,
-                    kv_cache_dtype_skip_layers=[],
-                    enable_prefix_caching=False,
-                    mamba_ssm_cache_dtype="float32",
-                ),
-                speculative_config=SimpleNamespace(
-                    method="ngram",
-                    custom_method=None,
-                    num_speculative_tokens=3,
-                ),
-            )
-            with pytest.raises(
-                NotImplementedError, match="requires the lazy GDN kernels"
-            ):
-                MetalPlatform.check_and_update_config(vllm_config)
-        finally:
-            reset_config()
-
     def test_check_and_update_config_accepts_hybrid_ngram_align_prefix_caching(
         self,
         monkeypatch: pytest.MonkeyPatch,
