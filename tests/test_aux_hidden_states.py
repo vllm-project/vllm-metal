@@ -8,7 +8,10 @@ import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models import gemma4, gemma4_text, llama, qwen3
 
-from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture
+from vllm_metal.patches.aux_hidden_states import (
+    AuxHiddenStateCapture,
+    NativeBackboneCapture,
+)
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
 
@@ -366,3 +369,60 @@ def test_capture_preserves_paged_writes_and_packed_row_order(family):
                     )
     finally:
         clear_context()
+
+
+def test_native_backbone_capture_supports_loop_visits_and_selective_logits():
+    class LoopedBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(32, 16)
+            self.layers = [nn.Linear(16, 16, bias=False) for _ in range(2)]
+            self.layer_indices = (0, 1, 0, 1)
+            self.norm = nn.RMSNorm(16)
+
+        def __call__(self, inputs, cache=None, capture_layer_ids=None):
+            del cache
+            x = self.embed_tokens(inputs)
+            captures = {}
+            wanted = set(capture_layer_ids or ())
+            for visit, idx in enumerate(self.layer_indices):
+                if visit in wanted:
+                    captures[visit] = x
+                x = x + self.layers[idx](x)
+            out = self.norm(x)
+            if len(self.layer_indices) in wanted:
+                captures[len(self.layer_indices)] = out
+            if capture_layer_ids is not None:
+                return out, [captures[i] for i in capture_layer_ids]
+            return out
+
+    class LoopedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = LoopedBackbone()
+            self.lm_head = nn.Linear(16, 32, bias=False)
+
+        def __call__(self, inputs, cache=None):
+            return self.lm_head(self.model(inputs, cache=cache))
+
+    model = LoopedModel()
+    mx.eval(model.parameters())
+    orig_backbone = model.model
+    capture = NativeBackboneCapture(model, (1, 3, 4))
+    adapter = DefaultModelAdapter()
+    tokens = mx.array([[2, 5, 7, 9]])
+    full = adapter.target_forward(model, tokens, aux_capture=capture)
+    selected = adapter.target_forward(
+        model, tokens, logits_indices=mx.array([0, 3]), aux_capture=capture
+    )
+    assert model.model is orig_backbone
+    _, direct_taps = orig_backbone(tokens, capture_layer_ids=(1, 3, 4))
+    mx.eval(full.logits, selected.logits, full.aux_hidden_states, direct_taps)
+    np.testing.assert_array_equal(
+        np.array(selected.logits), np.array(full.logits[:, [0, 3]])
+    )
+    for got, sel, exp in zip(
+        full.aux_hidden_states, selected.aux_hidden_states, direct_taps, strict=True
+    ):
+        np.testing.assert_array_equal(np.array(got), np.array(exp[0]))
+        np.testing.assert_array_equal(np.array(sel), np.array(exp[0]))

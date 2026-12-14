@@ -10,8 +10,9 @@ on the model between calls.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -19,6 +20,16 @@ import mlx.nn as nn
 from vllm_metal.attention.patching import find_layers
 
 _Output = TypeVar("_Output")
+
+
+class TargetAuxCapture(Protocol):
+    """Uniform call-scoped auxiliary hidden-state capture contract."""
+
+    layer_ids: tuple[int, ...]
+
+    def run(
+        self, forward: Callable[..., _Output], *args: Any, **kwargs: Any
+    ) -> tuple[_Output, tuple[mx.array, ...]]: ...
 
 
 def _tensor_output(output: mx.array) -> mx.array:
@@ -150,3 +161,100 @@ class AuxHiddenStateCapture:
                 "entry point rather than an already-compiled target"
             )
         return output, tuple(captured[i] for i in self.layer_ids)
+
+
+class _CaptureBackbone(nn.Module):
+    def __init__(
+        self,
+        inner: nn.Module,
+        layer_ids: tuple[int, ...],
+        record: Callable[[tuple[mx.array, ...]], None],
+    ) -> None:
+        super().__init__()
+        dict.update(self, inner)
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_layer_ids", layer_ids)
+        object.__setattr__(self, "_record", record)
+        self._no_grad = inner._no_grad
+        self._training = inner.training
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs["capture_layer_ids"] = self._layer_ids
+        result, captured = self._inner(*args, **kwargs)
+        self._record(tuple(captured))
+        return result
+
+
+def _resolve_native_capture_owner(model: nn.Module) -> nn.Module | None:
+    owner = getattr(model, "language_model", model)
+    backbone = getattr(owner, "model", None)
+    if backbone is None:
+        return None
+    target = getattr(backbone, "inner", backbone)
+    try:
+        params = inspect.signature(target.__call__).parameters
+    except (TypeError, ValueError):
+        return None
+    return (
+        owner
+        if "capture_layer_ids" in params and isinstance(owner, nn.Module)
+        else None
+    )
+
+
+class NativeBackboneCapture:
+    """Capture tap outputs through a backbone's native ``capture_layer_ids`` arg.
+
+    Looped models such as Inkling 2 tap execution visits rather than physical
+    layer modules, and their ``TextModel.__call__`` exposes ``capture_layer_ids``
+    natively. Intercepting at ``owner.model`` covers both full-model forwards and
+    selective-logits backbone forwards without duplicating final norms.
+    """
+
+    def __init__(self, model: nn.Module, layer_ids: tuple[int, ...]) -> None:
+        owner = _resolve_native_capture_owner(model)
+        if owner is None:
+            raise NotImplementedError(
+                f"{type(model).__name__} backbone does not accept capture_layer_ids"
+            )
+        backbone = getattr(owner.model, "inner", owner.model)
+        visit_indices = getattr(backbone, "layer_indices", None)
+        max_tap = (
+            len(visit_indices)
+            if visit_indices is not None
+            else len(getattr(backbone, "layers", ()))
+        )
+        if (
+            not layer_ids
+            or max_tap <= 0
+            or len(set(layer_ids)) != len(layer_ids)
+            or any(type(i) is not int or i < 0 or i > max_tap for i in layer_ids)
+        ):
+            raise ValueError(f"Invalid auxiliary layer IDs: {layer_ids}")
+        self.layer_ids = layer_ids
+        self._owner = owner
+
+    def run(
+        self, forward: Callable[..., _Output], *args: Any, **kwargs: Any
+    ) -> tuple[_Output, tuple[mx.array, ...]]:
+        captured: tuple[mx.array, ...] | None = None
+        original = self._owner.model
+
+        def record(values: tuple[mx.array, ...]) -> None:
+            nonlocal captured
+            captured = values
+
+        try:
+            self._owner.model = _CaptureBackbone(original, self.layer_ids, record)
+            output = forward(*args, **kwargs)
+        finally:
+            self._owner.model = original
+        if captured is None or len(captured) != len(self.layer_ids):
+            raise RuntimeError(
+                "Native forward bypassed auxiliary capture; compile the capture "
+                "entry point rather than an already-compiled target"
+            )
+        return output, captured

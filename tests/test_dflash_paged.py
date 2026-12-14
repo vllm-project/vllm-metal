@@ -104,10 +104,13 @@ def test_compiled_ragged_blocks_rejection_and_page_reuse(
         ]
         packed = [mx.concatenate([f[i][0] for f in features]) for i in range(3)]
         cache.write_context(
-            packed, [(blocks, 0, n) for blocks, n in zip(tables, lengths, strict=True)]
+            packed,
+            [((blocks,), 0, n) for blocks, n in zip(tables, lengths, strict=True)],
         )
         anchors = mx.array([11, 12])
-        actual = draft(anchors, list(zip(tables, lengths, strict=True)))
+        actual = draft(
+            anchors, [((blocks,), n) for blocks, n in zip(tables, lengths, strict=True)]
+        )
         mx.eval(actual, *cache.storage.buffers)
         for row, feature in enumerate(features):
             embedding = cache.spec.head.embed_block(
@@ -135,7 +138,7 @@ def test_missing_lookahead_is_rejected_before_cache_write():
         num_draft_tokens=3, embed=embed, project=embed.as_linear
     )
     with pytest.raises(RuntimeError, match="scheduler supplied"):
-        draft(mx.array([11]), [([2], 15)])
+        draft(mx.array([11]), [(([2],), 15)])
     assert all(torch.all(t == 7) for t in cache.storage.tensors.values())
 
 
@@ -148,5 +151,5 @@ def test_invalid_page_or_context_bound_is_rejected(blocks, length):
         num_draft_tokens=3, embed=embed, project=embed.as_linear
     )
     with pytest.raises(ValueError):
-        draft(mx.array([11]), [(blocks, length)])
+        draft(mx.array([11]), [((blocks,), length)])
     assert all(torch.all(t == 7) for t in cache.storage.tensors.values())

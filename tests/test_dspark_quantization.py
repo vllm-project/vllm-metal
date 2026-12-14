@@ -293,6 +293,7 @@ def test_builder_loads_checkpoint_with_requested_quantization(
     spec = SimpleNamespace(
         method="dspark",
         draft_model_config=SimpleNamespace(
+            model="draft",
             hf_config=SimpleNamespace(vocab_size=64),
             quantization=None,
             max_model_len=32,
@@ -314,9 +315,10 @@ def test_builder_loads_checkpoint_with_requested_quantization(
             else {},
         ),
         model_config=SimpleNamespace(
+            model="target",
             hf_config=SimpleNamespace(
                 to_dict=lambda: _target_config(model.config.backbone)
-            )
+            ),
         ),
         kv_cache_dtype=dtype,
         _spec_decode_controller=SpeculativeDecodeController(),

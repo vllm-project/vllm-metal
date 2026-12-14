@@ -133,13 +133,14 @@ class MetalProposer(Protocol):
         self,
         storage: KVCacheStorage,
         *,
-        group_index: int,
+        group_index: Sequence[int],
         max_model_len: int,
     ) -> None:
         """Attach the scheduler-owned KV pool for the proposer's own layers.
 
-        Called only when :meth:`kv_specs` reported a non-empty set; no-op
-        otherwise.
+        ``group_index`` lists the scheduler cache groups of those layers in
+        layer order. Called only when :meth:`kv_specs` reported a non-empty
+        set; no-op otherwise.
         """
         ...
 
@@ -166,7 +167,11 @@ class NoOwnKVProposer:
         return {}
 
     def bind_cache(
-        self, storage: KVCacheStorage, *, group_index: int, max_model_len: int
+        self,
+        storage: KVCacheStorage,
+        *,
+        group_index: Sequence[int],
+        max_model_len: int,
     ) -> None:
         pass
 
