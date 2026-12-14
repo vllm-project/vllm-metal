@@ -35,7 +35,9 @@ from vllm_metal.v1.dflash2 import (
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 
 
-def _tiny_speculators_dflash2_raw(*, sample_from_anchor: bool = True) -> dict:
+def _tiny_speculators_dflash2_raw(
+    *, sample_from_anchor: bool = True, sliding_window: int = 16
+) -> dict:
     return {
         "architectures": ["DFlash2DraftModel"],
         "speculators_model_type": "dflash2",
@@ -70,7 +72,7 @@ def _tiny_speculators_dflash2_raw(*, sample_from_anchor: bool = True) -> dict:
             "max_position_embeddings": 64,
             "rms_norm_eps": 1e-6,
             "layer_types": ["sliding_attention", "sliding_attention"],
-            "sliding_window": 8,
+            "sliding_window": sliding_window,
             "use_sliding_window": True,
             "rope_parameters": {"rope_theta": 1000000.0, "rope_type": "default"},
         },
@@ -160,7 +162,7 @@ def _tiny_inkling2_target() -> tuple[dict, nn.Module]:
     return target_raw, target
 
 
-def _tiny_native_dflash2_raw() -> dict:
+def _tiny_native_dflash2_raw(*, sliding_window: int = 16) -> dict:
     """The native (mlx-vlm) checkpoint layout, as in incoai/Inkling-2-Mini-DFlash2."""
     return {
         "architectures": ["DFlash2DraftModel"],
@@ -176,7 +178,7 @@ def _tiny_native_dflash2_raw() -> dict:
         "rms_norm_eps": 1e-6,
         "is_causal": False,
         "layer_types": ["sliding_attention", "sliding_attention"],
-        "sliding_window": 8,
+        "sliding_window": sliding_window,
         "use_sliding_window": True,
         "rope_parameters": {"rope_theta": 1000000.0, "rope_type": "default"},
         "dflash_config": {
@@ -228,7 +230,7 @@ def _assert_paged_matches_mlx_vlm(
 
 
 def test_native_dflash2_matches_mlx_vlm_on_inkling2(tmp_path: Path):
-    """Native ``dflash_config`` drafts match mlx-vlm within W - 1 = 7 prefix rows."""
+    """Native ``dflash_config`` drafts match mlx-vlm below the sliding window."""
     target_raw, target = _tiny_inkling2_target()
     draft = _save_dflash2_checkpoint(tmp_path, _tiny_native_dflash2_raw(), target_raw)
     spec = dflash2_spec(draft, target_model=target)
@@ -254,6 +256,57 @@ def test_parser_accepts_vllm_serialized_inkling2_target(raw):
     assert meta.proposal_vocab_size == 80
     assert max(meta.capture_layer_ids) == 8  # a loop visit past num_hidden_layers=4
 
+    qwen = {"model_type": "qwen3", "hidden_size": 128, "num_hidden_layers": 12}
+    assert (
+        parse_dflash2_config(
+            raw, target_config={**qwen, "vocab_size": 96, "padded_vocab_size": None}
+        ).proposal_vocab_size
+        == 96
+    )
+    assert (
+        parse_dflash2_config(
+            raw, target_config={**qwen, "padded_vocab_size": 96, "vocab_size": 80}
+        ).proposal_vocab_size
+        == 80
+    )
+    with pytest.raises(ValueError, match="window >= block_size"):
+        parse_dflash2_config(
+            _tiny_native_dflash2_raw(sliding_window=5), target_config=target
+        )
+
+
+def test_paged_dflash2_uses_per_query_sliding_window(tmp_path: Path):
+    """DFlash2 disables block-anchored windows and ignores prefix rows older than W - 1."""
+    target_raw, target = _tiny_inkling2_target()
+    draft = _save_dflash2_checkpoint(
+        tmp_path, _tiny_native_dflash2_raw(sliding_window=8), target_raw
+    )
+    spec = dflash2_spec(draft, target_model=target)
+    assert spec.geometry.block_anchored_window is False
+
+    mx.random.seed(31)
+    feats = [
+        (mx.random.normal((1, 12, 128)) * 0.25).astype(mx.float16) for _ in range(4)
+    ]
+    perturbed = [
+        mx.concatenate(
+            [(mx.random.normal((1, 5, 128)) * 5.0).astype(mx.float16), f[:, 5:, :]],
+            axis=1,
+        )
+        for f in feats
+    ]
+    proposer = BlockDraftProposer(
+        spec, num_draft_tokens=5, controller=SpeculativeDecodeController()
+    )
+    num_groups = bind_to_inkling2_groups(proposer, target_raw, torch.float16)
+    proposed = propose_after_prefixes(
+        proposer, num_groups, [feats, perturbed], [13, 13], 5
+    )
+    assert proposed is not None
+    np.testing.assert_array_equal(
+        proposed.draft_token_ids[0], proposed.draft_token_ids[1]
+    )
+
 
 @pytest.mark.parametrize(
     ("sample_from_anchor", "widths"),
@@ -271,8 +324,7 @@ def test_paged_dflash2_matches_unpaged_mlx_vlm_on_inkling2(
     spec = dflash2_spec(draft, target_model=target)
     assert spec.capture_factory(target).layer_ids == (0, 5, 7, 8)
 
-    # mlx-vlm keeps W - 1 prefix rows and the paged path keeps W, so stay within
-    # W - 1 = 7; the paged-cache suites pin the window boundary itself.
+    # Stay below W = 16 where mlx-vlm's block-anchored W - 1 and per-query W agree.
     features_by_req = [
         [
             (mx.random.normal((1, length, 128)) * 0.2).astype(mx.float16)

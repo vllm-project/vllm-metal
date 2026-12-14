@@ -315,16 +315,17 @@ def parse_dflash2_config(
         if dflash_sub is not None
         else merged.get("sliding_window")
     )
-    if has_sliding and (type(sliding_window) is not int or sliding_window < 1):
-        raise ValueError("DFlash2 sliding_attention layers require a positive window")
+    if has_sliding and (type(sliding_window) is not int or sliding_window < block_size):
+        raise ValueError(
+            "DFlash2 sliding_attention layers require an integer window >= block_size"
+        )
     if is_speculators:
         backbone_use_sw = raw["transformer_layer_config"].get(
             "use_sliding_window", has_sliding
         )
         if backbone_use_sw is not has_sliding:
             raise ValueError("Conflicting DFlash2 sliding-window settings")
-    # Paged attention keeps W prefix rows before the anchor, the block-anchored
-    # rule of Speculators before vllm-project/speculators#1346.
+    # Per-query window W: block position j sees W - 1 - j prefix rows plus the block.
     context_windows = tuple(
         int(sliding_window) if lt == "sliding_attention" else None for lt in layer_types
     )
@@ -337,12 +338,17 @@ def parse_dflash2_config(
     target_text = nested_target if isinstance(nested_target, Mapping) else target_config
     if target_text.get("hidden_size") != hidden_size:
         raise ValueError("DFlash2 target hidden_size mismatch")
-    # vLLM's Inkling config moves the stored (padded) size to padded_vocab_size
-    # and rewrites vocab_size to the unpadded size.
-    target_vocab = target_text.get("padded_vocab_size", target_text.get("vocab_size"))
+    # vLLM configs that split padding store the padded size in padded_vocab_size
+    # and rewrite vocab_size to the unpadded size; other configs serialize None.
+    padded_vocab = target_text.get("padded_vocab_size")
+    target_vocab = (
+        target_text.get("vocab_size") if padded_vocab is None else padded_vocab
+    )
     if target_vocab != vocab_size:
         raise ValueError("DFlash2 target vocab_size mismatch")
     unpadded_vocab = target_text.get("unpadded_vocab_size")
+    if unpadded_vocab is None and padded_vocab is not None:
+        unpadded_vocab = target_text.get("vocab_size")
     if unpadded_vocab is None:
         proposal_vocab_size = vocab_size
     else:
@@ -646,6 +652,7 @@ def dflash2_spec(
             context_windows=meta.context_windows,
             causal_blocks=meta.causal_blocks,
             activation_dtype=activation_dtype,
+            block_anchored_window=False,
         ),
         mixer=ConcatLinearMixer(
             model.fc, model.hidden_norm, num_layers=cfg.num_hidden_layers
