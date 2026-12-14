@@ -30,11 +30,11 @@ from tests.test_block_draft_proposer import (
 from tests.test_dflash_paged import make_cache
 from tests.test_dspark_paged import make_cache as make_dspark_cache
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
-from vllm_metal.v1.dflash import dflash_spec
-from vllm_metal.v1.dspark import dspark_spec
 from vllm_metal.v1.model_runner import RequestState
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
+from vllm_metal.v1.spec_decode.dflash import dflash_spec
+from vllm_metal.v1.spec_decode.dspark import dspark_spec
 
 
 @pytest.fixture(params=["dflash", "dspark"])
