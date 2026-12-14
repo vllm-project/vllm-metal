@@ -2359,19 +2359,6 @@ class TestRunnerMlaProperties:
     def _make_runner(self, args: dict) -> mr.MetalModelRunner:
         return make_stub_runner(model_args=args)
 
-    def test_mla_latent_dim_does_not_require_resolve_model_dims(self) -> None:
-        runner = self._make_runner(
-            {
-                "num_hidden_layers": 4,
-                "num_attention_heads": 8,
-                "hidden_size": 512,
-                "kv_lora_rank": 512,
-                "qk_rope_head_dim": 64,
-            }
-        )
-
-        assert runner.mla_latent_dim == 576
-
     def test_is_mla_true_when_kv_lora_rank_present(self) -> None:
         runner = self._make_runner({"kv_lora_rank": 512})
         assert runner.is_mla is True

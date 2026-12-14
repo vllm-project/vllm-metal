@@ -662,11 +662,7 @@ class ModelLifecycle:
 
         runner = self._runner
         runner.num_layers = int(num_layers)
-        runner.num_attention_heads = (
-            int(num_attention_heads) if num_attention_heads is not None else None
-        )
         runner.num_kv_heads = int(num_kv_heads)
-        runner.hidden_size = int(hidden_size) if hidden_size is not None else None
         runner.head_dim = int(head_dim)
 
         if runner.is_mla:
