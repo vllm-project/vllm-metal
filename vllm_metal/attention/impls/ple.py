@@ -70,7 +70,7 @@ class PLEPagedWrapper(nn.Module):
 
         if boundaries == list(range(num_requests + 1)):
             # One token per request: a single batched call.
-            outputs, tails, contexts = self._run(
+            outputs, tails, contexts = self._forward_with_state(
                 hidden_states.reshape(num_requests, 1, -1),
                 input_ids.reshape(num_requests, 1),
                 tails,
@@ -79,7 +79,7 @@ class PLEPagedWrapper(nn.Module):
             outputs = outputs.reshape(1, num_requests, -1)
         else:
             runs = [
-                self._run(
+                self._forward_with_state(
                     hidden_states[:, start:end],
                     input_ids[:, start:end],
                     tails[request : request + 1],
@@ -95,7 +95,7 @@ class PLEPagedWrapper(nn.Module):
         state_cache.write_recurrent_rows(cache_idx, contexts.astype(mx.float32), ids)
         return outputs
 
-    def _run(
+    def _forward_with_state(
         self,
         hidden_states: mx.array,
         input_ids: mx.array,
