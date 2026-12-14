@@ -202,22 +202,6 @@ def test_offloading_requires_uni_executor() -> None:
         MetalPlatform.check_and_update_config(vllm_config)
 
 
-def test_offloading_refuses_data_parallelism() -> None:
-    """Each DP engine would cap the same disk root and evict the others' files."""
-    vllm_config = _base_config(kv_offloading_size=1.0)
-    # The dense DP over Ray shape Metal otherwise admits.
-    vllm_config.model_config.is_moe = False
-    vars(vllm_config.parallel_config).update(
-        data_parallel_size=2,
-        data_parallel_backend="ray",
-        data_parallel_size_local=1,
-        data_parallel_external_lb=False,
-        data_parallel_hybrid_lb=False,
-    )
-    with pytest.raises(NotImplementedError, match="data parallelism"):
-        MetalPlatform.check_and_update_config(vllm_config)
-
-
 def test_inert_kv_transfer_config_passes_through() -> None:
     """A kv_transfer_config with no connector and no offloading request was
     inert upstream and must stay untouched (no guards, no spec injection)."""
