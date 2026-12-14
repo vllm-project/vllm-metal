@@ -800,7 +800,8 @@ class TestModelLifecycle:
 
         assert runner.model is fake_model
         assert runner.model_args["vocab_size"] == 32000
-        assert runner.hidden_size == 4096
+        assert runner.num_layers == 32
+        assert runner.head_dim == 128
         assert runner.kv_cache_dtype is not None
 
     def test_load_wires_gemma4_mtp_assistant_after_target_dims(
@@ -813,7 +814,7 @@ class TestModelLifecycle:
 
         class _StubGemma4MTPAssistantLoader:
             def load_if_needed(self, **kwargs: object) -> object:
-                call_time_dims.append((runner.hidden_size, runner.head_dim))
+                call_time_dims.append((runner.num_layers, runner.head_dim))
                 calls.append(kwargs)
                 return runtime
 
@@ -845,8 +846,8 @@ class TestModelLifecycle:
         call = calls[0]
         assert call["speculative_config"] is speculative_config
         assert call["target_model_args"] == runner.model_args
-        assert call_time_dims == [(4096, 128)]
-        assert runner.hidden_size == 4096
+        assert call_time_dims == [(32, 128)]
+        assert runner.num_layers == 32
 
     def test_load_clears_stale_gemma4_mtp_assistant_before_reload(
         self,
@@ -993,7 +994,6 @@ class TestModelLifecycle:
         assert runner.model is fake_model
         assert runner.num_layers == _TEXT_MODEL_ARGS["num_hidden_layers"]
         assert runner.num_kv_heads == _TEXT_MODEL_ARGS["num_key_value_heads"]
-        assert runner.hidden_size == _TEXT_MODEL_ARGS["hidden_size"]
         assert runner.head_dim == (
             _TEXT_MODEL_ARGS["hidden_size"] // _TEXT_MODEL_ARGS["num_attention_heads"]
         )
@@ -1608,7 +1608,6 @@ class TestResolveModelDims:
 
         assert runner.num_kv_heads == 1
         assert runner.head_dim == expected_head_dim
-        assert runner.mla_latent_dim == expected_head_dim
 
     def test_missing_dims_raise(self) -> None:
         lifecycle, _ = _make_lifecycle(model_args={"num_hidden_layers": 32})

@@ -61,7 +61,6 @@ from vllm_metal.attention.context import (
 )
 from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
 from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
-from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.impls.mm_prefix import image_block_path
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
@@ -454,7 +453,6 @@ class MetalModelRunner:
 
         # Paged attention state (set by worker during cache initialization)
         self._paged_attention_runtime: PagedAttentionRuntime | None = None
-        self._paged_block_size: int = 0
         self._paged_scheduler_group_indices: tuple[int, ...] = ()
         self._paged_group_block_sizes: tuple[int, ...] = ()
         self._paged_state_group_indices: tuple[int, ...] = ()
@@ -635,19 +633,6 @@ class MetalModelRunner:
                 return self._multimodal_adapter.text_model()
             return self._model_adapter.text_model(self.model)
         return self.model
-
-    @property
-    def mla_latent_dim(self) -> int:
-        """Combined latent dimension for MLA cache: kv_lora_rank + qk_rope_head_dim.
-
-        Only valid when is_mla is True. Derived directly from model_args so
-        callers do not depend on resolved runtime head_dim overrides.
-        """
-        if not self.is_mla:
-            raise AttributeError("mla_latent_dim is only valid for MLA models")
-        return int(self.model_args["kv_lora_rank"]) + int(
-            self.model_args.get("qk_rope_head_dim", MLA_DEFAULT_QK_ROPE_HEAD_DIM)
-        )
 
     def validate_paged_attention_support(self) -> None:
         """Validate that the loaded model can run on the paged-attention path."""
@@ -1326,15 +1311,9 @@ class MetalModelRunner:
         """Return the installed paged-attention backend, if any."""
         return self._paged_attention_runtime
 
-    def install_paged_attention_runtime(
-        self,
-        backend: PagedAttentionRuntime,
-        *,
-        block_size: int,
-    ) -> None:
+    def install_paged_attention_runtime(self, backend: PagedAttentionRuntime) -> None:
         """Record the initialized paged-attention backend owned by this runner."""
         self._paged_attention_runtime = backend
-        self._paged_block_size = block_size
         self._paged_scheduler_group_indices = backend.kv_scheduler_group_indices()
         self._paged_group_block_sizes = backend.kv_group_block_sizes()
         self._paged_state_group_indices = backend.state_scheduler_group_indices()
@@ -1367,18 +1346,6 @@ class MetalModelRunner:
                 f"{missing_group_indices}"
             )
         return [list(block_ids[index]) for index in group_indices]
-
-    def install_gemma4_mtp_kv_sharing(
-        self,
-        backend: PagedAttentionRuntime,
-        *,
-        block_size: int,
-    ) -> None:
-        """Wire Gemma4 MTP assistant sharing after paged cache initialization."""
-        self._cache_policy.install_gemma4_mtp_kv_sharing(
-            backend,
-            block_size=block_size,
-        )
 
     def install_drafter(self) -> None:
         """Install or bind the configured drafter after cache planning."""

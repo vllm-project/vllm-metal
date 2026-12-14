@@ -422,14 +422,14 @@ class TestV1MetalModelRunnerSampleTokens:
 
 class TestPagedBlockIds:
     def test_copies_only_runtime_scheduler_groups(self) -> None:
-        runner = make_stub_runner(_paged_block_size=4)
+        runner = make_stub_runner(block_size=4)
 
         block_ids = runner._copy_paged_block_ids(([1, 2], [9]))
 
         assert block_ids == [[1, 2]]
 
     def test_rejects_missing_runtime_scheduler_group(self) -> None:
-        runner = make_stub_runner(_paged_block_size=4)
+        runner = make_stub_runner(block_size=4)
         runner._paged_scheduler_group_indices = (1,)
 
         with pytest.raises(ValueError, match="required cache groups"):
@@ -440,7 +440,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
     def _make_runner(self) -> mr.MetalModelRunner:
         return make_stub_runner(
             model_args={"vocab_size": 16},
-            _paged_block_size=4,
+            block_size=4,
         )
 
     def _make_state(
@@ -561,7 +561,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner.vllm_config = self._make_gemma4_mtp_config()
         runner._drafter = Gemma4MTPProposer(runner)
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_request_seq_lens["r0"] = 1
 
         captured: dict[str, object] = {}
@@ -628,7 +627,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner.vllm_config = self._make_gemma4_mtp_config()
         runner._drafter = Gemma4MTPProposer(runner)
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_request_seq_lens["r0"] = 1
 
         captured: dict[str, object] = {}
@@ -676,7 +674,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
     ) -> None:
         runner = self._make_runner()
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_request_seq_lens["r0"] = 1
 
         captured: dict[str, object] = {}
@@ -731,7 +728,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner = self._make_runner()
         runner._paged_attention_runtime = runtime
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_group_block_sizes = (4,)
         runner._paged_request_seq_lens["r0"] = 1
         monkeypatch.setattr(
@@ -778,7 +774,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             _paged_attention_runtime=backend,
         )
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_group_block_sizes = (4,)
         runner._paged_scheduler_group_indices = (0,)
         scheduler_output = self._make_scheduler_output({"p0": 1, "p1": 1}, {})
@@ -824,7 +819,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner.vllm_config = self._make_gemma4_mtp_config()
         runner._drafter = Gemma4MTPProposer(runner)
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_request_seq_lens["r0"] = 1
 
         captured: dict[str, object] = {}
@@ -881,7 +875,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner.vllm_config = self._make_gemma4_mtp_config()
         runner._drafter = Gemma4MTPProposer(runner)
         runner.num_layers = 0
-        runner._paged_block_size = 4
 
         captured: dict[str, object] = {}
 
@@ -946,7 +939,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner.vllm_config = self._make_gemma4_mtp_config()
         runner._drafter = Gemma4MTPProposer(runner)
         runner.num_layers = 0
-        runner._paged_block_size = 4
 
         captured: dict[str, object] = {}
 
@@ -1984,7 +1976,7 @@ class TestV1MetalModelRunnerGDNSubmit:
             _paged_attention_runtime=runtime,
             _is_pooling=True,
             _pooling_backend=PoolingForwardBackendStub(pooling_hidden_states),
-            _paged_block_size=4,
+            block_size=4,
             num_layers=0,
         )
         monkeypatch.setattr(mr.mx, "async_eval", lambda *args: submitted.append(args))
@@ -2024,7 +2016,7 @@ class TestV1MetalModelRunnerGDNSubmit:
             _paged_attention_runtime=self.make_runtime_with_side_effects(),
             _is_pooling=True,
             _pooling_backend=backend,
-            _paged_block_size=4,
+            block_size=4,
             num_layers=0,
         )
         runner.model_config.hf_config = SimpleNamespace(is_causal=is_causal)
@@ -2065,7 +2057,7 @@ class TestV1MetalModelRunnerGDNSubmit:
         runtime = self.make_runtime_with_side_effects()
         runner = make_stub_runner(
             _paged_attention_runtime=runtime,
-            _paged_block_size=4,
+            block_size=4,
             num_layers=0,
         )
         runner.pp = SimpleNamespace(size=2, is_last=False)
@@ -2250,7 +2242,6 @@ class TestV1MetalModelRunnerGDNLifecycle:
         runtime = HybridRuntimeStub(cache)
         runner = make_stub_runner(_paged_attention_runtime=runtime)
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_group_block_sizes = (4,)
         runner._paged_scheduler_group_indices = (0,)
         runner._paged_request_seq_lens["decode-0"] = 1
@@ -2368,19 +2359,6 @@ class TestRunnerMlaProperties:
     def _make_runner(self, args: dict) -> mr.MetalModelRunner:
         return make_stub_runner(model_args=args)
 
-    def test_mla_latent_dim_does_not_require_resolve_model_dims(self) -> None:
-        runner = self._make_runner(
-            {
-                "num_hidden_layers": 4,
-                "num_attention_heads": 8,
-                "hidden_size": 512,
-                "kv_lora_rank": 512,
-                "qk_rope_head_dim": 64,
-            }
-        )
-
-        assert runner.mla_latent_dim == 576
-
     def test_is_mla_true_when_kv_lora_rank_present(self) -> None:
         runner = self._make_runner({"kv_lora_rank": 512})
         assert runner.is_mla is True
@@ -2463,7 +2441,7 @@ class TestStartPagedForwardSelectiveLogits:
     def _make_runner(self, **attrs) -> mr.MetalModelRunner:
         return make_stub_runner(
             model_args={"vocab_size": 16},
-            _paged_block_size=4,
+            block_size=4,
             num_layers=0,
             **{"_selective_logits_supported": True, **attrs},
         )
@@ -3910,7 +3888,6 @@ class TestDeferredDecodeSampleThreading:
         # Arrange
         runner = make_stub_runner(model=SimpleNamespace())
         runner.num_layers = 0
-        runner._paged_block_size = 4
         state = self._decode_state("r0")
         runner._paged_request_seq_lens = {"r0": 1}
         runner._execute_model_state = self._paged_state(runner, [("r0", state)])
@@ -4258,7 +4235,6 @@ class TestIntermediateBodyOnlyForward:
 
         runner = make_stub_runner(model=SimpleNamespace(model=body))
         runner.num_layers = 0
-        runner._paged_block_size = 4
 
         def unexpected_target_forward(*args, **kwargs):
             raise AssertionError("intermediate-only step must not run lm_head")
@@ -4304,7 +4280,6 @@ class TestIntermediateBodyOnlyForward:
 
         runner = make_stub_runner(model=SimpleNamespace(model=body))
         runner.num_layers = 0
-        runner._paged_block_size = 4
         prefill_reqs = [self._intermediate_prefill_request()]
         decode_reqs: list[tuple[str, mr.RequestState]] = []
         scheduled = {"r0": 2}
@@ -4377,7 +4352,6 @@ class TestIntermediateBodyOnlyForward:
         captured: dict[str, object] = {}
         runner = make_stub_runner(model=SimpleNamespace())
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._intermediate_forward_supported = False
 
         def fake_target_forward(
@@ -4448,7 +4422,6 @@ class TestIntermediateBodyOnlyForward:
 
         runner = make_stub_runner(model=SimpleNamespace(model=body))
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._drafter = SimpleNamespace(
             needs_target_hidden_states=lambda decode_segments, has_final_prefill: True
         )
@@ -5059,7 +5032,7 @@ class TestRequestAdmission:
         runner = make_stub_runner(
             model_args={"vocab_size": 8},
             _paged_attention_runtime=ForwardOutputRuntimeStub([]),
-            _paged_block_size=16,
+            block_size=16,
             _intermediate_forward_supported=False,
             _sampler=Sampler(),
             num_layers=0,
@@ -5116,7 +5089,7 @@ class TestRequestAdmission:
         runner = make_stub_runner(
             model_args={"vocab_size": 8},
             _paged_attention_runtime=ForwardOutputRuntimeStub([]),
-            _paged_block_size=16,
+            block_size=16,
             _sampler=Sampler(),
             num_layers=0,
         )
@@ -5156,7 +5129,7 @@ class TestRequestAdmission:
         runner = make_stub_runner(
             pp=SimpleNamespace(size=2, is_last=False),
             _paged_attention_runtime=ForwardOutputRuntimeStub([]),
-            _paged_block_size=16,
+            block_size=16,
         )
         forward = Mock()
         monkeypatch.setattr(runner, "_start_paged_forward", forward)
@@ -5195,9 +5168,7 @@ def test_paged_step_maps_each_state_kind_to_its_own_block(monkeypatch) -> None:
     gdn, conv = runtime.state_caches
     runner = make_stub_runner(tokenizer=object(), is_hybrid=True)
     runner.num_layers = len(plan.layers.layer_roles)
-    runner.install_paged_attention_runtime(
-        runtime, block_size=runtime.kv_group_block_sizes()[0]
-    )
+    runner.install_paged_attention_runtime(runtime)
     gdn_block, conv_block = 3, 5
     runner._state_block_ids_by_req["p0"] = [[gdn_block], [conv_block]]
     prefill = mr.PrefillRequest(
