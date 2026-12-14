@@ -11,7 +11,6 @@ import mlx.core as mx
 from vllm_metal.attention.block_tables import build_block_tables
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.attention.impls.bidi_prefill import gather_kv
 from vllm_metal.metal import get_ops
 from vllm_metal.v1.dflash import DFlashModel
 from vllm_metal.v1.proposer import validate_scheduler_blocks
@@ -81,6 +80,33 @@ class BlockDraftPagedCache:
         if self.cache.dtype != model.fc.weight.dtype:
             raise ValueError("Block draft KV must preserve the checkpoint precision")
 
+        def project_and_scatter(features, keys, values, offsets, slot_mapping):
+            context = model.hidden_norm(model.fc(mx.concatenate(features, axis=-1)))
+            updated_keys, updated_values = [], []
+            for i, layer in enumerate(model.layers):
+                attn = layer.self_attn
+                k = attn.k_norm(
+                    attn.k_proj(context).reshape(
+                        -1, cfg.num_key_value_heads, cfg.head_dim
+                    )
+                )
+                # Treat packed tokens as a batch of one-token rows, allowing each
+                # request's absolute position to be passed to native RoPE.
+                k = model.rope(k[:, :, None, :], offset=offsets)[:, :, 0, :]
+                v = attn.v_proj(context).reshape(k.shape)
+                k, v = get_ops().reshape_and_cache(
+                    k,
+                    v,
+                    keys[i],
+                    values[i],
+                    slot_mapping,
+                )
+                updated_keys.append(k)
+                updated_values.append(v)
+            return tuple(updated_keys), tuple(updated_values)
+
+        self._write_context = mx.compile(project_and_scatter)
+
     def _slots(self, blocks: Sequence[int], start: int, count: int) -> list[int]:
         validate_scheduler_blocks(
             "Block draft", blocks, self.block_size, total_positions=start + count
@@ -123,28 +149,17 @@ class BlockDraftPagedCache:
             raise ValueError(
                 "Block draft features must match the committed rows and checkpoint precision"
             )
-        context = self.model.hidden_norm(
-            self.model.fc(mx.concatenate(features, axis=-1))
-        )
         offsets = mx.array(positions, dtype=mx.int32)
         slot_mapping = mx.array(slots, dtype=mx.int64)
-        for i, layer in enumerate(self.model.layers):
-            attn = layer.self_attn
-            keys = attn.k_norm(
-                attn.k_proj(context).reshape(-1, cfg.num_key_value_heads, cfg.head_dim)
-            )
-            # Treat packed tokens as a batch of one-token rows, allowing each
-            # request's absolute position to be passed to native RoPE.
-            keys = self.model.rope(keys[:, :, None, :], offset=offsets)[:, :, 0, :]
-            values = attn.v_proj(context).reshape(keys.shape)
-            keys, values = get_ops().reshape_and_cache(
-                keys,
-                values,
-                self.cache.key_caches[i],
-                self.cache.value_caches[i],
-                slot_mapping,
-            )
-            self.cache.replace_layer_cache(i, keys, values)
+        keys, values = self._write_context(
+            tuple(features),
+            tuple(self.cache.key_caches),
+            tuple(self.cache.value_caches),
+            offsets,
+            slot_mapping,
+        )
+        for i, (k, v) in enumerate(zip(keys, values, strict=True)):
+            self.cache.replace_layer_cache(i, k, v)
 
     def compile_block(
         self,
@@ -159,7 +174,6 @@ class BlockDraftPagedCache:
         ``finish`` receives unnormalized block states and the anchor IDs, so
         each checkpoint keeps its own prediction alignment and normalization.
         Fixed-size block tables and device offsets allow replay as context grows.
-        Sliding layers gather only a bucket covering the longest live window.
         Scatter outputs remain explicit dependencies of the shared storage.
         """
         model = self.model
@@ -167,9 +181,8 @@ class BlockDraftPagedCache:
         if type(width) is not int or not 1 <= width <= cfg.block_size:
             raise ValueError("Block draft width must fit the trained block_size")
         table_width = (self.max_model_len + self.block_size - 1) // self.block_size
-        max_window = max((w or 0 for w in model.context_windows), default=0)
 
-        def forward(anchors, keys, values, tables, offsets, slots, ranges, positions):
+        def forward(anchors, keys, values, tables, offsets, slots, ranges):
             h = embed(anchors)
             model.validate_embeddings(h, 0)
             if h.shape[:2] != (anchors.shape[0], width) or h.dtype != self.cache.dtype:
@@ -201,29 +214,26 @@ class BlockDraftPagedCache:
                     slots,
                 )
                 window = model.context_windows[i]
-                if window is None:
-                    # Inclusive bounds: every row sees the committed prefix
-                    # and every row in its own block.
-                    out = get_ops().paged_attention_primitive(
-                        q.reshape(-1, cfg.num_attention_heads, cfg.head_dim),
-                        k,
-                        v,
-                        cfg.num_key_value_heads,
-                        attn.scale,
-                        0.0,
-                        tables,
-                        lengths,
-                        boundaries,
-                        self.block_size,
-                        self.max_model_len,
-                        -1,
-                        # A one-position block has no future block rows.
-                        mm_prefix_ranges=ranges if width > 1 else None,
-                    )
-                else:
-                    out = self._window_attention(
-                        q, k, v, tables, offsets, i, window, positions
-                    )
+                bidi_block = width > 1 and not (
+                    window is not None and model.causal_blocks
+                )
+                out = get_ops().paged_attention_primitive(
+                    q.reshape(-1, cfg.num_attention_heads, cfg.head_dim),
+                    k,
+                    v,
+                    cfg.num_key_value_heads,
+                    attn.scale,
+                    0.0,
+                    tables,
+                    lengths,
+                    boundaries,
+                    self.block_size,
+                    self.max_model_len,
+                    -1 if window is None else window,
+                    # A one-position block has no future block rows.
+                    mm_prefix_ranges=ranges if bidi_block else None,
+                    block_anchored_window=window is not None,
+                )
                 h = h + attn.o_proj(out.reshape(batch, width, -1))
                 h = h + layer.mlp(layer.post_attention_layernorm(h))
                 updated_keys.append(k)
@@ -253,18 +263,6 @@ class BlockDraftPagedCache:
                 raise ValueError(
                     "Block draft currently requires a native cache block size"
                 )
-            span = 0
-            if max_window:
-                needed = min(max(offsets), max_window) + width
-                boundary = max(1024, 1 << (needed - 1).bit_length())
-                # Power-of-two buckets bound compiled shapes. Avoid padding
-                # across MLX vector SDPA's reduction boundaries at >=1024.
-                span = min(
-                    max(256, 1 << (needed - 1).bit_length()),
-                    boundary - (needed != boundary),
-                    max_window + width,
-                    self.max_model_len,
-                )
             result, keys, values = compiled(
                 anchors,
                 tuple(self.cache.key_caches),
@@ -273,50 +271,9 @@ class BlockDraftPagedCache:
                 mx.array(offsets, dtype=mx.int32),
                 mx.array(slots, dtype=mx.int64),
                 mx.array(ranges, dtype=mx.int32),
-                mx.arange(span, dtype=mx.int32),
             )
             for i, (k, v) in enumerate(zip(keys, values, strict=True)):
                 self.cache.replace_layer_cache(i, k, v)
             return result
 
         return draft
-
-    def _window_attention(self, q, k, v, tables, offsets, layer_idx, window, indices):
-        """Speculators' prefix window is anchored at the block's first row.
-
-        The paged kernel's moving window has different semantics. Gather only
-        this bounded span and apply the checkpoint's within-block mask instead.
-        """
-        # TODO: Support block-anchored sliding masks in paged attention to avoid
-        # gathering KV into dense tensors before SDPA.
-        batch, width, _, head_dim = q.shape
-        span = min(window + width, indices.size)
-        positions = mx.maximum(offsets - window, 0)[:, None] + indices[:span]
-        valid = positions < (offsets + width)[:, None]
-        safe_positions = mx.where(valid, positions, 0)
-        blocks = mx.take_along_axis(tables, safe_positions // self.block_size, axis=1)
-        slots = (blocks * self.block_size + safe_positions % self.block_size).reshape(
-            -1
-        )
-        stride = self.cache.block_stride_for_layer(layer_idx)
-
-        def gather(cache):
-            rows = gather_kv(cache, slots, head_dim, stride).reshape(
-                batch, span, self.model.config.num_key_value_heads, head_dim
-            )
-            # Padding may read an uninitialized page. A mask alone cannot keep
-            # NaNs out of the softmax/value product.
-            return mx.where(valid[:, :, None, None], rows, 0).transpose(0, 2, 1, 3)
-
-        mask = valid[:, None, None, :]
-        if self.model.causal_blocks:
-            queries = offsets[:, None] + mx.arange(width)
-            mask = mask & (positions[:, None, None, :] <= queries[:, None, :, None])
-        out = mx.fast.scaled_dot_product_attention(
-            q.transpose(0, 2, 1, 3),
-            gather(k),
-            gather(v),
-            scale=head_dim**-0.5,
-            mask=mask,
-        )
-        return out.transpose(0, 2, 1, 3)
