@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Structured output (grammar / JSON-schema bitmask) support for the Metal paged path.
 
-Owns xgrammar bridging, bitmask application, and request-to-logit-row remapping.
+Applies xgrammar masks and maps requests to logit rows.
 ``model_runner.py`` stays orchestration-only and delegates here via
 ``MetalStructuredOutputApplier``.
 """
@@ -13,16 +13,14 @@ from typing import Any
 
 import mlx.core as mx
 import numpy as np
-import torch
 
 try:
-    import xgrammar as xgr
+    from xgrammar.kernels.apply_token_bitmask_mlx import apply_token_bitmask_mlx
 except ImportError:
-    xgr = None  # type: ignore[assignment]
+    apply_token_bitmask_mlx = None  # type: ignore[assignment]
 
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
-from vllm_metal.tensor_bridge import torch_to_mlx
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 
 
@@ -56,9 +54,7 @@ class MetalStructuredOutputApplier:
         - Decode request i  → row cu_seqlens[i] of logits[0]
         - Prefill request j → last-token row per sequence (from cu_seqlens)
 
-        The CPU/xgrammar bridge copies only the constrained rows (n_constrained × vocab)
-        rather than the full (total_tokens × vocab) plane, then scatters the
-        modified rows back into logits via MLX indexed assignment.
+        Only constrained rows are passed to xgrammar's MLX kernel.
 
         Args:
             scheduler_output: Used to guard against spec-decode requests when no
@@ -76,10 +72,10 @@ class MetalStructuredOutputApplier:
         Returns:
             Logits with forbidden token positions set to -inf, same shape and dtype.
         """
-        if xgr is None:
+        if apply_token_bitmask_mlx is None:
             raise RuntimeError(
                 "xgrammar is required for structured output. "
-                "Install it with: pip install xgrammar"
+                "Install the vLLM-pinned version with MLX kernel support."
             )
 
         assert logits.ndim == 3 and logits.shape[0] == 1, (
@@ -229,30 +225,13 @@ class MetalStructuredOutputApplier:
         if not constrained:
             return logits
 
-        # --- CPU/xgrammar bridge: operate only on constrained rows ---
-        #
-        # Copy only the n_constrained rows (not total_tokens) to CPU float32.
-        # Explicit float32 cast: numpy has no bfloat16 dtype, and np.array()
-        # forces MLX evaluation, producing an independent writable copy.
-        original_dtype = logits.dtype
-        logit_rows = [logit_row for logit_row, _ in constrained]
-        rows_np = np.array(
-            logits[0, logit_rows, :].astype(mx.float32)
-        )  # (n_constrained, vocab)
-        rows_torch = torch.from_numpy(rows_np)
-
-        bitmask_rows = [bitmask_row for _, bitmask_row in constrained]
-        rows_bitmask = torch.from_numpy(grammar_bitmask[bitmask_rows])
-        # Both tensors are compact CPU batches with matching row order.
-        xgr.apply_token_bitmask_inplace(rows_torch, rows_bitmask)
-
-        # xgrammar has finished writing these local rows; MLX can share them.
-        rows_mlx = torch_to_mlx(rows_torch).astype(
-            original_dtype
-        )  # (n_constrained, vocab)
-
-        # logits[0] produces a new lazy computation node (not a Python alias of
-        # logits), so __setitem__ here does not mutate the caller-held logits array.
-        result_2d = logits[0]
-        result_2d[logit_rows] = rows_mlx
-        return result_2d[None]  # Restore (1, total_tokens, vocab) shape
+        logit_rows = [row for row, _ in constrained]
+        bitmask_rows = [row for _, row in constrained]
+        rows = logits[0, logit_rows, :]
+        # Advanced indexing snapshots the scheduler buffer before lazy evaluation.
+        masked = apply_token_bitmask_mlx(
+            mx.array(grammar_bitmask[bitmask_rows]), rows, rows.shape[-1]
+        )
+        result = logits[0]
+        result[logit_rows] = masked
+        return result[None]
