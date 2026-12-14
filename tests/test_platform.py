@@ -241,6 +241,36 @@ class TestMetalPlatform:
         MetalPlatform.check_and_update_config(first)
         MetalPlatform.check_and_update_config(second)
 
+    def test_turboquant_is_scoped_to_its_engine(self, monkeypatch) -> None:
+        """An earlier engine's TurboQuant does not refuse a speech-to-text one."""
+        first = self._detection_platform_config(model="llama", model_type="llama")
+        first.additional_config = {"turboquant": True}
+        second = self._detection_platform_config()
+        second.additional_config = {"turboquant": False}
+        reset_config()
+        try:
+            self._patch_stt_resolution(monkeypatch, is_stt=False)
+            MetalPlatform.check_and_update_config(first)
+            self._patch_stt_resolution(monkeypatch, is_stt=True)
+            MetalPlatform.check_and_update_config(second)
+        finally:
+            reset_config()
+
+    def test_refused_config_keeps_diffusion_request_validation(
+        self, monkeypatch
+    ) -> None:
+        """A refused engine does not change how the served one checks requests."""
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        monkeypatch.setattr(MetalPlatform, "_serves_diffusion", True)
+        refused = self._detection_platform_config(model="llama", model_type="llama")
+        refused.lora_config = LoRAConfig()
+        refused.additional_config = {"moe_expert_offload": {"cache_gb": 0.125}}
+        with pytest.raises(NotImplementedError, match="does not support LoRA"):
+            MetalPlatform.check_and_update_config(refused)
+
+        with pytest.raises(VLLMValidationError, match="top_p"):
+            MetalPlatform.validate_request({}, SamplingParams(top_p=0.9))
+
     @pytest.mark.parametrize(
         "additional_config,message",
         [

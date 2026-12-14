@@ -647,7 +647,8 @@ class MetalPlatform(Platform):
                     f"{DSPARK_DRAFT_QUANTIZATION_KEY} requires method='dspark'"
                 )
 
-        if config.apply_turboquant(add):
+        turboquant = config.apply_turboquant(add)
+        if turboquant:
             logger.info(
                 f"TurboQuant enabled via --additional-config: "
                 f"k_quant={config.k_quant}, v_quant={config.v_quant}"
@@ -670,7 +671,7 @@ class MetalPlatform(Platform):
                 "method such as ngram or draft_model."
             )
 
-        cls._serves_diffusion = model_config is not None and getattr(
+        serves_diffusion = model_config is not None and getattr(
             model_config, "is_diffusion", False
         )
         # Refuse features on paths that do not serve them before any worker or
@@ -678,8 +679,8 @@ class MetalPlatform(Platform):
         modes = active_modes(
             vllm_config,
             backend=backend,
-            turboquant=config.turboquant,
-            serves_diffusion=cls._serves_diffusion,
+            turboquant=turboquant,
+            serves_diffusion=serves_diffusion,
         )
         refuse_unserved(modes)
         if Mode.SLEEP in modes:
@@ -820,7 +821,8 @@ class MetalPlatform(Platform):
                 "scheduling; disabled async_scheduling."
             )
 
-        if cls._serves_diffusion:
+        cls._serves_diffusion = serves_diffusion
+        if serves_diffusion:
             cls._check_diffusion_config(vllm_config)
 
         if model_config is not None and model_config.is_hybrid:

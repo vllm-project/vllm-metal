@@ -69,8 +69,9 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
         }
     ),
     # Experts stream into the SwitchGLU and SwitchMLP layers of one in-process
-    # mlx-lm generation model. Pipeline stages split that model, and data
-    # parallelism and diffusion serve dense models only.
+    # mlx-lm generation model. Pipeline stages split that model, data
+    # parallelism serves dense models only, and the diffusion model loads
+    # through MLX-VLM.
     Mode.MOE_OFFLOAD: frozenset(),
     # The diffusion decoder's bidirectional canvas needs the mm_prefix kernel
     # or the recompute, and neither reads a TurboQuant cache.
