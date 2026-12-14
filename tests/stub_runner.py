@@ -188,6 +188,7 @@ def make_stub_runner(
     *,
     model_args: dict[str, Any] | None = None,
     is_hybrid: bool = False,
+    block_size: int | None = None,
     **attrs: Any,
 ) -> mr.MetalModelRunner:
     """Create a ``MetalModelRunner`` stub without running ``__init__``.
@@ -240,7 +241,6 @@ def make_stub_runner(
         "_paged_attention_runtime": None,
         "hybrid_runtime_plan": None,
         "inkling2_plan": None,
-        "_paged_block_size": 0,
         "_paged_scheduler_group_indices": (),
         "_paged_group_block_sizes": (),
         "_paged_state_group_indices": (),
@@ -280,9 +280,9 @@ def make_stub_runner(
     if "vllm_config" not in attrs:
         runner.vllm_config.model_config = runner.model_config
         runner.vllm_config.cache_config = runner.cache_config
-    if "_paged_block_size" in attrs and "_paged_group_block_sizes" not in attrs:
+    if block_size is not None and "_paged_group_block_sizes" not in attrs:
         runner._paged_scheduler_group_indices = (0,)
-        runner._paged_group_block_sizes = (attrs["_paged_block_size"],)
+        runner._paged_group_block_sizes = (block_size,)
     runner_type = getattr(runner.model_config, "runner_type", None)
     if "_is_pooling" not in attrs:
         runner._is_pooling = runner_type == "pooling"

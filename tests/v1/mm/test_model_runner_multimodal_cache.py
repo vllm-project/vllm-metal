@@ -96,7 +96,7 @@ def _paged_runner_with_encoder_cache():
         _paged_attention_runtime=SDPAPagedAttentionRuntime(
             block_size=16, dtype=mx.float32
         ),
-        _paged_block_size=16,
+        block_size=16,
     )
     runner._start_paged_forward = MagicMock()
     return runner

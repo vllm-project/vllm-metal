@@ -694,9 +694,7 @@ class ModelCachePolicy:
             inkling_runtime.initialize_from_config(kv_cache_config)
             inkling_runtime.patch_model(self._runner.model)
             block_size = inkling_runtime.kv_group_block_sizes()[0]
-            self._runner.install_paged_attention_runtime(
-                inkling_runtime, block_size=block_size
-            )
+            self._runner.install_paged_attention_runtime(inkling_runtime)
             self._bind_and_install_drafter(
                 inkling_runtime.storage, kv_cache_config, block_size=block_size
             )
@@ -705,9 +703,7 @@ class ModelCachePolicy:
             runtime = self._build_hybrid_backend()
             runtime.initialize_from_config(kv_cache_config)
             runtime.patch_model(self._runner.model)
-            self._runner.install_paged_attention_runtime(
-                runtime, block_size=self._runner.cache_config.block_size
-            )
+            self._runner.install_paged_attention_runtime(runtime)
             self._runner.install_drafter()
             return
         model_layer_names = self._attention_layer_names()
@@ -722,7 +718,7 @@ class ModelCachePolicy:
         n_patched = runtime.patch_model(self._runner.model)
         block_size = runtime.kv_group_block_sizes()[0]
         self.install_gemma4_mtp_kv_sharing(runtime, block_size=block_size)
-        self._runner.install_paged_attention_runtime(runtime, block_size=block_size)
+        self._runner.install_paged_attention_runtime(runtime)
         self._bind_and_install_drafter(
             runtime.storage, kv_cache_config, block_size=block_size
         )

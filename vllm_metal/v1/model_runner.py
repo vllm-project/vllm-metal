@@ -454,7 +454,6 @@ class MetalModelRunner:
 
         # Paged attention state (set by worker during cache initialization)
         self._paged_attention_runtime: PagedAttentionRuntime | None = None
-        self._paged_block_size: int = 0
         self._paged_scheduler_group_indices: tuple[int, ...] = ()
         self._paged_group_block_sizes: tuple[int, ...] = ()
         self._paged_state_group_indices: tuple[int, ...] = ()
@@ -1326,15 +1325,9 @@ class MetalModelRunner:
         """Return the installed paged-attention backend, if any."""
         return self._paged_attention_runtime
 
-    def install_paged_attention_runtime(
-        self,
-        backend: PagedAttentionRuntime,
-        *,
-        block_size: int,
-    ) -> None:
+    def install_paged_attention_runtime(self, backend: PagedAttentionRuntime) -> None:
         """Record the initialized paged-attention backend owned by this runner."""
         self._paged_attention_runtime = backend
-        self._paged_block_size = block_size
         self._paged_scheduler_group_indices = backend.kv_scheduler_group_indices()
         self._paged_group_block_sizes = backend.kv_group_block_sizes()
         self._paged_state_group_indices = backend.state_scheduler_group_indices()
