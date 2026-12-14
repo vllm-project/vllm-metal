@@ -456,7 +456,7 @@ class TestNanbeigeCompat:
         assert config.num_loops == 2
 
 
-def _write_qwen4_moe_config(path) -> None:
+def _write_qwen4_moe_config(path, vision_config: dict | None) -> None:
     text_config = {
         "eos_token_id": 7,
         "hidden_size": 64,
@@ -481,7 +481,7 @@ def _write_qwen4_moe_config(path) -> None:
                 "architectures": ["Qwen4MoeForConditionalGeneration"],
                 "model_type": "qwen4_moe",
                 "text_config": {"model_type": "qwen4_moe_text", **text_config},
-                "vision_config": {"model_type": "qwen4_moe_vision", "depth": 1},
+                "vision_config": vision_config,
             }
         ),
         encoding="utf-8",
@@ -493,13 +493,20 @@ class TestQwen4MoeCompat:
     def without_qwen4_moe(self, metal_mlx_platform, monkeypatch):
         _hide_config_registration(monkeypatch, "qwen4_moe")
 
-    def test_checkpoint_config_loads_as_qwen4_exp_and_pickles(self, tmp_path) -> None:
+    @pytest.mark.parametrize(
+        "vision_config",
+        [{"model_type": "qwen4_moe_vision", "depth": 1}, None],
+        ids=["vision", "null-vision"],
+    )
+    def test_checkpoint_config_loads_as_qwen4_exp_and_pickles(
+        self, tmp_path, vision_config
+    ) -> None:
         """vllm.LLM sends the config to spawned EngineCore workers by pickle."""
         import pickle
 
         from transformers import AutoConfig
 
-        _write_qwen4_moe_config(tmp_path)
+        _write_qwen4_moe_config(tmp_path, vision_config)
         compat.register_model_compat()
         config = pickle.loads(pickle.dumps(AutoConfig.from_pretrained(tmp_path)))
 

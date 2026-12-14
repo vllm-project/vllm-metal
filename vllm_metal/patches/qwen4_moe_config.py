@@ -24,7 +24,8 @@ class Qwen4MoeConfig(PretrainedConfig):
 
         config_dict = copy.deepcopy(config_dict)
         for section in ("text", "vision"):
-            if f"{section}_config" in config_dict:
-                config_dict[f"{section}_config"]["model_type"] = f"qwen4_exp_{section}"
+            sub_config = config_dict.get(f"{section}_config")
+            if sub_config is not None:
+                sub_config["model_type"] = f"qwen4_exp_{section}"
         config_dict["model_type"] = "qwen4_exp"
         return Qwen4ExpConfig.from_dict(config_dict, **kwargs)
