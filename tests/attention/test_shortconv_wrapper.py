@@ -9,6 +9,7 @@ each request sequentially against mlx_lm's own ``ArraysCache``.
 from __future__ import annotations
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from mlx_lm.models.cache import ArraysCache
@@ -21,6 +22,7 @@ from vllm_metal.attention.context import (
     clear_context,
     set_context,
 )
+from vllm_metal.attention.impls.packed_conv import packed_conv, packed_conv_kernel
 from vllm_metal.attention.impls.shortconv import ShortConvPagedWrapper
 
 HIDDEN = 32
@@ -44,7 +46,7 @@ def _cpu_device_and_clean_context():
     clear_context()
 
 
-def _make_module() -> ShortConv:
+def _make_module(*, width: int = L_CACHE, bias: bool = True) -> ShortConv:
     args = ModelArgs(
         model_type="lfm2",
         vocab_size=64,
@@ -54,8 +56,8 @@ def _make_module() -> ShortConv:
         num_key_value_heads=2,
         max_position_embeddings=128,
         norm_eps=1e-5,
-        conv_bias=True,
-        conv_L_cache=L_CACHE,
+        conv_bias=bias,
+        conv_L_cache=width,
         block_dim=HIDDEN,
         block_ff_dim=64,
         block_multiple_of=8,
@@ -73,7 +75,7 @@ def _make_wrapper(
     state_cache = make_state_cache(
         num_layers=1,
         max_seqs=MAX_SEQS,
-        conv_kernel_dim=L_CACHE,
+        conv_kernel_dim=module.L_cache,
         conv_dim=HIDDEN,
         dtype=state_dtype,
     )
@@ -136,6 +138,41 @@ def _assert_close(actual: mx.array, expected: mx.array) -> None:
         atol=ATOL,
         rtol=RTOL,
     )
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_packed_conv_reads_sliced_slots_and_strided_history() -> None:
+    mx.set_default_device(mx.gpu)
+    slots = mx.arange(3)[::2]
+    state = mx.arange(24, dtype=mx.float32).reshape(3, 2, 4)[:, :, ::2]
+    out, updates = packed_conv(
+        packed_conv_kernel(),
+        mx.ones((1, 2, 6)),
+        state,
+        mx.ones((2, 3)),
+        [0, 1, 2],
+        slots,
+        gated=True,
+    )
+
+    # Unit gates and weights leave the sum of both history rows and one new input.
+    history = state[::2]
+    _assert_close(out[0], history.sum(axis=1) + 1)
+    _assert_close(updates[:, 0], history[:, 1])
+    _assert_close(updates[:, 1], mx.ones((2, 2)))
+
+
+def test_packed_conv_rejects_empty_history() -> None:
+    with pytest.raises(ValueError, match="kernel size"):
+        packed_conv(
+            packed_conv_kernel(),
+            mx.ones((1, 1, 3)),
+            mx.zeros((1, 0, 1)),
+            mx.ones((1, 1)),
+            [0, 1],
+            mx.array([0]),
+            gated=True,
+        )
 
 
 class TestGdnSink:
@@ -243,3 +280,28 @@ class TestShortConvPagedWrapper:
                 state_cache.conv_states[0][slot : slot + 1],
                 ref_caches[req][0],
             )
+
+    @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+    @pytest.mark.parametrize("width, dtype", [(3, mx.bfloat16), (7, mx.float16)])
+    def test_mixed_chunks_preserve_gated_tail_on_metal(self, width, dtype) -> None:
+        # Use identical projected values for packed and individual convolutions.
+        mx.set_default_device(mx.gpu)
+        mx.random.seed(17)
+        module = _make_module(width=width, bias=False)
+        module.in_proj = nn.Identity()
+        module.out_proj = nn.Identity()
+        module.set_dtype(dtype)
+        wrapper, state = _make_wrapper(module, dtype)
+        slots = [5, 1, 3]
+        caches = [ArraysCache(size=1) for _ in slots]
+        for lengths in ((4, 3, 8), (1, 2, 9), (1, 1, 1)):
+            chunks = [
+                mx.random.normal((1, n, 3 * HIDDEN)).astype(dtype) for n in lengths
+            ]
+            actual = _run_wrapper_step(wrapper, chunks, slots, grouped=True)
+            for slot, chunk, out, cache in zip(
+                slots, chunks, actual, caches, strict=True
+            ):
+                expected = module(chunk, cache=cache)
+                _assert_close(out, expected)
+                _assert_close(state.conv_states[0][slot : slot + 1], cache[0])
