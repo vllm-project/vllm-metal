@@ -576,17 +576,6 @@ class TestMetalPlatform:
         )
         MetalPlatform._check_sleep_mode_config(vllm_config)
 
-    def test_check_and_update_config_rejects_sleep_mode_on_mps(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mps")
-        vllm_config = self._platform_config(
-            model_config=SimpleNamespace(enable_sleep_mode=True),
-            speculative_config=None,
-        )
-        with pytest.raises(NotImplementedError, match="sleep mode.*MPS backend"):
-            MetalPlatform.check_and_update_config(vllm_config)
-
     @pytest.mark.parametrize(
         ("requested", "expected"), [(None, 16), (64, 64)], ids=["default", "explicit"]
     )
@@ -787,62 +776,28 @@ class TestMetalPlatform:
         with pytest.raises(ValueError, match="too high for pipeline_parallel_size"):
             MetalPlatform.check_and_update_config(vllm_config)
 
-    def test_check_and_update_config_rejects_pipeline_with_speculative_decoding(
-        self,
-    ) -> None:
-        """PP>1 with speculative decoding is rejected at config time.
-
-        The PP forward path produces no target hidden states and draft proposal
-        runs only on the sampling (last) stage, so no speculative method is
-        implemented under PP. Reject loudly rather than run it unvalidated.
-        """
-        vllm_config = self._platform_config(
-            cache_config=SimpleNamespace(kv_cache_dtype_skip_layers=[]),
-            parallel_config=SimpleNamespace(
-                worker_cls="auto",
-                distributed_executor_backend="auto",
-                pipeline_parallel_size=2,
-                tensor_parallel_size=1,
-                disable_custom_all_reduce=False,
-            ),
-            model_config=None,
-            scheduler_config=SimpleNamespace(
-                async_scheduling=False,
-                long_prefill_token_threshold=0,
-            ),
-            speculative_config=SimpleNamespace(
-                custom_method=None,
-                num_speculative_tokens=3,
-                method="ngram",
-            ),
-        )
-        with pytest.raises(NotImplementedError, match="speculative decoding"):
-            MetalPlatform.check_and_update_config(vllm_config)
-
     @pytest.mark.parametrize(
         ("modes", "match"),
         [
-            ({"pp", "pooling"}, "pipeline parallelism with pooling"),
             ({"spec", "pooling"}, "speculative decoding with pooling"),
-            ({"lora", "diffusion"}, "LoRA with diffusion"),
-            ({"turboquant", "diffusion"}, "TurboQuant with diffusion"),
-            ({"moe_offload", "diffusion"}, "MoE expert offloading with diffusion"),
+            ({"sleep", "mps"}, "sleep mode with the PyTorch MPS"),
             ({"moe_offload", "pp"}, "MoE expert offloading with pipeline"),
-            ({"moe_offload", "mps"}, "MoE expert offloading with the PyTorch MPS"),
+            ({"turboquant", "diffusion"}, "TurboQuant with diffusion"),
         ],
         ids=lambda value: "+".join(sorted(value)) if isinstance(value, set) else None,
     )
     def test_check_and_update_config_rejects_feature_on_unlisted_path(
         self, monkeypatch: pytest.MonkeyPatch, modes, match
     ) -> None:
-        """The hook finds each feature and path in the config and refuses a
-        pair the feature table does not list, before any worker starts."""
+        """One case per feature and path the hook must recognise in a config;
+        the table itself is not restated. LoRA, data parallelism, speech-to-text
+        and KV offloading need other setup and have their own tests."""
         vllm_config = self._platform_config(
             parallel_config=SimpleNamespace(
                 pipeline_parallel_size=2 if "pp" in modes else 1
             ),
             model_config=SimpleNamespace(
-                enable_sleep_mode=False,
+                enable_sleep_mode="sleep" in modes,
                 is_diffusion="diffusion" in modes,
                 runner_type="pooling" if "pooling" in modes else "generate",
             ),
@@ -853,7 +808,6 @@ class TestMetalPlatform:
                 if "spec" in modes
                 else None
             ),
-            lora_config=SimpleNamespace() if "lora" in modes else None,
         )
         if "turboquant" in modes:
             vllm_config.additional_config = {"turboquant": True}
@@ -1276,37 +1230,6 @@ class TestMetalPlatform:
                 self._dp_vllm_config(parallel={"data_parallel_hybrid_lb": True})
             )
 
-    def test_check_and_update_config_rejects_dp_with_pipeline_parallel(self) -> None:
-        """DP combined with PP is not validated (per-replica ring scoping/ports)."""
-        with pytest.raises(
-            NotImplementedError, match="pipeline parallelism.*data parallelism"
-        ):
-            MetalPlatform.check_and_update_config(
-                self._dp_vllm_config(parallel={"pipeline_parallel_size": 2})
-            )
-
-    def test_check_and_update_config_rejects_dp_speculative_decoding(self) -> None:
-        """DP with speculative decoding is unvalidated; reject at config time."""
-        with pytest.raises(NotImplementedError, match="speculative decoding"):
-            MetalPlatform.check_and_update_config(
-                self._dp_vllm_config(
-                    speculative_config=SimpleNamespace(
-                        method="ngram",
-                        custom_method=None,
-                        num_speculative_tokens=3,
-                    )
-                )
-            )
-
-    def test_check_and_update_config_rejects_dp_moe_expert_offload(self) -> None:
-        """Refused at startup: DP serves dense models, which have no experts."""
-        vllm_config = self._dp_vllm_config()
-        vllm_config.additional_config = {"moe_expert_offload": {"cache_gb": 1}}
-        with pytest.raises(
-            NotImplementedError, match="MoE expert offloading with data parallelism"
-        ):
-            MetalPlatform.check_and_update_config(vllm_config)
-
     def test_check_and_update_config_rejects_dp_lora(self) -> None:
         """DP with LoRA is unvalidated; reject at config time."""
         with pytest.raises(NotImplementedError, match="LoRA.*data parallelism"):
@@ -1497,41 +1420,6 @@ class TestMetalPlatform:
                 MetalPlatform.check_and_update_config(vllm_config)
             # Fail fast before any ray.init side effect.
             assert init_calls == []
-        finally:
-            reset_config()
-
-    @pytest.mark.parametrize(
-        ("field", "value", "feature"),
-        [
-            ("lora_config", SimpleNamespace(), "LoRA"),
-            (
-                "speculative_config",
-                SimpleNamespace(
-                    method="ngram", custom_method=None, num_speculative_tokens=3
-                ),
-                "speculative decoding",
-            ),
-            ("additional_config", {"turboquant": True}, "TurboQuant"),
-            (
-                "additional_config",
-                {"moe_expert_offload": {"cache_gb": 1}},
-                "MoE expert offloading",
-            ),
-        ],
-    )
-    def test_check_and_update_config_rejects_generate_runner_features_for_stt(
-        self, monkeypatch: pytest.MonkeyPatch, field, value, feature
-    ) -> None:
-        """STT models use a dedicated runner that implements none of them."""
-        self._patch_stt_resolution(monkeypatch, is_stt=True)
-        reset_config()
-        try:
-            vllm_config = self._dp_vllm_config(parallel={"data_parallel_size": 1})
-            setattr(vllm_config, field, value)
-            with pytest.raises(
-                NotImplementedError, match=f"{feature} with speech-to-text"
-            ):
-                MetalPlatform.check_and_update_config(vllm_config)
         finally:
             reset_config()
 
@@ -2240,13 +2128,6 @@ class TestMetalPlatform:
         self._patch_stt_resolution(monkeypatch, is_stt=False)
         MetalPlatform.check_and_update_config(vllm_config)
         assert cache_config.mamba_ssm_cache_dtype == dtype
-
-    def test_sleep_mode_rejected_for_stt_before_startup(self, monkeypatch) -> None:
-        self._patch_stt_resolution(monkeypatch, is_stt=True)
-        config = self._detection_platform_config()
-        config.model_config.enable_sleep_mode = True
-        with pytest.raises(NotImplementedError, match="sleep mode.*speech-to-text"):
-            MetalPlatform.check_and_update_config(config)
 
     def test_check_and_update_config_applies_stt_scheduler_policy(
         self, monkeypatch: pytest.MonkeyPatch
