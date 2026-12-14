@@ -551,7 +551,7 @@ class TestApplyGrammarBitmaskPaged:
         sched = _make_scheduler_output(["r0"])
         grammar = _make_grammar_output(["r0"], _make_single_token_bitmask(0))
 
-        monkeypatch.setattr(so, "xgr", None)
+        monkeypatch.setattr(so, "apply_token_bitmask_mlx", None)
 
         with pytest.raises(RuntimeError, match="xgrammar is required"):
             _applier.apply_paged(sched, grammar, decode_reqs, [], cu, 1, logits)
