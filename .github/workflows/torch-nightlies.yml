@@ -16,9 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: [checkout]
-        python: ['3.12', '3.13']
         include:
+          - source: checkout
+            python: '3.13'
           - source: homebrew
             python: '3.12'
     steps:
