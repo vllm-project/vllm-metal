@@ -13,6 +13,9 @@ from vllm_metal.pytorch_backend.worker import MPSWorker
 
 class MPSOmniARModelRunner(MPSModelRunner, OmniARModelRunner):
     def __init__(self, config):
+        from vllm_metal.pytorch_backend.models import yue2
+
+        yue2.install(config.model_config)
         super().__init__(config)
         install_omni()
 

@@ -1,35 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional real HTTP regression using a local Qwen3-TTS CustomVoice checkpoint."""
+"""Optional real HTTP regression using local Omni audio checkpoints."""
 
 import asyncio
 import base64
 import importlib.util
+import io
 import json
 import os
 import socket
 import subprocess
 import sys
 import time
+import wave
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
 import torch
 
-MODEL = os.environ.get("QWEN3_TTS_TEST_MODEL")
 pytestmark = [
     pytest.mark.slow,
     pytest.mark.skipif(
-        not MODEL
-        or not torch.backends.mps.is_available()
+        not torch.backends.mps.is_available()
         or importlib.util.find_spec("vllm_omni") is None,
-        reason="Requires MPS, the Omni extra, and QWEN3_TTS_TEST_MODEL (CustomVoice)",
+        reason="Requires MPS and the Omni extra",
     ),
 ]
 
 
 @pytest.fixture(scope="module")
-def speech_server(tmp_path_factory):
+def speech_server(tmp_path_factory, request):
+    model_env, profile = request.param
+    model = os.environ.get(model_env)
+    if not model:
+        pytest.skip(f"Set {model_env} to a local checkpoint")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -49,12 +54,12 @@ def speech_server(tmp_path_factory):
                 "-m",
                 "vllm_omni.entrypoints.cli.main",
                 "serve",
-                MODEL,
+                model,
                 "--omni",
                 "--deploy-config",
                 str(
                     Path(__file__).resolve().parents[2]
-                    / "vllm_metal/pytorch_backend/deploy/qwen3_tts_mps.yaml"
+                    / f"vllm_metal/pytorch_backend/deploy/{profile}.yaml"
                 ),
                 "--host",
                 "127.0.0.1",
@@ -68,7 +73,7 @@ def speech_server(tmp_path_factory):
         try:
             url = f"http://127.0.0.1:{port}"
             with httpx.Client(timeout=2, trust_env=False) as client:
-                for _ in range(120):
+                for _ in range(300):
                     assert process.poll() is None, log.read_text()
                     try:
                         if client.get(f"{url}/health").status_code == 200:
@@ -103,6 +108,12 @@ def speech_request(index):
     }
 
 
+@pytest.mark.parametrize(
+    "speech_server",
+    [("QWEN3_TTS_TEST_MODEL", "qwen3_tts_mps")],
+    indirect=True,
+    scope="module",
+)
 @pytest.mark.parametrize("concurrency,temperature", [(1, 0), (4, 0), (8, 0), (1, 0.9)])
 async def test_speech_streams_complete_for_concurrent_requests(
     speech_server, concurrency, temperature
@@ -132,3 +143,37 @@ async def test_speech_streams_complete_for_concurrent_requests(
             assert events[-1] == "speech.audio.done"
 
         await asyncio.gather(*(generate(index) for index in range(concurrency)))
+
+
+@pytest.mark.parametrize(
+    "speech_server", [("YUE2_TEST_MODEL", "yue2_mps")], indirect=True, scope="module"
+)
+@pytest.mark.parametrize("concurrency", [1, 4, 8])
+async def test_yue2_returns_stereo_music(speech_server, concurrency):
+    async with httpx.AsyncClient(timeout=900, trust_env=False) as client:
+
+        async def generate(index):
+            response = await client.post(
+                f"{speech_server}/v1/audio/speech",
+                json={
+                    "input": "[verse]\nWe follow the river under the moon",
+                    "instructions": "Acoustic folk, fingerpicked guitar, gentle vocals",
+                    "seed": 831001 + index,
+                    "max_new_tokens": 200,
+                    "response_format": "wav",
+                },
+            )
+            assert response.status_code == 200, response.text[:500]
+            assert response.headers["X-Audio-Truncated"].lower() == "true"
+            with wave.open(io.BytesIO(response.content)) as wav:
+                assert wav.getnchannels() == 2
+                assert wav.getframerate() == 48000
+                assert wav.getnframes() == 200 * 1920 - 64
+                assert wav.getsampwidth() == 2
+                audio = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+                assert audio.reshape(-1, 2).any(axis=0).all()
+
+            return response.content
+
+        clips = await asyncio.gather(*(generate(index) for index in range(concurrency)))
+        assert len(set(clips)) == concurrency
