@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qualify DFlash capture and block logits against a local official MLX reference.
+"""Qualify paged DFlash capture and block logits against a local official MLX reference.
 
 This compares model forwards, not serving throughput or generated sequences.
 Pass local target/draft snapshots and model_mlx.py from the revision in the docs.
@@ -13,22 +13,82 @@ import importlib.util
 import json
 import sys
 from dataclasses import fields
-from functools import partial
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+import torch
 from mlx_lm import load
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheTensor,
+    ManagerConfig,
+)
 
 from tools.attention_bench_utils import compare, native_source_hashes, package_versions
-from vllm_metal.v1.dflash import DFlashTargetCapture, load_dflash
+from vllm_metal.attention.caches.storage import KVCacheStorage
+from vllm_metal.v1.block_draft_paged import BlockDraftPagedCache
+from vllm_metal.v1.dflash import DFlashTargetCapture, dflash_spec, load_dflash
 from vllm_metal.v1.draft_checkpoint import load_draft_weights
 
 # Every function that decides which weights produce the numbers in a report.
 # load_dflash validates the target and the config; load_draft_weights applies
 # the tensor, precision and finite-value rules; DFlashTargetCapture.run
-# produces the target features the draft reads.
-NATIVE_SOURCES = (load_dflash, load_draft_weights, DFlashTargetCapture.run)
+# produces the target features the draft reads; compile_block runs the draft.
+NATIVE_SOURCES = (
+    load_dflash,
+    load_draft_weights,
+    DFlashTargetCapture.run,
+    BlockDraftPagedCache.compile_block,
+)
+
+
+def make_paged_cache(spec, max_length: int, block_size: int = 16):
+    """Bind a block-draft spec to two interleaved rows of pages in one allocation."""
+    cfg = spec.geometry
+    pages_per_row = (max_length + block_size - 1) // block_size
+    num_blocks = pages_per_row * 2 + 1
+    names = tuple(
+        f"{cfg.name.lower()}_layers.{i}.self_attn" for i in range(cfg.num_hidden_layers)
+    )
+    kv_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=cfg.num_key_value_heads,
+        head_size=cfg.head_dim,
+        dtype=torch.float16 if cfg.activation_dtype == mx.float16 else torch.bfloat16,
+    )
+    size = num_blocks * kv_spec.page_size_bytes
+    storage = KVCacheStorage(
+        KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_groups=[
+                KVCacheGroup(
+                    kv_cache_specs=dict.fromkeys(names, kv_spec),
+                    manager_config=ManagerConfig(
+                        FullAttentionManager, FullAttentionManager.Params()
+                    ),
+                    block_size=kv_spec.block_size,
+                )
+            ],
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=len(names) * size,
+                    layers=list(names),
+                    layer_stride=size,
+                    block_stride=kv_spec.page_size_bytes,
+                )
+            ],
+            kv_cache_layout="LBNHC",
+        )
+    )
+    tables = [list(range(1 + row, num_blocks, 2)) for row in range(2)]
+    return (
+        BlockDraftPagedCache(spec, storage, names, max_model_len=max_length),
+        tables,
+    )
 
 
 def qualify(
@@ -78,14 +138,12 @@ def qualify(
             draft.config.block_size,
         }
     )
-    forwards = {
-        width: partial(
-            draft.draft_logits, num_draft_tokens=width - 1, embed=embed, project=project
-        )
-        for width in widths
-    }
+    cache, tables = make_paged_cache(
+        dflash_spec(draft, embed=embed, project=project),
+        max_length=1025 + draft.config.block_size,
+    )
     compiled_forwards = {
-        width: mx.compile(forward) for width, forward in forwards.items()
+        width: cache.compile_draft(num_draft_tokens=width - 1) for width in widths
     }
     rows = []
     for batch in (1, 2):
@@ -124,9 +182,14 @@ def qualify(
                     delattr(target, "_hidden_states")
             anchors = mx.argmax(native_logits[:, -1], axis=-1)
             draft.validate_anchors(anchors)
+            cache.write_context(
+                [f.reshape(-1, f.shape[-1]) for f in features],
+                [(tables[row], 0, length) for row in range(batch)],
+            )
             for width in widths:
-                actual = forwards[width](anchors, features)
-                compiled = compiled_forwards[width](anchors, features)
+                compiled = compiled_forwards[width](
+                    anchors, [(tables[row], length) for row in range(batch)]
+                )
                 block = mx.concatenate(
                     [
                         anchors[:, None],
@@ -144,20 +207,17 @@ def qualify(
                     ref_draft.make_cache(),
                     logits_start=1,
                 )
-                comparison = compare(actual, expected)
                 compiled_comparison = compare(compiled, expected)
-                for logits in (actual, compiled):
-                    np.testing.assert_array_equal(
-                        np.array(mx.argmax(logits, axis=-1)),
-                        np.array(mx.argmax(expected, axis=-1)),
-                    )
+                np.testing.assert_array_equal(
+                    np.array(mx.argmax(compiled, axis=-1)),
+                    np.array(mx.argmax(expected, axis=-1)),
+                )
                 rows.append(
                     {
                         "batch": batch,
                         "context_length": length,
                         "block_size": width,
                         "proposal_positions": batch * (width - 1),
-                        "logits": comparison,
                         "compiled_logits": compiled_comparison,
                         "capture": capture_checks,
                         "argmax_exact": True,
@@ -165,7 +225,6 @@ def qualify(
                 )
                 print(
                     f"PASS B={batch} context={length} block={width} "
-                    f"eager_error={comparison['max_abs_error']} "
                     f"compiled_error={compiled_comparison['max_abs_error']}",
                     flush=True,
                 )

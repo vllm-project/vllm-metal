@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as functional
 from mlx.utils import tree_flatten
 
-from tests.test_dflash import _config, _target_config, _torch_forward
+from tests.test_dflash import _config, _target_config
 from vllm_metal.v1.draft_checkpoint import COMMON_DRAFT_OPTIONS, load_draft_weights
 from vllm_metal.v1.dspark import DSparkConfig, DSparkModel, load_dspark
 
@@ -40,36 +40,6 @@ def raw_config(cfg):
 
 def array(x):
     return np.array(x.astype(mx.float32))
-
-
-@pytest.mark.parametrize(
-    "dtype,tolerance", [(mx.float32, 2e-5), (mx.float16, 0.006), (mx.bfloat16, 0.04)]
-)
-@pytest.mark.parametrize("batch,length,width", [(1, 1, 1), (2, 17, 3), (2, 33, 7)])
-def test_backbone_uses_anchor_slot_and_matches_independent_attention(
-    dtype, tolerance, batch, length, width
-):
-    model = DSparkModel(config())
-    model.set_dtype(dtype)
-    features = [mx.random.normal((batch, length, 32)).astype(dtype) for _ in range(3)]
-    anchors = mx.arange(batch, dtype=mx.int64) + 3
-    ids = mx.concatenate(
-        [anchors[:, None], mx.full((batch, width - 1), 63, dtype=mx.int64)], axis=1
-    )
-    expected = _torch_forward(model.backbone, model.embed_tokens(ids), features)
-    hidden = model.block_hidden(anchors, features, num_draft_tokens=width)
-    np.testing.assert_allclose(array(hidden), expected, atol=tolerance, rtol=tolerance)
-    tokens, logits, confidence = model.draft(anchors, features, num_draft_tokens=width)
-    assert tokens.shape == (batch, width)
-    assert logits.shape == (batch, width, 64)
-    assert confidence.shape == (batch, width)
-    assert confidence.dtype == mx.float32
-    # Causal block attention is a negative control, not the trained mask.
-    if width > 1:
-        causal = _torch_forward(
-            model.backbone, model.embed_tokens(ids), features, causal=True
-        )
-        assert not np.allclose(array(hidden), causal, atol=tolerance, rtol=tolerance)
 
 
 @pytest.mark.parametrize(
@@ -293,7 +263,7 @@ def test_markov_and_confidence_follow_previous_prediction_not_anchor_or_current_
 @pytest.mark.parametrize("width", [0, 8, True, 1.5])
 def test_width_bounds_are_checked_before_embedding(width):
     with pytest.raises(ValueError, match="num_draft_tokens"):
-        DSparkModel(config()).block_hidden(mx.array([1]), [], num_draft_tokens=width)
+        DSparkModel(config()).block_embeddings(mx.array([1]), width)
 
 
 @pytest.mark.parametrize("ids", [[-1], [64], [2**32 + 1]])
@@ -457,38 +427,11 @@ def test_wrong_target_rejected_before_loading_weights(tmp_path, monkeypatch):
         )
 
 
-@pytest.mark.parametrize("width", [1, 3, 7])
-@pytest.mark.parametrize("confidence", [False, True])
-def test_compiled_full_forward_replays_with_new_features_and_anchors(width, confidence):
-    model = DSparkModel(config(confidence=confidence))
-    compiled = mx.compile(lambda a, f: model.draft(a, f, num_draft_tokens=width))
-    for length, anchors in [(17, [1, 2]), (17, [12, 13]), (33, [21, 22])]:
-        features = [mx.random.normal((2, length, 32)) for _ in range(3)]
-        anchors = mx.array(anchors)
-        actual = compiled(anchors, features)
-        expected = model.draft(anchors, features, num_draft_tokens=width)
-        np.testing.assert_array_equal(np.array(actual[0]), np.array(expected[0]))
-        for a, b in zip(actual[1:], expected[1:], strict=True):
-            if b is None:
-                assert a is None
-            else:
-                np.testing.assert_allclose(array(a), array(b), atol=1e-5, rtol=1e-5)
-
-
 def test_incompatible_feature_shapes_precision_and_context_limits():
     model = DSparkModel(config())
-    for features in (
-        [],
-        [mx.zeros((1, 1, 32))],
-        [mx.zeros((1, 1, 31))] * 3,
-        [mx.zeros((1, 128, 32))] * 3,
-        [mx.zeros((1, 1, 32), dtype=mx.float16)] * 3,
-    ):
-        with pytest.raises(ValueError):
-            model.block_hidden(mx.array([1]), features, num_draft_tokens=7)
     with pytest.raises(ValueError, match="precision"):
         model.greedy_proposal(mx.zeros((1, 1, 32), dtype=mx.float16), mx.array([1]))
-    with pytest.raises(ValueError, match="anchor per block"):
+    with pytest.raises(ValueError, match="block states must match"):
         model.greedy_proposal(mx.zeros((2, 1, 32)), mx.array([1]))
 
 

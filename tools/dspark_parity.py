@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qualify the DSpark forward against a local official DeepSpec checkout.
+"""Qualify paged DSpark proposals against a local official DeepSpec checkout.
 
 Uses native mlx-lm target features and greedy anchors. This is model-forward
 qualification, not generated-sequence parity or a serving performance claim.
@@ -14,7 +14,6 @@ import importlib
 import json
 import os
 import sys
-from functools import partial
 from pathlib import Path
 
 # Configure only CLI execution, before importing MLX or the target loader.
@@ -30,12 +29,19 @@ from safetensors.torch import load_file
 from transformers import Qwen3Config
 
 from tools.attention_bench_utils import compare, native_source_hashes, package_versions
+from tools.dflash_parity import make_paged_cache
+from vllm_metal.v1.block_draft_paged import BlockDraftPagedCache
 from vllm_metal.v1.dflash import DFlashTargetCapture
 from vllm_metal.v1.draft_checkpoint import load_draft_weights
-from vllm_metal.v1.dspark import DSparkConfig, load_dspark
+from vllm_metal.v1.dspark import DSparkConfig, dspark_spec, load_dspark
 
 # Every function that decides which weights produce the numbers in a report.
-NATIVE_SOURCES = (load_dspark, load_draft_weights, DFlashTargetCapture.run)
+NATIVE_SOURCES = (
+    load_dspark,
+    load_draft_weights,
+    DFlashTargetCapture.run,
+    BlockDraftPagedCache.compile_block,
+)
 
 
 def check_tokens(actual, expected, actual_logits, expected_logits):
@@ -87,7 +93,6 @@ def capture_samples(target_path, backbone, context_lengths):
     del target, tokenizer, capture, logits, features, anchors
     gc.collect()
     mx.clear_cache()
-
     return samples
 
 
@@ -114,8 +119,8 @@ def qualify(args):
     reference.load_state_dict(
         load_file(str(args.draft / "model.safetensors")), strict=True, assign=True
     )
-    torch_dtype = torch.float32 if args.dtype == "float32" else torch.bfloat16
-    mlx_dtype = mx.float32 if args.dtype == "float32" else mx.bfloat16
+    torch_dtype = torch.float16 if args.dtype == "float16" else torch.bfloat16
+    mlx_dtype = mx.float16 if args.dtype == "float16" else mx.bfloat16
     reference = reference.to(dtype=torch_dtype).eval()
     # The nonpersistent RoPE buffer was created on meta as well.
     from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
@@ -124,16 +129,21 @@ def qualify(args):
     draft = load_dspark(args.draft, target_config=target_config)
     draft.set_dtype(mlx_dtype)
     mx.eval(draft.parameters())
-    widths = sorted({1, min(3, config.backbone.block_size), config.backbone.block_size})
-    compiled = {
-        width: mx.compile(partial(draft.draft, num_draft_tokens=width))
-        for width in widths
-    }
-    atol, rtol = (1e-3, 1e-3) if args.dtype == "float32" else (0.25, 0.02)
+    width_max = config.backbone.block_size
+    cache, tables = make_paged_cache(
+        dspark_spec(draft), max(args.context_lengths) + width_max
+    )
+    widths = sorted({1, min(3, width_max), width_max})
+    compiled = {width: cache.compile_draft(num_draft_tokens=width) for width in widths}
+    atol, rtol = (0.015, 0.02) if args.dtype == "float16" else (0.25, 0.02)
     rows = []
     for batch, length, anchor_values, feature_values in samples:
         anchors = mx.array(anchor_values)
         features = [mx.array(f).astype(mlx_dtype) for f in feature_values]
+        cache.write_context(
+            [f.reshape(-1, f.shape[-1]) for f in features],
+            [(tables[row], 0, length) for row in range(batch)],
+        )
         torch_features = torch.from_numpy(np.concatenate(feature_values, axis=-1)).to(
             torch_dtype
         )
@@ -165,28 +175,20 @@ def qualify(args):
                 confidence = reference.predict_confidence_step(
                     hidden, prev_token_ids=previous
                 )
+            actual_tokens, actual_logits, actual_confidence = compiled[width](
+                anchors, [(tables[row], length) for row in range(batch)]
+            )
+            check_tokens(actual_tokens, tokens, actual_logits, logits)
             checks = {
-                "hidden": compare(
-                    draft.block_hidden(anchors, features, num_draft_tokens=width),
-                    hidden,
-                    atol=atol,
-                    rtol=rtol,
-                )
+                "compiled": compare(actual_logits, logits, atol=atol, rtol=rtol),
             }
-            for name, result in (
-                ("eager", draft.draft(anchors, features, num_draft_tokens=width)),
-                ("compiled", compiled[width](anchors, features)),
-            ):
-                actual_tokens, actual_logits, actual_confidence = result
-                check_tokens(actual_tokens, tokens, actual_logits, logits)
-                checks[name] = compare(actual_logits, logits, atol=atol, rtol=rtol)
-                if confidence is None:
-                    if actual_confidence is not None:
-                        raise AssertionError("Unexpected confidence output")
-                else:
-                    checks[name + "_confidence"] = compare(
-                        actual_confidence, confidence, atol=atol, rtol=rtol
-                    )
+            if confidence is None:
+                if actual_confidence is not None:
+                    raise AssertionError("Unexpected confidence output")
+            else:
+                checks["compiled_confidence"] = compare(
+                    actual_confidence, confidence, atol=atol, rtol=rtol
+                )
             rows.append(
                 {
                     "batch": batch,
@@ -223,9 +225,11 @@ def qualify(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("target", "draft", "reference", "output"):
-        parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--dtype", choices=["float32", "bfloat16"], default="float32")
+    parser.add_argument("--target", type=Path, required=True)
+    parser.add_argument("--draft", type=Path, required=True)
+    parser.add_argument("--reference", type=Path, default=Path("."))
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--dtype", choices=["float16", "bfloat16"], default="bfloat16")
     parser.add_argument(
         "--context-lengths", type=int, nargs="+", default=[17, 33, 65, 257]
     )

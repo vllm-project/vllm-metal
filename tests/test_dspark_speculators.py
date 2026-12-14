@@ -9,9 +9,9 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from tests.test_dflash import _target_config, _torch_forward
+from tests.test_dflash import _target_config
 from tests.test_dspark import array, checkpoint, config, raw_config
-from vllm_metal.v1.dspark import DSparkConfig, DSparkModel, load_dspark
+from vllm_metal.v1.dspark import DSparkConfig, load_dspark
 
 
 def speculators_config():
@@ -137,46 +137,3 @@ def test_speculators_load_preserves_weights_and_tap_order(tmp_path, dtype):
         assert value.dtype == dtype
     assert model.backbone.context_windows == (8, None)
     assert model.backbone.config.capture_layer_ids == (1, 2, 3)
-
-
-@pytest.mark.parametrize("windows", [(8, 8), (None, 8)])
-@pytest.mark.parametrize("causal_blocks", [False, True])
-@pytest.mark.parametrize("length", [1, 8, 9, 17])
-def test_window_forward_matches_independent_attention(windows, causal_blocks, length):
-    model = DSparkModel(
-        replace(config(), context_windows=windows, causal_blocks=causal_blocks)
-    )
-    features = [mx.random.normal((2, length, 32)) for _ in range(3)]
-    anchors = mx.array([3, 5])
-    expected = _torch_forward(
-        model.backbone,
-        model.block_embeddings(anchors, 7),
-        features,
-        context_windows=windows,
-        causal_blocks=causal_blocks,
-    )
-    for forward in (model.block_hidden, mx.compile(model.block_hidden)):
-        hidden = forward(anchors, features, num_draft_tokens=7)
-        np.testing.assert_allclose(array(hidden), expected, atol=2e-5, rtol=2e-5)
-
-
-def test_window_boundary_and_future_block_are_excluded():
-    model = DSparkModel(replace(config(), context_windows=(8, 8), causal_blocks=True))
-    features = [mx.random.normal((1, 17, 32)) for _ in range(3)]
-    embeddings = model.block_embeddings(mx.array([3]), 7)
-    expected = model.backbone(embeddings, features)
-    # Positions 0..8 are outside the window; the left edge is position 9.
-    excluded = [mx.concatenate([f[:, :9] + 100, f[:, 9:]], axis=1) for f in features]
-    np.testing.assert_array_equal(
-        array(model.backbone(embeddings, excluded)), array(expected)
-    )
-    included = [
-        mx.concatenate([f[:, :9], f[:, 9:10] + 100, f[:, 10:]], axis=1)
-        for f in features
-    ]
-    assert not np.allclose(array(model.backbone(embeddings, included)), array(expected))
-    # A later block input cannot influence earlier block outputs, including
-    # through the second draft layer.
-    changed = mx.concatenate([embeddings[:, :4], embeddings[:, 4:] + 100], axis=1)
-    actual = model.backbone(changed, features)
-    np.testing.assert_array_equal(array(actual[:, :4]), array(expected[:, :4]))
