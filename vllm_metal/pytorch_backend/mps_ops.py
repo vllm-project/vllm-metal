@@ -114,15 +114,20 @@ def gdn_conv1d_update(x, state, weight, slots, out):
     and any of those dtypes. Slots are packed int32 [B] on MPS, distinct or
     PAD (-1); PAD rows leave state and out untouched.
     """
-    channels, width = weight.shape
+    if any(t.device.type != "mps" for t in (x, state, weight, slots, out)):
+        raise RuntimeError("All GDN conv buffers must be on MPS")
     if (
-        x.dtype not in _GDN_CONV_TYPES
+        weight.ndim != 2
+        or state.ndim != 3
+        or slots.ndim != 1
+        or state.shape[0] == 0
+        or x.dtype not in _GDN_CONV_TYPES
         or state.dtype not in _GDN_CONV_TYPES
         or weight.dtype != x.dtype
         or out.dtype != x.dtype
-        or x.shape != (slots.numel(), channels)
+        or x.shape != (slots.numel(), weight.shape[0])
         or out.shape != x.shape
-        or state.shape[1:] != (channels, width - 1)
+        or state.shape[1:] != (weight.shape[0], weight.shape[1] - 1)
         or not weight.is_contiguous()
         or x.stride(1) != 1
         or out.stride(1) != 1
@@ -135,6 +140,7 @@ def gdn_conv1d_update(x, state, weight, slots, out):
         )
     if x.numel() == 0:
         return
+    channels, width = weight.shape
     _gdn_conv_kernel(x.dtype, state.dtype)(
         x,
         state,
