@@ -77,16 +77,11 @@ Normalization, log-gate conversion to decay, and recurrence remain FP32. The
 kernel writes output directly in the model dtype without an FP32 output scratch
 or copy back.
 
-For single-token decode, a four-tap FP16/BF16 depthwise convolution with
-SiLU and no bias runs in one Metal dispatch. It reads the paged history in
-place, rounds the convolution to the model dtype before SiLU, and writes back
-the three most recent inputs. PAD rows leave history and output untouched.
-Prefill and other convolution configurations use upstream Torch.
-
-MLX and MPS share the decode kernel in `gdn_kern.metallib`. MLX uses a
-native Primitive to declare KV residency and rebind the updated pool for
-subsequent reads. Its specialization rounds the sigmoid before multiplying.
-MPS uses PyTorch's FP32 SiLU arithmetic on the rounded convolution.
+Single-token decode runs the depthwise convolution and SiLU in one dispatch
+of the decode kernel MLX also uses. It reads the paged history in place in any
+conv cache dtype, rounds the convolution to the model dtype, applies SiLU in
+FP32, and shifts the newest input into the history. PAD rows leave history and
+output untouched. Prefill convolution uses upstream Torch.
 
 ## Adding Omni models
 
