@@ -63,6 +63,21 @@ curl --fail --show-error http://127.0.0.1:8092/v1/images/generations \
 For request options, see the
 [Omni Image Generation API](https://docs.vllm.ai/projects/vllm-omni/en/latest/serving/image_generation_api/).
 
+Serve MOSS-Image-Base the same way. Keep `--enforce-eager` and one request at
+a time:
+
+```bash
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
+  OpenMOSS-Team/MOSS-Image-Base --omni --dtype bfloat16 --enforce-eager \
+  --max-num-seqs 1 --host 127.0.0.1 --port 8092
+```
+
+Send the request above with `"num_inference_steps": 50`,
+`"guidance_scale": 3.0` and `"flow_shift": 5.0`, the model's recommended
+settings. Without offload a 1024x1024 image peaks at about 31 GiB, so use a
+Mac with 64 GB of memory. For the other sampling options, see the
+[MOSS-Image recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MOSS-Image/MOSS-Image-Base.md).
+
 ### Models larger than memory
 
 `--enable-layerwise-offload` keeps a pinned host copy of every layer. On

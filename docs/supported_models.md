@@ -258,3 +258,13 @@ The canvas sampler follows the checkpoint's `generation_config.json`
 top-k and top-p are unsupported, and penalties are ignored with a warning.
 Async scheduling is turned off automatically, since each step's canvas must
 reach the scheduler before the next one is scheduled.
+
+## Image Generation
+
+Diffusion image models run through vLLM-Omni on the PyTorch MPS backend
+(`VLLM_METAL_BACKEND=mps`). See [Omni](omni.md) for setup, serving commands,
+and the other Omni models.
+
+| Model | PyTorch MPS | Scope | Example checkpoint |
+| --- | --- | --- | --- |
+| MOSS-Image | 🔵 | text-to-image, BF16, one request at a time; rank-local layer offload needs a MOSS-Image checkpoint adapter in vLLM-Omni ([#1578](https://github.com/vllm-project/vllm-metal/issues/1578)) | `OpenMOSS-Team/MOSS-Image-Base` |
