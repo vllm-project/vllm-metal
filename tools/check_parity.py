@@ -504,7 +504,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--additional-config",
-        help="JSON passed to vllm serve --additional-config (serving side only)",
+        help="JSON object passed to the server or both --method engines",
     )
     parser.add_argument("--generate-reference", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
