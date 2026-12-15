@@ -212,6 +212,13 @@ std::tuple<array, array> gdn_conv1d_update_primitive_fn(
 array gdn_state_scatter_primitive_fn(
     const array& pool, const array& src, const array& dst_ids,
     bool zero = false, bool paged = false);
+std::tuple<array, array> inkling_short_conv_primitive_fn(
+    const array& x, const array& cache, const array& weight,
+    const array& cu_seqlens, const array& history_slots,
+    const array& slot_mapping, float divisor,
+    const array* dynamic_weight = nullptr,
+    const array* residual = nullptr,
+    bool output_f32 = false, int num_heads = 0);
 array mla_paged_attention_primitive_fn(
     const array& q_nope,
     const array& q_pe,
