@@ -1226,6 +1226,25 @@ def test_omni_platform_diffusion_defaults():
     )
 
 
+@pytest.mark.parametrize("separate_copy_stream", [False, True])
+def test_omni_platform_event_syncs_streams(separate_copy_stream):
+    """Diffusion offload records platform events on copy streams and waits on
+    them from the compute stream (vllm-omni layerwise/DLO backends)."""
+    pytest.importorskip("vllm_omni")
+    from vllm_omni.platforms import current_omni_platform as platform
+
+    compute = platform.current_stream()
+    copy_stream = torch.mps.Stream() if separate_copy_stream else compute
+    src = torch.arange(1 << 20, dtype=torch.float32)
+    event = platform.Event()
+    with platform.stream(copy_stream):
+        dst = src.to("mps", non_blocking=True)
+        event.record(copy_stream)
+    compute.wait_event(event)
+
+    assert torch.equal(dst.cpu(), src)
+
+
 @pytest.fixture
 def hybrid_state():
     """Use the upstream constructor so deleted state fields cannot be faked."""

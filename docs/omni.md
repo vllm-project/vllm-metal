@@ -63,6 +63,27 @@ curl --fail --show-error http://127.0.0.1:8092/v1/images/generations \
 For request options, see the
 [Omni Image Generation API](https://docs.vllm.ai/projects/vllm-omni/en/latest/serving/image_generation_api/).
 
+### Models larger than memory
+
+`--enable-layerwise-offload` keeps a pinned host copy of every layer. On
+unified memory that copy uses the same RAM as the GPU, so it raises peak
+memory instead of lowering it. To keep transformer weights on disk and read
+one block at a time, select rank-local layerwise offload:
+
+```bash
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
+  <model> --omni --dtype bfloat16 \
+  --diffusion-offload-config '{"mode": "layer", "components": ["dit"],
+    "layer_options": {"dit": {"weight_transfer": "rank-local", "resident_layers": 1}}}'
+```
+
+The log shows `DLO host-weight plan active (rank-local, checkpoint_mmap)`
+when the weights are memory-mapped from the safetensors files. Each denoising
+step reads the transformer from disk again, so SSD bandwidth limits speed.
+If a checkpoint name does not match a runtime parameter, vLLM-Omni logs the
+unmatched tensors and loads the model normally; that model then needs a
+checkpoint adapter in vLLM-Omni.
+
 ## MiniCPM-o 4.5
 
 Run native duplex audio and video conversations with vLLM-Omni. The included
