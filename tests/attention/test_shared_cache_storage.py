@@ -313,6 +313,39 @@ def metal_residency_device():
         pytest.skip("Requires Metal residency sets")
 
 
+def test_decode_conv_declares_residency_and_rebinds_the_layer(metal_residency_device):
+    """A decode-only first write must reach the external pages, also after wake."""
+    gc.collect()
+    ops = get_ops()
+    storage = make_storage()
+    cache = PagedStateCache(storage.state_views(["s0", "s1"]))
+    inner = SimpleNamespace(
+        conv_kernel_size=3, conv1d=SimpleNamespace(weight=mx.ones((4, 3), mx.float16))
+    )
+    kernels = GDNLazyKernels()
+
+    def write_and_release(value):
+        assert not ops.kv_residency_requested()
+        x = mx.full((1, 1, 4), value, dtype=mx.float16)
+        kernels.try_conv_decode(x, inner, cache, 1, [2])
+        # Read the cache before evaluating the activation. Only the rebound
+        # storage dependency can order this cross-stream read after the write.
+        with mx.stream(mx.new_stream(mx.gpu)):
+            observed = cache.conv_states[1] + 0
+            mx.eval(observed)
+        assert ops.kv_residency_requested()
+        np.testing.assert_array_equal(np.array(observed[2, -1]), value)
+        expected = torch.zeros_like(storage.tensors["s1"]).reshape(4, -1)
+        expected[2, 8:16].view(torch.float16).fill_(value)
+        assert torch.equal(storage.tensors["s1"].reshape(4, -1), expected)
+        assert not storage.tensors["s0"].any()
+        storage.release()
+
+    write_and_release(3)
+    storage.reallocate()
+    write_and_release(5)
+
+
 def test_kv_residency_set_holds_the_buffers_of_each_bound_pool(
     metal_residency_device,
 ):

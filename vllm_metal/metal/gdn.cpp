@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// GDN state scatter primitive.
+// GDN state scatter and decode convolution primitives.
 #include "ops_internal.h"
 // ---------------------------------------------------------------------------
 // GDN state scatter — in-place paged state
@@ -92,10 +92,8 @@ class GDNStateScatterPrimitive : public Primitive {
     // 2D thread grid: x walks the row, y selects the update row. One
     // threadgroup per row leaves most of the GPU idle on a 1 MiB slab.
     //
-    // dispatch_threads maps to Metal's non-uniform dispatchThreads, so exactly
-    // `lanes` threads run along x and the kernels need no bounds check. This is
-    // the only dispatch_threads call in this file; the others round up through
-    // dispatch_threadgroups, which here would write past the end of a row.
+    // dispatch_threads launches exactly `lanes` threads along x. Rounding up
+    // to whole threadgroups would write past the end of a row.
     int tg_x = std::min<int>(
         lanes, static_cast<int>(kernel->maxTotalThreadsPerThreadgroup()));
     enc.dispatch_threads(
@@ -161,4 +159,65 @@ array gdn_state_scatter_primitive_fn(
   return array::make_arrays(
       {pool.shape()}, {pool.dtype()}, prim,
       {pool, contiguous_src, contiguous_ids})[0];
+}
+
+class GDNConv1dUpdatePrimitive : public Primitive {
+ public:
+  using Primitive::Primitive;
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("GDNConv1dUpdatePrimitive only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    const auto& x = inputs[0];
+    const auto& pool = inputs[1];  // [slot, history, channel], with physical page gaps.
+    const auto& weight = inputs[2];
+    outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
+    outputs[1].copy_shared_buffer(pool);
+    if (x.size() == 0) return;
+
+    auto name = "gdn_conv1d_update_" + dtype_to_metal(x.dtype());
+    if (pool.dtype() != x.dtype()) name += "_state_" + dtype_to_metal(pool.dtype());
+    auto s = stream();
+    auto& device = metal::device(s.device);
+    auto* kernel = device.get_kernel(name, device.get_library("gdn_kern"), name, {});
+    auto& enc = kv_cache_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(x, 0);
+    enc.set_output_array(outputs[1], 1);
+    enc.set_input_array(weight, 2);
+    enc.set_input_array(inputs[3], 3);
+    enc.set_output_array(outputs[0], 4);
+    const int channels = x.shape(1);
+    int64_t layout[] = {pool.strides()[0], pool.strides()[2], pool.strides()[1],
+                        x.strides()[0], channels, weight.shape(1)};
+    enc.set_bytes(layout, 6, 5);
+    enc.dispatch_threads(MTL::Size::Make(channels, x.shape(0), 1),
+                         MTL::Size::Make(std::min(256, channels), 1, 1));
+  }
+
+  const char* name() const override { return "GDNConv1dUpdatePrimitive"; }
+  bool is_equivalent(const Primitive&) const override { return true; }
+};
+
+std::tuple<array, array> gdn_conv1d_update_primitive_fn(
+    const array& x, const array& pool, const array& weight, const array& slots) {
+  if (x.ndim() != 2 || pool.ndim() != 3 || weight.ndim() != 2 ||
+      pool.shape(2) != x.shape(1) || weight.shape(0) != x.shape(1) ||
+      weight.shape(1) != pool.shape(1) + 1)
+    throw std::invalid_argument(
+        "gdn_conv1d_update: expected x [B,C], pool [slots,K-1,C], weight [C,K]");
+  if (slots.ndim() != 1 || slots.dtype() != int32 || slots.shape(0) != x.shape(0))
+    throw std::invalid_argument("gdn_conv1d_update: expected one int32 slot per row");
+  if ((pool.dtype() != float32 && pool.dtype() != float16 && pool.dtype() != bfloat16) ||
+      (x.dtype() != float32 && x.dtype() != pool.dtype()) || weight.dtype() != x.dtype())
+    throw std::invalid_argument("gdn_conv1d_update: invalid input or state dtype");
+
+  // Only the activation is fresh. Preserve the external pool's offset and strides.
+  auto prim = std::make_shared<GDNConv1dUpdatePrimitive>(default_stream(Device::gpu));
+  auto outputs = array::make_arrays(
+      {x.shape(), pool.shape()}, {x.dtype(), pool.dtype()}, prim,
+      {contiguous(x), pool, contiguous(weight), contiguous(slots)});
+  return {std::move(outputs[0]), std::move(outputs[1])};
 }

@@ -207,6 +207,8 @@ std::tuple<array, array> reshape_and_cache_primitive_fn(
     const array& key, const array& value,
     const array& key_cache, const array& value_cache,
     const array& slot_mapping);
+std::tuple<array, array> gdn_conv1d_update_primitive_fn(
+    const array& x, const array& pool, const array& weight, const array& slots);
 array gdn_state_scatter_primitive_fn(
     const array& pool, const array& src, const array& dst_ids,
     bool zero = false, bool paged = false);

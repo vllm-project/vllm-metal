@@ -212,14 +212,14 @@ class TestPagedStateCache:
         np.testing.assert_array_equal(np.array(view.state), expected_state)
         np.testing.assert_array_equal(np.array(view.state_slot_ids), [0, 2])
 
-    def test_decode_state_view_owns_compact_slot_mapping(self) -> None:
+    def test_recurrent_decode_state_view_owns_compact_slot_mapping(self) -> None:
         # Arrange
         cache = _make_state_cache(max_seqs=4, conv_kernel_dim=3, conv_dim=4)
-        pending = mx.full((2, 2, 4), 9, dtype=mx.float32)
-        cache.set_pending_conv_state(0, [3, 1], pending)
+        pending = mx.full((2, 1, 4, 32), 9, dtype=mx.float32)
+        cache.set_pending_recurrent_state(0, [3, 1], pending)
 
         # Act
-        view = cache.conv_state_for_decode(0, [3, 1])
+        view = cache.recurrent_state_for_decode(0, [3, 1])
 
         # Assert
         assert view.state is pending
@@ -440,51 +440,39 @@ class TestLazyConvDecode:
             np.array(cache.conv_states[0]), np.array(expected_state), atol=1e-5
         )
 
-    def test_updates_only_active_conv_slots(self) -> None:
-        # Arrange
-        class FakeConvKernel:
-            def __init__(self) -> None:
-                self.grid: tuple[int, int, int] | None = None
-                self.output_shapes: list[tuple[int, ...]] | None = None
-
-            def __call__(self, **kwargs: Any) -> tuple[mx.array, mx.array]:
-                self.grid = kwargs["grid"]
-                self.output_shapes = kwargs["output_shapes"]
-                return (
-                    mx.ones((2, 4), dtype=mx.float32),
-                    mx.full((2, 2, 4), 9, dtype=mx.float32),
-                )
-
-        fake_kernel = FakeConvKernel()
-        cache = _make_state_cache(max_seqs=4, conv_kernel_dim=3, conv_dim=4)
-        initial_state = mx.arange(4 * 2 * 4, dtype=mx.float32).reshape(4, 2, 4)
-        cache.conv_states[0] = mx.array(initial_state)
-        inner = SimpleNamespace(
-            conv_kernel_size=3,
-            conv1d=SimpleNamespace(weight=mx.ones((4, 3), dtype=mx.float32)),
+    def test_chained_updates_alias_strided_pool_and_preserve_padding(self) -> None:
+        _require_metal()
+        ops = _get_native_ops_or_skip()
+        channels = 7
+        page = 3 * channels + 8
+        backing = mx.arange(5 * page, dtype=mx.float32)
+        pool = ops.as_strided(backing, (4, 3, channels), (page, channels, 1), 5)
+        w = mx.ones((channels, 4))
+        live = mx.array([3, 1], dtype=mx.int32)
+        expected = np.arange(5 * page, dtype=np.float32)
+        history = expected.reshape(5, page)[:4, 5 : 5 + 3 * channels].reshape(
+            pool.shape
         )
-        slot_ids = [3, 1]
-
-        # Act
-        result = GDNLazyKernels(
-            conv_kernel=fake_kernel,
-            recurrent_decode_kernel=_RaisingKernel(),
-        ).try_conv_decode(
-            mx.zeros((1, 2, 4), dtype=mx.float32), inner, cache, 0, slot_ids
-        )
-
-        # Assert
-        assert result is not None
-        assert fake_kernel.grid == (8, 1, 1)
-        assert fake_kernel.output_shapes == [(2, 4), (2, 2, 4)]
-        mx.eval(cache.conv_states[0])
-        expected_state = np.array(initial_state)
-        expected_state[slot_ids] = 9
-        np.testing.assert_array_equal(np.array(cache.conv_states[0]), expected_state)
+        results, references = [], []
+        for step in (2, 5):
+            x = mx.full((2, channels), step, dtype=mx.float32)
+            dot = history[[3, 1]].sum(axis=1) + step
+            references.append(dot / (1 + np.exp(-dot)))
+            history[[3, 1], :-1] = history[[3, 1], 1:]
+            history[[3, 1], -1] = step
+            y, pool = ops.gdn_conv1d_update(x, pool, w, live)
+            results.append(y)
+        mx.eval(*results, pool)
+        np.testing.assert_allclose(np.array(mx.stack(results)), references, rtol=1e-6)
+        np.testing.assert_array_equal(np.array(backing), expected)
 
     @pytest.mark.parametrize(
         "input_dtype,state_dtype",
-        [(mx.float32, mx.bfloat16), (mx.bfloat16, mx.float32)],
+        [
+            (mx.float32, mx.bfloat16),
+            (mx.float32, mx.float16),
+            (mx.bfloat16, mx.float32),
+        ],
     )
     def test_mixed_dtype_state_update_matches_eager_conv(
         self, input_dtype, state_dtype
@@ -536,41 +524,6 @@ class TestLazyConvDecode:
             np.array(expected_state.astype(mx.float32)),
             atol=5e-3,
         )
-
-    def test_conv_state_update_template_uses_state_dtype(self) -> None:
-        # Arrange
-        class FakeConvKernel:
-            def __init__(self) -> None:
-                self.template: list[tuple[str, Any]] | None = None
-                self.output_dtypes: list[mx.Dtype] | None = None
-
-            def __call__(self, **kwargs: Any) -> tuple[mx.array, mx.array]:
-                self.template = kwargs["template"]
-                self.output_dtypes = kwargs["output_dtypes"]
-                return (
-                    mx.ones((1, 4), dtype=mx.float32),
-                    mx.ones((1, 2, 4), dtype=mx.bfloat16),
-                )
-
-        fake_kernel = FakeConvKernel()
-        cache = _make_state_cache(max_seqs=3, conv_kernel_dim=3, conv_dim=4)
-        cache.conv_states[0] = cache.conv_states[0].astype(mx.bfloat16)
-        inner = SimpleNamespace(
-            conv_kernel_size=3,
-            conv1d=SimpleNamespace(weight=mx.ones((4, 3), dtype=mx.float32)),
-        )
-
-        # Act
-        result = GDNLazyKernels(
-            conv_kernel=fake_kernel,
-            recurrent_decode_kernel=_RaisingKernel(),
-        ).try_conv_decode(mx.zeros((1, 1, 4), dtype=mx.float32), inner, cache, 0, [0])
-
-        # Assert
-        assert result is not None
-        assert ("T", mx.float32) in (fake_kernel.template or [])
-        assert ("StT", mx.bfloat16) in (fake_kernel.template or [])
-        assert fake_kernel.output_dtypes == [mx.float32, mx.bfloat16]
 
 
 class TestLazyConvPrefill:
@@ -678,98 +631,30 @@ class TestLazyConvPrefill:
         mx.eval(cache.conv_states[0])
         np.testing.assert_array_equal(np.array(cache.conv_states[0]), expected_state)
 
-    def test_deferred_prefill_state_is_consumed_by_next_decode(self) -> None:
-        # Arrange
-        prefill_kernel = _ConstantKernel(
-            mx.ones((5, 4), dtype=mx.float32),
-            mx.full((2, 2, 4), 9, dtype=mx.float32),
-        )
-        decode_kernel = _RecordingStateKernel(
-            mx.ones((2, 4), dtype=mx.float32),
-            mx.full((2, 2, 4), 7, dtype=mx.float32),
-            state_input_index=1,
-            slot_mapping_index=3,
-        )
+    @pytest.mark.parametrize("decode_slots", [[3, 1], [1, 3]])
+    def test_deferred_prefill_state_is_consumed_by_next_decode(self, decode_slots):
+        _require_metal()
         cache = _make_state_cache(max_seqs=4, conv_kernel_dim=3, conv_dim=4)
-        initial_state = mx.arange(4 * 2 * 4, dtype=mx.float32).reshape(4, 2, 4)
-        cache.conv_states[0] = mx.array(initial_state)
+        initial = np.arange(32, dtype=np.float32).reshape(4, 2, 4)
+        cache.conv_states[0] = mx.array(initial)
+        pending = np.arange(16, dtype=np.float32).reshape(2, 2, 4)
+        cache.set_pending_conv_state(0, [3, 1], mx.array(pending))
+        x = np.arange(8, dtype=np.float32).reshape(2, 4)
         inner = SimpleNamespace(
-            conv_kernel_size=3,
-            conv1d=SimpleNamespace(weight=mx.ones((4, 3), dtype=mx.float32)),
+            conv_kernel_size=3, conv1d=SimpleNamespace(weight=mx.ones((4, 3)))
         )
-        slot_ids = [3, 1]
-        kernels = GDNLazyKernels(
-            conv_kernel=decode_kernel,
-            conv_prefill_kernel=prefill_kernel,
-            recurrent_decode_kernel=_RaisingKernel(),
-            recurrent_prefill_kernel=_RaisingKernel(),
+        y = GDNLazyKernels().try_conv_decode(
+            mx.array(x)[None], inner, cache, 0, decode_slots
         )
-
-        # Act
-        prefill_out = kernels.try_conv_prefill(
-            mx.zeros((1, 5, 4), dtype=mx.float32),
-            inner,
-            cache,
-            0,
-            slot_ids,
-            [0, 2, 5],
-        )
-        decode_out = kernels.try_conv_decode(
-            mx.zeros((1, 2, 4), dtype=mx.float32), inner, cache, 0, slot_ids
-        )
-
-        # Assert
-        assert prefill_out is not None
-        assert decode_out is not None
-        assert cache.pending_conv_state(0, slot_ids) is None
-        assert decode_kernel.state_input is not None
-        assert decode_kernel.state_input.shape == (2, 2, 4)
-        mx.eval(cache.conv_states[0], decode_kernel.slot_mapping)
-        np.testing.assert_array_equal(np.array(decode_kernel.slot_mapping), [0, 1])
-        expected_state = np.array(initial_state)
-        expected_state[slot_ids] = 7
-        np.testing.assert_array_equal(np.array(cache.conv_states[0]), expected_state)
-
-    def test_pending_conv_mismatched_decode_scatters_before_kernel(self) -> None:
-        # Arrange
-        decode_kernel = _RecordingStateKernel(
-            mx.ones((2, 4), dtype=mx.float32),
-            mx.full((2, 2, 4), 7, dtype=mx.float32),
-            state_input_index=1,
-            slot_mapping_index=3,
-        )
-        cache = _make_state_cache(max_seqs=4, conv_kernel_dim=3, conv_dim=4)
-        initial_state = mx.arange(4 * 2 * 4, dtype=mx.float32).reshape(4, 2, 4)
-        cache.conv_states[0] = mx.array(initial_state)
-        cache.set_pending_conv_state(0, [3, 1], mx.full((2, 2, 4), 9, dtype=mx.float32))
-        inner = SimpleNamespace(
-            conv_kernel_size=3,
-            conv1d=SimpleNamespace(weight=mx.ones((4, 3), dtype=mx.float32)),
-        )
-
-        # Act
-        result = GDNLazyKernels(
-            conv_kernel=decode_kernel,
-            conv_prefill_kernel=_RaisingKernel(),
-            recurrent_decode_kernel=_RaisingKernel(),
-            recurrent_prefill_kernel=_RaisingKernel(),
-        ).try_conv_decode(
-            mx.zeros((1, 2, 4), dtype=mx.float32), inner, cache, 0, [1, 3]
-        )
-
-        # Assert
-        assert result is not None
-        assert cache.pending_conv_state(0, [3, 1]) is None
-        # The kernel must read the stable pool, not the compact pending rows.
-        # Object identity no longer distinguishes them: the in-place scatter
-        # mints a fresh handle onto the same buffer, so compare shape.
-        assert decode_kernel.state_input.shape == cache.conv_states[0].shape
-        mx.eval(cache.conv_states[0], decode_kernel.slot_mapping)
-        np.testing.assert_array_equal(np.array(decode_kernel.slot_mapping), [1, 3])
-        expected_state = np.array(initial_state)
-        expected_state[[3, 1]] = 9
-        expected_state[[1, 3]] = 7
-        np.testing.assert_array_equal(np.array(cache.conv_states[0]), expected_state)
+        assert y is not None and not cache.has_pending_conv_state(0)
+        expected = initial.copy()
+        expected[[3, 1]] = pending
+        dot = expected[decode_slots].sum(axis=1) + x
+        expected[decode_slots, 0] = expected[decode_slots, 1]
+        expected[decode_slots, 1] = x
+        mx.eval(y, cache.conv_states[0])
+        np.testing.assert_allclose(np.array(y[0]), dot / (1 + np.exp(-dot)), rtol=1e-6)
+        np.testing.assert_array_equal(np.array(cache.conv_states[0]), expected)
 
     def test_next_conv_prefill_scatters_pending_state_before_replacing_it(self) -> None:
         # Arrange
@@ -2026,7 +1911,6 @@ class TestGDNLazySharedOwner:
         # Assert
         assert first is second
         assert calls == [
-            "gdn_conv1d_silu_decode_v2",
             "gdn_conv1d_silu_prefill_v2",
             "gdn_recurrent_decode_v2",
             "gdn_recurrent_prefill_v2",
