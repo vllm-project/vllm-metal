@@ -176,8 +176,6 @@ class StateFamilySpec:
 
     label: str
     supports_prefix_caching: bool
-    # Reads the longest context the family serves off the HF text config.
-    max_model_len: Callable[[Any], int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
