@@ -7,11 +7,11 @@ for method behavior and configuration details.
 | | MTP | Draft model | N-gram |
 |---|---|---|---|
 | `--speculative-config` method | `mtp` | `draft_model` | `ngram` |
-| Target models | Gemma4 | Non-hybrid paged-attention models | Non-hybrid paged-attention models and hybrid GDN targets |
-| Draft source | Matching Gemma4 assistant checkpoint | Separate smaller model | Prompt and output token history |
+| Target models | Gemma4; Qwen3.5 / 3.6 / 3.8 | Non-hybrid paged-attention models | Non-hybrid paged-attention models and hybrid GDN targets |
+| Draft source | Gemma4 assistant checkpoint; Qwen3.5 MTP head | Separate smaller model | Prompt and output token history |
 | `num_speculative_tokens` | Configurable (2–3 typical) | Configurable (3–5 typical) | Configurable (3–5 typical) |
-| Additional model weights | Assistant checkpoint | Draft model | None |
-| Additional KV cache | None; reads target KV | Second scheduler-managed cache | None |
+| Additional model weights | Assistant checkpoint or MTP head | Draft model | None |
+| Additional KV cache | Gemma4: none, reads target KV; Qwen3.5: one layer in the target's scheduler-managed cache | Second scheduler-managed cache | None |
 
 Experimental [DFlash serving](dflash.md) is also available for a qualified Qwen3
 target/draft pair, with scheduler-owned prefix reuse. It supports fixed widths and
@@ -37,8 +37,9 @@ These methods currently have these Metal-specific constraints:
 
 ## Hybrid GDN targets
 
-N-gram speculation supports the text-only execution path on hybrid GDN targets
-(Qwen3.5/Qwen3.8-style linear-attention hybrids):
+N-gram and [Qwen3.5 MTP](#qwen35-mtp) speculation support the text-only
+execution path on hybrid GDN targets (Qwen3.5/Qwen3.8-style linear-attention
+hybrids):
 
 - The verification forward runs the draft span through the same paged kernels
   as plain decode — full-attention layers take the extra query rows, and the
@@ -67,11 +68,35 @@ N-gram speculation supports the text-only execution path on hybrid GDN targets
   end-to-end serving throughput on representative workloads and concurrency
   before enabling it.
 
-Draft-model and MTP methods on hybrid targets remain unsupported until their
-proposers are validated with the state staging and boundary caps. Unsupported
-hybrid speculative pairings — a non-ngram method, or a non-GDN hybrid state
-family (mamba2, KDA, shortconv) — are rejected at startup, not at the first
-verification.
+Draft-model, DFlash, DSpark and other MTP methods on hybrid targets remain
+unsupported until their proposers are validated with the state staging and
+boundary caps. Unsupported hybrid speculative pairings — another method, or a
+non-GDN hybrid state family (mamba2, KDA, shortconv) — are rejected at
+startup, not at the first verification.
+
+## Qwen3.5 MTP
+
+Qwen3.5, 3.6 and 3.8 checkpoints carry a one-layer multi-token-prediction head.
+Name it with vLLM's `mtp` method. When the target checkpoint still has its
+`mtp.*` tensors, omit `model`. MLX conversions usually drop them; pass the
+split drafter checkpoint instead:
+
+```bash
+vllm serve mlx-community/Qwen3.8-27B-nvfp4 \
+    --mamba-ssm-cache-dtype float32 \
+    --speculative-config '{"method":"mtp","model":"mlx-community/Qwen3.8-27B-MTP-4bit","num_speculative_tokens":2}'
+```
+
+- The MTP layer's KV lives in the scheduler's cache, grouped with the target's
+  attention layers, so it is budgeted with them. vLLM pads the other cache
+  groups to the same size; expect each block to grow by about one attention
+  layer.
+- Every committed token is written to the drafter's cache, whether or not the
+  request drafts that step, so requests that start drafting late (for example
+  after `min_tokens`) and prefix-cache hits draft from a complete history.
+- One batched MTP forward ingests the step's tokens for all requests; each
+  further draft step is one batched forward.
+- Sleep mode is not supported with this method.
 
 ## Gemma4 MTP
 
