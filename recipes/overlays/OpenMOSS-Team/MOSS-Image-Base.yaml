@@ -1,0 +1,83 @@
+meta:
+  date_updated: "2026-12-15"
+  hardware:
+    apple_64gb: supported
+  default_variant:
+    apple_64gb: metal_bf16
+
+variants:
+  metal_bf16:
+    label: Metal BF16
+    model_id: OpenMOSS-Team/MOSS-Image-Base
+    description: |-
+      MOSS-Image-Base through vLLM-Omni on the PyTorch MPS backend, one image
+      at a time.
+    precision: bf16
+    # ceil(about 25 GiB of checkpoint / 1e9 * 1.2), not a serving budget.
+    vram_minimum_gb: 33
+    supported_hardware: [apple_64gb]
+    min_vllm_version: "0.34.0"
+    nightly_required: false
+    install:
+      pip:
+        note: >-
+          Requires Apple Silicon, macOS 15 or later, and full Xcode. Installs
+          vLLM Metal from source with the Omni extra.
+        command: |
+          git clone https://github.com/vllm-project/vllm-metal.git
+          cd vllm-metal
+          ./install.sh
+          source .venv-vllm-metal/bin/activate
+          VLLM_OMNI_TARGET_DEVICE=cpu uv pip install -e '.[omni]'
+      docker: false
+    supported_frontends: [python]
+    supported_features: []
+    base_args:
+      - --enforce-eager
+      - --dtype
+      - bfloat16
+      - --max-num-seqs
+      - "1"
+      - --host
+      - "127.0.0.1"
+    extra_env:
+      VLLM_METAL_BACKEND: mps
+      PYTORCH_ENABLE_MPS_FALLBACK: "0"
+
+omni:
+  tasks:
+    t2i:
+      hardware_overrides:
+        apple_64gb:
+          curl: |
+            curl --fail-with-body -sS http://localhost:8000/v1/images/generations \
+              -H 'Content-Type: application/json' \
+              -d '{
+                "prompt": "A vintage travel poster for an imaginary night train. The only text is the large cream title \"MOON EXPRESS\" at the top. A red locomotive crosses a snowy viaduct under a crescent moon.",
+                "size": "512x512",
+                "n": 1,
+                "num_inference_steps": 50,
+                "guidance_scale": 3.0,
+                "flow_shift": 5.0,
+                "seed": 0,
+                "response_format": "file"
+              }' -o moss-image.png
+
+notes:
+  - title: Memory and speed on Metal
+    when:
+      hardware: [apple_64gb]
+      variants: [metal_bf16]
+    body: |
+      - The first run downloads about 25 GB.
+      - vLLM-Omni's Apple recipe, on a 48 GB M4 Pro, measured about 3.5 minutes
+        and a 29 GiB peak footprint for one 512x512 image at 50 steps, and about
+        15 minutes and 31 GiB at 1024x1024.
+      - Layer offload does not lower peak memory for this model yet. vLLM-Omni
+        needs a checkpoint adapter for MOSS-Image's fused q/k/v and up/gate
+        tensors before rank-local offload can keep the transformer on disk; see
+        [Models larger than memory](https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#models-larger-than-memory).
+      - The cURL example is a 512x512 request without layer skipping. The
+        Bench example is the shared 1024x1024 request with negative-branch
+        layer skipping, which has not been timed on Metal.
+      - Batching, SLG, quantization and distributed serving are untested on Metal.
