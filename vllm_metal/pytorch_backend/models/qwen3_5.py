@@ -66,7 +66,7 @@ def _decode_conv(x, state, weight, bias, activation, slots, out):
             weight,
             slots,
             out,
-            (*state.stride(), x.stride(0), out.stride(0)),
+            (*state.stride(), x.stride(0), out.stride(0), weight.shape[1]),
             threads=(x.shape[1], x.shape[0], 1),
             group_size=(min(256, x.shape[1]), 1, 1),
         )

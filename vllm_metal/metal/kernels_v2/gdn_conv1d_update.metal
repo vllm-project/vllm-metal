@@ -24,15 +24,16 @@ inline bfloat gdn_sigmoid(bfloat x) {
     constant long* layout [[buffer(5)]], \
     uint2 index [[thread_position_in_grid]]
 
-// Both launchers pass the slot, channel, tap, input and output strides.
-// MLX appends the filter width. MPS specializes bias-free four-tap decode.
-template <typename T, typename S, bool mlx>
+// Launchers pass the slot, channel, tap, input and output strides, then the
+// filter width. round_sigmoid rounds sigmoid to T before multiplying, as MLX's
+// nn.silu does; otherwise SiLU runs in FP32 on the rounded convolution.
+template <typename T, typename S, bool round_sigmoid>
 kernel void gdn_conv1d_update(GDN_CONV_ARGS(T, S)) {
     const uint channel = index.x, row = index.y;
     const int slot = slots[row];
     if (slot < 0) return;
 
-    const int width = mlx ? int(layout[5]) : 4;
+    const int width = int(layout[5]);
     const long tap = layout[2];
     device S* history = state + long(slot) * layout[0] + long(channel) * layout[1];
     const device T* w = weight + long(channel) * width;
@@ -49,14 +50,14 @@ kernel void gdn_conv1d_update(GDN_CONV_ARGS(T, S)) {
     if (width > 1) history[(width - 2) * tap] = S(next);
 
     const T conv = T(acc);
-    out[long(row) * layout[4] + channel] = mlx
+    out[long(row) * layout[4] + channel] = round_sigmoid
         ? conv * gdn_sigmoid(conv)
         : T(float(conv) / (1.0f + precise::exp(-float(conv))));
 }
 
-#define GDN_CONV_INSTANCE(name, T, S, mlx) \
+#define GDN_CONV_INSTANCE(name, T, S, round_sigmoid) \
     template [[host_name("gdn_conv1d_update_" #name)]] \
-    kernel void gdn_conv1d_update<T, S, mlx>(GDN_CONV_ARGS(T, S));
+    kernel void gdn_conv1d_update<T, S, round_sigmoid>(GDN_CONV_ARGS(T, S));
 
 GDN_CONV_INSTANCE(fp16, half, half, false)
 GDN_CONV_INSTANCE(bf16, bfloat, bfloat, false)
