@@ -425,14 +425,6 @@ class DraftModelProposer(NoOwnKVProposer):
         # Ingest every active row (see module docstring); predicts a first
         # token per row, used below only for drafting rows.
         first_tokens = self._ingest_and_draft_first(plans, self._offset_caches)
-        if num_speculative_tokens > 1 and all(
-            plan.is_drafting
-            and plan.draft_seq_len > 0
-            and len(plan.ingest_tokens) <= _DECODE_INGEST_MAX_TOKENS
-            for plan in plans
-        ):
-            # Overlap warm decode ingest with host construction of steps 2..K.
-            mx.async_eval(first_tokens)
 
         # The draft cache now holds KV through committed_len for every
         # row that ingested this step, drafting or not.
@@ -450,6 +442,8 @@ class DraftModelProposer(NoOwnKVProposer):
         draft_cols: list[mx.array] = [mx.take(first_tokens, drafting_indices, axis=0)]
         # Steps 2..K: single-token decode per drafting row.
         for draft_index in range(1, num_speculative_tokens):
+            # Let the GPU run the current step while we build the next one.
+            mx.async_eval(draft_cols[-1])
             draft_cols.append(
                 self._draft_step(
                     drafting_plans,
