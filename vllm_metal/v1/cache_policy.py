@@ -25,6 +25,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 import vllm_metal.envs as envs
+from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec
 from vllm_metal.attention.caches.turboquant import (
     BLOCK_SIZE as TQ_BLOCK_SIZE,
 )
@@ -34,12 +35,17 @@ from vllm_metal.attention.caches.turboquant import (
     packed_dim,
     prefill_workspace_bytes,
 )
+from vllm_metal.attention.impls.qsa import QSA_KERNEL_HEAD_SIZES
 from vllm_metal.attention.impls.turboquant_prefill import (
     dtype_head_reason,
     workspace_upper_bound,
 )
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
-from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan, StateKindPlan
+from vllm_metal.attention.runtime.hybrid_plan import (
+    HybridRuntimePlan,
+    QSAIndexerGeometry,
+    StateKindPlan,
+)
 from vllm_metal.attention.runtime.mla import MLAPagedAttentionRuntime
 from vllm_metal.attention.runtime.protocol import PagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
@@ -465,6 +471,45 @@ class ModelCachePolicy:
             )
         return plan
 
+    @cached_property
+    def paged_qsa_indexer(self) -> QSAIndexerGeometry | None:
+        """Return the QSA indexer whose keys the attention pages hold, if any.
+
+        Resolved at the first spec emission, so everything sized from it agrees
+        with the pages even when vLLM later fits ``max_model_len`` to the KV pool.
+        """
+        if not self._runner.is_hybrid:
+            return None
+        qsa_indexer = self._hybrid_plan().qsa_indexer
+        if qsa_indexer is None or qsa_indexer.selects_every_key(
+            self._runner.model_config.max_model_len
+        ):
+            return None
+        self._reject_unservable_qsa(qsa_indexer)
+        return qsa_indexer
+
+    def _reject_unservable_qsa(self, qsa_indexer: QSAIndexerGeometry) -> None:
+        shorter = f"--max-model-len {qsa_indexer.dense_context_len} or less"
+        if self._use_turboquant(get_config()):
+            raise NotImplementedError(
+                "TurboQuant is not supported for Qwen4 sparse attention. Disable "
+                f"`turboquant` in --additional-config or pass {shorter}."
+            )
+        if self._runner.head_dim not in QSA_KERNEL_HEAD_SIZES:
+            supported = ", ".join(str(size) for size in QSA_KERNEL_HEAD_SIZES)
+            raise NotImplementedError(
+                "Qwen4 sparse attention does not support "
+                f"head_dim={self._runner.head_dim}; supported head_dim values: "
+                f"{supported}. Pass {shorter}."
+            )
+        block_size = self._runner.cache_config.block_size
+        if block_size % qsa_indexer.compress_ratio:
+            raise NotImplementedError(
+                f"Qwen4 sparse attention does not support block_size={block_size}: "
+                "it is not a multiple of indexer_compress_ratio="
+                f"{qsa_indexer.compress_ratio}. Pass {shorter}."
+            )
+
     def _uses_grouped_attention(self) -> bool:
         """Return whether the scheduler keeps distinct attention-window groups."""
         if self._runner.is_hybrid:
@@ -538,6 +583,7 @@ class ModelCachePolicy:
             else None
         )
         full = FullAttentionManager.config()
+        qsa_indexer = self.paged_qsa_indexer
 
         def attention_config(layer_idx: int) -> KVCacheLayerConfig:
             manager = full
@@ -550,6 +596,7 @@ class ModelCachePolicy:
                 torch_dtype=torch_dtype,
                 use_turboquant=use_turboquant,
                 config=config,
+                qsa_indexer=qsa_indexer,
             )
             return KVCacheLayerConfig(manager, spec)
 
@@ -607,8 +654,18 @@ class ModelCachePolicy:
         torch_dtype: torch.dtype,
         use_turboquant: bool,
         config: MetalConfig,
+        qsa_indexer: QSAIndexerGeometry | None = None,
     ) -> KVCacheSpec:
         """Build the scheduler-visible spec for one attention layer."""
+        if qsa_indexer is not None:
+            return QSAAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=num_kv_heads,
+                head_size=head_dim,
+                dtype=torch_dtype,
+                compress_ratio=qsa_indexer.compress_ratio,
+                index_head_dim=qsa_indexer.head_dim,
+            )
         if use_turboquant:
             return _build_turboquant_attention_spec(
                 block_size=block_size,
