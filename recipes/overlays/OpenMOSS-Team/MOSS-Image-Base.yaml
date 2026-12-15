@@ -49,7 +49,6 @@ omni:
     t2i:
       hardware_overrides:
         apple_64gb:
-          description: "512x512, 50 Euler steps, CFG 3, shift 5, no layer skipping."
           curl: |
             curl --fail-with-body -sS http://localhost:8000/v1/images/generations \
               -H 'Content-Type: application/json' \
@@ -63,24 +62,6 @@ omni:
                 "seed": 0,
                 "response_format": "file"
               }' -o moss-image.png
-          benchmark: |
-            cat > request.json <<'JSON'
-            {
-              "prompt": "A vintage travel poster for an imaginary night train. The only text is the large cream title \"MOON EXPRESS\" at the top. A red locomotive crosses a snowy viaduct under a crescent moon.",
-              "size": "512x512",
-              "n": 1,
-              "num_inference_steps": 50,
-              "guidance_scale": 3.0,
-              "flow_shift": 5.0,
-              "seed": 0,
-              "response_format": "b64_json"
-            }
-            JSON
-            # Warm up, then time one image-generation request.
-            curl --fail-with-body -sS http://localhost:8000/v1/images/generations \
-              -H 'Content-Type: application/json' --data-binary @request.json -o /dev/null && \
-            time curl --fail-with-body -sS http://localhost:8000/v1/images/generations \
-              -H 'Content-Type: application/json' --data-binary @request.json -o /dev/null
 
 notes:
   - title: Memory and speed on Metal
@@ -96,4 +77,7 @@ notes:
         needs a checkpoint adapter for MOSS-Image's fused q/k/v and up/gate
         tensors before rank-local offload can keep the transformer on disk; see
         [Models larger than memory](https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#models-larger-than-memory).
+      - The cURL example is a 512x512 request without layer skipping. The
+        Bench example is the shared 1024x1024 request with negative-branch
+        layer skipping, which has not been timed on Metal.
       - Batching, SLG, quantization and distributed serving are untested on Metal.
