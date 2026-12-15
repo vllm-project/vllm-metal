@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""LFM2 ShortConv with per-request or scheduler-block-indexed state.
+"""LFM ShortConv with per-request or scheduler-block-indexed state.
 
 The checkpoint is the last ``L_cache - 1`` rows of the gated input B*x,
 before convolution. Align-mode state motion happens before this wrapper;
@@ -8,11 +8,14 @@ the wrapper writes only the destination selected for each request.
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 import mlx.core as mx
 import mlx.nn as nn
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import get_context
+from vllm_metal.attention.impls.packed_conv import packed_conv, packed_conv_kernel
 
 
 def is_shortconv(module: nn.Module) -> bool:
@@ -26,7 +29,7 @@ def is_shortconv(module: nn.Module) -> bool:
 
 
 class ShortConvPagedWrapper(nn.Module):
-    """Apply the native LFM2 operation independently to packed requests."""
+    """Apply gated ShortConv with independent histories for packed requests."""
 
     def __init__(
         self,
@@ -72,23 +75,51 @@ class ShortConvPagedWrapper(nn.Module):
 
         cache_idx = self._cache_idx
         state_cache = self._state_cache
-        if ctx.state_group_slot_mappings is not None:
-            ordinal = state_cache.layer_group_ordinal(cache_idx)
-            slots = ctx.state_group_slot_mappings[ordinal]
-        else:
-            slots = ctx.state_slot_mapping
         boundaries = ctx.cu_seqlens
-        if slots is None or len(slots) != len(boundaries) - 1:
-            raise RuntimeError("ShortConv requires one state slot per packed request")
-        if len(set(slots)) != len(slots):
-            raise RuntimeError("ShortConv requires distinct destination state slots")
-        state_cache.require_allocated_slots(slots)
-
+        if (
+            not boundaries
+            or len(boundaries) < 2
+            or boundaries[0] != 0
+            or boundaries[-1] != x.shape[1]
+            or any(a >= b for a, b in pairwise(boundaries))
+        ):
+            raise ValueError(
+                "ShortConv requires nonempty request spans covering the input"
+            )
+        slots = state_cache.step_slot_ids(ctx, cache_idx, len(boundaries) - 1)
         inner = self._inner
-        b_gate, c_gate, x_gate = mx.split(inner.in_proj(x), 3, axis=-1)
-        bx = b_gate * x_gate
+        projected = inner.in_proj(x)
         pool = state_cache.conv_states[cache_idx]
         ids = mx.array(slots, dtype=mx.int32)
+        if mx.default_device() == mx.gpu and "bias" not in inner.conv:
+            gated_out, updates = packed_conv(
+                packed_conv_kernel(),
+                projected,
+                pool,
+                inner.conv.weight,
+                boundaries,
+                ids,
+                gated=True,
+            )
+        else:
+            gated_out, updates = self._native_conv(projected, boundaries, slots, ids)
+
+        state_cache.write_conv_rows(cache_idx, updates, ids)
+        return inner.out_proj(gated_out).astype(x.dtype)
+
+    def _native_conv(
+        self,
+        projected: mx.array,
+        boundaries: list[int],
+        slots: list[int],
+        ids: mx.array,
+    ) -> tuple[mx.array, mx.array]:
+        inner = self._inner
+        state_cache = self._state_cache
+        cache_idx = self._cache_idx
+        pool = state_cache.conv_states[cache_idx]
+        b_gate, c_gate, x_gate = mx.split(projected, 3, axis=-1)
+        bx = b_gate * x_gate
         n_keep = inner.L_cache - 1
         if boundaries == list(range(len(slots) + 1)):
             # One token per request: a single batched convolution.
@@ -114,7 +145,4 @@ class ShortConvPagedWrapper(nn.Module):
             conv_out = mx.concatenate(outputs, axis=1)
             updates = mx.concatenate(tails, axis=0)
 
-        # All tokens in this forward are committed. Speculative verification
-        # remains rejected because it would require rolling this state back.
-        state_cache.write_conv_rows(cache_idx, updates, ids)
-        return inner.out_proj(c_gate * conv_out).astype(x.dtype)
+        return c_gate * conv_out, updates
