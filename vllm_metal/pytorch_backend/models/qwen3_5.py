@@ -32,6 +32,9 @@ def _split_qkv(layer, qkv):
 
 
 def _gdn_core(layer, mixed_qkv, b, a, out, md):
+    # Prefill honors both, but the decode kernel computes a bias-free SiLU conv.
+    if layer.conv1d.bias is not None or layer.activation not in ("silu", "swish"):
+        raise RuntimeError("MPS GDN supports a bias-free SiLU convolution only")
     conv = layer.kv_cache[0]
     if not is_conv_state_dim_first():
         conv = conv.transpose(-1, -2)
