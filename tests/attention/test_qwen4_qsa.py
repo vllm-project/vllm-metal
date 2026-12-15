@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
+from itertools import accumulate
 from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
 import pytest
 import torch
+from mlx_vlm.models.qwen4_exp.language import QSAKVCache
 from mlx_vlm.models.qwen4_exp.qsa_kernel import qsa_sparse_attention
 from vllm.config import AttentionConfig, VllmConfig
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
@@ -19,6 +22,10 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
+from tests.attention.test_qwen4_hybrid import (
+    _randomize,
+    _tiny_qwen4_language_model,
+)
 from tests.stub_runner import (
     make_cache_config,
     make_stub_runner,
@@ -27,7 +34,9 @@ from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec, QSAIndexerCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
+from vllm_metal.attention.context import PagedAttentionContext
 from vllm_metal.attention.impls.qsa import paged_qsa_attention
+from vllm_metal.attention.impls.qsa_indexer import PagedQSAIndexer, QSAStepPlan
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.config import MetalConfig
 from vllm_metal.metal import get_ops
@@ -54,6 +63,9 @@ QWEN4_ARGS = {
 NUM_LAYERS = 40
 BLOCK_SIZE = 1056
 KV_PAGE_BYTES = BLOCK_SIZE * 2 * 2 * 256 * 2
+# The tiny models' indexer: 4 complete groups before scoring, and a head count
+# that differs from the compress ratio.
+TINY_INDEXER = {"indexer_n_heads": 8, "indexer_head_dim": 128, "indexer_budget": 16}
 
 
 @pytest.fixture
@@ -237,6 +249,201 @@ class TestQSAPages:
         assert mx.array_equal(read_values, values)
         assert mx.array_equal(read_compressed, compressed)
         assert mx.array_equal(read_open, open_rows)
+
+
+class _SelectionHarness:
+    """Run the paged indexer and mlx-vlm's on the same projected rows.
+
+    Each request has a block id per position range and its own mlx-vlm
+    ``QSAKVCache``; the paged indexer reads and writes vLLM-placed pages.
+    """
+
+    BLOCK = 16
+    KV_HEADS = 2
+
+    def __init__(self, *, zero_index_keys: bool = False) -> None:
+        mx.random.seed(0)
+        model = _tiny_qwen4_language_model(**TINY_INDEXER)
+        _randomize(model)
+        model.set_dtype(mx.bfloat16)
+        self.attention = model.model.layers[3].self_attn
+        self.geometry = build_hybrid_runtime_plan(
+            asdict(model.args), 8, (torch.bfloat16, torch.float32)
+        ).qsa_indexer
+        spec = QSAAttentionSpec(
+            block_size=self.BLOCK,
+            num_kv_heads=self.KV_HEADS,
+            head_size=model.args.head_dim,
+            dtype=torch.bfloat16,
+            compress_ratio=self.geometry.compress_ratio,
+            index_head_dim=self.geometry.head_dim,
+        )
+        vllm_config = VllmConfig()
+        record_kv_cache_layout(vllm_config.cache_config, KV_CACHE_LAYOUT)
+        group = KVCacheGroup.from_layers(
+            {"layers.3.self_attn": FullAttentionManager.layer_config(spec)}
+        )
+        config = get_kv_cache_config_from_groups(vllm_config, [group], num_blocks=24)
+        config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
+        self.storage = KVCacheStorage(config)
+        self.index_cache = QSAIndexerCache.from_upstream(
+            self.storage, ["layers.3.self_attn"]
+        )
+        self.indexer = PagedQSAIndexer(
+            self.attention, self.index_cache, 0, self.geometry
+        )
+        self.width = (self.geometry.n_heads + 1) * self.geometry.head_dim
+        self.zero_index_keys = zero_index_keys
+        self.references = {}
+
+    def fill_pages_with_nan(self) -> None:
+        """Leave NaN in every index row, as stale bytes of a reused block."""
+        # Four compressed rows (16 / ratio) and four open-group rows per page.
+        blocks = mx.repeat(mx.arange(24, dtype=mx.int32), 4)
+        rows = mx.tile(mx.arange(4, dtype=mx.int32), 24)
+        nan = mx.full((blocks.size, self.geometry.head_dim), mx.nan, mx.bfloat16)
+        self.index_cache.write_compressed(0, nan, blocks, rows)
+        self.index_cache.write_open(0, nan, blocks, rows)
+
+    def step(self, requests):
+        """Run one step of ``(name, start, end, blocks)``; return both selections."""
+        qk = mx.random.normal(
+            (sum(end - start for _, start, end, _ in requests), self.width)
+        )
+        if self.zero_index_keys:
+            qk = mx.zeros_like(qk)
+        qk = qk.astype(mx.bfloat16)
+        cu_seqlens = list(
+            accumulate((end - start for _, start, end, _ in requests), initial=0)
+        )
+        ctx = PagedAttentionContext(
+            slot_mapping=[],
+            context_lens=[end for _, _, end, _ in requests],
+            offsets=[start for _, start, _, _ in requests],
+            cu_seqlens=cu_seqlens,
+        )
+        width = max(len(blocks) for *_, blocks in requests)
+        tables = mx.array(
+            [blocks + [0] * (width - len(blocks)) for *_, blocks in requests],
+            dtype=mx.int32,
+        )
+        plan = QSAStepPlan.for_context(ctx, self.geometry, 1)
+        self.indexer.update(qk, plan, tables, self.BLOCK)
+        paged = np.array(self.indexer.select(qk, plan, tables, self.BLOCK))
+        reference = []
+        for (name, start, end, _), lo in zip(requests, cu_seqlens[:-1], strict=True):
+            cache = self.references.setdefault(name, QSAKVCache())
+            if start == 0:
+                cache = self.references[name] = QSAKVCache()
+            rows = qk[None, lo : lo + end - start]
+            positions = mx.broadcast_to(
+                mx.arange(start, end, dtype=mx.int32)[None, None], (3, 1, end - start)
+            )
+            selection = self.attention.indexer.select_from_projected(
+                rows, cache, positions
+            )
+            zeros = mx.zeros((1, self.KV_HEADS, end - start, 1), dtype=mx.bfloat16)
+            cache.update_and_fetch(zeros, zeros)
+            complete = (np.arange(start, end) + 1) // self.geometry.compress_ratio
+            if selection is None:
+                groups = np.zeros((end - start, 0), dtype=np.int32)
+            else:
+                groups = np.sort(np.array(selection.selected_blocks[0]), axis=-1)
+            reference.append((complete, groups))
+        return paged, reference
+
+    def assert_rows_match(self, paged, reference) -> int:
+        """Assert each row mlx-vlm selected for picks its groups in its layout.
+
+        mlx-vlm selects for every prefill row and for decode rows past
+        ``block_topk`` groups; return how many compared rows were past it.
+        """
+        row, scored = 0, 0
+        for complete, groups in reference:
+            for i, seen in enumerate(complete):
+                if groups.shape[1]:
+                    np.testing.assert_array_equal(paged[row + i], groups[i])
+                    scored += int(seen > self.geometry.block_topk)
+            row += len(complete)
+        return scored
+
+
+@dataclass(frozen=True)
+class _SelectionCase:
+    """Steps of ``(request, start, end)`` and how many rows mlx-vlm scores."""
+
+    name: str
+    blocks: dict[str, list[int]]
+    steps: tuple[tuple[tuple[str, int, int], ...], ...]
+    scored_rows: int
+    zero_index_keys: bool = False
+    fill_nan: bool = False
+
+
+def _decode(request: str, start: int, stop: int):
+    return tuple(((request, p, p + 1),) for p in range(start, stop))
+
+
+SELECTION_CASES = (
+    # 7/6/9 ends mid-group twice; position 12 reuses the open row of 4.
+    _SelectionCase(
+        name="chunks-ending-mid-group",
+        blocks={"a": [5, 2, 9, 4]},
+        steps=((("a", 0, 7),), (("a", 7, 13),), (("a", 13, 22),))
+        + _decode("a", 22, 40),
+        scored_rows=40 - 19,
+    ),
+    # b and a share a decode bucket, the narrower one first; c has its own.
+    _SelectionCase(
+        name="interleaved-decode-buckets",
+        blocks={"b": [2, 4, 6, 8, 10], "a": [1, 3, 5, 7, 9, 11, 13], "c": [12, 14]},
+        steps=((("b", 0, 70),), (("a", 0, 100),), (("c", 0, 30),))
+        + tuple(
+            (("b", 70 + k, 71 + k), ("a", 100 + k, 101 + k), ("c", 30 + k, 31 + k))
+            for k in range(5)
+        ),
+        scored_rows=(100 - 19) + (70 - 19) + (30 - 19) + 3 * 5,
+    ),
+    _SelectionCase(
+        name="reused-blocks-full-of-nan",
+        blocks={"a": [3, 7]},
+        steps=((("a", 0, 9),), (("a", 9, 30),), (("a", 30, 31),), (("a", 31, 32),)),
+        scored_rows=32 - 19,
+        fill_nan=True,
+    ),
+    _SelectionCase(
+        name="tied-scores",
+        blocks={"a": [4, 8]},
+        steps=((("a", 0, 26),), (("a", 26, 27),), (("a", 27, 28),)),
+        scored_rows=28 - 19,
+        zero_index_keys=True,
+    ),
+)
+
+
+class TestQSASelection:
+    @pytest.mark.parametrize("bounded", [False, True], ids=["lazy", "bounded"])
+    @pytest.mark.parametrize("case", SELECTION_CASES, ids=lambda case: case.name)
+    def test_paged_selection_matches_mlx_vlm(
+        self, monkeypatch, case: _SelectionCase, bounded: bool
+    ) -> None:
+        if bounded:
+            # Every scored request and row gets its own evaluated chunk.
+            monkeypatch.setattr(PagedQSAIndexer, "LAZY_BUDGET_BYTES", 0)
+            monkeypatch.setattr(PagedQSAIndexer, "CHUNK_BUDGET_BYTES", 0)
+        harness = _SelectionHarness(zero_index_keys=case.zero_index_keys)
+        if case.fill_nan:
+            harness.fill_pages_with_nan()
+
+        results = [
+            harness.step(
+                [(name, start, end, case.blocks[name]) for name, start, end in step]
+            )
+            for step in case.steps
+        ]
+
+        scored = sum(harness.assert_rows_match(*result) for result in results)
+        assert scored == case.scored_rows
 
 
 def _bind_kv_pages(dtype: torch.dtype, *, block_size: int, num_blocks: int):
