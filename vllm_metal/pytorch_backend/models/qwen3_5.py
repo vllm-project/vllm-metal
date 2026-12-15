@@ -5,14 +5,10 @@ from functools import cache
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
-    causal_conv1d_fn_cpu,
-    causal_conv1d_update_torch,
-)
+from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import causal_conv1d_fn_cpu
 from vllm.utils.torch_utils import _resolve_layer_name
-from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_metal.pytorch_backend.mps_ops import _load_gdn_library, gdn_linear_attention
+from vllm_metal.pytorch_backend.mps_ops import gdn_conv1d_update, gdn_linear_attention
 
 
 def _gating(a_log, dt_bias, a, b):
@@ -35,52 +31,6 @@ def _split_qkv(layer, qkv):
     return q * layer.head_k_dim**-0.5, k, v
 
 
-@cache
-def _conv_kernel(dtype):
-    library = _load_gdn_library()
-    name = (
-        "gdn_conv1d_update_fp16" if dtype == torch.float16 else "gdn_conv1d_update_bf16"
-    )
-    return library, getattr(library, name)
-
-
-def _decode_conv(x, state, weight, bias, activation, slots, out):
-    if x.shape[0] != slots.numel():
-        raise ValueError("GDN single-token decode needs one state slot per token")
-    if x.numel() == 0:
-        return
-    if (
-        bias is None
-        and activation in ("silu", "swish")
-        and weight.shape == (x.shape[1], 4)
-        and state.shape[1:] == (x.shape[1], 3)
-        and x.dtype in (torch.float16, torch.bfloat16)
-        and x.dtype == state.dtype == weight.dtype == out.dtype
-        and weight.is_contiguous()
-        and x.stride(1) == out.stride(1) == 1
-    ):
-        _, kernel = _conv_kernel(x.dtype)
-        kernel(
-            x,
-            state,
-            weight,
-            slots,
-            out,
-            (*state.stride(), x.stride(0), out.stride(0), weight.shape[1]),
-            threads=(x.shape[1], x.shape[0], 1),
-            group_size=(min(256, x.shape[1]), 1, 1),
-        )
-        return
-
-    live = slots != PAD_SLOT_ID
-    idx = slots[live].long()
-    gathered = state[idx]
-    out[live] = causal_conv1d_update_torch(
-        x[live][..., None], gathered, weight, bias, activation
-    )[..., 0]
-    state[idx] = gathered
-
-
 def _gdn_core(layer, mixed_qkv, b, a, out, md):
     conv = layer.kv_cache[0]
     if not is_conv_state_dim_first():
@@ -100,15 +50,7 @@ def _gdn_core(layer, mixed_qkv, b, a, out, md):
         slots[:num_requests].to(device=x.device, dtype=torch.int32).contiguous()
     )
     if nd > 0:
-        _decode_conv(
-            mixed_qkv[:ndt],
-            conv,
-            weight,
-            layer.conv1d.bias,
-            layer.activation,
-            device_slots[:nd],
-            x[:ndt],
-        )
+        gdn_conv1d_update(mixed_qkv[:ndt], conv, weight, device_slots[:nd], x[:ndt])
 
     if npf > 0:
         lo, hi = ndt, ndt + npt

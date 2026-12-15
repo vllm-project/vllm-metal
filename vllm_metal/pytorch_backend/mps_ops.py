@@ -95,6 +95,58 @@ def _gdn_kernel(input_dtype, output_dtype):
     return library, kernel
 
 
+_GDN_CONV_TYPES = {torch.float32: "fp32", torch.float16: "fp16", torch.bfloat16: "bf16"}
+
+
+@cache
+def _gdn_conv_kernel(dtype, state_dtype):
+    name = "gdn_conv1d_update_" + _GDN_CONV_TYPES[dtype]
+    if state_dtype != dtype:
+        name += "_state_" + _GDN_CONV_TYPES[state_dtype]
+    return getattr(_load_gdn_library(), name)
+
+
+def gdn_conv1d_update(x, state, weight, slots, out):
+    """Enqueue single-token depthwise conv + SiLU; shift each slot's history.
+
+    X/out are [B,C] with unit channel stride and weight is contiguous [C,W],
+    all in one fp32/fp16/bf16 dtype. State is [slots,C,W-1] with any strides
+    and any of those dtypes. Slots are packed int32 [B] on MPS, distinct or
+    PAD (-1); PAD rows leave state and out untouched.
+    """
+    channels, width = weight.shape
+    if (
+        x.dtype not in _GDN_CONV_TYPES
+        or state.dtype not in _GDN_CONV_TYPES
+        or weight.dtype != x.dtype
+        or out.dtype != x.dtype
+        or x.shape != (slots.numel(), channels)
+        or out.shape != x.shape
+        or state.shape[1:] != (channels, width - 1)
+        or not weight.is_contiguous()
+        or x.stride(1) != 1
+        or out.stride(1) != 1
+        or slots.dtype != torch.int32
+        or not slots.is_contiguous()
+    ):
+        raise RuntimeError(
+            "GDN conv needs fp32/fp16/bf16 X/out [B,C] and weight [C,W] in one "
+            "dtype, float state [slots,C,W-1] and packed int32 slots [B]"
+        )
+    if x.numel() == 0:
+        return
+    _gdn_conv_kernel(x.dtype, state.dtype)(
+        x,
+        state,
+        weight,
+        slots,
+        out,
+        (*state.stride(), x.stride(0), out.stride(0), width),
+        threads=(channels, x.shape[0], 1),
+        group_size=(min(256, channels), 1, 1),
+    )
+
+
 def _validate_gdn(q, k, v, g, beta, state, cu_seqlens, slots, y, initial):
     if any(
         t.device.type != "mps"

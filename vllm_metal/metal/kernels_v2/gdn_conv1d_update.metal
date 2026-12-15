@@ -47,7 +47,7 @@ kernel void gdn_conv1d_update(GDN_CONV_ARGS(T, S)) {
         if (i > 0) history[(i - 1) * tap] = prev;
     }
     acc += float(next) * float(w[width - 1]);
-    if (width > 1) history[(width - 2) * tap] = S(next);
+    if (width > 1) history[(width - 2) * tap] = S(float(next));
 
     const T conv = T(acc);
     out[long(row) * layout[4] + channel] = round_sigmoid
@@ -61,6 +61,13 @@ kernel void gdn_conv1d_update(GDN_CONV_ARGS(T, S)) {
 
 GDN_CONV_INSTANCE(fp16, half, half, false)
 GDN_CONV_INSTANCE(bf16, bfloat, bfloat, false)
+GDN_CONV_INSTANCE(fp32, float, float, false)
+GDN_CONV_INSTANCE(fp16_state_bf16, half, bfloat, false)
+GDN_CONV_INSTANCE(fp16_state_fp32, half, float, false)
+GDN_CONV_INSTANCE(bf16_state_fp16, bfloat, half, false)
+GDN_CONV_INSTANCE(bf16_state_fp32, bfloat, float, false)
+GDN_CONV_INSTANCE(fp32_state_fp16, float, half, false)
+GDN_CONV_INSTANCE(fp32_state_bf16, float, bfloat, false)
 GDN_CONV_INSTANCE(half, half, half, true)
 GDN_CONV_INSTANCE(bfloat16_t, bfloat, bfloat, true)
 GDN_CONV_INSTANCE(float, float, float, true)

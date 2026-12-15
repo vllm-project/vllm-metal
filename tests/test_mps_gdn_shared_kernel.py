@@ -111,24 +111,25 @@ def test_packed_gdn_matches_recurrence(heads, dtype, prefill):
 
 
 @pytest.mark.parametrize(
-    "dtype,layout,width,bias",
+    "dtype,state_dtype,layout,width",
     [
-        (torch.bfloat16, "SD", 4, False),
-        (torch.float16, "DS", 4, False),
-        (torch.bfloat16, "DS", 3, True),
+        (torch.bfloat16, torch.bfloat16, "SD", 4),
+        (torch.float16, torch.float16, "DS", 4),
+        (torch.bfloat16, torch.bfloat16, "DS", 3),
+        (torch.bfloat16, torch.float32, "SD", 4),
     ],
-    ids=["bf16-sd", "fp16-ds", "biased-width3"],
+    ids=["bf16-sd", "fp16-ds", "bf16-ds-width3", "bf16-fp32-state"],
 )
 @requires_mps
 @torch.inference_mode()
 def test_decode_conv_preserves_paged_state_and_narrow_rounding(
-    monkeypatch, dtype, layout, width, bias
+    dtype, state_dtype, layout, width
 ):
     from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
         causal_conv1d_update_torch,
     )
 
-    from vllm_metal.pytorch_backend.models import qwen3_5
+    from vllm_metal.pytorch_backend import mps_ops
 
     channels, tail = 67, width - 1
 
@@ -142,47 +143,37 @@ def test_decode_conv_preserves_paged_state_and_narrow_rounding(
             return active.view(-1, channels, tail)
         return active.view(-1, tail, channels).transpose(1, 2)
 
-    backing = samples(5, channels * tail + 11)
+    backing = samples(5, channels * tail + 11).to(state_dtype)
     state = state_view(backing)
     tokens = samples(4, channels + 8)
     x = tokens[1:, 2 : 2 + channels]
     weight = samples(channels, width)
-    bias = samples(channels).to("mps") if bias else None
     slots = torch.tensor([3, -1, 1], dtype=torch.int32)
     live = slots >= 0
     active_slots = slots[live].long()
 
     # For BF16, SiLU(round(-2.8984375)) differs from round(SiLU(-2.8984375)).
-    if bias is None:
-        weight[0].zero_()
-        weight[0, -2:] = torch.tensor([0.625, 1.0])
-        state[:, 0, -1] = -4.9375
-        x[:, 0] = 0.1875
+    weight[0].zero_()
+    weight[0, -2:] = torch.tensor([0.625, 1.0])
+    state[:, 0, -1] = -4.9375
+    x[:, 0] = 0.1875
 
     previous = state[active_slots].to("mps")
     w = weight.to("mps")
     expected = torch.full_like(tokens, 19)
     expected[1:, 2 : 2 + channels][live] = (
         causal_conv1d_update_torch(
-            x[live].to("mps").unsqueeze(-1), previous, w, bias, "silu"
+            x[live].to("mps").unsqueeze(-1), previous, w, None, "silu"
         )
         .squeeze(-1)
         .cpu()
     )
     device_backing = backing.to("mps")
     out = torch.full_like(tokens, 19, device="mps")
-    if width == 4 and bias is None:
-        monkeypatch.setattr(
-            qwen3_5,
-            "causal_conv1d_update_torch",
-            Mock(side_effect=AssertionError("expected native four-tap decode")),
-        )
-    qwen3_5._decode_conv(
+    mps_ops.gdn_conv1d_update(
         tokens.to("mps")[1:, 2 : 2 + channels],
         state_view(device_backing),
         w,
-        bias,
-        "silu",
         slots.to("mps"),
         out[1:, 2 : 2 + channels],
     )
