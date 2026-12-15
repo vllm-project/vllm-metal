@@ -36,6 +36,7 @@ from vllm_metal.attention.caches.turboquant import (
     prefill_workspace_bytes,
 )
 from vllm_metal.attention.impls.qsa import QSA_KERNEL_HEAD_SIZES
+from vllm_metal.attention.impls.qsa_indexer import PagedQSAIndexer
 from vllm_metal.attention.impls.turboquant_prefill import (
     dtype_head_reason,
     workspace_upper_bound,
@@ -487,6 +488,13 @@ class ModelCachePolicy:
             return None
         self._reject_unservable_qsa(qsa_indexer)
         return qsa_indexer
+
+    @cached_property
+    def qsa_selection_workspace_bytes(self) -> int:
+        """Return the scoring workspace the QSA indexer may hold past its bound."""
+        if self.paged_qsa_indexer is None:
+            return 0
+        return PagedQSAIndexer.SELECTION_WORKSPACE_BYTES
 
     def _reject_unservable_qsa(self, qsa_indexer: QSAIndexerGeometry) -> None:
         shorter = f"--max-model-len {qsa_indexer.dense_context_len} or less"
@@ -1045,8 +1053,9 @@ class WorkerCachePlanner:
         model_memory = self.get_model_memory_usage()
         per_block_bytes = self._worker.get_cache_block_size_bytes()
         # Memory the engine will allocate later out of the same free pool: the
-        # TurboQuant prefill workspace is reserved before KV sizing and held
-        # while serving, so the probe's free-memory reading does not include it.
+        # TurboQuant prefill and QSA selection workspaces and the MoE expert
+        # store are reserved before KV sizing and held while serving, so the
+        # probe's free-memory reading does not include them.
         future_reserved_bytes = 0
         if get_config().turboquant:
             # Profiling precedes paged-cache binding, so it cannot observe
@@ -1061,6 +1070,17 @@ class WorkerCachePlanner:
                     "memory budget before KV sizing.",
                     workspace / 2**20,
                 )
+        # QSA selection past the dense bound scores into a bounded workspace
+        # that profiling cannot observe either.
+        selection = self._worker.model_runner.qsa_selection_workspace_bytes
+        overhead += selection
+        future_reserved_bytes += selection
+        if selection:
+            logger.info_once(
+                "QSA selection: reserving %.2f MiB within the Metal memory budget "
+                "before KV sizing.",
+                selection / 2**20,
+            )
         # The installed store reserves retained weights and the working set
         # for one expert layer. A runner without a store reserves zero.
         expert_bytes = self._worker.model_runner.moe_expert_reserved_bytes

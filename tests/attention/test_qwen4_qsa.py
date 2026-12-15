@@ -156,6 +156,16 @@ class TestQSAPages:
         } == {expected_page}
 
     @pytest.mark.parametrize(
+        ("max_model_len", "workspace"), [(2051, 0), (2052, 512 << 20)]
+    )
+    def test_selection_workspace_is_reserved_only_with_index_rows(
+        self, turboquant, max_model_len: int, workspace: int
+    ) -> None:
+        runner = _qwen4_runner(max_model_len)
+
+        assert runner.qsa_selection_workspace_bytes == workspace
+
+    @pytest.mark.parametrize(
         ("use_turboquant", "overrides", "dense_bound", "expected"),
         [
             (

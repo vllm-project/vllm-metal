@@ -989,6 +989,10 @@ class MetalModelRunner:
         return self._cache_policy.tq_prefill_workspace_bytes
 
     @property
+    def qsa_selection_workspace_bytes(self) -> int:
+        return self._cache_policy.qsa_selection_workspace_bytes
+
+    @property
     def moe_expert_reserved_bytes(self) -> int:
         return 0 if self._expert_store is None else self._expert_store.reserved_bytes
 
