@@ -176,6 +176,13 @@ def _work(seqs):
     return nax_tile_work(cu, kv)
 
 
+def test_causal_tiles_with_unaligned_cached_prefix():
+    work = _work([(193, 33)])
+    # Full blocks end at KV lengths 97, 161, 225; the tail ends at 226.
+    assert work.full_tiles == 4 + 6 + 8
+    assert work.partial_tiles == 8
+
+
 # Query-block and work-ratio boundaries: (batch, D128 hint, D256 hint).
 _CASES = [
     ([(63, 8129)], 0, 0),  # short prefill

@@ -74,9 +74,16 @@ def nax_tile_work(
         context = kv - q
         n_full = q // _BQ
         full_blocks += n_full
-        for j in range(n_full):
-            start = context + j * _BQ
-            full_tiles += _tiles(start + _BQ) - first_tile(start)
+        if sliding_window < 0 and n_full:
+            # Each full Q block adds exactly _BQ / _TILE_KV causal tiles,
+            # even when the cached prefix ends inside a tile.
+            first = _tiles(context + _BQ)
+            last = _tiles(context + n_full * _BQ)
+            full_tiles += n_full * (first + last) // 2
+        elif n_full:
+            for j in range(n_full):
+                start = context + j * _BQ
+                full_tiles += _tiles(start + _BQ) - first_tile(start)
         if q % _BQ:
             partial_tiles += _tiles(kv) - first_tile(context + n_full * _BQ)
     return NaxTileWork(full_blocks, full_tiles, partial_tiles)
