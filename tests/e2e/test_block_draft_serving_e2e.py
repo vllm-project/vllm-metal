@@ -179,8 +179,8 @@ def _serve(
         proposer.propose = check_propose
         verify = runner._spec_decode_controller.verify_greedy
 
-        def record_verify(logits, requests, segments):
-            result = verify(logits, requests, segments)
+        def record_verify(logits, requests, segments, *, vocab_size):
+            result = verify(logits, requests, segments, vocab_size=vocab_size)
             states = dict(requests)
             for segment, tokens in zip(segments, result, strict=True):
                 state = states[segment.req_id]

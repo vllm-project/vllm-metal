@@ -56,8 +56,10 @@ def _run_arm(case: str, enable_spec: bool, out_path: str, model: str):
             readmitted.append(new_req.req_id)
         return state
 
-    def verify(self, logits, decode_reqs, decode_segments):
-        result = original_verify(self, logits, decode_reqs, decode_segments)
+    def verify(self, logits, decode_reqs, decode_segments, *, vocab_size):
+        result = original_verify(
+            self, logits, decode_reqs, decode_segments, vocab_size=vocab_size
+        )
         for seg, ids in zip(decode_segments, result, strict=True):
             records.append(
                 (seg.req_id, seg.num_query_tokens, len(ids), seg.req_id in readmitted)

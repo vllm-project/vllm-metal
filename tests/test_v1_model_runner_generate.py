@@ -1672,7 +1672,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             scheduler_output,
         )
 
-        with pytest.raises(NotImplementedError, match="greedy sampling"):
+        with pytest.raises(RuntimeError, match="requires a proposer"):
             runner.sample_tokens(grammar_output=None)
 
         assert req_state.token_ids == [1, 6]
