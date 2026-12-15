@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -18,11 +19,10 @@ from vllm_metal.tensor_bridge import (
     mlx_to_torch,
 )
 from vllm_metal.v1.pooling.backends.encoder.models.loading import (
-    encoder_model_path,
     load_encoder_weight_file,
 )
 from vllm_metal.v1.pooling.backends.encoder.models.xlm_roberta import (
-    load_xlm_roberta_backend,
+    load_xlm_roberta_encoder,
 )
 from vllm_metal.v1.pooling.backends.encoder.runtime import (
     EncoderEmbeddingPooler,
@@ -129,22 +129,21 @@ def load_bge_m3_backend(
     model_config: Any,
     hub: HubCache = DEFAULT_HUB_CACHE,
 ) -> LoadedEncoderBackend:
-    loaded_backbone = load_xlm_roberta_backend(model_config, hub)
-    model_path = encoder_model_path(model_config, hub)
+    encoder, model_path = load_xlm_roberta_encoder(model_config, hub)
     config = PoolingConfigView(model_config)
     sparse_linear = load_sparse_linear(
         model_path,
-        int(loaded_backbone.model_args["hidden_size"]),
+        encoder.config.hidden_size,
         TORCH_TO_MLX_DTYPE[model_config.dtype],
     )
     pooling_backend = MetalEncoderPoolingBackend(
         config,
-        loaded_backbone.model,
+        encoder,
         BgeM3Pooler(config, sparse_linear),
     )
     return LoadedEncoderBackend(
-        model=loaded_backbone.model,
-        model_args=loaded_backbone.model_args,
+        model=encoder,
+        model_args=asdict(encoder.config),
         pooling_backend=pooling_backend,
     )
 
