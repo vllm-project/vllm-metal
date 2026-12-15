@@ -23,9 +23,9 @@ scheduler-owned prefix reuse and verifies greedy proposals on the target.
 
 These methods currently have these Metal-specific constraints:
 
-- Only plain greedy requests (`temperature=0`, without penalties, token
-  constraints, or sample logprobs) are drafted. Other requests run without
-  speculation.
+- By default, only plain greedy requests (`temperature=0`, without penalties,
+  token constraints, or sample logprobs) are drafted. Gemma4 MTP also supports
+  opt-in probabilistic drafting.
 - Scheduling must be synchronous. The Metal platform disables async scheduling
   when speculative decoding is configured.
 - Pipeline parallelism is not supported with speculative decoding.
@@ -105,6 +105,21 @@ vllm serve "$TARGET" \
 
 Remote Hugging Face checkpoints are supported. Pin `revision` in
 `speculative_config` when publishing benchmark results.
+
+### Probabilistic drafting
+
+For requests with positive temperature, use the same command with
+`VLLM_METAL_NATIVE_SAMPLING=1` and replace the speculative configuration with
+
+```bash
+--speculative-config "{\"method\":\"mtp\",\"model\":\"$ASSISTANT\",\"num_speculative_tokens\":3,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"standard\"}"
+```
+
+The assistant samples at the request temperature. The target applies its own
+sampling filters during rejection verification. With native sampling disabled,
+probabilistic drafting requires an explicit request seed. Requests for sample
+logprobs or structured outputs use target-only decoding. Greedy requests keep
+their existing verification path.
 
 ## Draft model
 

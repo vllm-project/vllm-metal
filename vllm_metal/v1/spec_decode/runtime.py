@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -458,21 +458,21 @@ class SpeculativeDecodeController:
     def _next_sampling_key(
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
         next_engine_rng_key: Callable[[], mx.array] | None,
+        *,
+        domain: Literal["draft", "rejection"] = "rejection",
     ) -> Iterator[mx.array]:
         """Yield keys in request order, splitting one engine key across unseeded rows."""
         unseeded_keys = None
         for _, state in decode_reqs:
             seed = state.sampling_params.seed
             if seed is not None:
-                yield native_sampling_key(
-                    seed, state.generated_tokens, domain="rejection"
-                )
+                yield native_sampling_key(seed, state.generated_tokens, domain=domain)
                 continue
 
             if unseeded_keys is None:
                 if next_engine_rng_key is None:
                     raise ValueError(
-                        "Unseeded rejection sampling requires an engine key."
+                        f"Unseeded {domain} sampling requires an engine key."
                     )
                 count = sum(req.sampling_params.seed is None for _, req in decode_reqs)
                 unseeded_keys = iter(mx.random.split(next_engine_rng_key(), num=count))
@@ -522,17 +522,24 @@ class SpeculativeDecodeController:
         request_states: Mapping[str, _SpecDecodeRequestStateLike],
         cu_seqlens: Sequence[int],
         num_decode_segments: int,
+        speculative_config: SpeculativeConfig | None = None,
+        next_engine_rng_key: Callable[[], mx.array] | None = None,
     ) -> tuple[Gemma4MTPDraftSeed, ...]:
-        """Build target-row seeds for one-token Gemma4 MTP drafts."""
+        """Build Gemma4 MTP seeds from the last committed target rows."""
         seeds: list[Gemma4MTPDraftSeed] = []
+        sampled: dict[int, tuple[str, _SpecDecodeRequestStateLike]] = {}
         for (req_id, state), segment, sampled_ids in zip(
             decode_reqs,
             decode_segments,
             decode_token_ids,
             strict=True,
         ):
-            if not sampled_ids or not self.can_draft_greedy(req_id, state, sampled_ids):
+            if not sampled_ids or not self._can_draft(
+                req_id, state, sampled_ids, speculative_config
+            ):
                 continue
+            if state.sampling_params.temperature >= GREEDY_TEMPERATURE_EPS:
+                sampled[len(seeds)] = (req_id, state)
             accepted_offset = len(sampled_ids) - 1
             seeds.append(
                 Gemma4MTPDraftSeed(
@@ -550,10 +557,12 @@ class SpeculativeDecodeController:
             if result_mode == "intermediate":
                 continue
             state = request_states.get(prefill.req_id)
-            if state is None or not self.can_draft_greedy(
-                prefill.req_id, state, (token_id,)
+            if state is None or not self._can_draft(
+                prefill.req_id, state, (token_id,), speculative_config
             ):
                 continue
+            if state.sampling_params.temperature >= GREEDY_TEMPERATURE_EPS:
+                sampled[len(seeds)] = (prefill.req_id, state)
             prefill_end = cu_seqlens[num_decode_segments + i + 1]
             seeds.append(
                 Gemma4MTPDraftSeed(
@@ -565,6 +574,16 @@ class SpeculativeDecodeController:
                 )
             )
 
+        if sampled:
+            keys = self._next_sampling_key(
+                list(sampled.values()), next_engine_rng_key, domain="draft"
+            )
+            for i, (_, state) in sampled.items():
+                seeds[i] = replace(
+                    seeds[i],
+                    temperature=state.sampling_params.temperature,
+                    sampling_key=next(keys),
+                )
         return tuple(seeds)
 
     def can_draft_greedy(

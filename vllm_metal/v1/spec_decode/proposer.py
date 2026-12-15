@@ -215,11 +215,37 @@ class Gemma4MTPProposer(NoOwnKVProposer):
         return bool(decode_segments) or has_final_prefill
 
     def release_requests(self, req_ids: set[str]) -> None:
-        # The assistant reads the target's paged KV (released by the runtime);
-        # the proposer holds no per-request state of its own.
-        del req_ids
+        assistant = self._runner._gemma4_mtp_assistant
+        if assistant is not None:
+            assistant.release_requests(req_ids)
+
+    def draft_probs_for(
+        self, segment: PagedDecodeSegment, *, temperature: float
+    ) -> mx.array | None:
+        assistant = self._runner._gemma4_mtp_assistant
+        if assistant is None:
+            return None
+        draft = assistant.draft_logits(
+            segment.req_id, segment.draft_token_ids, temperature=temperature
+        )
+        if draft is None:
+            return None
+        logits, ids = draft
+        probs = mx.softmax(logits.astype(mx.float32) / temperature, axis=-1)
+        if ids is None:
+            return probs
+        return mx.put_along_axis(
+            mx.zeros((probs.shape[0], self._runner._vocab_size), dtype=mx.float32),
+            ids,
+            probs,
+            axis=-1,
+        )
 
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+        # The scheduler may have truncated or skipped the previous drafts.
+        self.release_requests(
+            ctx.finished_req_ids.union(req_id for req_id, _ in ctx.decode_reqs)
+        )
         if ctx.num_speculative_tokens <= 0:
             return None
 
@@ -242,6 +268,8 @@ class Gemma4MTPProposer(NoOwnKVProposer):
             request_states=ctx.request_states,
             cu_seqlens=ctx.cu_seqlens,
             num_decode_segments=ctx.num_decode_segments,
+            speculative_config=runner.vllm_config.speculative_config,
+            next_engine_rng_key=runner._next_native_sample_key,
         )
         if not seeds:
             return None
