@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen Sparse Attention (QSA) on paged K/V.
+"""Qwen Sparse Attention (QSA) layers on paged K/V.
 
-One sparse kernel launch attends each query row to its selected key groups
-and its open group, reading K/V through the row's request block table.
+With indexer keys in the attention pages, every row of a QSA layer attends
+its selected groups and open group through one sparse kernel launch; a query
+that sees at most ``block_topk`` complete groups selects all of them.
 """
 
 from __future__ import annotations
@@ -11,8 +12,19 @@ from functools import cache, lru_cache
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
+from vllm.logger import init_logger
 
-from vllm_metal.metal import _read_v2_metal_source
+from vllm_metal.attention.attention_contracts import attention_contract_for
+from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
+from vllm_metal.attention.caches.qsa_cache import QSAIndexerCache
+from vllm_metal.attention.context import get_context
+from vllm_metal.attention.impls.qsa_indexer import PagedQSAIndexer, QSAStepPlan
+from vllm_metal.attention.impls.sdpa import is_sdpa, prepare_sdpa_qkv
+from vllm_metal.attention.runtime.hybrid_plan import QSAIndexerGeometry
+from vllm_metal.metal import _read_v2_metal_source, get_ops
+
+logger = init_logger(__name__)
 
 _SPARSE_ATTENTION_SOURCE = _read_v2_metal_source("qsa_sparse_attention.metal")
 # One threadgroup per (row, query head): SIMD_SIZE SIMD groups of SIMD_SIZE
@@ -96,3 +108,108 @@ def paged_qsa_attention(
         output_shapes=[queries.shape],
         output_dtypes=[queries.dtype],
     )[0]
+
+
+def is_qsa_attention(module: nn.Module) -> bool:
+    """Return whether ``module`` is SDPA attention with a QSA indexer."""
+    indexer = getattr(module, "indexer", None)
+    return is_sdpa(module) and hasattr(indexer, "index_qk_proj")
+
+
+class QSAPagedAttentionWrapper(nn.Module):
+    """Run a QSA attention layer on paged K/V with its indexer keys paged."""
+
+    def __init__(
+        self,
+        inner: nn.Module,
+        cache_idx: int,
+        kv_cache: MetalPagedKVCache,
+        index_cache: QSAIndexerCache,
+        geometry: QSAIndexerGeometry,
+        num_qsa_layers: int,
+    ) -> None:
+        super().__init__()
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_geometry", geometry)
+        object.__setattr__(self, "_num_qsa_layers", num_qsa_layers)
+        object.__setattr__(self, "_contract", attention_contract_for(inner))
+        object.__setattr__(
+            self,
+            "_indexer",
+            PagedQSAIndexer(inner, index_cache, cache_idx, geometry),
+        )
+        self.rebind_cache(kv_cache, index_cache, cache_idx=cache_idx)
+
+    @property
+    def rotary_emb(self) -> Any:
+        """Expose the wrapped attention's M-RoPE module."""
+        return self._inner.rotary_emb
+
+    def rebind_cache(
+        self,
+        kv_cache: MetalPagedKVCache,
+        index_cache: QSAIndexerCache,
+        *,
+        cache_idx: int,
+    ) -> None:
+        object.__setattr__(self, "_kv_cache", kv_cache)
+        object.__setattr__(self, "_cache_idx", cache_idx)
+        self._indexer.rebind(index_cache, cache_idx)
+
+    def __call__(
+        self,
+        x: mx.array,
+        mask: mx.array | None = None,
+        cache: Any | None = None,
+        position_ids: mx.array | None = None,
+    ) -> mx.array:
+        ctx = get_context()
+        if ctx is None:
+            return self._inner(x, mask=mask, cache=cache, position_ids=position_ids)
+
+        inner, kv_cache, layer = self._inner, self._kv_cache, self._cache_idx
+        plan = QSAStepPlan.for_context(ctx, self._geometry, self._num_qsa_layers)
+        group = ctx.kv_groups[kv_cache.group_index_for_layer(layer)]
+        width = max(map(len, group.block_tables))
+        tables = mx.array(
+            [row + [0] * (width - len(row)) for row in group.block_tables],
+            dtype=mx.int32,
+        )
+        qk = inner.indexer.index_qk_proj(x)[0]
+        self._indexer.update(qk, plan, tables, group.block_size)
+        selected_groups = self._indexer.select(qk, plan, tables, group.block_size)
+        if plan.score_batches:
+            logger.info_once(
+                "Metal: QSA sparse attention serving requests past %d tokens.",
+                self._geometry.dense_context_len,
+            )
+
+        queries, keys, values, gate, _ = prepare_sdpa_qkv(
+            inner,
+            x,
+            ctx,
+            inner.num_attention_heads,
+            inner.num_key_value_heads,
+            attention_contract=self._contract,
+        )
+        new_k, new_v = get_ops().reshape_and_cache(
+            mx.contiguous(keys[0].transpose(1, 0, 2).astype(kv_cache.dtype)),
+            mx.contiguous(values[0].transpose(1, 0, 2).astype(kv_cache.dtype)),
+            kv_cache.key_caches[layer],
+            kv_cache.value_caches[layer],
+            mx.array(group.slot_mapping, dtype=mx.int64),
+        )
+        kv_cache.replace_layer_cache(layer, new_k, new_v)
+        output = paged_qsa_attention(
+            queries[0].transpose(1, 0, 2).astype(kv_cache.dtype),
+            new_k,
+            new_v,
+            tables,
+            plan.row_requests,
+            selected_groups,
+            plan.query_ends,
+            scale=inner.scale,
+            group_size=self._geometry.compress_ratio,
+        )
+        output = output.reshape(1, output.shape[0], -1).astype(queries.dtype)
+        return inner.o_proj(output * mx.sigmoid(gate))

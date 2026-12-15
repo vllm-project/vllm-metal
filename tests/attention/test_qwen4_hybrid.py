@@ -116,6 +116,113 @@ def _tiny_qwen4_language_model(**overrides) -> LanguageModel:
     return LanguageModel(config)
 
 
+class _PagedQwen4Steps:
+    """Step a paged Qwen4 runtime and mlx-vlm per-request caches in lockstep.
+
+    ``kv_blocks[req][g]`` lists a request's blocks in KV group ``g`` and
+    ``state_blocks[req][g]`` its block in state group ``g``, so every cache
+    group reads its own block ids as the scheduler assigns them.
+    """
+
+    def __init__(
+        self, reference_lm, paged_lm, runtime, *, kv_blocks, state_blocks, block_size
+    ) -> None:
+        self._reference_lm = reference_lm
+        self._paged_lm = paged_lm
+        self._runtime = runtime
+        self.kv_blocks = kv_blocks
+        self.state_blocks = state_blocks
+        self._block_size = block_size
+        self._offsets: dict[str, int] = {}
+        self._reference_caches: dict[str, object] = {}
+
+    def restart(self, req: str) -> None:
+        """Start ``req`` over from position 0, as a preempted request resumes."""
+        self._offsets.pop(req, None)
+        self._reference_caches.pop(req, None)
+
+    def run(self, step_requests, segments, num_decode):
+        """Run one packed step; return ``(expected, actual)`` logits per request."""
+        offsets = [self._offsets.get(req, 0) for req in step_requests]
+        expected = [
+            np.array(
+                self._reference_lm.lm_head(
+                    self._reference_lm.model(
+                        mx.array([tokens]),
+                        cache=self._reference_caches.setdefault(
+                            req, self._reference_lm.make_cache()
+                        ),
+                    )
+                )
+            )
+            for req, tokens in zip(step_requests, segments, strict=True)
+        ]
+        bs = self._block_size
+        positions = [
+            (req, pos)
+            for req, tokens, offset in zip(
+                step_requests, segments, offsets, strict=True
+            )
+            for pos in range(offset, offset + len(tokens))
+        ]
+        groups = tuple(
+            PagedKVGroupContext(
+                slot_mapping=[
+                    self.kv_blocks[req][g][pos // bs] * bs + pos % bs
+                    for req, pos in positions
+                ],
+                block_tables=[self.kv_blocks[req][g] for req in step_requests],
+                block_size=bs,
+            )
+            for g in range(len(self._runtime.kv_scheduler_group_indices()))
+        )
+        ctx = PagedAttentionContext(
+            slot_mapping=groups[0].slot_mapping,
+            block_tables=groups[0].block_tables,
+            kv_groups=groups,
+            context_lens=[
+                offset + len(tokens)
+                for tokens, offset in zip(segments, offsets, strict=True)
+            ],
+            offsets=offsets,
+            cu_seqlens=list(accumulate(map(len, segments), initial=0)),
+            num_decode_requests=num_decode,
+        )
+        self._runtime.populate_step_context(
+            req_ids=list(step_requests),
+            ctx=ctx,
+            state_block_ids=[
+                [[block] for block in self.state_blocks[req]] for req in step_requests
+            ],
+            step_positions=[
+                (offset, len(tokens))
+                for tokens, offset in zip(segments, offsets, strict=True)
+            ],
+        )
+        set_context(ctx)
+        try:
+            logits = self._paged_lm.lm_head(
+                self._paged_lm.model(
+                    mx.array([[token for segment in segments for token in segment]]),
+                    cache=[
+                        OffsetCache(max(offsets))
+                        for _ in range(len(self._paged_lm.model.layers))
+                    ],
+                )
+            )
+            outputs = [logits]
+            self._runtime.extend_forward_eval_outputs(outputs)
+            mx.eval(*outputs)
+        finally:
+            clear_context()
+        for req, tokens, offset in zip(step_requests, segments, offsets, strict=True):
+            self._offsets[req] = offset + len(tokens)
+        actual = [
+            np.array(logits[:, start:end]) for start, end in pairwise(ctx.cu_seqlens)
+        ]
+        return list(zip(expected, actual, strict=True))
+
+
 class TestQwen4Plan:
     @pytest.mark.parametrize("model_type", ["qwen4_moe_text", "qwen4_exp_text"])
     def test_gdn_covers_state_layers_and_ple_sits_on_layer_one(
@@ -340,89 +447,19 @@ class TestPLEPagedWrapper:
             (("b", "c"), (ids[30:31], ids[31:32]), 2),
             (("b", "c"), (ids[32:33], ids[33:34]), 2),
         ]
-        reference_caches = {req: reference_lm.make_cache() for req in requests}
-        expected = [
-            (
-                req,
-                np.array(
-                    reference_lm.lm_head(
-                        reference_lm.model(
-                            mx.array([tokens]), cache=reference_caches[req]
-                        )
-                    )
-                ),
-            )
-            for step_requests, segments, _ in (*steps_with_a, *steps_after_a)
-            for req, tokens in zip(step_requests, segments, strict=True)
-        ]
-        offsets = dict.fromkeys(requests, 0)
+        steps = _PagedQwen4Steps(
+            reference_lm,
+            paged_lm,
+            runtime,
+            kv_blocks=kv_blocks,
+            state_blocks=state_blocks,
+            block_size=16,
+        )
 
-        def run_paged_step(step_requests, segments, num_decode):
-            positions = [
-                (req, pos)
-                for req, tokens in zip(step_requests, segments, strict=True)
-                for pos in range(offsets[req], offsets[req] + len(tokens))
-            ]
-            groups = tuple(
-                PagedKVGroupContext(
-                    slot_mapping=[
-                        kv_blocks[req][g][pos // 16] * 16 + pos % 16
-                        for req, pos in positions
-                    ],
-                    block_tables=[kv_blocks[req][g] for req in step_requests],
-                    block_size=16,
-                )
-                for g in range(num_kv_groups)
-            )
-            ctx = PagedAttentionContext(
-                slot_mapping=groups[0].slot_mapping,
-                block_tables=groups[0].block_tables,
-                kv_groups=groups,
-                context_lens=[
-                    offsets[req] + len(tokens)
-                    for req, tokens in zip(step_requests, segments, strict=True)
-                ],
-                offsets=[offsets[req] for req in step_requests],
-                cu_seqlens=list(accumulate(map(len, segments), initial=0)),
-                num_decode_requests=num_decode,
-            )
-            runtime.populate_step_context(
-                req_ids=list(step_requests),
-                ctx=ctx,
-                state_block_ids=[
-                    [[block] for block in state_blocks[req]] for req in step_requests
-                ],
-                step_positions=[
-                    (offsets[req], len(tokens))
-                    for req, tokens in zip(step_requests, segments, strict=True)
-                ],
-            )
-            set_context(ctx)
-            try:
-                logits = paged_lm.lm_head(
-                    paged_lm.model(
-                        mx.array(
-                            [[token for segment in segments for token in segment]]
-                        ),
-                        cache=[OffsetCache(max(ctx.offsets)) for _ in range(8)],
-                    )
-                )
-                outputs = [logits]
-                runtime.extend_forward_eval_outputs(outputs)
-                mx.eval(*outputs)
-            finally:
-                clear_context()
-            for req, tokens in zip(step_requests, segments, strict=True):
-                offsets[req] += len(tokens)
-            return [
-                np.array(logits[:, start:end])
-                for start, end in pairwise(ctx.cu_seqlens)
-            ]
-
-        actual = [out for step in steps_with_a for out in run_paged_step(*step)]
+        results = [pair for step in steps_with_a for pair in steps.run(*step)]
         runtime.release_requests({"a"})
-        actual += [out for step in steps_after_a for out in run_paged_step(*step)]
+        results += [pair for step in steps_after_a for pair in steps.run(*step)]
 
         assert patched == 9
-        for (req, want), got in zip(expected, actual, strict=True):
-            np.testing.assert_allclose(got, want, atol=2e-3, err_msg=req)
+        for want, got in results:
+            np.testing.assert_allclose(got, want, atol=2e-3)

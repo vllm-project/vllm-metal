@@ -23,10 +23,12 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
 from tests.attention.test_qwen4_hybrid import (
+    _PagedQwen4Steps,
     _randomize,
     _tiny_qwen4_language_model,
 )
 from tests.stub_runner import (
+    initialize_hybrid_runtime,
     make_cache_config,
     make_stub_runner,
 )
@@ -35,9 +37,13 @@ from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec, QSAIndexerCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
-from vllm_metal.attention.impls.qsa import paged_qsa_attention
+from vllm_metal.attention.impls.qsa import (
+    QSAPagedAttentionWrapper,
+    paged_qsa_attention,
+)
 from vllm_metal.attention.impls.qsa_indexer import PagedQSAIndexer, QSAStepPlan
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
+from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.config import MetalConfig
 from vllm_metal.metal import get_ops
 
@@ -579,3 +585,119 @@ class TestQSASparseAttention:
             )
 
         np.testing.assert_allclose(np.array(out), np.stack(expected), atol=2e-5)
+
+
+class TestQSAPagedRuntime:
+    @pytest.mark.parametrize(
+        "zero_index_keys", [True, False], ids=["tied-scores", "random-scores"]
+    )
+    def test_requests_match_mlx_vlm_across_chunks_reuse_and_preemption(
+        self, zero_index_keys: bool
+    ) -> None:
+        # At this seed random scores sit at least 0.7% from every top-k cut-off,
+        # well past the paged and reference runs' rounding.
+        mx.random.seed(8007)
+        reference_lm = _tiny_qwen4_language_model(**TINY_INDEXER)
+        _randomize(reference_lm)
+        # Every index score ties at zero, so both sides keep the newest groups
+        # whatever rounding the projections before the indexer leave.
+        for layer in reference_lm.model.layers:
+            if zero_index_keys and not layer.is_linear:
+                proj = layer.self_attn.indexer.index_qk_proj
+                proj.weight = mx.zeros_like(proj.weight)
+        paged_lm = _tiny_qwen4_language_model(**TINY_INDEXER)
+        paged_lm.update(reference_lm.parameters())
+        args = paged_lm.args
+        plan = build_hybrid_runtime_plan(
+            asdict(args), 8, (torch.float32, torch.float32)
+        )
+        runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
+        initialize_hybrid_runtime(
+            runtime,
+            160,
+            block_size=16,
+            num_kv_heads=args.num_key_value_heads,
+            head_dim=args.head_dim,
+            qsa_pages=True,
+        )
+        patched = runtime.patch_model(paged_lm.model)
+        num_kv_groups = len(runtime.kv_scheduler_group_indices())
+        num_state_groups = len(runtime.state_scheduler_group_indices())
+        # Block sets: a, b, d and d's after preemption; c inherits a's.
+        owners = ("a", "b", "d", "d2")
+        kv_blocks = {
+            req: [[4 * (4 * g + r) + i for i in range(4)] for g in range(num_kv_groups)]
+            for r, req in enumerate(owners)
+        }
+        kv_blocks["c"] = kv_blocks["a"]
+        state_blocks = {
+            req: [120 + r * num_state_groups + g for g in range(num_state_groups)]
+            for r, req in enumerate((*owners, "c"))
+        }
+        tokens = {
+            req: list(range(9 + 60 * r, 69 + 60 * r))
+            for r, req in enumerate(("a", "b", "c", "d"))
+        }
+        seen = dict.fromkeys(tokens, 0)
+
+        def segments(*lengths: tuple[str, int]):
+            parts = []
+            for req, n in lengths:
+                parts.append(tokens[req][seen[req] : seen[req] + n])
+                seen[req] += n
+            return tuple(req for req, _ in lengths), tuple(parts)
+
+        steps = _PagedQwen4Steps(
+            reference_lm,
+            paged_lm,
+            runtime,
+            kv_blocks=kv_blocks,
+            state_blocks=state_blocks,
+            block_size=16,
+        )
+        results = []
+        # a ends mid-group twice, crosses the bound and is absent once; b then
+        # sends a chunk wholly past the bound.
+        for lengths, num_decode in [
+            ((("a", 7), ("b", 13)), 0),
+            ((("a", 15), ("b", 10)), 0),
+            *[((("a", 1), ("b", 1)), 2)] * 3,
+            ((("b", 1),), 1),
+            ((("a", 1), ("b", 9)), 1),
+            *[((("a", 1), ("b", 1)), 2)] * 2,
+        ]:
+            results += steps.run(*segments(*lengths), num_decode)
+        runtime.release_requests({"a"})
+        stale = sorted({block for group in kv_blocks["a"] for block in group})
+        runtime.storage.scatter_rows(
+            [
+                mx.full((len(stale), page.shape[1]), 0xFF, dtype=mx.uint8)
+                for page in runtime.storage.pages
+            ],
+            stale,
+        )
+        # c prefills on a's NaN-filled blocks; d is preempted before the bound
+        # and starts over on new blocks.
+        for lengths, num_decode in [
+            ((("b", 1), ("c", 21)), 1),
+            *[((("b", 1), ("c", 1)), 2)] * 2,
+            ((("d", 10),), 0),
+        ]:
+            results += steps.run(*segments(*lengths), num_decode)
+        steps.restart("d")
+        runtime.release_requests({"d"})
+        seen["d"] = 0
+        steps.kv_blocks["d"] = kv_blocks["d2"]
+        steps.state_blocks["d"] = state_blocks["d2"]
+        for lengths, num_decode in [
+            ((("b", 1), ("c", 1), ("d", 22)), 2),
+            *[((("b", 1), ("c", 1), ("d", 1)), 3)] * 2,
+        ]:
+            results += steps.run(*segments(*lengths), num_decode)
+
+        assert patched == 9
+        assert [type(paged_lm.model.layers[i].self_attn) for i in (3, 7)] == [
+            QSAPagedAttentionWrapper
+        ] * 2
+        for want, got in results:
+            np.testing.assert_allclose(got, want, atol=2e-3)
