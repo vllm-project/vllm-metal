@@ -96,7 +96,9 @@ def _tiny_qwen4_language_model() -> LanguageModel:
         linear_key_head_dim=32,
         linear_value_head_dim=32,
         num_experts=8,
-        num_experts_per_tok=2,
+        # Every expert is routed: a top-k router flips on fp32 near-ties
+        # between the paged and reference runs.
+        num_experts_per_tok=8,
         moe_intermediate_size=32,
         shared_expert_intermediate_size=32,
         vocab_size=512,
