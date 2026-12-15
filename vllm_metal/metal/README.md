@@ -34,7 +34,7 @@ Source builds require the `build` extra and the Xcode Metal toolchain.
 | **GDN state operations** | `_build_gdn_source` | `utils.metal` · `gdn_conv1d_update.metal` · `gdn_linear_attention.metal` · `gdn_state_scatter.metal` |
 | **MLA** | `_build_mla_paged_attention_source` | `utils.metal` · `mla.metal` |
 | **Sampling** | `_build_sampling_source` | `sampling.metal` · `sampling_filter.metal` |
-| **NAX prefill** | `_build_nax_source` | `pagedattention_nax.metal` (optional; macOS 26.2 SDK or newer to build) |
+| **NAX prefill** | `_build_nax_source` | `utils.metal` · `pagedattention_nax.metal` (optional; macOS 26.2 SDK or newer to build) |
 
 ### 2. `mx.fast.metal_kernel` snippets: `attention/impls/gdn_lazy.py`
 
@@ -60,7 +60,7 @@ pure decode retains its existing kernel. There is no separate packed user switch
 
 | File | Role |
 |------|------|
-| `utils.metal` | Native `bfloat16_t` typedef and generic `Vec<T, N>` / `Vec8<T>` types. Adapted from Apple MLX. |
+| `utils.metal` | Packed token and query-block sequence lookup, plus `bfloat16_t` and vector types adapted from Apple MLX. |
 | `reshape_and_cache.metal` | Scatter projected K/V into the paged cache through an MLX Primitive. |
 | `pagedattention.metal` | Per-token paged-attention kernel with online softmax and sink support. Adapted from Apple MLX + vLLM. |
 | `pagedattention_tiled.metal` | Tiled Flash-Attention-style kernel using simdgroup 8×8 MMA; shares the paged-attention library. |

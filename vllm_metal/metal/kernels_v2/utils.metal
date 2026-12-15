@@ -21,3 +21,31 @@ template <typename T> struct Vec<T, 1> { using Type = T; };
 template <typename T> struct Vec<T, 2> { using Type = vec<T, 2>; };
 template <typename T> struct Vec<T, 4> { using Type = vec<T, 4>; };
 template <typename T> struct Vec<T, 8> { using Type = Vec8<T>; };
+
+// The tiled grid reserves one extra block per sequence so partial blocks
+// never overlap the next sequence. Callers skip blocks past the query length.
+template <int BQ>
+inline int first_q_block(int seq_start, int seq_idx) {
+  return seq_start / BQ + seq_idx;
+}
+
+// Like vLLM's Triton find_seq_idx: search packed token starts by default,
+// or query-block starts for find_seq_idx<BQ>. Equal starts skip empty sequences.
+// Deduce the address space for MLX constant buffers and native device buffers.
+template <int BQ = 0, typename SeqStarts>
+inline int find_seq_idx(SeqStarts cu_seqlens, int target, int num_seqs) {
+  int lo = 0, hi = num_seqs - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) / 2;
+    int start = cu_seqlens[mid];
+    if constexpr (BQ > 0) {
+      start = first_q_block<BQ>(start, mid);
+    }
+    if (start <= target) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}

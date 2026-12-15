@@ -264,6 +264,21 @@ def test_prefill_and_mixed_batches_stay_off_gqa(query_lens):
     _assert_close(out, ref, mx.float16)
 
 
+@pytest.mark.parametrize("prefill", ["force_tiled_prefill", "nax_prefill"])
+def test_packed_prefill_keeps_rows_across_query_block_boundaries(request, prefill):
+    """The empty grid block after 64 rows must not consume the next request."""
+    request.getfixturevalue(prefill)
+    out, ref = _run_primitive(
+        [73, 41, 111],
+        mx.float16,
+        interleaved=True,
+        seed=8,
+        query_lens=[64, 1, 65],
+        num_decode_requests=0,
+    )
+    _assert_close(out, ref, mx.float16)
+
+
 @pytest.fixture(params=["tiled", "nax"])
 def mixed_family(request):
     fixture, family = {

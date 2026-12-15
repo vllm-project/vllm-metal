@@ -123,34 +123,6 @@ inline float block_sum(threadgroup float *red_smem, float sum, uint simd_tid,
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define DIVIDE_ROUND_UP(a, b) (((a) + (b) - 1) / (b))
 
-// Binary search to find which sequence a global query token belongs to.
-//
-// In varlen (ragged-batch) attention, queries from multiple sequences are
-// packed contiguously into a flat array:
-//   q[0..q_len_0-1]  → seq 0,  q[q_len_0..q_len_0+q_len_1-1]  → seq 1, ...
-// The kernel launches one threadgroup per (head, query_token) in a flat grid.
-// Each threadgroup needs to discover which sequence it belongs to so it can
-// look up the correct block_table row, kv_len, and causal mask boundary.
-//
-// This is the same approach used by the upstream vLLM unified Triton kernel
-// (triton_unified_attention.py:find_seq_idx) and FlashAttention's varlen API.
-//
-// cu_seqlens_q is sorted ascending: [0, q_len_0, q_len_0+q_len_1, ...].
-// Returns seq_idx such that cu_seqlens_q[seq_idx] <= q_token_idx < cu_seqlens_q[seq_idx+1].
-inline int find_seq_idx(const device int32_t *cu_seqlens_q,
-                        int q_token_idx, int num_seqs) {
-  int lo = 0, hi = num_seqs;
-  while (lo < hi) {
-    int mid = (lo + hi + 1) / 2;
-    if (cu_seqlens_q[mid] <= q_token_idx) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return lo;
-}
-
 // ========================================== Function constants
 // NOTE: TurboQuant helpers (is_char, is_uchar, tq_load_k_vec, etc.)
 // are in turboquant.metal, concatenated before this file by the build system.
