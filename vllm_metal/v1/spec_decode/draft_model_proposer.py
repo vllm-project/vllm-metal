@@ -442,6 +442,8 @@ class DraftModelProposer(NoOwnKVProposer):
         draft_cols: list[mx.array] = [mx.take(first_tokens, drafting_indices, axis=0)]
         # Steps 2..K: single-token decode per drafting row.
         for draft_index in range(1, num_speculative_tokens):
+            # Let the GPU run the current step while we build the next one.
+            mx.async_eval(draft_cols[-1])
             draft_cols.append(
                 self._draft_step(
                     drafting_plans,
