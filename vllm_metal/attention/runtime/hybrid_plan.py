@@ -2,8 +2,9 @@
 """Typed carriers for the hybrid paged runtime.
 
 ``HybridLayerPlan`` owns layer topology, ``StateKindPlan`` owns the layers,
-dimensions and dtypes of one kind of state module, and ``StateFamilySpec``
-owns per-family policy; a family owner in ``families/`` builds them into one
+dimensions and dtypes of one kind of state module, ``QSAIndexerGeometry`` owns
+a sparse attention indexer's dimensions, and ``StateFamilySpec`` owns
+per-family policy; a family owner in ``families/`` builds them into one
 ``HybridRuntimePlan``.
 """
 
@@ -135,6 +136,30 @@ StateGeometry: TypeAlias = (
 
 
 @dataclass(frozen=True, slots=True)
+class QSAIndexerGeometry:
+    """Dimensions of a sparse attention indexer that scores compressed key groups."""
+
+    n_heads: int
+    head_dim: int
+    compress_ratio: int
+    token_budget: int
+
+    @property
+    def block_topk(self) -> int:
+        """Return how many complete groups a sparse query attends."""
+        return self.token_budget // self.compress_ratio
+
+    @property
+    def dense_context_len(self) -> int:
+        """Return the longest context whose queries keep every key."""
+        return (self.block_topk + 1) * self.compress_ratio - 1
+
+    def selects_every_key(self, context_len: int) -> bool:
+        """Return whether a query that sees ``context_len`` tokens keeps every key."""
+        return context_len <= self.dense_context_len
+
+
+@dataclass(frozen=True, slots=True)
 class StateKindSpec:
     """How one kind of state module is detected, wrapped and named."""
 
@@ -205,6 +230,7 @@ class HybridRuntimePlan:
     layers: HybridLayerPlan
     family: StateFamilySpec
     state_kinds: tuple[StateKindPlan, ...]
+    qsa_indexer: QSAIndexerGeometry | None = None
 
     def state_kind(self, spec: StateKindSpec) -> StateKindPlan | None:
         """Return the plan for state kind ``spec``, or None when the model has none."""

@@ -35,6 +35,7 @@ from vllm_metal.attention.runtime.families.qwen4 import (
     QWEN4_FAMILY,
 )
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+from vllm_metal.attention.runtime.hybrid_plan import QSAIndexerGeometry
 
 QWEN4_TINY_ARGS = {
     "model_type": "qwen4_moe_text",
@@ -49,6 +50,10 @@ QWEN4_TINY_ARGS = {
     "ple_conv_kernel_size": 4,
     "hidden_size": 16,
     "hc_count": 4,
+    "indexer_n_heads": 4,
+    "indexer_head_dim": 32,
+    "indexer_compress_ratio": 4,
+    "indexer_budget": 16,
 }
 EOS = 7
 
@@ -84,7 +89,7 @@ def _randomize(module) -> None:
     mx.eval(module.parameters())
 
 
-def _tiny_qwen4_language_model() -> LanguageModel:
+def _tiny_qwen4_language_model(**overrides) -> LanguageModel:
     """mlx-vlm's qwen4_moe text model cut to two GDN+QSA periods, PLE on layer 1."""
     config = TextConfig(
         hidden_size=64,
@@ -106,6 +111,7 @@ def _tiny_qwen4_language_model() -> LanguageModel:
         ple_layer_ids=[2],
         ngram_vocab_size_base=1000,
         eos_token_id=EOS,
+        **overrides,
     )
     return LanguageModel(config)
 
@@ -158,9 +164,50 @@ class TestQwen4Plan:
         with pytest.raises(NotImplementedError, match="no state family"):
             build_hybrid_runtime_plan(args, 8, (torch.bfloat16, torch.float32))
 
-    def test_omitted_ple_key_rejects_with_the_key_name(self) -> None:
-        args = {k: v for k, v in QWEN4_TINY_ARGS.items() if k != "ngram_size"}
-        expected = "Qwen4 hybrid model args are missing required 'ngram_size'."
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {},
+            {
+                "indexer_n_heads": 2,
+                "indexer_head_dim": 128,
+                "indexer_compress_ratio": 8,
+                "indexer_budget": 64,
+            },
+        ],
+        ids=["omitted", "set"],
+    )
+    def test_qsa_geometry_matches_the_built_indexer(self, overrides) -> None:
+        model = _tiny_qwen4_language_model(**overrides)
+        indexer = model.model.layers[3].self_attn.indexer
+        expected = QSAIndexerGeometry(
+            n_heads=indexer.n_heads,
+            head_dim=indexer.head_dim,
+            compress_ratio=indexer.compress_ratio,
+            token_budget=indexer.token_budget,
+        )
+
+        plan = build_hybrid_runtime_plan(
+            asdict(model.args), 8, (torch.bfloat16, torch.float32)
+        )
+
+        assert plan.qsa_indexer == expected
+
+    @pytest.mark.parametrize("key", ["ngram_size", "indexer_budget"])
+    def test_omitted_key_rejects_with_the_key_name(self, key: str) -> None:
+        args = {k: v for k, v in QWEN4_TINY_ARGS.items() if k != key}
+        expected = f"Qwen4 hybrid model args are missing required {key!r}."
+
+        with pytest.raises(ValueError) as excinfo:
+            build_hybrid_runtime_plan(args, 8, (torch.bfloat16, torch.float32))
+        assert str(excinfo.value) == expected
+
+    def test_zero_indexer_budget_rejects(self) -> None:
+        args = {**QWEN4_TINY_ARGS, "indexer_budget": 0}
+        expected = (
+            "Qwen4 hybrid model args must be positive integers; invalid "
+            "indexer_budget=0."
+        )
 
         with pytest.raises(ValueError) as excinfo:
             build_hybrid_runtime_plan(args, 8, (torch.bfloat16, torch.float32))
