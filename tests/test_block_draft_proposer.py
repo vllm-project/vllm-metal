@@ -11,29 +11,31 @@ import pytest
 from vllm import SamplingParams
 from vllm.sampling_params import StructuredOutputsParams
 
+from tests.test_dflash import _torch_forward
 from tests.test_dflash_paged import make_cache
 from tests.test_dspark_paged import make_cache as make_dspark_cache
-from vllm_metal.v1.dflash_proposer import DFlashProposer
-from vllm_metal.v1.dspark_proposer import DSparkProposer
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
-from vllm_metal.v1.proposer import ProposeContext
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
+from vllm_metal.v1.spec_decode.dflash import dflash_spec
+from vllm_metal.v1.spec_decode.dspark import dspark_spec
+from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
 @pytest.fixture(params=["dflash", "dspark"])
 def proposer(request):
     if request.param == "dspark":
         model, cache = make_dspark_cache()
-        proposer = DSparkProposer(
-            model, num_draft_tokens=3, controller=SpeculativeDecodeController()
+        proposer = BlockDraftProposer(
+            dspark_spec(model),
+            num_draft_tokens=3,
+            controller=SpeculativeDecodeController(),
         )
     else:
         model, embed, cache = make_cache()
-        proposer = DFlashProposer(
-            model,
+        proposer = BlockDraftProposer(
+            dflash_spec(model, embed=embed, project=embed.as_linear),
             num_draft_tokens=3,
-            embed=embed,
-            project=embed.as_linear,
             controller=SpeculativeDecodeController(),
         )
     proposer.bind_cache(cache.storage, group_index=1, max_model_len=64)
@@ -41,17 +43,15 @@ def proposer(request):
 
 
 def _dense_tokens(proposer, anchors, features, width):
-    if isinstance(proposer, DSparkProposer):
-        return proposer.draft_model.draft(anchors, features, num_draft_tokens=width)[0]
+    head = proposer.spec.head
+    embeddings = head.embed_block(anchors, width)
+    hidden = _torch_forward(proposer.spec.layers.model, embeddings, features)
+    if proposer.name == "DSpark":
+        return proposer.spec.head.model.greedy_proposal(
+            mx.array(hidden).astype(embeddings.dtype), anchors
+        )[0]
     return mx.argmax(
-        proposer.model.draft_logits(
-            anchors,
-            features,
-            num_draft_tokens=width,
-            embed=proposer.embed,
-            project=proposer.project,
-        ),
-        axis=-1,
+        head.project(mx.array(hidden[:, 1:]).astype(embeddings.dtype)), axis=-1
     )
 
 
@@ -61,9 +61,10 @@ def _features(count):
 
 def _assert_committed(proposer, blocks, features):
     """Compare committed draft KV with independent full-context projections."""
-    for layer, (keys, values) in enumerate(
-        proposer.model._project_context([f[None] for f in features])
-    ):
+    contexts = proposer.spec.mixer.mix_contexts(features)
+    offsets = mx.arange(features[0].shape[0], dtype=mx.int32)
+    for layer, ctx in enumerate(contexts):
+        keys, values = proposer.spec.layers.project_context_kv(layer, ctx, offsets)
         for stored, expected in (
             (proposer.cache.cache.key_caches[layer], keys),
             (proposer.cache.cache.value_caches[layer], values),
@@ -77,7 +78,7 @@ def _assert_committed(proposer, blocks, features):
             )
             np.testing.assert_allclose(
                 np.array(actual),
-                np.array(expected[0].transpose(1, 0, 2)),
+                np.array(expected),
                 atol=0.004,
                 rtol=0.004,
             )
@@ -348,7 +349,7 @@ def test_exhausted_row_does_not_suppress_live_drafts(
     monkeypatch.setitem(proposer._drafts, 3, record_forward)
     result = proposer.propose(ctx)
     assert result is not None and result.req_ids == ["live"]
-    assert calls == [([2], [(live.block_ids[1], 15)])]
+    assert calls == [([2], [((live.block_ids[1],), 15)])]
     expected = _dense_tokens(
         proposer, mx.array([2]), [f[None, 15:] for f in features], 3
     )
@@ -443,7 +444,7 @@ def test_mixed_output_budgets_share_one_bounded_draft_batch(
     monkeypatch.setattr(proposer, "_compile_draft", record_compile)
     result = proposer.propose(ctx)
     assert result.req_ids == ["short", "long"]
-    assert calls == [(width, [3, 4], [([2, 3], 15), ([4, 5], 15)])]
+    assert calls == [(width, [3, 4], [(([2, 3],), 15), (([4, 5],), 15)])]
     expected = _dense_tokens(
         proposer, mx.array([3, 4]), [f[15:].reshape(2, 15, 64) for f in features], width
     ).tolist()
@@ -515,7 +516,7 @@ def test_first_prefill_draft_uses_sampled_anchor_at_absolute_position(
     features = _features(31)
     if start:
         proposer.cache.write_context(
-            [f[:start] for f in features], [(state.block_ids[1], 0, start)]
+            [f[:start] for f in features], [((state.block_ids[1],), 0, start)]
         )
     compile_draft = proposer._compile_draft
     calls = []
@@ -537,14 +538,18 @@ def test_first_prefill_draft_uses_sampled_anchor_at_absolute_position(
     # The final prompt token is 1; the target has already emitted anchor 2 at
     # position 31. A cached suffix must preserve that absolute position and
     # must not draft from the final prompt token or ingest anchor 2 twice.
-    assert calls == [([2], [(state.block_ids[1], 31)])]
+    assert calls == [([2], [((state.block_ids[1],), 31)])]
 
 
 @pytest.mark.parametrize("prefix_caching", [False, True])
 def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
     spec = SimpleNamespace(
         draft_model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(), quantization=None, max_model_len=64
+            model="draft",
+            revision=None,
+            hf_config=SimpleNamespace(),
+            quantization=None,
+            max_model_len=64,
         ),
         num_speculative_tokens=3,
         enable_adaptive_verification=False,
@@ -560,27 +565,35 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
             cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
             additional_config={},
         ),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(to_dict=dict)),
+        model_config=SimpleNamespace(
+            model="target",
+            revision=None,
+            hf_config=SimpleNamespace(to_dict=dict),
+        ),
         kv_cache_dtype=mx.float16,
         _spec_decode_controller=SpeculativeDecodeController(),
     )
-    if isinstance(proposer, DSparkProposer):
-        model = proposer.draft_model
+    method = proposer.name.lower()
+    spec.method = method
+    if proposer.name == "DSpark":
+        model = proposer.spec.head.model
     else:
-        model = proposer.model
-        runner._target_input_embeddings = proposer.embed
+        model = proposer.spec.layers.model
+        embed = proposer.spec.head.embed
+        runner._target_input_embeddings = embed
         runner._forward_model = SimpleNamespace(
             args=SimpleNamespace(tie_word_embeddings=True),
-            model=SimpleNamespace(embed_tokens=proposer.embed),
+            model=SimpleNamespace(embed_tokens=embed),
         )
-    method = proposer.name.lower()
-    proposer_cls = type(proposer)
     # Replace checkpoint I/O only; exercise the real builder and constructor.
-    monkeypatch.setattr(proposer_cls, "_checkpoint_path", lambda _: "unused")
     monkeypatch.setattr(
-        f"vllm_metal.v1.{method}_proposer.load_{method}", lambda *a, **kw: model
+        BlockDraftProposer, "_checkpoint_path", lambda *a, **kw: "unused"
     )
-    built = proposer_cls.build(runner)
+    monkeypatch.setattr(
+        f"vllm_metal.v1.spec_decode.block_draft_proposer.load_{method}",
+        lambda *a, **kw: model,
+    )
+    built = BlockDraftProposer.build(runner)
     built.bind_cache(proposer.cache.storage, group_index=1, max_model_len=64)
     state = RequestState(
         token_ids=[1] * 31 + [2],
@@ -589,7 +602,9 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
         block_ids=[[0, 1], [5, 2, 7, 1]],
     )
     features = _features(31)
-    built.cache.write_context([f[:16] for f in features], [(state.block_ids[1], 0, 16)])
+    built.cache.write_context(
+        [f[:16] for f in features], [((state.block_ids[1],), 0, 16)]
+    )
     ctx = _prefill(state, [f[16:] for f in features], 16, True)
     if prefix_caching:
         assert built.propose(ctx) is not None
@@ -599,13 +614,17 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
             built.propose(ctx)
 
 
-@pytest.mark.parametrize("proposer_cls", [DFlashProposer, DSparkProposer])
+@pytest.mark.parametrize("method", ["dflash", "dspark"])
 @pytest.mark.parametrize("restriction", ["lora", "tp", "block_size"])
-def test_unsupported_configuration_fails_before_loading(restriction, proposer_cls):
+def test_unsupported_configuration_fails_before_loading(restriction, method):
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(
+            method=method,
             draft_model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(), quantization=None
+                model="draft",
+                revision=None,
+                hf_config=SimpleNamespace(),
+                quantization=None,
             ),
             enable_adaptive_verification=False,
             draft_sample_method="greedy",
@@ -622,6 +641,7 @@ def test_unsupported_configuration_fails_before_loading(restriction, proposer_cl
     )
     runner = SimpleNamespace(
         vllm_config=config,
+        model_config=SimpleNamespace(model="target", revision=None),
         is_hybrid=False,
         is_mla=False,
         _is_vlm=False,
@@ -634,7 +654,7 @@ def test_unsupported_configuration_fails_before_loading(restriction, proposer_cl
     else:
         config.cache_config.block_size = 64
     with pytest.raises(NotImplementedError):
-        proposer_cls.build(runner)
+        BlockDraftProposer.build(runner)
 
 
 def test_width_changes_commit_verified_rows_and_reuse_compiled_callables(

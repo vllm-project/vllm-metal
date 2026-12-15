@@ -18,8 +18,8 @@ from tests.test_draft_model_proposer import (
     _proposer,
     _request_state,
 )
-from vllm_metal.v1 import draft_model_proposer as dmp
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+from vllm_metal.v1.spec_decode import draft_model_proposer as dmp
 
 
 @pytest.fixture

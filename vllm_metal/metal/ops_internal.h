@@ -194,7 +194,8 @@ array paged_attention_primitive_fn(
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
     int nax_split_hint = -1, int nax_prefill_split_hint = -1,
     int forced_gqa_partition_size = 0,
-    const array* relative_bias = nullptr);
+    const array* relative_bias = nullptr,
+    bool block_anchored_window = false);
 std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
     const array& key, const array& value,
     const array& key_cache, const array& value_cache,
@@ -206,6 +207,8 @@ std::tuple<array, array> reshape_and_cache_primitive_fn(
     const array& key, const array& value,
     const array& key_cache, const array& value_cache,
     const array& slot_mapping);
+std::tuple<array, array> gdn_conv1d_update_primitive_fn(
+    const array& x, const array& pool, const array& weight, const array& slots);
 array gdn_state_scatter_primitive_fn(
     const array& pool, const array& src, const array& dst_ids,
     bool zero = false, bool paged = false);
@@ -219,11 +222,6 @@ array mla_paged_attention_primitive_fn(
     int block_size,
     float scale,
     int heads_per_tg);
-std::tuple<array, array> gdn_linear_attention_primitive_fn(
-    const array& q, const array& k, const array& v,
-    const array& g, const array& beta, const array& state_pool,
-    const array& cu_seqlens, const array& slot_mapping,
-    int Hk, int Hv, int Dk, int Dv);
 
 array gumbel_sample_primitive_fn(
     const array& logits, const array& seeds, const array& positions,

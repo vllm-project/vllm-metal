@@ -19,8 +19,8 @@ from vllm.v1.kv_cache_interface import (
 
 from tests.test_dflash import _config, _torch_forward
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.v1.dflash import DFlashModel
-from vllm_metal.v1.dflash_paged import DFlashPagedCache
+from vllm_metal.v1.spec_decode.block_draft_paged import BlockDraftPagedCache
+from vllm_metal.v1.spec_decode.dflash import DFlashModel, dflash_spec
 
 
 def make_cache(dtype=mx.float16, *, block_size=16):
@@ -69,7 +69,12 @@ def make_cache(dtype=mx.float16, *, block_size=16):
     )
     for tensor in storage.tensors.values():
         tensor.fill_(7)
-    cache = DFlashPagedCache(model, storage, names[1:], max_model_len=64)
+    cache = BlockDraftPagedCache(
+        dflash_spec(model, embed=embed, project=embed.as_linear),
+        storage,
+        names[1:],
+        max_model_len=64,
+    )
     return model, embed, cache
 
 
@@ -99,14 +104,17 @@ def test_compiled_ragged_blocks_rejection_and_page_reuse(
         ]
         packed = [mx.concatenate([f[i][0] for f in features]) for i in range(3)]
         cache.write_context(
-            packed, [(blocks, 0, n) for blocks, n in zip(tables, lengths, strict=True)]
+            packed,
+            [((blocks,), 0, n) for blocks, n in zip(tables, lengths, strict=True)],
         )
         anchors = mx.array([11, 12])
-        actual = draft(anchors, list(zip(tables, lengths, strict=True)))
+        actual = draft(
+            anchors, [((blocks,), n) for blocks, n in zip(tables, lengths, strict=True)]
+        )
         mx.eval(actual, *cache.storage.buffers)
         for row, feature in enumerate(features):
-            embedding = model._draft_embeddings(
-                anchors[row : row + 1], num_draft_tokens, embed
+            embedding = cache.spec.head.embed_block(
+                anchors[row : row + 1], num_draft_tokens, embed=embed
             )
             reference = _torch_forward(model, embedding, feature)[:, 1:]
             expected = embed.as_linear(mx.array(reference).astype(dtype))
@@ -130,7 +138,7 @@ def test_missing_lookahead_is_rejected_before_cache_write():
         num_draft_tokens=3, embed=embed, project=embed.as_linear
     )
     with pytest.raises(RuntimeError, match="scheduler supplied"):
-        draft(mx.array([11]), [([2], 15)])
+        draft(mx.array([11]), [(([2],), 15)])
     assert all(torch.all(t == 7) for t in cache.storage.tensors.values())
 
 
@@ -143,5 +151,5 @@ def test_invalid_page_or_context_bound_is_rejected(blocks, length):
         num_draft_tokens=3, embed=embed, project=embed.as_linear
     )
     with pytest.raises(ValueError):
-        draft(mx.array([11]), [(blocks, length)])
+        draft(mx.array([11]), [((blocks,), length)])
     assert all(torch.all(t == 7) for t in cache.storage.tensors.values())

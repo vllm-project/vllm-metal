@@ -47,6 +47,11 @@ def run_engine(args):
     )
     if spec is not None and args.dspark_draft_topk is not None:
         spec["dspark_draft_topk"] = args.dspark_draft_topk
+    additional_config = args.additional_config.copy()
+    if spec is not None and args.dspark_draft_quantization is not None:
+        additional_config[DSPARK_DRAFT_QUANTIZATION_KEY] = (
+            args.dspark_draft_quantization
+        )
     llm = LLM(
         model=args.target,
         max_model_len=1024,
@@ -54,15 +59,15 @@ def run_engine(args):
         max_num_batched_tokens=256,
         block_size=16,
         gpu_memory_utilization=args.gpu_memory_utilization,
-        num_gpu_blocks_override=1 + 64 * max(args.batch_size),
+        num_gpu_blocks_override=(
+            None
+            if getattr(args, "reference_backend", "mlx-lm") == "mlx-vlm"
+            else 1 + 64 * max(args.batch_size)
+        ),
         enable_prefix_caching=False,
         async_scheduling=False,
         speculative_config=spec,
-        additional_config=(
-            {DSPARK_DRAFT_QUANTIZATION_KEY: args.dspark_draft_quantization}
-            if spec is not None and args.dspark_draft_quantization is not None
-            else {}
-        ),
+        additional_config=additional_config,
     )
     runner = llm.llm_engine.model_executor.driver_worker.model_runner
     sample = runner._sample_paged_batch
@@ -183,6 +188,17 @@ def run_engine(args):
 
 
 def validate_args(args, parser):
+    if args.additional_config is None:
+        args.additional_config = {}
+    else:
+        try:
+            args.additional_config = json.loads(args.additional_config)
+        except json.JSONDecodeError as exc:
+            parser.error(f"Invalid --additional-config: {exc}")
+        if not isinstance(args.additional_config, dict):
+            parser.error("--additional-config must be a JSON object")
+        if DSPARK_DRAFT_QUANTIZATION_KEY in args.additional_config:
+            parser.error("Use --dspark-draft-quantization for the draft worker")
     if args.dspark_draft_quantization is not None and args.method != "dspark":
         parser.error("--dspark-draft-quantization requires --method dspark")
     if args.dspark_draft_topk is not None and (
@@ -192,11 +208,17 @@ def validate_args(args, parser):
             "--dspark-draft-topk requires --method dspark and a positive value"
         )
     if args.draft is None:
-        args.draft = {
-            "dflash": "z-lab/Qwen3-4B-DFlash-b16",
-            "dspark": "deepseek-ai/dspark_qwen3_4b_block7",
-            "draft_model": "Qwen/Qwen3-0.6B",
-        }[args.method]
+        if (
+            args.method == "dspark"
+            and getattr(args, "reference_backend", "mlx-lm") == "mlx-vlm"
+        ):
+            args.draft = args.target
+        else:
+            args.draft = {
+                "dflash": "z-lab/Qwen3-4B-DFlash-b16",
+                "dspark": "deepseek-ai/dspark_qwen3_4b_block7",
+                "draft_model": "Qwen/Qwen3-0.6B",
+            }[args.method]
     if args.worker not in (None, "native", "target", args.method, "replay"):
         parser.error("Draft worker must match --method")
     if args.worker == "replay" and not args.audit_continuations:
@@ -229,7 +251,11 @@ def run(args) -> bool:
     os.environ["MLX_ENABLE_TF32"] = "0"
     if args.worker == "native":
         reference = mlx_generate(
-            args.target, args.prompt or PROMPTS, args.max_tokens, args.top_k
+            args.target,
+            args.prompt or PROMPTS,
+            args.max_tokens,
+            args.top_k,
+            reference_backend=getattr(args, "reference_backend", "mlx-lm"),
         )
         (args.output_dir / "native.json").write_text(json.dumps(reference))
         return True
@@ -274,6 +300,7 @@ def run(args) -> bool:
                 "top_k": args.top_k,
                 "batch_sizes": args.batch_size,
                 "draft_schedule": args.draft_schedule,
+                "additional_config": args.additional_config,
                 "audit_continuations": args.audit_continuations,
                 "environment": {
                     name: os.environ.get(name)
@@ -281,7 +308,7 @@ def run(args) -> bool:
                 },
                 "versions": {
                     name: importlib.metadata.version(name)
-                    for name in ("vllm", "mlx", "mlx-lm", "transformers")
+                    for name in ("vllm", "mlx", "mlx-lm", "mlx-vlm", "transformers")
                 },
             },
             indent=2,

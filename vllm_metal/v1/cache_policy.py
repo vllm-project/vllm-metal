@@ -39,7 +39,7 @@ from vllm_metal.attention.impls.turboquant_prefill import (
     workspace_upper_bound,
 )
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
-from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
+from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan, StateKindPlan
 from vllm_metal.attention.runtime.mla import MLAPagedAttentionRuntime
 from vllm_metal.attention.runtime.protocol import PagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
@@ -51,13 +51,14 @@ from vllm_metal.config import (
 from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPTargetMetadata
 from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
 from vllm_metal.v1.model_adapter import ModelAdapter
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPTargetMetadata
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+    from vllm_metal.attention.caches.storage import KVCacheStorage
     from vllm_metal.v1.model_runner import MetalModelRunner
     from vllm_metal.v1.worker import MetalWorker
 
@@ -506,7 +507,14 @@ class ModelCachePolicy:
         torch_dtype = MLX_TO_TORCH_DTYPE[self._require_kv_cache_dtype()]
         inkling_plan = getattr(self._runner, "inkling2_plan", None)
         if inkling_plan is not None:
-            return inkling_plan.cache_layer_configs(block_size, torch_dtype)
+            inkling_configs = inkling_plan.cache_layer_configs(block_size, torch_dtype)
+            if self._runner._drafter is not None:
+                full = FullAttentionManager.config()
+                for name, spec in self._runner._drafter.kv_specs(block_size).items():
+                    inkling_configs[name] = KVCacheLayerConfig(
+                        full, spec, is_draft=True
+                    )
+            return inkling_configs
         config = get_config()
         use_turboquant = self._use_turboquant(config)
 
@@ -547,19 +555,25 @@ class ModelCachePolicy:
 
         if self._runner.is_hybrid:
             hybrid_plan = self._hybrid_plan()
-            state_config = MambaManager.layer_config(
-                self._state_layer_spec(hybrid_plan),
-                enable_prefix_caching=self._runner.cache_config.enable_prefix_caching,
-            )
+            state_configs = [
+                MambaManager.layer_config(
+                    self._state_layer_spec(kind),
+                    enable_prefix_caching=self._runner.cache_config.enable_prefix_caching,
+                )
+                for kind in hybrid_plan.state_kinds
+            ]
             for layer_idx in range(num_spec_layers):
-                if hybrid_plan.layers.is_state_layer(layer_idx):
-                    configs[f"layers.{layer_idx}.{hybrid_plan.family.layer_name}"] = (
-                        state_config
-                    )
-                elif hybrid_plan.layers.is_attention_layer(layer_idx):
+                if hybrid_plan.layers.is_attention_layer(layer_idx):
                     configs[f"layers.{layer_idx}.self_attn"] = attention_config(
                         layer_idx
                     )
+                for kind, state_config in zip(
+                    hybrid_plan.state_kinds, state_configs, strict=True
+                ):
+                    if layer_idx in kind.layer_indices:
+                        configs[f"layers.{layer_idx}.{kind.spec.layer_name}"] = (
+                            state_config
+                        )
         else:
             for layer_idx in range(num_spec_layers):
                 configs[f"layers.{layer_idx}.self_attn"] = attention_config(layer_idx)
@@ -573,13 +587,13 @@ class ModelCachePolicy:
             configs[name] = KVCacheLayerConfig(full, spec, is_draft=True)
         return configs
 
-    def _state_layer_spec(self, hybrid_plan: HybridRuntimePlan) -> MambaSpec:
-        """Build the scheduler-visible spec shared by every state layer."""
+    def _state_layer_spec(self, kind: StateKindPlan) -> MambaSpec:
+        """Build the scheduler-visible spec shared by one kind's state layers."""
         cache_config = self._runner.cache_config
         mamba_block_size = cache_config.mamba_block_size
         # Upstream resolves this during config setup and asserts it here.
         assert mamba_block_size is not None
-        return hybrid_plan.state_cache_spec(
+        return kind.state_cache_spec(
             mamba_block_size=mamba_block_size,
             page_size_padded=cache_config.mamba_page_size_padded,
         )
@@ -679,17 +693,17 @@ class ModelCachePolicy:
             )
             inkling_runtime.initialize_from_config(kv_cache_config)
             inkling_runtime.patch_model(self._runner.model)
-            self._runner.install_paged_attention_runtime(
-                inkling_runtime, block_size=inkling_runtime.kv_group_block_sizes()[0]
+            block_size = inkling_runtime.kv_group_block_sizes()[0]
+            self._runner.install_paged_attention_runtime(inkling_runtime)
+            self._bind_and_install_drafter(
+                inkling_runtime.storage, kv_cache_config, block_size=block_size
             )
             return
         if self._runner.is_hybrid:
             runtime = self._build_hybrid_backend()
             runtime.initialize_from_config(kv_cache_config)
             runtime.patch_model(self._runner.model)
-            self._runner.install_paged_attention_runtime(
-                runtime, block_size=self._runner.cache_config.block_size
-            )
+            self._runner.install_paged_attention_runtime(runtime)
             self._runner.install_drafter()
             return
         model_layer_names = self._attention_layer_names()
@@ -704,13 +718,29 @@ class ModelCachePolicy:
         n_patched = runtime.patch_model(self._runner.model)
         block_size = runtime.kv_group_block_sizes()[0]
         self.install_gemma4_mtp_kv_sharing(runtime, block_size=block_size)
-        self._runner.install_paged_attention_runtime(runtime, block_size=block_size)
-        from vllm_metal.v1.draft_model_proposer import DraftModelProposer
+        self._runner.install_paged_attention_runtime(runtime)
+        self._bind_and_install_drafter(
+            runtime.storage, kv_cache_config, block_size=block_size
+        )
+        try_enable_gemma4_yoco_fast_prefill(
+            self._runner.model,
+            self._runner.model_args,
+            num_paged_layers=n_patched,
+        )
+
+    def _bind_and_install_drafter(
+        self,
+        storage: KVCacheStorage,
+        kv_cache_config: KVCacheConfig,
+        *,
+        block_size: int,
+    ) -> None:
+        from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 
         drafter = self._runner._drafter
         if isinstance(drafter, DraftModelProposer):
             drafter.bind_paged_cache(
-                storage=runtime.storage,
+                storage=storage,
                 kv_cache_config=kv_cache_config,
                 dtype=self._require_kv_cache_dtype(),
                 target_max_model_len=self._runner.model_config.max_model_len,
@@ -719,21 +749,12 @@ class ModelCachePolicy:
             groups = self._scheduler_group_indices_for_layers(
                 kv_cache_config, tuple(drafter_specs)
             )
-            if len(groups) != 1:
-                raise NotImplementedError(
-                    f"{type(drafter).__name__} layers must share one scheduler KV group"
-                )
             drafter.bind_cache(
-                runtime.storage,
-                group_index=groups[0],
+                storage,
+                group_index=groups,
                 max_model_len=self._runner.model_config.max_model_len,
             )
         self._runner.install_drafter()
-        try_enable_gemma4_yoco_fast_prefill(
-            self._runner.model,
-            self._runner.model_args,
-            num_paged_layers=n_patched,
-        )
 
     def _scheduler_group_indices_for_layers(
         self,

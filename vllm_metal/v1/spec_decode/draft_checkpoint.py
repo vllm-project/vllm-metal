@@ -24,7 +24,7 @@
 Extracted from the MIT-licensed loader in dflash.py.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -145,13 +145,54 @@ def speculators_layout(
     return merged, windows, not non_causal
 
 
+def validate_anchor_metadata(anchors: mx.array, *, name: str = "Block draft") -> None:
+    """Check shape/dtype without reading token values; safe during compilation."""
+    if (
+        anchors.ndim != 1
+        or anchors.size < 1
+        or not mx.issubdtype(anchors.dtype, mx.integer)
+    ):
+        raise ValueError(f"{name} anchors must be a nonempty integer vector")
+
+
+def validate_anchors(
+    anchors: mx.array, vocab_size: int, *, name: str = "Block draft"
+) -> None:
+    """Synchronously validate external anchor token IDs against vocab_size."""
+    validate_anchor_metadata(anchors, name=name)
+    # Python integers avoid narrowing the vocabulary bound. Check wide IDs
+    # before the block embedding converts them, so overflow cannot hide invalid IDs.
+    min_anchor = cast(int, anchors.min().item())
+    max_anchor = cast(int, anchors.max().item())
+    if min_anchor < 0 or max_anchor >= vocab_size:
+        raise ValueError(f"{name} anchor token is outside the target vocabulary")
+
+
+def validate_num_draft_tokens(
+    num_draft_tokens: int,
+    block_size: int,
+    *,
+    extra_slots: int = 0,
+    name: str = "Block draft",
+) -> None:
+    if (
+        type(num_draft_tokens) is not int
+        or not 1 <= num_draft_tokens <= block_size - extra_slots
+    ):
+        raise ValueError(
+            f"{name} num_draft_tokens must fit the trained block_size ({block_size})"
+        )
+
+
 def load_draft_weights(
     model: nn.Module,
     path: Path,
     *,
     model_name: str,
+    weight_file: str | None = None,
     strip_prefix: str = "",
     skip: frozenset[str] = frozenset(),
+    key_map: Callable[[str], str] | None = None,
 ) -> None:
     """Load one unsharded checkpoint, preserving its uniform floating precision.
 
@@ -159,12 +200,20 @@ def load_draft_weights(
     ``strip_prefix`` removes a model-side namespace when deriving checkpoint names;
     DSpark's shared backbone is nested under ``backbone.`` only in the model.
     ``skip`` names checkpoint tensors the model deliberately does not own.
+    ``weight_file`` selects one named file instead of requiring a single file.
+    ``key_map`` normalizes checkpoint tensor names into model parameter keys.
     """
-    files = sorted(path.glob("*.safetensors"))
-    if len(files) != 1 or (path / "model.safetensors.index.json").exists():
-        raise ValueError(
-            f"{model_name} qualification requires one unsharded safetensors file"
-        )
+    if weight_file is not None:
+        candidate = path / weight_file
+        if not candidate.is_file():
+            raise ValueError(f"{model_name} checkpoint is missing {weight_file}")
+        files = [candidate]
+    else:
+        files = sorted(path.glob("*.safetensors"))
+        if len(files) != 1 or (path / "model.safetensors.index.json").exists():
+            raise ValueError(
+                f"{model_name} qualification requires one unsharded safetensors file"
+            )
     parameters = cast(list[tuple[str, mx.array]], tree_flatten(model.parameters()))
     names = {name.removeprefix(strip_prefix): name for name, _ in parameters}
     if len(names) != len(parameters):
@@ -172,29 +221,50 @@ def load_draft_weights(
     expected = {
         name.removeprefix(strip_prefix): tuple(t.shape) for name, t in parameters
     }
+    remap = (lambda key: key) if key_map is None else key_map
+    raw_to_mapped: dict[str, str] = {}
+    seen_mapped: set[str] = set()
     # Check headers before evaluating any checkpoint or randomly initialized weight.
     with safe_open(files[0], framework="numpy") as stream:
-        if set(stream.keys()) - skip != expected.keys():
+        for raw_name in stream.keys():
+            if raw_name in skip:
+                continue
+            mapped_name = remap(raw_name)
+            if mapped_name in seen_mapped:
+                raise ValueError(
+                    f"{model_name} checkpoint tensor names collide after renaming"
+                )
+            seen_mapped.add(mapped_name)
+            raw_to_mapped[raw_name] = mapped_name
+        if seen_mapped != expected.keys():
             raise ValueError(
                 f"{model_name} checkpoint tensor names do not match the model"
             )
         dtypes = set()
-        for name, shape in expected.items():
-            tensor = stream.get_slice(name)
+        for raw_name, mapped_name in raw_to_mapped.items():
+            tensor = stream.get_slice(raw_name)
             dtypes.add(tensor.get_dtype())
-            if tuple(tensor.get_shape()) != shape or tensor.get_dtype() not in {
+            if tuple(tensor.get_shape()) != expected[
+                mapped_name
+            ] or tensor.get_dtype() not in {
                 "F16",
                 "BF16",
                 "F32",
             }:
-                raise ValueError(f"Invalid {model_name} tensor shape or dtype: {name}")
+                raise ValueError(
+                    f"Invalid {model_name} tensor shape or dtype: {raw_name}"
+                )
         if len(dtypes) != 1:
             raise ValueError(
                 f"{model_name} qualification requires uniform checkpoint precision"
             )
     weights = cast(dict[str, mx.array], mx.load(files[0]))
     model.load_weights(
-        [(names[name], value) for name, value in weights.items() if name not in skip],
+        [
+            (names[raw_to_mapped[raw_name]], value)
+            for raw_name, value in weights.items()
+            if raw_name in raw_to_mapped
+        ],
         strict=True,
     )
     model.eval()

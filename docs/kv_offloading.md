@@ -77,7 +77,7 @@ Refused at startup:
 
 - Sliding-window models and other hybrid layouts.
 - Draft-model speculative decoding.
-- Pooling and speech-to-text models.
+- Pooling, speech-to-text and diffusion models, and the PyTorch MPS backend.
 - Pipeline and data parallelism, and any executor other than `uni`.
 - `--kv-offloading-size` combined with a different KV connector.
 - `canonical_layout` in `kv_connector_extra_config`. Metal does not write the

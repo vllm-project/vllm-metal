@@ -29,7 +29,7 @@ def _make_paged_runner() -> mr.MetalModelRunner:
         _paged_attention_runtime=SDPAPagedAttentionRuntime(
             block_size=4, dtype=mx.float32
         ),
-        _paged_block_size=4,
+        block_size=4,
         num_layers=2,
     )
 

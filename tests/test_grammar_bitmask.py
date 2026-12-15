@@ -524,6 +524,26 @@ class TestApplyGrammarBitmaskPaged:
 
         assert result.dtype == mx.float16
 
+    @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
+    def test_signed_bit_and_partial_word_survive_mask_reuse(self, dtype) -> None:
+        # Bit 31 is the sign bit. Token 32 is the only valid bit of the last word.
+        masks = np.array([[-(1 << 31), 1]], dtype=np.int32)
+        logits = mx.arange(33, dtype=dtype).reshape(1, 1, 33)
+        result = _applier.apply_paged(
+            _make_scheduler_output(["r0"]),
+            _make_grammar_output(["r0"], masks),
+            [_make_decode_req("r0")],
+            [],
+            [0, 1],
+            1,
+            logits,
+        )
+        masks.fill(0)  # Reuse the scheduler buffer before evaluating lazy logits.
+        expected = np.full((1, 1, 33), -np.inf, dtype=np.float32)
+        expected[0, 0, 31:] = [31, 32]
+        assert result.dtype == dtype
+        np.testing.assert_array_equal(_to_numpy(result.astype(mx.float32)), expected)
+
     def test_raises_if_xgrammar_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         logits = _uniform_logits_3d(1)
         decode_reqs = [_make_decode_req("r0")]
@@ -531,7 +551,7 @@ class TestApplyGrammarBitmaskPaged:
         sched = _make_scheduler_output(["r0"])
         grammar = _make_grammar_output(["r0"], _make_single_token_bitmask(0))
 
-        monkeypatch.setattr(so, "xgr", None)
+        monkeypatch.setattr(so, "apply_token_bitmask_mlx", None)
 
         with pytest.raises(RuntimeError, match="xgrammar is required"):
             _applier.apply_paged(sched, grammar, decode_reqs, [], cu, 1, logits)

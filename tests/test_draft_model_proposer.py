@@ -25,11 +25,10 @@ from tests.stub_draft_model import VOCAB_SIZE, StubDraftModel
 from tests.stub_runner import adopt_draft_group
 from vllm_metal.attention.context import OffsetCache, get_context
 from vllm_metal.hub import HubCache
-from vllm_metal.v1 import draft_model_proposer
-from vllm_metal.v1.draft_model_proposer import DraftDims, DraftModelProposer
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
-from vllm_metal.v1.proposer import ProposeContext
-from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+from vllm_metal.v1.spec_decode import SpeculativeDecodeController, draft_model_proposer
+from vllm_metal.v1.spec_decode.draft_model_proposer import DraftDims, DraftModelProposer
+from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 BLOCK_SIZE = 16
 SCHEDULER_GROUP_INDEX = 0
@@ -955,7 +954,9 @@ class _FakeModelConfig:
 
 def test_sliding_window_draft_rejected() -> None:
     """A draft model with sliding_window must be rejected at config time."""
-    from vllm_metal.v1.draft_model_proposer import _require_full_attention_draft
+    from vllm_metal.v1.spec_decode.draft_model_proposer import (
+        _require_full_attention_draft,
+    )
 
     cfg = _FakeModelConfig(sliding_window=4096)
     with pytest.raises(NotImplementedError, match="sliding_window=4096"):
@@ -964,7 +965,9 @@ def test_sliding_window_draft_rejected() -> None:
 
 def test_hybrid_layer_types_draft_rejected() -> None:
     """A draft model with mixed layer types (e.g. Gemma4) must be rejected."""
-    from vllm_metal.v1.draft_model_proposer import _require_full_attention_draft
+    from vllm_metal.v1.spec_decode.draft_model_proposer import (
+        _require_full_attention_draft,
+    )
 
     cfg = _FakeModelConfig(
         layer_types=["sliding_attention", "full_attention"] * 2,
@@ -975,7 +978,9 @@ def test_hybrid_layer_types_draft_rejected() -> None:
 
 def test_full_attention_draft_accepted() -> None:
     """A plain full-attention draft model must pass the check."""
-    from vllm_metal.v1.draft_model_proposer import _require_full_attention_draft
+    from vllm_metal.v1.spec_decode.draft_model_proposer import (
+        _require_full_attention_draft,
+    )
 
     # No sliding window, no layer_types at all (standard transformer)
     cfg_plain = _FakeModelConfig()

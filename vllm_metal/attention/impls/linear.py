@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Linear attention (Gated DeltaNet) with paged Metal state dispatch.
 
-Decomposes the mlx_lm GDN module's forward pass and routes eligible decode or
-prefill-containing batches through lazy Metal GDN kernels.  Unsupported shapes
-or disabled lazy paths use the eager conv / C++ Metal recurrent fallback path.
+Decomposes the mlx_lm GDN module's forward pass and runs the recurrence through
+lazy Metal GDN kernels.  Conv batches the lazy kernels skip use the eager
+per-request conv path.
 """
 
 from __future__ import annotations
@@ -21,13 +21,13 @@ from vllm_metal.attention.impls.gdn_lazy import (
     GDNLazyKernels,
     GDNRecurrentDecodeRequest,
     GDNRecurrentPrefillRequest,
+    supports_recurrent_key_head_dim,
 )
 from vllm_metal.attention.impls.gdn_spec import (
     GDNSpecVerifyStep,
     is_spec_verify_batch,
     stash_spec_verify_layer,
 )
-from vllm_metal.metal import get_ops
 
 _DEFAULT_RECURRENT_DECODE_THREADGROUP_DV = 4
 _EXPANDED_RECURRENT_DECODE_THREADGROUP_DV = 8
@@ -109,7 +109,7 @@ class GDNPagedAttentionWrapper(nn.Module):
     1. Projections (in_proj_qkv, z, a, b) — stateless, batched
     2. Conv1d with state management — per-request (stateful)
     3. Q/K/V split + RMS norm + gating — stateless, batched
-    4. Recurrent update — lazy Metal decode/prefill fast paths, with fallback
+    4. Recurrent update — lazy Metal decode/prefill kernels
     5. Output norm + projection — stateless, batched
 
     When no ``PagedAttentionContext`` is active, delegates to the original
@@ -124,6 +124,11 @@ class GDNPagedAttentionWrapper(nn.Module):
         state_cache: PagedStateCache,
     ) -> None:
         super().__init__()
+        if not supports_recurrent_key_head_dim(inner.head_k_dim):
+            raise ValueError(
+                f"GDN key head dim {inner.head_k_dim} is unsupported: the Metal "
+                "recurrent kernels need a positive multiple of 32, at most 256."
+            )
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_gdn_layer_idx", layer_idx)
         object.__setattr__(self, "_gdn_cache_idx", cache_idx)
@@ -152,13 +157,6 @@ class GDNPagedAttentionWrapper(nn.Module):
             return self._inner(x, mask=mask, cache=cache)
 
         state = self._prepare_gdn_forward_state(x, ctx)
-        if state.is_spec_verify and not self._lazy_kernels_enabled():
-            raise NotImplementedError(
-                "Speculative decode verification on hybrid GDN models "
-                "requires the lazy GDN kernels (VLLM_METAL_GDN_LAZY_KERNELS); "
-                "the eager fallback updates state in place and cannot stage "
-                "verify spans for rollback."
-            )
         mixed_qkv, z, a, b = self._project_inputs(state)
         conv_packed = self._run_conv(mixed_qkv, state)
         q, k, v = self._split_and_normalize(conv_packed, state)
@@ -342,7 +340,7 @@ class GDNPagedAttentionWrapper(nn.Module):
         # === Step 4: Gating (stateless) ===
         # compute_g returns FP32. Keep it: a near-one decay rounds to 1 in half
         # precision, even when the recurrent cache is half. The lazy kernels
-        # read g as float; only the single-dtype fallback casts it.
+        # read g as float.
         # beta keeps the activation dtype.
         g = compute_g(self._inner.A_log, a, self._inner.dt_bias)
         beta = mx.sigmoid(b).astype(state.x.dtype)
@@ -372,9 +370,7 @@ class GDNPagedAttentionWrapper(nn.Module):
                 threadgroup_dv=self._recurrent_decode_threadgroup_dv(),
             )
             y_flat = self._gdn_lazy.try_recurrent_decode(request)
-            if y_flat is not None:
-                return y_flat
-        elif self._should_try_recurrent_prefill_containing_lazy(state):
+        else:
             request = GDNRecurrentPrefillRequest(
                 q=q,
                 k=k,
@@ -390,35 +386,18 @@ class GDNPagedAttentionWrapper(nn.Module):
                 defer_state_scatter=self._should_defer_recurrent_prefill_state(state),
             )
             y_flat = self._gdn_lazy.try_recurrent_prefill(request)
-            if y_flat is not None:
-                return y_flat
-            if state.is_spec_verify:
-                raise RuntimeError(
-                    "speculative verify span was ineligible for the GDN state "
-                    "scan kernel; hybrid speculative decode cannot fall back "
-                    "to in-place state updates (staging would be lost)"
-                )
-        self._gdn_state_cache.apply_pending_recurrent_state(self._gdn_cache_idx)
-        return self._run_recurrent_fallback(q, k, v, g, beta, state)
-
-    def _should_try_recurrent_prefill_containing_lazy(
-        self, state: _GDNForwardState
-    ) -> bool:
-        return (
-            self._lazy_kernels_enabled()
-            and (state.num_decode_requests < state.num_requests or state.is_spec_verify)
-            and state.total_tokens > state.num_requests
-        )
-
-    def _lazy_kernels_enabled(self) -> bool:
-        return self._gdn_lazy.enabled
+        if y_flat is None:
+            raise RuntimeError(
+                "No Metal recurrent kernel accepts this GDN batch "
+                f"(cu_seqlens={state.cu_seqlens}, "
+                f"num_decode_requests={state.num_decode_requests})"
+            )
+        return y_flat
 
     def _should_defer_conv_prefill_containing_state(
         self, state: _GDNForwardState
     ) -> bool:
-        return self._lazy_kernels_enabled() and (
-            state.num_decode_requests < state.num_requests or state.is_spec_verify
-        )
+        return state.num_decode_requests < state.num_requests or state.is_spec_verify
 
     def _should_try_conv_prefill_containing_lazy(self, state: _GDNForwardState) -> bool:
         # The prefill conv kernel removes per-request Python dispatch, but
@@ -428,10 +407,8 @@ class GDNPagedAttentionWrapper(nn.Module):
         # and expanded-value-state variants where measured handoff cost is
         # larger.
         return (
-            self._lazy_kernels_enabled()
-            and (state.num_decode_requests < state.num_requests or state.is_spec_verify)
-            and self._gdn_lazy_policy.should_try_conv_prefill_lazy()
-        )
+            state.num_decode_requests < state.num_requests or state.is_spec_verify
+        ) and self._gdn_lazy_policy.should_try_conv_prefill_lazy()
 
     def _recurrent_decode_threadgroup_dv(self) -> int:
         # Expanded separate-projection variants have more value-state work per
@@ -446,74 +423,11 @@ class GDNPagedAttentionWrapper(nn.Module):
     def _should_defer_recurrent_prefill_state(self, state: _GDNForwardState) -> bool:
         # Verify spans always defer: the pre-forward state in the stable pool
         # is the depth-0 rollback point the acceptance fixup re-scans from.
-        return self._lazy_kernels_enabled() and (
-            state.is_spec_verify
-            or self._gdn_lazy_policy.should_defer_recurrent_prefill_state(
+        return state.is_spec_verify or (
+            self._gdn_lazy_policy.should_defer_recurrent_prefill_state(
                 state.num_requests
             )
         )
-
-    def _run_recurrent_fallback(
-        self,
-        q: mx.array,
-        k: mx.array,
-        v: mx.array,
-        g: mx.array,
-        beta: mx.array,
-        state: _GDNForwardState,
-    ) -> mx.array:
-        # C++ Metal fallback path.
-        self._gdn_state_cache.apply_pending_recurrent_state(self._gdn_cache_idx)
-        inner = self._inner
-        total_tokens = state.total_tokens
-        n_hk = inner.num_k_heads
-        n_hv = inner.num_v_heads
-        d_k = inner.head_k_dim
-        d_v = inner.head_v_dim
-
-        # Flatten for kernel: remove batch dim.
-        # The native kernel uses one buffer dtype and accumulates in float32.
-        # Promote only as needed to preserve input, state, and output precision.
-        recurrent_pool = self._gdn_state_cache.recurrent_states[self._gdn_cache_idx]
-        # g is FP32 from _compute_gates; exclude it so it does not promote the
-        # single-dtype native buffers. It is cast with the other inputs below.
-        kernel_dtype = mx.result_type(q, k, v, beta, recurrent_pool, state.x)
-        if recurrent_pool.dtype != kernel_dtype:
-            raise RuntimeError(
-                f"GDN fallback does not support {recurrent_pool.dtype} recurrent "
-                f"state with {kernel_dtype} kernel buffers. Set "
-                f"--mamba-ssm-cache-dtype {str(kernel_dtype).removeprefix('mlx.core.')} "
-                "to enable in-place state updates."
-            )
-        q_flat = mx.contiguous(q.reshape(total_tokens, n_hk, d_k).astype(kernel_dtype))
-        k_flat = mx.contiguous(k.reshape(total_tokens, n_hk, d_k).astype(kernel_dtype))
-        v_flat = mx.contiguous(v.reshape(total_tokens, n_hv, d_v).astype(kernel_dtype))
-        g_flat = mx.contiguous(g.reshape(total_tokens, n_hv).astype(kernel_dtype))
-        beta_flat = mx.contiguous(beta.reshape(total_tokens, n_hv).astype(kernel_dtype))
-
-        cu_seqlens_arr = mx.array(state.cu_seqlens, dtype=mx.int32)
-        # Stable request → slot mapping from model_runner's allocator.
-        slot_mapping = mx.array(state.slot_ids, dtype=mx.int32)
-
-        ops = get_ops()
-        y_flat, recurrent_pool = ops.gdn_linear_attention(
-            q_flat,
-            k_flat,
-            v_flat,
-            g_flat,
-            beta_flat,
-            recurrent_pool,
-            cu_seqlens_arr,
-            slot_mapping,
-            n_hk,
-            n_hv,
-            d_k,
-            d_v,
-        )
-        # Publish the primitive's state output to the shared storage owner;
-        # subsequent aliases and output consumers inherit its dependencies.
-        self._gdn_state_cache.store_recurrent_state(self._gdn_cache_idx, recurrent_pool)
-        return y_flat.astype(state.x.dtype)
 
     def _project_output(
         self, y_flat: mx.array, z: mx.array, state: _GDNForwardState

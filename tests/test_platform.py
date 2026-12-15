@@ -50,6 +50,7 @@ import vllm_metal.platform as platform_module
 from tests.stub_runner import make_gemma4_mixed_attention_runner
 from tests.tiny_configs import TINY_QWEN3_CONFIG
 from vllm_metal.config import reset_config
+from vllm_metal.feature_support import Mode, refuse_unserved
 from vllm_metal.platform import MetalPlatform
 from vllm_metal.v1.cache_policy import WorkerCachePlanner
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
@@ -88,6 +89,62 @@ _TINY_QWEN3_5_TEXT_CONFIG = {
     "linear_value_head_dim": 16,
     "linear_conv_kernel_dim": 4,
     "full_attention_interval": 4,
+}
+
+
+# A shrunken qwen4_moe checkpoint config: vllm-metal's shim maps it onto
+# vLLM's Qwen4Exp model, as vllm#71659 does upstream.
+_TINY_QWEN4_MOE_CONFIG = {
+    "architectures": ["Qwen4MoeForConditionalGeneration"],
+    "model_type": "qwen4_moe",
+    "tie_word_embeddings": False,
+    "text_config": {
+        "model_type": "qwen4_moe_text",
+        "eos_token_id": 7,
+        "hidden_size": 64,
+        "num_hidden_layers": 4,
+        "layer_types": ["linear_attention"] * 3 + ["indexed_attention"],
+        "full_attention_interval": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "vocab_size": 256,
+        "max_position_embeddings": 4096,
+        "mamba_ssm_dtype": "float32",
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_conv_kernel_dim": 4,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 32,
+        "shared_expert_intermediate_size": 32,
+        "hc_count": 4,
+        "hc_lowrank": 16,
+        "indexer_budget": 16,
+        "indexer_compress_ratio": 4,
+        "indexer_head_dim": 16,
+        "indexer_kv_heads": 1,
+        "indexer_n_heads": 2,
+        "ple_layer_ids": [2],
+        "ple_embed_dim": 64,
+        "ple_conv_kernel_size": 4,
+        "ngram_size": 3,
+        "heads_per_ngram": 2,
+        "ngram_vocab_size_base": 101,
+        "split_ngram_parts": 2,
+        "make_ngram_vocab_size_divisible_by": 8,
+    },
+    "vision_config": {
+        "model_type": "qwen4_moe_vision",
+        "depth": 1,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_heads": 2,
+        "out_hidden_size": 64,
+        "num_position_embeddings": 16,
+    },
 }
 
 
@@ -132,6 +189,7 @@ class TestMetalPlatform:
         """Build the upstream DTOs without re-entering the platform hook."""
         model_fields = vars(model_config) if model_config is not None else {}
         model_fields.setdefault("revision", None)
+        model_fields.setdefault("runner_type", "generate")
         max_model_len = int(model_fields.get("max_model_len", 2048))
         cache = (
             cache_config
@@ -238,6 +296,44 @@ class TestMetalPlatform:
         second.lora_config = LoRAConfig()
         MetalPlatform.check_and_update_config(first)
         MetalPlatform.check_and_update_config(second)
+
+    def test_moe_offload_is_accepted_on_the_draft_runner(self, monkeypatch) -> None:
+        """Metal runs the draft runner on the generate path."""
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        config = self._detection_platform_config(model="llama", model_type="llama")
+        config.model_config.runner_type = "draft"
+        config.additional_config = {"moe_expert_offload": {"cache_gb": 0.125}}
+        MetalPlatform.check_and_update_config(config)
+
+    def test_turboquant_is_scoped_to_its_engine(self, monkeypatch) -> None:
+        """An earlier engine's TurboQuant does not refuse a speech-to-text one."""
+        first = self._detection_platform_config(model="llama", model_type="llama")
+        first.additional_config = {"turboquant": True}
+        second = self._detection_platform_config()
+        second.additional_config = {"turboquant": False}
+        reset_config()
+        try:
+            self._patch_stt_resolution(monkeypatch, is_stt=False)
+            MetalPlatform.check_and_update_config(first)
+            self._patch_stt_resolution(monkeypatch, is_stt=True)
+            MetalPlatform.check_and_update_config(second)
+        finally:
+            reset_config()
+
+    def test_refused_config_keeps_diffusion_request_validation(
+        self, monkeypatch
+    ) -> None:
+        """A refused engine does not change how the served one checks requests."""
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        monkeypatch.setattr(MetalPlatform, "_serves_diffusion", True)
+        refused = self._detection_platform_config(model="llama", model_type="llama")
+        refused.lora_config = LoRAConfig()
+        refused.additional_config = {"moe_expert_offload": {"cache_gb": 0.125}}
+        with pytest.raises(NotImplementedError, match="does not support LoRA"):
+            MetalPlatform.check_and_update_config(refused)
+
+        with pytest.raises(VLLMValidationError, match="top_p"):
+            MetalPlatform.validate_request({}, SamplingParams(top_p=0.9))
 
     @pytest.mark.parametrize(
         "additional_config,message",
@@ -542,18 +638,7 @@ class TestMetalPlatform:
         vllm_config = self._platform_config(
             speculative_config=SimpleNamespace(method=method)
         )
-        MetalPlatform._check_sleep_mode_config(vllm_config, "mlx")
-
-    def test_check_and_update_config_rejects_sleep_mode_on_mps(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mps")
-        vllm_config = self._platform_config(
-            model_config=SimpleNamespace(enable_sleep_mode=True),
-            speculative_config=None,
-        )
-        with pytest.raises(NotImplementedError, match="MLX backend only"):
-            MetalPlatform.check_and_update_config(vllm_config)
+        MetalPlatform._check_sleep_mode_config(vllm_config)
 
     @pytest.mark.parametrize(
         ("requested", "expected"), [(None, 16), (64, 64)], ids=["default", "explicit"]
@@ -755,37 +840,51 @@ class TestMetalPlatform:
         with pytest.raises(ValueError, match="too high for pipeline_parallel_size"):
             MetalPlatform.check_and_update_config(vllm_config)
 
-    def test_check_and_update_config_rejects_pipeline_with_speculative_decoding(
-        self,
+    @pytest.mark.parametrize(
+        ("modes", "match"),
+        [
+            ({"spec", "pooling"}, "speculative decoding with pooling"),
+            ({"sleep", "mps"}, "sleep mode with the PyTorch MPS"),
+            ({"moe_offload", "pp"}, "MoE expert offloading with pipeline"),
+            ({"turboquant", "diffusion"}, "TurboQuant with diffusion"),
+        ],
+        ids=lambda value: "+".join(sorted(value)) if isinstance(value, set) else None,
+    )
+    def test_check_and_update_config_rejects_feature_on_unlisted_path(
+        self, monkeypatch: pytest.MonkeyPatch, modes, match
     ) -> None:
-        """PP>1 with speculative decoding is rejected at config time.
-
-        The PP forward path produces no target hidden states and draft proposal
-        runs only on the sampling (last) stage, so no speculative method is
-        implemented under PP. Reject loudly rather than run it unvalidated.
-        """
+        """One case per feature and path the hook must recognise in a config;
+        the table itself is not restated. LoRA, data parallelism, speech-to-text
+        and KV offloading need other setup and have their own tests."""
         vllm_config = self._platform_config(
-            cache_config=SimpleNamespace(kv_cache_dtype_skip_layers=[]),
             parallel_config=SimpleNamespace(
-                worker_cls="auto",
-                distributed_executor_backend="auto",
-                pipeline_parallel_size=2,
-                tensor_parallel_size=1,
-                disable_custom_all_reduce=False,
+                pipeline_parallel_size=2 if "pp" in modes else 1
             ),
-            model_config=None,
-            scheduler_config=SimpleNamespace(
-                async_scheduling=False,
-                long_prefill_token_threshold=0,
+            model_config=SimpleNamespace(
+                enable_sleep_mode="sleep" in modes,
+                is_diffusion="diffusion" in modes,
+                runner_type="pooling" if "pooling" in modes else "generate",
             ),
-            speculative_config=SimpleNamespace(
-                custom_method=None,
-                num_speculative_tokens=3,
-                method="ngram",
+            speculative_config=(
+                SimpleNamespace(
+                    method="ngram", custom_method=None, num_speculative_tokens=3
+                )
+                if "spec" in modes
+                else None
             ),
         )
-        with pytest.raises(NotImplementedError, match="speculative decoding"):
-            MetalPlatform.check_and_update_config(vllm_config)
+        if "turboquant" in modes:
+            vllm_config.additional_config = {"turboquant": True}
+        if "moe_offload" in modes:
+            vllm_config.additional_config = {"moe_expert_offload": {"cache_gb": 1}}
+        if "mps" in modes:
+            monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mps")
+        reset_config()
+        try:
+            with pytest.raises(NotImplementedError, match=match):
+                MetalPlatform.check_and_update_config(vllm_config)
+        finally:
+            reset_config()
 
     @pytest.mark.parametrize("revision", [None, "release-tag", "a" * 40])
     def test_check_and_update_config_rejects_pipeline_with_stt(
@@ -1195,31 +1294,9 @@ class TestMetalPlatform:
                 self._dp_vllm_config(parallel={"data_parallel_hybrid_lb": True})
             )
 
-    def test_check_and_update_config_rejects_dp_with_pipeline_parallel(self) -> None:
-        """DP combined with PP is not validated (per-replica ring scoping/ports)."""
-        with pytest.raises(
-            NotImplementedError, match="combining data parallelism with"
-        ):
-            MetalPlatform.check_and_update_config(
-                self._dp_vllm_config(parallel={"pipeline_parallel_size": 2})
-            )
-
-    def test_check_and_update_config_rejects_dp_speculative_decoding(self) -> None:
-        """DP with speculative decoding is unvalidated; reject at config time."""
-        with pytest.raises(NotImplementedError, match="speculative decoding"):
-            MetalPlatform.check_and_update_config(
-                self._dp_vllm_config(
-                    speculative_config=SimpleNamespace(
-                        method="ngram",
-                        custom_method=None,
-                        num_speculative_tokens=3,
-                    )
-                )
-            )
-
     def test_check_and_update_config_rejects_dp_lora(self) -> None:
         """DP with LoRA is unvalidated; reject at config time."""
-        with pytest.raises(NotImplementedError, match="data parallelism with LoRA"):
+        with pytest.raises(NotImplementedError, match="LoRA.*data parallelism"):
             MetalPlatform.check_and_update_config(
                 self._dp_vllm_config(lora_config=SimpleNamespace(max_loras=1))
             )
@@ -1410,21 +1487,11 @@ class TestMetalPlatform:
         finally:
             reset_config()
 
-    def test_check_and_update_config_rejects_lora_stt(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """STT models use a dedicated runner with no LoRA path; reject LoRA."""
-        self._patch_stt_resolution(monkeypatch, is_stt=True)
-        reset_config()
-        try:
-            vllm_config = self._dp_vllm_config(
-                parallel={"data_parallel_size": 1},
-                lora_config=SimpleNamespace(),
-            )
-            with pytest.raises(NotImplementedError, match="LoRA.*speech-to-text"):
-                MetalPlatform.check_and_update_config(vllm_config)
-        finally:
-            reset_config()
+    def test_feature_is_refused_on_any_path_its_row_omits(self) -> None:
+        """A feature runs outside the generate runner only on the paths it lists."""
+        refuse_unserved({Mode.LORA, Mode.POOLING})
+        with pytest.raises(NotImplementedError, match="LoRA with pipeline parallelism"):
+            refuse_unserved({Mode.LORA, Mode.POOLING, Mode.PIPELINE_PARALLEL})
 
     def test_register_dp_hook_is_idempotent(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1839,36 +1906,6 @@ class TestMetalPlatform:
         finally:
             reset_config()
 
-    def test_check_and_update_config_hybrid_ngram_requires_lazy_gdn_kernels(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Hybrid GDN verification runs multi-token spans through the lazy
-        scan kernels; disabling them must fail at config time, not mid-forward."""
-        monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "0")
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
-        reset_config()
-        try:
-            vllm_config = self._hybrid_vllm_config(
-                SimpleNamespace(
-                    block_size=16,
-                    kv_cache_dtype_skip_layers=[],
-                    enable_prefix_caching=False,
-                    mamba_ssm_cache_dtype="float32",
-                ),
-                speculative_config=SimpleNamespace(
-                    method="ngram",
-                    custom_method=None,
-                    num_speculative_tokens=3,
-                ),
-            )
-            with pytest.raises(
-                NotImplementedError, match="requires the lazy GDN kernels"
-            ):
-                MetalPlatform.check_and_update_config(vllm_config)
-        finally:
-            reset_config()
-
     def test_check_and_update_config_accepts_hybrid_ngram_align_prefix_caching(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -2125,13 +2162,6 @@ class TestMetalPlatform:
         self._patch_stt_resolution(monkeypatch, is_stt=False)
         MetalPlatform.check_and_update_config(vllm_config)
         assert cache_config.mamba_ssm_cache_dtype == dtype
-
-    def test_sleep_mode_rejected_for_stt_before_startup(self, monkeypatch) -> None:
-        self._patch_stt_resolution(monkeypatch, is_stt=True)
-        config = self._detection_platform_config()
-        config.model_config.enable_sleep_mode = True
-        with pytest.raises(NotImplementedError, match="Sleep mode.*speech-to-text"):
-            MetalPlatform.check_and_update_config(config)
 
     def test_check_and_update_config_applies_stt_scheduler_policy(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2672,6 +2702,68 @@ class TestMetalPlatform:
         )
         MetalPlatform.check_and_update_config(vllm_config)
         assert vllm_config.scheduler_config.disable_chunked_mm_input is False
+
+
+class TestQwen4HybridHook:
+    @pytest.mark.parametrize(("max_model_len", "shown"), [(None, 4096), (20, 20)])
+    def test_context_above_the_qwen4_cap_rejects(
+        self, tmp_path, max_model_len, shown
+    ) -> None:
+        (tmp_path / "config.json").write_text(json.dumps(_TINY_QWEN4_MOE_CONFIG))
+        engine_args = EngineArgs(
+            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=max_model_len
+        )
+        reset_config()
+        try:
+            with pytest.raises(NotImplementedError) as excinfo:
+                engine_args.create_engine_config()
+        finally:
+            reset_config()
+
+        assert str(excinfo.value) == (
+            f"vllm-metal does not support max_model_len={shown} for the 'qwen4' "
+            "hybrid family: it serves at most 19 tokens per request. Pass "
+            "--max-model-len 19 or less."
+        )
+
+    def test_qwen4_without_indexer_settings_rejects(self, tmp_path) -> None:
+        text_config = {
+            key: value
+            for key, value in _TINY_QWEN4_MOE_CONFIG["text_config"].items()
+            if not key.startswith("indexer_")
+        }
+        config = {**_TINY_QWEN4_MOE_CONFIG, "text_config": text_config}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        engine_args = EngineArgs(
+            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=19
+        )
+        reset_config()
+        try:
+            with pytest.raises(NotImplementedError) as excinfo:
+                engine_args.create_engine_config()
+        finally:
+            reset_config()
+
+        assert str(excinfo.value) == (
+            "Qwen4 hybrid requires indexer_budget and indexer_compress_ratio to cap "
+            "the context length, got indexer_budget=None."
+        )
+
+    def test_qwen4_moe_resolves_to_qwen4_exp_with_float32_state(self, tmp_path) -> None:
+        (tmp_path / "config.json").write_text(json.dumps(_TINY_QWEN4_MOE_CONFIG))
+        reset_config()
+        try:
+            vllm_config = EngineArgs(
+                model=str(tmp_path), skip_tokenizer_init=True, max_model_len=19
+            ).create_engine_config()
+        finally:
+            reset_config()
+
+        model_config = vllm_config.model_config
+        assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
+        assert model_config.hf_text_config.model_type == "qwen4_exp_text"
+        assert vllm_config.cache_config.mamba_ssm_cache_dtype == "float32"
+        assert vllm_config.cache_config.enable_prefix_caching is False
 
 
 class TestKvBudgetBytes:

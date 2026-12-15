@@ -381,8 +381,6 @@ class SamplingBatch:
         ``key`` may be ``None`` if no unseeded row needs a random draw.
         Greedy rows use zero temperature and break ties by vocabulary ID.
         """
-        from vllm_metal.metal import get_ops
-
         vocab_size = logits_2d.shape[1]
         temperatures: list[float] = []
         top_k: list[int] = []
