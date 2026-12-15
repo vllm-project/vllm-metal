@@ -99,16 +99,29 @@ class TestAlignStateManager:
         assert not cache.has_pending_recurrent_state(0)
         np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 9)
 
-    def test_prefix_mode_defers_materialization_until_block_is_full(self) -> None:
+    def test_prefix_mode_publishes_without_full_eval_until_block_is_full(
+        self, monkeypatch
+    ) -> None:
         cache = _make_cache()
         manager = AlignStateManager((cache,), BLOCK, prefix_caching=True)
+        eval_calls = []
+
+        def record_eval(*args, **kwargs):
+            eval_calls.append((args, kwargs))
+
+        monkeypatch.setattr("vllm_metal.attention.state.align.mx.eval", record_eval)
 
         self._populate(manager, ["a"], [[[3]]], [(1, 1)])
         cache.set_pending_recurrent_state(
             0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
         )
         manager.materialize_pending_state()
-        assert cache.has_pending_recurrent_state(0)
+        # Hybrid-KV save runs after this call. Publish the scatter so its copy
+        # is queued before the connector store, but do not force a whole-pool
+        # evaluation before the block is a checkpoint.
+        assert not cache.has_pending_recurrent_state(0)
+        np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 9)
+        assert eval_calls == []
 
         # Reaching the end of the block creates a cacheable checkpoint.
         self._populate(manager, ["a"], [[[3]]], [(3, 1)])
@@ -118,6 +131,7 @@ class TestAlignStateManager:
         manager.materialize_pending_state()
         assert not cache.has_pending_recurrent_state(0)
         np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 10)
+        assert len(eval_calls) == 1
 
     def test_long_prefill_materializes_crossed_state_blocks(self) -> None:
         cache = _make_cache()

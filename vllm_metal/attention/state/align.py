@@ -175,11 +175,19 @@ class AlignStateManager:
         self._needs_materialize = False
 
     def materialize_pending_state(self) -> None:
-        """Force stable state arrays out of the lazy graph between steps."""
+        """Publish step updates and force checkpoint state when required.
+
+        Prefix-cache/KV-offload steps must scatter their updates before the
+        connector closes and queues this step's saves. Keep that publication
+        separate from the expensive whole-pool evaluation: ordinary decode
+        still leaves the arrays in the lazy forward graph until a checkpoint,
+        slot motion, or request release requires a host-visible barrier.
+        """
+        if self._prefix_caching or self._needs_materialize:
+            for state_cache in self._state_caches:
+                state_cache.apply_pending_states()
         if not self._needs_materialize:
             return
-        for state_cache in self._state_caches:
-            state_cache.apply_pending_states()
         mx.eval(
             *(
                 array
