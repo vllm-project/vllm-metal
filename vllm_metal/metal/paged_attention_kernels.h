@@ -108,13 +108,15 @@ inline NaxConfig select_nax_config(
     return kNaxBaseline;
   }
 
-  // On 64-row multiples, ordinary BQ=64 already has zero tail waste and 4-SG
-  // intra-head KV reuse; keep it once its grid fills 2 full waves per core
-  // and cached prefix dominates the causal triangle.
+  // Split-full ordinary BQ=64 has zero tail waste and skips bounds checks;
+  // keep it once its grid fills 2 full waves per core and cached prefix
+  // dominates the causal triangle. Unsplit grouped kernels use a different
+  // loop body and can remain faster past the same occupancy threshold.
   const int64_t saturated_groups =
       int64_t(kNaxSaturatedGroupsPerCore) * gpu_cores;
   const int prefix_tokens = max_seq_len - query_tokens;
-  if (query_tokens % kNaxBQ == 0 && prefix_tokens >= query_tokens &&
+  if (split_full && query_tokens % kNaxBQ == 0 &&
+      prefix_tokens >= query_tokens &&
       int64_t(num_heads) * (query_tokens / kNaxBQ) >= saturated_groups) {
     return kNaxBaseline;
   }
