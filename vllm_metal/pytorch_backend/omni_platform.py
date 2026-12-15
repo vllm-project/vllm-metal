@@ -74,7 +74,7 @@ class MPSOmniPlatform(OmniPlatform, MetalPlatform):
     dist_backend = "gloo"
     # Unknown names fall through to torch.mps, whose legacy Event class
     # torch.Stream.wait_event rejects ("Unknown device").
-    Event = partial(torch.Event, device="mps")
+    Event = staticmethod(partial(torch.Event, device="mps"))
 
     @classmethod
     def get_omni_ar_worker_cls(cls):
