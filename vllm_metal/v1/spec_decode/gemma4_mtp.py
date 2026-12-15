@@ -62,10 +62,6 @@ class Gemma4MTPAssistantRuntime:
     def forward_ready(self) -> bool:
         return self.kv_sharing is not None
 
-    @property
-    def kv_sharing_plan(self) -> Gemma4MTPKVSharingPlan | None:
-        return self.kv_sharing.plan if self.kv_sharing is not None else None
-
     def with_target_kv_sharing(
         self,
         *,
