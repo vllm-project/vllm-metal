@@ -264,12 +264,14 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
     if (cores <= 0) cores = gpu_core_count();
     if (forced_partition_size_ > 0) {
       psize = forced_partition_size_;
-    } else if (cores > 0 &&
+    } else if (!single_token_decode && cores > 0 &&
                int64_t(total_q_tokens) * num_heads >=
                    kGqaSimdGroupsPerCore * cores &&
                visible_bound > kGqaPartitionSize) {
-      // Multi-token or large-batch query×head parallelism already saturates
-      // every core; run 1-pass direct output without temporary scratch.
+      // Multi-token query×head rows already saturate every core; run 1-pass
+      // direct output so their scratch does not scale with query rows times
+      // history. Decode batches keep their splits: in one pass the longest
+      // request would set the time of the whole batch.
       psize = static_cast<int>(
           ((visible_bound + block_size_ - 1) / block_size_) * block_size_);
     } else {
