@@ -241,6 +241,7 @@ class TestWorkerRunnerBoundaryDelegation:
                 return_value="paged_attention_layout_budget"
             ),
             moe_expert_reserved_bytes=0,
+            qsa_selection_workspace_bytes=0,
             profile_run=MagicMock(return_value=overhead),
         )
         worker = _make_worker(model_runner)
@@ -668,6 +669,7 @@ class TestPagedAttentionPlanDiagnostics:
         runner = SimpleNamespace(
             is_hybrid=False,
             moe_expert_reserved_bytes=0,
+            qsa_selection_workspace_bytes=0,
             scheduler_memory_reporting_mode=lambda: "paged_attention_layout_budget",
             profile_run=lambda: 100_000_000,
         )
@@ -690,7 +692,11 @@ class TestPagedAttentionPlanDiagnostics:
         assert mitigation in str(exc_info.value)
 
     def test_non_hybrid_oom_error_omits_gdn_reservation(self, monkeypatch) -> None:
-        runner = SimpleNamespace(is_hybrid=False, moe_expert_reserved_bytes=0)
+        runner = SimpleNamespace(
+            is_hybrid=False,
+            moe_expert_reserved_bytes=0,
+            qsa_selection_workspace_bytes=0,
+        )
         planner = self._make_planner(runner, gpu_memory_utilization=0.1)
         monkeypatch.setattr(
             WorkerCachePlanner,
@@ -1022,12 +1028,14 @@ class TestCommitProbeBudget:
         swap_out_bytes: int = 0,
         per_block_bytes: int = 1_000_000,
         turboquant_workspace: int = 0,
+        qsa_workspace: int = 0,
         compressed_bytes: int = 0,
     ):
         worker = _make_worker(
             SimpleNamespace(
                 is_hybrid=False,
                 moe_expert_reserved_bytes=0,
+                qsa_selection_workspace_bytes=qsa_workspace,
                 tq_prefill_workspace_bytes=turboquant_workspace,
             )
         )
@@ -1165,14 +1173,15 @@ class TestCommitProbeBudget:
 
         assert plan.kv_budget == (2 << 30) - _PROBE_RESERVE
 
+    @pytest.mark.parametrize("kind", ["turboquant_workspace", "qsa_workspace"])
     def test_engine_workspace_is_carved_out_of_the_cap(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, kind: str
     ) -> None:
         """Retained workspace is not part of what is free for the pool.
 
-        The TurboQuant prefill workspace is reserved before sizing and kept for
-        the life of the server, so a cap that spends all of free memory on KV
-        would put the engine's own workspace back into swap.
+        The TurboQuant prefill and QSA selection workspaces are reserved before
+        sizing and kept for the life of the server, so a cap that spends all of
+        free memory on KV would put the engine's own workspace back into swap.
         """
         workspace = 1 << 30
 
@@ -1180,12 +1189,22 @@ class TestCommitProbeBudget:
             monkeypatch,
             free_bytes=3 << 30,
             swap_out_bytes=kv_swap_tolerance_bytes(KV_COMMIT_SAMPLE_BYTES) + 1,
-            turboquant_workspace=workspace,
+            **{kind: workspace},
         )
 
         # Without the carve-out the cap would be 2 GiB (free less the reserve),
         # which is above the 1.7 GiB plan; with it the pool gets 1 GiB.
         assert plan.kv_budget == (3 << 30) - _PROBE_RESERVE - workspace
+
+    @pytest.mark.parametrize("kind", ["turboquant_workspace", "qsa_workspace"])
+    def test_engine_workspace_is_reserved_before_kv_sizing(
+        self, monkeypatch: pytest.MonkeyPatch, kind: str
+    ) -> None:
+        workspace = 512 << 20
+
+        plan = self._plan(monkeypatch, free_bytes=8 << 30, **{kind: workspace})
+
+        assert plan.kv_budget == _PLANNED_KV_BUDGET - workspace
 
     def test_background_paging_is_not_pressure(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1197,7 +1216,11 @@ class TestCommitProbeBudget:
 
     def test_probe_can_be_switched_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
         worker = _make_worker(
-            SimpleNamespace(is_hybrid=False, moe_expert_reserved_bytes=0)
+            SimpleNamespace(
+                is_hybrid=False,
+                moe_expert_reserved_bytes=0,
+                qsa_selection_workspace_bytes=0,
+            )
         )
         worker.cache_config.gpu_memory_utilization = 0.5
         worker.get_cache_block_size_bytes = MagicMock(return_value=1_000_000)

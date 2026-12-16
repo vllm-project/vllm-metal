@@ -1,0 +1,61 @@
+meta:
+  date_updated: "2026-12-16"
+  hardware:
+    apple_64gb: supported
+
+dependencies:
+  - note: Download the Jinja chat template Qwen4 ships for engines without its tokenizer.
+    command: hf download Qwen/Qwen4-35B-A3B tokenizer-compat/chat_template.jinja --local-dir qwen4
+    brand: Apple
+
+features:
+  tool_calling:
+    hardware_overrides:
+      metal:
+        args: [--enable-auto-tool-choice, --tool-call-parser, qwen3_coder]
+  reasoning:
+    hardware_overrides:
+      metal:
+        args: [--reasoning-parser, qwen3]
+
+variants:
+  mlx_oq4e:
+    label: MLX oQ4e
+    model_id: mlx-community/Qwen4-35B-A3B-oQ4e-mtp
+    description: |-
+      Qwen4-35B-A3B text generation from the 4-bit MLX checkpoint, with room
+      for conversations of about 24,000 words.
+    precision: int4
+    # ceil(35,215,477,491 checkpoint bytes / 1e9 * 1.2), not a serving budget.
+    vram_minimum_gb: 43
+    supported_hardware: [apple_64gb]
+    min_vllm_version: "0.35.0"
+    nightly_required: false
+    install:
+      pip:
+        note: Requires Apple Silicon and macOS 15 or later. Install vLLM Metal.
+        command: |
+          curl -fsSL https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh | bash
+          source ~/.venv-vllm-metal/bin/activate
+      docker: false
+    supported_frontends: [python]
+    supported_features: [tool_calling, reasoning]
+    base_args:
+      - --host
+      - "127.0.0.1"
+      - --max-model-len
+      - "32768"
+      - --chat-template
+      - qwen4/tokenizer-compat/chat_template.jinja
+
+notes:
+  - title: Text serving on Metal
+    when:
+      hardware: [apple_64gb]
+      variants: [mlx_oq4e]
+    body: |
+      - The first run downloads about 35 GB.
+      - Run the chat template download and `vllm serve` from the same folder.
+      - Text chat and completions are supported on Macs with 64 GB or more of
+        unified memory. Image inputs, MTP speculative decoding and prefix
+        caching are unsupported on Metal.

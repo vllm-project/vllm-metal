@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4 hybrid family: GDN state plus the per-layer n-gram embedding (PLE)."""
+"""Qwen4 hybrid family: GDN state, the per-layer n-gram embedding (PLE) and QSA."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from vllm_metal.attention.runtime.hybrid_plan import (
     HybridLayerPlan,
     HybridRuntimePlan,
     NGramConvStateGeometry,
+    QSAIndexerGeometry,
     StateFamilySpec,
     StateKindPlan,
     StateKindSpec,
@@ -84,6 +85,55 @@ class Qwen4PLEConfig:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class Qwen4QSAConfig:
+    """QSA indexer dims parsed once from the third-party model args boundary."""
+
+    n_heads: int
+    head_dim: int
+    compress_ratio: int
+    token_budget: int
+
+    @classmethod
+    def from_model_args(cls, model_args: Mapping[str, Any]) -> Qwen4QSAConfig:
+        try:
+            return cls(
+                n_heads=model_args["indexer_n_heads"],
+                head_dim=model_args["indexer_head_dim"],
+                compress_ratio=model_args["indexer_compress_ratio"],
+                token_budget=model_args["indexer_budget"],
+            )
+        except KeyError as exc:
+            raise ValueError(
+                f"Qwen4 hybrid model args are missing required {exc.args[0]!r}."
+            ) from exc
+
+    def __post_init__(self) -> None:
+        invalid_fields = [
+            f"{name}={value!r}"
+            for name, value in (
+                ("indexer_n_heads", self.n_heads),
+                ("indexer_head_dim", self.head_dim),
+                ("indexer_compress_ratio", self.compress_ratio),
+                ("indexer_budget", self.token_budget),
+            )
+            if type(value) is not int or value <= 0
+        ]
+        if invalid_fields:
+            raise ValueError(
+                "Qwen4 hybrid model args must be positive integers; invalid "
+                f"{', '.join(invalid_fields)}."
+            )
+
+    def indexer_geometry(self) -> QSAIndexerGeometry:
+        return QSAIndexerGeometry(
+            n_heads=self.n_heads,
+            head_dim=self.head_dim,
+            compress_ratio=self.compress_ratio,
+            token_budget=self.token_budget,
+        )
+
+
 # vLLM names the text config qwen4_exp_text after vllm#71659's rewrite; mlx-vlm
 # flattens qwen4_moe checkpoints as qwen4_moe_text.
 QWEN4_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
@@ -97,23 +147,7 @@ PLE_STATE_KIND = StateKindSpec(
 )
 
 
-def _max_model_len(text_config: Any) -> int:
-    """Return the longest context QSA attends in full, from its indexer settings.
-
-    A query drops keys once it sees more than budget // ratio complete blocks,
-    so the paged runtime's dense attention matches QSA up to this length.
-    """
-    if text_config.indexer_budget is None:
-        raise NotImplementedError(
-            "Qwen4 hybrid requires indexer_budget and indexer_compress_ratio to "
-            "cap the context length, got indexer_budget=None."
-        )
-    return text_config.indexer_budget + text_config.indexer_compress_ratio - 1
-
-
-QWEN4_FAMILY = StateFamilySpec(
-    label="qwen4", supports_prefix_caching=False, max_model_len=_max_model_len
-)
+QWEN4_FAMILY = StateFamilySpec(label="qwen4", supports_prefix_caching=False)
 
 
 def build_qwen4_hybrid_plan(
@@ -121,9 +155,10 @@ def build_qwen4_hybrid_plan(
     num_layers: int,
     state_dtypes: tuple[torch.dtype, ...],
 ) -> HybridRuntimePlan:
-    """Resolve GDN topology plus the PLE layers' convolution and token state."""
+    """Resolve GDN topology, the PLE layers' state and the QSA indexer geometry."""
     gdn_config = GDNHybridConfig.from_model_args(model_args)
     ple_config = Qwen4PLEConfig.from_model_args(model_args)
+    qsa_config = Qwen4QSAConfig.from_model_args(model_args)
     layer_plan = HybridLayerPlan(layer_roles=gdn_config.layer_roles(num_layers))
     state_kinds = [
         StateKindPlan(
@@ -145,5 +180,8 @@ def build_qwen4_hybrid_plan(
             )
         )
     return HybridRuntimePlan(
-        layers=layer_plan, family=QWEN4_FAMILY, state_kinds=tuple(state_kinds)
+        layers=layer_plan,
+        family=QWEN4_FAMILY,
+        state_kinds=tuple(state_kinds),
+        qsa_indexer=qsa_config.indexer_geometry(),
     )
