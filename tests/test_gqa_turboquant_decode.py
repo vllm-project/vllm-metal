@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Numerical coverage for the TurboQuant GQA decode producers.
+"""Numerical coverage for the standalone TurboQuant GQA decode kernel.
 
-Default routing admits TurboQuant decode under the GQA work budget at P256
-(test_gqa_decode_routing.py). These tests force each producer through the
-private test entry and compare it with the established TurboQuant kernels,
-reached with GQA disabled, and with an FP32 reference over the dequantized
-cache.
+These tests force the P256 producer through the private test entry and compare
+it with production routing of the same kernel, which picks its own partition
+size, and with an FP32 reference over the dequantized cache.
 """
 
 from __future__ import annotations
@@ -58,7 +56,7 @@ def _run(
     seed: int = 0,
     length_plan: bool = False,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Return (GQA producer, established TurboQuant kernel, FP32 reference)."""
+    """Return (forced P256 output, production-routed output, FP32 reference)."""
     query_heads, kv_heads, head_size, block_size = geometry
     mx.random.seed(seed)
     pages_per_seq = -(-max(kv_lens) // block_size)
@@ -163,7 +161,7 @@ def _run(
         (64, 1, 128, 16),
     ),
 )
-def test_matches_established_turboquant_kernel(geometry, dtype) -> None:
+def test_matches_production_routing(geometry, dtype) -> None:
     """Every shipped geometry plus 64/512 head dims and GQA ratio > 32."""
     out, production, reference = _run(
         kv_lens=[2 * GQA_PARTITION_SIZE + 37],
@@ -177,38 +175,38 @@ def test_matches_established_turboquant_kernel(geometry, dtype) -> None:
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 @pytest.mark.parametrize("k_quant", K_QUANTS)
 def test_key_quant_types(k_quant, dtype) -> None:
-    out, established, reference = _run(
+    out, production, reference = _run(
         kv_lens=[1300],
         geometry=(32, 8, 128, 16),
         dtype=dtype,
         k_quant=k_quant,
     )
-    _assert_close(out, established, dtype)
+    _assert_close(out, production, dtype)
     _assert_close(out, reference, dtype)
 
 
 @pytest.mark.parametrize("v_bits", V_BITS)
 def test_value_bit_widths(v_bits) -> None:
-    out, established, reference = _run(
+    out, production, reference = _run(
         kv_lens=[1100],
         geometry=(16, 2, 256, 32),
         dtype=mx.float16,
         v_bits=v_bits,
     )
-    _assert_close(out, established, mx.float16)
+    _assert_close(out, production, mx.float16)
     _assert_close(out, reference, mx.float16)
 
 
 @pytest.mark.parametrize("length_plan", [False, True])
 def test_uneven_batch(length_plan) -> None:
     """Rectangular and compact scratch with rows ending in different partitions."""
-    out, established, reference = _run(
+    out, production, reference = _run(
         kv_lens=[773, 17, 256, 511],
         geometry=(24, 4, 256, 16),
         dtype=mx.bfloat16,
         length_plan=length_plan,
     )
-    _assert_close(out, established, mx.bfloat16)
+    _assert_close(out, production, mx.bfloat16)
     _assert_close(out, reference, mx.bfloat16)
 
 

@@ -453,6 +453,7 @@ NB_MODULE(_paged_ops, m) {
         "Return a lazy TurboQuant paged attention array from turboquant_kern.");
 
   // Paged attention primitive (read-only): dispatches uncompressed paged attention.
+  // Cache writes are handled by MLX-native scatter upstream.
   m.def("paged_attention_primitive",
         [](const array& query,
            const array& key_cache, const array& value_cache,
@@ -502,7 +503,43 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("block_anchored_window") = false,
         // Window validation may evaluate metadata with a Python-backed reader.
         nb::call_guard<nb::gil_scoped_release>(),
-        "Return a lazy uncompressed paged attention array (read-only).");
+        "Return a lazy uncompressed paged attention array (read-only). Cache "
+        "writes are handled by MLX-native scatter upstream; TurboQuant caches "
+        "use turboquant_paged_attention_primitive.  window_seqlen_q must equal "
+        "the longest cu_seqlens_q segment (validated when > 1); small "
+        "multi-token batches (spec-decode verification windows) route to "
+        "the per-token kernel's window mode.  sinks is an optional float32 "
+        "array [heads] or [query rows, heads] of logits (attention "
+        "sinks); it joins the softmax denominator without contributing a "
+        "value row.  "
+        "relative_bias is an optional [query rows, heads, extent] array in query "
+        "dtype: entry d is added after score scaling/softcap at distance d. "
+        "Older keys receive zero bias; causal and window masks still apply. "
+        "2-D sinks and relative_bias run on the tiled prefill and GQA decode "
+        "kernels and are rejected with float32 queries.  "
+        "mm_prefix_ranges is an optional (query rows, 2) int32 array of "
+        "inclusive absolute image-block bounds per query row, (-1, -1) "
+        "elsewhere (Gemma 4 vision): the tiled prefill kernel unmasks the "
+        "block on top of the causal rule and ANDs the sliding window; "
+        "rejected with float32 queries, verification windows and "
+        "pure-decode batches.  "
+        "max_decode_context_len must bound the decode rows' seq_lens: a "
+        "mixed batch that splits its decode prefix sizes that prefix's "
+        "split-KV work by it rather than by max_seq_len.  "
+        "gqa_disabled mirrors VLLM_METAL_DISABLE_GQA_DECODE and keeps "
+        "eligible batches off the GQA-shared decode kernel. "
+        "gqa_length_plan is per-request KV lengths for ordinary decode rows, "
+        "built once per forward with gqa_decode_length_plan; its immutable "
+        "offsets are shared by the nodes. Omit it to retain legacy batch routing. "
+        "nax_split_hint (M5 NAX prefill only) selects the split full-tile "
+        "pipeline (1) or the original loop (0); -1 uses the batch-average "
+        "rule for head_size below 512. nax_prefill_split_hint optionally "
+        "overrides it only when native dispatch separates the ordinary "
+        "decode prefix from NAX prefill; -1 retains nax_split_hint. The "
+        "override describes only the remaining prefill sequences. "
+        "Outputs are identical either way. For head_size 512, an effective "
+        "hint of 1 selects two 256-column output slices; 0 or -1 keeps the "
+        "original loop.");
 
   m.def(
       "last_nax_heads_per_threadgroup",

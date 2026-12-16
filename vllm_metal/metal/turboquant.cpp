@@ -71,6 +71,30 @@ std::shared_ptr<const std::vector<int64_t>> tq_compact_offsets(
   return offsets->back() < dense_slots ? offsets : nullptr;
 }
 
+// ---------------------------------------------------------------------------
+// tq_encode — fused TurboQuant encode + paged scatter
+//
+// Replaces the Python turbo_quant_encode() + 5 MLX scatters on the hot path.
+// Supports all K quants in QUANT_PARAMS: signed 8-bit (q8_0/int8) and
+// unsigned {8,5,4,2}-bit (uint8/q5_0/q4_0/int4/uint4/int2/uint2).  V supports
+// any v_bits in [1, 8] via the v_centroids buffer.
+//
+// Wrapped in a proper MLX Primitive so that the five cache writes become
+// new MLX-graph nodes with provenance pointing at this primitive.  This is
+// critical: turboquant_paged_attention_primitive runs on a separate command
+// buffer and reads the same cache arrays, and the downstream decode step
+// re-reads them too.  Without a real graph edge, MLX's scheduler has no idea
+// this op must complete before those readers — the primitives submit to
+// their encoders out of order and the reader sees uninitialised / in-flight
+// bytes (silent GPU fault → EngineCore crash on first real request).
+//
+// Each of the five outputs aliases the corresponding input cache buffer
+// via copy_shared_buffer, so the kernel writes in place (no extra
+// allocation) while MLX still gets clean graph provenance.  The caller
+// rebinds kv_cache.key_caches[layer_idx] = new_k_cache so the next decode
+// step's tq_encode input reads through this primitive's output.
+// ---------------------------------------------------------------------------
+
 struct TQEncodePlan {
   std::string kernel_name;
   std::string hash_name;
@@ -87,6 +111,9 @@ TQEncodePlan make_tq_encode_plan(
     int k_bits, int v_bits, bool k_signed) {
   auto kv_dt = dtype_to_metal(dtype);
   std::string kname = "tq_encode_" + kv_dt + "_hs" + std::to_string(head_size);
+  // Function constants control bit widths + signedness used inside the
+  // kernel.  The hash name MUST encode them so MLX caches the right
+  // specialization per (k_bits, k_signed, v_bits) tuple.
   std::string hash_name = kname +
       "_kb" + std::to_string(k_bits) +
       "_ks" + (k_signed ? "1" : "0") +
@@ -112,6 +139,19 @@ class TQEncodePrimitive : public Primitive {
   void eval_gpu(
       const std::vector<array>& inputs,
       std::vector<array>& outputs) override {
+    // inputs:  0=key, 1=value,
+    //          2=key_cache_in, 3=value_cache_in,
+    //          4=key_scale_in, 5=value_scale_in, 6=key_zero_in,
+    //          7=slot_mapping, 8=v_centroids
+    // outputs: 0=new_key_cache, 1=new_value_cache,
+    //          2=new_key_scale, 3=new_value_scale, 4=new_key_zero
+
+    // Alias each output onto the corresponding input cache buffer.  The
+    // kernel writes in place — the aliasing simply gives the output a
+    // distinct graph identity (new ArrayDesc with primitive = this) while
+    // sharing the underlying Metal buffer.  After eval, Python rebinds
+    // kv_cache.<cache>[layer_idx] = outputs[i], so subsequent ops naturally
+    // depend on this primitive via the MLX graph.
     outputs[0].copy_shared_buffer(inputs[2]);
     outputs[1].copy_shared_buffer(inputs[3]);
     outputs[2].copy_shared_buffer(inputs[4]);
@@ -126,6 +166,7 @@ class TQEncodePrimitive : public Primitive {
     auto s = stream();
     auto& d = metal::device(s.device);
 
+    // key shape: [num_tokens, num_kv_heads, head_size]
     int num_tokens   = static_cast<int>(key.shape(0));
     int num_kv_heads = static_cast<int>(key.shape(1));
     int head_size    = static_cast<int>(key.shape(2));
@@ -174,6 +215,11 @@ class TQEncodePrimitive : public Primitive {
     enc.dispatch_threadgroups(
         MTL::Size::Make(plan.grid_x, plan.grid_y, 1),
         MTL::Size::Make(plan.threads_x, 1, 1));
+
+    // Intentionally no add_temporary: inside a primitive, MLX's evaluator
+    // manages array lifetimes via the completion handler.  add_temporary
+    // here would strip outputs[0..4] from the encoder's tracking and
+    // silently defeat the fence for downstream primitives.
   }
 
   const char* name() const override { return "TQEncode"; }
@@ -537,6 +583,9 @@ std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
     const array& key_zero_cache,
     const array& slot_mapping, const array& v_centroids,
     int v_bits, int k_bits, bool k_signed) {
+  // Accept every bit width present in QUANT_PARAMS (2/3/4/5/8).  Signed is
+  // only legal at bits=8 because Python stores signed sub-8-bit types as
+  // unsigned for packability (e.g. int4 is signed:False in QUANT_PARAMS).
   if (k_bits != 2 && k_bits != 3 && k_bits != 4 && k_bits != 5 && k_bits != 8) {
     throw std::runtime_error(
         "tq_encode: k_bits must be 2, 3, 4, 5, or 8 (got " +
@@ -594,6 +643,11 @@ array turboquant_paged_attention_primitive_fn(
     int forced_partition_size,
     const array* relative_bias) {
   if (sinks != nullptr) {
+    // Upstream MLX refuses the same combination
+    // (mlx_lm/models/base.py: "Quantized SDPA does not support attention
+    // sinks"), and the TurboQuant reduce already owns the deferred inverse
+    // FWHT, so folding a sink there would need its own derivation.  Reject
+    // rather than silently drop the sink term.
     throw std::invalid_argument(
         "attention sinks are not supported with TurboQuant quantized KV; "
         "pass sinks=None or disable TurboQuant for this layer");

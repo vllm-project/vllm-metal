@@ -964,7 +964,6 @@ def sdpa_forward(
             batch: _AttentionBatch | _KernelMetadata,
             **routing: Any,
         ) -> mx.array:
-            routing.pop("gqa_disabled", None)
             return ops.turboquant_paged_attention_primitive(
                 query,
                 kernel_k_cache,

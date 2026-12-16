@@ -1210,7 +1210,12 @@ static PreparedPagedAttention plan_paged_attention(
     const array& cu_seqlens_q,
     int block_size, int max_seq_len, int sliding_window,
     int window_seqlen_q, Stream s,
+    // Attention sinks (optional): one float per query head, a learned logit
+    // that joins the softmax denominator without contributing a value row.
+    // nullptr for every model that has no sinks, which is the common case.
     const array* sinks = nullptr,
+    // Gemma 4 vision image-block ranges (optional): one inclusive absolute
+    // [start, end] key range per query row, implemented in the tiled kernel.
     const array* mm_prefix_ranges = nullptr,
     int num_decode_requests = -1,
     int num_decode_tokens = 0,
@@ -1273,6 +1278,9 @@ static PreparedPagedAttention plan_paged_attention(
 
   MTL::ComputePipelineState* gqa_rkernel = nullptr;
   if (plan.route == PagedAttentionRoute::GqaDecode && plan.partition) {
+    // Check the actual reducer pipeline before allocating scratch or encoding
+    // the GQA producer. Dynamic statistics alone can fit while their sum with
+    // static workspace exceeds the device limit. Reuse this pipeline below.
     gqa_rkernel = paged_attention_v2_reduce_kernel(
         *encoding.device, encoding.dt, metadata.head_size,
         plan.gqa_partition_size, metadata.use_sinks,
@@ -1541,7 +1549,10 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
 // threadgroups only exist for ceil(window_seqlen_q / kWindowRows)
 // sub-windows per segment, so an understated value leaves the tail rows of
 // a longer segment unwritten (garbage logits, no error), and an overstated
-// one dispatches empty threadgroups.
+// one dispatches empty threadgroups.  Only the spec-verify path passes a
+// window hint and its cu_seqlens_q is a small host-built array, so
+// materializing it to check the real segment lengths is cheap, and the
+// plain-decode path (window_seqlen_q == 1) skips the block entirely.
 void validate_window_seqlen_q(
     const array& query, const array& cu_seqlens_q, int window_seqlen_q) {
   if (window_seqlen_q < 1) {
@@ -1738,6 +1749,9 @@ array paged_attention_primitive_fn(
     }
   }
   if (mm_prefix_ranges != nullptr) {
+    // Every routing condition of select_paged_attention_route that
+    // would bypass the tiled kernel is rejected here, eagerly, so a caller
+    // gets a ValueError instead of a silently causal image block.
     if (mm_prefix_ranges->dtype() != int32) {
       throw std::invalid_argument("mm_prefix_ranges must be int32");
     }
