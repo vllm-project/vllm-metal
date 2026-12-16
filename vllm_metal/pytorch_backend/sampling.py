@@ -9,6 +9,8 @@
 # Gumbel wrapper, rebound because its block combine needs Triton: https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/worker/gpu/sample/gumbel.py#L393-L489
 # Top-k / top-p wrapper, rebound so MPS avoids full-vocab torch.sort:
 # https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/sample/ops/topk_topp_sampler.py#L198-L219
+# Logit-bias wrapper, rebound because its launcher calls triton.next_power_of_2:
+# https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/worker/gpu/sample/logit_bias.py#L303-L349
 # ruff: noqa: N803
 
 from functools import cache
@@ -119,6 +121,63 @@ def temperature(logits, stride, mapping, values, vocab_size, BLOCK_SIZE):
 def min_p(logits, stride, mapping, values, vocab_size, BLOCK_SIZE):
     threshold = logits.amax(-1, keepdim=True) + values[mapping.long(), None].log()
     logits.masked_fill_(logits < threshold, -float("inf"))
+
+
+def apply_logit_bias(
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    pos: torch.Tensor,
+    num_allowed_token_ids: torch.Tensor,
+    allowed_token_ids: torch.Tensor,
+    num_logit_bias: torch.Tensor,
+    logit_bias_token_ids: torch.Tensor,
+    logit_bias: torch.Tensor,
+    min_lens: torch.Tensor,
+    num_stop_token_ids: torch.Tensor,
+    restore_when_all_masked: torch.Tensor,
+    stop_token_ids: torch.Tensor,
+    check_all_masked_rows: bool = False,
+) -> None:
+    """Apply allowed_token_ids, logit_bias, and min_tokens in place on MPS."""
+    neg = -float("inf")
+    req = expanded_idx_mapping.long()
+
+    def pad_ids(buf: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        # Pad inactive lanes with each row's first valid ID (or 0 when empty)
+        # so duplicate scatter targets write the same value with no host sync.
+        ids = buf[req].long()
+        mask = torch.arange(ids.shape[1], device=logits.device) < counts[:, None]
+        first = torch.where(counts[:, None] > 0, ids[:, :1], 0)
+        return torch.where(mask, ids, first)
+
+    n_allowed = num_allowed_token_ids[req]
+    ids = pad_ids(allowed_token_ids, n_allowed)
+    saved = logits.gather(1, ids)
+    logits.masked_fill_((n_allowed > 0)[:, None], neg)
+    logits.scatter_(1, ids, saved)
+
+    bias_ids = logit_bias_token_ids[req].long()
+    mask = (
+        torch.arange(bias_ids.shape[1], device=logits.device)
+        < num_logit_bias[req, None]
+    )
+    bias = torch.where(mask, logit_bias[req].to(logits.dtype), 0.0)
+    logits.scatter_add_(1, torch.where(mask, bias_ids, 0), bias)
+
+    n_stop = torch.where((pos + 1) < min_lens[req], num_stop_token_ids[req], 0)
+    ids = pad_ids(stop_token_ids, n_stop)
+    active = (n_stop > 0)[:, None]
+    saved = logits.gather(1, ids)
+    masked = torch.where(active, neg, saved)
+    logits.scatter_(1, ids, masked)
+    if check_all_masked_rows:
+        restore = (
+            (restore_when_all_masked[req] != 0)[:, None]
+            & active
+            & (logits.amax(dim=-1, keepdim=True) == neg)
+        )
+        restored = torch.where(saved.isfinite(), saved, neg)
+        logits.scatter_(1, ids, torch.where(restore, restored, masked))
 
 
 def gumbel_sample(

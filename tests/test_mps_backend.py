@@ -1193,6 +1193,89 @@ def test_mps_top_p_preserves_top_k_for_positive_infinity():
     assert torch.equal(actual.cpu(), expected)
 
 
+def test_mps_logit_bias_controls(state):
+    """Upstream LogitBiasState drives allowed_token_ids, logit_bias, and min_tokens.
+
+    Covers ragged list lengths, interaction order (bias after allowed-token
+    masking), min_tokens release at min_len, and all-masked stop restoration.
+    """
+    from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+    from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
+    from vllm.v1.worker.gpu.sample.logits_processor.interface import (
+        LogitsContext,
+        LogitsProcRequestState,
+    )
+
+    device = torch.device("mps")
+    state.prompt_len.np[:] = 4
+    state.prompt_len.copy_to_uva()
+    lb = LogitBiasState(None, LogitsProcRequestState.from_request_state(state))
+    lb.add_request(
+        0,
+        SamplingParams(
+            temperature=0.0, allowed_token_ids=[0, 4], logit_bias={0: 1.5, 1: 3.0}
+        ),
+    )
+    lb.add_request(1, SamplingParams(temperature=0.0))
+    lb.add_request(
+        2,
+        SamplingParams(
+            temperature=0.0,
+            logit_bias={3: -1.0},
+            min_tokens=2,
+            stop_token_ids=[2, 4],
+        ),
+    )
+    lb.add_request(
+        3,
+        SamplingParams(
+            temperature=0.0,
+            allowed_token_ids=[2],
+            min_tokens=2,
+            stop_token_ids=[2],
+            structured_outputs=StructuredOutputsParams(choice=["a"]),
+        ),
+    )
+    lb.apply_staged_writes()
+
+    slots_np = np.array([2, 2, 1, 0, 3])
+    mapping = torch.tensor(slots_np, dtype=torch.int32, device=device)
+    logits = torch.tensor(
+        [
+            [1.0, 2.0, 9.0, 3.0, 8.0],
+            [1.0, 2.0, 9.0, 3.0, 8.0],
+            [1.0, 2.0, 3.0, 4.0, 5.0],
+            [0.5, 9.0, 8.0, 7.0, 2.5],
+            [9.0, 8.0, 1.5, 7.0, 6.0],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    zeros = torch.zeros(5, dtype=torch.int32, device=device)
+    ctx = LogitsContext(
+        expanded_idx_mapping=mapping,
+        idx_mapping=mapping,
+        idx_mapping_np=slots_np,
+        expanded_local_pos=zeros,
+        input_ids=zeros,
+        pos=torch.tensor([4, 5, 4, 4, 4], dtype=torch.int64, device=device),
+        seq_lens_upper_bound_np=np.full(5, 5, dtype=np.int32),
+    )
+    out = lb.apply(logits, ctx).cpu()
+    inf = float("inf")
+    expected = torch.tensor(
+        [
+            [1.0, 2.0, -inf, 2.0, -inf],
+            [1.0, 2.0, 9.0, 2.0, 8.0],
+            [1.0, 2.0, 3.0, 4.0, 5.0],
+            [2.0, -inf, -inf, -inf, 2.5],
+            [-inf, -inf, 1.5, -inf, -inf],
+        ],
+        dtype=torch.float32,
+    )
+    assert torch.equal(out, expected)
+
+
 def test_omni_platform_peak_memory_resets_per_interval():
     pytest.importorskip("vllm_omni")
     from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
