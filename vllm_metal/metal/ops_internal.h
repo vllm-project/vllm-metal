@@ -174,6 +174,17 @@ void record_paged_dispatch(
     int gqa_partitions = 0);
 void validate_window_seqlen_q(
     const array& query, const array& cu_seqlens_q, int window_seqlen_q);
+void validate_gqa_length_plan(
+    const GqaDecodeLengthPlan& plan, const array& query, const array& seq_lens,
+    const array& cu_seqlens_q, int max_seq_len, int num_decode_requests,
+    int num_decode_tokens, int max_decode_context_len);
+bool gqa_scratch_fits(
+    int requests, int heads, int64_t partitions, int head_size, size_t item_size,
+    const std::vector<int64_t>* offsets = nullptr);
+std::shared_ptr<const std::vector<int64_t>> gqa_compact_offsets(
+    const GqaDecodeLengthPlan& plan, int partition_size, int64_t max_partitions);
+array make_paged_attention_temp(
+    metal::CommandEncoder& enc, Shape shape, Dtype dtype);
 bool gqa_decode_geometry_supported(int num_heads, int num_kv_heads,
                                    int head_size, int block_size);
 bool gqa_decode_kernel_supported(int num_heads, int num_kv_heads,
@@ -223,8 +234,7 @@ array turboquant_paged_attention_primitive_fn(
     int num_decode_tokens = 0,
     int max_decode_context_len = 0,
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
-    int forced_partition_size = 0,
-    const array* relative_bias = nullptr);
+    int forced_partition_size = 0);
 std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
     const array& key, const array& value,
     const array& key_cache, const array& value_cache,

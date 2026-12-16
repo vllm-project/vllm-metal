@@ -355,17 +355,11 @@ NB_MODULE(_paged_ops, m) {
           if (partition_size < 0 || (partition_size > 0 && partition_size % block_size != 0)) {
             throw std::invalid_argument("GQA test partition_size must be 0 or a positive multiple of block_size");
           }
-          const int head_size = q.ndim() == 3 ? static_cast<int>(q.shape(2)) : 0;
-          const bool tq_shape_ok = q.ndim() == 3 && k.ndim() == 4 &&
-              k.shape(2) > 0 && q.shape(1) >= k.shape(2) &&
-              q.shape(1) % k.shape(2) == 0 &&
-              (head_size == 64 || head_size == 128 || head_size == 256 || head_size == 512) &&
-              (block_size == 8 || block_size == 16 || block_size == 32);
           if (q.ndim() != 3 || q.shape(0) < 1 || k.ndim() != 4 || v.ndim() != 4 ||
               (q.dtype() != float16 && q.dtype() != bfloat16 && q.dtype() != float32) ||
               (k.dtype() != int8 && k.dtype() != uint8) || v.dtype() != uint8 ||
               k.shape(0) != v.shape(0) || k.shape(1) != v.shape(1) ||
-              k.shape(2) != v.shape(2) || !tq_shape_ok ||
+              k.shape(2) != v.shape(2) ||
               k.shape(1) % block_size != 0 ||
               key_scale_cache.ndim() != 4 ||
               key_scale_cache.shape() != value_scale_cache.shape() ||
@@ -417,8 +411,7 @@ NB_MODULE(_paged_ops, m) {
            int num_decode_requests,
            int num_decode_tokens,
            int max_decode_context_len,
-           const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
-           const array* relative_bias) {
+           const std::optional<GqaDecodeLengthPlan>& gqa_length_plan) {
           return turboquant_paged_attention_primitive_fn(
               query, key_cache, value_cache,
               num_kv_heads, scale, softcap,
@@ -428,7 +421,7 @@ NB_MODULE(_paged_ops, m) {
               quant_type, v_bits, window_seqlen_q,
               sinks, mm_prefix_ranges,
               num_decode_requests, num_decode_tokens, max_decode_context_len,
-              gqa_length_plan, /*forced_partition_size=*/0, relative_bias);
+              gqa_length_plan);
         },
         nb::arg("query"),
         nb::arg("key_cache"), nb::arg("value_cache"),
@@ -448,7 +441,6 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("num_decode_tokens") = 0,
         nb::arg("max_decode_context_len") = 0,
         nb::arg("gqa_length_plan") = nb::none(),
-        nb::arg("relative_bias").none() = nb::none(),
         nb::call_guard<nb::gil_scoped_release>(),
         "Return a lazy TurboQuant paged attention array from turboquant_kern.");
 

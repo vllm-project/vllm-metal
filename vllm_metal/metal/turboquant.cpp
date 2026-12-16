@@ -30,47 +30,6 @@ bool tq_block_size_supported(int block_size) {
   return block_size == 8 || block_size == 16 || block_size == 32;
 }
 
-array make_tq_temp(metal::CommandEncoder& enc, Shape shape, Dtype dtype) {
-  array a(std::move(shape), dtype, nullptr, {});
-  a.set_data(allocator::malloc(a.nbytes()));
-  enc.add_temporary(a);
-  return a;
-}
-
-bool tq_scratch_fits(
-    int total_q_tokens, int heads, int64_t partitions, int head_size,
-    size_t item_size, const std::vector<int64_t>* offsets = nullptr) {
-  const size_t bytes_per_partition = head_size * item_size + 2 * sizeof(float);
-  const size_t offset_bytes = offsets ? offsets->size() * sizeof(int64_t) : 0;
-  if (offset_bytes >= kGqaMaxScratchBytes) return false;
-  size_t remaining = (kGqaMaxScratchBytes - offset_bytes) / bytes_per_partition;
-  const int64_t slots =
-      offsets ? offsets->back() : int64_t(total_q_tokens) * partitions;
-  for (int64_t count : {int64_t(heads), slots}) {
-    if (count <= 0 || static_cast<uint64_t>(count) > remaining) return false;
-    remaining /= static_cast<size_t>(count);
-  }
-  return true;
-}
-
-std::shared_ptr<const std::vector<int64_t>> tq_compact_offsets(
-    const GqaDecodeLengthPlan& plan, int partition_size, int64_t max_partitions) {
-  if (plan.num_requests <= 1 || !plan.lengths) return nullptr;
-  const int64_t dense_slots = int64_t(plan.num_requests) * max_partitions;
-  if (partition_size == kGqaPartitionSize && plan.partition_offsets) {
-    return plan.partition_offsets->back() < dense_slots
-        ? plan.partition_offsets : nullptr;
-  }
-  auto offsets = std::make_shared<std::vector<int64_t>>();
-  offsets->reserve(plan.lengths->size() + 1);
-  offsets->push_back(0);
-  for (int row : *plan.lengths) {
-    offsets->push_back(
-        offsets->back() + (int64_t(row) + partition_size - 1) / partition_size);
-  }
-  return offsets->back() < dense_slots ? offsets : nullptr;
-}
-
 // ---------------------------------------------------------------------------
 // tq_encode — fused TurboQuant encode + paged scatter
 //
@@ -343,18 +302,18 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
     };
     int64_t partitions = compute_partitions(psize);
     auto offsets = (has_plan && sliding_window_ < 0 && partitions > 1)
-        ? tq_compact_offsets(gqa_length_plan_, psize, partitions)
+        ? gqa_compact_offsets(gqa_length_plan_, psize, partitions)
         : nullptr;
 
     if (forced_partition_size_ <= 0 && partitions > 1 &&
         psize < kGqaPartitionSize &&
         (kernels::paged_reduce_threadgroup_bytes(partitions) > 16384 ||
-         !tq_scratch_fits(total_q_tokens, num_heads, partitions, head_size,
-                          item_size, offsets.get()))) {
+         !gqa_scratch_fits(total_q_tokens, num_heads, partitions, head_size,
+                           item_size, offsets.get()))) {
       psize = kGqaPartitionSize;
       partitions = compute_partitions(psize);
       offsets = (has_plan && sliding_window_ < 0 && partitions > 1)
-          ? tq_compact_offsets(gqa_length_plan_, psize, partitions)
+          ? gqa_compact_offsets(gqa_length_plan_, psize, partitions)
           : nullptr;
     }
 
@@ -383,13 +342,13 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
       if (forced_partition_size_ <= 0) {
         while ((kernels::paged_reduce_threadgroup_bytes(partitions) + static_shmem >
                     capacity ||
-                !tq_scratch_fits(total_q_tokens, num_heads, partitions, head_size,
-                                 item_size, offsets.get())) &&
+                !gqa_scratch_fits(total_q_tokens, num_heads, partitions, head_size,
+                                  item_size, offsets.get())) &&
                partitions > 1) {
           psize = ((psize * 2 + block_size_ - 1) / block_size_) * block_size_;
           partitions = compute_partitions(psize);
           offsets = (has_plan && sliding_window_ < 0 && partitions > 1)
-              ? tq_compact_offsets(gqa_length_plan_, psize, partitions)
+              ? gqa_compact_offsets(gqa_length_plan_, psize, partitions)
               : nullptr;
           if ((offsets != nullptr) != compact) {
             compact = offsets != nullptr;
@@ -445,9 +404,9 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
           : Shape{total_q_tokens, num_heads, max_num_partitions};
       Shape output_shape = stats_shape;
       output_shape.push_back(head_size);
-      tmp_out.emplace(make_tq_temp(enc, output_shape, query.dtype()));
-      exp_sums.emplace(make_tq_temp(enc, stats_shape, float32));
-      max_logits.emplace(make_tq_temp(enc, stats_shape, float32));
+      tmp_out.emplace(make_paged_attention_temp(enc, output_shape, query.dtype()));
+      exp_sums.emplace(make_paged_attention_temp(enc, stats_shape, float32));
+      max_logits.emplace(make_paged_attention_temp(enc, stats_shape, float32));
       if (compact) {
         offsets_arr.emplace(
             offsets->data(), Shape{static_cast<int>(offsets->size())}, int64);
@@ -640,8 +599,7 @@ array turboquant_paged_attention_primitive_fn(
     int num_decode_tokens,
     int max_decode_context_len,
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
-    int forced_partition_size,
-    const array* relative_bias) {
+    int forced_partition_size) {
   if (sinks != nullptr) {
     // Upstream MLX refuses the same combination
     // (mlx_lm/models/base.py: "Quantized SDPA does not support attention
@@ -651,10 +609,6 @@ array turboquant_paged_attention_primitive_fn(
     throw std::invalid_argument(
         "attention sinks are not supported with TurboQuant quantized KV; "
         "pass sinks=None or disable TurboQuant for this layer");
-  }
-  if (relative_bias != nullptr) {
-    throw std::invalid_argument(
-        "relative_bias is not supported with TurboQuant quantized KV");
   }
   if (mm_prefix_ranges != nullptr) {
     throw std::invalid_argument(
@@ -696,25 +650,9 @@ array turboquant_paged_attention_primitive_fn(
   const auto lengths =
       gqa_length_plan ? *gqa_length_plan : GqaDecodeLengthPlan{};
   if (gqa_length_plan) {
-    const bool shaped = seq_lens.ndim() == 1 &&
-        cu_seqlens_q.ndim() == 1 && lengths.num_requests > 0 &&
-        lengths.max_length <= max_seq_len &&
-        seq_lens.shape(0) + 1 == cu_seqlens_q.shape(0);
-    const bool whole_decode = shaped &&
-        lengths.num_requests == query.shape(0) &&
-        lengths.num_requests == seq_lens.shape(0);
-    const bool decode_prefix = shaped &&
-        lengths.num_requests == num_decode_requests &&
-        num_decode_tokens == num_decode_requests &&
-        num_decode_requests < seq_lens.shape(0) &&
-        lengths.max_length <= max_decode_context_len;
-    if (!whole_decode && !decode_prefix) {
-      throw std::invalid_argument(
-          "gqa_length_plan requires one positive length per "
-          "decode row (every row of a decode batch, or the leading ordinary "
-          "decode rows of a mixed batch), bounded by max_seq_len and "
-          "max_decode_context_len");
-    }
+    validate_gqa_length_plan(
+        lengths, query, seq_lens, cu_seqlens_q, max_seq_len,
+        num_decode_requests, num_decode_tokens, max_decode_context_len);
   }
 
   const int k_bits = get_tq_bits(quant_type);

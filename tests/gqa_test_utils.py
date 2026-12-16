@@ -413,7 +413,6 @@ def _run_primitive(
             max_decode_context_len=max_decode_context_len,
             gqa_length_plan=length_plan,
             sinks=sinks,
-            relative_bias=relative_bias,
             **quant_kwargs,
         )
     else:

@@ -102,9 +102,9 @@ static bool paged_reduce_memory_fits(
   return dynamic_bytes <= capacity && static_bytes <= capacity - dynamic_bytes;
 }
 
-static bool gqa_scratch_fits(
+bool gqa_scratch_fits(
     int requests, int heads, int64_t partitions, int head_size, size_t item_size,
-    const std::vector<int64_t>* offsets = nullptr) {
+    const std::vector<int64_t>* offsets) {
   const size_t bytes_per_partition = head_size * item_size + 2 * sizeof(float);
   const size_t offset_bytes = offsets ? offsets->size() * sizeof(int64_t) : 0;
   if (offset_bytes >= kGqaMaxScratchBytes) return false;
@@ -118,7 +118,7 @@ static bool gqa_scratch_fits(
   return true;
 }
 
-static std::shared_ptr<const std::vector<int64_t>> gqa_compact_offsets(
+std::shared_ptr<const std::vector<int64_t>> gqa_compact_offsets(
     const GqaDecodeLengthPlan& plan, int partition_size, int64_t max_partitions) {
   if (plan.num_requests <= 1 || !plan.lengths) return nullptr;
   const int64_t dense_slots = int64_t(plan.num_requests) * max_partitions;
@@ -990,7 +990,7 @@ struct PagedAttentionEncoding {
 // auto-inserts a barrier between the two dispatches via input/output
 // dependency tracking (set_output here -> set_input in the reduce),
 // mirroring MLX's own sdpa_vector_2pass.
-static array make_paged_attention_temp(
+array make_paged_attention_temp(
     metal::CommandEncoder& enc, Shape shape, Dtype dtype) {
   array a(std::move(shape), dtype, nullptr, {});
   a.set_data(allocator::malloc(a.nbytes()));
@@ -1608,6 +1608,32 @@ void validate_window_seqlen_q(
   }
 }
 
+void validate_gqa_length_plan(
+    const GqaDecodeLengthPlan& plan, const array& query, const array& seq_lens,
+    const array& cu_seqlens_q, int max_seq_len, int num_decode_requests,
+    int num_decode_tokens, int max_decode_context_len) {
+  const bool shaped = query.ndim() == 3 && seq_lens.ndim() == 1 &&
+      cu_seqlens_q.ndim() == 1 && plan.num_requests > 0 &&
+      plan.max_length <= max_seq_len &&
+      seq_lens.shape(0) + 1 == cu_seqlens_q.shape(0);
+  const bool whole_decode = shaped &&
+      plan.num_requests == query.shape(0) &&
+      plan.num_requests == seq_lens.shape(0);
+  // Or the leading ordinary decode rows of a mixed batch.
+  const bool decode_prefix = shaped &&
+      plan.num_requests == num_decode_requests &&
+      num_decode_tokens == num_decode_requests &&
+      num_decode_requests < seq_lens.shape(0) &&
+      plan.max_length <= max_decode_context_len;
+  if (!whole_decode && !decode_prefix) {
+    throw std::invalid_argument(
+        "gqa_length_plan requires one positive length per "
+        "decode row (every row of a decode batch, or the leading ordinary "
+        "decode rows of a mixed batch), bounded by max_seq_len and "
+        "max_decode_context_len");
+  }
+}
+
 array paged_attention_primitive_fn(
     const array& query,
     const array& key_cache, const array& value_cache,
@@ -1634,26 +1660,9 @@ array paged_attention_primitive_fn(
   const auto lengths =
       gqa_length_plan ? *gqa_length_plan : GqaDecodeLengthPlan{};
   if (gqa_length_plan) {
-    const bool shaped = query.ndim() == 3 && seq_lens.ndim() == 1 &&
-        cu_seqlens_q.ndim() == 1 && lengths.num_requests > 0 &&
-        lengths.max_length <= max_seq_len &&
-        seq_lens.shape(0) + 1 == cu_seqlens_q.shape(0);
-    const bool whole_decode = shaped &&
-        lengths.num_requests == query.shape(0) &&
-        lengths.num_requests == seq_lens.shape(0);
-    // Or the leading ordinary decode rows of a mixed batch.
-    const bool decode_prefix = shaped &&
-        lengths.num_requests == num_decode_requests &&
-        num_decode_tokens == num_decode_requests &&
-        num_decode_requests < seq_lens.shape(0) &&
-        lengths.max_length <= max_decode_context_len;
-    if (!whole_decode && !decode_prefix) {
-      throw std::invalid_argument(
-          "gqa_length_plan requires one positive length per "
-          "decode row (every row of a decode batch, or the leading ordinary "
-          "decode rows of a mixed batch), bounded by max_seq_len and "
-          "max_decode_context_len");
-    }
+    validate_gqa_length_plan(
+        lengths, query, seq_lens, cu_seqlens_q, max_seq_len,
+        num_decode_requests, num_decode_tokens, max_decode_context_len);
   }
   if (sinks != nullptr) {
     const int total_q = static_cast<int>(query.shape(0));
