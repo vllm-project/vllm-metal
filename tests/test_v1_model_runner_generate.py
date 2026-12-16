@@ -4160,7 +4160,268 @@ class TestDeferredDecodeSampleThreading:
         assert runner._request_states["r0"].token_ids == [3, 9]
         assert runner._request_states["r0"] is not state
 
-    def test_prefill_rows_in_deferred_submit_raise(self) -> None:
+    def _mixed_step(self, offset: int) -> SchedulerOutput:
+        step = SchedulerOutput.make_empty()
+        step.scheduled_cached_reqs = CachedRequestData(
+            req_ids=["p0", "r0"],
+            new_block_ids=[None, None],
+            new_token_ids=[],
+            num_computed_tokens=[offset, offset // 2],
+            num_output_tokens=[0, offset // 2],
+        )
+        step.num_scheduled_tokens = {"p0": 2, "r0": 1}
+        step.total_num_scheduled_tokens = 3
+        return step
+
+    @pytest.fixture
+    def mixed_runner(self, monkeypatch):
+        monkeypatch.setenv("VLLM_METAL_DECODE_PIPELINE", "1")
+        monkeypatch.setenv("VLLM_METAL_MIXED_DECODE_PIPELINE", "1")
+        decode = self._decode_state("r0")
+        decode.block_ids = [[0]]
+        prompt = mr.RequestState(
+            token_ids=list(range(10, 18)),
+            prompt_len=8,
+            sampling_params=SamplingParams(temperature=0),
+            block_ids=[[1]],
+        )
+        return make_stub_runner(
+            model_args={"vocab_size": 4},
+            _paged_attention_runtime=ForwardOutputRuntimeStub([]),
+            _request_states={"p0": prompt, "r0": decode},
+            _paged_request_seq_lens={"p0": 2, "r0": 1},
+            num_layers=0,
+        )
+
+    def test_mixed_decode_preserves_rows_until_prompt_completion(
+        self, mixed_runner, monkeypatch
+    ):
+        runner = mixed_runner
+        inputs = []
+
+        def forward(input_ids, **kwargs):
+            inputs.append(input_ids)
+            if len(inputs) == 4:
+                return mr.TargetModelForwardOutput(
+                    logits=mx.array([[[0.0, 0, 1, 0], [0, 1, 0, 0]]])
+                )
+            # A different decode winner on each step catches a stale backfill.
+            decode_logits = [0.0] * 4
+            decode_logits[len(inputs)] = 1.0
+            return mr.TargetModelForwardOutput(
+                logits=mx.array(
+                    [[decode_logits, [0, 0, 0, 1], [0, 1, 0, 0]]], dtype=mx.float32
+                )
+            )
+
+        monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **k: None)
+        monkeypatch.setattr(runner, "_target_forward", forward)
+        pending = []
+        for offset in (2, 4):
+            runner.execute_model(self._mixed_step(offset))
+            output = runner.sample_tokens(None)
+            assert isinstance(output, mr.MetalAsyncModelRunnerOutput)
+            pending.append(output)
+            assert runner._paged_request_seq_lens["p0"] == offset + 2
+            assert runner._request_states["p0"].generated_tokens == 0
+
+        assert pending[0].get_output().sampled_token_ids == [[], [1]]
+        runner.execute_model(self._mixed_step(6))
+        final = runner.sample_tokens(None)
+        assert isinstance(final, mr.MetalAsyncModelRunnerOutput)
+        assert pending[1].get_output().sampled_token_ids == [[], [2]]
+        assert runner._paged_request_seq_lens == {"p0": 8, "r0": 4}
+        # The next decode swaps the packed order before the engine drains final.
+        step = self._mixed_step(8)
+        step.num_scheduled_tokens["p0"] = 1
+        step.total_num_scheduled_tokens = 2
+        runner.execute_model(step)
+        decode = runner.sample_tokens(None)
+        assert isinstance(decode, mr.MetalAsyncModelRunnerOutput)
+        result = final.get_output()
+        assert result.req_ids == ["p0", "r0"]
+        assert result.sampled_token_ids == [[1], [3]]
+        assert decode.get_output().sampled_token_ids == [[2], [1]]
+        assert [x.tolist()[0] for x in inputs] == [
+            [9, 12, 13],
+            [1, 14, 15],
+            [2, 16, 17],
+            [1, 3],
+        ]
+        assert runner._request_states["r0"].token_ids == [3, 9, 1, 2, 3, 1]
+        assert runner._request_states["p0"].token_ids == [*range(10, 18), 1, 2]
+        assert runner._paged_request_seq_lens == {"p0": 9, "r0": 5}
+
+    @pytest.mark.parametrize("preempt", [False, True])
+    def test_mixed_completion_drains_before_request_reuse(
+        self, mixed_runner, monkeypatch, preempt
+    ):
+        runner = mixed_runner
+        old = runner._request_states["p0"]
+        monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            runner,
+            "_target_forward",
+            lambda *a, **kw: mr.TargetModelForwardOutput(
+                logits=mx.eye(4)[mx.array([1, 0, 3])][None, :, :]
+            ),
+        )
+        runner.execute_model(self._mixed_step(6))
+        pending = runner.sample_tokens(None)
+        assert isinstance(pending, mr.MetalAsyncModelRunnerOutput)
+        assert old.token_ids[-1] == mr.PENDING_TOKEN_PLACEHOLDER
+
+        step = SchedulerOutput.make_empty()
+        if preempt:
+            step.preempted_req_ids = {"p0"}
+        else:
+            step.finished_req_ids = {"p0"}
+        runner.execute_model(step)
+        history = list(range(10, 18)) if preempt else [7, 8]
+        replacement = runner._admit_request(
+            NewRequestData(
+                req_id="p0",
+                prompt_token_ids=history,
+                prefill_token_ids=history,
+                mm_features=[],
+                sampling_params=old.sampling_params,
+                pooling_params=None,
+                block_ids=([2],),
+                num_computed_tokens=0,
+                lora_request=None,
+            )
+        )
+        assert pending.get_output().sampled_token_ids == [[3], [1]]
+        assert old.token_ids[-1] == 3
+        assert replacement.token_ids == history
+        assert replacement.generated_tokens == 0
+        assert "p0" not in runner._paged_request_seq_lens
+
+    @pytest.mark.parametrize("selective", [False, True])
+    def test_deferred_prefill_keeps_sparse_slots_and_replayed_history(
+        self, mixed_runner, monkeypatch, selective
+    ):
+        runner = mixed_runner
+        step = self._mixed_step(2)
+        # p0 stays intermediate. The readmitted p1 replays two generated IDs.
+        runner._request_states["p1"] = mr.RequestState(
+            token_ids=[10, 11, 12, 13],
+            prompt_len=2,
+            sampling_params=SamplingParams(temperature=0),
+            block_ids=[[2]],
+        )
+        runner._paged_request_seq_lens["p1"] = 2
+        step.scheduled_cached_reqs = CachedRequestData(
+            req_ids=["p0", "r0", "p1"],
+            new_block_ids=[None] * 3,
+            new_token_ids=[],
+            num_computed_tokens=[2, 1, 2],
+            num_output_tokens=[0, 1, 2],
+        )
+        step.num_scheduled_tokens["p1"] = 2
+        step.total_num_scheduled_tokens = 5
+
+        def forward(input_ids, *, logits_indices=None, **kwargs):
+            logits = mx.eye(4)[mx.array([1, 0, 2, 0, 3])]
+            if logits_indices is not None:
+                logits = logits[logits_indices]
+            return mr.TargetModelForwardOutput(logits=logits[None, :, :])
+
+        monkeypatch.setattr(mr, "prepare_grouped", lambda *args, **kwargs: None)
+        monkeypatch.setattr(runner, "_selective_logits_supported", selective)
+        monkeypatch.setattr(runner, "_target_forward", forward)
+        runner.execute_model(step)
+        pending = runner.sample_tokens(None)
+        assert isinstance(pending, mr.MetalAsyncModelRunnerOutput)
+        assert runner._request_states["p1"].generated_tokens == 3
+        result = pending.get_output()
+        assert result.req_ids == ["p0", "p1", "r0"]
+        assert result.sampled_token_ids == [[], [3], [1]]
+        assert runner._request_states["p1"].token_ids == [10, 11, 12, 13, 3]
+        assert runner._paged_request_seq_lens == {"p0": 4, "p1": 4, "r0": 2}
+
+    @pytest.mark.parametrize("offset", [2, 6])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            SamplingParams(temperature=0.7),
+            SamplingParams(temperature=0, logprobs=2),
+            SamplingParams(temperature=0, min_tokens=2, stop_token_ids=[3]),
+        ],
+    )
+    def test_mixed_prefill_requires_native_greedy_prompt(
+        self, mixed_runner, offset, params
+    ):
+        mixed_runner._request_states["p0"].sampling_params = params
+        assert not mixed_runner._evaluate_pipeline_gate(
+            self._mixed_step(offset)
+        ).eligible
+
+    def test_mixed_gdn_requires_prefix_caching_off(self, mixed_runner):
+        runner = mixed_runner
+        runner.hybrid_runtime_plan = make_gdn_hybrid_plan(
+            2,
+            [1],
+            conv_kernel_dim=4,
+            conv_dim=64,
+            num_v_heads=1,
+            value_head_dim=64,
+            key_head_dim=64,
+        )
+        runner.vllm_config.cache_config.enable_prefix_caching = False
+        step = self._mixed_step(6)
+        assert runner._evaluate_pipeline_gate(step).eligible
+        runner.vllm_config.cache_config.enable_prefix_caching = True
+        assert not runner._evaluate_pipeline_gate(step).eligible
+
+    @pytest.mark.parametrize(
+        "flag", ["VLLM_METAL_DECODE_PIPELINE", "VLLM_METAL_MIXED_DECODE_PIPELINE"]
+    )
+    def test_mixed_decode_requires_both_flags(self, mixed_runner, monkeypatch, flag):
+        monkeypatch.setenv(flag, "0")
+        assert not mixed_runner._evaluate_pipeline_gate(self._mixed_step(2)).eligible
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "logprobs",
+            "random",
+            "connector",
+            "lora",
+            "prompt_logprobs",
+            "hybrid",
+            "vlm",
+            "mrope",
+            "overrun",
+        ],
+    )
+    def test_unsupported_mixed_decode_stays_synchronous(
+        self, mixed_runner, monkeypatch, case
+    ):
+        runner = mixed_runner
+        decode = runner._request_states["r0"]
+        if case == "logprobs":
+            decode.sampling_params = SamplingParams(temperature=0, logprobs=2)
+        elif case == "random":
+            runner._native_sampling_enabled = True
+            decode.sampling_params = SamplingParams(temperature=0.7)
+        elif case == "connector":
+            monkeypatch.setattr(mr, "has_kv_transfer_group", lambda: True)
+        elif case == "lora":
+            decode.lora_id = 1
+        elif case == "prompt_logprobs":
+            runner._prompt_logprobs_tracker.register("p0", 1)
+        elif case == "mrope":
+            runner._request_states["p0"].mrope_position_delta = 0
+        elif case == "overrun":
+            runner._request_states["p0"].token_ids = [10, 11, 12]
+        elif case == "hybrid":
+            runner.hybrid_runtime_plan = make_gdn_shortconv_hybrid_plan()
+        else:
+            runner._is_vlm = True
+        assert not runner._evaluate_pipeline_gate(self._mixed_step(2)).eligible
+
+    def test_unregistered_prefill_rows_in_deferred_submit_raise(self) -> None:
         # Arrange
         runner = make_stub_runner()
         state = self._decode_state("r0")
@@ -4179,7 +4440,7 @@ class TestDeferredDecodeSampleThreading:
         )
 
         # Act / Assert
-        with pytest.raises(RuntimeError, match="pure single-token decode batch"):
+        with pytest.raises(RuntimeError, match="aligned prefills"):
             runner._submit_deferred_decode_sample()
 
 
