@@ -4,6 +4,26 @@
 
 See the [Tools guide](../docs/tools.md) for live comparison against native `mlx-lm`.
 
+## MiniMax-H3 Checkpoint Fixtures
+
+Generate reduced FL2VA component checkpoints for loader and offload tests.
+The command reads the component configs, weight indexes, and safetensors
+headers. It keeps the names, shapes, and dtypes of retained tensors and
+initializes the weights from a fixed seed.
+
+```bash
+python -m tools.make_minimax_h3_fixture /path/to/FL2VA /path/to/h3-fixture \
+    --dit-layers 1 --text-layers 0
+```
+
+The source can also be an HTTP(S) URL for the `FL2VA` directory of a pinned
+revision. The server must support byte ranges on the safetensors files.
+Pass `0` to skip a component. The output contains the selected `transformer`
+and/or `text_encoder` folders, each with its own config, weights, and index.
+Shared tensors such as the full-size text embeddings stay in the fixture, so
+the output can still take several GiB. Use these fixtures for component-level
+checks. They contain synthetic weights and omit the tokenizer and VAEs.
+
 ## Prefix Caching Benchmark
 
 Measures TTFT / TPOT / E2EL with shared-prefix workloads using the
