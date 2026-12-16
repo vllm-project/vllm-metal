@@ -591,7 +591,11 @@ def test_float32_batch_uses_fallback():
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-def test_turboquant_batch_uses_p256_gqa_decode(dtype):
+@pytest.mark.parametrize("cores", [40, 1])
+def test_turboquant_batch_uses_p256_gqa_decode(dtype, cores):
+    """At one core, query rows x heads alone fill the GPU; decode still splits
+    so the longest request does not set the time of the whole batch."""
+    get_ops()._override_detected_gpu_core_count_for_test(cores)
     lengths = [10752, 11009]
     out, ref = _run_primitive(
         lengths,
@@ -604,7 +608,7 @@ def test_turboquant_batch_uses_p256_gqa_decode(dtype):
         turboquant=True,
     )
     ops = get_ops()
-    assert _dispatch_family() == "gqa_decode"
+    assert _dispatch_family() == "turboquant_decode"
     assert ops.last_gqa_partition_size() == 256
     assert ops.last_gqa_num_requests() == 2
     _assert_close(out, ref, dtype)
