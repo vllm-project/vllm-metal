@@ -142,6 +142,8 @@ class GGUFArchSpec:
     trimmed_vocab: bool = False
     # Config flag marking an MoE variant that shares this arch and model_type.
     moe_config_flag: str | None = None
+    # Arch verified to apply Prism Hadamard-folded weights on all linear paths.
+    hadamard_weights: bool = False
     # Live parameter -> GGUF tensor, used instead of the gguf name map; layer
     # entries drop the ``model.layers.N.`` and ``blk.N.`` prefixes.
     param_to_gguf: Mapping[str, str] = field(default_factory=dict)
@@ -236,9 +238,11 @@ class GGUFModelAdapter:
     # declaring a raw "mistral" or "qwen3_5" arch is not a llama.cpp product.
     _ARCH_SPECS: Mapping[str, GGUFArchSpec] = {
         "qwen2": GGUFArchSpec(),
-        "qwen3": GGUFArchSpec(),
+        "qwen3": GGUFArchSpec(hadamard_weights=True),
         "llama": GGUFArchSpec(
-            config_model_types=frozenset({"mistral"}), rope_permuted_qk=True
+            config_model_types=frozenset({"mistral"}),
+            rope_permuted_qk=True,
+            hadamard_weights=True,
         ),
         "qwen35": GGUFArchSpec(
             config_model_types=frozenset({"qwen3_5"}),
@@ -255,6 +259,7 @@ class GGUFModelAdapter:
                 "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight"),
             },
             appended_mtp_blocks=True,
+            hadamard_weights=True,
         ),
         "gemma3": GGUFArchSpec(
             config_model_types=frozenset({"gemma3_text"}),
@@ -282,6 +287,7 @@ class GGUFModelAdapter:
             },
             tiled_v_heads=True,
             appended_mtp_blocks=True,
+            hadamard_weights=True,
         ),
         # llama.cpp adds ".weight" when naming mlx-lm's layer_scalar.
         "gemma4": GGUFArchSpec(
@@ -293,6 +299,7 @@ class GGUFModelAdapter:
             config_model_types=frozenset({"qwen3_moe"}),
             admitted_substrings=frozenset({"_exps", "ffn_gate_inp"}),
             param_aliases={"switch_mlp": "experts"},
+            hadamard_weights=True,
         ),
         # llama.cpp's Inkling2Model.modify_tensors (conversion/inkling2.py) writes
         # each expert's w13 as gate rows then up rows and a global layer's static
@@ -319,6 +326,9 @@ class GGUFModelAdapter:
     }
 
     SUPPORTED_ARCHS = frozenset(_ARCH_SPECS)
+    HADAMARD_ARCHS = frozenset(
+        arch for arch, spec in _ARCH_SPECS.items() if spec.hadamard_weights
+    )
 
     # Substrings flagging an out-of-scope tensor: fused QKV, SSM/Mamba, MoE
     # experts + router, fused gate/up experts, vision/mmproj. Defense in depth
@@ -507,6 +517,7 @@ class GGUFModelAdapter:
         arch: str,
         num_hidden_layers: int,
         nextn_predict_layers: int,
+        gdn_v_grouped: bool = False,
     ) -> GGUFModelAdapter:
         """Build the reverse map from ``model``'s live parameter names.
 
@@ -578,7 +589,9 @@ class GGUFModelAdapter:
                     bid - loop_config.core_start,
                 )
         v_head_rows, v_head_columns = (
-            cls._build_v_head_index(model) if spec.tiled_v_heads else ({}, {})
+            cls._build_v_head_index(model, gdn_v_grouped=gdn_v_grouped)
+            if spec.tiled_v_heads
+            else ({}, {})
         )
         rope_rows = (
             cls._build_permute_index(model, num_hidden_layers)
@@ -672,13 +685,15 @@ class GGUFModelAdapter:
 
     @classmethod
     def _build_v_head_index(
-        cls, model: nn.Module
+        cls, model: nn.Module, *, gdn_v_grouped: bool = False
     ) -> tuple[dict[str, mx.array], dict[str, mx.array]]:
         """Precompute the rows and ``ssm_out`` columns that regroup tiled V heads.
 
         Head counts and dims are read off each BUILT Gated DeltaNet. llama.cpp
         reorders only when ``nv != nk``, and only the V part (after the
-        ``2 * nk * dk`` q/k rows) of the fused qkv and conv tensors.
+        ``2 * nk * dk`` q/k rows) of the fused qkv and conv tensors. A
+        Hadamard-folded ``ssm_out`` keeps grouped V columns
+        (``prism.hadamard.gdn_v_grouped``), so its column permutation is skipped.
         """
         rows: dict[str, mx.array] = {}
         columns: dict[str, mx.array] = {}
@@ -703,7 +718,8 @@ class GGUFModelAdapter:
                 ("ssm_dt.bias", heads),
             ):
                 rows[f"blk.{i}.{tensor}"] = index
-            columns[f"blk.{i}.ssm_out.weight"] = values
+            if not gdn_v_grouped:
+                columns[f"blk.{i}.ssm_out.weight"] = values
         return rows, columns
 
     @staticmethod

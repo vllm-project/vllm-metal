@@ -134,7 +134,9 @@ vllm-metal's GGUF engine integration sets `quantization=gguf` from the file
 Qwen3.5 (`qwen35`), Qwen3.5 MoE (`qwen35moe`), Gemma 3 (`gemma3`), dense
 Gemma 4 (`gemma4`) and Inkling 2 Mini (`inkling2_loop`) checkpoints load from a
 local `.gguf` (including llama.cpp's Q4_K_M and Q5_K_M exports) or a remote
-`repo_id:quant` reference and stay quantized in memory. See
+`repo_id:quant` reference and stay quantized in memory. Qwen3.5/3.8
+checkpoints with TQ1_0 ternary tensors and version-1 `prism.hadamard` folded
+weights, such as Loyal 6GB, load through the same GGUF path. See
 [GGUF](gguf.md) for the supported qtypes, exclusions, and serve examples.
 Verified end-to-end on Qwen3-0.6B, Llama-3.2-1B-Instruct, and
 Mistral-7B-Instruct-v0.3 in Q8_0 and Q4_K_M, on Qwen3.5-0.8B Q8_0, 4B
