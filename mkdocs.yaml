@@ -78,6 +78,7 @@ nav:
     - Text Pooling: text_embedding_pooling.md
     - Speech-to-Text: stt.md
     - Omni: omni.md
+    - MiniMax-H3 on MPS: minimax-h3-mps.md
     - Turboquant: turboquant.md
     - KV Cache Offloading: kv_offloading.md
     - MoE Expert Offloading: moe_offload.md

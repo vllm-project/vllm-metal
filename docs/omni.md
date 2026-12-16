@@ -99,6 +99,12 @@ If a checkpoint name does not match a runtime parameter, vLLM-Omni logs the
 unmatched tensors and loads the model normally; that model then needs a
 checkpoint adapter in vLLM-Omni.
 
+### MiniMax-H3 Turbo
+
+See the [32 GiB Mac recipe](minimax-h3-mps.md) for a measured staged
+MiniMax-H3 run with BF16 DiT mmap, a four-step Turbo adapter, and separate
+audio and video decoding.
+
 ## MiniCPM-o 4.5
 
 Run native duplex audio and video conversations with vLLM-Omni. The included
