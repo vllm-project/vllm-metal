@@ -37,15 +37,21 @@ Current scope is intentionally narrow:
   MEAN pooling and L2 normalization
 - BGE-M3 sparse lexical weights through `/pooling` with
   `pooler_config.task="token_classify"`
+- decoder STEP `token_classify` for `--convert classify` checkpoints with
+  `classifier_from_token` and `method="no_post_processing"`: one row of
+  classifier-token logits per prompt token equal to `step_tag_id`, read from
+  the LM-head rows of those tokens
 
 ## Unsupported
 
 The Metal runner rejects these cases with diagnostic errors:
 
 - generic classification heads, generic reranking models, and late interaction
-- decoder sequence pooling strategies other than LAST (`MEAN`, `CLS`, `ALL`,
-  `STEP`)
-- generic token-level pooling outside the BGE-M3 `token_classify` path
+- decoder sequence pooling strategies other than LAST (`MEAN`, `CLS`)
+- token-level pooling outside BGE-M3 and decoder STEP `token_classify`
+- STEP pooling with `--enable-chunked-prefill`, or with
+  `--enable-prefix-caching` on a hybrid model, because both split long
+  prompts across steps
 - chunked long-input embedding aggregation (`enable_chunked_processing`)
 - multimodal embeddings and scheduled encoder inputs outside EmbeddingGemma 2
 - prompt embeddings

@@ -17,6 +17,7 @@ from vllm_metal.v1.pooling.backends.decoder.runtime import (
     DecoderModelView,
     LastTokenEmbeddingPooler,
     MetalDecoderPoolingBackend,
+    StepTokenClassifyPooler,
 )
 from vllm_metal.v1.pooling.contract import DecoderPoolingBackend
 from vllm_metal.v1.pooling.validation import PoolingConfigView
@@ -40,6 +41,7 @@ def build_decoder_pooling_backend(
             tokenizer,
         ),
         d3_pooler,
+        StepTokenClassifyPooler(model, model_view, config, tokenizer),
     )
     if d3_pooler.d3_config.is_supported and d3_pooler.readout is None:
         # Without the readout the server would start and answer 501 on every

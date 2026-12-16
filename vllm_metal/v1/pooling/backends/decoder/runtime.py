@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Generic decoder pooling backend.
 
-This module owns packed decoder execution and LAST-token embedding pooling.
-Model-family files provide only task-specific poolers, for example Qwen3
-reranker ``classify`` scoring.
+This module owns packed decoder execution, LAST-token embedding pooling and
+STEP ``token_classify`` pooling. Model-family files provide only task-specific
+poolers, for example Qwen3 reranker ``classify`` scoring.
 """
 
 from __future__ import annotations
@@ -11,14 +11,17 @@ from __future__ import annotations
 from typing import Any, NoReturn
 
 import mlx.core as mx
+import mlx.nn as nn
 import torch
 from vllm.pooling_params import PoolingParams
 from vllm.tasks import PoolingTask
+from vllm.tokenizers import cached_get_tokenizer
 
 from vllm_metal.attention.context import OffsetCache
 from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1.pooling.contract import (
     EMBED_TASK,
+    TOKEN_CLASSIFY_TASK,
     DecoderPooler,
     DecoderPoolingBatch,
     DecoderPoolingSpan,
@@ -126,6 +129,152 @@ class LastTokenEmbeddingPooler:
 
     def _is_decoder_embedding(self) -> bool:
         return is_embed_pooling_architecture(self.config.architectures)
+
+
+def apply_classify_head(
+    logits: mx.array, pooling_params: PoolingParams, pooler_config: Any
+) -> mx.array:
+    """Apply upstream's logit calibration and ``PoolerClassify`` activation."""
+    if pooler_config.logit_mean is not None:
+        logits = logits - pooler_config.logit_mean
+    if pooler_config.logit_sigma is not None:
+        logits = logits / pooler_config.logit_sigma
+    use_activation = pooling_params.use_activation
+    if use_activation is None:
+        use_activation = pooler_config.use_activation is not False
+    if not use_activation:
+        return logits
+    if logits.shape[-1] < 2:
+        return mx.sigmoid(logits)
+    return mx.softmax(logits, axis=-1)
+
+
+class StepTokenClassifyPooler:
+    """Score STEP rows with the LM-head rows of ``classifier_from_token``.
+
+    Serves ``--convert classify`` with ``method="no_post_processing"`` and
+    STEP ``token_classify`` pooling, as upstream's ``StepPool`` and score layer
+    do: every prompt row whose token is ``step_tag_id`` (every row when unset)
+    gives one logit per classifier token.
+    """
+
+    task: PoolingTask = TOKEN_CLASSIFY_TASK
+
+    def __init__(
+        self,
+        model: Any,
+        model_view: DecoderModelView,
+        config: PoolingConfigView,
+        tokenizer: Any = None,
+    ) -> None:
+        self.config = config
+        self.score_weight = (
+            self._score_weight(model, model_view, tokenizer)
+            if self._config_supported() and model_view.has_sequence_model
+            else None
+        )
+
+    def is_supported(self) -> bool:
+        return self.score_weight is not None
+
+    def pool_one(
+        self,
+        hidden_states: mx.array,
+        span: DecoderPoolingSpan,
+    ) -> torch.Tensor:
+        assert self.score_weight is not None
+        if hidden_states.ndim != 3 or hidden_states.shape[0] != 1:
+            raise ValueError(
+                "Metal token_classify pooling expected hidden states with shape "
+                f"[1, tokens, hidden], got {hidden_states.shape} for model="
+                f"{self.config.label}."
+            )
+        if span.start_pos != 0:
+            # Startup refuses the options that split a prompt across steps,
+            # so every prompt row must arrive in this span.
+            raise RuntimeError(
+                "Metal token_classify pooling needs every prompt row in one "
+                f"step; the span starts at prompt position {span.start_pos} for "
+                f"model={self.config.label}."
+            )
+
+        rows = hidden_states[0, span.start_row : span.start_row + span.num_tokens]
+        step_tag_id = span.pooling_params.step_tag_id
+        if step_tag_id is not None:
+            positions = [
+                i for i, tok in enumerate(span.token_ids) if tok == step_tag_id
+            ]
+            rows = rows[mx.array(positions, dtype=mx.int32)]
+        logits = rows.astype(mx.float32) @ self.score_weight.T
+        logits = apply_classify_head(
+            logits, span.pooling_params, self.config.pooler_config
+        )
+        return mlx_to_torch(logits, device="cpu").detach().clone()
+
+    def _config_supported(self) -> bool:
+        hf_config = self.config.hf_config
+        return (
+            self.config.is_text_only
+            and self.config.task in (None, TOKEN_CLASSIFY_TASK)
+            and self.config.token_pooling_type == "STEP"
+            and not self.config.chunked_processing_enabled
+            and getattr(hf_config, "method", None) == "no_post_processing"
+            and bool(getattr(hf_config, "classifier_from_token", None))
+        )
+
+    def _score_weight(
+        self, model: Any, model_view: DecoderModelView, tokenizer: Any
+    ) -> mx.array:
+        model_config = self.config.model_config
+        if tokenizer is None:
+            tokenizer = cached_get_tokenizer(
+                model_config.tokenizer,
+                runner_type=model_config.runner_type,
+                tokenizer_mode=model_config.tokenizer_mode,
+                revision=model_config.tokenizer_revision,
+                trust_remote_code=model_config.trust_remote_code,
+            )
+        tokens = list(self.config.hf_config.classifier_from_token)
+        token_ids = [tokenizer.convert_tokens_to_ids(token) for token in tokens]
+        missing = [t for t, i in zip(tokens, token_ids, strict=True) if i is None]
+        if missing:
+            raise ValueError(
+                f"classifier_from_token has tokens outside the vocabulary: {missing} "
+                f"for model={self.config.label}."
+            )
+        ids = mx.array(token_ids, dtype=mx.int32)
+
+        # Same head as the MLX logits: tied embeddings or the text model's lm_head.
+        text_model = getattr(model, "language_model", model)
+        tied = getattr(text_model, "tie_word_embeddings", None)
+        if tied is None:
+            tied = getattr(
+                getattr(text_model, "args", None), "tie_word_embeddings", False
+            )
+        if tied:
+            assert model_view.sequence_model is not None
+            weight = model_view.sequence_model.embed_tokens(ids)
+        else:
+            lm_head = getattr(text_model, "lm_head", None)
+            if lm_head is None or getattr(lm_head, "weight", None) is None:
+                raise NotImplementedError(
+                    "Metal token_classify pooling reads classifier rows from tied "
+                    "embeddings or an lm_head weight, and found neither for "
+                    f"model={self.config.label}."
+                )
+            if isinstance(lm_head, nn.QuantizedLinear):
+                biases = getattr(lm_head, "biases", None)
+                weight = mx.dequantize(
+                    lm_head.weight[ids],
+                    lm_head.scales[ids],
+                    None if biases is None else biases[ids],
+                    group_size=lm_head.group_size,
+                    bits=lm_head.bits,
+                    mode=lm_head.mode,
+                )
+            else:
+                weight = lm_head.weight[ids]
+        return weight.astype(mx.float32)
 
 
 class MetalDecoderPoolingBackend:

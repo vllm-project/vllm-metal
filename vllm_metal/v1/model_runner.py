@@ -306,6 +306,8 @@ class _ExecutionBatch:
                     num_tokens=end - start,
                     is_complete=entry.result_mode != "intermediate",
                     pooling_params=pooling_params,
+                    token_ids=tuple(entry.prefill.token_ids),
+                    start_pos=entry.prefill.start_pos,
                 )
             )
         return DecoderPoolingBatch(tuple(spans))
