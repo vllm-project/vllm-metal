@@ -659,3 +659,89 @@ def test_explicit_budget_probe_accounts_for_host_pool_and_workspace(
     if config is not None:
         # Explicit cache sizing must not enter the automatic post-probe re-cap.
         assert config.kv_connector_extra_config["cpu_bytes_to_use"] == pool
+
+
+def _gdn_hybrid_planner(
+    monkeypatch, kv_transfer_config, max_model_len, budget_bytes=_GB
+):
+    """A planner wired to a real hybrid runner's per-block estimate.
+
+    8 layers (2 attention + 6 GDN state), the measured geometry of
+    s6-engine/kv: one block costs 536576 B through the engine while the
+    attention pages alone are 65536 B.
+    """
+    import mlx.core as mx
+
+    from tests.stub_runner import (
+        make_cache_config,
+        make_gdn_hybrid_plan,
+        make_stub_runner,
+    )
+
+    runner = make_stub_runner(
+        is_hybrid=True,
+        num_layers=8,
+        hybrid_runtime_plan=make_gdn_hybrid_plan(
+            8,
+            [3, 7],
+            conv_kernel_dim=4,
+            conv_dim=1024,
+            num_v_heads=16,
+            value_head_dim=64,
+            key_head_dim=64,
+        ),
+        num_kv_heads=4,
+        head_dim=128,
+        kv_cache_dtype=mx.float16,
+        cache_config=make_cache_config(
+            block_size=16, mamba_block_size=16, enable_prefix_caching=True
+        ),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+    )
+    runner.scheduler_memory_reporting_mode = (
+        lambda: "paged_attention_layout_budget"
+    )
+    runner.profile_run = lambda: _GB
+
+    worker = MetalWorker.__new__(MetalWorker)
+    worker.model_runner = runner  # type: ignore[assignment]
+    worker.cache_config = SimpleNamespace(
+        block_size=16,
+        resolved_gpu_memory_utilization=0.5,
+        num_gpu_blocks_override=None,
+    )
+    worker.vllm_config = SimpleNamespace(
+        cache_config=worker.cache_config,
+        kv_transfer_config=kv_transfer_config,
+        model_config=SimpleNamespace(max_model_len=max_model_len),
+    )
+    planner = WorkerCachePlanner(worker)
+    # Solo the budget: 0.5 * 10 GB metal limit - weights - 1 GB overhead.
+    monkeypatch.setattr(WorkerCachePlanner, "_metal_limit_bytes", lambda _: 10 * _GB)
+    weights = 5 * _GB - _GB - budget_bytes
+    monkeypatch.setattr(
+        WorkerCachePlanner, "get_model_memory_usage", lambda _: weights
+    )
+    return planner
+
+
+def test_hybrid_pool_sizing_bills_the_wired_block_bytes(monkeypatch) -> None:
+    """On a GDN hybrid the pages carry recurrent state the attention-only
+    estimate omits. The reported budget must buy the blocks one maximal
+    request needs through the engine's real per-block cost."""
+    per_block = 536576  # engine: kv_cache_tensors[0].size // num_blocks
+    request_blocks = 1500
+    max_model_len = 16 * request_blocks
+    kv_transfer_config = _auto_pool(4 * _GB)
+    planner = _gdn_hybrid_planner(monkeypatch, kv_transfer_config, max_model_len)
+
+    # The estimate the budget, pool and one-request reservation are billed at.
+    assert planner._worker.get_cache_block_size_bytes() == per_block
+
+    budget = planner.determine_available_memory()
+
+    # One full-length request (plus the null block) must still fit.
+    assert budget >= (request_blocks + 1) * per_block
+    # The pool keeps every byte the request did not need.
+    pool = kv_transfer_config.kv_connector_extra_config["cpu_bytes_to_use"]
+    assert budget + pool == _GB

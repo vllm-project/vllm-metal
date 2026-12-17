@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING, Literal
 import mlx.core as mx
 import torch
 from vllm.logger import init_logger
+from vllm.v1.core.kv_cache_planning import (
+    _get_kv_cache_bytes_per_block,
+    can_share_block_table,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
@@ -18,7 +22,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheLayerConfig,
+    KVCacheLayout,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
@@ -846,18 +852,53 @@ class ModelCachePolicy:
         return tuple(f"layers.{layer_idx}.self_attn" for layer_idx in range(num_layers))
 
     def get_cache_block_size_bytes(self) -> int:
-        """Return target and ordinary draft attention bytes per logical block."""
-        specs = self.get_kv_cache_spec()
-        drafter = self._runner._drafter
-        if drafter is not None:
-            # Preserve the estimate's exclusion of block-drafter storage.
-            for name in drafter.kv_specs(self._runner.cache_config.block_size):
-                del specs[name]
-        return sum(
-            spec.page_size_bytes
-            for spec in specs.values()
-            if isinstance(spec, AttentionSpec)
-        )
+        """Return the bytes one logical block costs the shared device pool.
+
+        The worker hands the planned KV budget to vLLM, which derives the
+        block count from the largest manager-group's bytes per block
+        (``_pool_bytes_per_block`` in vllm/v1/core/kv_cache_planning.py).
+        Billing only the attention pages leaves a hybrid budget short by the
+        recurrent-state pages the groups also wire, so the estimate must come
+        from the same grouping of every emitted spec the engine later makes:
+        it is exact for the shapes Metal serves, where the buckets agree.
+        """
+        configs = {
+            name: config
+            for name, config in self.get_kv_cache_layer_configs().items()
+            if not config.is_draft
+        }
+        if not configs:
+            return 0
+        # Mirror the engine's grouping (_bucket_layers +
+        # _get_kv_cache_groups_uniform_page_size in
+        # vllm/v1/core/kv_cache_planning.py): a layer joins the first bucket
+        # its block table can share, and every bucket splits into groups of
+        # the smallest bucket's layer count, padding short buckets up.
+        buckets: list[list[str]] = []
+        for name, config in configs.items():
+            for bucket in buckets:
+                probe = {n: configs[n] for n in bucket}
+                probe[name] = config
+                if can_share_block_table(probe):
+                    bucket.append(name)
+                    break
+            else:
+                buckets.append([name])
+        group_size = min(len(bucket) for bucket in buckets)
+        groups = [
+            bucket[i : i + group_size]
+            for bucket in buckets
+            for i in range(0, len(bucket), group_size)
+        ]
+        groups = [
+            group + group[: group_size - len(group)] for group in groups
+        ]
+        cache_groups = [
+            KVCacheGroup.from_layers({name: configs[name] for name in group})
+            for group in groups
+        ]
+        # The worker only ever serves its advertised LBNHC layout.
+        return _get_kv_cache_bytes_per_block(cache_groups, KVCacheLayout.LBNHC)
 
     def install_gemma4_mtp_kv_sharing(
         self,
