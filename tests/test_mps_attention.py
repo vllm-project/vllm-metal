@@ -249,6 +249,30 @@ def test_mps_paged_attention(
     torch.testing.assert_close(gpu_cache.cpu(), expected_cache, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_mps_attention_reads_padded_cache_rows(dtype):
+    from vllm_metal.pytorch_backend.attention import (
+        MPSAttentionImpl,
+        MPSAttentionMetadata,
+    )
+
+    impl = MPSAttentionImpl(1, 64, 64**-0.5)
+    meta = MPSAttentionMetadata(
+        slot_mapping=torch.arange(2, device="mps"),
+        block_tables=torch.tensor([[0]], device="mps", dtype=torch.int32),
+        seq_lens=torch.tensor([2], device="mps", dtype=torch.int32),
+        cu_seqlens=torch.tensor([0, 2], device="mps", dtype=torch.int32),
+        max_seq_len=2,
+    )
+    q = torch.zeros((2, 1, 64), dtype=dtype, device="mps")
+    v = torch.ones_like(q)
+    v[1].fill_(3)
+    storage = torch.full((1, 16, 2, 128), 11, dtype=dtype, device="mps")
+    cache = storage[:, :, :1].transpose(1, 2)
+    out = impl.forward(None, q, q, v, cache, meta, torch.empty_like(q))
+    torch.testing.assert_close(out[1], torch.full_like(out[1], 2))
+
+
 def test_mps_cross_attention_through_upstream_builder():
     """Upstream's CrossAttentionBuilder drives the MPS backend for two steps.
 

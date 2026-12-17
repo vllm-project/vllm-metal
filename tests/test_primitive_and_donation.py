@@ -119,6 +119,26 @@ def _run_attention(
 # ── 1. Primitive correctness tests ──────────────────────────────────────────
 
 
+@pytest.mark.parametrize("query_len", [1, 2], ids=["decode", "prefill"])
+def test_attention_reads_padded_cache_rows(query_len: int) -> None:
+    mx.random.seed(0)
+    d = _make_cache_and_inputs(1, 1, 1, [(query_len, 2)])
+    expected, _ = _run_attention(d)
+    for name in ("key_cache", "value_cache"):
+        cache = d[name]
+        padded = mx.concatenate([cache, mx.full_like(cache, 11)], axis=2)
+        d[name] = padded[:, :, :1]
+    actual, _ = _run_attention(d)
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_attention_rejects_mismatched_cache_strides() -> None:
+    d = _make_cache_and_inputs(1, 1, 1, [(1, 2)])
+    d["value_cache"] = mx.zeros((1, BLOCK_SIZE, 2, HEAD_SIZE), DTYPE)[:, :, :1]
+    with pytest.raises(ValueError, match="matching K and V cache strides"):
+        _run_attention(d)
+
+
 @pytest.mark.parametrize(
     "seq_lens",
     [

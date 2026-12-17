@@ -329,6 +329,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int VALUE_SIZE = HEAD_SIZE>
     device const int *block_tables [[buffer(11)]],
     device const int *context_lens [[buffer(12)]],
     const constant int &max_num_blocks_per_seq [[buffer(13)]],
+    const constant long &kv_token_stride [[buffer(14)]],
     const constant int &q_stride [[buffer(15)]],
     const constant int &kv_block_stride [[buffer(16)]],
     const constant int &kv_head_stride [[buffer(17)]],
@@ -360,7 +361,6 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int VALUE_SIZE = HEAD_SIZE>
   const int sg = int(sg_idx);
 
   const int kv_head_idx = head_idx / (num_heads / num_kv_heads);
-  const long kv_token_stride = long(num_kv_heads) * kv_head_stride;
 
   // Varlen: map global q-block -> (sequence, block-within-sequence).
   const int seq_idx =
@@ -671,6 +671,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int VALUE_SIZE = HEAD_SIZE>
       device const int *block_tables [[buffer(11)]],                         \
       device const int *context_lens [[buffer(12)]],                         \
       const constant int &max_num_blocks_per_seq [[buffer(13)]],             \
+      const constant long &kv_token_stride [[buffer(14)]],                   \
       const constant int &q_stride [[buffer(15)]],                           \
       const constant int &kv_block_stride [[buffer(16)]],                    \
       const constant int &kv_head_stride [[buffer(17)]],                     \
@@ -732,6 +733,7 @@ void paged_attention_nax_grouped(
     device const int *block_tables [[buffer(11)]],
     device const int *context_lens [[buffer(12)]],
     const constant int &max_num_blocks_per_seq [[buffer(13)]],
+    const constant long &kv_token_stride [[buffer(14)]],
     const constant int &q_stride [[buffer(15)]],
     const constant int &kv_block_stride [[buffer(16)]],
     const constant int &kv_head_stride [[buffer(17)]],
@@ -760,7 +762,6 @@ void paged_attention_nax_grouped(
   const int num_heads = int(tgpg.x) * HEADS_PER_TG;
   const int kv_head_idx = head_idx / (num_heads / num_kv_heads);
   const int q_block_global_idx = int(tgp.y);
-  const long kv_token_stride = long(num_kv_heads) * kv_head_stride;
 
   // Varlen: map global q-block -> (sequence, block-within-sequence).
   const int seq_idx =
@@ -876,6 +877,7 @@ void paged_attention_nax_grouped(
       device const int *block_tables [[buffer(11)]],                         \
       device const int *context_lens [[buffer(12)]],                         \
       const constant int &max_num_blocks_per_seq [[buffer(13)]],             \
+      const constant long &kv_token_stride [[buffer(14)]],                   \
       const constant int &q_stride [[buffer(15)]],                           \
       const constant int &kv_block_stride [[buffer(16)]],                    \
       const constant int &kv_head_stride [[buffer(17)]],                     \

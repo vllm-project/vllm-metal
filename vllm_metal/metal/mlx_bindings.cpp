@@ -495,10 +495,13 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("block_anchored_window") = false,
         // Window validation may evaluate metadata with a Python-backed reader.
         nb::call_guard<nb::gil_scoped_release>(),
-        "Return a lazy uncompressed paged attention array (read-only). Cache "
-        "writes are handled by MLX-native scatter upstream; TurboQuant caches "
-        "use turboquant_paged_attention_primitive.  window_seqlen_q must equal "
-        "the longest cu_seqlens_q segment (validated when > 1); small "
+        "Return a lazy uncompressed paged attention array (read-only). "
+        "K and V cache rows must preserve vector alignment. Strides must match "
+        "on non-singleton axes and the last stride must be one. "
+        "Cache writes are handled by MLX-native scatter upstream. "
+        "TurboQuant caches use turboquant_paged_attention_primitive. "
+        "window_seqlen_q must equal the longest cu_seqlens_q segment "
+        "(validated when > 1); small "
         "multi-token batches (spec-decode verification windows) route to "
         "the per-token kernel's window mode.  sinks is an optional float32 "
         "array [heads] or [query rows, heads] of logits (attention "

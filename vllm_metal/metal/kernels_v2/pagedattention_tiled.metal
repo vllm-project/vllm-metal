@@ -132,6 +132,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
     device const uint32_t *block_tables [[buffer(11)]],
     device const uint32_t *context_lens [[buffer(12)]],
     const constant int &max_num_blocks_per_seq [[buffer(13)]],
+    const constant int64_t &kv_token_stride [[buffer(14)]],
     const constant int &q_stride [[buffer(15)]],
     const constant int &kv_block_stride [[buffer(16)]],
     const constant int &kv_head_stride [[buffer(17)]],
@@ -178,7 +179,6 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
   const int num_heads = tgpg.x;
   const int num_queries_per_kv = num_heads / num_kv_heads;
   const int kv_head_idx = head_idx / num_queries_per_kv;
-  const int kv_token_stride = num_kv_heads * kv_head_stride;
 
   // ─ Varlen: resolve sequence and Q-block position (binary search) ──────
   const int seq_idx =
@@ -343,15 +343,11 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
     // *VEC): consecutive lanes touch consecutive VEC-element runs -> reads
     // stay coalesced, and all 32 lanes stay active at 256/512.
     //
-    // Alignment (verified for HEAD_SIZE in {64,96,128,256,512}): device
-    // `off` is a multiple of HEAD_SIZE elems; smem stride LD=HEAD_SIZE+8;
-    // both make `&[t*LD + lane*VEC]` a multiple of VEC_BYTES.
+    // Cache base addresses and physical row strides must preserve
+    // VEC_BYTES alignment. LD controls the threadgroup copy.
     constexpr int VEC_BYTES = (HEAD_SIZE >= 256) ? 16 : 8;
     constexpr int VEC = VEC_BYTES / int(sizeof(T));
     using vecLoadT = typename LoadUnit<VEC_BYTES>::type;  // uint2 / uint4
-    // Guards the alignment claimed above: LD%VEC==0 keeps every
-    // &K_smem[t*LD + lane*VEC] a multiple of VEC_BYTES (device side is
-    // aligned via `off`, a multiple of HEAD_SIZE).
     static_assert(LD % VEC == 0, "smem row stride LD must be VEC-aligned");
     #pragma unroll
     for (int t_iter = 0; t_iter < TILE_KV / NUM_SG; t_iter++) {
@@ -675,6 +671,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
       device const uint32_t *block_tables [[buffer(11)]],                      \
       device const uint32_t *context_lens [[buffer(12)]],                      \
       const constant int &max_num_blocks_per_seq [[buffer(13)]],               \
+      const constant int64_t &kv_token_stride [[buffer(14)]],                  \
       const constant int &q_stride [[buffer(15)]],                             \
       const constant int &kv_block_stride [[buffer(16)]],                      \
       const constant int &kv_head_stride [[buffer(17)]],                       \

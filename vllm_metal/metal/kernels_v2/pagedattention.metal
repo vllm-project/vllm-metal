@@ -197,6 +197,7 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
     [[buffer(11)]], // [num_seqs, max_num_blocks_per_seq]
     device const uint32_t *context_lens [[buffer(12)]], // [num_seqs]
     const constant int &max_num_blocks_per_seq [[buffer(13)]],
+    const constant int64_t &kv_token_stride [[buffer(14)]],
     const constant int &q_stride [[buffer(15)]],
     const constant int &kv_block_stride [[buffer(16)]],
     const constant int &kv_head_stride [[buffer(17)]],
@@ -382,12 +383,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
         *reinterpret_cast<const device Q_vec *>(q_ptr + vec_idx * VEC_SIZE);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // Token stride within a block: num_kv_heads * (stride between adjacent KV heads).
-  // For non-TQ / 8-bit K, kv_head_stride == HEAD_SIZE.
-  // For sub-8-bit TQ K, kv_head_stride == k_packed_dim (head_size * k_bits / 8),
-  // so using kv_head_stride here keeps K pointer arithmetic correct in both cases.
-  const int kv_token_stride = num_kv_heads * kv_head_stride;
 
   // ========== Online softmax: per-warp state ==========
   // Each warp maintains its own running (m, l, O) across its KV blocks.
@@ -702,12 +697,6 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
   // Workspace for cross-warp reduction of online softmax state.
   // Layout: [NUM_WARPS] for m, [NUM_WARPS] for l, then HEAD_SIZE floats
   // for the tree reduction of O accumulators.
-
-  // Token stride within a block: num_kv_heads * (stride between adjacent KV heads).
-  // For non-TQ / 8-bit K, kv_head_stride == HEAD_SIZE.
-  // For sub-8-bit TQ K, kv_head_stride == k_packed_dim (head_size * k_bits / 8),
-  // so using kv_head_stride here keeps K pointer arithmetic correct in both cases.
-  const int kv_token_stride = num_kv_heads * kv_head_stride;
 
   // ========== Online softmax: per-warp, per-row state ==========
   // Each warp maintains its own running (m, l, O) across its KV blocks,
@@ -1340,6 +1329,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     device const uint32_t *block_tables [[buffer(11)]],
     device const uint32_t *context_lens [[buffer(12)]],
     const constant int &max_num_blocks_per_seq [[buffer(13)]],
+    const constant int64_t &kv_token_stride [[buffer(14)]],
     const constant int &q_stride [[buffer(15)]],
     const constant int &kv_block_stride [[buffer(16)]],
     const constant int &kv_head_stride [[buffer(17)]],
@@ -1393,8 +1383,6 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
   const int head_idx = kv_head_idx * group + static_cast<int>(sg);
   const int num_heads = num_kv_heads * group;
   const int max_num_partitions = tg_per_grid.x;
-  const int64_t kv_token_stride =
-      static_cast<int64_t>(num_kv_heads) * kv_head_stride;
 
   // Lane-strided query slice, loaded once.
   device const T *q_ptr =
@@ -1591,6 +1579,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
       device const uint32_t *block_tables [[buffer(11)]],                      \
       device const uint32_t *context_lens [[buffer(12)]],                      \
       const constant int &max_num_blocks_per_seq [[buffer(13)]],               \
+      const constant int64_t &kv_token_stride [[buffer(14)]],                  \
       const constant int &q_stride [[buffer(15)]],                             \
       const constant int &kv_block_stride [[buffer(16)]],                      \
       const constant int &kv_head_stride [[buffer(17)]],                       \
@@ -1727,6 +1716,7 @@ instantiate_paged_attention_v2(half, half, half, 32);
       device const uint32_t *block_tables [[buffer(11)]],                    \
       device const uint32_t *context_lens [[buffer(12)]],                    \
       const constant int &max_num_blocks_per_seq [[buffer(13)]],             \
+      const constant int64_t &kv_token_stride [[buffer(14)]],                \
       const constant int &q_stride [[buffer(15)]],                           \
       const constant int &kv_block_stride [[buffer(16)]],                    \
       const constant int &kv_head_stride [[buffer(17)]],                     \

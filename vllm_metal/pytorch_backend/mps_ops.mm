@@ -224,6 +224,7 @@ class PagedAttention {
         scalar<float>(enc, 10, softcap);
         buffer(enc, 11, blocks); buffer(enc, 12, lens);
         scalar<int>(enc, 13, blocks.size(1));
+        scalar<int64_t>(enc, 14, kc.stride(1));
         scalar<int>(enc, 15, heads * head_size);
         scalar<int>(enc, 16, kc.stride(0)); scalar<int>(enc, 17, kc.stride(2));
         buffer(enc, 19, cu); scalar<int>(enc, 20, seqs);

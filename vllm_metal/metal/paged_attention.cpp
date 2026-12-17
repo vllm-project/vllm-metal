@@ -296,12 +296,14 @@ std::string dtype_to_metal(Dtype dt) {
 static void bind_paged_attn_strides(
     metal::CommandEncoder& enc, const array& query,
     const array& key_cache, int block_size) {
+  int64_t kv_token_stride = key_cache.strides()[1];
   int32_t q_stride = static_cast<int32_t>(query.shape(1) * query.shape(2));
   int32_t kv_block_stride = static_cast<int32_t>(key_cache.strides()[0]);
   if (static_cast<int>(key_cache.shape(1)) > block_size) {
-    kv_block_stride = static_cast<int32_t>(block_size * key_cache.strides()[1]);
+    kv_block_stride = static_cast<int32_t>(block_size * kv_token_stride);
   }
   int32_t kv_head_stride = static_cast<int32_t>(key_cache.strides()[2]);
+  enc.set_bytes(kv_token_stride, 14);
   enc.set_bytes(q_stride, 15);
   enc.set_bytes(kv_block_stride, 16);
   enc.set_bytes(kv_head_stride, 17);
@@ -1477,6 +1479,21 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
     // inputs: [query, key_cache, value_cache, block_tables, seq_lens,
     //          cu_seqlens_q, optional sinks, optional mm_prefix_ranges,
     //          optional relative_bias]
+    // Lazy cache views acquire their physical strides during evaluation.
+    const auto& key_cache = inputs[1];
+    const auto& value_cache = inputs[2];
+    if (key_cache.ndim() != 4 || key_cache.shape() != value_cache.shape() ||
+        key_cache.strides()[3] != 1 || value_cache.strides()[3] != 1) {
+      throw std::invalid_argument(
+          "paged_attention_primitive requires matching 4D caches with unit last stride");
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+      if (key_cache.shape(axis) > 1 &&
+          key_cache.strides()[axis] != value_cache.strides()[axis]) {
+        throw std::invalid_argument(
+            "paged_attention_primitive requires matching K and V cache strides");
+      }
+    }
     out.set_data(allocator::malloc(out.nbytes()));
     size_t optional_idx = 6;
     const array* sk = use_sinks_ ? &inputs[optional_idx++] : nullptr;
@@ -1485,7 +1502,7 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
     encode_paged_attention(plan_paged_attention(
         out,
         inputs[0],               // query
-        inputs[1], inputs[2],    // key_cache, value_cache
+        key_cache, value_cache,
         num_kv_heads_, scale_, softcap_,
         inputs[3], inputs[4], inputs[5],  // block_tables, seq_lens, cu_seqlens_q
         block_size_, max_seq_len_, sliding_window_, window_seqlen_q_,
