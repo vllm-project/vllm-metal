@@ -64,7 +64,7 @@ struct GqaDecodeGeometry {
   int head_size;
   int block_size;
 };
-constexpr std::array<GqaDecodeGeometry, 11> kGqaDecodeGeometries = {{
+constexpr std::array<GqaDecodeGeometry, 12> kGqaDecodeGeometries = {{
     {32, 8, 128, 16},
     {24, 8, 128, 16},
     {24, 4, 256, 16},
@@ -74,6 +74,7 @@ constexpr std::array<GqaDecodeGeometry, 11> kGqaDecodeGeometries = {{
     {16, 2, 256, 32},
     {8, 4, 256, 16},
     {8, 2, 256, 16},
+    {8, 1, 256, 16},
     {16, 8, 256, 16},
     {32, 16, 128, 16},
 }};

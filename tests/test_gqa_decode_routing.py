@@ -651,6 +651,7 @@ def test_sliding_layer_takes_gqa_over_its_window() -> None:
 SLIDING_MODEL_GEOMETRIES = (
     (8, 4, 256, 16),
     (8, 2, 256, 16),
+    (8, 1, 256, 16),
     (16, 8, 256, 16),
     (32, 16, 128, 16),
 )
