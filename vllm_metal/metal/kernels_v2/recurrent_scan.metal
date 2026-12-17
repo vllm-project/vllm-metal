@@ -20,9 +20,10 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// The scan that GDN and Mamba-2 run over a packed step, for each request and
+// The scan that GDN, KDA and Mamba-2 run over a packed step, for each request and
 // value head:
 //   state *= g;  state += beta * (v - state . k) * k;  y = state . q
+// g is one decay per value head, or per key element in KDA (vector_gate).
 // Mamba-2 (k = B, q = C, v = x, beta = dt) leaves out the state . k term and
 // adds skip * v to y.
 
@@ -50,8 +51,8 @@ inline void scan_lane(
     const device G *g, const device G *beta,
     const device S *state_in, device S *state_out, device O *y,
     int seq_len, int lane_values, int key_stride, int value_stride,
-    int head_stride, bool load_state, bool writes_output, bool read_back,
-    bool has_skip, float skip)
+    int head_stride, bool vector_gate, bool load_state, bool writes_output,
+    bool read_back, bool has_skip, float skip)
 {
     constexpr int partials = Packed ? 8 : 1;
     const int width = lane_values / partials;
@@ -59,14 +60,15 @@ inline void scan_lane(
     for (int i = 0; i < lane_values; ++i)
         state[i] = load_state ? float(state_in[i]) : 0.0f;
 
+    const int gate_stride = vector_gate ? key_stride : head_stride;
     for (int t = 0; t < seq_len; ++t) {
-        const float decay = float(*g);
+        const float decay = vector_gate ? 0.0f : float(*g);
         const float value = float(*v);
         float part[partials];
         for (int p = 0; p < partials; ++p) {
             float acc = 0.0f;
             for (int i = p * width; i < (p + 1) * width; ++i) {
-                state[i] = state[i] * decay;
+                state[i] = state[i] * (vector_gate ? float(g[i]) : decay);
                 acc += state[i] * float(k[i]);
             }
             part[p] = acc;
@@ -90,7 +92,7 @@ inline void scan_lane(
         k += key_stride;
         v += value_stride;
         y += value_stride;
-        g += head_stride;
+        g += gate_stride;
         beta += head_stride;
     }
 
@@ -105,6 +107,7 @@ constant bool scan_read_back [[function_constant(24)]];
 constant bool scan_in_place [[function_constant(25)]];
 constant bool scan_one_token [[function_constant(26)]];
 constant bool scan_has_skip [[function_constant(27)]];
+constant bool scan_vector_gate [[function_constant(28)]];
 
 #define RECURRENT_SCAN_ARGS(T, S) \
     const device T *q [[buffer(0)]], \
@@ -156,11 +159,12 @@ template <typename T, typename S, bool Packed>
     const int head_start = seq_start * Hv + hv_idx;
     const int value_start = head_start * Dv + dv_idx;
     scan_lane<Packed>(
-        q + key_start, k + key_start, v + value_start, g + head_start,
+        q + key_start, k + key_start, v + value_start,
+        g + (scan_vector_gate ? key_start : head_start),
         beta + head_start, state + slot_row, state_out + out_row,
         y + value_start, seq_len, lane_values, Hk * Dk, Hv * Dv, Hv,
-        /*load_state=*/true, /*writes_output=*/lane == 0, scan_read_back,
-        scan_has_skip, scan_has_skip ? float(skip[hv_idx]) : 0.0f);
+        scan_vector_gate, /*load_state=*/true, /*writes_output=*/lane == 0,
+        scan_read_back, scan_has_skip, scan_has_skip ? float(skip[hv_idx]) : 0.0f);
 }
 
 #define RECURRENT_SCAN_INSTANCE(name, T, S) \

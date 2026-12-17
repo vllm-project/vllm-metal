@@ -462,7 +462,7 @@ class TestHybridPatchModel:
             num_hidden_layers=2,
             layer_group_size=2,
             num_attention_heads=2,
-            head_dim=4,
+            head_dim=32,
             q_lora_rank=8,
             kv_lora_rank=8,
             qk_nope_head_dim=4,
@@ -473,7 +473,7 @@ class TestHybridPatchModel:
         )
         runtime = HybridPagedAttentionRuntime(
             hybrid_plan=make_bailing_hybrid_plan(
-                2, state_dtypes=(torch.float32, torch.float32)
+                2, head_dim=32, state_dtypes=(torch.float32, torch.float32)
             ),
             dtype=mx.float32,
         )

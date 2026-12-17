@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Scan of recurrent pool state over a packed step, for GDN and Mamba-2."""
+"""Scan of recurrent pool state over a packed step, for GDN, KDA and Mamba-2."""
 
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ def recurrent_scan(
     """Advance each request's state over its tokens and return the outputs.
 
     ``q``, ``k`` and ``v`` share a dtype, ``g`` and ``beta`` are fp32.
+    ``g`` has one decay per value head, or one per key element as in KDA.
     ``read_back`` subtracts what the state holds for the key before each update,
     as GDN does. ``skip`` adds ``skip * v`` to the output, as Mamba-2 does. The
     state is updated in its pool slot. With ``in_place=False`` the pool keeps the
