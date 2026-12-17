@@ -192,6 +192,30 @@ def test_scatter_rows_writes_into_requested_block_slots():
         assert not page[[0, 2]].any().item()
 
 
+def test_gdn_state_scatter_skips_negative_slot_ids():
+    # The two sibling slot-id kernels guard `slot < 0`; the scatter built its
+    # address from a negative id with no bound and wrote 8 elements before the
+    # pool slab, inside the surrounding buffer.
+    ops = get_ops()
+    guard = 16
+    rows, width = 4, 8
+    backing = mx.full((guard + rows * width + guard,), 99, dtype=mx.float32)
+    mx.eval(backing)
+    pool = ops.as_strided(backing, (rows, width), (width, 1), guard)
+    row = mx.arange(width, dtype=mx.float32).reshape(1, width)
+    pool = ops.gdn_state_scatter(pool, row, mx.array([-1], mx.int32))
+    mx.eval(pool)
+    np.testing.assert_array_equal(np.array(backing), 99)
+
+    # Positive control: a valid id must still land inside the pool slab.
+    pool = ops.gdn_state_scatter(pool, row, mx.array([2], mx.int32))
+    mx.eval(pool)
+    observed = np.array(backing)
+    assert np.array_equal(pool, [[99] * width] * 2 + [list(range(width)), [99] * width])
+    changed = np.flatnonzero(observed != 99).tolist()
+    assert changed == list(range(guard + 2 * width, guard + 3 * width))
+
+
 def test_scatter_rows_rejects_row_count_mismatch():
     storage = make_storage(num_blocks=4)
     rows = [mx.zeros((1, 1), dtype=mx.uint8)]

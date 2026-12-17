@@ -34,6 +34,9 @@ template <typename T>
   const int i = int(gid.x);
   const int64_t row = int64_t(gid.y);
   const int64_t slot = int64_t(dst_ids[gid.y]);
+  // Mirror gdn_conv1d_update and gdn_linear_attention: a negative id owns no
+  // slot, and forming an address from it writes before the pool slab.
+  if (slot < 0) return;
   const int64_t dst = (slot / tokens_per_page) * row_stride +
       (slot % tokens_per_page) * token_stride;
   int64_t offset = i;
@@ -64,6 +67,7 @@ template <typename T>
   const int i = int(gid.x);
   const int64_t row = int64_t(gid.y);
   const int64_t slot = int64_t(dst_ids[gid.y]);
+  if (slot < 0) return;
   const int64_t dst = (slot / tokens_per_page) * row_stride +
       (slot % tokens_per_page) * token_stride;
   reinterpret_cast<device vec<T, 4> *>(pool)[dst + i] =
