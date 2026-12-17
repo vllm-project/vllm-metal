@@ -189,6 +189,44 @@ def test_fwht_roundtrips_exactly_with_current_signs(head_size: int) -> None:
     )
 
 
+def test_value_rms_survives_large_fwht_peaks() -> None:
+    """Sign-aligned values rotate to one peak whose square or value overflows FP16."""
+    amplitudes = mx.array([40, 8192])
+    v = (amplitudes[:, None, None] * get_fwht_signs(64)).astype(mx.float16)
+    k = mx.ones_like(v)
+    _, (packed, scales) = turbo_quant_encode(k, v)
+    cache = make_kv_cache(
+        num_layers=1,
+        num_kv_heads=k.shape[1],
+        head_dim=k.shape[-1],
+        num_blocks=1,
+        block_size=16,
+        turboquant=True,
+        k_quant="q8_0",
+        v_quant="q3_0",
+    )
+    _, values, _, cached_scales, _ = get_ops().tq_encode(
+        k,
+        v,
+        cache.key_caches[0],
+        cache.value_caches[0],
+        cache.key_scale_caches[0],
+        cache.value_scale_caches[0],
+        cache.key_zero_caches[0],
+        mx.arange(k.shape[0], dtype=mx.int64),
+        get_v_centroids(3),
+        3,
+        QUANT_PARAMS["q8_0"]["bits"],
+        QUANT_PARAMS["q8_0"]["signed"],
+    )
+
+    expected = np.zeros((2, 1, 2), dtype=np.float16)
+    expected[:, 0, 0] = np.asarray(amplitudes) * math.sqrt(64 / BLOCK_SIZE)
+    np.testing.assert_array_equal(np.asarray(scales), expected)
+    np.testing.assert_array_equal(np.asarray(cached_scales[0, :2]), expected)
+    np.testing.assert_array_equal(np.asarray(values[0, :2]), np.asarray(packed))
+
+
 def test_turboquant_cache_accepts_head_dim_512() -> None:
     """Regression: TurboQuant cache allocation should accept 512-dim heads."""
     num_layers = 1

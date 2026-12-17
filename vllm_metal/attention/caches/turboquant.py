@@ -534,7 +534,8 @@ def turbo_quant_encode_value(x: mx.array, bits: int = 3) -> tuple[mx.array, mx.a
         (indices, scale). ``indices`` are uint8 values in [0, 2^bits - 1]
         (not yet bit-packed).
     """
-    x = fwht(x, True)
+    # FWHT peaks and their squares can exceed FP16 even when the block RMS fits.
+    x = fwht(x.astype(mx.float32), True)
     return lm_quant(x, bits)
 
 

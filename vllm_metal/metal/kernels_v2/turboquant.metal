@@ -412,11 +412,11 @@ template <typename T, int HEAD_SIZE>
         }
     }
 
-    const float v_rot_f   = tg_forward_fwht_scalar<HEAD_SIZE>(v_val, fwht_buf, t);
-    const half  v_rot_h   = half(v_rot_f);
-    const float v_sqsum   = simd_sum(float(v_rot_h) * float(v_rot_h));
-    const half  v_scale_h = half(sqrt(v_sqsum * (1.0f / float(SG_SIZE))));
-    const float v_norm    = float(v_rot_h / v_scale_h);
+    // A rotated peak can exceed FP16 even when its group RMS fits.
+    const float v_rot   = tg_forward_fwht_scalar<HEAD_SIZE>(v_val, fwht_buf, t);
+    const float v_sqsum = simd_sum(v_rot * v_rot);
+    const float v_scale = sqrt(v_sqsum * (1.0f / float(SG_SIZE)));
+    const float v_norm  = v_rot / (v_scale + 1e-8f);
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     int v_idx = 0;
@@ -426,7 +426,7 @@ template <typename T, int HEAD_SIZE>
     v_idx_buf[t] = uchar(v_idx & ((1 << tq_enc_v_bits) - 1));
 
     if (lane == 0) {
-        value_scale_cache[scale_base + int(sid)] = v_scale_h;
+        value_scale_cache[scale_base + int(sid)] = half(v_scale);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
