@@ -247,7 +247,8 @@ def test_turboquant_cache_accepts_head_dim_512() -> None:
     )
 
 
-def test_turboquant_512_head_dim_matches_python_reference() -> None:
+@pytest.mark.parametrize("padded_heads", [False, True])
+def test_turboquant_512_head_dim_matches_python_reference(padded_heads: bool) -> None:
     """The 512-dim TurboQuant kernel path should match Python dequant attention."""
     num_blocks = 4
     block_size = 16
@@ -265,6 +266,8 @@ def test_turboquant_512_head_dim_matches_python_reference() -> None:
     q = mx.random.normal(
         shape=(1, num_query_heads, head_dim), key=mx.random.key(13)
     ).astype(mx.float16)
+    if padded_heads:
+        q = mx.concatenate([q, mx.zeros_like(q)], axis=-1)[..., :head_dim]
     mx.eval(k, v, q)
 
     (k_packed, k_scale, k_zero), (v_packed, v_scale) = turbo_quant_encode(k, v, "q8_0")
@@ -326,7 +329,8 @@ def test_turboquant_512_head_dim_matches_python_reference() -> None:
     assert relative_error_percent < 5.0
 
 
-def test_tq_encode_kernel_supports_head_dim_512() -> None:
+@pytest.mark.parametrize("split_kv", [False, True])
+def test_tq_encode_kernel_supports_head_dim_512(split_kv: bool) -> None:
     """The fused ``ops.tq_encode`` Metal kernel must accept head_dim=512.
 
     Regression for the kernel-side 512 gap: ``MetalPagedKVCache`` and the
@@ -368,6 +372,8 @@ def test_tq_encode_kernel_supports_head_dim_512() -> None:
     v = mx.array(
         rng.standard_normal((num_tokens, num_kv_heads, head_dim)).astype(np.float16)
     )
+    if split_kv:
+        k, v = mx.split(mx.concatenate([k, v], axis=1), 2, axis=1)
     slot_mapping = mx.arange(num_tokens, dtype=mx.int64)
     mx.eval(k, v, slot_mapping)
 

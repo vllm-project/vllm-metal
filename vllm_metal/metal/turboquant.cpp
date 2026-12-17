@@ -573,7 +573,7 @@ std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
        key_scale_cache.dtype(), value_scale_cache.dtype(),
        key_zero_cache.dtype()},
       prim,
-      {key, value,
+      {contiguous(key), contiguous(value),
        key_cache, value_cache,
        key_scale_cache, value_scale_cache, key_zero_cache,
        slot_mapping, v_centroids});
@@ -661,7 +661,7 @@ array turboquant_paged_attention_primitive_fn(
       block_size, max_seq_len, sliding_window, k_bits, v_bits,
       lengths, forced_partition_size);
   std::vector<array> inputs = {
-      query, key_cache, value_cache, block_tables, seq_lens, cu_seqlens_q,
+      contiguous(query), key_cache, value_cache, block_tables, seq_lens, cu_seqlens_q,
       key_scale_cache, value_scale_cache, key_zero_cache, v_centroids};
   return array(query.shape(), query.dtype(), std::move(prim), std::move(inputs));
 }

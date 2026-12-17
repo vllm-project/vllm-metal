@@ -119,6 +119,16 @@ def _run_attention(
 # ── 1. Primitive correctness tests ──────────────────────────────────────────
 
 
+def test_paged_attention_accepts_strided_queries() -> None:
+    mx.random.seed(0)
+    d = _make_cache_and_inputs(1, 2, 4, [(2, 8)])
+    d["query"] = d["query"][:, :2]
+    actual, _ = _run_attention(d)
+    d["query"] = mx.contiguous(d["query"])
+    expected, _ = _run_attention(d)
+    np.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.parametrize(
     "seq_lens",
     [

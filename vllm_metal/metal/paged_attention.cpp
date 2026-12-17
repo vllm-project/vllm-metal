@@ -1801,7 +1801,7 @@ array paged_attention_primitive_fn(
       max_decode_context_len, gqa_disabled, force_gqa, lengths,
       nax_split_hint, nax_prefill_split_hint, forced_gqa_partition_size,
       relative_bias != nullptr, block_anchored_window);
-  std::vector<array> inputs = {query, key_cache, value_cache,
+  std::vector<array> inputs = {contiguous(query), key_cache, value_cache,
                                block_tables, seq_lens, cu_seqlens_q};
   if (sinks != nullptr) inputs.push_back(contiguous(*sinks));
   if (mm_prefix_ranges != nullptr) inputs.push_back(*mm_prefix_ranges);
@@ -1918,6 +1918,6 @@ std::tuple<array, array> reshape_and_cache_primitive_fn(
       {key_cache.shape(), value_cache.shape()},
       {key_cache.dtype(), value_cache.dtype()},
       prim,
-      {key, value, key_cache, value_cache, slot_mapping});
+      {contiguous(key), contiguous(value), key_cache, value_cache, slot_mapping});
   return std::make_tuple(std::move(outputs[0]), std::move(outputs[1]));
 }

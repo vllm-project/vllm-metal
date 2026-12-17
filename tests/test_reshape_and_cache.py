@@ -27,13 +27,16 @@ def _reference_scatter(key, value, num_blocks, block_size, slot_mapping):
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
 @pytest.mark.parametrize("num_kv_heads,head_dim", [(2, 64), (4, 128)])
-def test_reshape_and_cache_matches_scatter(dtype, num_kv_heads, head_dim):
+@pytest.mark.parametrize("split_kv", [False, True])
+def test_reshape_and_cache_matches_scatter(dtype, num_kv_heads, head_dim, split_kv):
     if not mx.metal.is_available():
         pytest.skip("Metal is not available")
     num_blocks, block_size, num_tokens = 4, 16, 5
     mx.random.seed(0)
     key = mx.random.normal((num_tokens, num_kv_heads, head_dim)).astype(dtype)
     value = mx.random.normal((num_tokens, num_kv_heads, head_dim)).astype(dtype)
+    if split_kv:
+        key, value = mx.split(mx.concatenate([key, value], axis=1), 2, axis=1)
     slot = mx.array([3, 20, 7, 40, 1], dtype=mx.int64)  # all < num_blocks*block_size
 
     kc = mx.zeros((num_blocks, block_size, num_kv_heads, head_dim), dtype=dtype)
