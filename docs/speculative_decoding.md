@@ -29,6 +29,7 @@ These methods currently have these Metal-specific constraints:
 - Scheduling must be synchronous. The Metal platform disables async scheduling
   when speculative decoding is configured.
 - Pipeline parallelism is not supported with speculative decoding.
+- LoRA is not supported with speculative decoding.
 - Multi-token verification is not supported on the multimodal paged path,
   including text speculative decode sharing a batch with multimodal prefill.
 - Heterogeneous draft vocabularies are not supported.

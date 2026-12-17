@@ -1288,6 +1288,24 @@ class TestMetalPlatform:
                 self._dp_vllm_config(lora_config=SimpleNamespace(max_loras=1))
             )
 
+    def test_check_and_update_config_rejects_lora_with_speculative_decoding(
+        self,
+    ) -> None:
+        """The LoRA runtime refuses this pair only after loading the weights."""
+        vllm_config = self._dp_vllm_config(
+            parallel={"data_parallel_size": 1},
+            lora_config=SimpleNamespace(max_loras=1),
+            speculative_config=SimpleNamespace(
+                method="ngram", custom_method=None, num_speculative_tokens=3
+            ),
+        )
+
+        with pytest.raises(
+            NotImplementedError,
+            match=re.escape("Metal does not support LoRA with speculative decoding."),
+        ):
+            MetalPlatform.check_and_update_config(vllm_config)
+
     def test_check_and_update_config_rejects_heterogeneous_kv_cache_dtypes(
         self,
     ) -> None:

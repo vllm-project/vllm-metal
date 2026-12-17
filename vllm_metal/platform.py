@@ -678,6 +678,11 @@ class MetalPlatform(Platform):
             serves_diffusion=serves_diffusion,
         )
         refuse_unserved(modes)
+        # The LoRA runtime refuses this pair too, but only after loading weights.
+        if Mode.LORA in modes and Mode.SPEC_DECODE in modes:
+            raise NotImplementedError(
+                "Metal does not support LoRA with speculative decoding."
+            )
         if Mode.SLEEP in modes:
             cls._check_sleep_mode_config(vllm_config)
         if Mode.MOE_OFFLOAD in modes:
