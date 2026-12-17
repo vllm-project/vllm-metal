@@ -38,6 +38,7 @@ from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec, QSAIndexerCa
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
 from vllm_metal.attention.impls.qsa import (
+    QSA_KERNEL_HEAD_SIZES,
     QSAPagedAttentionWrapper,
     paged_qsa_attention,
 )
@@ -181,7 +182,7 @@ class TestQSAPages:
                 {"head_dim": 80},
                 2051,
                 "Qwen4 sparse attention does not support head_dim=80; supported "
-                "head_dim values: 64, 96, 128, 192, 256, 512. Pass --max-model-len "
+                "head_dim values: 64, 96, 128, 192, 256. Pass --max-model-len "
                 "2051 or less.",
             ),
             (
@@ -213,6 +214,43 @@ class TestQSAPages:
 
         assert not isinstance(dense_specs["layers.3.self_attn"].spec, QSAAttentionSpec)
         assert str(excinfo.value) == expected
+
+    def test_head_dim_512_is_rejected_because_its_threadgroup_cannot_launch(
+        self, turboquant
+    ) -> None:
+        # The sparse kernel always launches a 1024-thread threadgroup, which
+        # the M2 caps at 832 threads at head_dim=512; admitting 512 lets
+        # startup pass and kills the first sparse dispatch with a raw Metal
+        # error, so the gate must reject it up front.
+        turboquant(False)
+        with pytest.raises(NotImplementedError, match="head_dim=512"):
+            _qwen4_runner(2052, head_dim=512).get_kv_cache_layer_configs()
+
+    def test_every_admitted_head_dim_launches_on_this_gpu(self) -> None:
+        rng = np.random.default_rng(5)
+        for head_dim in dict.fromkeys((256, *QSA_KERNEL_HEAD_SIZES)):
+            keys = mx.array(rng.standard_normal((6, 16, 2, head_dim)).astype(np.float16))
+            values = mx.array(
+                rng.standard_normal((6, 16, 2, head_dim)).astype(np.float16)
+            )
+            queries = mx.array(
+                rng.standard_normal((2, 8, head_dim)).astype(np.float16)
+            )
+            selected = mx.array([[1, 2, -1, -1], [1, 2, -1, -1]], dtype=mx.int32)
+            out = paged_qsa_attention(
+                queries,
+                keys,
+                values,
+                mx.array([[0, 1, 2], [3, 4, 5]], dtype=mx.int32),
+                mx.arange(2, dtype=mx.int32),
+                selected,
+                mx.array([33, 20], dtype=mx.int32),
+                scale=head_dim**-0.5,
+                group_size=4,
+            )
+            mx.eval(out)
+            assert out.shape == queries.shape
+            assert bool(mx.all(mx.isfinite(out)))
 
     def test_index_rows_round_trip_beside_kv_rows(self) -> None:
         spec = QSAAttentionSpec(

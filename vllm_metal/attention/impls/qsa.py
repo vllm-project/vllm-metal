@@ -30,7 +30,12 @@ _SPARSE_ATTENTION_SOURCE = _read_v2_metal_source("qsa_sparse_attention.metal")
 # One threadgroup per (row, query head): SIMD_SIZE SIMD groups of SIMD_SIZE
 # lanes, each lane holding head_dim / SIMD_SIZE values.
 _SIMD_SIZE = 32
-QSA_KERNEL_HEAD_SIZES = (64, 96, 128, 192, 256, 512)
+# The host launches a fixed _SIMD_SIZE * _SIMD_SIZE = 1024-thread threadgroup
+# for every head_dim. Measured on an M2: head_dim=256 launches, while
+# head_dim=512 fails pipeline creation with "Thread group size (1024) is greater
+# than the maximum allowed threads per threadgroup (832)". 512 stays out of the
+# admitted set until the shader gets a launch that fits.
+QSA_KERNEL_HEAD_SIZES = (64, 96, 128, 192, 256)
 
 
 @cache
