@@ -318,12 +318,9 @@ template <typename T, int HEAD_SIZE>
     const device float*   __restrict__ v_centroids        [[buffer(8)]],
     const constant int&   num_kv_heads                    [[buffer(9)]],
     const constant int&   block_size                      [[buffer(10)]],
-    constant int64_t& k_block_stride [[buffer(11)]],
-    constant int64_t& v_block_stride [[buffer(12)]],
-    constant int64_t& scale_block_stride [[buffer(13)]],
-    constant int64_t& k_head_stride [[buffer(14)]],
-    constant int64_t& v_head_stride [[buffer(15)]],
-    constant int64_t& scale_head_stride [[buffer(16)]],
+    // per-cache strides: [block, head, token] for K, V, then the same
+    // triple for key_scale, value_scale and key_zero
+    const device int64_t* cache_strides [[buffer(11)]],
     uint3 tgid  [[threadgroup_position_in_grid]],
     uint3 tid3  [[thread_position_in_threadgroup]],
     uint  sid   [[simdgroup_index_in_threadgroup]],
@@ -362,10 +359,16 @@ template <typename T, int HEAD_SIZE>
         v_boundaries[i] = 0.5f * (v_centroids[i] + v_centroids[i + 1]);
     }
 
-    const int64_t token_base = int64_t(block_off) * num_kv_heads;
-    const int64_t kc_base    = int64_t(block_idx) * k_block_stride + (token_base + kvh) * k_head_stride;
-    const int64_t vc_base    = int64_t(block_idx) * v_block_stride + (token_base + kvh) * v_head_stride;
-    const int64_t scale_base = int64_t(block_idx) * scale_block_stride + (token_base + kvh) * scale_head_stride;
+    const int64_t kc_base    = int64_t(block_idx) * cache_strides[0] +
+        int64_t(block_off) * cache_strides[2] + int64_t(kvh) * cache_strides[1];
+    const int64_t vc_base    = int64_t(block_idx) * cache_strides[3] +
+        int64_t(block_off) * cache_strides[5] + int64_t(kvh) * cache_strides[4];
+    const int64_t ks_base    = int64_t(block_idx) * cache_strides[6] +
+        int64_t(block_off) * cache_strides[8] + int64_t(kvh) * cache_strides[7];
+    const int64_t vs_base    = int64_t(block_idx) * cache_strides[9] +
+        int64_t(block_off) * cache_strides[11] + int64_t(kvh) * cache_strides[10];
+    const int64_t kz_base    = int64_t(block_idx) * cache_strides[12] +
+        int64_t(block_off) * cache_strides[14] + int64_t(kvh) * cache_strides[13];
 
     const float k_min_f = simd_min(k_val);
     const float k_max_f = simd_max(k_val);
@@ -397,8 +400,8 @@ template <typename T, int HEAD_SIZE>
     }
 
     if (lane == 0) {
-        key_scale_cache[scale_base + int(sid)] = k_scale_h;
-        key_zero_cache [scale_base + int(sid)] = half(k_zp_f);
+        key_scale_cache[ks_base + int(sid)] = k_scale_h;
+        key_zero_cache [kz_base + int(sid)] = half(k_zp_f);
     }
 
     if (tq_enc_k_bits == 8) {
@@ -426,7 +429,7 @@ template <typename T, int HEAD_SIZE>
     v_idx_buf[t] = uchar(v_idx & ((1 << tq_enc_v_bits) - 1));
 
     if (lane == 0) {
-        value_scale_cache[scale_base + int(sid)] = v_scale_h;
+        value_scale_cache[vs_base + int(sid)] = v_scale_h;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -450,12 +453,7 @@ template <typename T, int HEAD_SIZE>
       const device float*   __restrict__ v_centroids        [[buffer(8)]],     \
       const constant int&   num_kv_heads                    [[buffer(9)]],     \
       const constant int&   block_size                      [[buffer(10)]],    \
-      constant int64_t& k_block_stride [[buffer(11)]],                         \
-      constant int64_t& v_block_stride [[buffer(12)]],                         \
-      constant int64_t& scale_block_stride [[buffer(13)]],                     \
-      constant int64_t& k_head_stride [[buffer(14)]],                          \
-      constant int64_t& v_head_stride [[buffer(15)]],                          \
-      constant int64_t& scale_head_stride [[buffer(16)]],                      \
+      const device int64_t* cache_strides [[buffer(11)]],                      \
       uint3 tgid  [[threadgroup_position_in_grid]],                            \
       uint3 tid3  [[thread_position_in_threadgroup]],                          \
       uint  sid   [[simdgroup_index_in_threadgroup]],                          \
@@ -604,8 +602,6 @@ void turboquant_paged_attention(
     device const uint32_t *context_lens [[buffer(12)]],
     const constant int &max_num_blocks_per_seq [[buffer(13)]],
     const constant int &q_stride [[buffer(15)]],
-    const constant int &kv_block_stride [[buffer(16)]],
-    const constant int &kv_head_stride [[buffer(17)]],
     const device int64_t *partition_offsets
     [[buffer(18), function_constant(tq_use_compact_scratch)]],
     device const int32_t *cu_seqlens_q [[buffer(19)]],
@@ -613,12 +609,11 @@ void turboquant_paged_attention(
     const constant int &sliding_window [[buffer(21)]],
     const device half *key_scale_cache [[buffer(22)]],
     const device half *value_scale_cache [[buffer(23)]],
-    const constant int &v_block_stride [[buffer(24)]],
-    const constant int &v_head_stride [[buffer(25)]],
     const device half *key_zero_cache [[buffer(26)]],
     const device float *v_centroids [[buffer(27)]],
-    constant int64_t &scale_block_stride [[buffer(28)]],
-    constant int64_t &scale_head_stride [[buffer(29)]],
+    // 0..30 are all bound, so the block/head strides and the five per-cache
+    // token strides travel in one device array instead of new buffer slots.
+    const device int64_t *cache_strides [[buffer(24)]],
     const constant int &partition_size
     [[buffer(30), function_constant(tq_use_partitioning)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
@@ -677,11 +672,24 @@ void turboquant_paged_attention(
     const int t_end =
         tq_use_partitioning ? min(t0 + partition_size, context_len) : context_len;
 
-    const int64_t k_token_stride =
-        static_cast<int64_t>(num_kv_heads) * kv_head_stride;
-    const int64_t v_token_stride =
-        static_cast<int64_t>(num_kv_heads) * v_head_stride;
-    const int64_t s_token_stride = num_kv_heads * scale_head_stride;
+    // cache_strides layout: per-cache [block, head] pairs for K, V and the
+    // scale cache group, then the per-cache token strides
+    // [key, value, key_scale, value_scale, key_zero].
+    const int64_t kv_block_stride_l = cache_strides[0];
+    const int64_t kv_head_stride_l = cache_strides[1];
+    const int64_t v_block_stride_l = cache_strides[2];
+    const int64_t v_head_stride_l = cache_strides[3];
+    const int64_t ks_block_stride = cache_strides[4];
+    const int64_t ks_head_stride = cache_strides[5];
+    const int64_t vs_block_stride = cache_strides[6];
+    const int64_t vs_head_stride = cache_strides[7];
+    const int64_t kz_block_stride = cache_strides[8];
+    const int64_t kz_head_stride = cache_strides[9];
+    const int64_t k_token_stride = cache_strides[10];
+    const int64_t v_token_stride = cache_strides[11];
+    const int64_t ks_token_stride = cache_strides[12];
+    const int64_t vs_token_stride = cache_strides[13];
+    const int64_t kz_token_stride = cache_strides[14];
     const int d0 = static_cast<int>(lane) * SLICE;
     const int scale_group = d0 / SCALE_GROUP_SIZE;
 
@@ -716,12 +724,18 @@ void turboquant_paged_attention(
         }
         const int tok0 = page * BLOCK_SIZE;
         const int tok1 = min(tok0 + BLOCK_SIZE, t_end);
-        device const K_CACHE_T *k_page =
-            k_cache + cur_page * kv_block_stride + kv_head_idx * kv_head_stride;
-        device const uchar *v_page =
-            v_cache + cur_page * v_block_stride + kv_head_idx * v_head_stride;
-        const int64_t s_page =
-            cur_page * scale_block_stride + kv_head_idx * scale_head_stride +
+        device const K_CACHE_T *k_page = k_cache +
+            cur_page * kv_block_stride_l + kv_head_idx * kv_head_stride_l;
+        device const uchar *v_page = v_cache +
+            cur_page * v_block_stride_l + kv_head_idx * v_head_stride_l;
+        const int64_t ks_page_base =
+            cur_page * ks_block_stride + kv_head_idx * ks_head_stride +
+            scale_group;
+        const int64_t vs_page_base =
+            cur_page * vs_block_stride + kv_head_idx * vs_head_stride +
+            scale_group;
+        const int64_t kz_page_base =
+            cur_page * kz_block_stride + kv_head_idx * kz_head_stride +
             scale_group;
         int t = max(tok0, t0);
         for (; t + 4 <= tok1; t += 4) {
@@ -730,11 +744,11 @@ void turboquant_paged_attention(
             #pragma unroll
             for (int j = 0; j < 4; j++) {
                 const int off = t + j - tok0;
-                const int64_t s_idx = s_page + off * s_token_stride;
                 float kv[SLICE];
                 gqa_tq_load_k<T, K_CACHE_T, SLICE>(
                     kv, k_page + off * k_token_stride, d0,
-                    key_scale_cache[s_idx], key_zero_cache[s_idx]);
+                    key_scale_cache[ks_page_base + off * ks_token_stride],
+                    key_zero_cache[kz_page_base + off * kz_token_stride]);
                 float dot = 0.f;
                 #pragma unroll
                 for (int i = 0; i < SLICE; i++) {
@@ -743,7 +757,8 @@ void turboquant_paged_attention(
                 sc[j] = dot;
                 gqa_tq_load_v<SLICE>(
                     vv[j], v_page + off * v_token_stride, d0,
-                    value_scale_cache[s_idx], v_centroids);
+                    value_scale_cache[vs_page_base + off * vs_token_stride],
+                    v_centroids);
             }
             #pragma unroll
             for (int j = 0; j < 4; j++) {
@@ -768,11 +783,11 @@ void turboquant_paged_attention(
         }
         for (; t < tok1; t++) {
             const int off = t - tok0;
-            const int64_t s_idx = s_page + off * s_token_stride;
             float kv[SLICE];
             gqa_tq_load_k<T, K_CACHE_T, SLICE>(
                 kv, k_page + off * k_token_stride, d0,
-                key_scale_cache[s_idx], key_zero_cache[s_idx]);
+                key_scale_cache[ks_page_base + off * ks_token_stride],
+                key_zero_cache[kz_page_base + off * kz_token_stride]);
             float dot = 0.f;
             #pragma unroll
             for (int i = 0; i < SLICE; i++) {
@@ -787,7 +802,8 @@ void turboquant_paged_attention(
             float vv[SLICE];
             gqa_tq_load_v<SLICE>(
                 vv, v_page + off * v_token_stride, d0,
-                value_scale_cache[s_idx], v_centroids);
+                value_scale_cache[vs_page_base + off * vs_token_stride],
+                v_centroids);
             #pragma unroll
             for (int i = 0; i < SLICE; i++) {
                 acc[i] = acc[i] * alpha + p * vv[i];
@@ -1023,8 +1039,6 @@ template <typename T, int HEAD_SIZE>
       device const uint32_t *context_lens [[buffer(12)]],                      \
       const constant int &max_num_blocks_per_seq [[buffer(13)]],               \
       const constant int &q_stride [[buffer(15)]],                             \
-      const constant int &kv_block_stride [[buffer(16)]],                      \
-      const constant int &kv_head_stride [[buffer(17)]],                       \
       const device int64_t *partition_offsets                                  \
       [[buffer(18), function_constant(tq_use_compact_scratch)]],               \
       device const int32_t *cu_seqlens_q [[buffer(19)]],                       \
@@ -1032,12 +1046,9 @@ template <typename T, int HEAD_SIZE>
       const constant int &sliding_window [[buffer(21)]],                       \
       const device half *key_scale_cache [[buffer(22)]],                       \
       const device half *value_scale_cache [[buffer(23)]],                     \
-      const constant int &v_block_stride [[buffer(24)]],                       \
-      const constant int &v_head_stride [[buffer(25)]],                        \
       const device half *key_zero_cache [[buffer(26)]],                        \
       const device float *v_centroids [[buffer(27)]],                          \
-      constant int64_t &scale_block_stride [[buffer(28)]],                     \
-      constant int64_t &scale_head_stride [[buffer(29)]],                      \
+      const device int64_t *cache_strides [[buffer(24)]],                      \
       const constant int &partition_size                                       \
       [[buffer(30), function_constant(tq_use_partitioning)]],                  \
       uint3 tg_pos [[threadgroup_position_in_grid]],                           \

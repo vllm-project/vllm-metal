@@ -3,6 +3,7 @@
 #include "ops_internal.h"
 
 #include <algorithm>
+#include <cstring>
 #include <unordered_map>
 
 namespace {
@@ -158,18 +159,28 @@ class TQEncodePrimitive : public Primitive {
     enc.set_input_array(v_centroids,  8);
     enc.set_bytes(num_kv_heads_i,     9);
     enc.set_bytes(block_size_i,       10);
-    int64_t k_block_stride = inputs[2].strides()[0];
-    int64_t v_block_stride = inputs[3].strides()[0];
-    int64_t scale_block_stride = inputs[4].strides()[0];
-    enc.set_bytes(k_block_stride,     11);
-    enc.set_bytes(v_block_stride,     12);
-    enc.set_bytes(scale_block_stride, 13);
-    int64_t k_head_stride = inputs[2].strides()[2];
-    int64_t v_head_stride = inputs[3].strides()[2];
-    int64_t scale_head_stride = inputs[4].strides()[2];
-    enc.set_bytes(k_head_stride,      14);
-    enc.set_bytes(v_head_stride,      15);
-    enc.set_bytes(scale_head_stride,  16);
+    // Each cache view carries its own block/head/token strides; the old
+    // token_stride == num_kv_heads * head_stride derivation in the kernel
+    // misplaces rows whenever a token row is padded, and the three
+    // auxiliary caches need their own strides too (the production layout
+    // interleaves all five within one token row).  One device array:
+    // per-cache [block, head, token] for K, V, key_scale, value_scale,
+    // key_zero.  add_temporary is required: keeping the array as a primitive
+    // member let the encode writes land on the wrong blocks under MLX's lazy
+    // ordering (test_tq_lane_benchmark caught it).
+    int64_t strides_data[15];
+    for (int i = 0; i < 5; i++) {
+      const array& cache = inputs[2 + i];
+      strides_data[i * 3]     = cache.strides()[0];
+      strides_data[i * 3 + 1] = cache.strides()[2];
+      strides_data[i * 3 + 2] = cache.strides()[1];
+    }
+    array strides_arr(Shape{15}, int64, nullptr, {});
+    strides_arr.set_data(allocator::malloc(strides_arr.nbytes()));
+    std::memcpy(
+        strides_arr.buffer().raw_ptr(), strides_data, sizeof(strides_data));
+    enc.add_temporary(strides_arr);
+    enc.set_input_array(strides_arr, 11);
 
     enc.dispatch_threadgroups(
         MTL::Size::Make(plan.grid_x, plan.grid_y, 1),
@@ -424,24 +435,39 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
     int32_t nkv_i = static_cast<int32_t>(num_kv_heads_);
     int32_t max_blocks_i = static_cast<int32_t>(block_tables.shape(1));
     int32_t q_stride = static_cast<int32_t>(query.shape(1) * query.shape(2));
-    int32_t kv_block_stride = static_cast<int32_t>(key_cache.strides()[0]);
-    if (static_cast<int>(key_cache.shape(1)) > block_size_) {
-      kv_block_stride = static_cast<int32_t>(block_size_ * key_cache.strides()[1]);
+    // Strides are read from inputs[] rather than the const aliases above:
+    // binding an array to this encoder can re-derive its strides from the
+    // shape (dense defaults) when the array was previously bound as an
+    // output elsewhere, and the alias refs resolve at call time.
+    int64_t kv_block_stride = inputs[1].strides()[0];
+    if (static_cast<int>(inputs[1].shape(1)) > block_size_) {
+      kv_block_stride =
+          static_cast<int64_t>(block_size_) * inputs[1].strides()[1];
     }
-    int32_t kv_head_stride = static_cast<int32_t>(key_cache.strides()[2]);
+    int64_t kv_head_stride = inputs[1].strides()[2];
     int32_t num_seqs_i = static_cast<int32_t>(num_seqs);
     int32_t sliding_window_i = static_cast<int32_t>(sliding_window_);
-    int32_t v_block_stride_i = static_cast<int32_t>(value_cache.strides()[0]);
-    if (static_cast<int>(value_cache.shape(1)) > block_size_) {
-      v_block_stride_i = static_cast<int32_t>(block_size_ * value_cache.strides()[1]);
+    int64_t v_block_stride = inputs[2].strides()[0];
+    if (static_cast<int>(inputs[2].shape(1)) > block_size_) {
+      v_block_stride =
+          static_cast<int64_t>(block_size_) * inputs[2].strides()[1];
     }
-    int32_t v_head_stride_i = static_cast<int32_t>(value_cache.strides()[2]);
-    int64_t scale_block_stride = key_scale_cache.strides()[0];
-    if (static_cast<int>(key_scale_cache.shape(1)) > block_size_) {
-      scale_block_stride =
-          static_cast<int64_t>(block_size_) * key_scale_cache.strides()[1];
-    }
-    int64_t scale_head_stride = key_scale_cache.strides()[2];
+    int64_t v_head_stride = inputs[2].strides()[2];
+    // The three auxiliary caches share the key scale cache's strides in the
+    // production layout, but each view carries its own; pass all three.
+    auto block_stride_of = [&](const array& cache) {
+      int64_t stride = cache.strides()[0];
+      if (static_cast<int>(cache.shape(1)) > block_size_) {
+        stride = static_cast<int64_t>(block_size_) * cache.strides()[1];
+      }
+      return stride;
+    };
+    int64_t ks_block_stride = block_stride_of(inputs[6]);
+    int64_t vs_block_stride = block_stride_of(inputs[7]);
+    int64_t kz_block_stride = block_stride_of(inputs[8]);
+    int64_t ks_head_stride = inputs[6].strides()[2];
+    int64_t vs_head_stride = inputs[7].strides()[2];
+    int64_t kz_head_stride = inputs[8].strides()[2];
     int32_t psize_i = static_cast<int32_t>(psize);
 
     enc.set_compute_pipeline_state(pkernel);
@@ -463,21 +489,38 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
     enc.set_input_array(seq_lens,     12);
     enc.set_bytes(max_blocks_i,      13);
     enc.set_bytes(q_stride,          15);
-    enc.set_bytes(kv_block_stride,   16);
-    enc.set_bytes(kv_head_stride,    17);
     if (compact) enc.set_input_array(*offsets_arr, 18);
     enc.set_input_array(cu_seqlens_q, 19);
     enc.set_bytes(num_seqs_i,        20);
     enc.set_bytes(sliding_window_i,  21);
     enc.set_input_array(key_scale_cache,   22);
     enc.set_input_array(value_scale_cache, 23);
-    enc.set_bytes(v_block_stride_i,  24);
-    enc.set_bytes(v_head_stride_i,   25);
     enc.set_input_array(key_zero_cache,    26);
     enc.set_input_array(v_centroids,       27);
-    enc.set_bytes(scale_block_stride, 28);
-    enc.set_bytes(scale_head_stride,  29);
     if (use_partitioning) enc.set_bytes(psize_i, 30);
+    // 0..30 are all bound in this kernel, so the block/head strides and the
+    // five per-cache token strides travel in one device array at buffer 24.
+    // Each cache view carries its own strides; deriving the token stride as
+    // num_kv_heads * head_stride reads the wrong rows whenever a token row
+    // is padded.  Layout: per-cache [block, head] pairs for K, V and the
+    // scale group, then the token strides
+    // [key, value, key_scale, value_scale, key_zero].
+    // add_temporary keeps the buffer alive until the command buffer
+    // completes (same pattern as the compact offsets above); the buffers
+    // are shared, so the CPU fill is visible to the GPU dispatch.
+    int64_t strides_data[15] = {
+        kv_block_stride, kv_head_stride, v_block_stride, v_head_stride,
+        ks_block_stride, ks_head_stride, vs_block_stride, vs_head_stride,
+        kz_block_stride, kz_head_stride,
+        key_cache.strides()[1], value_cache.strides()[1],
+        key_scale_cache.strides()[1], value_scale_cache.strides()[1],
+        key_zero_cache.strides()[1]};
+    array strides_arr(Shape{15}, int64, nullptr, {});
+    strides_arr.set_data(allocator::malloc(strides_arr.nbytes()));
+    std::memcpy(
+        strides_arr.buffer().raw_ptr(), strides_data, sizeof(strides_data));
+    enc.add_temporary(strides_arr);
+    enc.set_input_array(strides_arr, 24);
 
     enc.dispatch_threadgroups(
         MTL::Size::Make(max_num_partitions, num_kv_heads_ * chunks_per_kv,
