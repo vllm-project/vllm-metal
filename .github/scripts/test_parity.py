@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import os
 import urllib.error
+from pathlib import Path
 from unittest.mock import Mock
 
 import parity
@@ -97,10 +99,13 @@ def test_nightly_report_does_not_fetch_pr_head(event, monkeypatch):
     )
 
 
-def test_nightly_uses_event_sha_and_does_not_run_in_forks(event, monkeypatch):
+@pytest.mark.parametrize("event_name", ["schedule", "workflow_dispatch"])
+def test_nightly_uses_event_sha_and_does_not_run_in_forks(
+    event, monkeypatch, event_name
+):
     api = Mock()
     monkeypatch.setattr(parity, "github_api", api)
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event_name)
     assert parity.resolve_target() == {
         "repository": parity.REPOSITORY,
         "sha": "main-sha",
@@ -109,6 +114,23 @@ def test_nightly_uses_event_sha_and_does_not_run_in_forks(event, monkeypatch):
     monkeypatch.setenv("GITHUB_REPOSITORY", "contributor/fork")
     assert parity.start() is None
     api.assert_not_called()
+
+
+def test_bench_comment_starts_only_the_benchmark_check(event, monkeypatch):
+    event_path = Path(os.environ["GITHUB_EVENT_PATH"])
+    payload = json.loads(event_path.read_text())
+    payload["comment"]["body"] = "/ci bench"
+    event_path.write_text(json.dumps(payload))
+    pr = {
+        "state": "open",
+        "head": {"sha": "pr-sha", "repo": {"full_name": "contributor/fork"}},
+    }
+    api = Mock(side_effect=[{"permission": "write"}, pr, {"id": 7}])
+    monkeypatch.setattr(parity, "github_api", api)
+    assert parity.start("parity") is None
+    target = parity.start("bench")
+    assert (target["repository"], target["sha"]) == ("contributor/fork", "pr-sha")
+    assert api.call_args.kwargs["data"]["name"] == "Benchmark"
 
 
 def test_summary_preserves_parity_counts_and_missing_batches(tmp_path):

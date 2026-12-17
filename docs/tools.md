@@ -77,3 +77,12 @@ and rejection recovery, including prefix-cache reuse.
 
 The `Parity` check links to summary tables and diagnostic artifacts, retained
 for 14 days. Regular PR CI runs fast tests without starting model servers.
+
+The serving benchmark (`tools/benchmark/serving_benchmark.py`) runs the
+[macOS benchmarking](benchmarking-macos.md) workload weekly on `main`, Sundays
+at 13:17 UTC, for the same two models with an 8 GiB KV pool. Users with
+repository write access can comment `/ci bench` on an open PR to run `main` and
+then the PR back to back on the same Mac. The `Benchmark` check links to one
+table per model with both runs. The PR runs as its branch stands, so merge
+`main` into it first, or the table also shows whatever `main` gained since.
+Each side runs once, and small differences can be run-to-run variation.
