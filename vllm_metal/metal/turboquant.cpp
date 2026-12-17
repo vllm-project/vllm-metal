@@ -576,7 +576,7 @@ std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
       {key, value,
        key_cache, value_cache,
        key_scale_cache, value_scale_cache, key_zero_cache,
-       slot_mapping, v_centroids});
+       contiguous(slot_mapping), contiguous(v_centroids)});
   return std::make_tuple(
       std::move(outputs[0]), std::move(outputs[1]), std::move(outputs[2]),
       std::move(outputs[3]), std::move(outputs[4]));
@@ -645,7 +645,8 @@ array turboquant_paged_attention_primitive_fn(
     throw std::invalid_argument(
         "TurboQuant paged attention requires v_bits in [1, 8]");
   }
-  validate_window_seqlen_q(query, cu_seqlens_q, window_seqlen_q);
+  auto packed_cu = contiguous(cu_seqlens_q);
+  validate_window_seqlen_q(query, packed_cu, window_seqlen_q);
 
   const auto lengths =
       gqa_length_plan ? *gqa_length_plan : GqaDecodeLengthPlan{};
@@ -661,7 +662,8 @@ array turboquant_paged_attention_primitive_fn(
       block_size, max_seq_len, sliding_window, k_bits, v_bits,
       lengths, forced_partition_size);
   std::vector<array> inputs = {
-      query, key_cache, value_cache, block_tables, seq_lens, cu_seqlens_q,
-      key_scale_cache, value_scale_cache, key_zero_cache, v_centroids};
+      query, key_cache, value_cache, contiguous(block_tables),
+      contiguous(seq_lens), packed_cu,
+      key_scale_cache, value_scale_cache, key_zero_cache, contiguous(v_centroids)};
   return array(query.shape(), query.dtype(), std::move(prim), std::move(inputs));
 }

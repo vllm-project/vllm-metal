@@ -425,6 +425,44 @@ def test_window_hint_evaluates_lazy_loaded_metadata(tmp_path) -> None:
     assert mx.array_equal(actual, expected)
 
 
+@pytest.mark.parametrize("quantized", [False, True])
+def test_window_accepts_strided_metadata(quantized: bool) -> None:
+    mx.random.seed(21)
+    query = mx.random.normal((4, 2, HEAD_SIZE)).astype(mx.float16)
+    k, v = _cache(2, 1, mx.float16), _cache(2, 1, mx.float16)
+    views = {
+        "block_tables": mx.array([[0, 0], [1, 1]])[:, :1],
+        "seq_lens": mx.array([4, 2, 5])[::2],
+        "cu_seqlens_q": mx.arange(5, dtype=mx.int32)[::2],
+    }
+    attention = get_ops().paged_attention_primitive
+    options = {
+        "block_size": BLOCK_SIZE,
+        "max_seq_len": 5,
+        "sliding_window": -1,
+        "window_seqlen_q": 2,
+    }
+    if quantized:
+        attention = get_ops().turboquant_paged_attention_primitive
+        (k, ks, kz), (v, vs) = turbo_quant_encode(k, v)
+        options.update(
+            key_scale_cache=ks,
+            value_scale_cache=vs,
+            key_zero_cache=kz,
+            quant_type="q8_0",
+        )
+        centroids = get_v_centroids(V_BITS)
+        views["v_centroids"] = mx.stack([centroids, centroids], axis=1)[:, 0]
+
+    def run(metadata):
+        return attention(query, k, v, 1, HEAD_SIZE**-0.5, 0.0, **metadata, **options)
+
+    packed = {name: mx.contiguous(view) for name, view in views.items()}
+    expected = run(packed)
+    for name, view in views.items():
+        assert mx.array_equal(run({**packed, name: view}), expected), name
+
+
 def test_window_hint_rejects_non_int32_cu() -> None:
     """Window-mode validation reads cu_seqlens_q host-side as int32; any
     other dtype is rejected before the bytes could be reinterpreted."""

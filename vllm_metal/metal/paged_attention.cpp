@@ -1790,7 +1790,8 @@ array paged_attention_primitive_fn(
         "paged_attention_primitive requires matching cache dtypes; "
         "use turboquant_paged_attention_primitive for quantized caches");
   }
-  validate_window_seqlen_q(query, cu_seqlens_q, window_seqlen_q);
+  auto packed_cu = contiguous(cu_seqlens_q);
+  validate_window_seqlen_q(query, packed_cu, window_seqlen_q);
 
   auto prim = std::make_shared<PagedAttentionPrimitive>(
       default_stream(Device::gpu),
@@ -1802,9 +1803,9 @@ array paged_attention_primitive_fn(
       nax_split_hint, nax_prefill_split_hint, forced_gqa_partition_size,
       relative_bias != nullptr, block_anchored_window);
   std::vector<array> inputs = {query, key_cache, value_cache,
-                               block_tables, seq_lens, cu_seqlens_q};
+                               contiguous(block_tables), contiguous(seq_lens), packed_cu};
   if (sinks != nullptr) inputs.push_back(contiguous(*sinks));
-  if (mm_prefix_ranges != nullptr) inputs.push_back(*mm_prefix_ranges);
+  if (mm_prefix_ranges != nullptr) inputs.push_back(contiguous(*mm_prefix_ranges));
   if (relative_bias != nullptr) inputs.push_back(contiguous(*relative_bias));
   return array(query.shape(), query.dtype(), std::move(prim), std::move(inputs));
 }
@@ -1918,6 +1919,6 @@ std::tuple<array, array> reshape_and_cache_primitive_fn(
       {key_cache.shape(), value_cache.shape()},
       {key_cache.dtype(), value_cache.dtype()},
       prim,
-      {key, value, key_cache, value_cache, slot_mapping});
+      {key, value, key_cache, value_cache, contiguous(slot_mapping)});
   return std::make_tuple(std::move(outputs[0]), std::move(outputs[1]));
 }

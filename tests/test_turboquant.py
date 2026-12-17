@@ -644,8 +644,9 @@ def test_tq_group_keeps_each_layers_quant_layout():
         "hs512-q80-v3",
     ],
 )
+@pytest.mark.parametrize("strided_metadata", [False, True])
 def test_metal_encode_python_decode_roundtrip(
-    head_dim: int, k_quant: str, v_bits: int
+    head_dim: int, k_quant: str, v_bits: int, strided_metadata: bool
 ) -> None:
     """End-to-end: Metal `ops.tq_encode` → Python `turbo_quant_decode` → fp16 K/V.
 
@@ -706,6 +707,9 @@ def test_metal_encode_python_decode_roundtrip(
     # ---- Metal encode ----
     ops = get_ops()
     v_centroids = get_v_centroids(v_bits)
+    if strided_metadata:
+        slot_mapping = mx.stack([slot_mapping, slot_mapping + num_tokens], axis=1)[:, 0]
+        v_centroids = mx.stack([v_centroids, v_centroids], axis=1)[:, 0]
     new_k, new_v, new_ks, new_vs, new_kz = ops.tq_encode(
         k,
         v,

@@ -58,7 +58,8 @@ def test_reshape_and_cache_rejects_non_array_key():
         get_ops().reshape_and_cache([1], value, cache, cache, slots)
 
 
-def test_reshape_and_cache_skips_negative_slots():
+@pytest.mark.parametrize("strided_slots", [False, True])
+def test_reshape_and_cache_skips_negative_slots(strided_slots):
     if not mx.metal.is_available():
         pytest.skip("Metal is not available")
     num_blocks, block_size, num_kv_heads, head_dim = 4, 16, 4, 128
@@ -66,6 +67,8 @@ def test_reshape_and_cache_skips_negative_slots():
     key = mx.random.normal((3, num_kv_heads, head_dim)).astype(mx.float16)
     value = mx.random.normal((3, num_kv_heads, head_dim)).astype(mx.float16)
     slot = mx.array([5, -1, 9], dtype=mx.int64)  # padding slot must be ignored
+    if strided_slots:
+        slot = mx.array([5, 1, -1, 2, 9], dtype=mx.int64)[::2]
 
     kc = mx.zeros((num_blocks, block_size, num_kv_heads, head_dim), dtype=mx.float16)
     vc = mx.zeros((num_blocks, block_size, num_kv_heads, head_dim), dtype=mx.float16)

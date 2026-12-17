@@ -331,20 +331,17 @@ def test_ranges_are_validated_before_dispatch() -> None:
         )
 
 
-def test_two_blocks_in_one_segment(force_tiled_prefill) -> None:
+@pytest.mark.parametrize("strided_ranges", [False, True])
+def test_two_blocks_in_one_segment(force_tiled_prefill, strided_ranges) -> None:
     n, seq_len, window = 256, 600, 128
     blocks = [(360, 420), (500, 560)]
     key_cache, value_cache, query, table = _setup(5, n=n, seq_len=seq_len)
     common = {"kv_lens": [seq_len], "cu_seqlens_q": [0, n], "window": window}
     plain = _kernel(query, key_cache, value_cache, table, **common)
-    got = _kernel(
-        query,
-        key_cache,
-        value_cache,
-        table,
-        ranges=_range_rows([0, n], [seq_len], [blocks]),
-        **common,
-    )
+    ranges = _range_rows([0, n], [seq_len], [blocks])
+    if strided_ranges:
+        ranges = mx.concatenate([ranges, mx.full_like(ranges, -1)], axis=1)[:, :2]
+    got = _kernel(query, key_cache, value_cache, table, ranges=ranges, **common)
     q_lo = seq_len - n
     ref = _reference(
         query,
