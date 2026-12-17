@@ -37,7 +37,7 @@ see the [Omni Speech API](https://docs.vllm.ai/projects/vllm-omni/en/latest/serv
 
 ## Voxtral TTS
 
-Similar to Qwen3-TTS, the model can be run using the following commands:
+As with Qwen3-TTS, start the model server with the following command:
 
 ```bash
 VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
@@ -46,9 +46,7 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
   --host 127.0.0.1 --port 8091
 ```
 
-Save generated speech with a preset voice such as `casual_female`. Adding `seed` leads to
-[reproducible flow-matching noise](https://github.com/vllm-project/vllm-omni/pull/6371).
-A seeded request runs alone, so leave it out when serving many requests.
+Then generate speech with a preset voice, such as `casual_female`, and save it to a file:
 
 ```bash
 curl http://127.0.0.1:8091/v1/audio/speech \
@@ -56,6 +54,18 @@ curl http://127.0.0.1:8091/v1/audio/speech \
   -d '{"input":"Hello, have a wonderful day.","voice":"casual_female","language":"English","response_format":"wav","seed":42}' \
   --output speech.wav
 ```
+
+The following voice presets are available:
+
+```
+"ar_male", "casual_female", "casual_male", "cheerful_female", "de_female", "de_male",
+"es_female", "es_male", "fr_female", "fr_male", "hi_female", "hi_male", "it_female",
+"it_male", "neutral_female", "neutral_male", "nl_female", "nl_male", "pt_female", "pt_male",
+```
+
+Setting a seed makes the [flow-matching noise reproducible](https://github.com/vllm-project/vllm-omni/pull/6371). You can set it in the deploy config (`tts_local_seed`) or in the request (`seed`). If both are provided, the request seed takes precedence.
+
+**Note:** The first request logs the error `Exception: Call to collective_rpc method failed: Method 'encoder_loaded' is not implemented.` You can safely ignore it since the model checkpoint currently does not include the audio-encoder weights.
 
 ## Text-to-image
 
