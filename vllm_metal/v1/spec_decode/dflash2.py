@@ -325,7 +325,9 @@ def parse_dflash2_config(
         )
         if backbone_use_sw is not has_sliding:
             raise ValueError("Conflicting DFlash2 sliding-window settings")
-    # Per-query window W: block position j sees W - 1 - j prefix rows plus the block.
+    # mlx-vlm's non-causal DFlash2 keeps a uniform W - 1 prefix rows for every
+    # block row; the causal variant windows per query row. dflash2_spec turns
+    # this raw window into the paged geometry.
     context_windows = tuple(
         int(sliding_window) if lt == "sliding_attention" else None for lt in layer_types
     )
@@ -649,10 +651,24 @@ def dflash2_spec(
             max_position_embeddings=cfg.max_position_embeddings,
             block_size=cfg.block_size,
             target_layer_ids=meta.capture_layer_ids,
-            context_windows=meta.context_windows,
+            context_windows=(
+                meta.context_windows
+                if meta.causal_blocks
+                # mlx-vlm's non-causal DFlash2 trims the context to a uniform
+                # W - 1 rows for every block row (no per-row shrink). The paged
+                # kernel's block-anchored mode masks keys left of
+                # ``context_len - window``, so anchor the window and pass
+                # W - 1 to land the cutoff at ``context_len + 1 - W``.
+                else tuple(
+                    (w - 1) if w is not None else None for w in meta.context_windows
+                )
+            ),
             causal_blocks=meta.causal_blocks,
             activation_dtype=activation_dtype,
-            block_anchored_window=False,
+            # Causal blocks keep the per-row window (it matches the causal
+            # reference); non-causal blocks anchor the window at the block
+            # start so every block row sees the same W - 1 context rows.
+            block_anchored_window=not meta.causal_blocks,
         ),
         mixer=ConcatLinearMixer(
             model.fc, model.hidden_norm, num_layers=cfg.num_hidden_layers

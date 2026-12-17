@@ -298,6 +298,39 @@ def test_paged_dflash2_matches_unpaged_mlx_vlm_on_inkling2(
     )
 
 
+def test_paged_dflash2_noncausal_window_matches_unpaged_mlx_vlm(tmp_path: Path):
+    """A sliding window smaller than the prefix trims the context uniformly.
+
+    mlx-vlm's non-causal DFlash2 keeps the same W - 1 prefix rows for every
+    block row, so a paged draft must not shrink the window per query row. At
+    prefix 12 and window 8 the per-row and uniform windows diverge; this pins
+    the paged draft to the unpaged mlx-vlm reference.
+    """
+    target_raw, target = _tiny_inkling2_target()
+    draft = _save_dflash2_checkpoint(
+        tmp_path, _tiny_native_dflash2_raw(sliding_window=8), target_raw
+    )
+    meta = draft._vllm_metal_meta
+    spec = dflash2_spec(draft, target_model=target)
+    mx.random.seed(41)
+    feats = [(mx.random.normal((1, 12, 128)) * 0.5).astype(mx.float16) for _ in range(4)]
+    expected = _reference_dflash2_proposals(
+        draft,
+        13,
+        mx.concatenate(feats, axis=-1),
+        num_draft_tokens=5,
+        sample_from_anchor=meta.sample_from_anchor,
+        proposal_vocab_size=meta.proposal_vocab_size,
+    )
+    proposer = BlockDraftProposer(
+        spec, num_draft_tokens=5, controller=SpeculativeDecodeController()
+    )
+    num_groups = bind_to_inkling2_groups(proposer, target_raw, torch.float16)
+    proposed = propose_after_prefixes(proposer, num_groups, [feats], [13], 5)
+    assert proposed is not None
+    np.testing.assert_array_equal(proposed.draft_token_ids[0], expected)
+
+
 @pytest.mark.parametrize("sample_from_anchor", [True, False])
 def test_draft_block_fits_the_lookahead_vllm_reserves(
     tmp_path: Path, sample_from_anchor: bool
