@@ -350,18 +350,22 @@ class GGUFModelLoader:
         stacks: dict[str, GGUFExpertStack] = {}
         for tensor in reader.tensors:
             name = tensor.name
-            translated = adapter.translate(name)
-            if translated is None:
+            # A merged tensor's parts each translate; one offloaded projection
+            # is one module path whose parts must agree on it.
+            paths = {p for p in adapter.translate_merged(name) if p is not None}
+            module_paths = {p.rpartition(".")[0] for p in paths}
+            if len(module_paths) != 1:
                 continue
-            module_path, _, param_name = translated.rpartition(".")
+            module_path = next(iter(module_paths))
             projection = projections.get(module_path)
             if projection is None:
                 continue
+            translated = next(iter(paths))
+            param_name = translated.rpartition(".")[2]
             if (
                 param_name != _WEIGHT_PARAM
-                or adapter.row_permute_index(name) is not None
-                or adapter.column_permute_index(name) is not None
-                or adapter.plain_transform(name) is not None
+                or len(paths) != 1
+                or adapter.transformed(name)
             ):
                 raise GGUFLoadError(
                     f"MoE expert offloading cannot read GGUF tensor {name!r} as "

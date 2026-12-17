@@ -2017,6 +2017,33 @@ def test_qwen35_rejects_part_stored_beside_its_merged_tensor(tmp_path):
     )
 
 
+def test_qwen35_merged_tensor_does_not_break_expert_offload_scan(
+    tmp_path, monkeypatch
+):
+    # _expert_stacks scans the file's own tensors before _unmerge_tensors runs.
+    # A llama.cpp-merged tensor has no translation-map entry of its own, so the
+    # scan must resolve it through its parts, not raise "Unmapped GGUF tensor".
+    # A dense model has no SwitchGLU/SwitchMLP, so find_expert_projections is
+    # stubbed to let the scan run; the intended SwitchGLU error then comes from
+    # offload_experts, after the scan, for the merged and unmerged file alike.
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(tmp_path, _GDN_R2)
+    merged_path = _merge_gdn_input_rows(gguf_path)
+    monkeypatch.setattr(
+        gguf_loader, "find_expert_projections", lambda model: {}
+    )
+
+    for path in (gguf_path, merged_path):
+        with pytest.raises(
+            ValueError, match="requires a model with mlx-lm SwitchGLU or SwitchMLP"
+        ):
+            GGUFModelLoader(
+                path,
+                config_dir=cfg_dir,
+                target_dtype=mx.float32,
+                expert_cache_bytes=1 << 20,
+            ).load()
+
+
 def test_qwen35_rejects_quantized_ssm_a(tmp_path):
     # ssm_a has no .weight suffix, so it must be plain like a bias.
     gguf_path, cfg_dir, _ = _build_qwen35_fixture(

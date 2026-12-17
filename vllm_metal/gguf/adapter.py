@@ -374,6 +374,40 @@ class GGUFModelAdapter:
             raise GGUFLoadError(f"Unmapped GGUF tensor {gguf_name!r}.")
         return self._translation_map[gguf_name]
 
+    def translate_merged(self, gguf_name: str) -> list[str | None]:
+        """Return the live MLX path(s) of a possibly-merged GGUF tensor.
+
+        A merged tensor has no translation-map entry of its own; its parts do.
+        This returns one entry per part (the file's row order) so a scan over
+        the file's own tensors sees the same tensor set the load path does
+        after ``_unmerge_tensors`` rewrites merged names. A non-merged tensor
+        returns a single-element list.
+        """
+        merged = self._merged_parts.get(gguf_name)
+        if merged is None:
+            return [self.translate(gguf_name)]
+        return [self.translate(part_name) for part_name, _ in merged.parts]
+
+    def transformed(self, gguf_name: str) -> bool:
+        """Whether the (possibly-merged) tensor needs a layout undo on load.
+
+        Checks the row/column permutation and plain transform of the tensor and,
+        for a merged tensor, of every part, so an offload scan that works on
+        file tensors applies the same gate the load path does per part.
+        """
+        merged = self._merged_parts.get(gguf_name)
+        names = (
+            tuple(part_name for part_name, _ in merged.parts)
+            if merged is not None
+            else (gguf_name,)
+        )
+        return any(
+            self.row_permute_index(name) is not None
+            or self.column_permute_index(name) is not None
+            or self.plain_transform(name) is not None
+            for name in names
+        )
+
     def row_permute_index(self, gguf_name: str) -> mx.array | None:
         """Row index that undoes llama.cpp's stored row order, or ``None``.
 
