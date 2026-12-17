@@ -378,11 +378,8 @@ def test_duplicate_store_does_not_evict_other_block(tmp_path: Path) -> None:
         tier.shutdown()
 
 
-def test_concurrent_store_reservations_count_each_new_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Overlapping stores reserve distinct paths together under the cap."""
-    tier = _tier(tmp_path, max_size_gib=2.5 * BLOCK / (1 << 30))
+def _hold_first_store(monkeypatch: pytest.MonkeyPatch):
+    """Block the store worker after the first job starts; return the events."""
     started = threading.Event()
     release = threading.Event()
     real_store = upstream_io._store_block
@@ -392,13 +389,21 @@ def test_concurrent_store_reservations_count_each_new_path(
         assert release.wait(timeout=10), "store worker did not get released"
         return real_store(*args, **kwargs)
 
+    monkeypatch.setattr(upstream_io, "_HAS_FSIO_C", False)
+    monkeypatch.setattr(upstream_io, "_store_block", hold_store)
+    return started, release
+
+
+def test_concurrent_store_reservations_count_each_new_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Overlapping stores reserve distinct paths together under the cap."""
+    tier = _tier(tmp_path, max_size_gib=2.5 * BLOCK / (1 << 30))
     try:
         a, b, c = _key(b"A"), _key(b"B"), _key(b"C")
         _store_keys(tier, [a])
 
-        monkeypatch.setattr(upstream_io, "_HAS_FSIO_C", False)
-        monkeypatch.setattr(upstream_io, "_store_block", hold_store)
-
+        started, release = _hold_first_store(monkeypatch)
         tier.submit_store(_job(200, [b], 0))
         assert started.wait(timeout=10), "first store did not start"
         tier.submit_store(_job(201, [c], 0))
@@ -412,6 +417,63 @@ def test_concurrent_store_reservations_count_each_new_path(
         assert sorted(_finish(tier)) == [(200, True), (201, True)]
         assert tier._store_bytes == 2 * BLOCK <= tier._max_store_bytes
         assert all(Path(tier.file_mapper.get_file_name(key)).exists() for key in (b, c))
+    finally:
+        release.set()
+        tier.shutdown()
+
+
+def test_concurrent_stores_of_the_same_new_key_reserve_it_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two in-flight jobs for the same new block reserve one block, not two."""
+    tier = _tier(tmp_path, max_size_gib=3 * BLOCK / (1 << 30))
+    try:
+        keys = [_key(b"A"), _key(b"B"), _key(b"C")]
+        _store_keys(tier, keys)
+        assert tier._store_bytes == 3 * BLOCK == tier._max_store_bytes
+
+        started, release = _hold_first_store(monkeypatch)
+        d = _key(b"D")
+        tier.submit_store(_job(200, [d], 0))
+        assert started.wait(timeout=10), "first store did not start"
+        tier.submit_store(_job(201, [d], 0))  # the same new block, still in flight
+
+        release.set()
+        assert sorted(_finish(tier)) == [(200, True), (201, True)]
+        # One new block evicts exactly the oldest; the store ends at the cap.
+        assert not Path(tier.file_mapper.get_file_name(keys[0])).exists()
+        for key in (*keys[1:], d):
+            assert Path(tier.file_mapper.get_file_name(key)).exists()
+        assert tier._store_bytes == 3 * BLOCK == tier._max_store_bytes
+    finally:
+        release.set()
+        tier.shutdown()
+
+
+def test_concurrent_stores_of_two_new_keys_evict_what_the_cap_requires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Distinct new paths each reserve a block: exactly the cap's room is made."""
+    tier = _tier(tmp_path, max_size_gib=3 * BLOCK / (1 << 30))
+    try:
+        keys = [_key(b"A"), _key(b"B"), _key(b"C")]
+        _store_keys(tier, keys)
+        assert tier._store_bytes == 3 * BLOCK == tier._max_store_bytes
+
+        started, release = _hold_first_store(monkeypatch)
+        d, e = _key(b"D"), _key(b"E")
+        tier.submit_store(_job(200, [d], 0))
+        assert started.wait(timeout=10), "first store did not start"
+        tier.submit_store(_job(201, [e], 0))
+
+        release.set()
+        assert sorted(_finish(tier)) == [(200, True), (201, True)]
+        # Two new blocks need room for two: exactly A and B go, C stays.
+        assert not Path(tier.file_mapper.get_file_name(keys[0])).exists()
+        assert not Path(tier.file_mapper.get_file_name(keys[1])).exists()
+        for key in (keys[2], d, e):
+            assert Path(tier.file_mapper.get_file_name(key)).exists()
+        assert tier._store_bytes == 3 * BLOCK == tier._max_store_bytes
     finally:
         release.set()
         tier.shutdown()

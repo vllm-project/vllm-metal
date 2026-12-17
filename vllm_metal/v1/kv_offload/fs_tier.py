@@ -389,10 +389,17 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         paths = {self.file_mapper.get_file_name(key): key for key in job_metadata.keys}
         self._store_job_paths[job_metadata.job_id] = paths
         if self._max_store_bytes:
-            reserved_blocks = sum(
-                path not in self._store_index
-                for job_paths in self._store_job_paths.values()
-                for path in job_paths
+            # Reserve each distinct new path once: two in-flight jobs writing
+            # the same block need room for one block, not two. _store_index is
+            # written only when results are drained, so a path already written
+            # but not yet drained still counts here.
+            reserved_blocks = len(
+                {
+                    path
+                    for job_paths in self._store_job_paths.values()
+                    for path in job_paths
+                }
+                - self._store_index.keys()
             )
             self._evict_to(self._max_store_bytes - reserved_blocks * self._block_size)
         super().submit_store(job_metadata)
