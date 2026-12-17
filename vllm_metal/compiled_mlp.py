@@ -113,6 +113,31 @@ class CompiledMLPBlocks:
         return len(replacements)
 
     @classmethod
+    def drop_traces(cls, model: Any) -> int:
+        """Drop compiled traces so they stop holding the inner weights.
+
+        Called before sleep level 2 releases the parameters. The wrappers stay
+        in the module tree; :meth:`rebuild_traces` recreates the traces after
+        ``reload_weights``.
+        """
+        count = 0
+        for _, module in model.named_modules():
+            if isinstance(module, CompiledMLPBlock):
+                module._compiled = None
+                count += 1
+        return count
+
+    @classmethod
+    def rebuild_traces(cls, model: Any) -> int:
+        """Recreate compiled traces after the weights have been reloaded."""
+        count = 0
+        for _, module in model.named_modules():
+            if isinstance(module, CompiledMLPBlock):
+                module._compiled = mx.compile(module.inner.__call__)
+                count += 1
+        return count
+
+    @classmethod
     def _target_policies(cls) -> dict[type[nn.Module], type[CompiledMLPBlock]]:
         """Target block type -> wrapper class."""
         from mlx_lm.models.qwen3_next import Qwen3NextMLP, Qwen3NextSparseMoeBlock
