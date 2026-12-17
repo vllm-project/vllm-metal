@@ -10,13 +10,17 @@ that triple in an explicit, validated contract and exposes
 supported weights never get expanded into a dense copy.
 
 Q8_0, Q4_0/Q4_1, and Q5_0/Q5_1 blocks carry one fp16 scale (and Q4_1/Q5_1 one
-fp16 min) per 32 weights, so their triple stores ``float16`` scales/biases.
-Q8_0/Q4_0/Q4_1 triples are byte for byte what MLX's own GGUF repack in
-``mx.load`` produces (it cannot read Q5_0/Q5_1). Q4_K and Q5_K sub-blocks are
-also 32 wide, but their scales are the fp32 products ``d*sc`` / ``-dmin*m``, so
-those triples store ``float32`` to reproduce ``gguf.quants.dequantize`` bit for
-bit (#761). K-quants with 16-element sub-groups (Q6_K/Q3_K/Q2_K) cannot repack,
-since MLX has no group_size=16 kernels, and stay out of scope for this path.
+fp16 min) per 32 weights. Their bias is a scale product (``-8*d``, ``-16*d``,
+``-128*d``) that a legal fp16 scale can push past fp16's range — ``d=65504``
+makes ``-8*d = -524032``, which fp16 stores as ``-inf`` and decodes the whole
+group to ``-inf`` where the format is finite — so their triple stores
+``float32`` scales/biases, the only shared dtype that holds every legal product
+(``mx.dequantize``/``quantized_matmul`` ignore a bias whose dtype differs from
+the scales). Q4_K and Q5_K sub-blocks are also 32 wide, but their scales are
+the fp32 products ``d*sc`` / ``-dmin*m``, so those triples store ``float32`` to
+reproduce ``gguf.quants.dequantize`` bit for bit (#761). K-quants with
+16-element sub-groups (Q6_K/Q3_K/Q2_K) cannot repack, since MLX has no
+group_size=16 kernels, and stay out of scope for this path.
 
 IQ4_NL and IQ4_XS nibbles index llama.cpp's 16-entry int8 codebook, which is
 not affine in the nibble. Storing the codebook value plus 128 as an 8-bit code
@@ -48,15 +52,13 @@ _BITS: dict[GGMLQuantizationType, int] = {
 }
 AFFINE_GGUF_TYPES = frozenset(_BITS)
 
-# Sub-block scales are fp32 products; the other qtypes store the file's fp16 scale.
-_FP32_SCALE_TYPES = frozenset(
-    {
-        GGMLQuantizationType.Q4_K,
-        GGMLQuantizationType.Q5_K,
-        GGMLQuantizationType.IQ4_XS,
-        GGMLQuantizationType.IQ3_S,
-    }
-)
+# Every qtype stores float32 scales/biases. K-quant and IQ sub-block scales are
+# fp32 products; the fp16-scale legacy and IQ4_NL types store a bias that is a
+# scale product (``-8*d``/``-16*d``/``-128*d``), which a legal fp16 scale can
+# push past fp16's range, so only float32 holds every legal bias. Scales and
+# biases must share a dtype: ``mx.dequantize``/``quantized_matmul`` ignore a
+# bias whose dtype differs from the scales.
+_FP32_SCALE_TYPES = frozenset(_BITS)
 
 # 8-bit code for each IQ4 nibble: its int8 codebook value plus 128.
 _IQ4_CODES = mx.array(np.array(IQ4_NL.kvalues, dtype=np.int16) + 128, dtype=mx.uint8)
@@ -82,9 +84,9 @@ class GGUFMLXQuantizedTensor:
 
     * ``qweight`` — ``uint32`` packed weights, 2-D, shape :attr:`packed_shape`.
     * ``scales`` / ``biases`` — shape ``(out_features, in_features //
-      group_size)``; ``float32`` for Q4_K/Q5_K/IQ4_XS/IQ3_S (required for a
-      bit-exact sub-block repack, #761) and ``float16`` for
-      Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL.
+      group_size)``, always ``float32`` (required for a bit-exact sub-block
+      repack on the K-quants, #761, and to hold the fp16-scale types' bias
+      products without overflow).
     * ``qweight_type`` — a ``gguf.GGMLQuantizationType`` in
       :data:`AFFINE_GGUF_TYPES`.
     * logical weight is ``(out_features, in_features)``; :attr:`group_size` is 32;
@@ -134,10 +136,7 @@ class GGUFMLXQuantizedTensor:
                 f"{self.qweight_type.name} qweight must be uint32, "
                 f"got {self.qweight.dtype}"
             )
-        if self.qweight_type in _FP32_SCALE_TYPES:
-            expected, expected_name = mx.float32, "float32"
-        else:
-            expected, expected_name = mx.float16, "float16"
+        expected, expected_name = mx.float32, "float32"
         for name, arr in (("scales", self.scales), ("biases", self.biases)):
             if arr.dtype != expected:
                 raise ValueError(
@@ -265,9 +264,10 @@ class GGUFMLXQuantizedTensor:
         """Split 34-byte Q8_0 blocks (fp16 ``d``, 32 int8 ``q``; ``w = d*q``).
 
         Flipping the sign bit turns each int8 into the unsigned code ``q+128``,
-        so ``scale = d`` and ``bias = -128*d``.
+        so ``scale = d`` and ``bias = -128*d``. The scale is widened to float32
+        before the product so a legal fp16 ``d`` cannot overflow the bias.
         """
-        d = blocks[:, 0:2].view(mx.float16)
+        d = blocks[:, 0:2].view(mx.float16).astype(mx.float32)
         codes = blocks[:, 2:34] ^ 0x80
         return codes, d, d * -128
 
@@ -282,8 +282,10 @@ class GGUFMLXQuantizedTensor:
 
         Byte ``j`` holds element ``j`` in its low nibble and element ``j+16``
         in its high nibble; ``w = d*(q-8)``, so ``scale = d`` and ``bias = -8*d``.
+        The scale is widened to float32 before the product so a legal fp16 ``d``
+        cannot overflow the bias.
         """
-        d = blocks[:, 0:2].view(mx.float16)
+        d = blocks[:, 0:2].view(mx.float16).astype(mx.float32)
         codes = GGUFMLXQuantizedTensor._split_nibbles(blocks[:, 2:18])
         return codes, d, d * -8
 
@@ -292,10 +294,11 @@ class GGUFMLXQuantizedTensor:
         """Split 20-byte Q4_1 blocks (fp16 ``d``, fp16 ``m``, 16 nibble bytes).
 
         The nibble order matches Q4_0 and ``w = d*q + m``, so ``scale = d`` and
-        ``bias = m``.
+        ``bias = m``. Both are widened to float32 to match the other affine
+        triples.
         """
-        d = blocks[:, 0:2].view(mx.float16)
-        m = blocks[:, 2:4].view(mx.float16)
+        d = blocks[:, 0:2].view(mx.float16).astype(mx.float32)
+        m = blocks[:, 2:4].view(mx.float16).astype(mx.float32)
         codes = GGUFMLXQuantizedTensor._split_nibbles(blocks[:, 4:20])
         return codes, d, m
 
@@ -304,9 +307,10 @@ class GGUFMLXQuantizedTensor:
         """Split 22-byte Q5_0 blocks (fp16 ``d``, 4 ``qh`` bytes, 16 nibble bytes).
 
         ``w = d*(q-16)`` for the 5-bit code ``q``, so ``scale = d`` and
-        ``bias = -16*d``.
+        ``bias = -16*d``. The scale is widened to float32 before the product so
+        a legal fp16 ``d`` cannot overflow the bias.
         """
-        d = blocks[:, 0:2].view(mx.float16)
+        d = blocks[:, 0:2].view(mx.float16).astype(mx.float32)
         low = GGUFMLXQuantizedTensor._split_nibbles(blocks[:, 6:22])
         codes = GGUFMLXQuantizedTensor._join_fifth_bits(low, blocks[:, 2:6])
         return codes, d, d * -16
@@ -316,10 +320,11 @@ class GGUFMLXQuantizedTensor:
         """Split 24-byte Q5_1 blocks (fp16 ``d``/``m``, 4 ``qh``, 16 nibble bytes).
 
         The codes match Q5_0 and ``w = d*q + m``, so ``scale = d`` and
-        ``bias = m``.
+        ``bias = m``. Both are widened to float32 to match the other affine
+        triples.
         """
-        d = blocks[:, 0:2].view(mx.float16)
-        m = blocks[:, 2:4].view(mx.float16)
+        d = blocks[:, 0:2].view(mx.float16).astype(mx.float32)
+        m = blocks[:, 2:4].view(mx.float16).astype(mx.float32)
         low = GGUFMLXQuantizedTensor._split_nibbles(blocks[:, 8:24])
         codes = GGUFMLXQuantizedTensor._join_fifth_bits(low, blocks[:, 4:8])
         return codes, d, m
@@ -369,9 +374,11 @@ class GGUFMLXQuantizedTensor:
         """Split 18-byte IQ4_NL blocks (fp16 ``d``, 16 nibble bytes).
 
         The nibble order matches Q4_0 and ``w = d*kvalues[q]``, so the code is
-        ``kvalues[q]+128`` with ``scale = d`` and ``bias = -128*d``.
+        ``kvalues[q]+128`` with ``scale = d`` and ``bias = -128*d``. The scale
+        is widened to float32 before the product so a legal fp16 ``d`` cannot
+        overflow the bias.
         """
-        d = blocks[:, 0:2].view(mx.float16)
+        d = blocks[:, 0:2].view(mx.float16).astype(mx.float32)
         nibbles = GGUFMLXQuantizedTensor._split_nibbles(blocks[:, 2:18])
         return _IQ4_CODES[nibbles], d, d * -128
 

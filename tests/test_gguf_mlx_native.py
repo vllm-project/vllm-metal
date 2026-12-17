@@ -86,14 +86,14 @@ def _raw_blocks(qtype, rows: int, cols: int) -> np.ndarray:
 @pytest.mark.parametrize(
     ("qtype", "bits", "scale_dtype"),
     [
-        (GGMLQuantizationType.Q8_0, 8, mx.float16),
-        (GGMLQuantizationType.Q4_0, 4, mx.float16),
-        (GGMLQuantizationType.Q4_1, 4, mx.float16),
-        (GGMLQuantizationType.Q5_0, 5, mx.float16),
-        (GGMLQuantizationType.Q5_1, 5, mx.float16),
+        (GGMLQuantizationType.Q8_0, 8, mx.float32),
+        (GGMLQuantizationType.Q4_0, 4, mx.float32),
+        (GGMLQuantizationType.Q4_1, 4, mx.float32),
+        (GGMLQuantizationType.Q5_0, 5, mx.float32),
+        (GGMLQuantizationType.Q5_1, 5, mx.float32),
         (GGMLQuantizationType.Q4_K, 4, mx.float32),
         (GGMLQuantizationType.Q5_K, 5, mx.float32),
-        (GGMLQuantizationType.IQ4_NL, 8, mx.float16),
+        (GGMLQuantizationType.IQ4_NL, 8, mx.float32),
         (GGMLQuantizationType.IQ4_XS, 8, mx.float32),
         (GGMLQuantizationType.IQ3_S, 4, mx.float32),
     ],
@@ -120,18 +120,79 @@ def test_dequantize_f32_matches_oracle_bit_exact(qtype):
     qt = GGUFMLXQuantizedTensor.from_raw_blocks(raw, (8, 512), qtype)
     oracle = gguf.quants.dequantize(raw, qtype).astype(np.float32)
 
-    # The fp16 scales and biases are exact, but an fp16 dequantize output would
-    # round, so cast them to f32 first.
+    # The scales and biases are float32, so the dequantize output is exact.
     deq = mx.dequantize(
         qt.qweight,
-        qt.scales.astype(mx.float32),
-        qt.biases.astype(mx.float32),
+        qt.scales,
+        qt.biases,
         group_size=qt.group_size,
         bits=qt.bits,
     )
     mx.eval(deq)
 
     assert np.array_equal(np.array(deq), oracle)
+
+
+# The fp16-scale affine formats store ``bias = -N*d`` (N = 8/16/128). A legal
+# fp16 scale of 65504 makes that product overflow fp16, which stored ``-inf``
+# and decoded the whole group to ``-inf`` where the format is finite. The
+# bias must stay finite and correctly signed at the largest finite fp16 scale.
+FP16_SCALE_OVERFLOW_QTYPES = [
+    (GGMLQuantizationType.Q4_0, -8.0),
+    (GGMLQuantizationType.Q5_0, -16.0),
+    (GGMLQuantizationType.Q8_0, -128.0),
+    (GGMLQuantizationType.IQ4_NL, -128.0),
+]
+_FP16_MAX_FINITE = 65504.0
+
+
+def _fp16_scale_block(qtype, scale_bits: int) -> np.ndarray:
+    """One block whose fp16 scale field(s) hold the bit pattern ``scale_bits``."""
+    nbytes = gguf.GGML_QUANT_SIZES[qtype][1]
+    block = np.zeros(nbytes, np.uint8)
+    half = np.frombuffer(np.uint16(scale_bits).tobytes(), dtype=np.uint8)
+    # Every format here stores its fp16 scale ``d`` in the first two bytes;
+    # Q4_1/Q5_1 also store a min ``m`` right after, left at zero.
+    block[0:2] = half
+    # A spread of non-zero code bytes so the scale has something to act on.
+    for i in range(2, nbytes):
+        block[i] = (i * 37) & 0xFF
+    return block
+
+
+@pytest.mark.parametrize(("qtype", "bias_factor"), FP16_SCALE_OVERFLOW_QTYPES)
+def test_dequantize_max_finite_fp16_scale_stays_finite(qtype, bias_factor):
+    # d = 65504 (largest finite fp16). The format value d*(q + bias_factor) is
+    # finite for every code; the decoded output must be finite and match the
+    # reference dequant, not -inf/NaN from an overflowed fp16 bias.
+    block = _fp16_scale_block(qtype, 0x7BFF)
+    rows, cols = 3, 64  # two 32-wide groups per row
+    raw = np.tile(block, (rows * (cols // 32), 1))
+
+    qt = GGUFMLXQuantizedTensor.from_raw_blocks(raw, (rows, cols), qtype)
+    got = qt.embedding(mx.arange(rows), mx.float32)
+    mx.eval(got)
+    want = gguf.quants.dequantize(raw, qtype).astype(np.float32).reshape(rows, cols)
+
+    assert np.isfinite(np.array(got)).all(), (
+        f"{qtype.name} decoded non-finite values at the largest finite fp16 "
+        f"scale; the bias product {-_FP16_MAX_FINITE * bias_factor} overflowed"
+    )
+    np.testing.assert_allclose(np.array(got), want, rtol=1e-3, atol=1.0)
+
+
+@pytest.mark.parametrize(("qtype", "bias_factor"), FP16_SCALE_OVERFLOW_QTYPES)
+def test_dequantize_max_finite_fp16_scale_bias_is_finite(qtype, bias_factor):
+    # The stored bias must be the finite product -N*d, not -inf.
+    block = _fp16_scale_block(qtype, 0x7BFF)
+    raw = np.tile(block, (3, 1))
+
+    qt = GGUFMLXQuantizedTensor.from_raw_blocks(raw, (3, 32), qtype)
+    biases = np.array(qt.biases)
+
+    expected = bias_factor * _FP16_MAX_FINITE
+    assert np.isfinite(biases).all()
+    np.testing.assert_allclose(biases, expected, rtol=1e-6)
 
 
 @pytest.mark.parametrize("qtype", LEGACY_QTYPES)
@@ -247,8 +308,8 @@ def test_rejects_wrong_qweight_dtype():
     with pytest.raises(ValueError, match="qweight must be uint32"):
         GGUFMLXQuantizedTensor(
             qweight=mx.zeros((4, 8), dtype=mx.int32),
-            scales=mx.zeros((4, 1), dtype=mx.float16),
-            biases=mx.zeros((4, 1), dtype=mx.float16),
+            scales=mx.zeros((4, 1), dtype=mx.float32),
+            biases=mx.zeros((4, 1), dtype=mx.float32),
             qweight_type=GGMLQuantizationType.Q8_0,
         )
 
@@ -258,17 +319,17 @@ def test_rejects_inconsistent_packed_dim():
     with pytest.raises(ValueError, match="inconsistent"):
         GGUFMLXQuantizedTensor(
             qweight=mx.zeros((4, 4), dtype=mx.uint32),
-            scales=mx.zeros((4, 1), dtype=mx.float16),
-            biases=mx.zeros((4, 1), dtype=mx.float16),
+            scales=mx.zeros((4, 1), dtype=mx.float32),
+            biases=mx.zeros((4, 1), dtype=mx.float32),
             qweight_type=GGMLQuantizationType.Q8_0,
         )
 
 
-def test_rejects_non_float16_scales():
-    with pytest.raises(ValueError, match="scales must be float16"):
+def test_rejects_non_float32_scales():
+    with pytest.raises(ValueError, match="scales must be float32"):
         GGUFMLXQuantizedTensor(
             qweight=mx.zeros((4, 8), dtype=mx.uint32),
-            scales=mx.zeros((4, 1), dtype=mx.float32),
+            scales=mx.zeros((4, 1), dtype=mx.float16),
             biases=mx.zeros((4, 1), dtype=mx.float16),
             qweight_type=GGMLQuantizationType.Q8_0,
         )
@@ -278,8 +339,8 @@ def test_rejects_scales_biases_shape_mismatch():
     with pytest.raises(ValueError, match="must have the same shape"):
         GGUFMLXQuantizedTensor(
             qweight=mx.zeros((4, 8), dtype=mx.uint32),
-            scales=mx.zeros((4, 1), dtype=mx.float16),
-            biases=mx.zeros((4, 2), dtype=mx.float16),
+            scales=mx.zeros((4, 1), dtype=mx.float32),
+            biases=mx.zeros((4, 2), dtype=mx.float32),
             qweight_type=GGMLQuantizationType.Q8_0,
         )
 
@@ -288,16 +349,19 @@ def test_rejects_scales_rows_mismatch():
     with pytest.raises(ValueError, match="scales rows .* must match qweight rows"):
         GGUFMLXQuantizedTensor(
             qweight=mx.zeros((4, 8), dtype=mx.uint32),
-            scales=mx.zeros((2, 1), dtype=mx.float16),
-            biases=mx.zeros((2, 1), dtype=mx.float16),
+            scales=mx.zeros((2, 1), dtype=mx.float32),
+            biases=mx.zeros((2, 1), dtype=mx.float32),
             qweight_type=GGMLQuantizationType.Q8_0,
         )
 
 
 @pytest.mark.parametrize("qtype", MX_LOAD_QTYPES)
 def test_legacy_repack_matches_mx_load(tmp_path, qtype):
-    # Canary: the legacy repack stays byte-identical to MLX's own GGUF repack,
-    # so reading legacy files without mx.load changes no installed value.
+    # Canary: the legacy repack decodes the same values as MLX's own GGUF
+    # repack, so reading legacy files without mx.load changes no installed
+    # value. The packed qweight stays byte-identical; the scales/biases are
+    # value-identical but stored float32 (widened so a legal fp16 scale cannot
+    # overflow the bias product), where mx.load uses float16.
     weight = np.random.default_rng(0).standard_normal((64, 128)).astype(np.float32)
     raw = gguf.quants.quantize(weight, qtype)
     path = tmp_path / f"{qtype.name}.gguf"
@@ -306,13 +370,15 @@ def test_legacy_repack_matches_mx_load(tmp_path, qtype):
 
     qt = GGUFMLXQuantizedTensor.from_raw_blocks(raw, (64, 128), qtype)
 
+    assert qt.qweight.dtype == arrays["w.weight"].dtype
+    assert np.array_equal(np.array(qt.qweight), np.array(arrays["w.weight"]))
     for ours, theirs in (
-        (qt.qweight, arrays["w.weight"]),
         (qt.scales, arrays["w.scales"]),
         (qt.biases, arrays["w.biases"]),
     ):
-        assert ours.dtype == theirs.dtype
-        assert np.array_equal(np.array(ours), np.array(theirs))
+        assert np.array_equal(
+            np.array(ours), np.array(theirs.astype(mx.float32))
+        )
 
 
 @pytest.mark.parametrize("qtype", LEGACY_QTYPES)
