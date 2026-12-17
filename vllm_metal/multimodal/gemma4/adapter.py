@@ -73,12 +73,26 @@ class Gemma4MultimodalAdapter:
         sidecar: Gemma4VisionSidecar,
         embed_dtype: mx.Dtype,
         bidirectional_layer_kinds: frozenset[str] = frozenset(),
+        max_image_soft_tokens: int | None = None,
     ) -> None:
         self._text_model = text_model
         self._backbone = backbone
         self._sidecar = sidecar
         self._encoder = Gemma4MediaEncoder(sidecar, pixel_dtype=sidecar.pixel_dtype)
         self._embed_dtype = embed_dtype
+        if max_image_soft_tokens is not None:
+            tower_default = getattr(sidecar.vision_tower, "default_output_length", None)
+            if tower_default is not None and max_image_soft_tokens > int(tower_default):
+                logger.info(
+                    "Metal: Gemma 4 profiling sizes the maximal image at %d "
+                    "soft tokens from mm_processor_kwargs (tower default %d); "
+                    "the processor admits images up to that size",
+                    max_image_soft_tokens,
+                    int(tower_default),
+                )
+        # ``None`` keeps the tower default; ``profile_features`` resolves it
+        # from the tower itself.
+        self._max_image_soft_tokens = max_image_soft_tokens
         self.bidirectional_layer_kinds = bidirectional_layer_kinds
         """Layer kinds ("sliding", "full") whose image-block rows attend
         bidirectionally (HF: only sliding layers when
@@ -100,6 +114,7 @@ class Gemma4MultimodalAdapter:
         sidecar: Gemma4VisionSidecar,
         *,
         bidirectional_attention: str | None,
+        max_image_soft_tokens: int | None = None,
     ) -> Gemma4MultimodalAdapter:
         """Resolve the mlx_lm backbone at load time; drift raises here.
 
@@ -133,6 +148,7 @@ class Gemma4MultimodalAdapter:
             sidecar=sidecar,
             embed_dtype=probe.dtype,
             bidirectional_layer_kinds=kinds,
+            max_image_soft_tokens=max_image_soft_tokens,
         )
 
     @property
@@ -238,12 +254,29 @@ class Gemma4MultimodalAdapter:
         row, silently pooling to fewer than the expected number of rows. Real
         images never hit this: ``Gemma4ImageProcessor`` always pads both
         dimensions to a multiple of ``patch_size * pooling_kernel_size``.
+
+        ``max_soft_tokens`` from ``mm_processor_kwargs`` raises the accepted
+        image size above the tower default (that value reaches the processor
+        only, never the loaded tower), so the profiled image is sized from
+        ``self._max_image_soft_tokens`` when the caller supplies one — the
+        largest image the request path admits — rather than the tower's
+        ``default_output_length``.
         """
         tower = self._sidecar.vision_tower
         k = int(tower.pooling_kernel_size)
         patch = int(tower.patch_size)
-        num_embeds = int(tower.default_output_length)
-        num_patches = int(tower.max_patches)
+        num_embeds = (
+            self._max_image_soft_tokens
+            if self._max_image_soft_tokens is not None
+            else int(tower.default_output_length)
+        )
+        if num_embeds == int(tower.default_output_length):
+            num_patches = int(tower.max_patches)
+        else:
+            # ``max_soft_tokens`` reaches the processor but never the loaded
+            # tower, so the raised patch budget scales with k**2 exactly the
+            # way the processor derives it from max_soft_tokens.
+            num_patches = num_embeds * k * k
         a, b = _factor_near_sqrt(num_embeds)
         rows, cols = a * k, b * k
         if rows * cols != num_patches:

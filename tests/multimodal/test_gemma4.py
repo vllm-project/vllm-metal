@@ -121,12 +121,14 @@ def _adapter(
     *,
     bidirectional_attention: str | None = "vision",
     audio_tower: _AudioTower | None = None,
+    max_image_soft_tokens: int | None = None,
 ) -> tuple[Gemma4MultimodalAdapter, _TextModel]:
     text_model = _TextModel(_Backbone())
     adapter = Gemma4MultimodalAdapter.from_loaded(
         text_model,
         _sidecar(tower, audio_tower=audio_tower),
         bidirectional_attention=bidirectional_attention,
+        max_image_soft_tokens=max_image_soft_tokens,
     )
     return adapter, text_model
 
@@ -550,6 +552,23 @@ class TestProfileFeatures:
         adapter, _ = _adapter()
         [result] = adapter.encode_multimodal(adapter.profile_features())
         assert result.hidden_states.shape == (280, HIDDEN)
+
+    def test_raised_max_soft_tokens_sizes_the_profile_image(self) -> None:
+        """``max_soft_tokens`` from mm_processor_kwargs reaches the processor
+        but never the loaded tower, so the profiled image must cover the
+        processor maximum (1120 soft tokens / 10080 patches), not the tower's
+        default_output_length."""
+        adapter, _ = _adapter(max_image_soft_tokens=1120)
+        [feature] = adapter.profile_features()
+        assert feature.mm_position.get_num_embeds() == 1120
+        pixels = feature.data["pixel_values"].data
+        positions = feature.data["pixel_position_ids"].data
+        assert tuple(pixels.shape) == (1120 * POOL, 768)
+        assert tuple(positions.shape) == (1120 * POOL, 2)
+        assert int(positions.min()) == 0  # a real grid, no -1 padding
+
+        [result] = adapter.encode_multimodal([feature])
+        assert result.hidden_states.shape == (1120, HIDDEN)
 
 
 class TestProfileFeaturesRealPooler:

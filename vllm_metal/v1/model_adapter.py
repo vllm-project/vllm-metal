@@ -369,12 +369,19 @@ class ModelAdapter(Protocol):
         """
 
     def build_multimodal_adapter(
-        self, model: Any, hf_config: Any, *, sidecar: Any | None = None
+        self,
+        model: Any,
+        hf_config: Any,
+        *,
+        sidecar: Any | None = None,
+        model_config: Any | None = None,
     ) -> MultimodalRuntimeAdapter | None:
         """Return a model-owned multimodal adapter for native VLM execution.
 
         ``sidecar`` is the loaded :class:`Gemma4VisionSidecar` on the
-        ``text_sidecar`` path and ``None`` otherwise.
+        ``text_sidecar`` path and ``None`` otherwise. ``model_config`` is the
+        runner's :class:`ModelConfig`, used for the ``mm_processor_kwargs``
+        the sidecar adapter profiles against.
         """
 
     def build_yoco_cache_mapping(
@@ -1094,13 +1101,33 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         return apply_pipeline_split(self.text_model(model), pp)
 
     def build_multimodal_adapter(
-        self, model: Any, hf_config: Any, *, sidecar: Any | None = None
+        self,
+        model: Any,
+        hf_config: Any,
+        *,
+        sidecar: Any | None = None,
+        model_config: Any | None = None,
     ) -> MultimodalRuntimeAdapter | None:
-        """Build the native multimodal adapter for supported model families."""
+        """Build the native multimodal adapter for supported model families.
+
+        ``model_config`` supplies the ``mm_processor_kwargs`` the Gemma 4
+        sidecar adapter profiles against; the native families read the
+        processor settings from their own loaded model and ignore it.
+        """
         if sidecar is not None:
             from vllm_metal.multimodal.gemma4 import Gemma4MultimodalAdapter
+            from vllm_metal.multimodal.gemma4.geometry import (
+                effective_image_soft_tokens,
+            )
 
             text_config = getattr(hf_config, "text_config", None) or hf_config
+            kwargs: dict[str, Any] = {}
+            if model_config is not None:
+                # Profile the image size the processor admits under
+                # mm_processor_kwargs, not the tower default.
+                kwargs["max_image_soft_tokens"] = effective_image_soft_tokens(
+                    model_config
+                )
             return cast(
                 MultimodalRuntimeAdapter,
                 Gemma4MultimodalAdapter.from_loaded(
@@ -1109,6 +1136,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
                     bidirectional_attention=getattr(
                         text_config, "use_bidirectional_attention", None
                     ),
+                    **kwargs,
                 ),
             )
         family = self._native_multimodal_family(hf_config)
