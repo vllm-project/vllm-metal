@@ -465,7 +465,8 @@ def quantize(
         # Zero-point centers the quantization grid on the block midpoint.
         max_val = (1 << (bits - 1)) - 1
         scale = _block_scale(x_min, x_max, 2.0 * max_val)
-        zero_point = mx.round((x_max + x_min) / (2.0 * scale))
+        midpoint = 0.5 * x_max + 0.5 * x_min
+        zero_point = mx.round(midpoint / scale)
         indices = mx.clip(
             mx.round(x / scale - zero_point),
             -max_val,
@@ -495,10 +496,11 @@ def quantize(
 def _block_scale(x_min: mx.array, x_max: mx.array, levels: float) -> mx.array:
     """Quantization step per block, kept representable in float16."""
     scale = (x_max - x_min) / levels
-    fallback = mx.maximum(
-        mx.maximum(mx.abs(x_min), mx.abs(x_max)) / levels, TQ_MIN_SCALE
-    )
-    return mx.where(scale < TQ_MIN_SCALE, fallback, scale)
+    abs_max = mx.maximum(mx.abs(x_min), mx.abs(x_max))
+    fallback = mx.maximum(abs_max / levels, TQ_MIN_SCALE)
+    scale = mx.where(scale < TQ_MIN_SCALE, fallback, scale)
+    # Bound the normalized keys and zero point by the largest power of two in FP16.
+    return mx.maximum(scale, abs_max / 32768.0)
 
 
 def dequantize(

@@ -124,6 +124,50 @@ def test_constant_block_quantizes_without_nan(quant_type: str, value: float) -> 
     )
 
 
+@pytest.mark.parametrize("quant_type", ["q8_0", "uint8"])
+def test_narrow_key_blocks_keep_finite_zero_points(quant_type: str) -> None:
+    """A normal scale alone cannot prevent a large offset from overflowing."""
+    from vllm_metal.attention.caches.turboquant import dequantize, quantize
+
+    k = mx.array(
+        [
+            [[lo, hi] * 16 + [-lo, -hi] * 16]
+            for lo, hi in [(8, 8.015625), (40000, 40032)]
+        ],
+        dtype=mx.float16,
+    )
+    cache = make_kv_cache(
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        num_blocks=1,
+        block_size=16,
+        turboquant=True,
+        k_quant=quant_type,
+        v_quant="q3_0",
+    )
+    keys, _, scales, _, zeros = get_ops().tq_encode(
+        k,
+        mx.ones_like(k),
+        cache.key_caches[0],
+        cache.value_caches[0],
+        cache.key_scale_caches[0],
+        cache.value_scale_caches[0],
+        cache.key_zero_caches[0],
+        mx.arange(2, dtype=mx.int64),
+        get_v_centroids(3),
+        3,
+        8,
+        QUANT_PARAMS[quant_type]["signed"],
+    )
+    for encoded in (
+        quantize(k, quant_type),
+        (keys[0, :2], scales[0, :2], zeros[0, :2]),
+    ):
+        restored = dequantize(*encoded).astype(mx.float16)
+        np.testing.assert_array_equal(np.asarray(restored), np.asarray(k))
+
+
 def test_metal_min_scale_matches_python() -> None:
     match = re.search(
         r"constant float TQ_MIN_SCALE = (0x[0-9a-fA-F.]+p[+-]?\d+)f;",

@@ -370,31 +370,20 @@ template <typename T, int HEAD_SIZE>
     const float k_min_f = simd_min(k_val);
     const float k_max_f = simd_max(k_val);
 
-    half  k_scale_h;
-    float k_zp_f;
-    int   k_idx_i;
-
-    const half k_abs_max_h = half(max(fabs(k_min_f), fabs(k_max_f)));
-    if (tq_enc_k_signed) {
-        const int max_val = (1 << (tq_enc_k_bits - 1)) - 1;
-        k_scale_h = half(half(k_max_f - k_min_f) / half(2.0f * float(max_val)));
-        if (k_scale_h < half(TQ_MIN_SCALE)) {
-            k_scale_h = max(half(k_abs_max_h / half(2.0f * float(max_val))), half(TQ_MIN_SCALE));
-        }
-        const half k_sum_h = half(k_max_f + k_min_f);
-        k_zp_f    = rint(float(k_sum_h / (half(2.0f) * k_scale_h)));
-        k_idx_i   = int(rint(float(half(k_val) / k_scale_h) - k_zp_f));
-        k_idx_i   = clamp(k_idx_i, -max_val, max_val);
-    } else {
-        const int max_val = (1 << tq_enc_k_bits) - 1;
-        k_scale_h = half(half(k_max_f - k_min_f) / half(float(max_val)));
-        if (k_scale_h < half(TQ_MIN_SCALE)) {
-            k_scale_h = max(half(k_abs_max_h / half(float(max_val))), half(TQ_MIN_SCALE));
-        }
-        k_zp_f    = rint(float(half(k_min_f) / k_scale_h));
-        k_idx_i   = int(rint(float(half(k_val) / k_scale_h) - k_zp_f));
-        k_idx_i   = clamp(k_idx_i, 0, max_val);
+    const int max_val = (1 << (tq_enc_k_bits - int(tq_enc_k_signed))) - 1;
+    const int min_val = tq_enc_k_signed ? -max_val : 0;
+    const half levels = half(max_val - min_val);
+    const float k_abs_max = max(fabs(k_min_f), fabs(k_max_f));
+    half k_scale_h = half(k_max_f - k_min_f) / levels;
+    if (k_scale_h < half(TQ_MIN_SCALE)) {
+        k_scale_h = max(half(k_abs_max) / levels, half(TQ_MIN_SCALE));
     }
+    // As in _block_scale, bound the zero point by the largest power of two in half.
+    k_scale_h = max(k_scale_h, half(k_abs_max / 32768.0f));
+    const half k_origin = half(tq_enc_k_signed ? 0.5f * (k_max_f + k_min_f) : k_min_f);
+    const float k_zp_f = rint(float(k_origin / k_scale_h));
+    const int k_idx_i = clamp(int(rint(float(half(k_val) / k_scale_h) - k_zp_f)),
+                              min_val, max_val);
 
     if (lane == 0) {
         key_scale_cache[scale_base + int(sid)] = k_scale_h;
