@@ -81,6 +81,16 @@ conv cache dtype, rounds the convolution to the model dtype, applies SiLU in
 FP32, and shifts the newest input into the history. PAD rows leave history and
 output untouched. Prefill convolution uses upstream Torch.
 
+The shared kernel carries two SiLU variants per dtype, and each backend picks
+its own on purpose: MLX rounds the sigmoid to the model dtype before
+multiplying, matching `nn.silu` in MLX, while MPS applies SiLU in FP32 on the
+rounded convolution, matching vLLM's `causal_conv1d_update_torch`. Each side
+is bitwise identical to its own upstream reference, but the two backends are
+not numerically interchangeable: live outputs differ by up to one model-dtype
+ulp of the activation (relative error within 2e-3 for FP16 and 2e-2 for BF16).
+`tests/test_gdn_backend_activation.py` pins each backend's choice and the
+measured divergence.
+
 ## Adding Omni models
 
 - Keep model definitions, weight loading, audio processing, and cache algorithms
