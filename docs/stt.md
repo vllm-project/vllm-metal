@@ -1,12 +1,14 @@
 # Speech-to-Text (STT)
 
-vllm-metal supports OpenAI-compatible Speech-to-Text using Whisper and Qwen3-ASR models on Apple Silicon via the PyTorch-MPS backend (selected automatically when `VLLM_METAL_BACKEND` is unset), with upstream vLLM continuous batching and paged KV caching.
+Whisper and Qwen3-ASR use PyTorch MPS for speech-to-text on Apple Silicon.
+Set `VLLM_METAL_BACKEND=mps` when starting the server. MLX remains the default.
 
 ## Quick Start
 
 ```bash
 # Start server with a Whisper model
-vllm serve openai/whisper-small --port 8000
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
+  vllm serve openai/whisper-small --port 8000
 
 # Transcribe audio
 curl -X POST http://localhost:8000/v1/audio/transcriptions \
@@ -41,9 +43,8 @@ Quantized / MLX-format Whisper checkpoints (e.g. `mlx-community`) are not suppor
 > Qwen3-ASR is transcription-only: translation (`/v1/audio/translations`) is not supported.
 > The model auto-detects language; `language` and `prompt` parameters are ignored.
 
-Speech-to-text models run on the PyTorch-MPS backend. LoRA, sleep mode, MoE
-expert offloading, TurboQuant, KV offloading, and pipeline or data parallelism
-are refused at startup.
+LoRA, sleep mode, MoE expert offloading, TurboQuant, KV offloading, and pipeline
+or data parallelism are refused at startup. Whisper also rejects speculative decoding.
 
 ## API Endpoints
 

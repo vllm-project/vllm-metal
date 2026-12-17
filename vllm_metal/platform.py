@@ -135,8 +135,6 @@ class MetalPlatform(Platform):
     # Its served canvas_length, recorded by _check_diffusion_config.
     _diffusion_canvas_length: ClassVar[int | None] = None
     _mps_speculative: ClassVar[bool] = False
-    # Resolved backend for the active engine (e.g. STT auto-routed to "mps").
-    _backend: ClassVar[str | None] = None
 
     # --- Ray distributed executor support (Phase 1) ---
     # Advertise the Apple GPU as a custom Ray resource named "mlx".  Because this
@@ -159,23 +157,14 @@ class MetalPlatform(Platform):
     _dp_ray_hook_registered: bool = False
 
     @classmethod
-    def _active_backend(cls) -> str:
-        if (
-            os.getenv("VLLM_METAL_BACKEND") is not None
-            or envs.VLLM_METAL_BACKEND != "mlx"
-        ):
-            return envs.VLLM_METAL_BACKEND
-        return cls._backend or envs.VLLM_METAL_BACKEND
-
-    @classmethod
     def import_ir_kernels(cls) -> None:
         super().import_ir_kernels()
-        if cls._active_backend() == "mps":
+        if envs.VLLM_METAL_BACKEND == "mps":
             import vllm_metal.pytorch_backend.normalization  # noqa: F401
 
     @classmethod
     def register_triton_kernel_overrides(cls) -> None:
-        if cls._active_backend() == "mps":
+        if envs.VLLM_METAL_BACKEND == "mps":
             from vllm_metal.pytorch_backend.bindings import (
                 register_kernel_overrides,
             )
@@ -186,11 +175,7 @@ class MetalPlatform(Platform):
     def get_default_ir_op_priority(
         cls, vllm_config: "VllmConfig"
     ) -> "IrOpPriorityConfig":
-        if (
-            cls._active_backend() != "mps"
-            and vllm_config.parallel_config.worker_cls
-            != "vllm_metal.pytorch_backend.worker.MPSWorker"
-        ):
+        if envs.VLLM_METAL_BACKEND != "mps":
             return super().get_default_ir_op_priority(vllm_config)
 
         from vllm.config.kernel import IrOpPriorityConfig
@@ -221,7 +206,7 @@ class MetalPlatform(Platform):
 
     @classmethod
     def get_current_memory_usage(cls, device=None) -> float:
-        if cls._active_backend() == "mps":
+        if envs.VLLM_METAL_BACKEND == "mps":
             import torch
 
             torch.mps.synchronize()
@@ -388,8 +373,7 @@ class MetalPlatform(Platform):
                 "prompt_logprob_token_ids is not supported on Metal.",
                 parameter="prompt_logprob_token_ids",
             )
-        active_backend = cls._active_backend()
-        if params.prompt_logprob_start and active_backend == "mlx":
+        if params.prompt_logprob_start and envs.VLLM_METAL_BACKEND == "mlx":
             raise VLLMValidationError(
                 "prompt_logprob_start is not supported on the MLX backend.",
                 parameter="prompt_logprob_start",
@@ -410,7 +394,7 @@ class MetalPlatform(Platform):
             )
             if enabled
         ]
-        if active_backend == "mps":
+        if envs.VLLM_METAL_BACKEND == "mps":
             unsupported_controls += [
                 name
                 for name, enabled in (
@@ -597,19 +581,10 @@ class MetalPlatform(Platform):
                     "(e.g. openai/whisper-small or Qwen/Qwen3-ASR-0.6B) on "
                     "PyTorch-MPS instead."
                 )
-            if os.getenv("VLLM_METAL_BACKEND") == "mlx":
-                raise NotImplementedError(
-                    "Speech-to-text models (whisper, qwen3_asr) are served on "
-                    "the PyTorch-MPS backend. Unset VLLM_METAL_BACKEND or set "
-                    "VLLM_METAL_BACKEND=mps."
-                )
             if backend != "mps":
-                backend = "mps"
-                logger.info(
-                    "Using PyTorch-MPS backend for STT model %s",
-                    model_config.model,
+                raise NotImplementedError(
+                    "Speech-to-text requires PyTorch-MPS. Set VLLM_METAL_BACKEND=mps."
                 )
-        cls._backend = backend
 
         # vLLM fills an unset block size with its own default before this hook;
         # Metal's drafters and the MPS backend read it before
@@ -1496,7 +1471,7 @@ class MetalPlatform(Platform):
         """Get the attention backend class for Metal."""
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-        if cls._active_backend() == "mps":
+        if envs.VLLM_METAL_BACKEND == "mps":
             return "vllm_metal.pytorch_backend.attention.MPSAttentionBackend"
         if selected_backend and selected_backend != AttentionBackendEnum.CPU_ATTN:
             logger.info(f"Cannot use {selected_backend} backend on Metal/MLX.")

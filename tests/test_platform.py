@@ -287,7 +287,6 @@ class TestMetalPlatform:
     def test_turboquant_is_scoped_to_its_engine(self, monkeypatch) -> None:
         """An earlier engine's TurboQuant does not refuse a speech-to-text one."""
         monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
-        monkeypatch.setattr(MetalPlatform, "_backend", None)
         first = self._detection_platform_config(model="llama", model_type="llama")
         first.additional_config = {"turboquant": True}
         second = self._stt_mps_config()
@@ -295,6 +294,7 @@ class TestMetalPlatform:
         reset_config()
         try:
             MetalPlatform.check_and_update_config(first)
+            monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
             MetalPlatform.check_and_update_config(second)
         finally:
             reset_config()
@@ -2118,34 +2118,21 @@ class TestMetalPlatform:
         ],
         ids=["whisper", "qwen3-asr"],
     )
-    def test_stt_auto_routes_to_mps_when_backend_unset(
+    def test_stt_requires_mps(
         self, monkeypatch: pytest.MonkeyPatch, model: str, model_type: str
     ) -> None:
         monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
-        monkeypatch.setattr(MetalPlatform, "_backend", None)
+        with pytest.raises(NotImplementedError, match="VLLM_METAL_BACKEND=mps"):
+            MetalPlatform.check_and_update_config(
+                self._stt_mps_config(model=model, model_type=model_type)
+            )
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
         vllm_config = self._stt_mps_config(model=model, model_type=model_type)
         MetalPlatform.check_and_update_config(vllm_config)
         assert (
             vllm_config.parallel_config.worker_cls
             == "vllm_metal.pytorch_backend.worker.MPSWorker"
         )
-        assert MetalPlatform._active_backend() == "mps"
-
-        # A subsequent non-STT engine in the same process must return to MLX.
-        llm_config = self._detection_platform_config(model="llama", model_type="llama")
-        MetalPlatform.check_and_update_config(llm_config)
-        assert (
-            llm_config.parallel_config.worker_cls == "vllm_metal.v1.worker.MetalWorker"
-        )
-        assert MetalPlatform._active_backend() == "mlx"
-
-    def test_stt_rejects_explicit_mlx_backend(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
-        vllm_config = self._stt_mps_config()
-        with pytest.raises(NotImplementedError, match="PyTorch-MPS"):
-            MetalPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
         "kwargs",
@@ -2315,8 +2302,6 @@ class TestMetalPlatform:
         # would reach every colocated Omni stage.
         assert watermarks() == exported
 
-        monkeypatch.setattr(MetalPlatform, "_backend", None)
-        monkeypatch.delenv("VLLM_USE_HW_AGNOSTIC", raising=False)
         monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
         monkeypatch.setattr(
             worker_module, "init_worker_distributed_environment", lambda *_: None
