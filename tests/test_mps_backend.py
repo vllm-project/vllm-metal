@@ -17,7 +17,10 @@ from vllm.v1.worker.gpu.sample import sampler, states
 from vllm.v1.worker.gpu.states import RequestState
 
 from vllm_metal.pytorch_backend.bindings import install, register_kernel_overrides
-from vllm_metal.pytorch_backend.input_ops import post_update
+from vllm_metal.pytorch_backend.input_ops import (
+    get_num_sampled_and_rejected,
+    post_update,
+)
 from vllm_metal.pytorch_backend.sampling import apply_top_k_top_p
 
 pytestmark = pytest.mark.skipif(
@@ -159,6 +162,25 @@ def test_post_update_stores_drafts_by_request_slot(state):
     )
 
     assert drafts_out.tolist() == [[9, 10], [0, 0], [5, 6], [0, 0]]
+
+
+def test_single_token_sampling_counts_one_token_per_finished_prefill():
+    # vLLM's sampler passes single_token=True with an uninitialized count. A
+    # request still prefilling in chunks samples nothing.
+    def i32(values):
+        return torch.tensor(values, dtype=torch.int32, device="mps")
+
+    count, rejected = get_num_sampled_and_rejected(
+        i32([7, -3, 99]),
+        i32([10, 4, 8]),
+        i32([0, 1, 2, 3]),
+        i32([2, 0, 1]),
+        i32([5, 8, 6]),
+        single_token=True,
+    )
+
+    assert count.tolist() == [1, 0, 1]
+    assert rejected.tolist() == [0, 0, 0]
 
 
 @pytest.mark.parametrize("num_sampled", [0, 1, 3])
