@@ -822,7 +822,7 @@ def test_mps_penalties_match_upstream():
 
     vocab_size = 36
     torch.manual_seed(11)
-    logits = torch.randn(4, vocab_size, dtype=torch.float32) * 3.0
+    logits = torch.randn(5, vocab_size, dtype=torch.float32) * 3.0
     logits[2, 5] = -float("inf")
     # Include token 31 to verify signed int32 sign-bit packing/unpacking.
     prompts = torch.tensor([[0, 31], [2, 3], [5, 6]])
@@ -830,11 +830,12 @@ def test_mps_penalties_match_upstream():
     rep = torch.tensor([1.2, 1.5, 1.0])
     freq = torch.tensor([0.3, 0.5, 0.0])
     pres = torch.tensor([0.2, 0.4, 0.0])
-    # Rows 0, 1 are a 2-step draft window for slot 1 (draft token 3 at pos 0);
-    # row 2 is unconstrained slot 2; row 3 is slot 0.
-    slots = [1, 1, 2, 0]
+    # Slot 1 drafts token 3. Slot 0's prefill placeholder must leave counts unchanged.
+    slots = [1, 1, 2, 0, 0]
     row_prompts = prompts[slots]
-    row_outputs = torch.tensor([[0, 3, -1], [0, 3, 3], [5, 7, -1], [1, 1, -1]])
+    row_outputs = torch.tensor(
+        [[0, 3, -1], [0, 3, 3], [5, 7, -1], [1, 1, -1], [1, 1, -1]]
+    )
     row_outputs_ref = torch.where(row_outputs >= 0, row_outputs, vocab_size)
     with torch.compiler.set_stance("force_eager"):
         expected = reference(
@@ -864,8 +865,8 @@ def test_mps_penalties_match_upstream():
     apply_penalties(
         actual,
         torch.tensor(slots, dtype=torch.int32, device="mps"),
-        torch.tensor([0, 3, 7, 1], dtype=torch.int32, device="mps"),
-        torch.tensor([0, 1, 0, 0], dtype=torch.int32, device="mps"),
+        torch.tensor([0, 3, 7, 1, -1], dtype=torch.int32, device="mps"),
+        torch.tensor([0, 1, 0, 0, 1], dtype=torch.int32, device="mps"),
         rep.to("mps"),
         freq.to("mps"),
         pres.to("mps"),

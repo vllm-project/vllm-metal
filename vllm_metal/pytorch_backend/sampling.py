@@ -253,8 +253,10 @@ def apply_penalties(
         idx = torch.arange(num_tokens, device=logits.device)
         start = idx - expanded_local_pos.long()
         in_window = (idx[None, :] > start[:, None]) & (idx[None, :] <= idx[:, None])
-        prev_tokens = torch.where(in_window, token_ids[:num_tokens].long()[None, :], 0)
-        output_counts.scatter_add_(1, prev_tokens, in_window.to(output_counts.dtype))
+        draft_tokens = token_ids[:num_tokens].long()
+        valid = in_window & (draft_tokens >= 0) & (draft_tokens < vocab_size)
+        prev_tokens = torch.where(valid, draft_tokens, 0)
+        output_counts.scatter_add_(1, prev_tokens, valid.to(output_counts.dtype))
 
     row_logits = logits.float() if logits.dtype != torch.float32 else logits
     seen_output = output_counts > 0
