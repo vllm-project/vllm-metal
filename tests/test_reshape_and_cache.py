@@ -48,6 +48,27 @@ def test_reshape_and_cache_matches_scatter(dtype, num_kv_heads, head_dim):
     assert mx.array_equal(new_v, ref_v)
 
 
+def test_reshape_and_cache_respects_independent_cache_strides():
+    if not mx.metal.is_available():
+        pytest.skip("Metal is not available")
+    ops = get_ops()
+    value = mx.arange(2 * 2 * 64, dtype=mx.float16).reshape(2, 2, 64)
+    key = -value
+    slots = mx.array([0, 17], dtype=mx.int64)
+    kc = mx.zeros((2, 16, 2, 64), dtype=key.dtype)
+    backing = mx.zeros((2, 16, 2, 128), dtype=value.dtype)
+    vc = ops.as_strided(backing, kc.shape, (16 * 2 * 128, 2 * 128, 128, 1))
+
+    new_k, new_v = ops.reshape_and_cache(key, value, kc, vc, slots)
+    mx.eval(new_k, new_v)
+
+    ref_k, ref_v = _reference_scatter(key, value, 2, 16, slots)
+    assert mx.array_equal(new_k, ref_k)
+    assert mx.array_equal(new_v, ref_v)
+    assert mx.array_equal(backing[..., :64], ref_v)
+    assert mx.all(backing[..., 64:] == 0)
+
+
 def test_reshape_and_cache_rejects_non_array_key():
     if not mx.metal.is_available():
         pytest.skip("Metal is not available")

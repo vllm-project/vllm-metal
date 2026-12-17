@@ -1889,12 +1889,18 @@ class ReshapeAndCachePrimitive : public Primitive {
     enc.set_bytes(num_heads_i,    9);
     enc.set_bytes(head_size_i,    10);
     enc.set_bytes(block_size_i,   11);
-    int64_t cache_block_stride = inputs[2].strides()[0];
-    int64_t cache_token_stride = inputs[2].strides()[1];
-    int64_t cache_head_stride = inputs[2].strides()[2];
-    enc.set_bytes(cache_block_stride, 12);
-    enc.set_bytes(cache_token_stride, 13);
-    enc.set_bytes(cache_head_stride, 14);
+    int64_t k_block_stride = inputs[2].strides()[0];
+    int64_t k_token_stride = inputs[2].strides()[1];
+    int64_t k_head_stride = inputs[2].strides()[2];
+    int64_t v_block_stride = inputs[3].strides()[0];
+    int64_t v_token_stride = inputs[3].strides()[1];
+    int64_t v_head_stride = inputs[3].strides()[2];
+    enc.set_bytes(k_block_stride, 12);
+    enc.set_bytes(k_token_stride, 13);
+    enc.set_bytes(k_head_stride,  14);
+    enc.set_bytes(v_block_stride, 15);
+    enc.set_bytes(v_token_stride, 16);
+    enc.set_bytes(v_head_stride,  17);
 
     enc.dispatch_threadgroups(
         MTL::Size::Make(plan.grid_x, 1, 1),

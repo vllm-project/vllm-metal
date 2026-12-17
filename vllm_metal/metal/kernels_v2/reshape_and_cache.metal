@@ -4,7 +4,6 @@
 using namespace metal;
 
 // Cache layout: [num_blocks, block_size, num_heads, head_size]
-// Both key and value caches use the same token-contiguous layout.
 // Buffer indices 5 and 6 are left unassigned to preserve the host slot layout.
 template <typename T>
 [[kernel]] void reshape_and_cache(
@@ -18,9 +17,12 @@ template <typename T>
     device const int &num_heads [[buffer(9)]],
     device const int &head_size [[buffer(10)]],
     device const int &block_size [[buffer(11)]],
-    constant int64_t &cache_block_stride [[buffer(12)]],
-    constant int64_t &cache_token_stride [[buffer(13)]],
-    constant int64_t &cache_head_stride [[buffer(14)]],
+    constant int64_t &k_block_stride [[buffer(12)]],
+    constant int64_t &k_token_stride [[buffer(13)]],
+    constant int64_t &k_head_stride [[buffer(14)]],
+    constant int64_t &v_block_stride [[buffer(15)]],
+    constant int64_t &v_token_stride [[buffer(16)]],
+    constant int64_t &v_head_stride [[buffer(17)]],
     uint gid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint threads_per_threadgroup [[threads_per_threadgroup]]) {
@@ -41,14 +43,15 @@ template <typename T>
     const int head_idx = i / head_size;
     const int head_offset = i % head_size;
 
-    const int64_t tgt_idx =
-        block_idx * cache_block_stride +
-        block_offset * cache_token_stride +
-        head_idx * cache_head_stride +
-        head_offset;
+    const int64_t dst_key_idx =
+        block_idx * k_block_stride + block_offset * k_token_stride +
+        head_idx * k_head_stride + head_offset;
+    const int64_t dst_value_idx =
+        block_idx * v_block_stride + block_offset * v_token_stride +
+        head_idx * v_head_stride + head_offset;
 
-    key_cache[tgt_idx] = key[src_key_idx];
-    value_cache[tgt_idx] = value[src_value_idx];
+    key_cache[dst_key_idx] = key[src_key_idx];
+    value_cache[dst_value_idx] = value[src_value_idx];
   }
 }
 
@@ -66,9 +69,12 @@ template <typename T>
       device const int &num_heads [[buffer(9)]],                               \
       device const int &head_size [[buffer(10)]],                              \
       device const int &block_size [[buffer(11)]],                             \
-      constant int64_t &cache_block_stride [[buffer(12)]],                     \
-      constant int64_t &cache_token_stride [[buffer(13)]],                     \
-      constant int64_t &cache_head_stride [[buffer(14)]],                      \
+      constant int64_t &k_block_stride [[buffer(12)]],                         \
+      constant int64_t &k_token_stride [[buffer(13)]],                         \
+      constant int64_t &k_head_stride [[buffer(14)]],                          \
+      constant int64_t &v_block_stride [[buffer(15)]],                         \
+      constant int64_t &v_token_stride [[buffer(16)]],                         \
+      constant int64_t &v_head_stride [[buffer(17)]],                          \
       uint gid [[threadgroup_position_in_grid]],                               \
       uint tid [[thread_position_in_threadgroup]],                             \
       uint threads_per_threadgroup [[threads_per_threadgroup]]);

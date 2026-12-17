@@ -213,6 +213,9 @@ class PagedAttention {
           scalar<int64_t>(enc, 12, kc.stride(0));
           scalar<int64_t>(enc, 13, kc.stride(1));
           scalar<int64_t>(enc, 14, kc.stride(2));
+          scalar<int64_t>(enc, 15, vc.stride(0));
+          scalar<int64_t>(enc, 16, vc.stride(1));
+          scalar<int64_t>(enc, 17, vc.stride(2));
           [enc dispatchThreadgroups:MTLSizeMake(kv_tokens, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
           [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
