@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import itertools
+
 import mlx.core as mx
 import numpy as np
 from mlx_lm.models.bailing_moe_v3 import BailingKDA, ModelArgs
@@ -27,7 +29,7 @@ def test_kda_paged_state_matches_mlx_lm_with_reordering_and_mixed_steps() -> Non
     projection_size = args.num_attention_heads * args.head_dim
     state_cache = make_state_cache(
         num_layers=1,
-        max_seqs=2,
+        max_seqs=3,
         conv_kernel_dim=args.short_conv_kernel_size,
         conv_dim=3 * projection_size,
         num_v_heads=args.num_attention_heads,
@@ -37,14 +39,15 @@ def test_kda_paged_state_matches_mlx_lm_with_reordering_and_mixed_steps() -> Non
         recurrent_dtype=mx.float32,
     )
     wrapper = KDAPagedAttentionWrapper(inner, 0, 0, state_cache)
-    references = [ArraysCache(size=4), ArraysCache(size=4)]
+    references = [ArraysCache(size=4) for _ in range(3)]
 
     for request_order, lengths, grouped_slots, num_decode in (
         ((0, 1), (3, 2), False, 0),
         ((1, 0), (1, 2), True, 1),
         ((0, 1), (1, 1), False, 2),
+        ((1, 0, 2), (1, 1, 3), False, 2),
     ):
-        cu_seqlens = [0, lengths[0], sum(lengths)]
+        cu_seqlens = [0, *itertools.accumulate(lengths)]
         slots = list(request_order)
         x = mx.random.normal((1, cu_seqlens[-1], args.hidden_size)).astype(mx.float32)
         expected = mx.concatenate(
