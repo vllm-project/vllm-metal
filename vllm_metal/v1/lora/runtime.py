@@ -74,8 +74,6 @@ class MetalLoRARuntime:
         lora_config: LoRAConfig | None,
         is_stt: bool,
         speculative_decode_enabled: bool,
-        max_num_seqs: int,
-        max_num_batched_tokens: int,
         max_position_embeddings: int | None,
         encoder: EncoderLoRATarget | None = None,
         weights_mapper: WeightsMapper | None = None,
@@ -98,8 +96,6 @@ class MetalLoRARuntime:
         self._manager = MetalWorkerLoRAManager(
             model=model,
             lora_config=lora_config,
-            max_num_seqs=max_num_seqs,
-            max_num_batched_tokens=max_num_batched_tokens,
             dtype=TORCH_TO_MLX_DTYPE[lora_config.lora_dtype],
             max_position_embeddings=max_position_embeddings,
             encoder=encoder,

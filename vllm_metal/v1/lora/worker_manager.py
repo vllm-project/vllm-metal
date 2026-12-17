@@ -28,8 +28,6 @@ class MetalWorkerLoRAManager:
         self,
         model: nn.Module,
         lora_config: LoRAConfig,
-        max_num_seqs: int,
-        max_num_batched_tokens: int,
         dtype: mx.Dtype,
         max_position_embeddings: int | None = None,
         encoder: EncoderLoRATarget | None = None,
@@ -43,8 +41,6 @@ class MetalWorkerLoRAManager:
         self._mm = MLXLoRAModelManager(
             model,
             lora_config,
-            max_num_seqs,
-            max_num_batched_tokens,
             dtype,
             encoder=encoder,
         )
