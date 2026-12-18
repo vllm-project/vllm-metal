@@ -445,6 +445,10 @@ _LFM2_VL_ARCHITECTURES: frozenset[str] = frozenset({"Lfm2VlForConditionalGenerat
 # d1 checkpoints also declare ``lfm3_vl`` but add decision heads, so match the
 # generative architecture only.
 _LFM3_VL_ARCHITECTURES: frozenset[str] = frozenset({"Lfm3VlForConditionalGeneration"})
+# Text-only models whose definitions exist only in mlx-vlm at the pinned mlx-lm.
+_MLX_VLM_TEXT_MODEL_TYPES: frozenset[str] = frozenset(
+    {"lfm3", "inkling2_loop", "minicpm5_moe"}
+)
 # Families ``build_multimodal_adapter`` has a native adapter for.
 _NativeMultimodalFamily = Literal[
     "qwen3_vl", "paddleocr_vl", "lfm3_audio", "lfm3_vl", "lfm2_vl"
@@ -473,10 +477,8 @@ class DefaultModelAdapter(ModelAdapter):
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
     ) -> Literal["mlx-lm", "mlx-vlm"]:
-        if is_multimodal or getattr(hf_config, "model_type", None) in (
-            "lfm3",
-            "inkling2_loop",
-        ):
+        model_type = getattr(hf_config, "model_type", None)
+        if is_multimodal or model_type in _MLX_VLM_TEXT_MODEL_TYPES:
             return "mlx-vlm"
         return "mlx-lm"
 
@@ -807,10 +809,31 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
     def supports_intermediate_forward(self, model: Any) -> bool:
         """Whether :meth:`intermediate_forward` can run *model*.
 
-        A capability probe for the runner to resolve once at load time; the
-        full-logits forward is the working default whenever it is ``False``.
+        A capability probe for the runner to resolve once at load time, before
+        a paged context is installed; the full-logits forward is the working
+        default whenever it is ``False``. A callable body is not enough: some
+        take extra required arguments or return a tuple (mlx-vlm's MiniCPM5),
+        so run it on one token.
         """
-        return self._transformer_body(model) is not None
+        if self._transformer_body(model) is None:
+            return False
+        try:
+            hidden_states = self._forward_target_hidden_states(
+                model, mx.zeros((1, 1), dtype=mx.int32), cache=None
+            )
+            supported = isinstance(hidden_states, mx.array)
+            if supported:
+                mx.eval(hidden_states)
+        except Exception:
+            supported = False
+
+        if not supported:
+            logger.info(
+                "Metal: %s transformer body cannot run without its output head; "
+                "intermediate prefill chunks use the full forward.",
+                type(model).__name__,
+            )
+        return supported
 
     def intermediate_forward(
         self,
