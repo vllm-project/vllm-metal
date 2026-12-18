@@ -575,7 +575,6 @@ class BlockDraftProposer:
             tokens = self._drafts[width](anchor_array, rows, anchor_features)
         else:
             tokens = self._drafts[width](anchor_array, rows)
-        # Let EngineCore queue the current output before waiting for the next
-        # draft in take_draft_token_ids().
-        mx.async_eval(tokens, *cache.storage.buffers)
-        return PendingDraftTokens(req_ids, tokens, limits)
+        return PendingDraftTokens(
+            req_ids, tokens, buffers=cache.storage.buffers, limits=limits
+        )

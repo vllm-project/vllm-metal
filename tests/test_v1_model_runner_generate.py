@@ -413,11 +413,21 @@ class TestV1MetalModelRunnerSampleTokens:
         assert out is draft_token_ids
         assert runner._draft_token_ids is None
 
+    def test_take_pending_draft_notifies_proposer_at_handoff(self) -> None:
+        runner = self._make_runner()
+        record_writes = Mock()
+        runner._draft_token_ids = PendingDraftTokens(
+            ["req"], mx.array([[1, 2]]), on_ready=record_writes
+        )
+        record_writes.assert_not_called()
+
+        assert runner.take_draft_token_ids() == DraftTokenIds(["req"], [[1, 2]])
+        record_writes.assert_called_once_with([[1, 2]])
+
     def test_take_pending_draft_preserves_row_budgets_and_edits(self) -> None:
         runner = self._make_runner()
         tokens = mx.array([[1, 2], [3, 4]])
-        mx.async_eval(tokens)
-        pending = PendingDraftTokens(["short", "long"], tokens, [1, 2])
+        pending = PendingDraftTokens(["short", "long"], tokens, limits=[1, 2])
         runner._draft_token_ids = pending
         # A rejection probe can replace a proposal before the scheduler takes it.
         pending.draft_token_ids[0][0] = 5
@@ -1061,7 +1071,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                     [[seed.token_id for seed in seeds]], dtype=mx.int32
                 )
                 captured["embeddings"] = embed_target_tokens(input_ids).tolist()
-                return [[42, 43, 44]]
+                return mx.array([[42, 43, 44]])
 
         class Adapter:
             def target_input_embeddings(self, model, input_ids):
@@ -1099,6 +1109,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         )
 
         output = runner.sample_tokens(grammar_output=None)
+        assert isinstance(runner._draft_token_ids, PendingDraftTokens)
         draft_token_ids = runner.take_draft_token_ids()
 
         assert output is not None
@@ -1197,7 +1208,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                     mx.array([[seed.token_id for seed in seeds]], dtype=mx.int32)
                 )
                 captured["seeds"] = seeds
-                return [[43]]
+                return mx.array([[43]])
 
         class Adapter:
             def target_input_embeddings(self, model, input_ids):
