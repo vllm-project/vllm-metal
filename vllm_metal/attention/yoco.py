@@ -448,14 +448,22 @@ def _gemma4_text_fast_prefill_call(
 
     selected = mx.array(meta.selected_query_indices, dtype=mx.int32)
     cross_h = h[:, selected, :]
+    # Ordinary decode rows keep their leading position and context lengths in
+    # the reduced batch, so shared layers can take the self-decoder's decode
+    # routing. Expanded verify windows stay unmarked.
+    ordinary_decode = ctx.num_decode_tokens == ctx.num_decode_requests
     reduced_ctx = PagedAttentionContext(
         slot_mapping=meta.slot_mapping,
         block_tables=meta.block_tables,
         context_lens=meta.context_lens,
         offsets=meta.offsets,
         cu_seqlens=meta.cu_seqlens,
+        num_decode_requests=ctx.num_decode_requests if ordinary_decode else 0,
+        num_decode_tokens=ctx.num_decode_tokens if ordinary_decode else 0,
+        max_decode_context_len=(ctx.max_decode_context_len if ordinary_decode else 0),
         kv_groups=reduced_kv_groups,
         tq_prefill_workspace_bytes=ctx.tq_prefill_workspace_bytes,
+        gqa_disabled=ctx.gqa_disabled,
     )
 
     set_context(reduced_ctx)
