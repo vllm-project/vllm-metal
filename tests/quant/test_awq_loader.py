@@ -74,7 +74,14 @@ class TestConfigDetection:
     def test_revision_reaches_config_and_weight_loaders(
         self, monkeypatch, tmp_path, revision
     ):
-        config_dir = _write_config(tmp_path, {"quantization_config": _AWQ_INNER})
+        aliased = {
+            "quant_method": "awq",
+            "w_bit": 4,
+            "q_group_size": 128,
+            "zero_point": True,
+            "version": "GEMM",
+        }
+        config_dir = _write_config(tmp_path, {"quantization_config": aliased})
         download = Mock(return_value=str(config_dir / "config.json"))
         load = Mock(return_value=(nn.Module(), None))
         monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
@@ -208,21 +215,3 @@ class TestConfigDetection:
         )
         with pytest.raises(UnsupportedQuantizationConfigError):
             AWQQuantLoader.for_model(str(model_dir))
-
-    def test_accepts_aliased_config(self, tmp_path):
-        """``for_model`` runs ``normalize_quant_config`` on detection,
-        so an AutoAWQ-style aliased config (``w_bit``, ``q_group_size``,
-        uppercase ``GEMM``) yields a valid loader rather than raising.
-        """
-        aliased = {
-            "quant_method": "awq",
-            "w_bit": 4,
-            "q_group_size": 128,
-            "zero_point": True,
-            "version": "GEMM",
-        }
-        model_dir = _write_config(
-            tmp_path,
-            {"model_type": "qwen2", "quantization_config": aliased},
-        )
-        assert AWQQuantLoader.for_model(str(model_dir)) is not None
