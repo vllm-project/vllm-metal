@@ -1,12 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for ``AWQQuantLoader``.
-
-``TestConfigDetection`` covers ``for_model``: AWQ accept, non-AWQ silent
-decline, GPTQ explicit reject, ``text_config`` fallback, alias
-normalization, Hub-fetch-error propagation.
-
-Pure helpers; no model load, no downloads.
-"""
+"""Offline tests for AWQ checkpoint detection and loading."""
 
 from __future__ import annotations
 
@@ -14,10 +7,14 @@ import json
 from pathlib import Path
 from unittest.mock import Mock
 
+import mlx.core as mx
 import mlx.nn as nn
 import pytest
 from huggingface_hub.utils import HFValidationError
+from mlx.utils import tree_flatten
+from mlx_lm.models import qwen3
 
+from tests.tiny_configs import TINY_QWEN3_CONFIG
 from vllm_metal.quant.awq_config import UnsupportedQuantizationConfigError
 from vllm_metal.quant.awq_loader import AWQQuantLoader
 
@@ -34,6 +31,40 @@ def _write_config(tmp_path: Path, config: dict) -> Path:
     """Drop a config.json into ``tmp_path`` and return the directory."""
     (tmp_path / "config.json").write_text(json.dumps(config))
     return tmp_path
+
+
+def test_load_preserves_awq_scales_and_zero_points(tmp_path: Path) -> None:
+    """Probe one input per group through a real AWQ output projection."""
+    group_size = _AWQ_INNER["group_size"]
+    config = dict(
+        TINY_QWEN3_CONFIG,
+        hidden_size=2 * group_size,
+        num_hidden_layers=1,
+        vocab_size=8,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        tie_word_embeddings=False,
+        quantization_config=_AWQ_INNER,
+    )
+    _write_config(tmp_path, config)
+    args = qwen3.ModelArgs.from_dict(config)
+    weights = dict(tree_flatten(qwen3.Model(args).parameters()))
+    del weights["lm_head.weight"]
+    # Each word packs weights 0..7 in AWQ order (0, 2, 4, 6, 1, 3, 5, 7).
+    # The two groups use zero points 1 and 2 across all eight outputs.
+    weights["lm_head.qweight"] = mx.full((args.hidden_size, 1), 0x75316420, mx.int32)
+    weights["lm_head.qzeros"] = mx.array([[0x11111111], [0x22222222]])
+    weights["lm_head.scales"] = mx.array([[0.5] * 8, [2.0] * 8], mx.float16)
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+
+    loader = AWQQuantLoader.for_model(str(tmp_path))
+    assert loader is not None
+    model = loader.load(str(tmp_path))
+    inputs = mx.eye(args.hidden_size, dtype=mx.float16)[::group_size]
+    assert model.lm_head(inputs).tolist() == [
+        [-0.5, 0, 0.5, 1, 1.5, 2, 2.5, 3],
+        [-4, -2, 0, 2, 4, 6, 8, 10],
+    ]
 
 
 class TestConfigDetection:
@@ -156,14 +187,6 @@ class TestConfigDetection:
         with pytest.raises(UnsupportedQuantizationConfigError) as excinfo:
             AWQQuantLoader.for_model(str(model_dir))
         assert "GPTQ" in str(excinfo.value)
-
-    def test_returns_loader_for_awq(self, tmp_path):
-        """AWQ checkpoint: ``for_model`` returns a configured loader."""
-        model_dir = _write_config(
-            tmp_path,
-            {"model_type": "qwen2", "quantization_config": _AWQ_INNER},
-        )
-        assert AWQQuantLoader.for_model(str(model_dir)) is not None
 
     def test_propagates_reject_via_text_config(self, tmp_path):
         """The text_config fallback must surface reject errors too;
