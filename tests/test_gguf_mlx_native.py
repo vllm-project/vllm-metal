@@ -52,6 +52,7 @@ AFFINE_QTYPES = [
     *KQUANT_QTYPES,
     *IQ4_QTYPES,
     GGMLQuantizationType.IQ3_S,
+    GGMLQuantizationType.TQ1_0,
 ]
 
 
@@ -326,6 +327,62 @@ def test_kquant_embedding_matches_oracle_rows_exactly(qtype):
 
     # float32 scales dequantize in float32, so the rows are bit-exact.
     assert np.array_equal(np.array(out), oracle[np.array([0, 3, 7])])
+
+
+def _make_tq1_0_tensor(shape=(8, 512)) -> tuple:
+    weight = np.random.default_rng(0).standard_normal(shape).astype(np.float32)
+    raw = gguf.quants.quantize(weight, GGMLQuantizationType.TQ1_0)
+    qt = GGUFMLXQuantizedTensor.from_raw_blocks(raw, shape, GGMLQuantizationType.TQ1_0)
+    oracle = gguf.quants.dequantize(raw, GGMLQuantizationType.TQ1_0).astype(np.float32)
+    return qt, oracle
+
+
+def test_tq1_0_contract_uses_group_128():
+    qt, _ = _make_tq1_0_tensor()
+
+    assert qt.qweight_type is GGMLQuantizationType.TQ1_0
+    assert qt.bits == 2
+    assert qt.group_size == 128
+    assert qt.qweight.shape == (8, 512 // 16)
+    assert qt.scales.shape == (8, 512 // 128)
+    assert qt.biases.shape == (8, 512 // 128)
+    assert qt.scales.dtype == mx.float16
+    assert qt.biases.dtype == mx.float16
+
+
+def test_tq1_0_matmul_matches_dense_oracle_f32():
+    qt, oracle = _make_tq1_0_tensor()
+    x = mx.random.normal((3, qt.in_features)).astype(mx.float32)
+
+    out = qt.matmul(x)
+    expected = mx.matmul(x, mx.array(oracle).T, stream=mx.cpu)
+    mx.eval(out, expected)
+
+    ref_max = float(mx.max(mx.abs(expected)))
+    np.testing.assert_allclose(
+        np.array(out), np.array(expected), rtol=0, atol=ref_max * 4e-6
+    )
+
+
+def test_tq1_0_embedding_matches_oracle_rows_exactly():
+    qt, oracle = _make_tq1_0_tensor()
+    ids = mx.array([0, 3, 7], dtype=mx.int32)
+
+    out = qt.embedding(ids, output_dtype=mx.float32)
+    mx.eval(out)
+
+    assert np.array_equal(np.array(out), oracle[np.array([0, 3, 7])])
+
+
+def test_tq1_0_rejects_packed_dim_for_group_128():
+    # One 128-element group at 2 bits is 8 uint32 words, not 2.
+    with pytest.raises(ValueError, match="inconsistent"):
+        GGUFMLXQuantizedTensor(
+            qweight=mx.zeros((4, 2), dtype=mx.uint32),
+            scales=mx.zeros((4, 1), dtype=mx.float16),
+            biases=mx.zeros((4, 1), dtype=mx.float16),
+            qweight_type=GGMLQuantizationType.TQ1_0,
+        )
 
 
 @pytest.mark.parametrize("qtype", KQUANT_QTYPES)
