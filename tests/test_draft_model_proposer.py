@@ -26,6 +26,8 @@ from tests.stub_runner import adopt_draft_group
 from vllm_metal.attention.context import OffsetCache, get_context
 from vllm_metal.hub import HubCache
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
+from vllm_metal.v1.sampling import Sampler
+from vllm_metal.v1.sampling_batch import SamplingContext
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController, draft_model_proposer
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftDims, DraftModelProposer
 from vllm_metal.v1.spec_decode.proposer import ProposeContext
@@ -257,8 +259,10 @@ def _context(
     request_states: dict[str, RequestState],
     *,
     num_speculative_tokens: int = 1,
+    vocab_size: int = VOCAB_SIZE,
 ) -> ProposeContext:
     return ProposeContext(
+        sampling_ctx=SamplingContext(Sampler(), vocab_size),
         target_hidden_states=None,
         decode_reqs=[(req_id, state)],
         decode_segments=[],
@@ -306,6 +310,7 @@ def _prefills_context(
         for req_id, token_ids in prefills
     ]
     return ProposeContext(
+        sampling_ctx=SamplingContext(Sampler(), VOCAB_SIZE),
         target_hidden_states=None,
         decode_reqs=[],
         decode_segments=[],
@@ -462,6 +467,7 @@ def test_intermediate_prefill_chunk_ingests_without_drafting() -> None:
     )
     state = _request_state(scheduler_block_ids=[0])
     ctx = ProposeContext(
+        sampling_ctx=SamplingContext(Sampler(), VOCAB_SIZE),
         target_hidden_states=None,
         decode_reqs=[],
         decode_segments=[],

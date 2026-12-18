@@ -32,6 +32,7 @@ if TYPE_CHECKING:
         PrefillRequest,
         RequestState,
     )
+    from vllm_metal.v1.sampling_batch import SamplingContext
     from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
 
@@ -62,11 +63,11 @@ def validate_scheduler_blocks(
 class ProposeContext:
     """Per-step state a proposer may consume to draft the next tokens.
 
-    Carries everything computed during target sampling that a drafter needs.
-    Long-lived collaborators (models, caches, the assistant runtime) are held
-    by the proposer implementation itself, not here.
+    The sampling context is shared with target sampling for this step.
+    Proposers retain their own models, caches and assistant runtimes.
     """
 
+    sampling_ctx: SamplingContext
     target_hidden_states: mx.array | None
     decode_reqs: Sequence[tuple[str, RequestState]]
     decode_segments: Sequence[PagedDecodeSegment]

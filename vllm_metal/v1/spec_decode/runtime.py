@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS
+from vllm_metal.v1.sampling_batch import params_allow_plain_argmax
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 
 if TYPE_CHECKING:
@@ -297,7 +297,7 @@ class SpeculativeDecodeController:
             decode_token_ids,
             strict=True,
         ):
-            if not sampled_ids or not self.can_draft_greedy(req_id, state, sampled_ids):
+            if not sampled_ids or not self.can_draft_greedy(state, sampled_ids):
                 continue
             accepted_offset = len(sampled_ids) - 1
             seeds.append(
@@ -316,9 +316,7 @@ class SpeculativeDecodeController:
             if result_mode == "intermediate":
                 continue
             state = request_states.get(prefill.req_id)
-            if state is None or not self.can_draft_greedy(
-                prefill.req_id, state, (token_id,)
-            ):
+            if state is None or not self.can_draft_greedy(state, (token_id,)):
                 continue
             prefill_end = cu_seqlens[num_decode_segments + i + 1]
             seeds.append(
@@ -335,7 +333,6 @@ class SpeculativeDecodeController:
 
     def can_draft_greedy(
         self,
-        req_id: str,
         request_state: _SpecDecodeRequestStateLike,
         sampled_ids: Sequence[int],
     ) -> bool:
@@ -353,11 +350,9 @@ class SpeculativeDecodeController:
             token in (sampling_params.stop_token_ids or ()) for token in sampled_ids
         ):
             return False
-        try:
-            self._validate_greedy_sampling([(req_id, request_state)])
-        except NotImplementedError:
-            return False
-        return True
+        return params_allow_plain_argmax(
+            sampling_params, request_state.generated_tokens
+        )
 
     def draft_eligible_requests(
         self,
@@ -389,7 +384,7 @@ class SpeculativeDecodeController:
         ):
             if not sampled_ids:
                 continue
-            if not self.can_draft_greedy(req_id, state, sampled_ids):
+            if not self.can_draft_greedy(state, sampled_ids):
                 continue
             eligible.append((req_id, state))  # type: ignore[arg-type]
             seen.add(req_id)
@@ -401,7 +396,7 @@ class SpeculativeDecodeController:
                 continue
             state = request_states.get(prefill.req_id)
             if state is None or not self.can_draft_greedy(
-                prefill.req_id, state, (prefill_token_ids[i],)
+                state, (prefill_token_ids[i],)
             ):
                 continue
             eligible.append((prefill.req_id, state))  # type: ignore[arg-type]
@@ -412,28 +407,16 @@ class SpeculativeDecodeController:
         self,
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
     ) -> None:
-        for _, request_state in decode_reqs:
-            sampling_params = request_state.sampling_params
-            unsupported = (
-                sampling_params.temperature >= GREEDY_TEMPERATURE_EPS
-                or sampling_params.top_k > 0
-                or sampling_params.top_p != 1.0
-                or sampling_params.frequency_penalty != 0.0
-                or sampling_params.presence_penalty != 0.0
-                or sampling_params.repetition_penalty != 1.0
-                or sampling_params.num_logprobs is not None
-                or bool(sampling_params.allowed_token_ids)
-                or bool(sampling_params.bad_words_token_ids)
-                or bool(sampling_params.logit_bias)
-                or request_state.generated_tokens < sampling_params.min_tokens
+        if not all(
+            params_allow_plain_argmax(state.sampling_params, state.generated_tokens)
+            for _, state in decode_reqs
+        ):
+            raise NotImplementedError(
+                "Speculative decode verification on Metal currently "
+                "supports greedy sampling only (temperature=0, no "
+                "penalties, constraints, logprobs, or logit_bias, and "
+                "not before a request reaches min_tokens)."
             )
-            if unsupported:
-                raise NotImplementedError(
-                    "Speculative decode verification on Metal currently "
-                    "supports greedy sampling only (temperature=0, no "
-                    "penalties, constraints, logprobs, or logit_bias, and "
-                    "not before a request reaches min_tokens)."
-                )
 
 
 __all__ = [

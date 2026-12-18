@@ -113,6 +113,7 @@ from vllm_metal.v1.prompt_logprobs import (
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
+    SamplingContext,
     create_request_generator,
     native_sampling_key,
     sample_decode_tokens,
@@ -1795,6 +1796,7 @@ class MetalModelRunner:
         decode_req_ids: list[str] = []
         decode_params: list[SamplingParams] = []
         decode_output_lengths: list[int] = []
+        decode_generator_rows: list[int] = []
         for req_id in cached_reqs.req_ids:
             state = self._request_states.get(req_id)
             if state is None:
@@ -1807,6 +1809,8 @@ class MetalModelRunner:
                 has_mm_decode = True
             decode_req_ids.append(req_id)
             if state.sampling_params is not None:
+                if state.generator is not None:
+                    decode_generator_rows.append(len(decode_params))
                 decode_params.append(state.sampling_params)
                 decode_output_lengths.append(len(state.token_ids) - state.prompt_len)
 
@@ -1848,10 +1852,11 @@ class MetalModelRunner:
                 )
             ),
             native_random=(
-                self._native_sampling_enabled
-                and not states_missing
-                and SamplingBatch.params_allow_native_random(
-                    decode_params, decode_output_lengths
+                not states_missing
+                and self._sampling_context().can_use_native_random(
+                    decode_params,
+                    decode_output_lengths,
+                    generator_rows=decode_generator_rows,
                 )
             ),
         )
@@ -1875,6 +1880,16 @@ class MetalModelRunner:
         )
         self._native_sampling_step += 1
         return key
+
+    def _sampling_context(self, *, allow_native_random: bool = True) -> SamplingContext:
+        return SamplingContext(
+            sampler=self._sampler,
+            vocab_size=self._vocab_size,
+            next_engine_rng_key=(
+                self._next_native_sample_key if self._native_sampling_enabled else None
+            ),
+            allow_native_random=allow_native_random,
+        )
 
     def _sample_paged_batch(
         self,
@@ -1979,77 +1994,49 @@ class MetalModelRunner:
             )
 
         # ---- sample tokens ----
-        vocab_size = self._vocab_size
-        # Draft rows use the greedy verifier below. Only plain decode rows
-        # and completed prefills can use the native sampling key.
-        next_native_rng_key = (
-            self._next_native_sample_key
-            if self._native_sampling_enabled
-            and grammar_output is None
-            and not scheduler_output.has_structured_output_requests
-            else None
+        sampling_ctx = self._sampling_context(
+            allow_native_random=(
+                grammar_output is None
+                and not scheduler_output.has_structured_output_requests
+            )
         )
         decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
         decode_logprobs_rows: list[LogprobsLists | None] = [None for _ in decode_reqs]
         if has_scheduled_drafts:
-            spec_items = [
-                (i, req, segment)
-                for i, (req, segment) in enumerate(
-                    zip(decode_reqs, decode_segments, strict=True)
-                )
-                if segment.draft_token_ids
-            ]
-            if spec_items:
-                spec_token_ids = self._spec_decode_controller.verify_greedy(
-                    logits,
-                    [req for _, req, _ in spec_items],
-                    [segment for _, _, segment in spec_items],
-                )
-                for (decode_index, _, _), sampled_ids in zip(
-                    spec_items,
-                    spec_token_ids,
-                    strict=True,
-                ):
-                    decode_token_ids[decode_index] = sampled_ids
+            spec_items = []
+            plain_items = []
+            for i, (req, segment) in enumerate(
+                zip(decode_reqs, decode_segments, strict=True)
+            ):
+                if segment.draft_token_ids:
+                    spec_items.append((i, req, segment))
+                else:
+                    plain_items.append((i, req, segment))
 
-            plain_items = [
-                (i, req, segment)
-                for i, (req, segment) in enumerate(
-                    zip(decode_reqs, decode_segments, strict=True)
-                )
-                if not segment.draft_token_ids
-            ]
+            plain_batch = None
             if plain_items:
+                plain_batch = sampling_ctx.make_decode_batch(
+                    [req for _, req, _ in plain_items]
+                )
+
+            spec_reqs = [req for _, req, _ in spec_items]
+            spec_segments = [segment for _, _, segment in spec_items]
+            spec_token_ids = self._spec_decode_controller.verify_greedy(
+                logits, spec_reqs, spec_segments
+            )
+            for (decode_index, _, _), sampled_ids in zip(
+                spec_items,
+                spec_token_ids,
+                strict=True,
+            ):
+                decode_token_ids[decode_index] = sampled_ids
+
+            if plain_batch is not None:
                 plain_logits = mx.stack(
                     [logits[0, segment.start_row, :] for _, _, segment in plain_items]
                 )
-                plain_reqs = [req for _, req, _ in plain_items]
-                sampling_params_list = [
-                    state.sampling_params for _, state in plain_reqs
-                ]
-                prompt_token_ids_list = [
-                    state.token_ids[: state.prompt_len] for _, state in plain_reqs
-                ]
-                output_tokens_list = [
-                    state.token_ids[state.prompt_len :] for _, state in plain_reqs
-                ]
-                generators = {
-                    i: state.generator
-                    for i, (_, state) in enumerate(plain_reqs)
-                    if state.generator is not None
-                }
-                plain_batch = SamplingBatch(
-                    sampling_params_list,
-                    prompt_token_ids_list,
-                    output_tokens_list,
-                    vocab_size=vocab_size,
-                    generators=generators,
-                )
                 plain_result = sample_from_logits(
-                    plain_logits,
-                    plain_batch,
-                    self._sampler,
-                    next_native_rng_key=next_native_rng_key,
+                    plain_logits, plain_batch, sampling_ctx
                 )
                 for plain_index, (decode_index, _, _) in enumerate(plain_items):
                     decode_token_ids[decode_index] = [
@@ -2062,12 +2049,7 @@ class MetalModelRunner:
             decode_logprobs = SamplingBatch.merge_logprobs_rows(decode_logprobs_rows)
         else:
             decode_result = sample_decode_tokens(
-                logits,
-                decode_reqs,
-                num_decode_tokens,
-                self._sampler,
-                vocab_size=vocab_size,
-                next_native_rng_key=next_native_rng_key,
+                logits, decode_reqs, num_decode_tokens, sampling_ctx
             )
             decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
             decode_logprobs = decode_result.logprobs
@@ -2076,9 +2058,7 @@ class MetalModelRunner:
             prefill_reqs,
             logits_cu_seqlens,
             num_decode_segments,
-            self._sampler,
-            vocab_size=vocab_size,
-            next_native_rng_key=next_native_rng_key,
+            sampling_ctx,
         )
 
         # ---- update decode state ----
@@ -2153,6 +2133,7 @@ class MetalModelRunner:
 
         num_speculative_tokens = scheduler_output.num_spec_tokens_to_schedule
         draft_ctx = ProposeContext(
+            sampling_ctx=sampling_ctx,
             target_hidden_states=target_hidden_states,
             target_aux_hidden_states=paged_state.target_aux_hidden_states,
             decode_reqs=decode_reqs,
@@ -3330,11 +3311,19 @@ class MetalModelRunner:
         tokens = SamplingBatch.native_sample_tokens(
             logits[0, : len(decode_reqs), :],
             [state.sampling_params for _, state in decode_reqs],
-            next_native_rng_key=(
-                self._next_native_sample_key if self._native_sampling_enabled else None
-            ),
+            sampling_ctx=self._sampling_context(),
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
+            generator_rows=(
+                i
+                for i, (_, state) in enumerate(decode_reqs)
+                if state.generator is not None
+            ),
         )
+        if tokens is None:
+            raise RuntimeError(
+                "Deferred sampling requires a native-greedy or native-random "
+                "eligible batch."
+            )
         # Submit now: the token buffer is scheduled right after this step's
         # forward and ahead of the next step's encode, so the deferred
         # resolve is a pure wait on already-queued GPU work.
