@@ -188,6 +188,6 @@ def spy_group(monkeypatch) -> SpyTransferGroup:
     monkeypatch.setattr(
         mr.MetalModelRunner,
         "_kv_connector_driver",
-        upstream.ActiveKVConnector(VllmConfig(), {}),
+        mr._build_kv_connector_driver(VllmConfig(), None, {}),
     )
     return group
