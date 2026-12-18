@@ -33,7 +33,7 @@ constexpr int kPartitionSize = VLLM_METAL_PARTITION_SIZE;
 enum class PagedDispatch {
   None, GqaDecode, PerToken, SplitKv, Window, WindowSplitKv, NaxPrefill,
   TiledPrefill, MixedPrefillDecode, MixedNaxPrefillDecode,
-  NaxGroupedPrefill, Count
+  NaxGroupedPrefill, TurboQuantDecode, Count
 };
 // Process-wide test diagnostic naming why a non-NAX/non-Tiled batch ran
 // `paged_attention` instead of `GqaDecode`.
@@ -46,11 +46,9 @@ enum class PagedFallbackReason {
   UnsupportedDtype,
   LogitSoftcap,
   ZeroSlidingWindow,
-  TurboQuantSlidingWindow,
   UnsupportedGeometry,
   MissingLengthPlan,
   UnknownGpuCores,
-  BelowWorkBudget,
   ScratchLimit,
   ReducerThreadgroupMemory,
 };
@@ -156,15 +154,43 @@ static GqaDecodeLengthPlan gqa_decode_length_plan(const Lengths& context_lens) {
   return plan;
 }
 
+// A launch past the pipeline's thread limit writes nothing, so refuse it.
+inline void check_threadgroup_size(
+    const MTL::ComputePipelineState* kernel, int threads,
+    const std::string& name) {
+  const auto limit = kernel->maxTotalThreadsPerThreadgroup();
+  if (static_cast<NS::UInteger>(threads) > limit) {
+    throw std::runtime_error(
+        name + " needs " + std::to_string(threads) +
+        " threads per threadgroup, but its pipeline allows " +
+        std::to_string(limit));
+  }
+}
+
+void record_paged_dispatch(
+    PagedDispatch family, int gqa_partition = 0, int gqa_requests = 0,
+    int nax_heads_per_tg = 0,
+    PagedFallbackReason fallback_reason = PagedFallbackReason::None,
+    int gqa_partitions = 0);
+void validate_window_seqlen_q(
+    const array& query, const array& cu_seqlens_q, int window_seqlen_q);
+void validate_gqa_length_plan(
+    const GqaDecodeLengthPlan& plan, const array& query, const array& seq_lens,
+    const array& cu_seqlens_q, int max_seq_len, int num_decode_requests,
+    int num_decode_tokens, int max_decode_context_len);
+bool gqa_scratch_fits(
+    int requests, int heads, int64_t partitions, int head_size, size_t item_size,
+    const std::vector<int64_t>* offsets = nullptr);
+std::shared_ptr<const std::vector<int64_t>> gqa_compact_offsets(
+    const GqaDecodeLengthPlan& plan, int partition_size, int64_t max_partitions);
+array make_paged_attention_temp(
+    metal::CommandEncoder& enc, Shape shape, Dtype dtype);
 bool gqa_decode_geometry_supported(int num_heads, int num_kv_heads,
                                    int head_size, int block_size);
 bool gqa_decode_kernel_supported(int num_heads, int num_kv_heads,
                                  int head_size, int block_size);
 std::string gqa_decode_kernel_name(
     const std::string& dtype, int head_size, int block_size);
-std::string gqa_decode_tq_kernel_name(
-    const std::string& dtype, const std::string& k_cache_dtype, int head_size,
-    int block_size);
 int gqa_decode_plan_for_lengths(
     int num_heads, int num_kv_heads, int head_size,
     const GqaDecodeLengthPlan& plan, int gpu_cores, int block_size,
@@ -179,12 +205,7 @@ array paged_attention_primitive_fn(
     const array& block_tables, const array& seq_lens,
     const array& cu_seqlens_q,
     int block_size, int max_seq_len, int sliding_window,
-    bool use_turboquant = false, const std::string& quant_type = "",
-    const array* key_scale_cache = nullptr,
-    const array* value_scale_cache = nullptr,
-    const array* key_zero_cache = nullptr,
-    const array* v_centroids = nullptr,
-    int v_bits = 3, int window_seqlen_q = 1,
+    int window_seqlen_q = 1,
     const array* sinks = nullptr,
     const array* mm_prefix_ranges = nullptr,
     int num_decode_requests = -1,
@@ -196,6 +217,24 @@ array paged_attention_primitive_fn(
     int forced_gqa_partition_size = 0,
     const array* relative_bias = nullptr,
     bool block_anchored_window = false);
+array turboquant_paged_attention_primitive_fn(
+    const array& query,
+    const array& key_cache, const array& value_cache,
+    int num_kv_heads, float scale, float softcap,
+    const array& block_tables, const array& seq_lens,
+    const array& cu_seqlens_q,
+    int block_size, int max_seq_len, int sliding_window,
+    const array& key_scale_cache, const array& value_scale_cache,
+    const array& key_zero_cache, const array& v_centroids,
+    const std::string& quant_type, int v_bits = 3,
+    int window_seqlen_q = 1,
+    const array* sinks = nullptr,
+    const array* mm_prefix_ranges = nullptr,
+    int num_decode_requests = -1,
+    int num_decode_tokens = 0,
+    int max_decode_context_len = 0,
+    const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
+    int forced_partition_size = 0);
 std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
     const array& key, const array& value,
     const array& key_cache, const array& value_cache,

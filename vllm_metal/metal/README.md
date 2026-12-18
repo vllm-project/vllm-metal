@@ -12,7 +12,8 @@ the [vLLM project](https://github.com/vllm-project/vllm) (Apache-2.0).
 vLLM-project Apache-2.0 sources. `pagedattention_nax.metal` adapts MLX's
 `steel_attention_nax` (MIT, © 2025 Apple Inc.).
 `gdn_recurrent_prefill.metal` adapts mlx-lm's packed recurrence layout
-(MIT, © 2025 Apple Inc.).
+(MIT, © 2025 Apple Inc.). `qsa_sparse_attention.metal` adapts mlx-vlm's indexed
+QSA kernel (MIT, © 2025 Prince Canuma).
 
 ## How the shaders are compiled
 
@@ -30,7 +31,8 @@ Source builds require the `build` extra and the Xcode Metal toolchain.
 
 | Library | Source builder | Concatenated sources (in order) |
 |---------|----------------|----------------------------------|
-| **v2 paged attention** | `_build_v2_paged_attention_source` | `#define VLLM_METAL_PARTITION_SIZE` · `#define VLLM_METAL_PA_WINDOW_ROWS` · `#define VLLM_METAL_KERNEL_HEAD_SIZES` · `#define VLLM_METAL_TQ_HEAD_SIZES` · `utils.metal` · `turboquant.metal` · `reshape_and_cache.metal` · `pagedattention.metal` · `pagedattention_tiled.metal` |
+| **v2 paged attention** | `_build_v2_paged_attention_source` | `#define VLLM_METAL_PARTITION_SIZE` · `#define VLLM_METAL_PA_WINDOW_ROWS` · `#define VLLM_METAL_KERNEL_HEAD_SIZES` · `utils.metal` · `reshape_and_cache.metal` · `pagedattention.metal` · `pagedattention_tiled.metal` |
+| **TurboQuant** | `_build_turboquant_source` | `#define VLLM_METAL_PARTITION_SIZE` · `#define VLLM_METAL_TQ_HEAD_SIZES` · `utils.metal` · `turboquant.metal` |
 | **GDN state operations** | `_build_gdn_source` | `utils.metal` · `gdn_conv1d_update.metal` · `gdn_linear_attention.metal` · `gdn_state_scatter.metal` · `inkling_short_conv.metal` |
 | **MLA** | `_build_mla_paged_attention_source` | `utils.metal` · `mla.metal` |
 | **Sampling** | `_build_sampling_source` | `sampling.metal` · `sampling_filter.metal` |
@@ -38,8 +40,8 @@ Source builds require the `build` extra and the Xcode Metal toolchain.
 
 ### 2. `mx.fast.metal_kernel` snippets: `attention/impls/gdn_lazy.py`
 
-The lazy GDN decode/prefill paths and GGUF helpers compile the following shaders
-directly through MLX, via `_read_v2_metal_source`:
+The lazy GDN decode/prefill paths, QSA sparse attention and GGUF helpers compile
+the following shaders directly through MLX, via `_read_v2_metal_source`:
 
 | Shader | Compiled kernel name |
 |--------|----------------------|
@@ -47,6 +49,7 @@ directly through MLX, via `_read_v2_metal_source`:
 | `gdn_recurrent_decode.metal` | `gdn_recurrent_decode_v2` |
 | `gdn_recurrent_prefill.metal` | `gdn_recurrent_prefill_v2` |
 | `gguf_raw_block.metal` | `gguf_raw_simd_{dequant,qmv,gather_qmv}` |
+| `qsa_sparse_attention.metal` | `qsa_sparse_attention` |
 
 Recurrent prefill uses one source with a compile-time `Packed` parameter. Within
 the existing lazy prefill eligibility checks, key head dimension 128 and value
@@ -75,6 +78,7 @@ pure decode retains its existing kernel. There is no separate packed user switch
 | `gdn_recurrent_decode.metal` | Lazy GDN decode: recurrent state update. |
 | `gdn_recurrent_prefill.metal` | Lazy GDN prefill: recurrent state updates over packed sequences. |
 | `gguf_raw_block.metal` | SIMD-cooperative GGUF Q2_K/Q3_K/Q6_K dequant, QMV, and MoE gather-QMV kernels. |
+| `qsa_sparse_attention.metal` | Qwen4 QSA attention over each query's selected key groups on paged K/V. Adapted from mlx-vlm 0.8.3 (MIT). |
 | `sampling_filter.metal` | Shared temperature, top-k, min-p, and top-p filter in `sampling_kern.metallib`. MLX uses a native Primitive; MPS loads the same library. |
 
 ### D512 NAX prefill

@@ -18,6 +18,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpe
 
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
+from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec, QSAIndexerCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
@@ -25,13 +26,18 @@ from vllm_metal.attention.impls.mla import (
     MLAPagedAttentionWrapper,
     is_mla_attention,
 )
+from vllm_metal.attention.impls.qsa import QSAPagedAttentionWrapper, is_qsa_attention
 from vllm_metal.attention.impls.sdpa import is_sdpa
 from vllm_metal.attention.impls.sdpa_wrapper import (
     SDPAPagedAttentionWrapper,
 )
 from vllm_metal.attention.patching import DEFAULT_ATTN_ATTR_NAMES, walk_and_wrap
 from vllm_metal.attention.runtime.base import PagedAttentionRuntimeBase
-from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan, StateKindPlan
+from vllm_metal.attention.runtime.hybrid_plan import (
+    HybridRuntimePlan,
+    QSAIndexerGeometry,
+    StateKindPlan,
+)
 from vllm_metal.attention.state import AlignStateManager
 
 logger = init_logger(__name__)
@@ -57,6 +63,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 f"the {state_family.label!r} state family"
             )
         self._cache = None
+        self._qsa: tuple[QSAIndexerCache, QSAIndexerGeometry] | None = None
         self._state_caches: tuple[PagedStateCache, ...] = ()
         self._state_manager: AlignStateManager | None = None
         self._scheduler_group_indices: tuple[int, ...] = ()
@@ -91,6 +98,14 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         else:
             self._cache = MetalPagedKVCache.from_upstream(
                 self.storage, attention_names, dtype=self._dtype
+            )
+        qsa_indexer = self._hybrid_plan.qsa_indexer
+        if qsa_indexer is not None and all(
+            isinstance(spec, QSAAttentionSpec) for spec in attention_specs
+        ):
+            self._qsa = (
+                QSAIndexerCache.from_upstream(self.storage, attention_names),
+                qsa_indexer,
             )
         self._scheduler_group_indices = tuple(
             i
@@ -149,6 +164,10 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
 
         def wrap_attention(layer_idx: int, attn: Any) -> Any:
             cache_idx = layer_plan.attention_cache_index(layer_idx)
+            if self._qsa is not None:
+                return self._wrap_qsa_attention(
+                    layer_idx, cache_idx, attn, attention_cache, *self._qsa
+                )
             if isinstance(attention_cache, MLAPagedLatentCache):
                 if isinstance(attn, MLAPagedAttentionWrapper):
                     attn.rebind_cache(attention_cache, cache_idx=cache_idx)
@@ -200,6 +219,32 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 attr_names=(kind.spec.layer_name, *DEFAULT_ATTN_ATTR_NAMES),
             )
         return patched
+
+    def _wrap_qsa_attention(
+        self,
+        layer_idx: int,
+        cache_idx: int,
+        attn: Any,
+        kv_cache: MetalPagedKVCache,
+        qsa_cache: QSAIndexerCache,
+        qsa_indexer: QSAIndexerGeometry,
+    ) -> Any:
+        if isinstance(attn, QSAPagedAttentionWrapper):
+            attn.rebind_cache(kv_cache, qsa_cache, cache_idx=cache_idx)
+            return attn
+        if is_qsa_attention(attn):
+            return QSAPagedAttentionWrapper(
+                attn,
+                cache_idx,
+                kv_cache,
+                qsa_cache,
+                qsa_indexer,
+                self._hybrid_plan.layers.num_attention,
+            )
+        raise RuntimeError(
+            f"Hybrid patch_model: layer {layer_idx} is an attention layer in "
+            f"the hybrid plan but {type(attn).__name__} is not QSA."
+        )
 
     def _wrap_state_module(
         self,

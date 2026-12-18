@@ -27,6 +27,7 @@ from vllm_metal import envs
 
 if TYPE_CHECKING:
     from vllm_metal.attention.impls.mla import MLAForwardMetadata
+    from vllm_metal.attention.impls.qsa_indexer import QSAStepPlan
 
 # ---------------------------------------------------------------------------
 # Global context (thread-local)
@@ -151,6 +152,8 @@ class PagedAttentionContext:
     # MLA kernel-format metadata memo (``impls.mla.MLAForwardMetadata``);
     # same one-forward lifetime as ``kernel_metadata_cache``.
     mla_metadata: MLAForwardMetadata | None = None
+    # QSA indexer step plan memo (``impls.qsa_indexer.QSAStepPlan``); same lifetime.
+    qsa_step_plan: QSAStepPlan | None = None
     # Snapshot once per forward, rather than reading the environment in every
     # layer. A subsequent forward sees updates to the operational kill switch.
     gqa_disabled: bool = field(

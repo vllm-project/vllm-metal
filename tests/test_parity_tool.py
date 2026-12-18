@@ -407,3 +407,29 @@ def test_serving_sets_prefix_caching_and_appends_args(
     assert flag in command
     assert ("--no-enable-prefix-caching" in command) != prefix_caching
     assert command[-2:] == extra
+
+
+def test_serving_leaves_unset_memory_utilization_to_vllm(monkeypatch, tmp_path):
+    commands = []
+
+    class Exited:
+        pid = 12345
+
+        def __init__(self, command, **kwargs):
+            commands.append(command)
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+    monkeypatch.setattr("subprocess.Popen", Exited)
+    monkeypatch.setattr("os.killpg", lambda pid, sig: None)
+    with (
+        pytest.raises(RuntimeError, match="exited during startup"),
+        serving("model", 64, 1, None, tmp_path / "log", {}),
+    ):
+        pass
+    [command] = commands
+    assert "--gpu-memory-utilization" not in command

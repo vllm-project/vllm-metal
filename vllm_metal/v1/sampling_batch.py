@@ -43,11 +43,7 @@ class _SamplingResult:
 
 
 class SamplingBatch:
-    """Sampling-side state for one step of one batch.
-
-    Both the generation runner and the one-shot STT decode build one of these
-    per step and hand it to :func:`sample_from_logits`.
-    """
+    """Sampling-side state for one step of one batch."""
 
     # The torch sampler always runs on CPU. ``Tensor.exponential_()`` on MPS
     # can return exact zeros, and the Gumbel-style ``probs.div(q).argmax()``
