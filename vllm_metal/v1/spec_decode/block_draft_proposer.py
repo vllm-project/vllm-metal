@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -25,6 +26,7 @@ from vllm_metal.metal.constants import KERNEL_BLOCK_SIZES
 from vllm_metal.patches.aux_hidden_states import TargetAuxCapture
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import get_model_download_path
+from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.block_draft_paged import (
     BlockDraftPagedCache,
@@ -42,14 +44,26 @@ from vllm_metal.v1.spec_decode.inkling2_dspark import (
     inkling2_dspark_spec,
     load_inkling2_dspark,
 )
-from vllm_metal.v1.spec_decode.proposer import ProposeContext
+from vllm_metal.v1.spec_decode.proposer import ProposeContext, SparseDraftProbs
 
 if TYPE_CHECKING:
-    from vllm_metal.v1.model_runner import MetalModelRunner
+    from vllm.config.speculative import SpeculativeConfig
+
+    from vllm_metal.v1.model_runner import MetalModelRunner, RequestState
 
 logger = init_logger(__name__)
 
-DraftForward = Callable[..., mx.array]
+DraftForward = Callable[..., Any]
+
+
+@dataclass(slots=True)
+class _SampledDraftRecord:
+    """One sampled request's proposal and the distribution used to draw it."""
+
+    tokens: tuple[int, ...]
+    candidate_ids: mx.array
+    candidate_probs: mx.array
+    temperature: float
 
 
 class BlockDraftProposer:
@@ -68,6 +82,8 @@ class BlockDraftProposer:
         num_draft_tokens: int,
         controller: SpeculativeDecodeController,
         enable_prefix_caching: bool = False,
+        speculative_config: SpeculativeConfig | None = None,
+        next_engine_rng_key: Callable[[], mx.array] | None = None,
     ) -> None:
         cfg = spec.geometry
         validate_num_draft_tokens(
@@ -85,6 +101,17 @@ class BlockDraftProposer:
         self.num_draft_tokens = num_draft_tokens
         self.controller = controller
         self.enable_prefix_caching = enable_prefix_caching
+        self.speculative_config = speculative_config
+        self._next_engine_rng_key = next_engine_rng_key
+        self._sample_drafts = (
+            speculative_config is not None
+            and getattr(speculative_config, "draft_sample_method", "greedy")
+            == "probabilistic"
+        )
+        if self._sample_drafts and not getattr(spec.head, "supports_sampling", False):
+            raise NotImplementedError(
+                f"{cfg.name} on Metal does not support probabilistic drafting"
+            )
         self.layer_names = tuple(
             f"{cfg.name.lower()}_layers.{i}.self_attn"
             for i in range(cfg.num_hidden_layers)
@@ -93,6 +120,7 @@ class BlockDraftProposer:
         self._drafts: dict[int, DraftForward] = {}
         self._group_indices: tuple[int, ...] = (0,)
         self._valid_ends: dict[str, int] = {}
+        self._sampled_records: dict[str, _SampledDraftRecord] = {}
 
     @classmethod
     def _checkpoint_path(
@@ -155,6 +183,8 @@ class BlockDraftProposer:
             num_draft_tokens=spec.num_speculative_tokens,
             controller=runner._spec_decode_controller,
             enable_prefix_caching=runner.vllm_config.cache_config.enable_prefix_caching,
+            speculative_config=spec,
+            next_engine_rng_key=getattr(runner, "_next_native_sample_key", None),
         )
         proposer.max_model_len = min(
             proposer.max_model_len, spec.draft_model_config.max_model_len
@@ -173,17 +203,31 @@ class BlockDraftProposer:
         raise NotImplementedError(f"Unsupported block draft method {method!r}")
 
     @classmethod
-    def _validate_sampling_options(cls, runner: MetalModelRunner, *, name: str) -> None:
+    def _validate_sampling_options(
+        cls,
+        runner: MetalModelRunner,
+        *,
+        name: str,
+        allow_probabilistic: bool = False,
+    ) -> None:
         spec = runner.vllm_config.speculative_config
         assert spec is not None and spec.draft_model_config is not None
+        allowed = spec.draft_sample_method == "greedy" or (
+            allow_probabilistic and spec.draft_sample_method == "probabilistic"
+        )
         if (
             spec.enable_adaptive_verification
-            or spec.draft_sample_method != "greedy"
+            or not allowed
             or spec.rejection_sample_method != "standard"
         ):
             raise NotImplementedError(
-                f"{name} on Metal requires greedy drafting and standard verification "
-                "without adaptive verification"
+                f"{name} on Metal requires "
+                + (
+                    "greedy or probabilistic drafting"
+                    if allow_probabilistic
+                    else "greedy drafting"
+                )
+                + " and standard verification without adaptive verification"
             )
 
     @classmethod
@@ -236,11 +280,14 @@ class BlockDraftProposer:
 
     @classmethod
     def _build_dflash(cls, runner: MetalModelRunner) -> BlockDraftProposer:
-        cls._validate_sampling_options(runner, name="DFlash")
         cls._validate_checkpoint_options(runner, name="DFlash")
         path = cls._checkpoint_path(runner)
         target_cfg = runner.model_config.hf_config.to_dict()
-        if cls._is_dflash2(runner, path):
+        is_dflash2 = cls._is_dflash2(runner, path)
+        cls._validate_sampling_options(
+            runner, name="DFlash", allow_probabilistic=is_dflash2
+        )
+        if is_dflash2:
             dflash2_model = load_dflash2(path, target_config=target_cfg)
             return cls._from_spec(
                 runner,
@@ -371,12 +418,32 @@ class BlockDraftProposer:
 
     def draft_probs_for(
         self, segment: PagedDecodeSegment, *, temperature: float
-    ) -> mx.array | None:
-        return None
+    ) -> SparseDraftProbs | None:
+        record = self._sampled_records.get(segment.req_id)
+        if record is None:
+            return None
+        width = len(segment.draft_token_ids)
+        if record.temperature != temperature:
+            raise ValueError(
+                f"{self.name} draft probabilities were sampled at temperature "
+                f"{record.temperature}, not {temperature}"
+            )
+        if width > len(record.tokens) or record.tokens[:width] != tuple(
+            segment.draft_token_ids
+        ):
+            raise ValueError(
+                f"{self.name} draft probabilities do not match the scheduled "
+                f"tokens for {segment.req_id!r}"
+            )
+        return SparseDraftProbs(
+            token_ids=record.candidate_ids[:width],
+            probs=record.candidate_probs[:width],
+        )
 
     def release_requests(self, req_ids: set[str]) -> None:
         for req_id in req_ids:
             self._valid_ends.pop(req_id, None)
+            self._sampled_records.pop(req_id, None)
 
     def profile_warmup(self, runner: MetalModelRunner, tokens: mx.array) -> None:
         """Run the target capture forward and profile the drafter's buffers."""
@@ -436,6 +503,8 @@ class BlockDraftProposer:
 
     def _compile_draft(self, width: int) -> DraftForward:
         assert self.cache is not None
+        if self._sample_drafts:
+            return self.cache.compile_sampled_tokens(num_draft_tokens=width)
         return self.cache.compile_tokens(num_draft_tokens=width)
 
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
@@ -452,6 +521,10 @@ class BlockDraftProposer:
             raise RuntimeError(
                 f"{self.name} requires target features for every packed input row"
             )
+        for req_id in ctx.finished_req_ids:
+            self._sampled_records.pop(req_id, None)
+        for req_id, _ in ctx.decode_reqs:
+            self._sampled_records.pop(req_id, None)
         spans: list[tuple[tuple[Sequence[int], ...], int, int]] = []
         slices: list[slice] = []
         updates: dict[str, int] = {}
@@ -532,8 +605,17 @@ class BlockDraftProposer:
             ctx.prefill_token_ids,
             ctx.prefill_result_modes,
             ctx.request_states,
+            speculative_config=(
+                self.speculative_config if self._sample_drafts else None
+            ),
         )
-        req_ids, anchors, rows, limits, anchor_row_ids = [], [], [], [], []
+        req_ids: list[str] = []
+        anchors: list[int] = []
+        rows: list[tuple[tuple[Sequence[int], ...], int]] = []
+        limits: list[int] = []
+        anchor_row_ids: list[int] = []
+        temperatures: list[float] = []
+        sampled_rows: list[tuple[int, str, RequestState, float]] = []
         if width:
             # The batch runs at its widest limit, so every row must fit that block.
             required = self.spec.head.block_width(width)
@@ -559,10 +641,16 @@ class BlockDraftProposer:
                     raise RuntimeError(
                         f"{self.name} anchor does not follow committed target features"
                     )
+                row_index = len(req_ids)
                 req_ids.append(req_id)
                 anchors.append(state.token_ids[-1])
                 rows.append((select_blocks(state.block_ids), end))
                 limits.append(limit)
+                temperature = state.sampling_params.temperature
+                sampled = self._sample_drafts and temperature >= GREEDY_TEMPERATURE_EPS
+                temperatures.append(temperature if sampled else 0.0)
+                if sampled:
+                    sampled_rows.append((row_index, req_id, state, float(temperature)))
                 if self.spec.head.needs_anchor_features:
                     anchor_row_ids.append(last_rows[req_id])
         if not rows:
@@ -575,16 +663,64 @@ class BlockDraftProposer:
         if width not in self._drafts:
             self._drafts[width] = self._compile_draft(width)
         anchor_array = mx.array(anchors, dtype=mx.int32)
+        anchor_features = None
         if self.spec.head.needs_anchor_features:
             indices = mx.array(anchor_row_ids, dtype=mx.int32)
             anchor_features = tuple(mx.take(f, indices, axis=0) for f in features)
+        if self._sample_drafts:
+            temperature_array = mx.array(temperatures, dtype=mx.float32)
+            keys = [mx.zeros((2,), dtype=mx.uint32) for _ in req_ids]
+            if sampled_rows:
+                draft_keys = self.controller.draft_sampling_keys(
+                    [(req_id, state) for _, req_id, state, _ in sampled_rows],
+                    self._next_engine_rng_key,
+                )
+                for (row_index, _, _, _), key in zip(
+                    sampled_rows, draft_keys, strict=True
+                ):
+                    keys[row_index] = key
+            seed_array = mx.stack(keys).view(mx.int64).reshape(-1)
+            if anchor_features is None:
+                output = self._drafts[width](
+                    anchor_array, rows, temperature_array, seed_array
+                )
+            else:
+                output = self._drafts[width](
+                    anchor_array,
+                    rows,
+                    anchor_features,
+                    temperature_array,
+                    seed_array,
+                )
+            tokens = self.spec.head.extract_tokens(output)
+            extract_sampling = getattr(self.spec.head, "extract_sampling", None)
+            if extract_sampling is None:
+                raise TypeError(
+                    f"{self.name} sampling head does not expose draft probabilities"
+                )
+            candidate_ids, candidate_probs = extract_sampling(output)
+            mx.eval(tokens, candidate_ids, candidate_probs, *cache.storage.buffers)
+            tokens_by_request = tokens.tolist()
+            for row_index, req_id, _, temperature in sampled_rows:
+                limit = limits[row_index]
+                self._sampled_records[req_id] = _SampledDraftRecord(
+                    tokens=tuple(tokens_by_request[row_index][:limit]),
+                    candidate_ids=candidate_ids[row_index, :limit],
+                    candidate_probs=candidate_probs[row_index, :limit],
+                    temperature=temperature,
+                )
+        elif anchor_features is not None:
             tokens = self._drafts[width](anchor_array, rows, anchor_features)
+            mx.eval(tokens, *cache.storage.buffers)
+            tokens_by_request = tokens.tolist()
         else:
             tokens = self._drafts[width](anchor_array, rows)
-        mx.eval(tokens, *cache.storage.buffers)
+            mx.eval(tokens, *cache.storage.buffers)
+            tokens_by_request = tokens.tolist()
         return DraftTokenIds(
             req_ids=req_ids,
             draft_token_ids=[
-                ids[:limit] for ids, limit in zip(tokens.tolist(), limits, strict=True)
+                ids[:limit]
+                for ids, limit in zip(tokens_by_request, limits, strict=True)
             ],
         )

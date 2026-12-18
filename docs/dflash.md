@@ -21,15 +21,48 @@ vllm serve mlx-community/Qwen3-4B-4bit \
     --speculative-config '{"method":"dflash","model":"z-lab/Qwen3-4B-DFlash-b16","num_speculative_tokens":3}'
 ```
 
-Use `temperature=0` without penalties, token constraints, or sample logprobs to
-exercise drafting. Other requests use ordinary target sampling. The current
-serving path requires a single-device Qwen3 text target, matching FP16 or BF16
+By default, drafting serves plain greedy requests (`temperature=0`, without
+penalties, token constraints, or sample logprobs). Other requests use ordinary
+target sampling. For positive-temperature requests, DFlash2 also supports
+[opt-in probabilistic drafting](#probabilistic-drafting). The current serving
+path requires a single-device Qwen3 text target, matching FP16 or BF16
 target/draft activation precision, and a native cache block size (8, 16, or 32).
 LoRA, TurboQuant, and KV offloading fail explicitly. Remove
 `--kv-offloading-size` and any offloading connector from `--kv-transfer-config`;
 the Metal offloader does not support restoring the target and draft cache groups.
 For this checkpoint, the configured maximum draft width may be 1–15. Near the context limit,
 requests continue with target-only decoding when a complete block cannot fit.
+
+## Probabilistic drafting
+
+DFlash2 drafts through a candidate selector, so a sampled proposal is supported
+on its top-K candidates rather than the full vocabulary. Greedy requests keep
+the existing path. Only DFlash2 checkpoints support probabilistic drafting;
+DFlash v1 and DSpark continue to require greedy drafting.
+
+For requests with positive temperature, set `VLLM_METAL_NATIVE_SAMPLING=1` and
+request probabilistic drafting in the speculative configuration:
+
+```bash
+TARGET=/path/to/qwen3-target
+VLLM_METAL_NATIVE_SAMPLING=1 vllm serve "$TARGET" \
+    --enable-prefix-caching --no-async-scheduling \
+    --speculative-config '{
+      "method": "dflash",
+      "model": "<dflash2-checkpoint>",
+      "num_speculative_tokens": 3,
+      "draft_sample_method": "probabilistic",
+      "rejection_sample_method": "standard"
+    }'
+```
+
+The drafter samples each candidate from its temperature-scaled top-K
+distribution and records that sparse distribution for verification. The target
+applies its own sampling parameters during standard rejection sampling. With
+native sampling disabled, probabilistic drafting requires an explicit request
+seed. Requests for sample logprobs or structured outputs use target-only
+decoding. Settings that other draft families reject under greedy sampling, such
+as adaptive verification or non-standard rejection, remain unsupported.
 
 ## Choose draft widths by batch size
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from mlx_vlm.models.inkling2.config import TextConfig
 from mlx_vlm.models.inkling2.language import LanguageModel
 from safetensors.numpy import save_file
 from vllm.models.inkling2.configs import Inkling2LoopMMConfig
+from vllm.sampling_params import SamplingParams
 
 from tests.test_inkling2_dspark import (
     _keep_target_fp32,
@@ -24,7 +26,12 @@ from tests.test_inkling2_dspark import (
     bind_to_inkling2_groups,
     propose_after_prefixes,
 )
-from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+from vllm_metal.v1.model_runner import RequestState
+from vllm_metal.v1.sampling import Sampler
+from vllm_metal.v1.spec_decode import (
+    PagedDecodeSegment,
+    SpeculativeDecodeController,
+)
 from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.spec_decode.dflash2 import (
     DFlash2DraftModel,
@@ -320,3 +327,236 @@ def test_draft_block_fits_the_lookahead_vllm_reserves(
     )
     reserved = DFlash2SpeculatorConfig(fake_spec).num_lookahead_tokens
     assert head.block_width(5) == reserved
+
+
+def _propose_dflash2(
+    spec,
+    target_raw: dict,
+    features_by_req: list[list[mx.array]],
+    anchors: list[int],
+    *,
+    width: int,
+    temperatures: list[float],
+    seeds: list[int | None],
+    probabilistic: bool,
+):
+    """Bind tiny DFlash2 draft layers and propose one batch."""
+    draft_sample_method = "probabilistic" if probabilistic else "greedy"
+    speculative_config = SimpleNamespace(
+        draft_sample_method=draft_sample_method,
+        rejection_sample_method="standard",
+        enable_adaptive_verification=False,
+    )
+    proposer = BlockDraftProposer(
+        spec,
+        num_draft_tokens=width,
+        controller=SpeculativeDecodeController(),
+        speculative_config=speculative_config,
+    )
+    num_groups = bind_to_inkling2_groups(proposer, target_raw, torch.float16)
+    return proposer, propose_after_prefixes(
+        proposer,
+        num_groups,
+        features_by_req,
+        anchors,
+        width,
+        sampling_params=[
+            SamplingParams(temperature=temperature, max_tokens=32, seed=seed)
+            for temperature, seed in zip(temperatures, seeds, strict=True)
+        ],
+    )
+
+
+def test_sampled_dflash2_exposes_sparse_probabilities_and_keeps_greedy_rows(
+    tmp_path: Path,
+):
+    target_raw, target = _tiny_inkling2_target()
+    draft = _save_dflash2_checkpoint(tmp_path, _tiny_native_dflash2_raw(), target_raw)
+    spec = dflash2_spec(draft, target_model=target)
+    mx.random.seed(31)
+    features = [
+        [(mx.random.normal((1, 7, 128)) * 0.25).astype(mx.float16) for _ in range(4)],
+        [(mx.random.normal((1, 5, 128)) * 0.25).astype(mx.float16) for _ in range(4)],
+    ]
+
+    proposer, proposed = _propose_dflash2(
+        spec,
+        target_raw,
+        features,
+        [13, 41],
+        width=5,
+        temperatures=[0.0, 0.8],
+        seeds=[None, 123],
+        probabilistic=True,
+    )
+    assert proposed is not None
+
+    _, greedy = _propose_dflash2(
+        spec,
+        target_raw,
+        features[:1],
+        [13],
+        width=5,
+        temperatures=[0.0],
+        seeds=[None],
+        probabilistic=False,
+    )
+    assert greedy is not None
+    assert proposed.draft_token_ids[0] == greedy.draft_token_ids[0]
+
+    sampled_tokens = tuple(proposed.draft_token_ids[1])
+    segment = PagedDecodeSegment(
+        req_id="r1",
+        input_token_ids=(41, *sampled_tokens),
+        start_row=0,
+        num_query_tokens=1 + len(sampled_tokens),
+        draft_token_ids=sampled_tokens,
+        cache_start_pos=5,
+        block_ids=((0,),),
+    )
+    sparse = proposer.draft_probs_for(segment, temperature=0.8)
+    assert sparse is not None
+    assert sparse.token_ids.shape == sparse.probs.shape == (len(sampled_tokens), 8)
+    mx.eval(sparse.token_ids, sparse.probs)
+    np.testing.assert_allclose(
+        np.array(sparse.probs.sum(axis=-1)), np.ones(len(sampled_tokens)), atol=1e-5
+    )
+    for position, token_id in enumerate(sampled_tokens):
+        assert token_id in sparse.token_ids[position].tolist()
+    assert int(sparse.token_ids.max()) < 80
+    verified = SpeculativeDecodeController().verify_sampled_drafts(
+        mx.zeros((1, 1 + len(sampled_tokens), 80), dtype=mx.float32),
+        [
+            (
+                "r1",
+                RequestState(
+                    token_ids=[1] * 5 + [41],
+                    prompt_len=5,
+                    sampling_params=SamplingParams(
+                        temperature=0.8, max_tokens=32, seed=123
+                    ),
+                    generated_tokens=1,
+                    block_ids=[[0]],
+                ),
+            )
+        ],
+        [segment],
+        draft_probs_by_req={"r1": sparse},
+        sampler=Sampler(),
+        vocab_size=80,
+        use_native_sampling=True,
+    )
+    assert len(verified) == 1
+    assert 1 <= len(verified[0]) <= 1 + len(sampled_tokens)
+    assert all(0 <= token < 80 for token in verified[0])
+
+    greedy_segment = PagedDecodeSegment(
+        req_id="r0",
+        input_token_ids=(13, *proposed.draft_token_ids[0]),
+        start_row=0,
+        num_query_tokens=1 + len(proposed.draft_token_ids[0]),
+        draft_token_ids=tuple(proposed.draft_token_ids[0]),
+        cache_start_pos=7,
+        block_ids=((0,),),
+    )
+    assert proposer.draft_probs_for(greedy_segment, temperature=0.0) is None
+    with pytest.raises(ValueError, match="temperature"):
+        proposer.draft_probs_for(segment, temperature=0.5)
+    prefix_tokens = sampled_tokens[:-1]
+    prefix_probs = proposer.draft_probs_for(
+        replace(
+            segment,
+            input_token_ids=(41, *prefix_tokens),
+            num_query_tokens=1 + len(prefix_tokens),
+            draft_token_ids=prefix_tokens,
+        ),
+        temperature=0.8,
+    )
+    assert prefix_probs is not None
+    assert prefix_probs.probs.shape == (len(prefix_tokens), 8)
+    wrong_tokens = ((sampled_tokens[0] + 1) % 80, *sampled_tokens[1:])
+    with pytest.raises(ValueError, match="do not match"):
+        proposer.draft_probs_for(
+            replace(
+                segment,
+                input_token_ids=(41, *wrong_tokens),
+                num_query_tokens=1 + len(wrong_tokens),
+                draft_token_ids=wrong_tokens,
+            ),
+            temperature=0.8,
+        )
+
+    _, repeated = _propose_dflash2(
+        spec,
+        target_raw,
+        features,
+        [13, 41],
+        width=5,
+        temperatures=[0.0, 0.8],
+        seeds=[None, 123],
+        probabilistic=True,
+    )
+    assert repeated is not None
+    assert repeated.draft_token_ids == proposed.draft_token_ids
+
+
+def test_sampled_dflash2_probabilities_scale_with_temperature(tmp_path: Path):
+    target_raw, target = _tiny_inkling2_target()
+    draft = _save_dflash2_checkpoint(tmp_path, _tiny_native_dflash2_raw(), target_raw)
+    spec = dflash2_spec(draft, target_model=target)
+    mx.random.seed(41)
+    feature = [
+        (mx.random.normal((1, 7, 128)) * 0.25).astype(mx.float16) for _ in range(4)
+    ]
+    proposer, proposed = _propose_dflash2(
+        spec,
+        target_raw,
+        [feature, feature],
+        [13, 13],
+        width=5,
+        temperatures=[0.5, 2.0],
+        seeds=[123, 123],
+        probabilistic=True,
+    )
+    assert proposed is not None
+    records = []
+    for i, temperature in enumerate((0.5, 2.0)):
+        tokens = tuple(proposed.draft_token_ids[i])
+        segment = PagedDecodeSegment(
+            req_id=f"r{i}",
+            input_token_ids=(13, *tokens),
+            start_row=0,
+            num_query_tokens=1 + len(tokens),
+            draft_token_ids=tokens,
+            cache_start_pos=7,
+            block_ids=((0,),),
+        )
+        sparse = proposer.draft_probs_for(segment, temperature=temperature)
+        assert sparse is not None
+        records.append(sparse)
+    cold, hot = records
+    np.testing.assert_array_equal(
+        np.array(cold.token_ids[0]), np.array(hot.token_ids[0])
+    )
+    cold_prob = np.array(cold.probs[0], dtype=np.float64)
+    hot_prob = np.array(hot.probs[0], dtype=np.float64)
+    expected = hot_prob**4
+    expected /= expected.sum()
+    np.testing.assert_allclose(cold_prob, expected, atol=1e-6)
+
+
+def test_probabilistic_sampling_gate_allows_only_dflash2():
+    spec = SimpleNamespace(
+        enable_adaptive_verification=False,
+        draft_sample_method="probabilistic",
+        rejection_sample_method="standard",
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+    )
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(speculative_config=spec),
+    )
+    with pytest.raises(NotImplementedError, match="greedy drafting"):
+        BlockDraftProposer._validate_sampling_options(runner, name="DFlash")
+    BlockDraftProposer._validate_sampling_options(
+        runner, name="DFlash", allow_probabilistic=True
+    )

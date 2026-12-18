@@ -18,6 +18,7 @@ from mlx_vlm.speculative.drafters.dflash2 import (
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.qwen3_dflash.dflash import DFlashDraftModel
 
+from vllm_metal.metal import get_ops
 from vllm_metal.patches.aux_hidden_states import (
     AuxHiddenStateCapture,
     NativeBackboneCapture,
@@ -94,6 +95,75 @@ class DFlash2SpecMetadata:
     causal_blocks: bool
     sample_from_anchor: bool
     is_speculators: bool = False
+
+
+def _sampled_candidate_walk(
+    model: DFlash2DraftModel,
+    hidden: mx.array,
+    logits: mx.array,
+    anchors: mx.array,
+    *,
+    num_draft_tokens: int,
+    temperatures: mx.array,
+    seeds: mx.array,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Sample the top-K transition walk and keep each step's sparse support."""
+    selector = model.candidate_selector
+    top_k = selector.top_k
+    if top_k > logits.shape[-1]:
+        raise ValueError("DFlash2 selector_top_k exceeds the proposal vocabulary")
+    candidates = mx.argpartition(logits, -top_k, axis=-1)[..., -top_k:]
+    unary = mx.take_along_axis(logits, candidates, axis=-1)
+    projected = selector.hidden_projection(hidden)
+    predecessor = anchors.reshape(-1)
+    temperatures = temperatures.astype(mx.float32)
+    sampled_rows = temperatures > 0
+    tokens = []
+    candidate_rows = []
+    probability_rows = []
+    for position in range(num_draft_tokens):
+        candidate_ids = candidates[:, position]
+        edges = mx.sum(
+            selector.predecessor_codebook(predecessor)[:, None]
+            * projected[:, position, None]
+            * selector.successor_codebook(candidate_ids),
+            axis=-1,
+        )
+        scores = unary[:, position] + edges
+        # Keep the greedy path's argmax tie-breaking exactly as before.
+        greedy = mx.take_along_axis(
+            candidate_ids, mx.argmax(scores, axis=-1)[:, None], axis=-1
+        )[:, 0]
+        sampled = (
+            get_ops()
+            .gumbel_sample(
+                scores.astype(mx.float32),
+                seeds,
+                mx.full(seeds.shape, position, dtype=mx.int64),
+                temperatures,
+                candidate_ids.astype(mx.uint32),
+            )
+            .astype(mx.int32)
+        )
+        selected = mx.where(sampled_rows, sampled, greedy.astype(mx.int32))
+        safe_temperature = mx.where(
+            sampled_rows, temperatures, mx.ones_like(temperatures)
+        )
+        probabilities = mx.softmax(
+            scores.astype(mx.float32) / safe_temperature[:, None], axis=-1
+        )
+        probabilities = mx.where(
+            sampled_rows[:, None], probabilities, mx.zeros_like(probabilities)
+        )
+        tokens.append(selected)
+        candidate_rows.append(candidate_ids)
+        probability_rows.append(probabilities)
+        predecessor = selected
+    return (
+        mx.stack(tokens, axis=1),
+        mx.stack(candidate_rows, axis=1),
+        mx.stack(probability_rows, axis=1),
+    )
 
 
 def _validate_positive_int(value: Any, name: str) -> int:
@@ -542,6 +612,7 @@ class CandidateSelectorProposalHead:
     """DFlash2 top-K unary + rank-R bilinear transition walk head."""
 
     needs_anchor_features = False
+    supports_sampling = True
     tokens_kwargs: Mapping[str, Any] = {}
 
     def __init__(
@@ -595,19 +666,53 @@ class CandidateSelectorProposalHead:
         return self.model._embed_input_tokens(inputs).astype(self.activation_dtype)
 
     def decode(
-        self, state: mx.array, anchors: mx.array, *, num_draft_tokens: int
-    ) -> mx.array:
+        self,
+        state: mx.array,
+        anchors: mx.array,
+        *,
+        num_draft_tokens: int,
+        temperatures: mx.array | None = None,
+        seeds: mx.array | None = None,
+    ) -> mx.array | tuple[mx.array, mx.array, mx.array]:
         if self.model.lm_head is None:
             raise RuntimeError("Bind target model before DFlash2 drafting")
         sliced = state[:, self.extra_slots : self.extra_slots + num_draft_tokens]
         hidden = self.model.norm(sliced)
         logits = self.model._logits(hidden)[..., : self.proposal_vocab_size]
-        return self.model.candidate_selector.select(
-            hidden, logits, anchors.reshape(-1), _greedy_scores
-        ).astype(mx.int32)
+        if temperatures is None and seeds is None:
+            return self.model.candidate_selector.select(
+                hidden, logits, anchors.reshape(-1), _greedy_scores
+            ).astype(mx.int32)
+        if temperatures is None or seeds is None:
+            raise ValueError("DFlash2 sampling requires both temperatures and seeds")
+        batch = anchors.reshape(-1).shape[0]
+        if temperatures.shape != (batch,) or seeds.shape != (batch,):
+            raise ValueError(
+                "DFlash2 sampling needs one temperature and seed per request row"
+            )
+        return _sampled_candidate_walk(
+            self.model,
+            hidden,
+            logits,
+            anchors.reshape(-1),
+            num_draft_tokens=num_draft_tokens,
+            temperatures=temperatures,
+            seeds=seeds,
+        )
 
-    def extract_tokens(self, output: mx.array) -> mx.array:
+    def extract_tokens(
+        self, output: mx.array | tuple[mx.array, mx.array, mx.array]
+    ) -> mx.array:
+        if isinstance(output, tuple):
+            return output[0]
         return output
+
+    def extract_sampling(
+        self, output: mx.array | tuple[mx.array, mx.array, mx.array]
+    ) -> tuple[mx.array, mx.array]:
+        if not isinstance(output, tuple):
+            raise TypeError("DFlash2 greedy proposals have no draft probabilities")
+        return output[1], output[2]
 
 
 def dflash2_spec(

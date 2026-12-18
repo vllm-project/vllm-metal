@@ -174,6 +174,7 @@ def propose_after_prefixes(
     features_by_req: list[list[mx.array]],
     anchors: list[int],
     width: int,
+    sampling_params: list[SamplingParams] | None = None,
 ):
     """Commit each request's prefix as one decode segment, then draft once."""
     req_ids = [f"r{i}" for i in range(len(anchors))]
@@ -188,7 +189,11 @@ def propose_after_prefixes(
             token_ids=[1] * length + [anchors[i]],
             prompt_len=length,
             block_ids=blocks,
-            sampling_params=SamplingParams(temperature=0.0, max_tokens=32),
+            sampling_params=(
+                sampling_params[i]
+                if sampling_params is not None
+                else SamplingParams(temperature=0.0, max_tokens=32)
+            ),
             generated_tokens=1,
         )
         segments.append(

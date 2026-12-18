@@ -92,6 +92,20 @@ class ProposeContext:
     draft_caps: Mapping[str, int] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class SparseDraftProbs:
+    """Draft probabilities supported on candidate token IDs.
+
+    Shapes are ``[scheduled_drafts, candidates]`` for both ``token_ids``
+    (integer token IDs per row) and ``probs`` (FP32 probabilities). Each row
+    sums to one over its candidates. Proposal methods that can use a small
+    candidate set return this instead of a dense vocabulary-sized tensor.
+    """
+
+    token_ids: mx.array
+    probs: mx.array
+
+
 class MetalProposer(Protocol):
     """Uniform drafting seam."""
 
@@ -110,10 +124,12 @@ class MetalProposer(Protocol):
 
     def draft_probs_for(
         self, segment: PagedDecodeSegment, *, temperature: float
-    ) -> mx.array | None:
-        """Return FP32 probabilities as [scheduled_drafts, vocab_size].
+    ) -> mx.array | SparseDraftProbs | None:
+        """Return the distribution used for the scheduled drafts.
 
-        Return ``None`` if the proposer does not sample drafts.
+        Return dense FP32 probabilities as ``[scheduled_drafts, vocab_size]``,
+        a :class:`SparseDraftProbs` candidate set, or ``None`` if the proposer
+        does not sample drafts.
         """
         ...
 

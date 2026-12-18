@@ -24,8 +24,8 @@ scheduler-owned prefix reuse and verifies greedy proposals on the target.
 These methods currently have these Metal-specific constraints:
 
 - By default, only plain greedy requests (`temperature=0`, without penalties,
-  token constraints, or sample logprobs) are drafted. Gemma4 MTP also supports
-  opt-in probabilistic drafting.
+  token constraints, or sample logprobs) are drafted. Gemma4 MTP and DFlash2
+  also support opt-in probabilistic drafting.
 - Scheduling must be synchronous. The Metal platform disables async scheduling
   when speculative decoding is configured.
 - Pipeline parallelism is not supported with speculative decoding.

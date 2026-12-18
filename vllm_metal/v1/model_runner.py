@@ -137,6 +137,7 @@ from vllm_metal.v1.spec_decode.proposer import (
     Gemma4MTPProposer,
     MetalProposer,
     ProposeContext,
+    SparseDraftProbs,
 )
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
@@ -2196,9 +2197,9 @@ class MetalModelRunner:
         self,
         spec_reqs: Sequence[tuple[str, RequestState]],
         spec_segments: Sequence[PagedDecodeSegment],
-    ) -> dict[str, mx.array | None]:
+    ) -> dict[str, mx.array | SparseDraftProbs | None]:
         drafter = self._drafter
-        draft_probs_by_req: dict[str, mx.array | None] = {}
+        draft_probs_by_req: dict[str, mx.array | SparseDraftProbs | None] = {}
         for (_, state), segment in zip(spec_reqs, spec_segments, strict=True):
             temperature = state.sampling_params.temperature
             if temperature >= GREEDY_TEMPERATURE_EPS:

@@ -17,6 +17,7 @@ from vllm_metal.v1.sampling_batch import (
     native_sampling_key,
 )
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.proposer import SparseDraftProbs
 
 if TYPE_CHECKING:
     import torch
@@ -247,7 +248,7 @@ class SpeculativeDecodeController:
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
         decode_segments: Sequence[PagedDecodeSegment],
         *,
-        draft_probs_by_req: Mapping[str, mx.array | None],
+        draft_probs_by_req: Mapping[str, mx.array | SparseDraftProbs | None],
         sampler: Sampler,
         vocab_size: int,
         use_native_sampling: bool,
@@ -351,7 +352,7 @@ class SpeculativeDecodeController:
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
         decode_segments: Sequence[PagedDecodeSegment],
         *,
-        draft_probs_by_req: Mapping[str, mx.array | None],
+        draft_probs_by_req: Mapping[str, mx.array | SparseDraftProbs | None],
         sampler: Sampler,
         vocab_size: int,
         use_native_sampling: bool,
@@ -431,12 +432,26 @@ class SpeculativeDecodeController:
                     raise ValueError(
                         f"Missing draft probabilities for request {segment.req_id!r}."
                     )
-                expected = (len(segment.draft_token_ids), target_probs.shape[-1])
-                if draft_probs.shape != expected:
-                    raise ValueError(
-                        f"Draft probabilities for {segment.req_id!r} have shape "
-                        f"{draft_probs.shape}, expected {expected}"
-                    )
+                width = len(segment.draft_token_ids)
+                if isinstance(draft_probs, SparseDraftProbs):
+                    ids_shape = draft_probs.token_ids.shape
+                    if (
+                        len(ids_shape) != 2
+                        or ids_shape[0] != width
+                        or draft_probs.probs.shape != ids_shape
+                    ):
+                        raise ValueError(
+                            f"Sparse draft probabilities for {segment.req_id!r} have "
+                            f"shape {ids_shape} / {draft_probs.probs.shape}, "
+                            f"expected [{width}, candidates] for both."
+                        )
+                else:
+                    expected = (width, target_probs.shape[-1])
+                    if draft_probs.shape != expected:
+                        raise ValueError(
+                            f"Draft probabilities for {segment.req_id!r} have shape "
+                            f"{draft_probs.shape}, expected {expected}"
+                        )
             results.append(
                 self._rejection_sample(
                     target_probs[start:end],
@@ -453,6 +468,14 @@ class SpeculativeDecodeController:
             accepted, token_id = cast(list[int], result.tolist())
             verified.append([*segment.draft_token_ids[:accepted], token_id])
         return verified
+
+    def draft_sampling_keys(
+        self,
+        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        next_engine_rng_key: Callable[[], mx.array] | None = None,
+    ) -> Iterator[mx.array]:
+        """Yield per-request sampling keys for draft proposal tokens."""
+        return self._next_sampling_key(decode_reqs, next_engine_rng_key, domain="draft")
 
     @staticmethod
     def _next_sampling_key(
@@ -481,7 +504,7 @@ class SpeculativeDecodeController:
     @staticmethod
     def _rejection_sample(
         target_probs: mx.array,
-        draft_probs: mx.array | None,
+        draft_probs: mx.array | SparseDraftProbs | None,
         draft_token_ids: tuple[int, ...],
         key: mx.array,
     ) -> mx.array:
@@ -495,13 +518,25 @@ class SpeculativeDecodeController:
         positions = mx.arange(width)
         tokens = mx.array(draft_token_ids, dtype=mx.int32)
         p = target_probs[positions, tokens]
-        q = draft_probs[positions, tokens]
         u = mx.random.uniform(shape=(width,), key=accept_key)
-        accepted = (p >= q) | (p > u * q)
-        prefix_len = mx.min(mx.where(accepted, width, positions))
-
-        target = target_probs[prefix_len]
-        draft = draft_probs[mx.minimum(prefix_len, width - 1)]
+        if isinstance(draft_probs, SparseDraftProbs):
+            matches = draft_probs.token_ids == tokens[:, None]
+            q = mx.sum(mx.where(matches, draft_probs.probs, 0.0), axis=-1)
+            accepted = (q > 0) & ((p >= q) | (p > u * q))
+            prefix_len = mx.min(mx.where(accepted, width, positions))
+            target = target_probs[prefix_len]
+            row = mx.minimum(prefix_len, width - 1)
+            draft = (
+                mx.zeros_like(target)
+                .at[draft_probs.token_ids[row]]
+                .add(draft_probs.probs[row].astype(target.dtype))
+            )
+        else:
+            q = draft_probs[positions, tokens]
+            accepted = (p >= q) | (p > u * q)
+            prefix_len = mx.min(mx.where(accepted, width, positions))
+            target = target_probs[prefix_len]
+            draft = draft_probs[mx.minimum(prefix_len, width - 1)]
         residual = mx.maximum(target - draft, 0.0)
         # Float32 rounding can leave the residual with no positive mass.
         use_residual = (prefix_len < width) & mx.any(residual > 0)

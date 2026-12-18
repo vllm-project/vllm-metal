@@ -18,6 +18,7 @@ from vllm_metal.v1.spec_decode import (
     SpeculativeDecodeController,
 )
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.proposer import SparseDraftProbs
 
 VOCAB_SIZE = 16
 
@@ -86,7 +87,10 @@ def _logits(token_ids: list[int], vocab_size: int = VOCAB_SIZE) -> mx.array:
 
 
 def _verify_single_draft(
-    target_probs: list[float], draft_probs: list[float]
+    target_probs: list[float],
+    draft_probs: list[float],
+    *,
+    sparse: bool = False,
 ) -> list[list[int]]:
     """Verify draft token 1 with token 3 as the sole bonus candidate."""
     controller = SpeculativeDecodeController()
@@ -102,11 +106,18 @@ def _verify_single_draft(
     target_logits = mx.log(
         mx.array([[target_probs, [0.0, 0.0, 0.0, 1.0]]], dtype=mx.float32)
     )
+    draft = mx.array([draft_probs], dtype=mx.float32)
+    if sparse:
+        supported = [i for i, prob in enumerate(draft_probs) if prob > 0]
+        draft = SparseDraftProbs(
+            token_ids=mx.array([supported], dtype=mx.int32),
+            probs=mx.array([[draft_probs[i] for i in supported]], dtype=mx.float32),
+        )
     return controller.verify_sampled_drafts(
         target_logits,
         decode_reqs,
         segments,
-        draft_probs_by_req={"r0": mx.array([draft_probs], dtype=mx.float32)},
+        draft_probs_by_req={"r0": draft},
         sampler=Sampler(),
         vocab_size=4,
         use_native_sampling=True,
@@ -629,8 +640,13 @@ class TestVerifySampledDrafts:
             pytest.param(0.75, [2], id="above-threshold"),
         ],
     )
+    @pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
     def test_rejection_verification_uses_probabilistic_acceptance_threshold(
-        self, monkeypatch: pytest.MonkeyPatch, uniform_draw: float, expected: list[int]
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        uniform_draw: float,
+        expected: list[int],
+        sparse: bool,
     ) -> None:
         def fixed_uniform(*, shape: tuple[int, ...], key: mx.array | None) -> mx.array:
             return mx.full(shape, uniform_draw, dtype=mx.float32)
@@ -638,7 +654,9 @@ class TestVerifySampledDrafts:
         monkeypatch.setattr(mx.random, "uniform", fixed_uniform)
 
         # Token 1's acceptance threshold is 0.25 / 0.5. Only token 2 has residual mass.
-        output = _verify_single_draft([0.0, 0.25, 0.75, 0.0], [0.0, 0.5, 0.5, 0.0])
+        output = _verify_single_draft(
+            [0.0, 0.25, 0.75, 0.0], [0.0, 0.5, 0.5, 0.0], sparse=sparse
+        )
 
         assert output == [expected]
 

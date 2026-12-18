@@ -319,6 +319,7 @@ class BlockDraftPagedCache:
         embed: Callable[[mx.array], mx.array],
         finish: Callable[..., _Result],
         takes_anchor_features: bool = False,
+        takes_extra: bool = False,
     ) -> Callable[..., _Result]:
         """Compile checkpoint-specific embeddings/heads around shared attention.
 
@@ -397,34 +398,84 @@ class BlockDraftPagedCache:
             return state, tuple(updated_keys), tuple(updated_values)
 
         if takes_anchor_features:
+            if takes_extra:
 
-            def forward_with_features(
-                anchors, keys, values, tables, offsets, slots, ranges, anchor_features
-            ):
-                state, updated_keys, updated_values = run_layers(
-                    anchors, keys, values, tables, offsets, slots, ranges
-                )
-                return (
-                    finish(state, anchors, anchor_features),
-                    updated_keys,
-                    updated_values,
-                )
+                def forward_with_features(
+                    anchors,
+                    keys,
+                    values,
+                    tables,
+                    offsets,
+                    slots,
+                    ranges,
+                    anchor_features,
+                    extra,
+                ):
+                    state, updated_keys, updated_values = run_layers(
+                        anchors, keys, values, tables, offsets, slots, ranges
+                    )
+                    return (
+                        finish(state, anchors, anchor_features, *extra),
+                        updated_keys,
+                        updated_values,
+                    )
 
-            compiled = mx.compile(forward_with_features)
+                compiled = mx.compile(forward_with_features)
+            else:
+
+                def forward_with_features(
+                    anchors,
+                    keys,
+                    values,
+                    tables,
+                    offsets,
+                    slots,
+                    ranges,
+                    anchor_features,
+                ):
+                    state, updated_keys, updated_values = run_layers(
+                        anchors, keys, values, tables, offsets, slots, ranges
+                    )
+                    return (
+                        finish(state, anchors, anchor_features),
+                        updated_keys,
+                        updated_values,
+                    )
+
+                compiled = mx.compile(forward_with_features)
         else:
+            if takes_extra:
 
-            def forward_plain(anchors, keys, values, tables, offsets, slots, ranges):
-                state, updated_keys, updated_values = run_layers(
+                def forward_plain_extra(
+                    anchors, keys, values, tables, offsets, slots, ranges, extra
+                ):
+                    state, updated_keys, updated_values = run_layers(
+                        anchors, keys, values, tables, offsets, slots, ranges
+                    )
+                    return (
+                        finish(state, anchors, *extra),
+                        updated_keys,
+                        updated_values,
+                    )
+
+                compiled = mx.compile(forward_plain_extra)
+            else:
+
+                def forward_plain(
                     anchors, keys, values, tables, offsets, slots, ranges
-                )
-                return finish(state, anchors), updated_keys, updated_values
+                ):
+                    state, updated_keys, updated_values = run_layers(
+                        anchors, keys, values, tables, offsets, slots, ranges
+                    )
+                    return finish(state, anchors), updated_keys, updated_values
 
-            compiled = mx.compile(forward_plain)
+                compiled = mx.compile(forward_plain)
 
         def draft(
             anchors: mx.array,
             rows: Sequence[tuple[Sequence[Sequence[int]], int]],
             anchor_features: Sequence[mx.array] | None = None,
+            extra: Sequence[mx.array] | None = None,
         ) -> _Result:
             validate_anchor_metadata(anchors, name=cfg.name)
             if len(rows) != anchors.shape[0]:
@@ -472,6 +523,10 @@ class BlockDraftPagedCache:
                         "Block draft proposal head requires anchor_features"
                     )
                 args.append(tuple(anchor_features))
+            if takes_extra:
+                if extra is None:
+                    raise ValueError("Block draft sampling inputs are required")
+                args.append(tuple(extra))
             result, keys, values = compiled(*args)
             for i, (k, v) in enumerate(zip(keys, values, strict=True)):
                 self.cache.replace_layer_cache(i, k, v)
@@ -538,3 +593,66 @@ class BlockDraftPagedCache:
                 draft(anchors, rows, anchor_features)
             )
         return lambda anchors, rows: head.extract_tokens(draft(anchors, rows))
+
+    def compile_sampled_tokens(self, *, num_draft_tokens: int) -> Callable[..., Any]:
+        """Compile a proposal that samples tokens and returns its support.
+
+        The callable takes ``(anchors, rows, [anchor_features,] temperatures,
+        seeds)`` and returns the sampling head's proposal output unchanged.
+        ``temperatures`` is FP32 and ``seeds`` is INT64, one per request row.
+        """
+        head = self.spec.head
+        if not getattr(head, "supports_sampling", False):
+            raise NotImplementedError(
+                f"{self.spec.geometry.name} does not support sampled drafting"
+            )
+        cfg = self.spec.geometry
+        validate_num_draft_tokens(
+            num_draft_tokens,
+            cfg.block_size,
+            extra_slots=head.extra_slots,
+            name=cfg.name,
+        )
+        kwargs = head.tokens_kwargs
+        head.validate_options(**kwargs)
+        if head.needs_anchor_features:
+
+            def finish(state, anchors, anchor_features, temperatures, seeds):
+                return head.decode(
+                    state,
+                    anchors,
+                    num_draft_tokens=num_draft_tokens,
+                    anchor_features=anchor_features,
+                    temperatures=temperatures,
+                    seeds=seeds,
+                    **kwargs,
+                )
+        else:
+
+            def finish(state, anchors, temperatures, seeds):
+                return head.decode(
+                    state,
+                    anchors,
+                    num_draft_tokens=num_draft_tokens,
+                    temperatures=temperatures,
+                    seeds=seeds,
+                    **kwargs,
+                )
+
+        draft = self.compile_block(
+            width=head.block_width(num_draft_tokens),
+            embed=lambda anchors: head.embed_block(anchors, num_draft_tokens),
+            finish=finish,
+            takes_anchor_features=head.needs_anchor_features,
+            takes_extra=True,
+        )
+        if head.needs_anchor_features:
+            return lambda anchors, rows, anchor_features, temperatures, seeds: draft(
+                anchors,
+                rows,
+                anchor_features,
+                extra=(temperatures, seeds),
+            )
+        return lambda anchors, rows, temperatures, seeds: draft(
+            anchors, rows, extra=(temperatures, seeds)
+        )
