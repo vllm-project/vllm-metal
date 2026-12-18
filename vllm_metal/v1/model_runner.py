@@ -2813,7 +2813,9 @@ class MetalModelRunner:
             and len(state.token_ids) == state.prompt_len
         ):
             self._prompt_logprobs_tracker.register(
-                req_id, sampling_params.prompt_logprobs
+                req_id,
+                sampling_params.prompt_logprobs,
+                scoring_start_pos=sampling_params.prompt_logprob_start or 0,
             )
         return state
 
