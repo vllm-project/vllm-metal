@@ -140,3 +140,37 @@ def test_split_head_reproduces_the_scaled_softcapped_logits() -> None:
     model = muse_glimmer.Model(muse_glimmer.ModelArgs(**_CONFIG))
 
     assert DefaultModelAdapter().supports_selective_logits(model) is True
+
+
+def test_meta_composite_checkpoint_loads_text_backbone(tmp_path) -> None:
+    """Meta's export nests the text tower under model.language_model beside
+    model.vision_* tensors; the text-only port must load the language model."""
+    import json
+
+    from mlx.utils import tree_flatten
+    from mlx_lm.utils import load_model
+
+    from vllm_metal.compat import _patch_mlx_lm_muse_glimmer_vision_keys
+
+    _patch_mlx_lm_muse_glimmer_vision_keys()
+    config = {
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "model_type": "muse_glimmer",
+        "text_config": {"model_type": "muse_glimmer_text", **_CONFIG},
+        "vision_config": {"model_type": "muse_glimmer_vision"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    source = muse_glimmer.Model(muse_glimmer.ModelArgs(**_CONFIG))
+    weights = {}
+    for key, value in tree_flatten(source.parameters()):
+        if key.startswith("model."):
+            key = "model.language_model." + key.removeprefix("model.")
+        weights[key] = value
+    weights["model.vision_tower.layers.0.attn.q_proj.weight"] = mx.zeros((64, 64))
+    weights["model.vision_adapter.fc1.weight"] = mx.zeros((64, 64))
+    weights["model.vision_projection.weight"] = mx.zeros((64, 64))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+
+    loaded, _ = load_model(tmp_path)
+    tokens = mx.array([[1, 2, 3]])
+    assert mx.array_equal(loaded(tokens), source(tokens)).item()

@@ -155,9 +155,12 @@ block-FP8 checkpoint is not supported.
 
 Muse Glimmer checkpoints are vision-language, but vllm-metal serves only their
 text backbone: auto mode loads the mlx-lm text model and the frontend rejects
-image input. DFlash and DSpark speculative decoding need a Qwen3 target, so
-Glimmer's DFlash assistant is not supported; n-gram and draft-model speculation
-and TurboQuant are not validated.
+image input. Meta's official composite checkpoints (`Muse-Glimmer-30B` and
+`Muse-Glimmer-1.5-30B`, which nest the text tower under `model.language_model`)
+load after the vision tensors are dropped; the 1.5 GGUF Q4_K checkpoint serves
+through the GGUF loader (see [GGUF](gguf.md)). DFlash and DSpark speculative
+decoding need a Qwen3 target, so Glimmer's DFlash assistant is not supported;
+n-gram and draft-model speculation and TurboQuant are not validated.
 
 Muse Spark has no multimodal adapter, so vllm-metal serves it through mlx-vlm
 and refuses image, video and audio input.
