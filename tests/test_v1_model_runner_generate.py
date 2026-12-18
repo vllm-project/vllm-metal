@@ -41,7 +41,7 @@ from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.spec_decode import PagedDecodeSegment
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
-from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer
+from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer, PendingDraftTokens
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 
@@ -412,6 +412,20 @@ class TestV1MetalModelRunnerSampleTokens:
 
         assert out is draft_token_ids
         assert runner._draft_token_ids is None
+
+    def test_take_pending_draft_preserves_row_budgets_and_edits(self) -> None:
+        runner = self._make_runner()
+        tokens = mx.array([[1, 2], [3, 4]])
+        mx.async_eval(tokens)
+        pending = PendingDraftTokens(["short", "long"], tokens, [1, 2])
+        runner._draft_token_ids = pending
+        # A rejection probe can replace a proposal before the scheduler takes it.
+        pending.draft_token_ids[0][0] = 5
+
+        assert runner.take_draft_token_ids() == DraftTokenIds(
+            ["short", "long"], [[5], [3, 4]]
+        )
+        assert runner.take_draft_token_ids() is None
 
     def test_returns_none_when_no_pending_output(self) -> None:
         runner = self._make_runner()

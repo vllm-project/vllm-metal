@@ -15,6 +15,7 @@ polymorphic here.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Protocol
 
 import mlx.core as mx
@@ -93,6 +94,23 @@ class ProposeContext:
     draft_caps: Mapping[str, int] | None = None
 
 
+@dataclass(frozen=True)
+class PendingDraftTokens:
+    """A submitted block draft with a per-request output budget."""
+
+    req_ids: list[str]
+    tokens: mx.array
+    limits: list[int]
+
+    @cached_property
+    def draft_token_ids(self) -> list[list[int]]:
+        """Wait on first access and keep a single, editable list of prefixes."""
+        return [
+            row[:limit]
+            for row, limit in zip(self.tokens.tolist(), self.limits, strict=True)
+        ]
+
+
 class MetalProposer(Protocol):
     """Uniform drafting seam."""
 
@@ -105,8 +123,8 @@ class MetalProposer(Protocol):
         """Whether the runner must collect target hidden states for this drafter."""
         ...
 
-    def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
-        """Return per-request draft tokens for the next step, or ``None``."""
+    def propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftTokens | None:
+        """Return ready or pending drafts for the next step, or ``None``."""
         ...
 
     def release_requests(self, req_ids: set[str]) -> None:

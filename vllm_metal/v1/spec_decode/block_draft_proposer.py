@@ -12,7 +12,6 @@ import mlx.core as mx
 import mlx.nn as nn
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
-from vllm.v1.outputs import DraftTokenIds
 
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.config import (
@@ -42,7 +41,7 @@ from vllm_metal.v1.spec_decode.inkling2_dspark import (
     inkling2_dspark_spec,
     load_inkling2_dspark,
 )
-from vllm_metal.v1.spec_decode.proposer import ProposeContext
+from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 
 if TYPE_CHECKING:
     from vllm_metal.v1.model_runner import MetalModelRunner
@@ -433,7 +432,7 @@ class BlockDraftProposer:
         assert self.cache is not None
         return self.cache.compile_tokens(num_draft_tokens=width)
 
-    def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+    def propose(self, ctx: ProposeContext) -> PendingDraftTokens | None:
         cache = self.cache
         if cache is None:
             raise RuntimeError(f"{self.name} must bind scheduler KV before proposing")
@@ -576,10 +575,7 @@ class BlockDraftProposer:
             tokens = self._drafts[width](anchor_array, rows, anchor_features)
         else:
             tokens = self._drafts[width](anchor_array, rows)
-        mx.eval(tokens, *cache.storage.buffers)
-        return DraftTokenIds(
-            req_ids=req_ids,
-            draft_token_ids=[
-                ids[:limit] for ids, limit in zip(tokens.tolist(), limits, strict=True)
-            ],
-        )
+        # Let EngineCore queue the current output before waiting for the next
+        # draft in take_draft_token_ids().
+        mx.async_eval(tokens, *cache.storage.buffers)
+        return PendingDraftTokens(req_ids, tokens, limits)
