@@ -154,7 +154,8 @@ class MetalSharedOffloadRegion(SharedOffloadRegion):
             self._state.mapping.madvise(mmap.MADV_FREE_REUSE)
 
     def cleanup(self) -> None:
-        super().cleanup()
+        self._views.clear()
+        self._base = None
         state = self._state
         self._state = None
         if state is None:
