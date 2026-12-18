@@ -158,11 +158,15 @@ class MPSOmniPlatform(OmniPlatform, MetalPlatform):
             reset(os.getpid())
 
     @classmethod
+    def get_device_total_memory(cls, device_id: int = 0) -> int:
+        return torch.accelerator.get_memory_info(device_id)[1]
+
+    @classmethod
     def get_free_memory(cls, device=None):
-        return psutil.virtual_memory().available
+        return cls.get_device_memory(device)[0]
 
     @classmethod
     def get_device_memory(cls, device=None):
-        # PyTorch's per-process memory fraction is relative to this working set.
-        working_set = torch.mps.recommended_max_memory()
-        return min(cls.get_free_memory(device), working_set), working_set
+        # MPS reports the remaining working set for this process.
+        free, total = torch.accelerator.get_memory_info(device)
+        return min(free, psutil.virtual_memory().available), total

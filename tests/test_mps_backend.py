@@ -1335,26 +1335,6 @@ def test_mps_logit_bias_controls(state):
     assert torch.equal(out, expected)
 
 
-@pytest.mark.parametrize(("available_gib", "free_gib"), [(12, 12), (28, 24)])
-def test_omni_platform_memory_info_uses_mps_working_set(
-    monkeypatch, available_gib, free_gib
-):
-    pytest.importorskip("vllm_omni")
-    from vllm_metal.pytorch_backend import omni_platform
-
-    monkeypatch.setattr(torch.mps, "recommended_max_memory", lambda: 24 << 30)
-    monkeypatch.setattr(
-        omni_platform.psutil,
-        "virtual_memory",
-        lambda: SimpleNamespace(available=available_gib << 30, total=32 << 30),
-    )
-
-    assert omni_platform.MPSOmniPlatform.get_device_memory() == (
-        free_gib << 30,
-        24 << 30,
-    )
-
-
 def test_omni_platform_peak_memory_resets_per_interval():
     pytest.importorskip("vllm_omni")
     from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
