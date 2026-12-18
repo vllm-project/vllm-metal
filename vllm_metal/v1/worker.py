@@ -45,7 +45,6 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.config import get_config
 from vllm_metal.distributed import PipelineGroup
-from vllm_metal.hub import HubCache
 from vllm_metal.platform import MetalPlatform
 from vllm_metal.utils import set_wired_limit
 from vllm_metal.v1.cache_policy import (
@@ -91,9 +90,6 @@ class MetalWorker(WorkerBase):
     using MLX as the primary compute backend.
     """
 
-    # Override model_runner type from base class. Typed as MetalModelRunner
-    # because its worker-facing method set is a superset of STTModelRunner's;
-    # STT models are assigned an STTModelRunner at runtime (see init_device).
     model_runner: MetalModelRunner  # type: ignore[assignment]
     _kv_cache_released = False
     # Set by the cache planner for paged attention.
@@ -165,8 +161,6 @@ class MetalWorker(WorkerBase):
         # single-stage path creates no group and is byte-for-byte unchanged.
         pp_size = self.parallel_config.pipeline_parallel_size
         if pp_size > 1:
-            # PP+STT is rejected at config time (platform.check_and_update_config,
-            # with the other PP guards), so only generation models reach here.
             # Discover every stage's node IP over the gloo control plane (already
             # initialized above) so the MLX ring spans real hosts — the same path
             # works single- or multi-node. peer_ips[r] is the IP of global rank r;
@@ -188,32 +182,12 @@ class MetalWorker(WorkerBase):
         # Set random seed
         set_random_seed(self.model_config.seed)
 
-        # STT checkpoints run a one-shot transcribe that shares none of the
-        # generation runner's machinery, so they use a dedicated runner. Detect
-        # here using the same predicate as the generation load path and pick the
-        # runner before construction. Imports are local to avoid circular imports.
-        from vllm_metal.stt.detection import is_stt_model
-        from vllm_metal.utils import get_model_download_path
+        from vllm_metal.v1.model_runner import MetalModelRunner
 
-        revision = self.model_config.revision
-        if is_stt_model(
-            get_model_download_path(self.model_config.model, revision=revision),
-            revision=revision,
-            hub=HubCache.from_config(self.vllm_config),
-        ):
-            from vllm_metal.v1.stt_model_runner import STTModelRunner
-
-            self.model_runner = STTModelRunner(
-                vllm_config=self.vllm_config,
-                device=self.device,
-            )
-        else:
-            from vllm_metal.v1.model_runner import MetalModelRunner
-
-            self.model_runner = MetalModelRunner(vllm_config=self.vllm_config)
-            # Hand the pipeline group to the runner so its forward path can pipe
-            # activations stage-to-stage. None on the default single-stage path.
-            self.model_runner.pp = self.pp
+        self.model_runner = MetalModelRunner(vllm_config=self.vllm_config)
+        # Hand the pipeline group to the runner so its forward path can pipe
+        # activations stage-to-stage. None on the default single-stage path.
+        self.model_runner.pp = self.pp
 
     def load_model(self) -> None:
         """Load the model onto the Metal device."""
@@ -302,7 +276,7 @@ class MetalWorker(WorkerBase):
         self.model_runner.initialize_kv_cache(kv_cache_config)
         if not hasattr(self.model_runner, "register_kv_connector_caches"):
             raise NotImplementedError(
-                "KV offloading is not supported for STT models on Metal."
+                "KV offloading is not supported for this runner on Metal."
             )
         # initialize_kv_cache allocates the KVCacheStorage, so the connector
         # can only be handed it now.

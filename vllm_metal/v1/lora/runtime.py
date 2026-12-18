@@ -72,7 +72,6 @@ class MetalLoRARuntime:
         *,
         model: nn.Module,
         lora_config: LoRAConfig | None,
-        is_stt: bool,
         speculative_decode_enabled: bool,
         max_num_seqs: int,
         max_num_batched_tokens: int,
@@ -81,11 +80,6 @@ class MetalLoRARuntime:
         weights_mapper: WeightsMapper | None = None,
     ) -> None:
         if lora_config is None:
-            return
-        if is_stt:
-            logger.warning(
-                "LoRA is not supported for STT models; ignoring --enable-lora"
-            )
             return
         if speculative_decode_enabled:
             raise NotImplementedError(

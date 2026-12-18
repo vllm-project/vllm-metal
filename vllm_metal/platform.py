@@ -47,6 +47,25 @@ _METAL_DENSE_KV_CACHE_DTYPES: dict[str, torch.dtype] = {
 _METAL_DENSE_KV_CACHE_DTYPE_NAMES: dict[torch.dtype, str] = {
     dtype: name for name, dtype in _METAL_DENSE_KV_CACHE_DTYPES.items()
 }
+_STT_MODEL_TYPES: frozenset[str] = frozenset({"whisper", "qwen3_asr"})
+
+
+def _is_stt_model_config(model_config: Any) -> bool:
+    """Return True when *model_config* is a Whisper or Qwen3-ASR checkpoint."""
+    hf_config = getattr(model_config, "hf_config", None)
+    model_type = getattr(hf_config, "model_type", None)
+    return isinstance(model_type, str) and model_type.lower() in _STT_MODEL_TYPES
+
+
+def _is_quantized_stt_model(model_config: Any) -> bool:
+    """Return True for quantized / MLX-format STT checkpoints unsupported on MPS."""
+    if getattr(model_config, "quantization", None) is not None:
+        return True
+    hf_config = getattr(model_config, "hf_config", None)
+    return (
+        getattr(hf_config, "quantization", None) is not None
+        or getattr(hf_config, "quantization_config", None) is not None
+    )
 
 
 def _pick_mb_buffer_default(
@@ -554,6 +573,19 @@ class MetalPlatform(Platform):
         parallel_config = vllm_config.parallel_config
         model_config = vllm_config.model_config
 
+        if model_config is not None and _is_stt_model_config(model_config):
+            if _is_quantized_stt_model(model_config):
+                raise NotImplementedError(
+                    "Quantized or MLX-format STT checkpoints are not supported. "
+                    "Serve an unquantized HuggingFace FP16/BF16 checkpoint "
+                    "(e.g. openai/whisper-small or Qwen/Qwen3-ASR-0.6B) on "
+                    "PyTorch-MPS instead."
+                )
+            if backend != "mps":
+                raise NotImplementedError(
+                    "Speech-to-text requires PyTorch-MPS. Set VLLM_METAL_BACKEND=mps."
+                )
+
         # vLLM fills an unset block size with its own default before this hook;
         # Metal's drafters and the MPS backend read it before
         # update_block_size_for_backend runs, so set Metal's size now. The engine
@@ -663,7 +695,7 @@ class MetalPlatform(Platform):
             model_config, "is_diffusion", False
         )
         # Refuse features on paths that do not serve them before any worker or
-        # Ray setup. Speech-to-text is only known later and is checked there.
+        # Ray setup.
         modes = active_modes(
             vllm_config,
             backend=backend,
@@ -978,22 +1010,7 @@ class MetalPlatform(Platform):
                 scheduler_config.max_num_batched_tokens,
             )
 
-        # STT model detection. Lazy imports to avoid circular import: platform.py
-        # is loaded during vllm.config init, and stt.detection imports from
-        # vllm.config.
-        from vllm_metal.stt.detection import is_stt_model
-        from vllm_metal.stt.policy import apply_stt_scheduler_policy
-        from vllm_metal.utils import get_model_download_path
-
-        resolved_model = (
-            get_model_download_path(model_config.model, revision=model_config.revision)
-            if model_config is not None
-            else None
-        )
         hub = HubCache.from_config(vllm_config)
-        serves_stt_model = resolved_model is not None and is_stt_model(
-            resolved_model, revision=model_config.revision, hub=hub
-        )
 
         # Let the adapter apply any model-specific normalisations (e.g. clearing
         # ``multimodal_config`` for model types served on the text-only
@@ -1003,15 +1020,14 @@ class MetalPlatform(Platform):
 
             adapter = DefaultModelAdapter(hub)
             if backend == "mlx":
-                # The STT runner owns the audio input of STT checkpoints.
-                if not serves_stt_model:
-                    adapter.normalize_model_config(
-                        model_config,
-                        speculative_config=vllm_config.speculative_config,
-                    )
+                adapter.normalize_model_config(
+                    model_config,
+                    speculative_config=vllm_config.speculative_config,
+                )
             elif (
                 config.multimodal_mode == "text-only"
                 and model_config.multimodal_config is not None
+                and not _is_stt_model_config(model_config)
             ):
                 model_config.multimodal_config.language_model_only = True
 
@@ -1047,22 +1063,8 @@ class MetalPlatform(Platform):
                     "(the multimodal tensor-IPC path is DP=1 only)."
                 )
 
-        if serves_stt_model:
-            # STT checkpoints use a dedicated STTModelRunner that shares none
-            # of the generate runner's features.
-            refuse_unserved(modes | {Mode.STT})
-            cache_config = vllm_config.cache_config
-            was_async_scheduling = bool(scheduler_config.async_scheduling)
-            was_prefix_caching = bool(cache_config.enable_prefix_caching)
-            apply_stt_scheduler_policy(model_config, scheduler_config, cache_config)
-            if was_async_scheduling and not scheduler_config.async_scheduling:
-                logger.info("STT: disabled async_scheduling")
-            if was_prefix_caching and not cache_config.enable_prefix_caching:
-                logger.info("STT: disabled prefix caching (no KV cache to reuse)")
-            logger.info("STT model detected")
-
         # The text AWQ and GGUF loaders materialize the full checkpoint before
-        # stage slicing. Multimodal and STT models take different loader paths.
+        # stage slicing. Multimodal models take different loader paths.
         if (
             parallel_config.pipeline_parallel_size > 1
             and model_config is not None
