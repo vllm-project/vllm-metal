@@ -412,15 +412,15 @@ def test_automatic_pool_recovers_room_for_a_request(
         (2 * _GB - _RESERVE, 1500, False),
     ],
 )
-def test_no_room_error_names_paging(
+def test_no_room_error_names_free_memory(
     monkeypatch, past_reserve, request_blocks, without_offloading_helps
 ) -> None:
     """It never advises --kv-offloading-size. It suggests starting without
     offloading only when one request would then fit."""
     planner = _planner(_auto_pool(4 * _GB), max_model_len=16 * request_blocks)
-    _paging_probe(monkeypatch, free=_RESERVE + past_reserve)
+    _paging_probe(monkeypatch, free=_RESERVE + past_reserve, swap_out=lambda _: 0)
 
-    with pytest.raises(ValueError, match="machine is paging") as error:
+    with pytest.raises(ValueError, match="short of free memory") as error:
         planner.determine_available_memory()
 
     message = str(error.value)
@@ -464,8 +464,10 @@ def test_user_pool_is_never_recapped(monkeypatch, past_reserve) -> None:
 
 
 @pytest.mark.parametrize("swap", ["none", "at_tolerance"])
-def test_no_paging_keeps_the_pool(monkeypatch, swap) -> None:
-    """Low free memory without paging is reported, not acted on."""
+def test_low_free_memory_recaps_without_paging(monkeypatch, swap) -> None:
+    """The first request makes the whole KV cache resident, so low free memory
+    re-caps an automatic budget as paging does: 300 MB of room splits 225 MB
+    KV cache and a 75 MB pool, as in the "below-old-pool" case above."""
     from vllm_metal.v1.cache_policy import kv_swap_tolerance_bytes
 
     kv_transfer_config = _auto_pool(4 * _GB)
@@ -476,8 +478,10 @@ def test_no_paging_keeps_the_pool(monkeypatch, swap) -> None:
         swap_out=lambda n: 0 if swap == "none" else kv_swap_tolerance_bytes(n),
     )
 
-    assert planner.determine_available_memory() == 3 * _GB - _AUTO
-    assert kv_transfer_config.kv_connector_extra_config["cpu_bytes_to_use"] == _AUTO
+    assert planner.determine_available_memory() == 225_000_000
+    assert kv_transfer_config.kv_connector_extra_config["cpu_bytes_to_use"] == (
+        75_000_000
+    )
 
 
 @pytest.mark.parametrize("room", [0, _chunk_bytes() // 2, _chunk_bytes()])
@@ -510,16 +514,23 @@ def test_auto_pool_recapped_to_one_chunk_is_written_back(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("past_reserve", [0, 500_000])
-def test_block_override_with_no_room_still_starts(monkeypatch, past_reserve) -> None:
+@pytest.mark.parametrize("auto_pool", [False, True])
+def test_block_override_leaves_an_automatic_plan_alone(
+    monkeypatch, past_reserve, auto_pool
+) -> None:
     """With --num-gpu-blocks-override vLLM sizes the cache from the override,
-    so a probe that leaves less than one chunk must not fail startup."""
-    kv_transfer_config = _auto_pool(4 * _GB)
+    so a busy machine neither caps the budget nor fails startup."""
+    kv_transfer_config = _auto_pool(4 * _GB) if auto_pool else None
     planner = _planner(kv_transfer_config, max_model_len=_MML)
     planner._worker.cache_config.num_gpu_blocks_override = 64
+    monkeypatch.setenv("VLLM_METAL_KV_COMMIT_PROBE", "0")
+    unprobed = planner.determine_available_memory()
     _paging_probe(monkeypatch, free=_RESERVE + past_reserve)
 
-    assert planner.determine_available_memory() == 0
-    assert kv_transfer_config.kv_connector_extra_config["cpu_bytes_to_use"] == _AUTO
+    assert planner.determine_available_memory() == unprobed
+    if auto_pool:
+        extra = kv_transfer_config.kv_connector_extra_config
+        assert extra["cpu_bytes_to_use"] == _AUTO
 
 
 def test_turboquant_workspace_stays_out_of_the_room(monkeypatch) -> None:
@@ -587,7 +598,7 @@ def test_recap_holds_for_every_case(monkeypatch) -> None:
             budget = planner.determine_available_memory()
         except ValueError as error:
             assert past < request + chunk, case
-            assert "machine is paging" in str(error), case
+            assert "short of free memory" in str(error), case
             continue
         pool = extra["cpu_bytes_to_use"]
         assert chunk <= pool <= pool_before, case

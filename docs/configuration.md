@@ -156,19 +156,26 @@ reported for the process (RSS) can show less than this.
 
 With automatic sizing, the pool and the model weights together take about the
 `--gpu-memory-utilization` fraction (default 0.92) of the memory macOS
-recommends for GPU use (Metal's recommended working set). To leave room for
-other applications, lower the fraction or set a smaller pool with
-`--kv-cache-memory-bytes`. Each server sizes itself as if it were alone, so two
-servers at the same fraction each plan for that full fraction.
+recommends for GPU use (Metal's recommended working set), or less when that
+much is not free at startup (see below). To leave room for other applications,
+lower the fraction or set a smaller pool with `--kv-cache-memory-bytes`. A
+pool takes its memory at the server's first request, so two servers started
+before either serves a request can each plan for the same free memory.
 
 By default, vllm-metal tests a sample of the planned pool, up to 512 MiB,
 against the machine at startup:
 
-- If macOS has to compress or swap memory to hold the sample, the pool can be
-  sized down, with a warning. Where a pool set with `--kv-cache-memory-bytes`
-  would be sized down, startup stops with an error instead.
-- If the log says the pool is larger than this machine's free memory, the pool
-  keeps its size. Make the pool smaller or close other applications.
+- With automatic sizing, a pool larger than free memory, less a reserve, is
+  sized down with a warning, since the whole pool is in memory from the first
+  request. The reserve is 1/16 of Metal's recommended working set, at least
+  1 GiB. If what is left cannot hold one `--max-model-len` request, startup
+  stops with an error. With `--num-gpu-blocks-override`, vLLM sizes the pool
+  from the block count, so the pool is left alone.
+- A pool set with `--kv-cache-memory-bytes` is never sized down. If it is
+  larger than free memory less the reserve and macOS has to compress or swap
+  memory to hold the sample, startup stops with an error. If it is only larger
+  than free memory, it keeps its size and the log says so. Make the pool
+  smaller or close other applications.
 - If memory statistics cannot be read, startup stops with an error.
 
 The test covers a sample, so leave headroom even when no warning appears. Set
