@@ -1,6 +1,6 @@
 # Omni on Apple Silicon
 
-Use the optional vLLM-Omni integration for speech and image generation and
+Use the optional vLLM-Omni integration for speech, music and image generation and
 duplex audio/video conversations through the PyTorch-MPS backend.
 
 ## Setup
@@ -34,6 +34,44 @@ curl http://127.0.0.1:8091/v1/audio/speech \
 
 The default profile uses greedy decoding. For streaming and sampling options,
 see the [Omni Speech API](https://docs.vllm.ai/projects/vllm-omni/en/latest/serving/speech_api/).
+
+## YuE2-3B text-to-music
+
+Use the original BF16 [YuE2-3B](https://huggingface.co/m-a-p/YuE2-3B) and
+FP32 [YuE2-Vae](https://huggingface.co/m-a-p/YuE2-Vae) checkpoints. Both
+are licensed CC BY-NC 4.0. To run offline, replace the model ID with a local
+directory containing the weights, `config.json` and `qwen.tiktoken`, and set
+`YUE2_VAE` to the local VAE directory.
+
+```bash
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
+  m-a-p/YuE2-3B --omni \
+  --deploy-config vllm_metal/pytorch_backend/deploy/yue2_mps.yaml \
+  --host 127.0.0.1 --port 8093
+```
+
+Send lyrics in `input` and the desired arrangement in `instructions`.
+The example requests an eight-second preview at 25 audio frames per second.
+Increase `max_new_tokens` for a longer song. The response includes
+`X-Audio-Truncated: true` when generation reaches the frame budget.
+
+```bash
+curl --fail --show-error http://127.0.0.1:8093/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "input": "[verse]\nWe follow the river under the moon",
+    "instructions": "Acoustic folk, fingerpicked guitar, gentle vocals",
+    "max_new_tokens": 200,
+    "seed": 831001,
+    "response_format": "wav"
+  }' --output song.wav
+```
+
+The profile allows two active sequences and a 10,240-token context shared
+by the prompt, optional ABC score and audio tokens for each song. Acoustic
+synthesis runs synchronously on the same worker, so other requests wait
+while each song is rendered. The endpoint returns a complete 48 kHz stereo
+WAV. Long songs require additional memory for acoustic attention and decoding.
 
 ## Text-to-image
 
