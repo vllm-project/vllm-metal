@@ -16,9 +16,7 @@ if TYPE_CHECKING:
 
 
 class PunicaWrapperMLX:
-    def __init__(self, max_num_batched_tokens: int, max_batches: int, max_loras: int):
-        self.max_num_batched_tokens = max_num_batched_tokens
-        self.max_batches = max_batches
+    def __init__(self, max_loras: int) -> None:
         self.max_loras = max_loras
         self._contiguous_runs: tuple[tuple[int | None, int, int], ...] = ()
         self._token_indices_by_slot: tuple[tuple[int, mx.array], ...] = ()

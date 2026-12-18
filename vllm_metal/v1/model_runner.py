@@ -706,8 +706,6 @@ class MetalModelRunner:
             model=self._forward_model,
             lora_config=lora_config,
             speculative_decode_enabled=self.vllm_config.speculative_config is not None,
-            max_num_seqs=self.scheduler_config.max_num_seqs,
-            max_num_batched_tokens=self.scheduler_config.max_num_batched_tokens,
             max_position_embeddings=max_position_embeddings,
             encoder=self._lora_encoder_target(lora_config),
             weights_mapper=getattr(
