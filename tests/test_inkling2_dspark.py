@@ -27,6 +27,8 @@ from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
 from vllm_metal.patches.inkling2_registry import MetalInkling2DSparkSpeculatorConfig
 from vllm_metal.v1.model_runner import RequestState
+from vllm_metal.v1.sampling import Sampler
+from vllm_metal.v1.sampling_batch import SamplingContext
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.spec_decode.inkling2_dspark import (
@@ -205,6 +207,7 @@ def propose_after_prefixes(
         row += length
     return proposer.propose(
         ProposeContext(
+            sampling_ctx=SamplingContext(Sampler(), proposer.spec.geometry.vocab_size),
             target_hidden_states=None,
             target_aux_hidden_states=tuple(
                 mx.concatenate([feats[t][0] for feats in features_by_req], axis=0)

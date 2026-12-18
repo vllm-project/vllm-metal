@@ -189,9 +189,7 @@ class TestSpecDecodePolicy:
         self, generated, max_tokens, eligible
     ) -> None:
         state = _request_state(generated_tokens=generated, max_tokens=max_tokens)
-        assert (
-            SpeculativeDecodeController().can_draft_greedy("r0", state, [1]) is eligible
-        )
+        assert SpeculativeDecodeController().can_draft_greedy(state, [1]) is eligible
 
     @pytest.mark.parametrize(
         "params",
@@ -205,15 +203,15 @@ class TestSpecDecodePolicy:
         self, params: SamplingParams
     ) -> None:
         state = SimpleNamespace(sampling_params=params, generated_tokens=1)
-        assert not SpeculativeDecodeController().can_draft_greedy("r0", state, [1])
+        assert not SpeculativeDecodeController().can_draft_greedy(state, [1])
 
     def test_min_tokens_request_is_drafted_once_reached(self) -> None:
         params = SamplingParams(temperature=0.0, min_tokens=2)
         controller = SpeculativeDecodeController()
         pending = SimpleNamespace(sampling_params=params, generated_tokens=1)
         reached = SimpleNamespace(sampling_params=params, generated_tokens=2)
-        assert not controller.can_draft_greedy("r0", pending, [1])
-        assert controller.can_draft_greedy("r0", reached, [1])
+        assert not controller.can_draft_greedy(pending, [1])
+        assert controller.can_draft_greedy(reached, [1])
 
     @pytest.mark.parametrize(
         "sampled,ignore_eos,stop_tokens,eligible",
@@ -243,8 +241,7 @@ class TestSpecDecodePolicy:
         )
         state.sampling_params.update_from_generation_config({}, eos_token_id=2)
         assert (
-            SpeculativeDecodeController().can_draft_greedy("r0", state, sampled)
-            is eligible
+            SpeculativeDecodeController().can_draft_greedy(state, sampled) is eligible
         )
 
     @pytest.mark.parametrize(
@@ -470,7 +467,7 @@ class TestVerifyGreedySpecDecode:
             generated_tokens=1,
         )
 
-        assert not SpeculativeDecodeController().can_draft_greedy("r0", state, [1])
+        assert not SpeculativeDecodeController().can_draft_greedy(state, [1])
 
     def test_accepts_all_drafts_and_emits_bonus_token(self) -> None:
         segment = PagedDecodeSegment(

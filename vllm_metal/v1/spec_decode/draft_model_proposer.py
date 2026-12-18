@@ -73,6 +73,7 @@ from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
 from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
+from vllm_metal.v1.sampling_batch import sample_from_logits
 from vllm_metal.v1.spec_decode.proposer import (
     _DECODE_INGEST_MAX_TOKENS,
     NoOwnKVProposer,
@@ -422,36 +423,34 @@ class DraftModelProposer(NoOwnKVProposer):
         if not plans:
             return None
 
-        # Ingest every active row (see module docstring); predicts a first
-        # token per row, used below only for drafting rows.
-        first_tokens = self._ingest_and_draft_first(plans, self._offset_caches)
+        logits = self._ingest_and_draft_first(plans, self._offset_caches)
 
         # The draft cache now holds KV through committed_len for every
         # row that ingested this step, drafting or not.
         for plan in plans:
             self._draft_seq_lens[plan.req_id] = plan.committed_len
 
-        drafting_plans = [plan for plan in plans if plan.is_drafting]
-        if not drafting_plans:
+        if logits is None:
             return None
 
-        drafting_indices = mx.array(
-            [i for i, plan in enumerate(plans) if plan.is_drafting],
-            dtype=mx.int32,
+        drafting_plans = [plan for plan in plans if plan.is_drafting]
+        batch = ctx.sampling_ctx.make_decode_batch(
+            [(plan.req_id, ctx.request_states[plan.req_id]) for plan in drafting_plans]
         )
-        draft_cols: list[mx.array] = [mx.take(first_tokens, drafting_indices, axis=0)]
-        # Steps 2..K: single-token decode per drafting row.
-        for draft_index in range(1, num_speculative_tokens):
-            # Let the GPU run the current step while we build the next one.
-            mx.async_eval(draft_cols[-1])
-            draft_cols.append(
-                self._draft_step(
+
+        draft_cols: list[mx.array] = []
+        for draft_index in range(num_speculative_tokens):
+            if draft_index:
+                # Let the GPU run the current step while we build the next one.
+                mx.async_eval(draft_cols[-1])
+                logits = self._draft_step(
                     drafting_plans,
                     draft_cols[-1],
                     draft_index,
                     self._offset_caches,
                 )
-            )
+            tokens = sample_from_logits(logits, batch, ctx.sampling_ctx).token_array
+            draft_cols.append(tokens)
 
         drafts = mx.stack(draft_cols, axis=1)  # [num_drafting, K]
         mx.eval(drafts)
@@ -750,7 +749,8 @@ class DraftModelProposer(NoOwnKVProposer):
 
     def _ingest_and_draft_first(
         self, plans: list[_DraftPlan], offset_caches: list[OffsetCache]
-    ) -> mx.array:
+    ) -> mx.array | None:
+        """Ingest all plans and return first-token logits for drafting plans in order."""
         # The steady-state ingest (K+1 committed tokens per accepted round)
         # rides the decode path as one single-query segment per token — the
         # same shape the target's verify rows use. Submitting it as a prefill
@@ -763,7 +763,8 @@ class DraftModelProposer(NoOwnKVProposer):
             last_rows: list[int] = []
             for plan in plans:
                 packed.extend(plan.ingest_tokens)
-                last_rows.append(len(packed) - 1)
+                if plan.is_drafting:
+                    last_rows.append(len(packed) - 1)
             input_ids = mx.array([packed], dtype=mx.int32)
             decode_specs = [
                 (plan.block_ids, plan.draft_seq_len, len(plan.ingest_tokens))
@@ -782,15 +783,13 @@ class DraftModelProposer(NoOwnKVProposer):
                 merge_verify_windows=self._ingest_window_mismatch() is None,
             )
             try:
-                last = self._project_ingest_rows(
+                return self._project_ingest_rows(
                     input_ids,
                     offset_caches,
                     last_rows,
                 )
             finally:
                 clear_context()
-
-            return mx.argmax(last, axis=-1)
 
         # Cold ingest: a fresh prefix re-ingests the whole prompt into the
         # draft cache in one tiled prefill forward, stalling the engine for
@@ -819,7 +818,8 @@ class DraftModelProposer(NoOwnKVProposer):
                 prefill_specs.append(
                     (plan.block_ids, end - start, plan.draft_seq_len + start)
                 )
-                final_row_indices.append((plan_index, len(round_packed) - 1))
+                if plan.is_drafting:
+                    final_row_indices.append((plan_index, len(round_packed) - 1))
             input_ids = mx.array([round_packed], dtype=mx.int32)
             prepare_unified([], prefill_specs, self._block_size)
             try:
@@ -830,21 +830,29 @@ class DraftModelProposer(NoOwnKVProposer):
                 )
             finally:
                 clear_context()
+            if selected is None:
+                continue
             for selected_index, (plan_index, _) in enumerate(final_row_indices):
                 final_rows[plan_index] = selected[selected_index]
 
-        last = mx.stack(
-            [final_rows[plan_index] for plan_index in range(len(plans))], axis=0
+        if not final_rows:
+            return None
+        return mx.stack(
+            [final_rows[i] for i, plan in enumerate(plans) if plan.is_drafting], axis=0
         )
-        return mx.argmax(last, axis=-1)
 
     def _project_ingest_rows(
         self,
         input_ids: mx.array,
         offset_caches: list[OffsetCache],
         row_indices: list[int],
-    ) -> mx.array:
+    ) -> mx.array | None:
         """Return logits only for ingest rows that predict draft tokens."""
+        if not row_indices:
+            # The shared KV buffers retain the lazy writes even without logits.
+            self._model(input_ids, cache=offset_caches)
+            return None
+
         indices = mx.array(row_indices, dtype=mx.int32)
         if (
             self._selective_logits_supported
@@ -882,7 +890,7 @@ class DraftModelProposer(NoOwnKVProposer):
         finally:
             clear_context()
 
-        return mx.argmax(logits[0], axis=-1)
+        return logits[0]
 
 
 def resolve_draft_dims(

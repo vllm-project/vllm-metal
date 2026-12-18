@@ -4,10 +4,13 @@
 Pure functions: logits in, token IDs out.  No model runner state accessed.
 """
 
+from __future__ import annotations
+
 import hashlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import ClassVar, Literal
+from functools import cached_property
+from typing import TYPE_CHECKING, ClassVar, Literal, cast
 
 import mlx.core as mx
 import numpy as np
@@ -30,20 +33,146 @@ from vllm_metal.v1.sampling.builtin_logits_processors import (
 )
 from vllm_metal.v1.sampling.torch_utils import make_tensor_with_pad
 
+if TYPE_CHECKING:
+    from vllm_metal.v1.model_runner import RequestState
+
 GREEDY_TEMPERATURE_EPS = 1e-5
 _EMPTY_LOGITSPROCS = LogitsProcessors()
 
 
+def params_allow_plain_argmax(params: SamplingParams, output_length: int) -> bool:
+    """Whether argmax alone suffices after any grammar mask is applied."""
+    return (
+        params.temperature < GREEDY_TEMPERATURE_EPS
+        and output_length >= params.min_tokens
+        and params.top_k <= 0
+        and params.top_p == 1.0
+        and params.frequency_penalty == 0.0
+        and params.presence_penalty == 0.0
+        and params.repetition_penalty == 1.0
+        and params.num_logprobs is None
+        and not params.allowed_token_ids
+        and not params.bad_words_token_ids
+        and not params.logit_bias
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SamplingContext:
+    """Dependencies shared by the sampling calls in one runner step."""
+
+    sampler: Sampler
+    vocab_size: int
+    next_engine_rng_key: Callable[[], mx.array] | None = None
+    allow_native_random: bool = True
+
+    def can_use_native_random(
+        self,
+        params: Sequence[SamplingParams],
+        output_lengths: Sequence[int],
+        *,
+        generator_rows: Iterable[int],
+    ) -> bool:
+        """Check native random eligibility without consuming an RNG key."""
+        # Seed-derived keys replace request generators. Only Torch can honor
+        # an explicit generator on a row without a seed.
+        return (
+            self.allow_native_random
+            and self.next_engine_rng_key is not None
+            and all(
+                0 <= i < len(params) and params[i].seed is not None
+                for i in generator_rows
+            )
+            and SamplingBatch.params_allow_native_random(params, output_lengths)
+        )
+
+    def sampling_keys(
+        self,
+        params: Sequence[SamplingParams],
+        output_lengths: Sequence[int],
+    ) -> Iterator[tuple[mx.array, int]]:
+        """Yield the key and Gumbel position together for each row."""
+        engine_key = None
+        for i, (sp, length) in enumerate(zip(params, output_lengths, strict=True)):
+            if sp.temperature < GREEDY_TEMPERATURE_EPS:
+                # The batched Gumbel kernel ignores the key for greedy rows.
+                yield mx.random.key(0), 0
+                continue
+            if sp.seed is not None:
+                # The key already encodes the output position, independent of row.
+                yield native_sampling_key(sp.seed, length), 0
+                continue
+            if engine_key is None:
+                if self.next_engine_rng_key is None:
+                    raise ValueError("Unseeded sampling requires an engine key.")
+                engine_key = self.next_engine_rng_key()
+            # Rows sharing one engine key need distinct Gumbel positions.
+            yield engine_key, i
+
+    def make_decode_batch(
+        self, decode_reqs: Sequence[tuple[str, RequestState]]
+    ) -> SamplingBatch:
+        """Align sampling histories and generators with the selected decode rows."""
+        return SamplingBatch(
+            [state.sampling_params for _, state in decode_reqs],
+            token_histories=[
+                (state.token_ids, state.prompt_len) for _, state in decode_reqs
+            ],
+            vocab_size=self.vocab_size,
+            generators={
+                i: state.generator
+                for i, (_, state) in enumerate(decode_reqs)
+                if state.generator is not None
+            },
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SamplingDistribution:
+    """Filtered native logits and remaining temperatures."""
+
+    _values: mx.array
+    _temperatures: tuple[float, ...]
+
+    def sample(self, keys: Iterable[tuple[mx.array, int]]) -> mx.array:
+        """Draw once per row using its key and Gumbel position."""
+        row_keys, row_positions = zip(*keys, strict=True)
+        if len(row_keys) != self._values.shape[0]:
+            raise ValueError("Expected one sampling key per distribution row.")
+        seeds = mx.stack(row_keys).view(mx.int64).reshape(-1)
+        positions = mx.array(row_positions, dtype=mx.int64)
+        temperatures = mx.array(self._temperatures, dtype=mx.float32)
+        return get_ops().gumbel_sample(self._values, seeds, positions, temperatures)
+
+
 @dataclass(frozen=True)
 class _SamplingResult:
-    """Sampled token ids plus optional vLLM logprobs rows."""
+    """Keep native draws lazy until a caller needs Python token IDs."""
 
-    token_ids: list[int]
+    tokens: mx.array | list[int]
     logprobs: LogprobsLists | None = None
+
+    @property
+    def token_array(self) -> mx.array:
+        """Keep MLX tokens lazy so draft steps can run asynchronously."""
+        if isinstance(self.tokens, list):
+            return mx.array(self.tokens, dtype=mx.int32)
+        return self.tokens
+
+    @cached_property
+    def token_ids(self) -> list[int]:
+        if isinstance(self.tokens, list):
+            return self.tokens
+        return cast(list[int], self.tokens.tolist())
 
 
 class SamplingBatch:
-    """Sampling-side state for one step of one batch."""
+    """Sampling-side state for one step of one batch.
+
+    Each history is a (token_ids, prompt_len) pair. Tokens may be appended
+    after construction, but the existing prefix must remain stable until
+    sampling finishes.
+    """
 
     # The torch sampler always runs on CPU. ``Tensor.exponential_()`` on MPS
     # can return exact zeros, and the Gumbel-style ``probs.div(q).argmax()``
@@ -54,59 +183,28 @@ class SamplingBatch:
     def __init__(
         self,
         sampling_params_list: Sequence[SamplingParams],
-        prompt_token_id_lists: Sequence[list[int]],
-        output_token_id_lists: Sequence[list[int]],
         *,
+        token_histories: Sequence[tuple[list[int], int]],
         vocab_size: int,
         generators: dict[int, torch.Generator] | None = None,
     ) -> None:
         batch_size = len(sampling_params_list)
-        if len(prompt_token_id_lists) != batch_size:
+        if len(token_histories) != batch_size:
             raise ValueError(
-                "Expected prompt token ids for each request in the batch "
-                f"(len(prompt_token_id_lists)={len(prompt_token_id_lists)} "
-                f"!= batch_size={batch_size})."
+                f"Expected {batch_size} token histories, got {len(token_histories)}."
             )
-        if len(output_token_id_lists) != batch_size:
-            raise ValueError(
-                "Expected output token ids for each request in the batch "
-                f"(len(output_token_id_lists)={len(output_token_id_lists)} "
-                f"!= batch_size={batch_size})."
-            )
+
+        # Capture both boundaries before the runner appends the next token.
+        self._histories: list[tuple[list[int], int, int]] = []
+        for token_ids, prompt_len in token_histories:
+            end = len(token_ids)
+            if not 0 <= prompt_len <= end:
+                raise ValueError(f"Invalid prompt_len={prompt_len} for {end} tokens.")
+            self._histories.append((token_ids, prompt_len, end))
 
         self.sampling_params_list = list(sampling_params_list)
-        self.prompt_token_id_lists = list(prompt_token_id_lists)
-        self.output_token_id_lists = list(output_token_id_lists)
         self.vocab_size = vocab_size
         self.generators = {} if generators is None else generators
-        self.all_greedy = all(
-            sampling_params.temperature < GREEDY_TEMPERATURE_EPS
-            for sampling_params in self.sampling_params_list
-        )
-        self.all_random = not self.all_greedy and all(
-            sampling_params.temperature >= GREEDY_TEMPERATURE_EPS
-            for sampling_params in self.sampling_params_list
-        )
-        self.no_top_p = all(
-            sampling_params.top_p == 1.0
-            for sampling_params in self.sampling_params_list
-        )
-        self.no_top_k = all(
-            sampling_params.top_k <= 0 for sampling_params in self.sampling_params_list
-        )
-        self.no_penalties = all(
-            sampling_params.frequency_penalty == 0.0
-            and sampling_params.presence_penalty == 0.0
-            and sampling_params.repetition_penalty == 1.0
-            for sampling_params in self.sampling_params_list
-        )
-
-    @property
-    def needs_logprobs(self) -> bool:
-        return any(
-            sampling_params.num_logprobs is not None
-            for sampling_params in self.sampling_params_list
-        )
 
     @staticmethod
     def merge_logprobs_rows(
@@ -161,54 +259,32 @@ class SamplingBatch:
 
     @property
     def output_lengths(self) -> list[int]:
-        return [len(token_ids) for token_ids in self.output_token_id_lists]
+        return [end - prompt_len for _, prompt_len, end in self._histories]
 
-    def generators_are_seeded(self) -> bool:
-        """Whether every torch generator belongs to a seeded row.
+    @cached_property
+    def prompt_token_id_lists(self) -> list[list[int]]:
+        return [token_ids[:prompt_len] for token_ids, prompt_len, _ in self._histories]
 
-        Seeded rows get their generator from :func:`create_request_generator`;
-        on the native path the seed-derived MLX key replaces it. Any other
-        generator is an explicit caller RNG that only torch can honor.
-        """
-        return all(
-            0 <= i < len(self.sampling_params_list)
-            and self.sampling_params_list[i].seed is not None
-            for i in self.generators
-        )
-
-    def can_use_native_greedy(self) -> bool:
-        """Return whether MLX argmax matches the requested sampling behavior."""
-        return self.params_allow_native_greedy(
-            self.sampling_params_list, self.output_lengths
-        )
+    @cached_property
+    def output_token_id_lists(self) -> list[list[int]]:
+        return [
+            token_ids[prompt_len:end] for token_ids, prompt_len, end in self._histories
+        ]
 
     @staticmethod
     def params_allow_native_greedy(
         sampling_params_list: Sequence[SamplingParams],
         output_lengths: Sequence[int] | None = None,
     ) -> bool:
-        """Whether MLX argmax matches *sampling_params_list* exactly.
+        """Whether every row can use native greedy sampling.
 
-        Single source of truth for the native-greedy decision so callers that
-        gate before constructing a :class:`SamplingBatch` (e.g. the decode
-        pipeline) cannot drift from the sampling-time check.
-        ``output_lengths`` is each row's generated-token count; see
-        :meth:`_min_tokens_pending`.
+        Missing output lengths count as zero generated tokens per row.
         """
-        return not SamplingBatch._min_tokens_pending(
-            sampling_params_list, output_lengths
-        ) and all(
-            sampling_params.temperature < GREEDY_TEMPERATURE_EPS
-            and sampling_params.top_k <= 0
-            and sampling_params.top_p == 1.0
-            and sampling_params.frequency_penalty == 0.0
-            and sampling_params.presence_penalty == 0.0
-            and sampling_params.repetition_penalty == 1.0
-            and sampling_params.num_logprobs is None
-            and not sampling_params.allowed_token_ids
-            and not sampling_params.bad_words_token_ids
-            and not sampling_params.logit_bias
-            for sampling_params in sampling_params_list
+        if output_lengths is None:
+            output_lengths = [0] * len(sampling_params_list)
+        return all(
+            params_allow_plain_argmax(params, length)
+            for params, length in zip(sampling_params_list, output_lengths, strict=True)
         )
 
     @staticmethod
@@ -268,49 +344,30 @@ class SamplingBatch:
         logits_2d: mx.array,
         sampling_params_list: Sequence[SamplingParams],
         *,
-        next_native_rng_key: Callable[[], mx.array] | None,
+        sampling_ctx: SamplingContext,
         output_lengths: Sequence[int],
-    ) -> mx.array:
-        """Build the lazy native token graph from vocabulary-width logits.
+        generator_rows: Iterable[int],
+    ) -> mx.array | None:
+        """Build lazy native tokens, or return None if the batch needs Torch.
 
         ``output_lengths`` holds the tokens already generated per row. Each
         seeded row draws from :func:`native_sampling_key` instead of the shared
         step key.
 
-        The caller owns evaluation and RNG state.
-        ``next_native_rng_key`` advances the engine counter only when an unseeded
-        random row needs a draw.
-        Raises on batches neither native path admits — the caller must not
-        let those reach here.
+        The caller owns evaluation. The context advances the engine counter
+        only when an unseeded random row needs a draw.
+        Custom Torch generators require fallback only for random draws.
         """
         if cls.params_allow_native_greedy(sampling_params_list, output_lengths):
             return mlx_greedy_tokens(logits_2d)
-        random_eligible = cls.params_allow_native_random(
-            sampling_params_list, output_lengths
-        )
-        if next_native_rng_key is not None and random_eligible:
-            row_keys = None
-            if any(sp.seed is not None for sp in sampling_params_list):
-                row_keys = [
-                    None if sp.seed is None else native_sampling_key(sp.seed, n)
-                    for sp, n in zip(sampling_params_list, output_lengths, strict=True)
-                ]
-            needs_engine_key = any(
-                sp.seed is None and sp.temperature >= GREEDY_TEMPERATURE_EPS
-                for sp in sampling_params_list
-            )
-            return cls._native_random_tokens(
-                logits_2d,
-                sampling_params_list,
-                next_native_rng_key() if needs_engine_key else None,
-                row_keys=row_keys,
-            )
-        key_state = "live" if next_native_rng_key is not None else "absent"
-        raise RuntimeError(
-            "Deferred sampling requires a native-greedy or native-random "
-            f"eligible batch (native sample key {key_state}, random-eligible="
-            f"{random_eligible}) — gate desync."
-        )
+
+        if not sampling_ctx.can_use_native_random(
+            sampling_params_list, output_lengths, generator_rows=generator_rows
+        ):
+            return None
+
+        keys = sampling_ctx.sampling_keys(sampling_params_list, output_lengths)
+        return cls._native_distribution(logits_2d, sampling_params_list).sample(keys)
 
     @staticmethod
     def _apply_min_p_mask(
@@ -354,63 +411,38 @@ class SamplingBatch:
         )
 
     @classmethod
-    def _native_random_tokens(
+    def _native_distribution(
         cls,
         logits_2d: mx.array,
         sampling_params_list: Sequence[SamplingParams],
-        key: mx.array | None,
-        *,
-        row_keys: Sequence[mx.array | None] | None = None,
-    ) -> mx.array:
-        """Lazy per-row temperature/top-k/top-p/min-p token ids.
-
-        Rows with an entry in ``row_keys`` (seeded requests) draw over their
-        own row with an MLX key derived from the seed and output position.
-        Draws are reproducible for identical logits, sampling params, seed
-        and position. End-to-end tokens also require a compatible execution
-        environment and batching: batch shape can change logits numerics,
-        and native and torch-fallback paths use different random streams.
-        Other rows share one batched draw with ``key``. Its derivation is
-        stateless, but the runner keeps a global counter, so unseeded draws
-        depend on scheduling, sub-batch order and batch composition and are
-        reproducible only for a fixed request schedule.
-        ``key`` may be ``None`` if no unseeded row needs a random draw.
-        Greedy rows use zero temperature and break ties by vocabulary ID.
-        """
+    ) -> SamplingDistribution:
+        """Prepare the filtered logits for a lazy native draw."""
         vocab_size = logits_2d.shape[1]
-        temperatures: list[float] = []
+        # The Gumbel kernel needs exactly zero to skip noise for greedy rows.
+        temperatures = tuple(
+            0.0 if sp.temperature < GREEDY_TEMPERATURE_EPS else sp.temperature
+            for sp in sampling_params_list
+        )
         top_k: list[int] = []
         top_p: list[float] = []
         min_p: list[float] = []
-        for sp in sampling_params_list:
-            if sp.temperature < GREEDY_TEMPERATURE_EPS:
-                temperatures.append(0.0)
+        for sp, temp in zip(sampling_params_list, temperatures, strict=True):
+            if temp == 0.0:
                 top_k.append(0)
                 top_p.append(1.0)
                 min_p.append(0.0)
             else:
-                temperatures.append(sp.temperature)
                 # A top_k at or above the vocabulary disables top-k; the
                 # kernel takes int32, which a larger request value overflows.
                 top_k.append(sp.top_k if 0 < sp.top_k < vocab_size else 0)
                 top_p.append(sp.top_p)
                 min_p.append(sp.min_p)
-        # Keep request-key ownership above the lazy primitive. Seeded rows use
-        # their own key; unseeded rows retain their position in the batch draw.
-        fallback_key = key if key is not None else mx.zeros((2,), dtype=mx.uint32)
-        row_keys = row_keys if row_keys is not None else [None] * len(temperatures)
-        keys = mx.stack([k if k is not None else fallback_key for k in row_keys])
-        seeds = keys.view(mx.int64).reshape(-1)
-        positions = mx.array(
-            [0 if k is not None else i for i, k in enumerate(row_keys)], dtype=mx.int64
-        )
         needs_min_p = any(m > 0.0 for m in min_p)
         needs_filter = any(0 < k or p != 1.0 for k, p in zip(top_k, top_p, strict=True))
         if needs_filter:
             values = cls._filter_candidate_logits(
                 logits_2d, top_k, top_p, min_p, temperatures=temperatures
             )
-            temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
         elif needs_min_p:
             # Filters consume scaled logits. Preserve zero for the final greedy draw.
             scales = mx.array(
@@ -418,14 +450,39 @@ class SamplingBatch:
             )
             scaled = logits_2d.astype(mx.float32) / scales[:, None]
             values = cls._apply_min_p_mask(scaled, min_p)
-            temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
         else:
-            values = logits_2d.astype(mx.float32)
-        return get_ops().gumbel_sample(
-            values,
-            seeds,
-            positions,
-            mx.array(temperatures, dtype=mx.float32),
+            return SamplingDistribution(logits_2d.astype(mx.float32), temperatures)
+        return SamplingDistribution(
+            values, tuple(1.0 if t else 0.0 for t in temperatures)
+        )
+
+    @cached_property
+    def all_greedy(self) -> bool:
+        return all(
+            sp.temperature < GREEDY_TEMPERATURE_EPS for sp in self.sampling_params_list
+        )
+
+    @cached_property
+    def all_random(self) -> bool:
+        return not self.all_greedy and all(
+            sp.temperature >= GREEDY_TEMPERATURE_EPS for sp in self.sampling_params_list
+        )
+
+    @cached_property
+    def no_top_p(self) -> bool:
+        return all(sp.top_p == 1.0 for sp in self.sampling_params_list)
+
+    @cached_property
+    def no_top_k(self) -> bool:
+        return all(sp.top_k <= 0 for sp in self.sampling_params_list)
+
+    @cached_property
+    def no_penalties(self) -> bool:
+        return all(
+            sp.frequency_penalty == 0.0
+            and sp.presence_penalty == 0.0
+            and sp.repetition_penalty == 1.0
+            for sp in self.sampling_params_list
         )
 
     def _make_temperature(self) -> torch.Tensor | None:
@@ -661,20 +718,15 @@ class SamplingBatch:
             if needed
         ]
         if builtin_processor_classes:
-            # These vendored vLLM processors track rows of a persistent batch; adding
-            # every row rebuilds that state for this step's batch.
+            # Rebuild processor state for this step. Neither logit bias nor
+            # min_tokens reads prompt IDs, so leave the prompt unmaterialized.
             batch_update = BatchUpdate(
                 batch_size=len(self.sampling_params_list),
                 removed=(),
-                added=list(
-                    zip(
-                        range(len(self.sampling_params_list)),
-                        self.sampling_params_list,
-                        self.prompt_token_id_lists,
-                        self.output_token_id_lists,
-                        strict=True,
-                    )
-                ),
+                added=[
+                    (i, params, None, self.output_token_id_lists[i])
+                    for i, params in enumerate(self.sampling_params_list)
+                ],
                 moved=(),
             )
             for processor_cls in builtin_processor_classes:
@@ -765,54 +817,53 @@ def mlx_greedy_tokens(logits_2d: mx.array) -> mx.array:
 def sample_from_logits(
     logits_2d: mx.array,
     batch: SamplingBatch,
-    sampler: Sampler,
-    *,
-    next_native_rng_key: Callable[[], mx.array] | None = None,
+    sampling_ctx: SamplingContext,
 ) -> _SamplingResult:
-    """Sample tokens from pre-sliced 2D logits ``(batch_size, vocab)``.
+    """Sample from ``(batch_size, vocab)`` logits or a single request's vector.
 
-    Single entry point for all sampling paths. Chooses native MLX greedy
-    when possible, or eligible native random sampling with a live ``next_native_rng_key``.
-    Otherwise bridges to the vLLM torch sampler on
-    ``SamplingBatch.SAMPLER_DEVICE``. Requests that need sample logprobs must
-    use the vLLM sampler so ``ModelRunnerOutput`` can satisfy the OpenAI
-    serving contract.
+    Prefer native MLX sampling and fall back to the vLLM Torch sampler for
+    unsupported batches, including requests for sample logprobs.
 
     The bridged tensor aliases ``logits_2d``, so a penalized call rewrites the
     caller's array; callers pass logits they do not read again.
     """
-    if batch.can_use_native_greedy() and not batch.needs_logprobs:
-        tokens = mlx_greedy_tokens(logits_2d)
-        mx.eval(tokens)
-        if tokens.ndim == 0:
-            return _SamplingResult([int(tokens.item())])
-        return _SamplingResult(tokens.tolist())  # type: ignore[arg-type]
-
+    if batch.vocab_size != sampling_ctx.vocab_size:
+        raise ValueError(
+            f"Sampling batch vocab_size {batch.vocab_size} does not match "
+            f"context vocab_size {sampling_ctx.vocab_size}."
+        )
+    if logits_2d.ndim == 1:
+        logits_2d = logits_2d[None, :]
+    batch_size = len(batch.sampling_params_list)
     if (
-        next_native_rng_key is not None
-        and not batch.needs_logprobs
-        and batch.generators_are_seeded()
-        and SamplingBatch.params_allow_native_random(
-            batch.sampling_params_list, batch.output_lengths
-        )
+        logits_2d.ndim != 2
+        or logits_2d.shape[0] != batch_size
+        or logits_2d.shape[1] < batch.vocab_size
     ):
-        tokens = SamplingBatch.native_sample_tokens(
-            logits_2d,
-            batch.sampling_params_list,
-            next_native_rng_key=next_native_rng_key,
-            output_lengths=batch.output_lengths,
+        raise ValueError(
+            f"Expected {batch_size} logits rows with at least {batch.vocab_size} "
+            f"vocabulary entries each, got shape {logits_2d.shape}."
         )
-        mx.eval(tokens)
-        return _SamplingResult(tokens.tolist())
+    if logits_2d.shape[1] > batch.vocab_size:
+        logits_2d = logits_2d[:, : batch.vocab_size]
+    tokens = SamplingBatch.native_sample_tokens(
+        logits_2d,
+        batch.sampling_params_list,
+        sampling_ctx=sampling_ctx,
+        output_lengths=batch.output_lengths,
+        generator_rows=batch.generators.keys(),
+    )
+    if tokens is not None:
+        return _SamplingResult(tokens)
 
     mx.eval(logits_2d)
     logits_torch = mlx_to_torch(
         logits_2d.astype(mx.float32), device=SamplingBatch.SAMPLER_DEVICE
     )
     metadata = batch.make_sampling_metadata()
-    output = sampler.forward(logits_torch, metadata)
+    output = sampling_ctx.sampler.forward(logits_torch, metadata)
     logprobs_tensors = (
-        batch.gather_mixed_logprobs(sampler, output)
+        batch.gather_mixed_logprobs(sampling_ctx.sampler, output)
         if batch.mixes_topk_and_specific_logprobs
         else output.logprobs_tensors
     )
@@ -822,12 +873,9 @@ def sample_from_logits(
 
 def sample_decode_tokens(
     logits: mx.array,
-    decode_reqs: list[tuple[str, object]],
+    decode_reqs: Sequence[tuple[str, RequestState]],
     num_decode: int,
-    sampler: Sampler,
-    *,
-    vocab_size: int,
-    next_native_rng_key: Callable[[], mx.array] | None = None,
+    sampling_ctx: SamplingContext,
 ) -> _SamplingResult:
     """Sample one token per decode request from evaluated logits.
 
@@ -835,8 +883,7 @@ def sample_decode_tokens(
         logits: Full logits array, shape ``(1, total_tokens, vocab)``.
         decode_reqs: ``(req_id, RequestState)`` pairs for decode requests.
         num_decode: Number of decode requests (prefix of the token dimension).
-        sampler: vLLM Sampler instance.
-        vocab_size: Model vocabulary size.
+        sampling_ctx: Sampling dependencies for this step.
     Returns:
         Sampled token IDs and optional logprobs, one row per decode request.
     """
@@ -845,29 +892,8 @@ def sample_decode_tokens(
 
     decode_logits = logits[0, :num_decode, :]  # (num_decode, vocab)
 
-    sampling_params_list = [state.sampling_params for _, state in decode_reqs]
-    prompt_token_ids_list = [
-        state.token_ids[: state.prompt_len] for _, state in decode_reqs
-    ]
-    output_tokens_list = [
-        state.token_ids[state.prompt_len :] for _, state in decode_reqs
-    ]
-    generators = {
-        i: state.generator
-        for i, (_, state) in enumerate(decode_reqs)
-        if state.generator is not None
-    }
-
-    batch = SamplingBatch(
-        sampling_params_list,
-        prompt_token_ids_list,
-        output_tokens_list,
-        vocab_size=vocab_size,
-        generators=generators,
-    )
-    return sample_from_logits(
-        decode_logits, batch, sampler, next_native_rng_key=next_native_rng_key
-    )
+    batch = sampling_ctx.make_decode_batch(decode_reqs)
+    return sample_from_logits(decode_logits, batch, sampling_ctx)
 
 
 def sample_prefill_tokens(
@@ -875,10 +901,7 @@ def sample_prefill_tokens(
     prefill_reqs: list,
     cu_seqlens: list[int],
     num_decode: int,
-    sampler: Sampler,
-    *,
-    vocab_size: int,
-    next_native_rng_key: Callable[[], mx.array] | None = None,
+    sampling_ctx: SamplingContext,
 ) -> _SamplingResult:
     """Sample from the last logit position of each completed prefill.
 
@@ -887,8 +910,7 @@ def sample_prefill_tokens(
         prefill_reqs: List of ``PrefillRequest`` objects.
         cu_seqlens: Cumulative sequence lengths for logit position lookup.
         num_decode: Number of decode requests (offset into cu_seqlens).
-        sampler: vLLM Sampler instance.
-        vocab_size: Model vocabulary size.
+        sampling_ctx: Sampling dependencies for this step.
     Returns:
         Sampled token IDs and optional logprobs, aligned to ``prefill_reqs``.
         Intermediate chunks have an unused zero token placeholder; they must
@@ -901,35 +923,28 @@ def sample_prefill_tokens(
         return _SamplingResult([0] * len(prefill_reqs))
     final_reqs = [prefill_reqs[i] for i in final_indices]
 
-    prompt_token_id_lists: list[list[int]] = []
-    output_token_id_lists: list[list[int]] = []
-    for pr in final_reqs:
-        token_ids = (
-            pr.full_prompt_token_ids
-            if pr.full_prompt_token_ids is not None
-            else pr.token_ids
-        )
-        prompt_len = pr.prompt_len if pr.prompt_len is not None else len(token_ids)
-        prompt_token_id_lists.append(token_ids[:prompt_len])
-        output_token_id_lists.append(token_ids[prompt_len:])
-
     last_logits = mx.stack(
         [logits[0, cu_seqlens[num_decode + j + 1] - 1, :] for j in final_indices]
     )
     batch = SamplingBatch(
         [pr.sampling_params for pr in final_reqs],
-        prompt_token_id_lists,
-        output_token_id_lists,
-        vocab_size=vocab_size,
+        token_histories=[
+            (
+                pr.full_prompt_token_ids
+                if pr.full_prompt_token_ids is not None
+                else pr.token_ids,
+                pr.prompt_len,
+            )
+            for pr in final_reqs
+        ],
+        vocab_size=sampling_ctx.vocab_size,
         generators={
             j: pr.generator
             for j, pr in enumerate(final_reqs)
             if pr.generator is not None
         },
     )
-    result = sample_from_logits(
-        last_logits, batch, sampler, next_native_rng_key=next_native_rng_key
-    )
+    result = sample_from_logits(last_logits, batch, sampling_ctx)
     if len(final_reqs) == len(prefill_reqs):
         return result
 

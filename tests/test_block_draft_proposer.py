@@ -15,6 +15,8 @@ from tests.test_dflash import _torch_forward
 from tests.test_dflash_paged import make_cache
 from tests.test_dspark_paged import make_cache as make_dspark_cache
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
+from vllm_metal.v1.sampling import Sampler
+from vllm_metal.v1.sampling_batch import SamplingContext
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.spec_decode.dflash import dflash_spec
@@ -87,6 +89,7 @@ def _assert_committed(proposer, blocks, features):
 def _prefill(state, features, start, final):
     count = features[0].shape[0]
     return ProposeContext(
+        sampling_ctx=SamplingContext(Sampler(), vocab_size=64),
         target_hidden_states=None,
         target_aux_hidden_states=features,
         decode_reqs=[],
@@ -131,6 +134,7 @@ def test_chunked_prefill_then_rejection_overwrites_temporary_kv(accepted, propos
     state.token_ids.extend(sampled)
     feature = _features(4)
     ctx = ProposeContext(
+        sampling_ctx=SamplingContext(Sampler(), proposer.spec.geometry.vocab_size),
         target_hidden_states=None,
         target_aux_hidden_states=feature,
         decode_reqs=[("r", state)],

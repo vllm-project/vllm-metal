@@ -1368,12 +1368,10 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         )
         sample_from_logits = mr.sample_from_logits
 
-        def sample_plain(logits, batch, sampler, *, next_native_rng_key=None):
+        def sample_plain(logits, batch, sampling_ctx):
             assert logits.tolist() == [[0.0] * 4 + [10.0] + [0.0] * 11]
             assert batch.sampling_params_list == [plain_state.sampling_params]
-            return sample_from_logits(
-                logits, batch, sampler, next_native_rng_key=next_native_rng_key
-            )
+            return sample_from_logits(logits, batch, sampling_ctx)
 
         sample = Mock(side_effect=sample_plain)
         monkeypatch.setattr(mr, "sample_from_logits", sample)
@@ -4603,7 +4601,9 @@ def test_intermediate_prefill_keeps_rng_and_drafter_bookkeeping(has_final_prefil
         prefill_reqs=prefills,
         decode_reqs=[],
         scheduler_output=SimpleNamespace(
-            num_spec_tokens_to_schedule=3, finished_req_ids=set()
+            num_spec_tokens_to_schedule=3,
+            finished_req_ids=set(),
+            has_structured_output_requests=False,
         ),
         logits=mx.broadcast_to(mx.arange(8), (1, boundaries[-1], 8)).astype(mx.float32),
         target_hidden_states=None,

@@ -17,6 +17,8 @@ import numpy as np
 import pytest
 from vllm.sampling_params import SamplingParams
 
+from vllm_metal.v1.sampling import Sampler
+from vllm_metal.v1.sampling_batch import SamplingContext
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode import ngram_proposer as ngram_mod
 from vllm_metal.v1.spec_decode.ngram_proposer import NgramProposer
@@ -77,6 +79,7 @@ def _context(
     if request_states is None:
         request_states = dict(decode_reqs)
     return ProposeContext(
+        sampling_ctx=SamplingContext(Sampler(), vocab_size=64),
         target_hidden_states=None,
         decode_reqs=decode_reqs,
         decode_segments=decode_segments or [],

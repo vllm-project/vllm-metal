@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import time
+from itertools import count
 
 import mlx.core as mx
 import torch
@@ -21,7 +22,12 @@ from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1.logits_processors import BatchMinPLogitsProcessor
-from vllm_metal.v1.sampling_batch import SamplingBatch, native_sampling_key
+from vllm_metal.v1.sampling import Sampler
+from vllm_metal.v1.sampling_batch import (
+    SamplingBatch,
+    SamplingContext,
+    native_sampling_key,
+)
 
 VOCAB_SIZE = 151936
 TEMPERATURE = 0.7
@@ -60,17 +66,33 @@ def _time_torch(logits_mx: mx.array, batch: int) -> float:
 
 
 def _time_native(logits: mx.array, params: list[SamplingParams]) -> float:
-    def step(i: int) -> None:
-        tokens = SamplingBatch._native_random_tokens(
-            logits, params, native_sampling_key(SEED, i, domain="engine")
+    steps = count()
+    ctx = SamplingContext(
+        Sampler(),
+        logits.shape[-1],
+        next_engine_rng_key=lambda: native_sampling_key(
+            SEED, next(steps), domain="engine"
+        ),
+    )
+    output_lengths = [0] * len(params)
+
+    def step() -> None:
+        tokens = SamplingBatch.native_sample_tokens(
+            logits,
+            params,
+            sampling_ctx=ctx,
+            output_lengths=output_lengths,
+            generator_rows=(),
         )
+        if tokens is None:
+            raise RuntimeError("Benchmark parameters require Torch sampling.")
         mx.eval(tokens)
 
-    for i in range(WARMUP_ITERS):
-        step(i)
+    for _ in range(WARMUP_ITERS):
+        step()
     started = time.perf_counter()
-    for i in range(WARMUP_ITERS, WARMUP_ITERS + TIMED_ITERS):
-        step(i)
+    for _ in range(TIMED_ITERS):
+        step()
     return (time.perf_counter() - started) / TIMED_ITERS * 1000
 
 

@@ -124,7 +124,13 @@ def test_draft_kv_matches_native_after_rejection_and_recompute(
     def check_round():
         state = _request_state(scheduler_block_ids=blocks, token_ids=history)
         result = proposer.propose(
-            _context("r", state, {"r": state}, num_speculative_tokens=3)
+            _context(
+                "r",
+                state,
+                {"r": state},
+                num_speculative_tokens=3,
+                vocab_size=args.vocab_size,
+            )
         )
         assert result is not None
         drafts = result.draft_token_ids[0]
@@ -166,10 +172,10 @@ def test_draft_kv_matches_native_after_rejection_and_recompute(
 
     # K=0 defers ingest, then K=3 must catch up before reading old lookahead.
     state = _request_state(scheduler_block_ids=blocks, token_ids=history)
-    assert (
-        proposer.propose(_context("r", state, {"r": state}, num_speculative_tokens=0))
-        is None
+    ctx = _context(
+        "r", state, {"r": state}, num_speculative_tokens=0, vocab_size=args.vocab_size
     )
+    assert proposer.propose(ctx) is None
     history.extend([91, 23])
     check_round()
 
