@@ -102,6 +102,18 @@ def default_host_pool_bytes(vllm_config: VllmConfig) -> int:
     return per_token * tokens * _DEFAULT_POOL_REQUESTS
 
 
+_OFFLOADING_CONNECTORS = ("OffloadingConnector", "MetalOffloadingConnector")
+
+
+def kv_offloading_requested(vllm_config: VllmConfig) -> bool:
+    """True when the config asks for KV offloading, by size or by connector."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    return vllm_config.cache_config.kv_offloading_size is not None or (
+        kv_transfer_config is not None
+        and kv_transfer_config.kv_connector in _OFFLOADING_CONNECTORS
+    )
+
+
 def configure_kv_offloading(vllm_config: VllmConfig) -> None:
     """Translate --kv-offloading-size and validate the KV connector.
 
@@ -118,11 +130,7 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
     explicit_connector = (
         kv_transfer_config.kv_connector if kv_transfer_config is not None else None
     )
-    if explicit_connector not in (
-        None,
-        "OffloadingConnector",
-        "MetalOffloadingConnector",
-    ):
+    if explicit_connector not in (None, *_OFFLOADING_CONNECTORS):
         # Not an offloading config: leave it to upstream.
         if kv_offloading_size is None:
             return
@@ -147,24 +155,9 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
             "unset it to use the native KV offloading connector."
         )
     parallel_config = vllm_config.parallel_config
-    if parallel_config.pipeline_parallel_size > 1:
-        raise NotImplementedError(
-            "KV offloading on Metal does not support pipeline "
-            "parallelism yet; run with pipeline_parallel_size=1."
-        )
-    # Each DP engine would cap the same disk root and evict the others' files.
-    if parallel_config.data_parallel_size > 1:
-        raise NotImplementedError(
-            "KV offloading on Metal does not support data parallelism; "
-            "run with data_parallel_size=1."
-        )
     # Refused before the weights load. The connector checks the KV cache spec
     # later, before the KV cache is allocated.
     model_config = vllm_config.model_config
-    if model_config.runner_type == "pooling":
-        raise NotImplementedError(
-            "KV offloading on Metal does not support pooling models."
-        )
     if model_config.is_hybrid:
         from vllm_metal.attention.runtime.factory import (
             state_family_for_model_type,

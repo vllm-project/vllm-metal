@@ -43,11 +43,7 @@ class _SamplingResult:
 
 
 class SamplingBatch:
-    """Sampling-side state for one step of one batch.
-
-    Both the generation runner and the one-shot STT decode build one of these
-    per step and hand it to :func:`sample_from_logits`.
-    """
+    """Sampling-side state for one step of one batch."""
 
     # The torch sampler always runs on CPU. ``Tensor.exponential_()`` on MPS
     # can return exact zeros, and the Gumbel-style ``probs.div(q).argmax()``
@@ -381,8 +377,6 @@ class SamplingBatch:
         ``key`` may be ``None`` if no unseeded row needs a random draw.
         Greedy rows use zero temperature and break ties by vocabulary ID.
         """
-        from vllm_metal.metal import get_ops
-
         vocab_size = logits_2d.shape[1]
         temperatures: list[float] = []
         top_k: list[int] = []

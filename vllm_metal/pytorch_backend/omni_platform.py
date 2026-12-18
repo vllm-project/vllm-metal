@@ -3,6 +3,7 @@
 
 import ctypes
 import os
+from functools import partial
 
 import psutil
 import torch
@@ -71,6 +72,9 @@ class MPSOmniPlatform(OmniPlatform, MetalPlatform):
     device_type = "mps"
     device_name = "mps"
     dist_backend = "gloo"
+    # Unknown names fall through to torch.mps, whose legacy Event class
+    # torch.Stream.wait_event rejects ("Unknown device").
+    Event = staticmethod(partial(torch.Event, device="mps"))
 
     @classmethod
     def get_omni_ar_worker_cls(cls):

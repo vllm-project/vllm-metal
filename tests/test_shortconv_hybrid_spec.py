@@ -215,7 +215,7 @@ def test_upstream_scheduler_groups_adopt_conv_names_and_shared_state_pools(lfm_m
     assert runtime.kv_scheduler_group_indices() == expected_attention_groups
     assert runner._paged_state_group_indices == expected_state_groups
 
-    cache = runtime.state_cache
+    cache = runtime.state_caches[0]
     assert cache.conv_states[0].shape[0] == NUM_BLOCKS
     assert cache.conv_states[0].dtype == mx.float32
     # Groups overlay one allocation: conv layers whose regions start at the same

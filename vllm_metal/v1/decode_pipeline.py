@@ -61,7 +61,6 @@ class RunnerCapabilities:
     paged_runtime_active: bool
     is_pooling: bool
     pp_active: bool
-    hybrid_without_lazy_gdn: bool
     spec_decode_configured: bool
     uniproc_executor: bool
 
@@ -73,10 +72,6 @@ class RunnerCapabilities:
             (not self.paged_runtime_active, "paged runtime not initialized"),
             (self.is_pooling, "pooling model"),
             (self.pp_active, "pipeline parallelism"),
-            (
-                self.hybrid_without_lazy_gdn,
-                "hybrid model without lazy GDN kernels",
-            ),
             (self.spec_decode_configured, "speculative decode"),
             # Positive check: the pipeline's pending-step state assumes the
             # in-process uniproc executor's single-threaded output ordering;

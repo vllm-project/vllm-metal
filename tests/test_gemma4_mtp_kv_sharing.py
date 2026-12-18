@@ -16,7 +16,7 @@ from vllm_metal.attention.impls.sdpa_wrapper import (
     SDPAPagedAttentionWrapper,
     patch_sdpa_attention,
 )
-from vllm_metal.v1.gemma4_mtp import (
+from vllm_metal.v1.spec_decode.gemma4_mtp import (
     Gemma4MTPAssistantMetadata,
     Gemma4MTPAssistantRuntime,
     Gemma4MTPDraftSeed,
@@ -156,7 +156,7 @@ def test_kv_sharing_binding_rejects_missing_target_cache_slot() -> None:
 
 
 def test_runtime_keeps_cached_assistant_model_unpatched() -> None:
-    from vllm_metal.spec_decode.gemma4.model import (
+    from vllm_metal.v1.spec_decode.gemma4.model import (
         Gemma4MTPAssistantModel,
         Gemma4MTPAssistantModelArgs,
     )
@@ -210,8 +210,7 @@ def test_runtime_keeps_cached_assistant_model_unpatched() -> None:
         block_size=_BLOCK_SIZE,
     )
 
-    assert runtime.kv_sharing_plan is None
-    assert wired.kv_sharing_plan is not None
+    assert runtime.kv_sharing is None
     assert wired.kv_sharing is not None
     assert wired.kv_sharing.target_kv_cache is cache
     assert wired.forward_ready is True
@@ -421,7 +420,7 @@ def test_runtime_drafts_k_tokens_by_recurrence() -> None:
 
 
 def test_runtime_runs_tiny_assistant_forward_over_target_kv() -> None:
-    from vllm_metal.spec_decode.gemma4.model import (
+    from vllm_metal.v1.spec_decode.gemma4.model import (
         Gemma4MTPAssistantModel,
         Gemma4MTPAssistantModelArgs,
     )

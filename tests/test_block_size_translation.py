@@ -404,11 +404,25 @@ def nax_config_runner(nax_policy_binary):
         {"heads": 35, "kv_heads": 7},
         {"q": 63, "upstream_split": 0},
         {"q": 65, "upstream_split": 0},
+        {
+            "heads": 16,
+            "kv_heads": 4,
+            "q": 192,
+            "upstream_split": 1,
+            "cores": 10,
+        },
+        {
+            "heads": 16,
+            "kv_heads": 4,
+            "q": 256,
+            "upstream_split": 1,
+            "cores": 10,
+        },
         {"q": 512, "prefix": 31360, "upstream_split": 1},
         {"q": 2048, "prefix": 31360, "upstream_split": 1},
     ],
 )
-def test_nax_grouped_preserves_unsupported_and_saturated_fallbacks(
+def test_nax_grouped_preserves_unsupported_and_split_full_saturated_fallbacks(
     nax_config_runner, changes
 ):
     cfg, name = nax_config_runner(**changes)
@@ -419,6 +433,18 @@ def test_nax_grouped_preserves_unsupported_and_saturated_fallbacks(
 @pytest.mark.parametrize(
     ("changes", "group"),
     [
+        # Unsplit grouped stays eligible past the ordinary occupancy cutoff.
+        (
+            {
+                "heads": 32,
+                "kv_heads": 8,
+                "head_dim": 128,
+                "q": 128,
+                "cores": 10,
+            },
+            4,
+        ),
+        ({"heads": 16, "kv_heads": 4, "q": 192, "cores": 10}, 4),
         # GQA=6 (24/4, D256, BS16): h2 below 2 full waves/core, h3 at/above.
         ({"q": 16}, 2),
         ({"q": 144}, 2),

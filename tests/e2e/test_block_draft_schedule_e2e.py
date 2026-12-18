@@ -50,7 +50,7 @@ def _serve_scheduled(
     runner = engine.model_executor.driver_worker.model_runner
     proposer = runner._drafter
     if draft_topk is not None:
-        assert proposer.draft_topk == draft_topk
+        assert proposer.spec.head.draft_topk == draft_topk
     tokenizer = llm.get_tokenizer()
     prompts = [
         tokenizer.encode("Explain how a computer works. " * 20)[:n] for n in (13, 63)
@@ -94,7 +94,7 @@ def _serve_scheduled(
                 correct = reference[reference_index][output_index]
                 result.draft_token_ids[0][0] = (
                     correct + 1
-                ) % proposer.model.config.vocab_size
+                ) % proposer.spec.geometry.vocab_size
                 stats["injected_rejection"] += 1
         return result
 

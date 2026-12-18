@@ -170,6 +170,7 @@ and refuses image, video and audio input.
 | LFM2 / LFM2.5 | ✅ | 🔵 | Hybrid SDPA + ShortConv | ✅ | `LiquidAI/LFM2.5-1.2B-Instruct` |
 | LFM3 | 🔵 | | Hybrid full/sliding SDPA + ShortConv | ✅ | `LiquidAI/LFM3-1.7B-MLX-4bit` |
 | Inkling 2 Mini | 🔵 | | Looped relative-position GQA + short convolutions; GQA decode + tiled prefill | ✅ | `thinkingmachines/Inkling-2-Mini` |
+| Qwen4 (35B-A3B) | 🔵 | | Hybrid QSA sparse attention (SDPA at `--max-model-len 2051` or less) + GDN linear (MoE) + per-layer n-gram embedding | ❌ | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` |
 | Nemotron-H (Nemotron 3.5 Lightning) | 🔵 | | Hybrid SDPA + Mamba-2 (MoE) | ❌ | `mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` |
 | Granite 4.0-h-micro | 🔵 | | Hybrid SDPA + Mamba-2 | ❌ | `mlx-community/granite-4.0-h-micro-4bit` |
 | Gemma 4 | ✅ | | GQA + per-layer sliding window + YOCO | ✅ | `mlx-community/gemma-4-e2b-it-4bit` |
@@ -222,6 +223,14 @@ speculative decoding (including DSpark), LoRA, pipeline parallelism, KV
 transfer, and TurboQuant are unsupported. Decode runs only on GQA decode, so
 the server refuses to start with `VLLM_METAL_DISABLE_GQA_DECODE=1`.
 
+Qwen4-35B-A3B supports text generation from MLX-VLM-layout checkpoints such as
+`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`; MLX-LM-layout checkpoints such as
+`mlx-community/Qwen4-35B-A3B-4bit` do not load. The checkpoint ships no chat
+template, so chat requests need `--chat-template`, such as
+`tokenizer-compat/chat_template.jinja` from `Qwen/Qwen4-35B-A3B`. Images,
+speculative decoding (including MTP) and KV offloading are unsupported, prefix
+caching is turned off, and TurboQuant needs `--max-model-len 2051` or less.
+
 LFM3-Audio accepts waveform input through the offline API and audio chat
 requests, resampled to 16 kHz mono. Clips must be nonempty and at most
 30 seconds (375 audio tokens). Only text output is supported; precomputed
@@ -249,3 +258,13 @@ The canvas sampler follows the checkpoint's `generation_config.json`
 top-k and top-p are unsupported, and penalties are ignored with a warning.
 Async scheduling is turned off automatically, since each step's canvas must
 reach the scheduler before the next one is scheduled.
+
+## Image Generation
+
+Diffusion image models run through vLLM-Omni on the PyTorch MPS backend
+(`VLLM_METAL_BACKEND=mps`). See [Omni](omni.md) for setup, serving commands,
+and the other Omni models.
+
+| Model | PyTorch MPS | Scope | Example checkpoint |
+| --- | --- | --- | --- |
+| MOSS-Image | 🔵 | text-to-image, BF16, one request at a time; rank-local layer offload needs a MOSS-Image checkpoint adapter in vLLM-Omni ([#1578](https://github.com/vllm-project/vllm-metal/issues/1578)) | `OpenMOSS-Team/MOSS-Image-Base` |

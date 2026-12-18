@@ -11,13 +11,11 @@
 // 8/16/32 therefore need four block-table lookups per 32-token KV tile.
 // This optional metallib requires macOS 26.2.
 
-#include <metal_stdlib>
+#include "utils.metal"
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
 using namespace metal;
-
-typedef bfloat bfloat16_t;
 
 constant bool nax_use_sinks [[function_constant(40)]];
 // Host-selected per launch (see dispatch_paged_attention_nax): true runs the
@@ -365,21 +363,12 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int VALUE_SIZE = HEAD_SIZE>
   const long kv_token_stride = long(num_kv_heads) * kv_head_stride;
 
   // Varlen: map global q-block -> (sequence, block-within-sequence).
-  // Verbatim from pagedattention_tiled.metal with BQ=64.
-  int seq_idx;
-  {
-    int lo = 0, hi = num_seqs;
-    while (lo < hi) {
-      int mid = (lo + hi + 1) / 2;
-      if (cu_seqlens_q[mid] / BQ + mid <= q_block_global_idx) lo = mid;
-      else hi = mid - 1;
-    }
-    seq_idx = lo;
-  }
+  const int seq_idx =
+      find_seq_idx<BQ>(cu_seqlens_q, q_block_global_idx, num_seqs);
   const int q_seq_start = cu_seqlens_q[seq_idx];
   const int cur_batch_query_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
-  const int q_pos_start =
-      (q_block_global_idx - (q_seq_start / BQ + seq_idx)) * BQ;
+  const int q_block_start = first_q_block<BQ>(q_seq_start, seq_idx);
+  const int q_pos_start = (q_block_global_idx - q_block_start) * BQ;
   if (q_pos_start >= cur_batch_query_len) return;
 
   const int seq_len = context_lens[seq_idx];
@@ -774,20 +763,12 @@ void paged_attention_nax_grouped(
   const long kv_token_stride = long(num_kv_heads) * kv_head_stride;
 
   // Varlen: map global q-block -> (sequence, block-within-sequence).
-  int seq_idx;
-  {
-    int lo = 0, hi = num_seqs;
-    while (lo < hi) {
-      int mid = (lo + hi + 1) / 2;
-      if (cu_seqlens_q[mid] / BQ + mid <= q_block_global_idx) lo = mid;
-      else hi = mid - 1;
-    }
-    seq_idx = lo;
-  }
+  const int seq_idx =
+      find_seq_idx<BQ>(cu_seqlens_q, q_block_global_idx, num_seqs);
   const int q_seq_start = cu_seqlens_q[seq_idx];
   const int cur_batch_query_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
-  const int q_pos_start =
-      (q_block_global_idx - (q_seq_start / BQ + seq_idx)) * BQ;
+  const int q_block_start = first_q_block<BQ>(q_seq_start, seq_idx);
+  const int q_pos_start = (q_block_global_idx - q_block_start) * BQ;
   // Every SIMD-group owns the same query rows, so this return is uniform.
   if (q_pos_start >= cur_batch_query_len) return;
 

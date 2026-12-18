@@ -49,21 +49,44 @@ def register_model_compat() -> None:
     from transformers import AutoConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.config import (
+        Qwen4ExpForConditionalGenerationConfig,
+        register_model_config,
+    )
 
     from vllm_metal.patches.nanbeige_config import NanbeigeConfig
     from vllm_metal.patches.prism_hadamard_config import PrismHadamardQwen35Config
 
-    # vLLM supplies the Inkling config, but its model implementation imports
-    # NVIDIA-only operators. Keep text-serving metadata for the MLX runner.
+    # vLLM supplies the Inkling configs, but its model implementations import
+    # NVIDIA-only operators. Keep text-serving and draft metadata for the MLX
+    # runner.
     ModelRegistry.register_model(
         "Inkling2LoopForConditionalGeneration",
         "vllm_metal.patches.inkling2_registry:Inkling2LoopForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
+        "Inkling2DSparkModel",
+        "vllm_metal.patches.inkling2_registry:Inkling2DSparkModel",
     )
 
     # SCAFFOLDING: remove once the pinned Transformers registers nanbeige.
     # Without it, Nanbeige 4.2 checkpoints load only with --trust-remote-code.
     if "nanbeige" not in CONFIG_MAPPING:
         AutoConfig.register("nanbeige", NanbeigeConfig)
+
+    # SCAFFOLDING: remove once the pinned Transformers registers qwen4_moe.
+    _register_qwen4_moe_config()
+
+    # SCAFFOLDING: remove when the vLLM pin includes vllm#71659, which maps
+    # qwen4_moe checkpoints onto vLLM's own Qwen4Exp model and config hook.
+    if "Qwen4MoeForConditionalGeneration" not in ModelRegistry.get_supported_archs():
+        ModelRegistry.register_model(
+            "Qwen4MoeForConditionalGeneration",
+            "vllm.models.qwen4_exp:Qwen4ExpForConditionalGeneration",
+        )
+        register_model_config(
+            "Qwen4MoeForConditionalGeneration", Qwen4ExpForConditionalGenerationConfig
+        )
 
     # SCAFFOLDING: remove once Transformers registers prism_hadamard_qwen35 and
     # the packs declare architectures.
@@ -83,6 +106,17 @@ def register_model_compat() -> None:
     )
 
 
+def _register_qwen4_moe_config() -> None:
+    """Load qwen4_moe configs, and so their tokenizers, without remote code."""
+    from transformers import AutoConfig
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    from vllm_metal.patches.qwen4_moe_config import Qwen4MoeConfig
+
+    if "qwen4_moe" not in CONFIG_MAPPING:
+        AutoConfig.register("qwen4_moe", Qwen4MoeConfig)
+
+
 def apply_compat_patches() -> None:
     """Apply all known compatibility patches (idempotent)."""
     global _APPLIED  # noqa: PLW0603
@@ -95,6 +129,7 @@ def apply_compat_patches() -> None:
     _patch_mlx_lm_qwen3_flat_weight_prefix()
     _patch_mlx_lm_d3_weight_layout()
     _patch_mlx_lm_minicpm4_model_type()
+    _patch_mlx_lm_qwen35_text_model_type()
     _patch_transformers_exaone4_config()
 
 
@@ -1122,6 +1157,26 @@ def _patch_mlx_lm_minicpm4_model_type() -> None:
         return
 
     MODEL_REMAPPING.setdefault("minicpm4", "minicpm")
+
+
+def _patch_mlx_lm_qwen35_text_model_type() -> None:
+    """Load text-only Qwen3.5 checkpoints that declare ``*_text`` model types.
+
+    HF's ``*_text`` split names the language-only members of the Qwen3.5
+    family ``qwen3_5_text`` and ``qwen3_5_moe_text``, but mlx_lm runs both on
+    the shared ``qwen3_5`` / ``qwen3_5_moe`` modules and ships no ``*_text``
+    modules, so loading fails before any weight is read.
+
+    TODO: remove when the pinned mlx_lm maps them (ml-explore/mlx-lm#1963).
+    """
+    try:
+        from mlx_lm.utils import MODEL_REMAPPING
+    except ImportError as exc:
+        logger.warning("Could not install the Qwen3.5 text model type mapping: %s", exc)
+        return
+
+    MODEL_REMAPPING.setdefault("qwen3_5_text", "qwen3_5")
+    MODEL_REMAPPING.setdefault("qwen3_5_moe_text", "qwen3_5_moe")
 
 
 def _patch_mlx_lm_qwen3_flat_weight_prefix() -> bool:

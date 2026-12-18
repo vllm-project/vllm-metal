@@ -111,10 +111,10 @@ template <int NBYTES> struct LoadUnit;
 template <> struct LoadUnit<8>  { using type = uint2; };
 template <> struct LoadUnit<16> { using type = uint4; };
 
-constant bool restore_tiled_state_fc [[function_constant(121)]];
+constant bool restore_tiled_state_fc [[function_constant(122)]];
 constant bool restore_tiled_state = is_function_constant_defined(restore_tiled_state_fc)
     ? restore_tiled_state_fc : false;
-constant bool save_tiled_state_fc [[function_constant(122)]];
+constant bool save_tiled_state_fc [[function_constant(123)]];
 constant bool save_tiled_state = is_function_constant_defined(save_tiled_state_fc)
     ? save_tiled_state_fc : false;
 constant bool bound_tiled_keys = restore_tiled_state || save_tiled_state;
@@ -192,22 +192,12 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
   const int kv_token_stride = num_kv_heads * kv_head_stride;
 
   // ─ Varlen: resolve sequence and Q-block position (binary search) ──────
-  int seq_idx;
-  {
-    int lo = 0, hi = num_seqs;
-    while (lo < hi) {
-      int mid = (lo + hi + 1) / 2;
-      if (cu_seqlens_q[mid] / BQ + mid <= q_block_global_idx) lo = mid;
-      else hi = mid - 1;
-    }
-    seq_idx = lo;
-  }
-
+  const int seq_idx =
+      find_seq_idx<BQ>(cu_seqlens_q, q_block_global_idx, num_seqs);
   const int q_seq_start = cu_seqlens_q[seq_idx];
   const int cur_batch_query_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
-  const int q_block_start = q_seq_start / BQ + seq_idx;
-  const int q_block_local = q_block_global_idx - q_block_start;
-  const int q_pos_start = q_block_local * BQ;
+  const int q_block_start = first_q_block<BQ>(q_seq_start, seq_idx);
+  const int q_pos_start = (q_block_global_idx - q_block_start) * BQ;
 
   if (q_pos_start >= cur_batch_query_len) return;
 
@@ -339,9 +329,12 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
   // the bound needs no barrier; rows >= valid_q stay masked regardless.
   const int tg_min_q_abs_pos = context_len + q_pos_start;
   const int tg_max_q_abs_pos = tg_min_q_abs_pos + valid_q - 1;
+  const int tg_min_window_pos = block_anchored_window
+      ? (context_len - sliding_window)
+      : (tg_min_q_abs_pos + 1 - sliding_window);
   int tile_idx_start = 0;
   if (sliding_window >= 0) {
-    tile_idx_start = max(0, (tg_min_q_abs_pos + 1 - sliding_window) / TILE_KV);
+    tile_idx_start = max(0, tg_min_window_pos / TILE_KV);
   }
   int tile_idx_end = num_kv_tiles;
   if (bound_tiled_keys) {
@@ -492,11 +485,14 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
     // then every row's window covers the whole tile.
     const int q_abs_pos = tg_min_q_abs_pos + row_sg * 8 + fm;
     const int min_q_abs_pos = tg_min_q_abs_pos;
+    const int tg_tight_window_pos = block_anchored_window
+        ? (context_len - sliding_window)
+        : (tg_max_q_abs_pos + 1 - sliding_window);
     const bool tile_no_mask = (tile_start + TILE_KV - 1) < min_q_abs_pos
                               && (tile_start + TILE_KV) <= seq_len
                               && softcapping <= 0.0f && !use_relative_bias
                               && (sliding_window < 0
-                                  || tile_start >= tg_max_q_abs_pos + 1 - sliding_window);
+                                  || tile_start >= tg_tight_window_pos);
 
     if (tile_no_mask && !row_masked) {
       #pragma unroll
@@ -530,8 +526,12 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
           bool masked = row_masked
                         || ((kv_pos > q_abs_pos) && !in_block)
                         || (kv_pos >= seq_len);
-          if (sliding_window >= 0)
-            masked = masked || (kv_pos < q_abs_pos + 1 - sliding_window);
+          if (sliding_window >= 0) {
+            const int row_window_pos = block_anchored_window
+                ? (context_len - sliding_window)
+                : (q_abs_pos + 1 - sliding_window);
+            masked = masked || (kv_pos < row_window_pos);
+          }
           Sreg[k][jj] = masked ? -INFINITY : s;
         }
       }

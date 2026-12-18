@@ -17,10 +17,10 @@ import numpy as np
 import pytest
 from vllm.sampling_params import SamplingParams
 
-from vllm_metal.v1 import ngram_proposer as ngram_mod
-from vllm_metal.v1.ngram_proposer import NgramProposer
-from vllm_metal.v1.proposer import ProposeContext
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
+from vllm_metal.v1.spec_decode import ngram_proposer as ngram_mod
+from vllm_metal.v1.spec_decode.ngram_proposer import NgramProposer
+from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
 def _proposer(

@@ -47,6 +47,9 @@ the rank bound. Reports compare target-only and speculative serving with native 
 and speculative serving with the same-batch target-only run. `summary.json`
 keeps `EXACT`, `TOP_K_MATCH`, and `FAIL` counts separate for every comparison.
 
+With `--method`, `--additional-config` applies to both the target-only and
+speculative engines. Use `--dspark-draft-quantization` for the DSpark draft alone.
+
 Workers run serially in separate processes. The speculative worker observes the
 actual target verification rows instead of requesting sample logprobs, which
 would disable drafting. This observation changes execution timing, so these
