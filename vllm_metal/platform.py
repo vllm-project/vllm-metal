@@ -707,6 +707,21 @@ class MetalPlatform(Platform):
             cls._check_sleep_mode_config(vllm_config)
         if Mode.MOE_OFFLOAD in modes:
             cls._check_moe_expert_offload_config(vllm_config)
+        if backend == "mlx" and speculative_config is not None:
+            from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantSource
+
+            # The runner refuses these too, but only after loading the weights.
+            if speculative_config.method not in (
+                "ngram",
+                "draft_model",
+                "dflash",
+                "dspark",
+            ) and not Gemma4MTPAssistantSource.is_gemma4_mtp(speculative_config):
+                raise NotImplementedError(
+                    f"Speculative method {speculative_config.method!r} is not "
+                    "supported on Metal (supported: Gemma4 MTP, draft_model, ngram, "
+                    "dflash, dspark)."
+                )
 
         # Set worker class for Metal
         # vLLM-Omni builds diffusion-stage configs before attaching a model.
