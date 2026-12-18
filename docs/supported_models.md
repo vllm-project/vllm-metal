@@ -224,9 +224,9 @@ transfer, and TurboQuant are unsupported. Decode runs only on GQA decode, so
 the server refuses to start with `VLLM_METAL_DISABLE_GQA_DECODE=1`.
 
 Qwen4-35B-A3B supports text generation from MLX-VLM-layout checkpoints such as
-`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`; MLX-LM-layout checkpoints such as
-`mlx-community/Qwen4-35B-A3B-4bit` do not load. The checkpoint ships no chat
-template, so chat requests need `--chat-template`, such as
+`mlx-community/Qwen4-35B-A3B-oQ4e-mtp` and MLX-LM-layout checkpoints such as
+`mlx-community/Qwen4-35B-A3B-4bit`. The oQ4e checkpoint ships no chat template,
+so chat requests to it need `--chat-template`, such as
 `tokenizer-compat/chat_template.jinja` from `Qwen/Qwen4-35B-A3B`. Images,
 speculative decoding (including MTP) and KV offloading are unsupported, prefix
 caching is turned off, and TurboQuant needs `--max-model-len 2051` or less.
