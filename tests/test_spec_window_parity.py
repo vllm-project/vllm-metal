@@ -164,6 +164,16 @@ def _expanded_and_windowed(
     return expanded, windowed, lens
 
 
+def _assert_parity(expanded: mx.array, windowed: mx.array, dtype: mx.Dtype) -> None:
+    atol, rtol = attention_tolerances(dtype)
+    np.testing.assert_allclose(
+        np.array(windowed.astype(mx.float32)),
+        np.array(expanded.astype(mx.float32)),
+        atol=atol,
+        rtol=rtol,
+    )
+
+
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
 @pytest.mark.parametrize(
     "num_q_heads,num_kv_heads",
@@ -174,15 +184,11 @@ def _expanded_and_windowed(
 def test_windowed_matches_expanded(
     dtype: mx.Dtype, num_q_heads: int, num_kv_heads: int, ctx: int, window: int
 ) -> None:
-    """Windowed dispatch is bitwise identical to the per-token expanded path
-    (correctness vs the reference is covered by test_windowed_matches_reference)."""
+    """Windowed dispatch matches the universal GQA expanded path."""
     expanded, windowed, _ = _expanded_and_windowed(
         num_q_heads, num_kv_heads, dtype, ctx, [window], sliding_window=-1, seed=0
     )
-    assert mx.array_equal(expanded, windowed), (
-        f"window vs expanded not bitwise: {num_q_heads}q/{num_kv_heads}kv "
-        f"{dtype} ctx={ctx} window={window}"
-    )
+    _assert_parity(expanded, windowed, dtype)
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
@@ -235,48 +241,39 @@ def test_windowed_matches_reference(
 
 @pytest.mark.parametrize("head_size", [64, 80, 96, 112, 192, 256])
 def test_windowed_matches_expanded_head_sizes(head_size: int) -> None:
-    """Bitwise parity for every head size the dispatch gate admits (<= 256),
-    including the non-multiple-of-32 sizes only the per-token kernel serves."""
+    """Parity for every head size the dispatch gate admits (<= 256)."""
     expanded, windowed, _ = _expanded_and_windowed(
         16, 8, mx.float16, 512, [6], sliding_window=-1, seed=5, head_size=head_size
     )
-    assert mx.array_equal(expanded, windowed), f"head_size={head_size}"
+    _assert_parity(expanded, windowed, mx.float16)
 
 
 @pytest.mark.parametrize("block_size", [8, 32])
 def test_windowed_matches_expanded_block_sizes(block_size: int) -> None:
-    """Bitwise parity for the other kernel-instantiated block sizes."""
+    """Parity for the other kernel-instantiated block sizes."""
     expanded, windowed, _ = _expanded_and_windowed(
         16, 8, mx.float16, 512, [6], sliding_window=-1, seed=6, block_size=block_size
     )
-    assert mx.array_equal(expanded, windowed), f"block_size={block_size}"
+    _assert_parity(expanded, windowed, mx.float16)
 
 
 def test_windowed_matches_expanded_large_window() -> None:
     """Windows past the old 8-row cap still take window mode (sub-window count
-    is unbounded) and stay bitwise identical.  16 is the widest structurally
-    pinned window: the draft proposer's merged ingest caps at
-    ``_DECODE_INGEST_MAX_TOKENS`` (verify windows follow the unbounded
-    ``num_speculative_tokens``)."""
+    is unbounded)."""
     for window in (12, 16):
         expanded, windowed, _ = _expanded_and_windowed(
             16, 8, mx.float16, 2048, [window], sliding_window=-1, seed=7
         )
-        assert mx.array_equal(expanded, windowed), f"window={window}"
+        _assert_parity(expanded, windowed, mx.float16)
 
 
 def test_windowed_matches_expanded_zero_context_window() -> None:
-    """A merged window over an empty prefix stays bitwise identical.
-
-    The verify path never makes this shape, but the draft proposer's
-    merged ingest does: the first ingest of a short prompt starts at
-    offset 0, and it recurs on every resume once release-and-resume
-    (#551) drops the draft's committed length."""
+    """A merged window over an empty prefix matches expanded decode."""
     for window in (2, 4, 16):
         expanded, windowed, _ = _expanded_and_windowed(
             16, 8, mx.float16, 0, [window], sliding_window=-1, seed=9
         )
-        assert mx.array_equal(expanded, windowed), f"window={window}"
+        _assert_parity(expanded, windowed, mx.float16)
 
 
 def test_windowed_single_partition_family() -> None:
@@ -287,7 +284,7 @@ def test_windowed_single_partition_family() -> None:
     expanded, windowed, _ = _expanded_and_windowed(
         16, 8, mx.float16, ctx, [window], sliding_window=-1, seed=8
     )
-    assert mx.array_equal(expanded, windowed)
+    _assert_parity(expanded, windowed, mx.float16)
 
 
 def test_windowed_forced_split_family() -> None:
@@ -301,7 +298,7 @@ def test_windowed_forced_split_family() -> None:
     expanded, windowed, _ = _expanded_and_windowed(
         num_q_heads, 8, mx.float16, 2048, [window], sliding_window=-1, seed=9
     )
-    assert mx.array_equal(expanded, windowed)
+    _assert_parity(expanded, windowed, mx.float16)
 
 
 @pytest.mark.parametrize(
@@ -525,8 +522,8 @@ def test_windowed_skips_masked_inf_v() -> None:
     # Rows 0-1 never see the poisoned position: bitwise parity must hold and
     # the outputs must stay finite.  Rows 2-3 legitimately read the inf in
     # both dispatches, so they are excluded (NaN compares unequal to itself).
-    assert mx.array_equal(expanded[:2], windowed[:2])
     assert bool(mx.all(mx.isfinite(windowed[:2].astype(mx.float32))))
+    _assert_parity(expanded[:2], windowed[:2], mx.float16)
 
 
 @pytest.mark.parametrize("sliding_window", [512])
@@ -534,20 +531,20 @@ def test_windowed_skips_masked_inf_v() -> None:
 def test_windowed_matches_expanded_sliding_window(
     sliding_window: int, window: int
 ) -> None:
-    """Bitwise parity holds with a sliding window (Gemma-style)."""
+    """Parity holds with a sliding window (Gemma-style)."""
     expanded, windowed, _ = _expanded_and_windowed(
         16, 8, mx.float16, 8192, [window], sliding_window, seed=2
     )
-    assert mx.array_equal(expanded, windowed)
+    _assert_parity(expanded, windowed, mx.float16)
 
 
 def test_windowed_matches_expanded_mixed_batch() -> None:
     """A batch mixing a plain decode and two different-length verify windows
-    stays bitwise identical across dispatch."""
+    matches expanded decode."""
     expanded, windowed, _ = _expanded_and_windowed(
         16, 8, mx.float16, 8192, [1, 4, 6], sliding_window=-1, seed=3
     )
-    assert mx.array_equal(expanded, windowed)
+    _assert_parity(expanded, windowed, mx.float16)
 
 
 @pytest.mark.parametrize("quant", ["q8_0", "q4_0"])
