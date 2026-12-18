@@ -873,42 +873,66 @@ def test_mrope_positions_preserve_ragged_prefill_and_decode():
     ]
 
 
-def test_omni_repetition_penalty_matches_upstream_torch():
-    """Sampler row order may differ from request-slot order."""
+def test_mps_penalties_match_upstream():
+    """Verify repetition, frequency, presence penalties and draft-window counts."""
     from vllm.model_executor.layers.utils import apply_penalties as reference
 
-    from vllm_metal.pytorch_backend.omni_logits import apply_penalties, bincount
+    from vllm_metal.pytorch_backend.sampling import apply_penalties, bincount
 
-    logits = torch.tensor([[2.0, -3.0, 4.0, -5.0], [-1.0, 2.0, -3.0, 4.0]])
-    prompts = torch.tensor([[0, 1], [2, 3]])
-    outputs = torch.tensor([[1, 1], [0, 3]])
-    rep, freq, pres = (
-        torch.tensor([1.2, 1.5]),
-        torch.zeros(2),
-        torch.zeros(2),
+    vocab_size = 36
+    torch.manual_seed(11)
+    logits = torch.randn(5, vocab_size, dtype=torch.float32) * 3.0
+    logits[2, 5] = -float("inf")
+    # Include token 31 to verify signed int32 sign-bit packing/unpacking.
+    prompts = torch.tensor([[0, 31], [2, 3], [5, 6]])
+    outputs = torch.tensor([[1, 1], [0, 3], [5, 7]])
+    rep = torch.tensor([1.2, 1.5, 1.0])
+    freq = torch.tensor([0.3, 0.5, 0.0])
+    pres = torch.tensor([0.2, 0.4, 0.0])
+    # Slot 1 drafts token 3. Slot 0's prefill placeholder must leave counts unchanged.
+    slots = [1, 1, 2, 0, 0]
+    row_prompts = prompts[slots]
+    row_outputs = torch.tensor(
+        [[0, 3, -1], [0, 3, 3], [5, 7, -1], [1, 1, -1], [1, 1, -1]]
     )
+    row_outputs_ref = torch.where(row_outputs >= 0, row_outputs, vocab_size)
     with torch.compiler.set_stance("force_eager"):
         expected = reference(
-            logits.clone(), prompts.flip(0), outputs.flip(0), pres, freq, rep.flip(0)
+            logits.clone(),
+            row_prompts,
+            row_outputs_ref,
+            pres[slots],
+            freq[slots],
+            rep[slots],
         )
+
     ids = torch.cat([prompts, outputs], dim=1).to("mps")
-    mask = torch.zeros(2, 1, dtype=torch.int32, device="mps")
-    counts = torch.zeros(2, 4, dtype=torch.int32, device="mps")
-    mapping = torch.tensor([1, 0], device="mps")
-    bincount(mapping, ids, torch.tensor([2, 2]), torch.tensor([4, 4]), mask, counts, 4)
+    # Pre-fill with stale non-zero values to confirm bincount clears reused slots.
+    mask = torch.full((3, 2), -1, dtype=torch.int32, device="mps")
+    counts = torch.full((3, vocab_size), 99, dtype=torch.int32, device="mps")
+    init_slots = torch.tensor([0, 1, 2], device="mps")
+    bincount(
+        init_slots,
+        ids,
+        torch.tensor([2, 2, 2], device="mps"),
+        torch.tensor([4, 4, 4], device="mps"),
+        mask,
+        counts,
+        4,
+    )
     actual = logits.to("mps")
     apply_penalties(
         actual,
-        mapping,
-        None,
-        None,
+        torch.tensor(slots, dtype=torch.int32, device="mps"),
+        torch.tensor([0, 3, 7, 1, -1], dtype=torch.int32, device="mps"),
+        torch.tensor([0, 1, 0, 0, 1], dtype=torch.int32, device="mps"),
         rep.to("mps"),
         freq.to("mps"),
         pres.to("mps"),
         mask,
         counts,
     )
-    torch.testing.assert_close(actual.cpu(), expected)
+    torch.testing.assert_close(actual.cpu(), expected, atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.parametrize("with_metadata", [False, True])

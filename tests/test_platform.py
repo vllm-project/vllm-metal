@@ -422,8 +422,18 @@ class TestMetalPlatform:
             SamplingParams(temperature=0.0, allowed_token_ids=[1, 2]),
             SamplingParams(temperature=0.0, logit_bias={1: 2.0}),
             SamplingParams(temperature=0.0, min_tokens=2),
+            SamplingParams(temperature=0.0, repetition_penalty=1.1),
+            SamplingParams(temperature=0.0, frequency_penalty=0.2),
+            SamplingParams(temperature=0.0, presence_penalty=0.2),
         ],
-        ids=["allowed-token-ids", "logit-bias", "min-tokens"],
+        ids=[
+            "allowed-token-ids",
+            "logit-bias",
+            "min-tokens",
+            "repetition-penalty",
+            "frequency-penalty",
+            "presence-penalty",
+        ],
     )
     def test_validate_request_accepts_logits_processor_controls(
         self,
@@ -649,17 +659,6 @@ class TestMetalPlatform:
 
     def test_validate_request_accepts_min_p(self) -> None:
         MetalPlatform.validate_request({}, SamplingParams(min_p=0.2))
-
-    @pytest.mark.parametrize("omni", [False, True])
-    def test_mps_repetition_penalty_requires_omni(self, monkeypatch, omni):
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mps")
-        monkeypatch.setattr(MetalPlatform, "_serves_omni", omni)
-        params = SamplingParams(temperature=0, repetition_penalty=1.05)
-        if omni:
-            MetalPlatform.validate_request({}, params)
-        else:
-            with pytest.raises(VLLMValidationError, match="repetition_penalty"):
-                MetalPlatform.validate_request({}, params)
 
     def test_mps_accepts_prompt_logprobs(self, monkeypatch):
         monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mps")
