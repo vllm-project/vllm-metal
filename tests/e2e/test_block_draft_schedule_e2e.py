@@ -98,8 +98,8 @@ def _serve_scheduled(
                 stats["injected_rejection"] += 1
         return result
 
-    def record_verify(logits, requests, segments):
-        result = verify(logits, requests, segments)
+    def record_verify(logits, requests, segments, *, vocab_size):
+        result = verify(logits, requests, segments, vocab_size=vocab_size)
         for segment, tokens in zip(segments, result, strict=True):
             stats["accepted"] += len(tokens) - 1
             stats["rejected"] += len(segment.draft_token_ids) - len(tokens) + 1

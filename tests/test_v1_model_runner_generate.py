@@ -40,7 +40,10 @@ from vllm_metal.distributed.pipeline import PipelineGroup
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.spec_decode import PagedDecodeSegment
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.gemma4_mtp import (
+    Gemma4MTPAssistantRuntime,
+    Gemma4MTPDraftSeed,
+)
 from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
@@ -1031,6 +1034,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         class Assistant:
             forward_ready = True
+            release_requests = Mock()
 
             def propose_draft_token_ids(
                 self,
@@ -1107,9 +1111,79 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert captured["num_speculative_tokens"] == 3
         assert draft_token_ids == DraftTokenIds(["r0"], [[42, 43, 44]])
 
+    def test_gemma4_mtp_matches_sampled_prefix_to_its_row_in_mixed_batch(self) -> None:
+        from vllm_metal.v1.spec_decode.gemma4.model import Gemma4MTPAssistantModel
+
+        runner = self._make_runner()
+        runner.vllm_config = self._make_gemma4_mtp_config()
+        spec = runner.vllm_config.speculative_config
+        spec.draft_sample_method = "probabilistic"
+        spec.rejection_sample_method = "standard"
+        runner._sampler = Sampler()
+        runner._drafter = Gemma4MTPProposer(runner)
+
+        hidden = mx.zeros((1, 2, 4))
+        runner._target_input_embeddings = Mock(return_value=hidden)
+
+        class AssistantModel(Gemma4MTPAssistantModel):
+            def __init__(self):
+                self.masked_embedding = Mock()
+                self.tie_word_embeddings = False
+                self.lm_head = Mock()
+
+            def __call__(self, **kwargs):
+                return hidden, hidden
+
+        model = AssistantModel()
+        logits = mx.log(mx.array([[2.0, 1.0], [1.0, 2.0]]))
+        model.masked_embedding._select_and_score.side_effect = [
+            (logits, mx.array([[1, 2], [9, 3]])),
+            (logits, mx.array([[5, 6], [4, 8]])),
+        ]
+        runner._gemma4_mtp_assistant = Gemma4MTPAssistantRuntime(
+            "/assistant", model, Mock(), kv_sharing=Mock(group_block_sizes=(8,))
+        )
+        greedy = self._make_state([1, 5])
+        greedy.block_ids = [[1]]
+        state = self._make_state([1, 6])
+        state.block_ids = [[0]]
+        state.sampling_params = SamplingParams(temperature=0.5, seed=42)
+        reqs = [("greedy", greedy), ("sampled", state)]
+        segments = runner._spec_decode_controller.build_decode_segments(reqs, {}, {})
+        self._install_paged_state(
+            runner,
+            reqs,
+            segments,
+            self._make_logits([6, 7]),
+            self._make_scheduler_output(
+                {"greedy": 1, "sampled": 1}, {}, num_spec_tokens_to_schedule=2
+            ),
+            target_hidden_states=hidden[0],
+        )
+        runner.sample_tokens(grammar_output=None)
+        drafts = runner.take_draft_token_ids()
+        assert drafts is not None
+        assert drafts.draft_token_ids[0] == [1, 5]
+        first, second = drafts.draft_token_ids[1]
+        assert first in (9, 3) and second in (4, 8)
+        assert runner._target_input_embeddings.call_args.args[0].tolist() == [
+            [1, first]
+        ]
+        plain, segment = runner._spec_decode_controller.build_decode_segments(
+            reqs, {"greedy": [1], "sampled": [first]}, {}
+        )
+        assert runner._drafter.draft_probs_for(plain, temperature=0.0) is None
+        probs = runner._drafter.draft_probs_for(segment, temperature=0.5)
+        expected = np.zeros((1, runner._vocab_size))
+        expected[0, [9, 3]] = [0.2, 0.8]
+        np.testing.assert_allclose(np.asarray(probs), expected, atol=1e-6)
+        runner._drafter.release_requests({"sampled"})
+        assert runner._drafter.draft_probs_for(segment, temperature=0.5) is None
+
     def test_gemma4_mtp_honors_scheduler_selected_zero_drafts(self) -> None:
         class Assistant:
             forward_ready = True
+            release_requests = Mock()
 
             def propose_draft_token_ids(
                 self,
@@ -1169,6 +1243,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         class Assistant:
             forward_ready = True
+            release_requests = Mock()
 
             def propose_draft_token_ids(
                 self,
@@ -1672,7 +1747,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             scheduler_output,
         )
 
-        with pytest.raises(NotImplementedError, match="greedy sampling"):
+        with pytest.raises(RuntimeError, match="requires a proposer"):
             runner.sample_tokens(grammar_output=None)
 
         assert req_state.token_ids == [1, 6]

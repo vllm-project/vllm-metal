@@ -7,9 +7,8 @@ polymorphic ``self.drafter``. Gemma4 MTP and draft-model speculative decoding
 are interchangeable implementations; the runner holds no per-method knowledge.
 
 The shared *verify* half stays in
-:class:`vllm_metal.v1.spec_decode.SpeculativeDecodeController`
-(``build_decode_segments`` + ``verify_greedy``); only the *propose* half is
-polymorphic here.
+:class:`vllm_metal.v1.spec_decode.SpeculativeDecodeController`. Proposers
+that sample drafts supply their distributions for rejection verification.
 """
 
 from __future__ import annotations
@@ -109,6 +108,15 @@ class MetalProposer(Protocol):
         """Return per-request draft tokens for the next step, or ``None``."""
         ...
 
+    def draft_probs_for(
+        self, segment: PagedDecodeSegment, *, temperature: float
+    ) -> mx.array | None:
+        """Return FP32 probabilities as [scheduled_drafts, vocab_size].
+
+        Return ``None`` if the proposer does not sample drafts.
+        """
+        ...
+
     def release_requests(self, req_ids: set[str]) -> None:
         """Clear per-request drafter state on eviction or preemption.
 
@@ -159,9 +167,13 @@ class NoOwnKVProposer:
     """Defaults for proposers that own no scheduler-visible KV layers.
 
     N-gram holds no KV, Gemma4 MTP shares the target's, and the draft-model
-    group comes from ``cache_policy._draft_layer_specs``. Inherit this instead
-    of restating the three no-op seam members.
+    group comes from ``cache_policy._draft_layer_specs``.
     """
+
+    def draft_probs_for(
+        self, segment: PagedDecodeSegment, *, temperature: float
+    ) -> mx.array | None:
+        return None
 
     def kv_specs(self, block_size: int) -> dict[str, KVCacheSpec]:
         return {}
@@ -203,11 +215,37 @@ class Gemma4MTPProposer(NoOwnKVProposer):
         return bool(decode_segments) or has_final_prefill
 
     def release_requests(self, req_ids: set[str]) -> None:
-        # The assistant reads the target's paged KV (released by the runtime);
-        # the proposer holds no per-request state of its own.
-        del req_ids
+        assistant = self._runner._gemma4_mtp_assistant
+        if assistant is not None:
+            assistant.release_requests(req_ids)
+
+    def draft_probs_for(
+        self, segment: PagedDecodeSegment, *, temperature: float
+    ) -> mx.array | None:
+        assistant = self._runner._gemma4_mtp_assistant
+        if assistant is None:
+            return None
+        draft = assistant.draft_logits(
+            segment.req_id, segment.draft_token_ids, temperature=temperature
+        )
+        if draft is None:
+            return None
+        logits, ids = draft
+        probs = mx.softmax(logits.astype(mx.float32) / temperature, axis=-1)
+        if ids is None:
+            return probs
+        return mx.put_along_axis(
+            mx.zeros((probs.shape[0], self._runner._vocab_size), dtype=mx.float32),
+            ids,
+            probs,
+            axis=-1,
+        )
 
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+        # The scheduler may have truncated or skipped the previous drafts.
+        self.release_requests(
+            ctx.finished_req_ids.union(req_id for req_id, _ in ctx.decode_reqs)
+        )
         if ctx.num_speculative_tokens <= 0:
             return None
 
@@ -230,6 +268,8 @@ class Gemma4MTPProposer(NoOwnKVProposer):
             request_states=ctx.request_states,
             cu_seqlens=ctx.cu_seqlens,
             num_decode_segments=ctx.num_decode_segments,
+            speculative_config=runner.vllm_config.speculative_config,
+            next_engine_rng_key=runner._next_native_sample_key,
         )
         if not seeds:
             return None

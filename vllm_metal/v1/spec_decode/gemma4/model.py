@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -14,6 +14,10 @@ from mlx_lm.models.base import BaseModelArgs
 
 from vllm_metal.attention.context import get_context
 from vllm_metal.attention.impls.sdpa import sdpa_forward
+from vllm_metal.metal import get_ops
+
+if TYPE_CHECKING:
+    from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftBatch
 
 GEMMA4_MTP_DEFAULT_VOCAB_SIZE = 262144
 GEMMA4_MTP_DEFAULT_NUM_CENTROIDS = 2048
@@ -250,6 +254,8 @@ class Gemma4MTPAssistantModel(nn.Module):
         target_input_embeddings: mx.array,
         target_kv_cache: Any,
         target_cache_indices: Sequence[int],
+        draft_batch: Gemma4MTPDraftBatch | None = None,
+        depth: int = 0,
     ) -> tuple[mx.array, mx.array]:
         """Return ``(token_ids [T], backbone_hidden_states [1, T, H])``.
 
@@ -262,7 +268,29 @@ class Gemma4MTPAssistantModel(nn.Module):
             target_kv_cache=target_kv_cache,
             target_cache_indices=target_cache_indices,
         )
-        return self.get_top_tokens(draft_hidden_states[0]), backbone_hidden_states
+        hidden = draft_hidden_states[0]
+        if draft_batch is None:
+            return self.get_top_tokens(hidden), backbone_hidden_states
+
+        if self.masked_embedding is None:
+            logits, ids = self.compute_logits(hidden), None
+        else:
+            head = self.model.embed_tokens if self.tie_word_embeddings else self.lm_head
+            logits, ids = self.masked_embedding._select_and_score(hidden, head.weight)
+
+        for row in draft_batch.active_rows:
+            i = row.index
+            row.step_logits.append((logits[i], ids[i] if ids is not None else None))
+
+        indices = get_ops().gumbel_sample(
+            logits.astype(mx.float32),
+            draft_batch.seeds,
+            mx.full(draft_batch.seeds.shape, depth, dtype=mx.int64),
+            draft_batch.temperatures,
+        )
+        if ids is not None:
+            indices = mx.take_along_axis(ids, indices[:, None], axis=-1).squeeze(-1)
+        return indices, backbone_hidden_states
 
     def compute_logits(self, hidden_states: mx.array) -> mx.array:
         """Compute assistant logits from draft-dim hidden states."""

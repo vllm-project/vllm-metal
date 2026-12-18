@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for paged speculative decode metadata helpers."""
+"""Tests for paged speculative decode metadata and verification."""
 
 from __future__ import annotations
 
@@ -11,11 +11,15 @@ import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
+from vllm_metal.v1.model_runner import RequestState
+from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
 )
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
+
+VOCAB_SIZE = 16
 
 
 def _state(token_ids: list[int], block_ids: list[int]) -> SimpleNamespace:
@@ -72,13 +76,41 @@ def _gemma4_mtp_speculative_config() -> SimpleNamespace:
     )
 
 
-def _logits(token_ids: list[int], vocab_size: int = 16) -> mx.array:
+def _logits(token_ids: list[int], vocab_size: int = VOCAB_SIZE) -> mx.array:
     rows = []
     for token_id in token_ids:
         row = [0.0] * vocab_size
         row[token_id] = 10.0
         rows.append(row)
     return mx.array([rows])
+
+
+def _verify_single_draft(
+    target_probs: list[float], draft_probs: list[float]
+) -> list[list[int]]:
+    """Verify draft token 1 with token 3 as the sole bonus candidate."""
+    controller = SpeculativeDecodeController()
+    state = RequestState(
+        token_ids=[0, 2],
+        prompt_len=1,
+        sampling_params=SamplingParams(temperature=1.0, seed=42),
+        generated_tokens=1,
+        block_ids=[[0]],
+    )
+    decode_reqs = [("r0", state)]
+    segments = controller.build_decode_segments(decode_reqs, {"r0": [1]}, {"r0": 1})
+    target_logits = mx.log(
+        mx.array([[target_probs, [0.0, 0.0, 0.0, 1.0]]], dtype=mx.float32)
+    )
+    return controller.verify_sampled_drafts(
+        target_logits,
+        decode_reqs,
+        segments,
+        draft_probs_by_req={"r0": mx.array([draft_probs], dtype=mx.float32)},
+        sampler=Sampler(),
+        vocab_size=4,
+        use_native_sampling=True,
+    )
 
 
 class TestPagedDecodeSegment:
@@ -487,6 +519,7 @@ class TestVerifyGreedySpecDecode:
             _logits([7, 8, 9]),
             [("r0", _request_state())],
             (segment,),
+            vocab_size=VOCAB_SIZE,
         )
 
         assert output == [[7, 8, 9]]
@@ -506,6 +539,7 @@ class TestVerifyGreedySpecDecode:
             _logits([7, 5, 9]),
             [("r0", _request_state())],
             (segment,),
+            vocab_size=VOCAB_SIZE,
         )
 
         assert output == [[7, 5]]
@@ -526,7 +560,89 @@ class TestVerifyGreedySpecDecode:
                 _logits([7, 9]),
                 [("r0", _request_state(temperature=0.7))],
                 (segment,),
+                vocab_size=VOCAB_SIZE,
             )
+
+
+class TestVerifySampledDrafts:
+    @pytest.mark.parametrize("use_native_sampling", [True, False], ids=["mlx", "torch"])
+    @pytest.mark.parametrize("padded", [False, True], ids=["unpadded", "padded"])
+    @pytest.mark.parametrize(
+        ("second_draft", "expected"),
+        [
+            pytest.param(0, [1, 2], id="first-rejection"),
+            pytest.param(2, [1, 2, 0, 1], id="full-acceptance"),
+        ],
+    )
+    def test_rejection_verification_emits_accepted_prefix_and_correction_or_bonus(
+        self,
+        use_native_sampling: bool,
+        padded: bool,
+        second_draft: int,
+        expected: list[int],
+    ) -> None:
+        controller = SpeculativeDecodeController()
+        state = RequestState(
+            token_ids=[0, 2],
+            prompt_len=1,
+            sampling_params=SamplingParams(temperature=1.0, seed=42),
+            generated_tokens=1,
+            block_ids=[[0]],
+        )
+        decode_reqs = [("r0", state)]
+        segments = controller.build_decode_segments(
+            decode_reqs, {"r0": [1, second_draft, 0]}, {"r0": 1}
+        )
+
+        # At the second position, token 0 is always rejected and token 2 is
+        # always accepted. The residual supports only token 2, even though
+        # token 1 is the target argmax there. The third draft is always acceptable.
+        target_logits = mx.log(
+            mx.array([[[0.0, 1.0, 0.0], [0.0, 0.625, 0.375], [1, 0, 0], [0, 1, 0]]])
+        )
+        if padded:
+            target_logits = mx.pad(
+                target_logits, ((0, 0), (0, 0), (0, 1)), constant_values=100.0
+            )
+        draft_probs = mx.array([[0.0, 1.0, 0.0], [0.125, 0.75, 0.125], [1, 0, 0]])
+        output = controller.verify_sampled_drafts(
+            target_logits,
+            decode_reqs,
+            segments,
+            draft_probs_by_req={"r0": draft_probs},
+            sampler=Sampler(),
+            vocab_size=3,
+            use_native_sampling=use_native_sampling,
+        )
+
+        assert output == [expected]
+
+    @pytest.mark.parametrize(
+        ("uniform_draw", "expected"),
+        [
+            pytest.param(0.375, [1, 3], id="below-threshold"),
+            pytest.param(0.75, [2], id="above-threshold"),
+        ],
+    )
+    def test_rejection_verification_uses_probabilistic_acceptance_threshold(
+        self, monkeypatch: pytest.MonkeyPatch, uniform_draw: float, expected: list[int]
+    ) -> None:
+        def fixed_uniform(*, shape: tuple[int, ...], key: mx.array | None) -> mx.array:
+            return mx.full(shape, uniform_draw, dtype=mx.float32)
+
+        monkeypatch.setattr(mx.random, "uniform", fixed_uniform)
+
+        # Token 1's acceptance threshold is 0.25 / 0.5. Only token 2 has residual mass.
+        output = _verify_single_draft([0.0, 0.25, 0.75, 0.0], [0.0, 0.5, 0.5, 0.0])
+
+        assert output == [expected]
+
+    def test_rejection_verification_uses_target_when_residual_is_empty(self) -> None:
+        # Token 1 is always rejected. Its tiny draft mass rounds away in the
+        # float32 sum, leaving the target and draft equal on token 2.
+        output = _verify_single_draft([0.0, 0.0, 1.0, 0.0], [0.0, 2**-26, 1.0, 0.0])
+
+        assert output == [[2]]
 
 
 class TestSchedulerPaddedDrafts:

@@ -271,6 +271,8 @@ def test_runtime_proposes_drafts_with_runner_local_kv_context() -> None:
             target_input_embeddings,
             target_kv_cache,
             target_cache_indices,
+            draft_batch=None,
+            depth=0,
         ):
             ctx = get_context()
             assert ctx is not None

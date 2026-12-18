@@ -112,6 +112,7 @@ from vllm_metal.v1.prompt_logprobs import (
 )
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
+    GREEDY_TEMPERATURE_EPS,
     SamplingBatch,
     create_request_generator,
     native_sampling_key,
@@ -1980,8 +1981,6 @@ class MetalModelRunner:
 
         # ---- sample tokens ----
         vocab_size = self._vocab_size
-        # Draft rows use the greedy verifier below. Only plain decode rows
-        # and completed prefills can use the native sampling key.
         next_native_rng_key = (
             self._next_native_sample_key
             if self._native_sampling_enabled
@@ -1992,37 +1991,18 @@ class MetalModelRunner:
         decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
         decode_logprobs_rows: list[LogprobsLists | None] = [None for _ in decode_reqs]
         if has_scheduled_drafts:
-            spec_items = [
-                (i, req, segment)
-                for i, (req, segment) in enumerate(
-                    zip(decode_reqs, decode_segments, strict=True)
-                )
-                if segment.draft_token_ids
-            ]
-            if spec_items:
-                spec_token_ids = self._spec_decode_controller.verify_greedy(
-                    logits,
-                    [req for _, req, _ in spec_items],
-                    [segment for _, _, segment in spec_items],
-                )
-                for (decode_index, _, _), sampled_ids in zip(
-                    spec_items,
-                    spec_token_ids,
-                    strict=True,
-                ):
-                    decode_token_ids[decode_index] = sampled_ids
+            spec_items = []
+            plain_items = []
+            for i, (req, segment) in enumerate(
+                zip(decode_reqs, decode_segments, strict=True)
+            ):
+                if segment.draft_token_ids:
+                    spec_items.append((i, req, segment))
+                else:
+                    plain_items.append((i, req, segment))
 
-            plain_items = [
-                (i, req, segment)
-                for i, (req, segment) in enumerate(
-                    zip(decode_reqs, decode_segments, strict=True)
-                )
-                if not segment.draft_token_ids
-            ]
+            plain_batch = None
             if plain_items:
-                plain_logits = mx.stack(
-                    [logits[0, segment.start_row, :] for _, _, segment in plain_items]
-                )
                 plain_reqs = [req for _, req, _ in plain_items]
                 sampling_params_list = [
                     state.sampling_params for _, state in plain_reqs
@@ -2044,6 +2024,36 @@ class MetalModelRunner:
                     output_tokens_list,
                     vocab_size=vocab_size,
                     generators=generators,
+                )
+
+            # Plain requests (e.g. those asking for logprobs) can force the
+            # entire decode batch onto Torch before we split off draft rows.
+            spec_reqs = [req for _, req, _ in spec_items]
+            spec_segments = [segment for _, _, segment in spec_items]
+            draft_probs_by_req = self._get_draft_probabilities(spec_reqs, spec_segments)
+            spec_token_ids = self._spec_decode_controller.verify(
+                logits,
+                spec_reqs,
+                spec_segments,
+                draft_probs_by_req=draft_probs_by_req,
+                sampler=self._sampler,
+                vocab_size=vocab_size,
+                use_native_sampling=(
+                    next_native_rng_key is not None
+                    and (plain_batch is None or plain_batch.can_use_native_random())
+                ),
+                next_engine_rng_key=self._next_native_sample_key,
+            )
+            for (decode_index, _, _), sampled_ids in zip(
+                spec_items,
+                spec_token_ids,
+                strict=True,
+            ):
+                decode_token_ids[decode_index] = sampled_ids
+
+            if plain_batch is not None:
+                plain_logits = mx.stack(
+                    [logits[0, segment.start_row, :] for _, _, segment in plain_items]
                 )
                 plain_result = sample_from_logits(
                     plain_logits,
@@ -2177,6 +2187,23 @@ class MetalModelRunner:
         )
 
         return batch, scheduler_output
+
+    def _get_draft_probabilities(
+        self,
+        spec_reqs: Sequence[tuple[str, RequestState]],
+        spec_segments: Sequence[PagedDecodeSegment],
+    ) -> dict[str, mx.array | None]:
+        drafter = self._drafter
+        draft_probs_by_req: dict[str, mx.array | None] = {}
+        for (_, state), segment in zip(spec_reqs, spec_segments, strict=True):
+            temperature = state.sampling_params.temperature
+            if temperature >= GREEDY_TEMPERATURE_EPS:
+                if drafter is None:
+                    raise RuntimeError("Random draft verification requires a proposer.")
+                draft_probs_by_req[segment.req_id] = drafter.draft_probs_for(
+                    segment, temperature=temperature
+                )
+        return draft_probs_by_req
 
     def _hybrid_draft_caps(
         self,

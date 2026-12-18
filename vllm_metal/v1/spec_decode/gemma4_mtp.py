@@ -5,12 +5,12 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from json import JSONDecodeError, loads
 from numbers import Integral
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import mlx.core as mx
 from vllm.logger import init_logger
@@ -44,6 +44,30 @@ _ASSISTANT_DOWNLOAD_ALLOW_PATTERNS = [
 ]
 
 
+_RequestDraftLogits = list[tuple[mx.array, mx.array | None]]
+
+
+@dataclass(slots=True)
+class _SampledDraftRow:
+    """One request's sampled tokens and scores in draft order."""
+
+    index: int
+    temperature: float
+    sampling_key: mx.array
+    step_logits: _RequestDraftLogits = field(default_factory=list)
+    token_ids: tuple[int, ...] = ()
+
+
+@dataclass(slots=True)
+class Gemma4MTPDraftBatch:
+    """Runner-local draft records and sampling inputs for the current round."""
+
+    rows: dict[str, _SampledDraftRow] = field(default_factory=dict)
+    active_rows: list[_SampledDraftRow] = field(default_factory=list)
+    seeds: mx.array = field(init=False, repr=False)
+    temperatures: mx.array = field(init=False, repr=False)
+
+
 @dataclass(frozen=True, slots=True)
 class Gemma4MTPAssistantRuntime:
     """Loaded assistant runtime owned by the model lifecycle.
@@ -57,6 +81,9 @@ class Gemma4MTPAssistantRuntime:
     model: Any
     metadata: Gemma4MTPAssistantMetadata
     kv_sharing: Gemma4MTPKVSharingBinding | None = None
+    _draft_batch: Gemma4MTPDraftBatch = field(
+        default_factory=Gemma4MTPDraftBatch, init=False, repr=False, compare=False
+    )
 
     @property
     def forward_ready(self) -> bool:
@@ -90,6 +117,47 @@ class Gemma4MTPAssistantRuntime:
             ),
         )
 
+    def draft_logits(
+        self, req_id: str, token_ids: tuple[int, ...], *, temperature: float
+    ) -> tuple[mx.array, mx.array | None] | None:
+        """Return scores and optional candidate vocabulary IDs for a draft prefix."""
+        row = self._draft_batch.rows.get(req_id)
+        if row is None or not token_ids:
+            return None
+        width = len(token_ids)
+        if row.token_ids[:width] != token_ids or row.temperature != temperature:
+            raise ValueError(f"Gemma4 MTP draft mismatch for {req_id!r}")
+        steps = row.step_logits[:width]
+        logits = mx.stack([scores for scores, _ in steps])
+        ids = [indices for _, indices in steps if indices is not None]
+        return logits, mx.stack(ids) if ids else None
+
+    def release_requests(self, req_ids: set[str]) -> None:
+        for req_id in req_ids:
+            self._draft_batch.rows.pop(req_id, None)
+
+    def _prepare_draft_batch(
+        self, seeds: Sequence[Gemma4MTPDraftSeed]
+    ) -> Gemma4MTPDraftBatch | None:
+        """Keep unscheduled requests available for verification across rounds."""
+        batch = self._draft_batch
+        batch.active_rows = [
+            _SampledDraftRow(i, seed.temperature, seed.sampling_key)
+            for i, seed in enumerate(seeds)
+            if seed.sampling_key is not None
+        ]
+        if not batch.active_rows:
+            return None
+
+        keys = [mx.zeros((2,), dtype=mx.uint32)] * len(seeds)
+        temperatures = [0.0] * len(seeds)
+        for row in batch.active_rows:
+            keys[row.index] = row.sampling_key
+            temperatures[row.index] = row.temperature
+        batch.seeds = mx.stack(keys).view(mx.int64).reshape(-1)
+        batch.temperatures = mx.array(temperatures)
+        return batch
+
     def propose_draft_token_ids(
         self,
         *,
@@ -122,6 +190,7 @@ class Gemma4MTPAssistantRuntime:
         hidden_rows = mx.take(target_hidden_states, row_indices, axis=0)[None, :, :]
         input_ids = mx.array([[seed.token_id for seed in seeds]], dtype=mx.int32)
 
+        draft_batch = self._prepare_draft_batch(seeds)
         prepare_grouped(
             [(seed.block_ids, seed.target_position, 1) for seed in seeds],
             [],
@@ -129,7 +198,7 @@ class Gemma4MTPAssistantRuntime:
         )
         try:
             step_token_ids: list[mx.array] = []
-            for _ in range(num_speculative_tokens):
+            for depth in range(num_speculative_tokens):
                 draft_token_ids, hidden_rows = self.model.draft_step(
                     target_hidden_states=hidden_rows,
                     target_input_embeddings=embed_target_tokens(input_ids),
@@ -137,6 +206,8 @@ class Gemma4MTPAssistantRuntime:
                     target_cache_indices=(
                         self.kv_sharing.plan.assistant_layer_to_target_cache_idx
                     ),
+                    draft_batch=draft_batch,
+                    depth=depth,
                 )
                 step_token_ids.append(draft_token_ids)
                 input_ids = draft_token_ids[None, :]
@@ -146,7 +217,13 @@ class Gemma4MTPAssistantRuntime:
 
         # [num_seeds, num_speculative_tokens]; tolist() resolves the whole
         # lazy recurrence in one evaluation.
-        return drafts.tolist()  # type: ignore[return-value]
+        token_ids = cast(list[list[int]], drafts.tolist())
+        if draft_batch is not None:
+            for row in draft_batch.active_rows:
+                row.token_ids = tuple(token_ids[row.index])
+                draft_batch.rows[seeds[row.index].req_id] = row
+            draft_batch.active_rows.clear()
+        return token_ids
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +235,8 @@ class Gemma4MTPDraftSeed:
     target_hidden_row: int
     target_position: int
     block_ids: tuple[tuple[int, ...], ...]
+    temperature: float = 0.0
+    sampling_key: mx.array | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

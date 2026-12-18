@@ -120,8 +120,8 @@ def _serve(pair, verify_window, caching, path):
             reject_next = False
         return result
 
-    def record_verify(logits, requests, segments):
-        result = verify(logits, requests, segments)
+    def record_verify(logits, requests, segments, *, vocab_size):
+        result = verify(logits, requests, segments, vocab_size=vocab_size)
         for segment, tokens in zip(segments, result, strict=True):
             count = len(segment.draft_token_ids)
             stats["drafted"] += count
