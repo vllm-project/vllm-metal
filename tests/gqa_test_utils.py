@@ -140,19 +140,6 @@ def _dispatch_family() -> str:
     return get_ops().last_paged_dispatch()
 
 
-def _fallback_reason() -> str:
-    return get_ops().last_paged_fallback_reason()
-
-
-def _assert_fallback(reason: str | None = None) -> None:
-    # Existing occupancy routing chooses ps0 or ps512 depending on the GPU.
-    assert _dispatch_family() in {"per_token_ps0", "per_token_ps512"}
-    actual_reason = _fallback_reason()
-    assert actual_reason != ""
-    if reason is not None:
-        assert actual_reason == reason
-
-
 def _grouped_paged_reference(
     *,
     query: mx.array,
