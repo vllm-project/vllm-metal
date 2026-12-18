@@ -73,6 +73,13 @@ def ggml_dequantize(
         raise ValueError("GGUF weights must be a 2-D uint8 tensor on MPS")
     if weight.stride(1) != 1:
         raise ValueError("GGUF weight rows must be contiguous bytes")
+    # The kernel reads each block's fp16 scales in place, so blocks must stay
+    # 2-byte aligned: every supported block size is even, rows must be too.
+    if weight.storage_offset() % 2 or weight.stride(0) % 2:
+        raise ValueError(
+            "GGUF weight rows must start at even byte offsets, got storage offset "
+            f"{weight.storage_offset()} and row stride {weight.stride(0)}"
+        )
     if m < 0 or m > weight.shape[0] or n < 0 or n % block_size:
         raise ValueError(
             f"Invalid GGUF {qtype.name} shape ({m}, {n}) for weight {tuple(weight.shape)}"

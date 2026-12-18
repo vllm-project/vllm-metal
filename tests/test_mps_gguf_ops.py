@@ -93,3 +93,20 @@ def test_dequantize_rejects_unsupported_inputs():
         ggml_dequantize(raw.cpu(), QT.Q4_K, 2, 256)
     with pytest.raises(ValueError, match="outputs float32/float16/bfloat16"):
         ggml_dequantize(raw, QT.Q4_K, 2, 256, torch.int8)
+
+
+@pytest.mark.parametrize("view", ["odd_stride", "odd_offset"])
+def test_dequantize_rejects_misaligned_rows(view):
+    """Blocks hold fp16 scales the kernel reads in place, so rows stay even."""
+    raw = _blocks(QT.Q4_K, 2, 256)
+    if view == "odd_stride":
+        padded = np.zeros((2, raw.shape[1] + 1), np.uint8)
+        padded[:, : raw.shape[1]] = raw
+        weight = torch.from_numpy(padded).to("mps")
+    else:
+        padded = np.zeros((2, raw.shape[1] + 2), np.uint8)
+        padded[:, 1 : 1 + raw.shape[1]] = raw
+        weight = torch.from_numpy(padded).to("mps")[:, 1:]
+
+    with pytest.raises(ValueError, match="even byte offsets"):
+        ggml_dequantize(weight, QT.Q4_K, 2, 256)
