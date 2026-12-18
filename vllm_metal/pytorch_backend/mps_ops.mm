@@ -53,17 +53,16 @@ class PagedAttention {
   int gpu_cores_;
 
   id<MTLComputePipelineState> pipeline(const std::string& name, bool split = false,
-                                      int window_q = 0) {
-    const auto key = name + "_wq" + std::to_string(window_q);
+                                      int window_q = 0, bool nax_split_kv = false) {
+    const auto key = name + "_wq" + std::to_string(window_q) +
+        "_skv" + std::to_string(nax_split_kv ? 1 : 0);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
     auto constants = [[MTLFunctionConstantValues alloc] init];
     bool no = false;
     for (NSUInteger i : {40, 120, 130})
       [constants setConstantValue:&no type:MTLDataTypeBool atIndex:i];
-    // NAX prefill: 41 (nax_split_full) = false keeps the original guarded
-    // loop. The split pipeline is only chosen by the MLX launcher.
-    [constants setConstantValue:&no type:MTLDataTypeBool atIndex:41];
+    [constants setConstantValue:&nax_split_kv type:MTLDataTypeBool atIndex:42];
     [constants setConstantValue:&split type:MTLDataTypeBool atIndex:10];
     [constants setConstantValue:&window_q type:MTLDataTypeInt atIndex:110];
     auto lib = name.find("paged_attention_nax_") == 0 ? nax_library_ : library_;
@@ -179,6 +178,13 @@ class PagedAttention {
         (window_seqlen_q + VLLM_METAL_PA_WINDOW_ROWS - 1) / VLLM_METAL_PA_WINDOW_ROWS : 0;
     const bool prefill = tokens > seqs && !window;
     const bool nax = prefill && nax_library_ != nil;
+    const int group_size = heads / kv_heads;
+    const int nax_splits = nax
+        ? kernels::select_nax_split_kv(
+              heads, kv_heads, head_size, tokens, seqs, max_seq_len,
+              sliding_window, gpu_cores_)
+        : 1;
+    const bool nax_split_kv = nax_splits > 1;
     const bool split = !prefill
         && kernels::should_split_decode(heads, tokens, parts, gpu_cores_);
     const std::string dt = q.scalar_type() == at::kHalf ? "half" : "bfloat16_t";
@@ -189,15 +195,21 @@ class PagedAttention {
         prefill ? kernels::tiled_name(dt, head_size, block_size, cfg) :
         kernels::paged_name(
             dt, dt, dt, head_size, block_size, split ? kPartitionSize : 0);
-    auto attn = pipeline(name, split, window_q);
+    auto attn = pipeline(name, split, window_q, nax_split_kv);
     id<MTLComputePipelineState> reduce = nil;
-    Tensor tmp, sums, maxes;
+    Tensor tmp, sums, maxes, nax_po, nax_ml;
     if (split) {
       tmp = at::empty({tokens, heads, parts, head_size}, q.options());
       sums = at::empty({tokens, heads, parts}, q.options().dtype(at::kFloat));
       maxes = at::empty_like(sums);
       reduce = pipeline(
           kernels::paged_reduce_kernel_name(dt, head_size, kPartitionSize));
+    } else if (nax_split_kv) {
+      nax_po = at::empty(
+          {tokens, heads, nax_splits, head_size}, q.options().dtype(at::kFloat));
+      nax_ml = at::empty(
+          {tokens, heads, nax_splits, 2}, q.options().dtype(at::kFloat));
+      reduce = pipeline(kernels::nax_split_reduce_name(dt));
     }
     auto stream = at::mps::getCurrentMPSStream();
     at::mps::dispatch_sync_with_rethrow(stream->queue(), ^{
@@ -228,12 +240,25 @@ class PagedAttention {
         scalar<int>(enc, 16, kc.stride(0)); scalar<int>(enc, 17, kc.stride(2));
         buffer(enc, 19, cu); scalar<int>(enc, 20, seqs);
         scalar<int>(enc, 21, sliding_window);
-        int grid_y = window ? seqs * window_q : tokens, threads = 256;
+        int grid_x = heads;
+        int grid_y = window ? seqs * window_q : tokens;
+        int grid_z = split ? parts : 1;
+        int threads = 256;
         if (prefill) {
-          grid_y = tokens / (nax ? kernels::kNaxBQ : cfg.BQ) + seqs;
-          threads = nax ? kernels::kNaxThreads : cfg.NUM_THREADS;
           scalar<int>(enc, 30, 0);  // q_block_offset: this launch covers every block.
-          if (!nax) {
+          if (nax) {
+            scalar<int>(enc, 7, group_size);
+            grid_x = kv_heads;
+            grid_y = kernels::nax_pair_blocks(tokens, group_size, seqs);
+            grid_z = nax_splits * kernels::nax_value_slices(head_size);
+            threads = kernels::kNaxThreads;
+            if (nax_split_kv) {
+              buffer(enc, 23, nax_po); buffer(enc, 24, nax_ml);
+              scalar<int>(enc, 25, nax_splits); scalar<int>(enc, 26, 0);
+            }
+          } else {
+            grid_y = tokens / cfg.BQ + seqs;
+            threads = cfg.NUM_THREADS;
             [enc setThreadgroupMemoryLength:
                 kernels::tiled_shared_bytes(cfg, head_size, q.element_size()) atIndex:0];
           }
@@ -243,7 +268,7 @@ class PagedAttention {
               window, VLLM_METAL_PA_WINDOW_ROWS) atIndex:0];
         }
         if (split) { buffer(enc, 0, sums); buffer(enc, 1, maxes); }
-        [enc dispatchThreadgroups:MTLSizeMake(heads, grid_y, split ? parts : 1)
+        [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         if (split) {
           [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -255,6 +280,14 @@ class PagedAttention {
           buffer(enc, 7, cu); scalar<int>(enc, 8, seqs);
           [enc dispatchThreadgroups:MTLSizeMake(heads, tokens, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (nax_split_kv) {
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          [enc setComputePipelineState:reduce];
+          buffer(enc, 0, out); buffer(enc, 1, nax_po); buffer(enc, 2, nax_ml);
+          scalar<int>(enc, 3, nax_splits); scalar<int>(enc, 4, head_size);
+          scalar<int>(enc, 5, heads * head_size); scalar<int>(enc, 6, 0);
+          [enc dispatchThreadgroups:MTLSizeMake(heads, tokens, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
       }
     });

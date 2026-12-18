@@ -298,7 +298,7 @@ class TestMLAKernelBlockSizes:
 
 @pytest.fixture(scope="module")
 def nax_policy_binary(tmp_path_factory):
-    """Call the actual host admission and name helpers without loading a GPU."""
+    """Call the actual host Split-KV and grid helpers without loading a GPU."""
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("The header-policy test requires a C++17 compiler")
@@ -309,17 +309,24 @@ def nax_policy_binary(tmp_path_factory):
         "#include <cstdlib>\n#include <iostream>\n"
         "int main(int argc, char** argv) {\n"
         "  using namespace vllm_metal::kernels;\n"
-        "  if (argc != 16) return 2;\n"
-        "  auto cfg = select_nax_config(\n"
-        "      std::atoi(argv[1]), std::atoi(argv[2]), std::atoi(argv[3]),\n"
-        "      std::atoi(argv[4]), std::atoi(argv[5]), std::atoi(argv[6]),\n"
-        "      std::atoi(argv[7]), std::atoi(argv[8]), std::atoi(argv[9]),\n"
-        "      std::atoi(argv[10]), std::atoi(argv[11]), std::atoi(argv[12]),\n"
-        "      std::atoi(argv[14]));\n"
-        "  cfg = nax_config_for_pipeline(cfg, std::strtoul(argv[13], nullptr, 10));\n"
-        "  std::cout << cfg.BQ << ' ' << cfg.HEADS_PER_TG << ' '\n"
-        "      << cfg.NUM_THREADS << ' '\n"
-        "      << nax_name(argv[15], std::atoi(argv[3]), std::atoi(argv[4]), cfg);\n"
+        "  if (argc != 11) return 2;\n"
+        "  const int heads = std::atoi(argv[1]);\n"
+        "  const int kv_heads = std::atoi(argv[2]);\n"
+        "  const int head_dim = std::atoi(argv[3]);\n"
+        "  const int page = std::atoi(argv[4]);\n"
+        "  const int q = std::atoi(argv[5]);\n"
+        "  const int seqs = std::atoi(argv[6]);\n"
+        "  const int max_seq_len = std::atoi(argv[7]);\n"
+        "  const int window = std::atoi(argv[8]);\n"
+        "  const int cores = std::atoi(argv[9]);\n"
+        "  const int group = kv_heads > 0 ? heads / kv_heads : 0;\n"
+        "  const int splits = select_nax_split_kv(\n"
+        "      heads, kv_heads, head_dim, q, seqs, max_seq_len, window, cores);\n"
+        "  const int blocks = nax_pair_blocks(q, group, seqs);\n"
+        "  std::cout << splits << ' ' << blocks << ' '\n"
+        "      << nax_value_slices(head_dim) << ' '\n"
+        "      << nax_name(argv[10], head_dim, page) << ' '\n"
+        "      << nax_split_reduce_name(argv[10]);\n"
         "}\n"
     )
     binary = directory / "check"
@@ -334,23 +341,18 @@ def nax_policy_binary(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def nax_config_runner(nax_policy_binary):
+def nax_split_runner(nax_policy_binary):
     def run(
         *,
-        heads=24,
+        heads=16,
         kv_heads=4,
         head_dim=256,
         page=16,
-        q=144,
+        q=16,
         seqs=1,
-        prefix=31360,
-        offset=0,
-        enabled=1,
-        dtype_ok=1,
-        unmasked=1,
-        upstream_split=0,
-        capacity=1024,
-        cores=40,
+        max_seq_len=8208,
+        window=-1,
+        cores=20,
         metal_dtype="bfloat16_t",
     ):
         args = (
@@ -360,13 +362,8 @@ def nax_config_runner(nax_policy_binary):
             page,
             q,
             seqs,
-            prefix + q,
-            offset,
-            enabled,
-            dtype_ok,
-            unmasked,
-            upstream_split,
-            capacity,
+            max_seq_len,
+            window,
             cores,
             metal_dtype,
         )
@@ -376,150 +373,51 @@ def nax_config_runner(nax_policy_binary):
             capture_output=True,
             text=True,
         )
-        bq, group, threads, name = result.stdout.split()
-        return (int(bq), int(group), int(threads)), name
+        splits, blocks, slices, name, rname = result.stdout.split()
+        return int(splits), int(blocks), int(slices), name, rname
 
     return run
 
 
 @pytest.mark.parametrize(
-    "changes",
+    ("changes", "expected_splits"),
     [
-        {"enabled": 0},
-        {"dtype_ok": 0},
-        {"unmasked": 0},
-        {"seqs": 2},
-        {"offset": 1},
-        {"head_dim": 64},
-        {"head_dim": 96},
-        {"head_dim": 512},
-        {"page": 12},
-        {"cores": 0},
-        {"q": 0},
-        {"q": 1},
-        {"prefix": -1},
-        {"heads": 0},
-        {"kv_heads": 0},
-        {"heads": 25},
-        {"heads": 35, "kv_heads": 7},
-        {"q": 63, "upstream_split": 0},
-        {"q": 65, "upstream_split": 0},
-        {
-            "heads": 16,
-            "kv_heads": 4,
-            "q": 192,
-            "upstream_split": 1,
-            "cores": 10,
-        },
-        {
-            "heads": 16,
-            "kv_heads": 4,
-            "q": 256,
-            "upstream_split": 1,
-            "cores": 10,
-        },
-        {"q": 512, "prefix": 31360, "upstream_split": 1},
-        {"q": 2048, "prefix": 31360, "upstream_split": 1},
+        # Invalid/zero bounds keep single-pass.
+        ({"cores": 0}, 1),
+        ({"q": 0}, 1),
+        ({"seqs": 0}, 1),
+        ({"heads": 0}, 1),
+        ({"kv_heads": 0}, 1),
+        ({"heads": 25, "kv_heads": 4}, 1),
+        ({"max_seq_len": 0}, 1),
+        # Short KV (< 8 tiles = 256 tokens -> max_by_kv < 2) stays single-pass.
+        ({"max_seq_len": 224}, 1),
+        ({"max_seq_len": 8208, "window": 128}, 1),
+        # Saturated base grid (>= 2 * cores = 40 TGs on 20 cores) stays single-pass.
+        ({"q": 192, "max_seq_len": 8384}, 1),  # 4 * 12 = 48 TGs >= 40
+        ({"q": 512, "max_seq_len": 512}, 1),  # 4 * 32 = 128 TGs >= 40
+        # Underfilled base grid splits to ~3 * cores = 60 TGs, bounded by KV/32.
+        ({"heads": 16, "kv_heads": 2, "head_dim": 128, "q": 8}, 30),  # base 2 -> 30
+        ({"q": 16}, 15),  # base 4 -> 15 (60 TGs)
+        ({"heads": 24, "kv_heads": 8, "head_dim": 128, "q": 16}, 8),  # base 8 -> 8
+        ({"heads": 16, "kv_heads": 4, "head_dim": 512, "q": 64}, 2),  # base 32 -> 2
+        # Sliding window caps effective KV tiles (window=512 -> 16 tiles -> max 4).
+        ({"q": 16, "max_seq_len": 8208, "window": 512}, 4),
+        # Scales cleanly to 40-core M5 Max (target 120, capped at 32).
+        ({"q": 16, "cores": 40}, 30),
+        ({"heads": 16, "kv_heads": 2, "head_dim": 128, "q": 8, "cores": 40}, 32),
     ],
 )
-def test_nax_grouped_preserves_unsupported_and_split_full_saturated_fallbacks(
-    nax_config_runner, changes
-):
-    cfg, name = nax_config_runner(**changes)
-    assert cfg == (64, 1, 128)
-    assert re.search(r"_h\d+$", name) is None
-
-
-@pytest.mark.parametrize(
-    ("changes", "group"),
-    [
-        # Unsplit grouped stays eligible past the ordinary occupancy cutoff.
-        (
-            {
-                "heads": 32,
-                "kv_heads": 8,
-                "head_dim": 128,
-                "q": 128,
-                "cores": 10,
-            },
-            4,
-        ),
-        ({"heads": 16, "kv_heads": 4, "q": 192, "cores": 10}, 4),
-        # GQA=6 (24/4, D256, BS16): h2 below 2 full waves/core, h3 at/above.
-        ({"q": 16}, 2),
-        ({"q": 144}, 2),
-        ({"q": 256, "upstream_split": 1}, 2),
-        ({"q": 257, "upstream_split": 1}, 2),
-        ({"q": 784, "upstream_split": 1}, 3),
-        ({"q": 1328, "upstream_split": 1}, 3),
-        ({"q": 144, "cores": 10}, 3),
-        ({"q": 2048, "prefix": 0, "upstream_split": 1}, 3),
-        # GQA=8 (16/2, D256, BS32): h2 below 2 full waves/core, h4 at/above.
-        ({"heads": 16, "kv_heads": 2, "page": 32, "q": 16}, 2),
-        ({"heads": 16, "kv_heads": 2, "page": 32, "q": 128}, 2),
-        ({"heads": 16, "kv_heads": 2, "page": 32, "q": 160, "cores": 10}, 4),
-        (
-            {
-                "heads": 16,
-                "kv_heads": 2,
-                "page": 32,
-                "q": 2048,
-                "prefix": 0,
-                "upstream_split": 1,
-            },
-            4,
-        ),
-        # GQA=4 (32/8, D128, FP16, BS8) and odd GQA=3 (12/4).
-        (
-            {
-                "heads": 32,
-                "kv_heads": 8,
-                "head_dim": 128,
-                "page": 8,
-                "q": 144,
-                "metal_dtype": "half",
-            },
-            2,
-        ),
-        ({"heads": 12, "kv_heads": 4, "q": 16}, 3),
-    ],
-)
-def test_nax_grouped_selects_width_from_waves_and_head_ratio(
-    nax_config_runner, changes, group
-):
-    cfg, name = nax_config_runner(**changes)
+def test_nax_split_kv_policy(nax_split_runner, changes, expected_splits):
+    splits, blocks, slices, name, rname = nax_split_runner(**changes)
     dtype = changes.get("metal_dtype", "bfloat16_t")
     hs = changes.get("head_dim", 256)
     bs = changes.get("page", 16)
-    assert cfg == (16, group, 32 * group)
-    assert name == f"paged_attention_nax_{dtype}_hs{hs}_bs{bs}_h{group}"
-
-
-@pytest.mark.parametrize(
-    ("changes", "capacity", "expected"),
-    [
-        ({"q": 144}, 63, (64, 1, 128)),
-        ({"q": 144}, 64, (16, 2, 64)),
-        ({"q": 784, "upstream_split": 1}, 95, (64, 1, 128)),
-        ({"q": 784, "upstream_split": 1}, 96, (16, 3, 96)),
-        (
-            {"heads": 16, "kv_heads": 2, "page": 32, "q": 2048, "prefix": 0},
-            127,
-            (64, 1, 128),
-        ),
-        (
-            {"heads": 16, "kv_heads": 2, "page": 32, "q": 2048, "prefix": 0},
-            128,
-            (16, 4, 128),
-        ),
-    ],
-)
-def test_nax_grouped_capacity_falls_back_at_the_pipeline_limit(
-    nax_config_runner, changes, capacity, expected
-):
-    cfg, name = nax_config_runner(**changes, capacity=capacity)
-    assert cfg == expected
-    assert (re.search(r"_h\d+$", name) is not None) == (expected[1] > 1)
+    assert splits == expected_splits
+    assert slices == (2 if hs == 512 else 1)
+    assert name == f"paged_attention_nax_{dtype}_hs{hs}_bs{bs}"
+    assert rname == f"paged_attention_nax_split_reduce_{dtype}"
+    assert blocks >= 0
 
 
 class TestNaxKernelInstantiations:

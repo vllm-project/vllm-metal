@@ -305,9 +305,8 @@ def _assert_mixed_matches_standalone(inputs, lengths, family, partition, **routi
     rows = len(lengths)
     mixed = _mixed_call(inputs, **routing)
     assert _dispatch_family() == family
-    assert ops.last_nax_heads_per_threadgroup() == int(
-        family == "mixed_nax_prefill_decode"
-    )
+    mixed_splits = ops.last_nax_split_kv()
+    assert (mixed_splits >= 1) == (family == "mixed_nax_prefill_decode")
     assert ops.last_gqa_partition_size() == partition
     assert ops.last_gqa_num_requests() == (rows if partition else 0)
     assert (_fallback_reason() == "") == bool(partition)
@@ -331,11 +330,20 @@ def _assert_mixed_matches_standalone(inputs, lengths, family, partition, **routi
     whole = _mixed_call(
         inputs, num_decode_requests=0, num_decode_tokens=0, max_decode_context_len=0
     )
+    whole_splits = ops.last_nax_split_kv()
     assert _dispatch_family() == (
         "nax_prefill" if family == "mixed_nax_prefill_decode" else "tiled_prefill"
     )
     assert mx.array_equal(mixed[:rows], pure).item()
-    assert mx.array_equal(mixed[rows:], whole[rows:]).item()
+    if mixed_splits == whole_splits:
+        assert mx.array_equal(mixed[rows:], whole[rows:]).item()
+    else:
+        assert mx.allclose(
+            mixed[rows:].astype(mx.float32),
+            whole[rows:].astype(mx.float32),
+            rtol=1e-2,
+            atol=1e-2,
+        ).item()
 
 
 @pytest.mark.parametrize(

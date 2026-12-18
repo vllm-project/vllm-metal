@@ -392,9 +392,11 @@ def test_nax_mixed_batch_splits_decode_prefix(
         sinks=sinks,
         decode_lengths=decode_lengths,
     )
+    mixed_splits = nax_prefill.last_nax_split_kv()
     whole_nax, whole_family = _run_attention(
         d, sliding_window=sliding_window, sinks=sinks
     )
+    whole_splits = nax_prefill.last_nax_split_kv()
     decode = {
         **d,
         "query": d["query"][:decode_rows],
@@ -414,7 +416,12 @@ def test_nax_mixed_batch_splits_decode_prefix(
     assert whole_family == "nax_prefill"
     assert mixed_family == "mixed_nax_prefill_decode"
     np.testing.assert_array_equal(mixed[:decode_rows], expected_decode)
-    np.testing.assert_array_equal(mixed[decode_rows:], whole_nax[decode_rows:])
+    if mixed_splits == whole_splits:
+        np.testing.assert_array_equal(mixed[decode_rows:], whole_nax[decode_rows:])
+    else:
+        np.testing.assert_allclose(
+            mixed[decode_rows:], whole_nax[decode_rows:], rtol=1e-2, atol=1e-2
+        )
 
     if sinks is None:
         # Independent fp32 reference for every row of the mixed batch.
