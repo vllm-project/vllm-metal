@@ -1216,6 +1216,14 @@ class TestMetalPlatform:
                 self._dp_vllm_config(parallel={"data_parallel_hybrid_lb": True})
             )
 
+    def test_mixed_decode_pipeline_requires_single_process(self, monkeypatch) -> None:
+        monkeypatch.setenv("VLLM_METAL_DECODE_PIPELINE", "1")
+        monkeypatch.setenv("VLLM_METAL_MIXED_DECODE_PIPELINE", "1")
+        with pytest.raises(
+            NotImplementedError, match="mixed decode pipelining.*data parallelism"
+        ):
+            MetalPlatform.check_and_update_config(self._dp_vllm_config())
+
     def test_check_and_update_config_rejects_dp_lora(self) -> None:
         """DP with LoRA is unvalidated; reject at config time."""
         with pytest.raises(NotImplementedError, match="LoRA.*data parallelism"):

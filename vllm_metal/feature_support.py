@@ -16,6 +16,7 @@ from collections.abc import Collection
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from vllm_metal import envs
 from vllm_metal.config import moe_expert_cache_bytes
 
 if TYPE_CHECKING:
@@ -31,6 +32,7 @@ class Mode(Enum):
     MOE_OFFLOAD = "MoE expert offloading"
     TURBOQUANT = "TurboQuant"
     KV_OFFLOAD = "KV offloading"
+    MIXED_DECODE_PIPELINE = "mixed decode pipelining"
     # Both a feature of the generate runner and a path for the features above.
     PIPELINE_PARALLEL = "pipeline parallelism"
     DATA_PARALLEL = "data parallelism"
@@ -80,6 +82,8 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
     # cap the same disk root and evict the others' files. The connector takes
     # one full-attention KV group; diffusion models add a sliding-window one.
     Mode.KV_OFFLOAD: frozenset(),
+    # The one-step sample queue belongs to the single-process MLX runner.
+    Mode.MIXED_DECODE_PIPELINE: frozenset(),
     # Stages slice the generate runner's layers; no other runner has a split
     # path. Under data parallelism each replica would need its own ring
     # bootstrap and ports.
@@ -109,6 +113,9 @@ def active_modes(
         Mode.MOE_OFFLOAD: bool(moe_expert_cache_bytes(vllm_config.additional_config)),
         Mode.TURBOQUANT: turboquant,
         Mode.KV_OFFLOAD: kv_offloading_requested(vllm_config),
+        Mode.MIXED_DECODE_PIPELINE: (
+            envs.VLLM_METAL_DECODE_PIPELINE and envs.VLLM_METAL_MIXED_DECODE_PIPELINE
+        ),
         Mode.PIPELINE_PARALLEL: parallel_config.pipeline_parallel_size > 1,
         Mode.DATA_PARALLEL: parallel_config.data_parallel_size > 1,
         Mode.DIFFUSION: serves_diffusion,

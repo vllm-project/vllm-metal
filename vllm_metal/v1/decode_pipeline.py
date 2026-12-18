@@ -14,9 +14,10 @@ then resolves step ``k`` with a pure wait.
 
 Invariants the runner must keep (pinned by tests):
 
-- ``submit()`` happens only on gate-eligible steps: pure decode, batch-wide
-  native greedy or native random sampling (including seeded requests), no
-  spec/structured-output/pooling/PP/mm work in flight.
+- ``submit()`` defers single-token native greedy or random decode. Only
+  greedy decode can share a deferred step with cached text chunks. Finishing
+  prompts join the pending rows so they can decode on the next step.
+  No spec/structured-output/pooling/PP/mm work may be in flight.
 - All value-independent bookkeeping (placeholder append, ``generated_tokens``,
   seq-len advance) is done by the runner BEFORE ``submit()``; ``resolve()``
   only backfills token values through direct ``RequestState`` references and
@@ -99,12 +100,16 @@ class SchedulerStepShape:
     # against its pending rows (a cached request can re-enter after being
     # absent from the previous step and then has no pending row).
     decode_req_ids: tuple[str, ...]
+    mixed_prefill_eligible: bool = False
 
     def block_reason(self) -> str | None:
         """First step-shape fact that rules the pipeline out, or ``None``."""
         blockers = (
             (self.has_new_requests, "new requests scheduled"),
-            (self.has_prefill_phase_requests, "prefill-phase requests"),
+            (
+                self.has_prefill_phase_requests and not self.mixed_prefill_eligible,
+                "prefill-phase requests",
+            ),
             (self.has_preempted_requests, "preempted requests"),
             (self.has_encoder_inputs, "encoder inputs scheduled"),
             (self.has_spec_tokens, "speculative decode"),
@@ -297,7 +302,7 @@ class DecodePipeline:
         Returns ``None`` when there is no pending step or the current step is
         ineligible — the caller then assembles host token ids as before. On an
         eligible step with a pending predecessor, every decode segment must map
-        to a pending row (the gate guarantees membership can only shrink).
+        to a pending row, including any prompt that just finished.
         """
         pending = self._pending
         if pending is None or not self._step_eligible or not decode_segments:
