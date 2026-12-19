@@ -2205,15 +2205,9 @@ _TINY_QWEN3_5_TEXT_CONFIG = {
 }
 
 
-@pytest.mark.parametrize("wrap_text_submodel", [False, True])
-def test_hf_vlm_adapter_loads_on_text_backbone(
-    tmp_path: Path, wrap_text_submodel: bool
-) -> None:
-    """A standard HF Qwen3.5/Gemma 4 adapter names text modules
-    ``model.language_model.*``. On the mlx_lm text backbone there is no
-    multimodal adapter to supply a mapper, so the manager must land those
-    names on the wrapper (``language_model.model.*``) or on the text sub-model
-    (``model.*``) by itself."""
+@pytest.mark.parametrize("layout", ["wrapper", "text", "checkpoint"])
+def test_hf_vlm_adapter_loads_on_text_backbone(tmp_path: Path, layout: str) -> None:
+    """An HF adapter loads on a wrapper, a text sub-model, or its checkpoint layout."""
     from mlx_lm.models import qwen3_5
     from safetensors.torch import save_file
 
@@ -2235,8 +2229,15 @@ def test_hf_vlm_adapter_loads_on_text_backbone(
     model = qwen3_5.Model(
         qwen3_5.ModelArgs(model_type="qwen3_5", text_config=_TINY_QWEN3_5_TEXT_CONFIG)
     )
+    if layout == "text":
+        model = model.language_model
+    elif layout == "checkpoint":
+        backbone = model.language_model.model
+        model = nn.Module()
+        model.model = nn.Module()
+        model.model.language_model = backbone
     manager = worker_manager_mod.MetalWorkerLoRAManager(
-        model=model.language_model if wrap_text_submodel else model,
+        model=model,
         lora_config=_lora_config_stub(
             max_loras=1, max_lora_rank=2, target_modules=["q_proj"]
         ),
