@@ -23,6 +23,7 @@ from vllm_metal.v1.logits_processors import (
     LogitsProcessor,
     LogitsProcessors,
 )
+from vllm_metal.v1.native_logprobs import gather_native_logprobs
 from vllm_metal.v1.sampling import Sampler, SamplingMetadata
 from vllm_metal.v1.sampling.builtin_logits_processors import (
     LogitBiasLogitsProcessor,
@@ -186,6 +187,8 @@ class SamplingBatch:
     def params_allow_native_greedy(
         sampling_params_list: Sequence[SamplingParams],
         output_lengths: Sequence[int] | None = None,
+        *,
+        allow_logprobs: bool = False,
     ) -> bool:
         """Whether MLX argmax matches *sampling_params_list* exactly.
 
@@ -193,7 +196,8 @@ class SamplingBatch:
         gate before constructing a :class:`SamplingBatch` (e.g. the decode
         pipeline) cannot drift from the sampling-time check.
         ``output_lengths`` is each row's generated-token count; see
-        :meth:`_min_tokens_pending`.
+        :meth:`_min_tokens_pending`. ``allow_logprobs`` enables synchronous
+        MLX score gathering, not the deferred token-only decode path.
         """
         return not SamplingBatch._min_tokens_pending(
             sampling_params_list, output_lengths
@@ -204,7 +208,10 @@ class SamplingBatch:
             and sampling_params.frequency_penalty == 0.0
             and sampling_params.presence_penalty == 0.0
             and sampling_params.repetition_penalty == 1.0
-            and sampling_params.num_logprobs is None
+            and (
+                sampling_params.num_logprobs is None
+                or (allow_logprobs and sampling_params.logprobs != -1)
+            )
             and not sampling_params.allowed_token_ids
             and not sampling_params.bad_words_token_ids
             and not sampling_params.logit_bias
@@ -774,13 +781,56 @@ def sample_from_logits(
     Single entry point for all sampling paths. Chooses native MLX greedy
     when possible, or eligible native random sampling with a live ``next_native_rng_key``.
     Otherwise bridges to the vLLM torch sampler on
-    ``SamplingBatch.SAMPLER_DEVICE``. Requests that need sample logprobs must
-    use the vLLM sampler so ``ModelRunnerOutput`` can satisfy the OpenAI
-    serving contract.
+    ``SamplingBatch.SAMPLER_DEVICE``. Native greedy scoring covers sample
+    logprobs without changing the deferred decode eligibility gate.
 
     The bridged tensor aliases ``logits_2d``, so a penalized call rewrites the
     caller's array; callers pass logits they do not read again.
     """
+    use_native_logprobs = (
+        batch.needs_logprobs
+        and SamplingBatch.params_allow_native_greedy(
+            batch.sampling_params_list,
+            batch.output_lengths,
+            allow_logprobs=True,
+        )
+    )
+    specific_ids: dict[int, list[int]] = {}
+    topk_requests: list[tuple[int, int]] = []
+    if use_native_logprobs:
+        specific_ids, topk_requests = batch._split_logprob_requests()
+        # Preserve the Torch path's bounds error for invalid caller-supplied IDs.
+        use_native_logprobs = all(
+            0 <= token_id < batch.vocab_size
+            for token_ids in specific_ids.values()
+            for token_id in token_ids
+        ) and all(k <= batch.vocab_size for _, k in topk_requests)
+    if use_native_logprobs:
+        active_logits = logits_2d[..., : batch.vocab_size]
+        tokens = mlx_greedy_tokens(active_logits)
+        if batch.mixes_topk_and_specific_logprobs:
+            # The Torch path scores the full vocabulary and then gathers each
+            # top-k row's own k alongside the specific-ID rows.
+            counts = [params.logprobs or 0 for params in batch.sampling_params_list]
+        elif specific_ids:
+            # A request-ID mapping replaces max_num_logprobs for the whole
+            # batch, so top-k-only rows contain only their sampled token.
+            counts = [0] * len(batch.sampling_params_list)
+        else:
+            # Without specific IDs, max_num_logprobs applies to every row;
+            # output processing later trims rows that asked for fewer.
+            max_k = max((k for _, k in topk_requests), default=0)
+            counts = [max_k] * len(batch.sampling_params_list)
+        gathered = gather_native_logprobs(
+            active_logits,
+            tokens,
+            counts,
+            logits_mode=sampler.logprobs_mode in ("raw_logits", "processed_logits"),
+            requested_token_ids=specific_ids,
+        )
+        mx.eval(tokens, gathered.token_ids, gathered.scores, gathered.ranks)
+        return _SamplingResult(tokens.reshape(-1).tolist(), gathered.tolists())
+
     if batch.can_use_native_greedy() and not batch.needs_logprobs:
         tokens = mlx_greedy_tokens(logits_2d)
         mx.eval(tokens)
