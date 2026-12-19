@@ -2487,33 +2487,15 @@ class MetalModelRunner:
         caller-supplied positions on mm segments and falls back to the
         int-offset arange path on text segments.
 
-        Any speculative-decode segment in the batch is rejected up
-        front: ``prepare_grouped`` may keep a ``num_query_tokens > 1``
-        verification window as one ``cu_seqlens`` segment, but this
-        method's M-RoPE position handling has only been exercised with
-        single-token decode segments. Supplying and validating per-row
-        positions for a multi-token verification window is untracked
-        territory, including text-only spec decode that shares the batch
-        with an mm prefill, since the whole batch routes through this
-        method. Lifting the restriction is tracked as a follow-up to RFC
-        #319.
+        A speculative verify window (``num_query_tokens > 1``) is one
+        decode segment whose rows take consecutive positions, ``delta``
+        included for an mm request: the same positions the window's tokens
+        would get decoded one at a time.
         """
         adapter = self._multimodal_adapter
         assert adapter is not None and adapter.forward_ready
         encoder_cache = self.encoder_cache
         assert encoder_cache is not None
-
-        for segment in decode_segments:
-            if segment.num_query_tokens > 1:
-                raise NotImplementedError(
-                    "Speculative decode is not supported on the multimodal "
-                    "paged path yet: M-RoPE positions for a multi-token "
-                    "verification window have never been supplied or "
-                    "validated on this path, and every segment in the batch "
-                    "routes through it, including text-only spec decode "
-                    "sharing the batch with an mm prefill. Tracked as a "
-                    "follow-up to RFC #319."
-                )
 
         # Full-prompt M-RoPE positions per mm prefill request.
         mm_request_meta: dict[
