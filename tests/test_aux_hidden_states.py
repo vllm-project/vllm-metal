@@ -426,3 +426,42 @@ def test_native_backbone_capture_supports_loop_visits_and_selective_logits():
     ):
         np.testing.assert_array_equal(np.array(got), np.array(exp[0]))
         np.testing.assert_array_equal(np.array(sel), np.array(exp[0]))
+
+
+def test_native_backbone_capture_reads_mlx_vlm_hidden_sinks():
+    """mlx-vlm text models append decoder outputs to a ``hidden_sink``; tap i
+    must still be decoder i-1's output, for full and selective forwards. A sink
+    has no normed final output, so the last tap is refused like tap 0."""
+    from mlx_vlm.models.muse_glimmer import language
+
+    model = language.LanguageModel(
+        language.TextConfig(
+            hidden_size=32,
+            num_hidden_layers=4,
+            intermediate_size=64,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            vocab_size=64,
+        )
+    )
+    mx.eval(model.parameters())
+    capture = NativeBackboneCapture(model, (1, 3))
+    adapter = DefaultModelAdapter()
+    tokens = mx.array([[2, 5, 7, 9]])
+
+    full = adapter.target_forward(model, tokens, aux_capture=capture)
+    selected = adapter.target_forward(
+        model, tokens, logits_indices=mx.array([0, 3]), aux_capture=capture
+    )
+    sink: list[mx.array] = []
+    model.model(tokens, capture_layer_ids=[0, 2], hidden_sink=sink)
+    mx.eval(full.aux_hidden_states, selected.aux_hidden_states, sink)
+    for got, sel, exp in zip(
+        full.aux_hidden_states, selected.aux_hidden_states, sink, strict=True
+    ):
+        np.testing.assert_array_equal(np.array(got), np.array(exp[0]))
+        np.testing.assert_array_equal(np.array(sel), np.array(exp[0]))
+    for layer_ids in ((0, 2), (2, 4)):
+        with pytest.raises(ValueError, match="Invalid auxiliary layer IDs"):
+            NativeBackboneCapture(model, layer_ids)

@@ -169,12 +169,15 @@ class _CaptureBackbone(nn.Module):
         inner: nn.Module,
         layer_ids: tuple[int, ...],
         record: Callable[[tuple[mx.array, ...]], None],
+        *,
+        hidden_sink: bool,
     ) -> None:
         super().__init__()
         dict.update(self, inner)
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_layer_ids", layer_ids)
         object.__setattr__(self, "_record", record)
+        object.__setattr__(self, "_hidden_sink", hidden_sink)
         self._no_grad = inner._no_grad
         self._training = inner.training
 
@@ -182,9 +185,20 @@ class _CaptureBackbone(nn.Module):
         return getattr(self._inner, name)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        kwargs["capture_layer_ids"] = self._layer_ids
-        result, captured = self._inner(*args, **kwargs)
-        self._record(tuple(captured))
+        if not self._hidden_sink:
+            kwargs["capture_layer_ids"] = self._layer_ids
+            result, captured = self._inner(*args, **kwargs)
+            self._record(tuple(captured))
+            return result
+        # Tap i is decoder i-1's output, which the backbone appends to the sink
+        # in layer order.
+        layers = sorted(i - 1 for i in self._layer_ids)
+        sink: list[mx.array] = []
+        kwargs["capture_layer_ids"] = layers
+        kwargs["hidden_sink"] = sink
+        result = self._inner(*args, **kwargs)
+        by_layer = dict(zip(layers, sink, strict=True))
+        self._record(tuple(by_layer[i - 1] for i in self._layer_ids))
         return result
 
 
@@ -209,9 +223,12 @@ class NativeBackboneCapture:
     """Capture tap outputs through a backbone's native ``capture_layer_ids`` arg.
 
     Looped models such as Inkling 2 tap execution visits rather than physical
-    layer modules, and their ``TextModel.__call__`` exposes ``capture_layer_ids``
-    natively. Intercepting at ``owner.model`` covers both full-model forwards and
-    selective-logits backbone forwards without duplicating final norms.
+    layer modules, and their ``TextModel.__call__`` returns the captures. The
+    other mlx-vlm text models append decoder outputs to a caller's
+    ``hidden_sink`` instead, so they cannot tap the embeddings (ID 0) or the
+    normed final output (ID = layer count). Intercepting at ``owner.model``
+    covers both full-model forwards and selective-logits backbone forwards
+    without duplicating final norms.
     """
 
     def __init__(self, model: nn.Module, layer_ids: tuple[int, ...]) -> None:
@@ -227,15 +244,18 @@ class NativeBackboneCapture:
             if visit_indices is not None
             else len(getattr(backbone, "layers", ()))
         )
+        hidden_sink = "hidden_sink" in inspect.signature(backbone.__call__).parameters
+        min_tap, top_tap = (1, max_tap - 1) if hidden_sink else (0, max_tap)
         if (
             not layer_ids
             or max_tap <= 0
             or len(set(layer_ids)) != len(layer_ids)
-            or any(type(i) is not int or i < 0 or i > max_tap for i in layer_ids)
+            or any(type(i) is not int or i < min_tap or i > top_tap for i in layer_ids)
         ):
             raise ValueError(f"Invalid auxiliary layer IDs: {layer_ids}")
         self.layer_ids = layer_ids
         self._owner = owner
+        self._hidden_sink = hidden_sink
 
     def run(
         self, forward: Callable[..., _Output], *args: Any, **kwargs: Any
@@ -248,7 +268,9 @@ class NativeBackboneCapture:
             captured = values
 
         try:
-            self._owner.model = _CaptureBackbone(original, self.layer_ids, record)
+            self._owner.model = _CaptureBackbone(
+                original, self.layer_ids, record, hidden_sink=self._hidden_sink
+            )
             output = forward(*args, **kwargs)
         finally:
             self._owner.model = original

@@ -49,7 +49,18 @@ missing, ambiguous, or shard-only matches also fail before model load.
 
 - Supported model families: Qwen2, Qwen3, Qwen3 MoE (`qwen3moe`), Llama,
   Mistral, Qwen3.5 (`qwen35`), Qwen3.5 MoE (`qwen35moe`), Gemma 3 (`gemma3`),
-  dense Gemma 4 (`gemma4`), and Inkling 2 Mini (`inkling2_loop`).
+  dense Gemma 4 (`gemma4`), Muse Glimmer (`muse_glimmer`), and Inkling 2 Mini
+  (`inkling2_loop`).
+- Muse Glimmer serves text only. Point `--tokenizer` at
+  `meta-models/Muse-Glimmer-1.5-30B` (or a local copy of its config and
+  tokenizer). The official `Muse-Glimmer-1.5-30B-GGUF` Q4_K file
+  (`meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K`) loads; the `mmproj` projector
+  and bundled DFlash drafter are not loaded, so image/video input is
+  unavailable. For DFlash-2, pass the safetensors assistant
+  `meta-models/Muse-Glimmer-1.5-30B-assistant` (see
+  [Supported Models](supported_models.md)). Use `--reasoning-parser muse_glimmer`
+  and `--enable-auto-tool-choice --tool-call-parser muse_glimmer` for the
+  checkpoint's reasoning and ATEM tool-call format.
 - Gemma 3 serves text only. Point `--tokenizer` at the 1B text config or a 4B+
   `Gemma3ForConditionalGeneration` repository, such as `google/gemma-3-4b-it`.
 - Gemma 4 serves text only, for the dense E2B, E4B, 12B and 31B checkpoints.
@@ -71,8 +82,9 @@ missing, ambiguous, or shard-only matches also fail before model load.
   Q5_K_M, IQ3_M, IQ3_XS, IQ3_XXS, IQ2_M, IQ2_S, IQ2_XS and IQ2_XXS exports,
   bartowski's Q4_K_L, and unsloth's UD-Q4_K_XL load. Remote reference tags
   accept Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K and Q2_K_S/M/L, Q3_K and
-  Q3_K_S/M/L, Q4_K_S/M/L, Q5_K_S/M/L, Q6_K, Q6_K_L, IQ4_NL, IQ4_XS, IQ3_S,
-  IQ3_M, IQ3_XS, IQ3_XXS, IQ2_M, IQ2_S, IQ2_XS, IQ2_XXS, and the plain types.
+  Q3_K_S/M/L, Q4_K and Q4_K_S/M/L, Q5_K_S/M/L, Q6_K, Q6_K_L, IQ4_NL, IQ4_XS,
+  IQ3_S, IQ3_M, IQ3_XS, IQ3_XXS, IQ2_M, IQ2_S, IQ2_XS, IQ2_XXS, and the plain
+  types.
 - IQ4_NL and IQ4_XS weights need about twice their file size in memory, so
   a mostly-IQ4 file uses more than the same model's Q4_K_M. IQ3_S weights
   also need more memory than their file size, so an IQ3_M file uses about as

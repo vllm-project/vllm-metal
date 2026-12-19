@@ -40,7 +40,7 @@ from vllm_metal.v1.mlx_lm_paths import (
     mlx_lm_compatible_model_path as _mlx_lm_compatible_model_path,
 )
 from vllm_metal.v1.mm import EncoderCache
-from vllm_metal.v1.model_adapter import ModelAdapter
+from vllm_metal.v1.model_adapter import MLX_VLM_TEXT_ONLY_MODEL_TYPES, ModelAdapter
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
 )
@@ -409,9 +409,12 @@ class ModelLifecycle:
                 "files only, not AWQ models or models that load through MLX-VLM."
             )
 
-        inkling_text = (
+        # Load lazily and keep the language model, so the encoders' weights are
+        # never read.
+        vlm_text_only = (
             not is_vlm
-            and getattr(model_config.hf_config, "model_type", None) == "inkling2_loop"
+            and getattr(model_config.hf_config, "model_type", None)
+            in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
         if is_gguf:
             load_label = "GGUF model"
@@ -421,7 +424,7 @@ class ModelLifecycle:
                 expert_cache_bytes,
                 use_mlx_vlm=use_mlx_vlm,
             )
-            if inkling_text:
+            if vlm_text_only:
                 model = model.language_model
 
         elif use_mlx_vlm:
@@ -441,8 +444,8 @@ class ModelLifecycle:
                     "*.jinja",
                 ],
             )
-            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or inkling_text)
-            if inkling_text:
+            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or vlm_text_only)
+            if vlm_text_only:
                 model = model.language_model
                 if not lazy_weights:
                     # Bound checkpoint conversion work per Metal command buffer.
