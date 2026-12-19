@@ -50,6 +50,8 @@ def register_model_compat() -> None:
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import (
+        MODELS_CONFIG_MAP,
+        Qwen3_5ForConditionalGenerationConfig,
         Qwen4ExpForConditionalGenerationConfig,
         register_model_config,
     )
@@ -87,6 +89,17 @@ def register_model_compat() -> None:
         register_model_config(
             "Qwen4MoeForConditionalGeneration", Qwen4ExpForConditionalGenerationConfig
         )
+
+    # SCAFFOLDING: remove when vLLM gives these architectures the Qwen3.5 config
+    # hook. Their Qwen3.5 text configs ask for a float32 recurrent state
+    # (mamba_ssm_dtype); without the hook it stays at the model dtype.
+    for architecture in (
+        "MiniCPMV4_6ForConditionalGeneration",
+        "MiniCPMV4_7ForConditionalGeneration",
+        "MiniCPMOcrForConditionalGeneration",
+    ):
+        if architecture not in MODELS_CONFIG_MAP:
+            register_model_config(architecture, Qwen3_5ForConditionalGenerationConfig)
 
     # SCAFFOLDING: remove once Transformers registers prism_hadamard_qwen35 and
     # the packs declare architectures.
@@ -961,6 +974,40 @@ def ensure_lfm2_vl_torch_outputs(model_type: str | None) -> None:
     call._metal_torch_outputs = True
     Lfm2VlProcessor.__call__ = call
     logger.debug("LFM2-VL processor output will be converted to torch tensors")
+
+
+def ensure_minicpmv_transformers_processor(model_type: str | None) -> None:
+    """Make vLLM's MiniCPM-V processing load transformers' processor by class.
+
+    Importing mlx-vlm's MiniCPM-V packages wraps ``AutoProcessor.from_pretrained``
+    to return mlx-vlm's processor, which lacks ``find_best_resize``, so the
+    engine dies while the scheduler sizes the encoder budget. Naming the class
+    skips ``AutoProcessor``.
+
+    TODO: remove when mlx-vlm stops patching ``AutoProcessor`` on import.
+    """
+    if model_type not in ("minicpmv4_6", "minicpmv4_7", "minicpm_ocr"):
+        return
+
+    import numpy as np
+    import transformers
+    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
+    from vllm.model_executor.models.minicpmv4_6 import MiniCPMV4_6ProcessingInfo
+
+    def get_hf_processor(self: Any, **kwargs: object) -> Any:
+        hf_model_type = self.get_hf_config().model_type
+        processor_cls = getattr(transformers, PROCESSOR_MAPPING_NAMES[hf_model_type])
+        hf_processor = self.ctx.get_hf_processor(processor_cls, **kwargs)
+        # As upstream does: transformers' image transforms reject NumPy mean/std.
+        image_processor = hf_processor.image_processor
+        for attr in ("mean", "std", "image_mean", "image_std"):
+            value = getattr(image_processor, attr, None)
+            if isinstance(value, np.ndarray):
+                setattr(image_processor, attr, value.tolist())
+        return hf_processor
+
+    # MiniCPM-V 4.7 and MiniCPM-OCR processing info inherit this method.
+    MiniCPMV4_6ProcessingInfo.get_hf_processor = get_hf_processor
 
 
 def ensure_mlx_lm_gemma3_config_only_sanitize() -> None:

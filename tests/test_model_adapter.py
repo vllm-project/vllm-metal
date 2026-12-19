@@ -23,6 +23,7 @@ from vllm_metal.hub import HubCache
 from vllm_metal.multimodal.lfm2_vl import Lfm2VlMultimodalAdapter
 from vllm_metal.multimodal.lfm3_audio import Lfm3AudioMultimodalAdapter
 from vllm_metal.multimodal.lfm3_vl import Lfm3VlMultimodalAdapter
+from vllm_metal.multimodal.minicpmv import MiniCPMVMultimodalAdapter
 from vllm_metal.multimodal.paddleocr_vl import PaddleOCRVLMultimodalAdapter
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 from vllm_metal.v1.model_adapter import (
@@ -944,6 +945,24 @@ class TestNormalizeModelConfig:
             "image": ImageDummyOptions(count=4)
         }
 
+    def test_minicpmv_keeps_images_and_refuses_video(self) -> None:
+        multimodal_config = MultiModalConfig(limit_per_prompt={"image": 4, "video": 1})
+        model_config = SimpleNamespace(
+            quantization=None,
+            multimodal_config=multimodal_config,
+            hf_config=SimpleNamespace(
+                model_type="minicpmv4_7",
+                architectures=["MiniCPMV4_7ForConditionalGeneration"],
+            ),
+        )
+
+        DefaultModelAdapter().normalize_model_config(model_config)
+
+        assert [
+            multimodal_config.get_limit_per_prompt(modality)
+            for modality in ("image", "video")
+        ] == [4, 0]
+
 
 class TestTextModel:
     def test_returns_language_model_when_present(self) -> None:
@@ -1186,6 +1205,19 @@ class TestBuildMultimodalAdapter:
         adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
 
         assert isinstance(adapter, Lfm2VlMultimodalAdapter)
+
+    def test_builds_minicpmv_adapter(self) -> None:
+        language_model = _PaddleOCRLanguageModelStub()
+        model = SimpleNamespace(
+            language_model=language_model,
+            config=SimpleNamespace(vision_config=SimpleNamespace(patch_size=14)),
+        )
+        hf_config = SimpleNamespace(model_type="minicpm_ocr", architectures=[])
+
+        adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
+
+        assert isinstance(adapter, MiniCPMVMultimodalAdapter)
+        assert adapter.text_model() is language_model
 
     def test_builds_lfm3_audio_adapter_from_architecture(self) -> None:
         language_model = _Lfm2VlLanguageModelStub()

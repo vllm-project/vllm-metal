@@ -445,9 +445,14 @@ _LFM2_VL_ARCHITECTURES: frozenset[str] = frozenset({"Lfm2VlForConditionalGenerat
 # d1 checkpoints also declare ``lfm3_vl`` but add decision heads, so match the
 # generative architecture only.
 _LFM3_VL_ARCHITECTURES: frozenset[str] = frozenset({"Lfm3VlForConditionalGeneration"})
+# MiniCPM-V 4.6 / 4.7 and MiniCPM-OCR 1.0. Earlier releases declare
+# ``minicpmv``, which mlx-vlm does not load.
+_MINICPMV_MODEL_TYPES: frozenset[str] = frozenset(
+    {"minicpmv4_6", "minicpmv4_7", "minicpm_ocr"}
+)
 # Families ``build_multimodal_adapter`` has a native adapter for.
 _NativeMultimodalFamily = Literal[
-    "qwen3_vl", "paddleocr_vl", "lfm3_audio", "lfm3_vl", "lfm2_vl"
+    "qwen3_vl", "paddleocr_vl", "lfm3_audio", "lfm3_vl", "lfm2_vl", "minicpmv"
 ]
 _NATIVE_MM_RULES: dict[
     _NativeMultimodalFamily,
@@ -461,6 +466,7 @@ _NATIVE_MM_RULES: dict[
     ),
     "lfm3_vl": (frozenset(), _LFM3_VL_ARCHITECTURES),
     "lfm2_vl": (_LFM2_VL_MODEL_TYPES, _LFM2_VL_ARCHITECTURES),
+    "minicpmv": (_MINICPMV_MODEL_TYPES, frozenset()),
 }
 
 
@@ -699,7 +705,17 @@ class DefaultModelAdapter(ModelAdapter):
                     "multimodal embeddings."
                 )
             return
-        if self._native_multimodal_family(hf_config) is None:
+        family = self._native_multimodal_family(hf_config)
+        if family == "minicpmv":
+            # vLLM's MiniCPM-V processing also takes video, which the adapter
+            # does not encode; refuse it at the frontend.
+            self._restrict_modalities(
+                model_config.multimodal_config,
+                keep_image=True,
+                keep_audio=False,
+                keep_video=False,
+            )
+        if family is None:
             self._restrict_modalities(
                 model_config.multimodal_config,
                 keep_image=False,
@@ -1152,6 +1168,13 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             return cast(
                 MultimodalRuntimeAdapter,
                 Lfm2VlMultimodalAdapter.from_loaded_model(model),
+            )
+
+        if family == "minicpmv":
+            from vllm_metal.multimodal.minicpmv import MiniCPMVMultimodalAdapter
+
+            return cast(
+                MultimodalRuntimeAdapter, MiniCPMVMultimodalAdapter(model, hf_config)
             )
 
         return None
