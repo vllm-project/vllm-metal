@@ -35,6 +35,37 @@ curl http://127.0.0.1:8091/v1/audio/speech \
 The default profile uses greedy decoding. For streaming and sampling options,
 see the [Omni Speech API](https://docs.vllm.ai/projects/vllm-omni/en/latest/serving/speech_api/).
 
+## Chatterbox Turbo
+
+English speech in the checkpoint's built-in voice. The profile admits eight
+requests at once and keeps the S3Gen vocoder in FP32.
+
+```bash
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
+  ResembleAI/chatterbox-turbo --omni \
+  --deploy-config vllm_metal/pytorch_backend/deploy/chatterbox_turbo_mps.yaml \
+  --host 127.0.0.1 --port 8093
+```
+
+```bash
+curl http://127.0.0.1:8093/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"Hello, have a wonderful day.","voice":"default","response_format":"wav"}' \
+  --output speech.wav
+```
+
+## Phonon
+
+English speech in Phonon 31M's default voice, one request at a time; vLLM-Omni's
+own deploy profile applies, so no `--deploy-config` is needed.
+
+```bash
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
+  gradium/phonon-31m-en --omni --host 127.0.0.1 --port 8094
+```
+
+Send the request above to port 8094 with `"voice":"default"`.
+
 ## Text-to-image
 
 Generate images with SDXL:
