@@ -218,6 +218,11 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 # still find Bailing's KDA, which sits under ``attention``.
                 attr_names=(kind.spec.layer_name, *DEFAULT_ATTN_ATTR_NAMES),
             )
+        # mlx-vlm's batch-invariant decode (Qwen4) reads the layer weights
+        # directly, so single-token steps would bypass these wrappers.
+        text_model: Any = getattr(model, "language_model", model)
+        if callable(getattr(text_model, "_batch_invariant_decode", None)):
+            text_model._batch_invariant_decode = None
         return patched
 
     def _wrap_qsa_attention(
