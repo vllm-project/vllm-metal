@@ -241,11 +241,14 @@ class TestModelLifecycle:
 
     @pytest.mark.parametrize("revision", [None, "release-tag", "a" * 40])
     @pytest.mark.parametrize(
-        "backend", ["text", "vlm", "lfm3", "awq", "pooling", "offload"]
+        "backend",
+        ["text", "vlm", "lfm3", "minicpm5_moe", "awq", "pooling", "offload"],
     )
     def test_generation_loads_only_weights_at_requested_revision(
         self, monkeypatch: pytest.MonkeyPatch, revision: str | None, backend: str
     ) -> None:
+        mlx_vlm_text = backend in {"lfm3", "minicpm5_moe"}
+        uses_mlx_vlm = backend == "vlm" or mlx_vlm_text
         model = SimpleNamespace(parameters=Mock(return_value={}))
         loader = Mock(return_value=model)
         weights_loader = Mock(return_value=(model, {}))
@@ -264,9 +267,7 @@ class TestModelLifecycle:
                 hf_token="test-token",
                 revision=revision,
                 is_multimodal_model=backend == "vlm",
-                hf_config=SimpleNamespace(model_type="lfm3")
-                if backend == "lfm3"
-                else None,
+                hf_config=SimpleNamespace(model_type=backend) if mlx_vlm_text else None,
             )
         )
         runner.vllm_config.load_config.download_dir = "/model-cache"
@@ -300,7 +301,7 @@ class TestModelLifecycle:
         if backend == "awq":
             loader.assert_called_once_with("resolved/model", revision=revision, **hub)
         else:
-            if backend in {"vlm", "lfm3"}:
+            if uses_mlx_vlm:
                 download.assert_called_once()
                 options = download.call_args.kwargs
                 assert options["repo_id"] == "resolved/model"
@@ -312,7 +313,7 @@ class TestModelLifecycle:
                 download.assert_called_once_with(
                     "resolved/model", revision=revision, **hub
                 )
-            selected_loader = loader if backend in {"vlm", "lfm3"} else weights_loader
+            selected_loader = loader if uses_mlx_vlm else weights_loader
             selected_loader.assert_called_once_with(
                 Path("cached-model"), lazy=backend == "offload"
             )
@@ -323,7 +324,7 @@ class TestModelLifecycle:
             )
             assert runner._expert_store is install_experts.return_value
             evaluate.assert_called_once_with(model.parameters.return_value)
-        if backend not in {"vlm", "lfm3"}:
+        if not uses_mlx_vlm:
             detect_awq.assert_called_once_with(
                 "resolved/model", revision=revision, **hub
             )
