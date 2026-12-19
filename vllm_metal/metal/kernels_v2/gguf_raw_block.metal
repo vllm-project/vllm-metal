@@ -4,9 +4,19 @@
 constexpr uint QTYPE_Q2_K = 10u;
 constexpr uint QTYPE_Q3_K = 11u;
 constexpr uint QTYPE_Q6_K = 14u;
+constexpr uint QTYPE_IQ3_XXS = 18u;
+constexpr uint QTYPE_IQ3_S = 21u;
+constexpr uint QTYPE_IQ2_S = 22u;
+constexpr bool IS_IQ =
+    QTYPE == QTYPE_IQ3_XXS || QTYPE == QTYPE_IQ3_S || QTYPE == QTYPE_IQ2_S;
 constexpr uint BLOCK_BYTES =
-    (QTYPE == QTYPE_Q2_K) ? 84u : ((QTYPE == QTYPE_Q3_K) ? 110u : 210u);
-static_assert(QTYPE == QTYPE_Q2_K || QTYPE == QTYPE_Q3_K || QTYPE == QTYPE_Q6_K,
+    (QTYPE == QTYPE_Q2_K) ? 84u
+    : (QTYPE == QTYPE_Q3_K) ? 110u
+    : (QTYPE == QTYPE_Q6_K) ? 210u
+    : (QTYPE == QTYPE_IQ3_XXS) ? 98u
+    : (QTYPE == QTYPE_IQ3_S) ? 110u
+    : 82u;
+static_assert(QTYPE == QTYPE_Q2_K || QTYPE == QTYPE_Q3_K || QTYPE == QTYPE_Q6_K || IS_IQ,
               "Unsupported GGUF raw-block QTYPE");
 static_assert(alignof(packed_ushort4) == 2,
               "packed_ushort4 must be 2-byte aligned for 110B/210B superblocks");
@@ -74,6 +84,63 @@ auto unpack_q6k = [&](device const uint8_t* b, uint lane,
     q1 = as_type<char4>(u1) - char4(32);
 };
 
+
+// IQ blocks (82/98/110 bytes) are 2-byte aligned. Lane l decodes elements
+// 8l..8l+7 of its superblock into eight signed grid magnitudes w and one
+// scale s, so the element value is s * w[i]. Tables come from the kernel
+// header (raw_block._FAST_IQ_HEADER), built from gguf-py like the oracle's.
+auto unpack_iq = [&](device const uint8_t* b, uint lane,
+                     thread float* w, thread float& s) {
+    float d = float(*(device const half*)b);
+    if constexpr (QTYPE == QTYPE_IQ2_S) {
+        uint sc = (b[74u + (lane >> 2)] >> (4u * ((lane >> 1) & 1u))) & 0x0Fu;
+        s = d * (0.5f + float(sc)) * 0.25f;
+        uint idx = uint(b[2u + lane])
+            | (((uint(b[66u + (lane >> 2)]) >> (2u * (lane & 3u))) & 3u) << 8);
+        uint lo = kIq2sGrid[idx * 2u];
+        uint hi = kIq2sGrid[idx * 2u + 1u];
+        uint sg = b[34u + lane];
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            float m0 = float((lo >> (8u * i)) & 0xFFu);
+            float m1 = float((hi >> (8u * i)) & 0xFFu);
+            w[i] = ((sg >> i) & 1u) ? -m0 : m0;
+            w[4 + i] = ((sg >> (4u + i)) & 1u) ? -m1 : m1;
+        }
+    } else if constexpr (QTYPE == QTYPE_IQ3_XXS) {
+        device const uint8_t* a = b + 66u + 4u * (lane >> 2);
+        uint aux = uint(a[0]) | (uint(a[1]) << 8) | (uint(a[2]) << 16)
+            | (uint(a[3]) << 24);
+        s = d * (0.5f + float(aux >> 28)) * 0.5f;
+        uint sg = kIqSigns[(aux >> (7u * (lane & 3u))) & 0x7Fu];
+        uint q0 = uint(b[2u + 2u * lane]) * 4u;
+        uint q1 = uint(b[3u + 2u * lane]) * 4u;
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            float m0 = float(kIq3xxsGrid[q0 + i]);
+            float m1 = float(kIq3xxsGrid[q1 + i]);
+            w[i] = ((sg >> i) & 1u) ? -m0 : m0;
+            w[4 + i] = ((sg >> (4u + i)) & 1u) ? -m1 : m1;
+        }
+    } else {
+        uint g = lane >> 2;
+        uint l = lane & 3u;
+        uint sc = (b[106u + (g >> 1)] >> (4u * (g & 1u))) & 0x0Fu;
+        s = d * (1.0f + 2.0f * float(sc));
+        uint qh = b[66u + g];
+        uint i0 = uint(b[2u + 8u * g + 2u * l]) | (((qh >> (2u * l)) & 1u) << 8);
+        uint i1 = uint(b[3u + 8u * g + 2u * l]) | (((qh >> (2u * l + 1u)) & 1u) << 8);
+        uint sg = b[74u + 4u * g + l];
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            float m0 = float(kIq3sGrid[i0 * 4u + i]);
+            float m1 = float(kIq3sGrid[i1 * 4u + i]);
+            w[i] = ((sg >> i) & 1u) ? -m0 : m0;
+            w[4 + i] = ((sg >> (4u + i)) & 1u) ? -m1 : m1;
+        }
+    }
+};
+
 #if GGUF_KERNEL_MODE == 0
     uint tid = thread_position_in_grid.x;
     uint blocks_per_row = uint(blocks_shape[1]) / BLOCK_BYTES;
@@ -85,7 +152,15 @@ auto unpack_q6k = [&](device const uint8_t* b, uint lane,
     device const uint8_t* b = blocks + (size_t)block * BLOCK_BYTES;
     device T* dst = out + (size_t)tid * 8u;
 
-    if constexpr (QTYPE == QTYPE_Q2_K) {
+    if constexpr (IS_IQ) {
+        float w[8];
+        float s;
+        unpack_iq(b, lane, w, s);
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            dst[i] = static_cast<T>(s * w[i]);
+        }
+    } else if constexpr (QTYPE == QTYPE_Q2_K) {
         uchar4 c0, c1;
         float s, m;
         unpack_q2k(b, lane, c0, c1, s, m);
@@ -151,7 +226,20 @@ auto unpack_q6k = [&](device const uint8_t* b, uint lane,
                                 thread const float xv[NB][8],
                                 thread const float xsum[NB],
                                 thread float row_acc[NB]) {
-        if constexpr (QTYPE == QTYPE_Q2_K) {
+        if constexpr (IS_IQ) {
+            (void)xsum;
+            float w[8];
+            float s;
+            unpack_iq(b, lane, w, s);
+            #pragma unroll
+            for (uint batch = 0; batch < NB; ++batch) {
+                float dot = fma(xv[batch][0], w[0], xv[batch][1] * w[1])
+                          + fma(xv[batch][2], w[2], xv[batch][3] * w[3])
+                          + fma(xv[batch][4], w[4], xv[batch][5] * w[5])
+                          + fma(xv[batch][6], w[6], xv[batch][7] * w[7]);
+                row_acc[batch] += s * dot;
+            }
+        } else if constexpr (QTYPE == QTYPE_Q2_K) {
             uchar4 c0, c1;
             float s, m;
             unpack_q2k(b, lane, c0, c1, s, m);
