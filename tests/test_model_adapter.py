@@ -146,6 +146,7 @@ class TestShouldForceTextBackbone:
             adapter.generation_model_provider(hf_config, is_multimodal=False)
             == "mlx-vlm"
         )
+        assert adapter.unwraps_mlx_vlm_language_model(hf_config) is True
 
     @pytest.mark.parametrize(
         ("text_type", "expected"),

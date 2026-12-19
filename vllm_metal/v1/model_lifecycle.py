@@ -40,7 +40,7 @@ from vllm_metal.v1.mlx_lm_paths import (
     mlx_lm_compatible_model_path as _mlx_lm_compatible_model_path,
 )
 from vllm_metal.v1.mm import EncoderCache
-from vllm_metal.v1.model_adapter import MLX_VLM_TEXT_ONLY_MODEL_TYPES, ModelAdapter
+from vllm_metal.v1.model_adapter import ModelAdapter
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
 )
@@ -409,12 +409,13 @@ class ModelLifecycle:
                 "files only, not AWQ models or models that load through MLX-VLM."
             )
 
-        # Load lazily and keep the language model, so the encoders' weights are
-        # never read.
-        vlm_text_only = (
+        # Build composite families with mlx-vlm lazily and keep only the
+        # language model, so encoder weights are never read.
+        unwrap_language_model = (
             not is_vlm
-            and getattr(model_config.hf_config, "model_type", None)
-            in MLX_VLM_TEXT_ONLY_MODEL_TYPES
+            and self._model_adapter.unwraps_mlx_vlm_language_model(
+                getattr(model_config, "hf_config", None)
+            )
         )
         if is_gguf:
             load_label = "GGUF model"
@@ -424,8 +425,6 @@ class ModelLifecycle:
                 expert_cache_bytes,
                 use_mlx_vlm=use_mlx_vlm,
             )
-            if vlm_text_only:
-                model = model.language_model
 
         elif use_mlx_vlm:
             load_label = "MLX-VLM model"
@@ -444,14 +443,9 @@ class ModelLifecycle:
                     "*.jinja",
                 ],
             )
-            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or vlm_text_only)
-            if vlm_text_only:
-                model = model.language_model
-                if not lazy_weights:
-                    # Bound checkpoint conversion work per Metal command buffer.
-                    for layer in model.model.layers:
-                        mx.eval(layer.parameters())
-                    mx.eval(model.parameters())
+            model = mlx_vlm_load_model(
+                model_path, lazy=lazy_weights or unwrap_language_model
+            )
             ensure_lfm2_vl_torch_outputs(
                 getattr(model_config.hf_config, "model_type", None)
             )
@@ -488,6 +482,14 @@ class ModelLifecycle:
                     store.close()
                     raise
                 self._runner._expert_store = store
+
+        if unwrap_language_model:
+            model = self._model_adapter.text_model(model)
+            if not is_gguf and not lazy_weights:
+                # Bound checkpoint conversion work per Metal command buffer.
+                for layer in model.model.layers:
+                    mx.eval(layer.parameters())
+                mx.eval(model.parameters())
 
         loaded_from = (
             gguf_source.weights_path if gguf_source is not None else model_name

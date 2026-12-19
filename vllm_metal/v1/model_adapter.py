@@ -50,6 +50,11 @@ def reset_backbone_mode_cache() -> None:
     _backbone_mode_cache.clear()
 
 
+def text_model_of(model: Any) -> Any:
+    """Return a composite model's language model, or *model* itself."""
+    return getattr(model, "language_model", model)
+
+
 def _probe_processor(model_config: Any) -> None:
     """Build the HF processor the way vLLM will; raises when it cannot."""
     from vllm.transformers_utils.processor import cached_processor_from_config
@@ -274,6 +279,10 @@ class ModelAdapter(Protocol):
     ) -> Literal["mlx-lm", "mlx-vlm"]:
         """Choose model definitions independently of accepted input modalities."""
 
+    def unwraps_mlx_vlm_language_model(self, hf_config: Any) -> bool:
+        """Whether text-only serving builds this family with mlx-vlm and serves
+        its ``language_model`` without reading encoder weights."""
+
     def multimodal_backbone_mode(
         self, model_config: ModelConfig, *, speculative_config: Any | None = None
     ) -> BackboneMode:
@@ -422,7 +431,7 @@ _TEXT_BACKBONE_OVERRIDE_MODEL_TYPES: frozenset[str] = _GEMMA4_MODEL_TYPES | {
 }
 # Multimodal families that mlx-vlm builds even when served text-only, so one
 # library serves each model. The text-only path keeps the language model.
-MLX_VLM_TEXT_ONLY_MODEL_TYPES: frozenset[str] = frozenset(
+_MLX_VLM_TEXT_ONLY_MODEL_TYPES: frozenset[str] = frozenset(
     {"inkling2_loop", "muse_glimmer"}
 )
 # mlx-vlm's qwen3_5_moe shares qwen3_5's multimodal adapter contract.
@@ -482,10 +491,13 @@ class DefaultModelAdapter(ModelAdapter):
         if (
             is_multimodal
             or model_type == "lfm3"
-            or model_type in MLX_VLM_TEXT_ONLY_MODEL_TYPES
+            or self.unwraps_mlx_vlm_language_model(hf_config)
         ):
             return "mlx-vlm"
         return "mlx-lm"
+
+    def unwraps_mlx_vlm_language_model(self, hf_config: Any) -> bool:
+        return getattr(hf_config, "model_type", None) in _MLX_VLM_TEXT_ONLY_MODEL_TYPES
 
     def _multimodal_mode(self) -> str:
         from vllm_metal.config import get_config
@@ -502,7 +514,7 @@ class DefaultModelAdapter(ModelAdapter):
         backbone ``tools/check_parity.py`` uses as its reference.
 
         Muse Glimmer: no multimodal adapter yet. It serves the language model
-        of mlx-vlm's composite (``MLX_VLM_TEXT_ONLY_MODEL_TYPES``).
+        of mlx-vlm's composite (``unwraps_mlx_vlm_language_model``).
 
         Qwen3.5/Qwen3.6 conditional-generation wrappers: these configs are
         marked multimodal even when served text-only, and the FP8 family fails
@@ -810,9 +822,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
 
     def text_model(self, model: Any) -> Any:
         """Return VLM text sub-model to avoid pixel_values/mask requirements."""
-        if hasattr(model, "language_model"):
-            return model.language_model
-        return model
+        return text_model_of(model)
 
     def supports_intermediate_forward(self, model: Any) -> bool:
         """Whether :meth:`intermediate_forward` can run *model*.

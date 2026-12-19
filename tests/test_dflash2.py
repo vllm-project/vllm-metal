@@ -15,15 +15,26 @@ import torch
 from mlx.utils import tree_flatten
 from mlx_vlm.models.inkling2.config import TextConfig
 from mlx_vlm.models.inkling2.language import LanguageModel
+from mlx_vlm.models.muse_glimmer import language as muse_glimmer_language
 from safetensors.numpy import save_file
 from vllm.models.inkling2.configs import Inkling2LoopMMConfig
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_config_from_groups,
+    get_kv_cache_groups,
+)
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
+from tests.stub_runner import _grouping_config
 from tests.test_inkling2_dspark import (
     _keep_target_fp32,
     _tiny_raw_config,
     bind_to_inkling2_groups,
     propose_after_prefixes,
 )
+from vllm_metal.attention.caches.storage import KVCacheStorage
+from vllm_metal.patches.aux_hidden_states import NativeBackboneCapture
+from vllm_metal.v1.model_adapter import DefaultModelAdapter
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.spec_decode.dflash2 import (
@@ -194,6 +205,68 @@ def _tiny_native_dflash2_raw(*, sliding_window: int = 16) -> dict:
     }
 
 
+def _tiny_muse_glimmer_target() -> tuple[dict, nn.Module]:
+    text_config = {
+        "hidden_size": 128,
+        "num_hidden_layers": 4,
+        "intermediate_size": 256,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "vocab_size": 96,
+    }
+    target = muse_glimmer_language.LanguageModel(
+        muse_glimmer_language.TextConfig(**text_config)
+    )
+    target.set_dtype(mx.float16)
+    mx.random.seed(19)
+    target.load_weights(
+        [
+            (name, (mx.random.normal(val.shape) * 0.08).astype(mx.float16))
+            for name, val in tree_flatten(target.parameters())
+        ]
+    )
+    target.eval()
+    mx.eval(target.parameters())
+    target_raw = {
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "model_type": "muse_glimmer",
+        "text_config": {"model_type": "muse_glimmer_text", **text_config},
+    }
+    return target_raw, target
+
+
+def _tiny_muse_glimmer_dflash2_raw() -> dict:
+    raw = _tiny_native_dflash2_raw()
+    raw["dflash_config"]["target_layer_ids"] = [0, 2]
+    return raw
+
+
+def _bind_draft_groups(proposer: BlockDraftProposer) -> int:
+    full = FullAttentionManager.config()
+    configs = {
+        name: KVCacheLayerConfig(full, spec, is_draft=True)
+        for name, spec in proposer.kv_specs(8).items()
+    }
+    grouping = _grouping_config(8, 256)
+    kv_cfg = get_kv_cache_config_from_groups(
+        grouping, get_kv_cache_groups(grouping, configs), num_blocks=256
+    )
+    kv_cfg.kv_cache_layout = "LBNHC"
+    draft_groups = tuple(
+        dict.fromkeys(
+            idx
+            for name in proposer.layer_names
+            for idx, group in enumerate(kv_cfg.kv_cache_groups)
+            if name in group.layer_names
+        )
+    )
+    proposer.bind_cache(
+        KVCacheStorage(kv_cfg), group_index=draft_groups, max_model_len=64
+    )
+    return len(kv_cfg.kv_cache_groups)
+
+
 def _assert_paged_matches_mlx_vlm(
     spec, draft, target_raw, *, lengths, widths, sample_from_anchor
 ):
@@ -342,3 +415,31 @@ def test_draft_projects_through_a_parameterless_target_head(tmp_path: Path):
     dflash2_spec(draft, target_model=target)
 
     assert draft.lm_head is target.lm_head
+
+
+def test_hidden_sink_target_capture_and_drafts(tmp_path: Path):
+    """mlx-vlm Muse Glimmer exposes taps through hidden_sink; dflash2_spec must
+    wire that capture and the proposer must draft from the captured features."""
+    target_raw, target = _tiny_muse_glimmer_target()
+    draft = _save_dflash2_checkpoint(
+        tmp_path, _tiny_muse_glimmer_dflash2_raw(), target_raw
+    )
+    spec = dflash2_spec(draft, target_model=target)
+    capture = spec.capture_factory(target)
+    assert isinstance(capture, NativeBackboneCapture)
+    assert capture.layer_ids == (1, 3)
+
+    tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+    captured = DefaultModelAdapter().target_forward(target, tokens, aux_capture=capture)
+    mx.eval(captured.aux_hidden_states)
+    features = [[hidden[None] for hidden in captured.aux_hidden_states]]
+    proposer = BlockDraftProposer(
+        spec, num_draft_tokens=5, controller=SpeculativeDecodeController()
+    )
+    num_groups = _bind_draft_groups(proposer)
+    proposed = propose_after_prefixes(proposer, num_groups, features, [13], 5)
+
+    assert proposed is not None
+    assert len(proposed.draft_token_ids) == 1
+    assert len(proposed.draft_token_ids[0]) == 5
+    assert all(0 <= token < 96 for token in proposed.draft_token_ids[0])

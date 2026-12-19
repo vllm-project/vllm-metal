@@ -2351,31 +2351,26 @@ _MUSE_GLIMMER_TEXT_CONFIG = {
     "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
 }
 
-# GGUF tensor (after ``blk.N.``) -> language-model parameter (after ``layers.N.``).
+# Language-model parameter (after ``model.layers.N.``) -> GGUF tensor (after
+# ``blk.N.``), mirroring llama.cpp's conversion/muse_glimmer.py.
 _MUSE_GLIMMER_LAYER_TENSORS = {
-    "attn_q.weight": "self_attn.q_proj.weight",
-    "attn_k.weight": "self_attn.k_proj.weight",
-    "attn_v.weight": "self_attn.v_proj.weight",
-    "attn_output.weight": "self_attn.o_proj.weight",
-    "attn_gate.weight": "self_attn.gate_proj.weight",
-    "ffn_gate.weight": "mlp.gate_proj.weight",
-    "ffn_up.weight": "mlp.up_proj.weight",
-    "ffn_down.weight": "mlp.down_proj.weight",
-    "attn_norm.weight": "input_layernorm.weight",
-    "post_attention_norm.weight": "post_attention_layernorm.weight",
-    "ffn_norm.weight": "pre_feedforward_layernorm.weight",
-    "post_ffw_norm.weight": "post_feedforward_layernorm.weight",
+    "self_attn.q_proj.weight": "attn_q.weight",
+    "self_attn.k_proj.weight": "attn_k.weight",
+    "self_attn.v_proj.weight": "attn_v.weight",
+    "self_attn.o_proj.weight": "attn_output.weight",
+    "self_attn.gate_proj.weight": "attn_gate.weight",
+    "mlp.gate_proj.weight": "ffn_gate.weight",
+    "mlp.up_proj.weight": "ffn_up.weight",
+    "mlp.down_proj.weight": "ffn_down.weight",
+    "input_layernorm.weight": "attn_norm.weight",
+    "post_attention_layernorm.weight": "post_attention_norm.weight",
+    "pre_feedforward_layernorm.weight": "ffn_norm.weight",
+    "post_feedforward_layernorm.weight": "post_ffw_norm.weight",
 }
 _MUSE_GLIMMER_GLOBAL_TENSORS = {
-    "token_embd.weight": "model.embed_tokens.weight",
-    "output_norm.weight": "model.norm.weight",
-    "output.weight": "lm_head.weight",
-}
-_MUSE_GLIMMER_LIVE_TO_GGUF_LAYER = {
-    live: kind for kind, live in _MUSE_GLIMMER_LAYER_TENSORS.items()
-}
-_MUSE_GLIMMER_LIVE_TO_GGUF_GLOBAL = {
-    live: name for name, live in _MUSE_GLIMMER_GLOBAL_TENSORS.items()
+    "model.embed_tokens.weight": "token_embd.weight",
+    "model.norm.weight": "output_norm.weight",
+    "lm_head.weight": "output.weight",
 }
 # llama.cpp's conversion/muse_glimmer.py adds 1 to the four centered norms.
 _MUSE_GLIMMER_SHIFTED_NORMS = (
@@ -2389,9 +2384,9 @@ _MUSE_GLIMMER_SHIFTED_NORMS = (
 def _muse_glimmer_gguf_name(param_path: str) -> str:
     """Language-model parameter path -> the GGUF tensor llama.cpp writes for it."""
     if not param_path.startswith("model.layers."):
-        return _MUSE_GLIMMER_LIVE_TO_GGUF_GLOBAL[param_path]
+        return _MUSE_GLIMMER_GLOBAL_TENSORS[param_path]
     _, _, layer, leaf = param_path.split(".", 3)
-    return f"blk.{layer}.{_MUSE_GLIMMER_LIVE_TO_GGUF_LAYER[leaf]}"
+    return f"blk.{layer}.{_MUSE_GLIMMER_LAYER_TENSORS[leaf]}"
 
 
 def _muse_glimmer_rope_gguf_layout(tensor: np.ndarray, n_heads: int) -> np.ndarray:

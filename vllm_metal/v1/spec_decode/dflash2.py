@@ -23,8 +23,9 @@ from vllm_metal.patches.aux_hidden_states import (
     NativeBackboneCapture,
     TargetAuxCapture,
     _Output,
-    _resolve_native_capture_owner,
+    supports_native_capture,
 )
+from vllm_metal.v1.model_adapter import text_model_of
 from vllm_metal.v1.spec_decode.block_draft_paged import (
     BlockDraftGeometry,
     BlockDraftSpec,
@@ -610,6 +611,27 @@ class CandidateSelectorProposalHead:
         return output
 
 
+def _bind_draft_to_target(
+    model: DFlash2DraftModel,
+    target_model: nn.Module,
+    *,
+    bind_embed: bool,
+) -> None:
+    """Bind the draft's projections to the target language model and head."""
+    DFlashDraftModel.bind(model, target_model)
+    lm = text_model_of(target_model)
+    lm_head = getattr(lm, "lm_head", None)
+    if lm_head is not None:
+        # mlx-vlm's bind picks the head with ``or``, and a GGUF head holds no
+        # parameters, so it reads as empty and bind falls back to the embeddings.
+        model.lm_head = lm_head
+    if bind_embed:
+        inner = getattr(lm, "model", lm)
+        embed_fn = getattr(inner, "embed", None)
+        if callable(embed_fn):
+            model.embed_tokens = embed_fn
+
+
 def dflash2_spec(
     model: DFlash2DraftModel,
     *,
@@ -620,23 +642,12 @@ def dflash2_spec(
     meta = metadata or getattr(model, "_vllm_metal_meta", None)
     if not isinstance(meta, DFlash2SpecMetadata):
         raise ValueError("DFlash2 model is missing validated DFlash2SpecMetadata")
-    DFlashDraftModel.bind(model, target_model)
-    lm = getattr(target_model, "language_model", target_model)
-    lm_head = getattr(lm, "lm_head", None)
-    if lm_head is not None:
-        # mlx-vlm's bind picks the head with ``or``, and a GGUF head holds no
-        # parameters, so it reads as empty and bind falls back to the embeddings.
-        model.lm_head = lm_head
-    if not meta.is_speculators:
-        inner = getattr(lm, "model", lm)
-        embed_fn = getattr(inner, "embed", None)
-        if callable(embed_fn):
-            model.embed_tokens = embed_fn
+    _bind_draft_to_target(model, target_model, bind_embed=not meta.is_speculators)
     cfg = meta.config
     activation_dtype = model.fc.weight.dtype
 
     def build_capture(target: nn.Module) -> TargetAuxCapture:
-        if _resolve_native_capture_owner(target) is not None:
+        if supports_native_capture(target):
             return NativeBackboneCapture(target, meta.capture_layer_ids)
         return _MlxLmDFlash2Capture(
             target, meta.capture_layer_ids, meta.num_target_layers

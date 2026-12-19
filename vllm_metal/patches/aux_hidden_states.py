@@ -1,23 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Temporary MLX-LM bridge for model-owned auxiliary hidden-state outputs.
+"""Auxiliary hidden-state capture for MLX backbones with native capture hooks.
 
-Keep this bridge until MLX-LM exposes native capture. It observes known decoder
-return contracts while the model retains its own embedding, mask and cache flow.
-Layer 0 is the first decoder's input; layer i > 0 is decoder i-1's output before
-the backbone's final norm. Captures are returned as graph outputs, never retained
-on the model between calls.
+Keep this bridge until the MLX model libraries expose their own auxiliary
+hidden-state outputs. It observes known decoder return contracts and mlx-vlm's
+``hidden_sink`` protocol while the model retains its own embedding, mask and
+cache flow. Layer 0 is the first decoder's input; layer i > 0 is decoder i-1's
+output before the backbone's final norm. Captures are returned as graph outputs,
+never retained on the model between calls.
 """
 
 from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from vllm_metal.attention.patching import find_layers
+from vllm_metal.v1.model_adapter import text_model_of
 
 _Output = TypeVar("_Output")
 
@@ -163,47 +166,103 @@ class AuxHiddenStateCapture:
         return output, tuple(captured[i] for i in self.layer_ids)
 
 
+_CaptureRecord = Callable[[tuple[mx.array, ...]], None]
+
+
 class _CaptureBackbone(nn.Module):
-    def __init__(
-        self,
-        inner: nn.Module,
-        layer_ids: tuple[int, ...],
-        record: Callable[[tuple[mx.array, ...]], None],
-        *,
-        hidden_sink: bool,
-    ) -> None:
+    def __init__(self, inner: nn.Module, record: _CaptureRecord) -> None:
         super().__init__()
         dict.update(self, inner)
         object.__setattr__(self, "_inner", inner)
-        object.__setattr__(self, "_layer_ids", layer_ids)
         object.__setattr__(self, "_record", record)
-        object.__setattr__(self, "_hidden_sink", hidden_sink)
         self._no_grad = inner._no_grad
         self._training = inner.training
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
+
+class _ReturnedCaptureBackbone(_CaptureBackbone):
+    def __init__(
+        self, inner: nn.Module, layer_ids: tuple[int, ...], record: _CaptureRecord
+    ) -> None:
+        super().__init__(inner, record)
+        object.__setattr__(self, "_layer_ids", layer_ids)
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        if not self._hidden_sink:
-            kwargs["capture_layer_ids"] = self._layer_ids
-            result, captured = self._inner(*args, **kwargs)
-            self._record(tuple(captured))
-            return result
+        kwargs["capture_layer_ids"] = self._layer_ids
+        result, captured = self._inner(*args, **kwargs)
+        self._record(tuple(captured))
+        return result
+
+
+class _HiddenSinkCaptureBackbone(_CaptureBackbone):
+    def __init__(
+        self, inner: nn.Module, layer_ids: tuple[int, ...], record: _CaptureRecord
+    ) -> None:
+        super().__init__(inner, record)
+        object.__setattr__(self, "_layer_ids", layer_ids)
         # Tap i is decoder i-1's output, which the backbone appends to the sink
         # in layer order.
-        layers = sorted(i - 1 for i in self._layer_ids)
+        object.__setattr__(
+            self, "_decoder_ids", tuple(sorted(i - 1 for i in layer_ids))
+        )
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
         sink: list[mx.array] = []
-        kwargs["capture_layer_ids"] = layers
+        kwargs["capture_layer_ids"] = self._decoder_ids
         kwargs["hidden_sink"] = sink
         result = self._inner(*args, **kwargs)
-        by_layer = dict(zip(layers, sink, strict=True))
+        by_layer = dict(zip(self._decoder_ids, sink, strict=True))
         self._record(tuple(by_layer[i - 1] for i in self._layer_ids))
         return result
 
 
-def _resolve_native_capture_owner(model: nn.Module) -> nn.Module | None:
-    owner = getattr(model, "language_model", model)
+class _CaptureStrategy(Protocol):
+    def tap_range(self, max_tap: int) -> tuple[int, int]: ...
+
+    def wrap(
+        self, inner: nn.Module, layer_ids: tuple[int, ...], record: _CaptureRecord
+    ) -> _CaptureBackbone: ...
+
+
+class _ReturnedCapture:
+    """Backbones whose forward returns the captures with the model output."""
+
+    def tap_range(self, max_tap: int) -> tuple[int, int]:
+        return 0, max_tap
+
+    def wrap(
+        self, inner: nn.Module, layer_ids: tuple[int, ...], record: _CaptureRecord
+    ) -> _CaptureBackbone:
+        return _ReturnedCaptureBackbone(inner, layer_ids, record)
+
+
+class _HiddenSinkCapture:
+    """Backbones that append decoder outputs to a caller's ``hidden_sink``."""
+
+    def tap_range(self, max_tap: int) -> tuple[int, int]:
+        return 1, max_tap - 1
+
+    def wrap(
+        self, inner: nn.Module, layer_ids: tuple[int, ...], record: _CaptureRecord
+    ) -> _CaptureBackbone:
+        return _HiddenSinkCaptureBackbone(inner, layer_ids, record)
+
+
+@dataclass(frozen=True)
+class _NativeCaptureSurface:
+    owner: nn.Module
+    strategy: _CaptureStrategy
+    max_tap: int
+
+
+def _resolve_native_capture_surface(
+    model: nn.Module,
+) -> _NativeCaptureSurface | None:
+    owner = text_model_of(model)
+    if not isinstance(owner, nn.Module):
+        return None
     backbone = getattr(owner, "model", None)
     if backbone is None:
         return None
@@ -212,11 +271,21 @@ def _resolve_native_capture_owner(model: nn.Module) -> nn.Module | None:
         params = inspect.signature(target.__call__).parameters
     except (TypeError, ValueError):
         return None
-    return (
-        owner
-        if "capture_layer_ids" in params and isinstance(owner, nn.Module)
-        else None
+    if "capture_layer_ids" not in params:
+        return None
+    visit_indices = getattr(target, "layer_indices", None)
+    max_tap = (
+        len(visit_indices)
+        if visit_indices is not None
+        else len(getattr(target, "layers", ()))
     )
+    strategy = _HiddenSinkCapture() if "hidden_sink" in params else _ReturnedCapture()
+    return _NativeCaptureSurface(owner=owner, strategy=strategy, max_tap=max_tap)
+
+
+def supports_native_capture(model: nn.Module) -> bool:
+    """Whether ``model`` exposes a backbone with native capture hooks."""
+    return _resolve_native_capture_surface(model) is not None
 
 
 class NativeBackboneCapture:
@@ -232,30 +301,22 @@ class NativeBackboneCapture:
     """
 
     def __init__(self, model: nn.Module, layer_ids: tuple[int, ...]) -> None:
-        owner = _resolve_native_capture_owner(model)
-        if owner is None:
+        surface = _resolve_native_capture_surface(model)
+        if surface is None:
             raise NotImplementedError(
                 f"{type(model).__name__} backbone does not accept capture_layer_ids"
             )
-        backbone = getattr(owner.model, "inner", owner.model)
-        visit_indices = getattr(backbone, "layer_indices", None)
-        max_tap = (
-            len(visit_indices)
-            if visit_indices is not None
-            else len(getattr(backbone, "layers", ()))
-        )
-        hidden_sink = "hidden_sink" in inspect.signature(backbone.__call__).parameters
-        min_tap, top_tap = (1, max_tap - 1) if hidden_sink else (0, max_tap)
+        min_tap, top_tap = surface.strategy.tap_range(surface.max_tap)
         if (
             not layer_ids
-            or max_tap <= 0
+            or surface.max_tap <= 0
             or len(set(layer_ids)) != len(layer_ids)
             or any(type(i) is not int or i < min_tap or i > top_tap for i in layer_ids)
         ):
             raise ValueError(f"Invalid auxiliary layer IDs: {layer_ids}")
         self.layer_ids = layer_ids
-        self._owner = owner
-        self._hidden_sink = hidden_sink
+        self._owner = surface.owner
+        self._strategy = surface.strategy
 
     def run(
         self, forward: Callable[..., _Output], *args: Any, **kwargs: Any
@@ -268,9 +329,7 @@ class NativeBackboneCapture:
             captured = values
 
         try:
-            self._owner.model = _CaptureBackbone(
-                original, self.layer_ids, record, hidden_sink=self._hidden_sink
-            )
+            self._owner.model = self._strategy.wrap(original, self.layer_ids, record)
             output = forward(*args, **kwargs)
         finally:
             self._owner.model = original

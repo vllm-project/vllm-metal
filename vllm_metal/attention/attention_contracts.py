@@ -79,7 +79,7 @@ _ATTENTION_CONTRACTS: dict[str, AttentionContract] = {
     # port with media input refused.
     "mlx_vlm.models.muse_spark.language": _MUSE_SPARK_CONTRACT,
     # Every serve mode builds Muse Glimmer with mlx-vlm
-    # (``MLX_VLM_TEXT_ONLY_MODEL_TYPES``).
+    # (``ModelAdapter.unwraps_mlx_vlm_language_model``).
     "mlx_vlm.models.muse_glimmer.language": AttentionContract(
         shared_qk_norm=True,
         post_norm_query_scale=True,

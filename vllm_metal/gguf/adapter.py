@@ -536,6 +536,43 @@ class GGUFModelAdapter:
         return model.language_model if hasattr(model, "language_model") else model
 
     @classmethod
+    def _register_skips(
+        cls,
+        translation_map: dict[str, str | None],
+        *,
+        spec: GGUFArchSpec,
+        arch: str,
+        arch_enum: Any,
+        gguf: Any,
+        model: nn.Module,
+        num_hidden_layers: int,
+        nextn_predict_layers: int,
+    ) -> None:
+        """Mark every GGUF tensor the loader intentionally ignores."""
+        for name in cls._KNOWN_SKIP:
+            translation_map[name] = None
+        for layer in range(num_hidden_layers):
+            for tensor in spec.skipped_layer_tensors:
+                translation_map[f"blk.{layer}.{tensor}"] = None
+        if spec.appended_mtp_blocks:
+            for name in cls._nextn_block_names(
+                gguf, arch_enum, num_hidden_layers, nextn_predict_layers
+            ):
+                translation_map[name] = None
+        if arch == "gemma4":
+            # Some exports retain unused weights on layers that reuse earlier KV.
+            first_shared_layer = num_hidden_layers - model.args.num_kv_shared_layers
+            kv_tensors = (
+                gguf.MODEL_TENSOR.ATTN_K,
+                gguf.MODEL_TENSOR.ATTN_V,
+                gguf.MODEL_TENSOR.ATTN_K_NORM,
+            )
+            for bid in range(first_shared_layer, num_hidden_layers):
+                for kind in kv_tensors:
+                    name = gguf.TENSOR_NAMES[kind].format(bid=bid)
+                    translation_map.setdefault(f"{name}.weight", None)
+
+    @classmethod
     def from_model(
         cls,
         model: nn.Module,
@@ -585,28 +622,16 @@ class GGUFModelAdapter:
             )
         translation_map: dict[str, str | None] = dict(reverse)
         translation_map.update(cls._STATIC_GLOBAL_OVERRIDE)
-        for name in cls._KNOWN_SKIP:
-            translation_map[name] = None
-        for layer in range(num_hidden_layers):
-            for tensor in spec.skipped_layer_tensors:
-                translation_map[f"blk.{layer}.{tensor}"] = None
-        if spec.appended_mtp_blocks:
-            for name in cls._nextn_block_names(
-                gguf, arch_enum, num_hidden_layers, nextn_predict_layers
-            ):
-                translation_map[name] = None
-        if arch == "gemma4":
-            # Some exports retain unused weights on layers that reuse earlier KV.
-            first_shared_layer = num_hidden_layers - model.args.num_kv_shared_layers
-            kv_tensors = (
-                gguf.MODEL_TENSOR.ATTN_K,
-                gguf.MODEL_TENSOR.ATTN_V,
-                gguf.MODEL_TENSOR.ATTN_K_NORM,
-            )
-            for bid in range(first_shared_layer, num_hidden_layers):
-                for kind in kv_tensors:
-                    name = gguf.TENSOR_NAMES[kind].format(bid=bid)
-                    translation_map.setdefault(f"{name}.weight", None)
+        cls._register_skips(
+            translation_map,
+            spec=spec,
+            arch=arch,
+            arch_enum=arch_enum,
+            gguf=gguf,
+            model=model,
+            num_hidden_layers=num_hidden_layers,
+            nextn_predict_layers=nextn_predict_layers,
+        )
         split_parts: dict[str, tuple[str, int]] = {}
         if arch == "inkling2_loop":
             # llama.cpp's Inkling2LoopModel.modify_tensors splits the cross-pass
