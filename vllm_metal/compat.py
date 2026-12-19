@@ -50,6 +50,8 @@ def register_model_compat() -> None:
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import (
+        MODELS_CONFIG_MAP,
+        Qwen3_5ForConditionalGenerationConfig,
         Qwen4ExpForConditionalGenerationConfig,
         register_model_config,
     )
@@ -87,6 +89,17 @@ def register_model_compat() -> None:
         register_model_config(
             "Qwen4MoeForConditionalGeneration", Qwen4ExpForConditionalGenerationConfig
         )
+
+    # SCAFFOLDING: remove when vLLM gives these architectures the Qwen3.5 config
+    # hook. Their Qwen3.5 text configs ask for a float32 recurrent state
+    # (mamba_ssm_dtype); without the hook it stays at the model dtype.
+    for architecture in (
+        "MiniCPMV4_6ForConditionalGeneration",
+        "MiniCPMV4_7ForConditionalGeneration",
+        "MiniCPMOcrForConditionalGeneration",
+    ):
+        if architecture not in MODELS_CONFIG_MAP:
+            register_model_config(architecture, Qwen3_5ForConditionalGenerationConfig)
 
     # SCAFFOLDING: remove once Transformers registers prism_hadamard_qwen35 and
     # the packs declare architectures.
