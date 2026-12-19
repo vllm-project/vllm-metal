@@ -24,7 +24,7 @@
 // The reduction order is mlx-vlm's; rows are packed query tokens that read K/V
 // through their request's block table, and the tail loop strides by BN.
 //
-// Template params: T, D_SIZE, NUM_Q_HEADS, NUM_KV_HEADS, GQA_FACTOR,
+// Template params: T, D_SIZE, NUM_Q_HEADS, NUM_KV_HEADS, GQA_FACTOR, HEADS_PER_TG,
 //   GROUP (tokens per compressed group), BLOCK_SIZE (tokens per cache block),
 //   TOPK_GROUPS, SIMD_SIZE
 // Inputs: queries [rows, NUM_Q_HEADS, D_SIZE],
@@ -33,8 +33,7 @@
 //   selected_groups [rows, TOPK_GROUPS] (ascending, -1 unused),
 //   query_ends [rows] (query position + 1), scale [1]
 // Outputs: out [rows, NUM_Q_HEADS, D_SIZE]
-// Grid: (SIMD_SIZE * SIMD_SIZE, rows * NUM_Q_HEADS, 1); one threadgroup per
-//   (row, query head)
+// Grid: (SIMD_SIZE * SIMD_SIZE, rows * NUM_Q_HEADS / HEADS_PER_TG, 1)
 
 uint tg_row = threadgroup_position_in_grid.y;
 uint simd_gid = simdgroup_index_in_threadgroup;
@@ -46,15 +45,18 @@ constexpr int qk_per_thread = D_SIZE / BD;
 constexpr int v_per_thread = D_SIZE / BD;
 constexpr int selected_length = TOPK_GROUPS * GROUP;
 
-typedef float U;
+// Paired heads share the selected rows and K/V loads. Each component
+// carries its own dot product, online softmax and output accumulator.
+using U = metal::conditional_t<HEADS_PER_TG == 2, float2, float>;
 thread U q[qk_per_thread];
 thread U o[v_per_thread];
 threadgroup U outputs[BN * BD];
 threadgroup U max_scores[BN];
 threadgroup U sum_exp_scores[BN];
 
-int row = int(tg_row) / NUM_Q_HEADS;
-int q_head_idx = int(tg_row) - row * NUM_Q_HEADS;
+constexpr int tiles_per_row = NUM_Q_HEADS / HEADS_PER_TG;
+int row = int(tg_row) / tiles_per_row;
+int q_head_idx = (int(tg_row) % tiles_per_row) * HEADS_PER_TG;
 int kv_head_idx = q_head_idx / GQA_FACTOR;
 int query_end = int(query_ends[row]);
 auto table = block_tables + int64_t(row_requests[row]) * block_tables_strides[0];
@@ -68,7 +70,11 @@ auto optr = out + ((row * NUM_Q_HEADS + q_head_idx) * D_SIZE) +
 
 U s = U(scale[0]);
 for (int i = 0; i < qk_per_thread; ++i) {
-    q[i] = s * static_cast<U>(qptr[i]);
+    if constexpr (HEADS_PER_TG == 2) {
+        q[i] = s * U(qptr[i], qptr[D_SIZE + i]);
+    } else {
+        q[i] = s * static_cast<U>(qptr[i]);
+    }
 }
 for (int i = 0; i < v_per_thread; ++i) {
     o[i] = 0;
@@ -163,17 +169,23 @@ max_score = max_scores[simd_lid];
 U new_max = simd_max(max_score);
 U factor = fast::exp(max_score - new_max);
 U total_sum = simd_sum(sum_exp_scores[simd_lid] * factor);
+total_sum = select(total_sum, U(1), total_sum == U(0));
 
 for (int i = 0; i < v_per_thread; ++i) {
     outputs[simd_lid * BD + simd_gid] = o[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor);
-    o[i] = total_sum == 0 ? U(0) : (o[i] / total_sum);
+    o[i] /= total_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 if (simd_lid == 0) {
     for (int i = 0; i < v_per_thread; ++i) {
-        optr[i] = static_cast<T>(o[i]);
+        if constexpr (HEADS_PER_TG == 2) {
+            optr[i] = static_cast<T>(o[i].x);
+            optr[D_SIZE + i] = static_cast<T>(o[i].y);
+        } else {
+            optr[i] = static_cast<T>(o[i]);
+        }
     }
 }
