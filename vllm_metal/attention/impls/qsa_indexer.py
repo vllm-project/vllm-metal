@@ -388,6 +388,7 @@ class PagedQSAIndexer:
             return plan.every_group
         # Item assignment rebinds in place; keep the plan's array for later layers.
         selected = mx.array(plan.every_group)
+        pending = None
         for batch in plan.score_batches:
             keys = self._gather_keys(batch, tables, block_size)
             for chunk in batch.chunks:
@@ -396,7 +397,13 @@ class PagedQSAIndexer:
                     -1, self._geometry.block_topk
                 )
                 if chunk.evaluate:
-                    mx.eval(selected)
+                    submitted = mx.array(selected)
+                    mx.async_eval(submitted)
+                    if pending is not None:
+                        mx.eval(pending)
+                    pending = submitted
+        if pending is not None:
+            mx.eval(pending)
         return selected
 
     def _gather_keys(
