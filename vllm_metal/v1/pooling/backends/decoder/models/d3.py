@@ -17,10 +17,10 @@ from typing import Any, cast
 
 import mlx.core as mx
 import torch
-from vllm.pooling_params import PoolingParams
 from vllm.tasks import PoolingTask
 
 from vllm_metal.tensor_bridge import mlx_to_torch
+from vllm_metal.v1.pooling.backends.decoder.runtime import apply_classify_head
 from vllm_metal.v1.pooling.contract import CLASSIFY_TASK, DecoderPoolingSpan
 from vllm_metal.v1.pooling.validation import PoolingConfigView
 
@@ -97,24 +97,10 @@ class D3ReadoutPooler:
                 f"{self.config.label}."
             )
 
-        config = self.config.pooler_config
-        if config.logit_mean is not None:
-            logits = logits - config.logit_mean
-        if config.logit_sigma is not None:
-            logits = logits / config.logit_sigma
-        tensor = mlx_to_torch(self._activate(logits, span.pooling_params), device="cpu")
-        return tensor.detach().clone()
-
-    def _activate(self, logits: mx.array, pooling_params: PoolingParams) -> mx.array:
-        """Apply upstream ``PoolerClassify`` when the request asks for it."""
-        use_activation = pooling_params.use_activation
-        if use_activation is None:
-            use_activation = self.config.pooler_config.use_activation is not False
-        if not use_activation:
-            return logits
-        if logits.shape[0] < 2:
-            return mx.sigmoid(logits)
-        return mx.softmax(logits, axis=-1)
+        logits = apply_classify_head(
+            logits, span.pooling_params, self.config.pooler_config
+        )
+        return mlx_to_torch(logits, device="cpu").detach().clone()
 
     def _readout(self, checkpoint_dir: Path | None = None) -> mx.array | None:
         from vllm_metal.v1.model_adapter import _local_checkpoint_dir

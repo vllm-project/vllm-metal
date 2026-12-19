@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 import torch
@@ -48,6 +49,7 @@ from vllm_metal.v1.pooling.backends.decoder.models.qwen3 import (  # noqa: E402
 from vllm_metal.v1.pooling.backends.decoder.runtime import (  # noqa: E402
     DecoderModelView,
     MetalDecoderPoolingBackend,
+    StepTokenClassifyPooler,
     is_embed_pooling_architecture,
 )
 from vllm_metal.v1.pooling.backends.encoder.factory import (  # noqa: E402
@@ -2020,3 +2022,142 @@ class TestD3ReadoutPooler:
         backend = build_decoder_pooling_backend(_PoolingModel(), config)
 
         assert backend.supported_tasks() == ("embed",)
+
+
+class TestStepTokenClassifyPooler:
+    """STEP token_classify: one row of classifier-token logits per step tag."""
+
+    STEP_TAG = 9
+
+    @staticmethod
+    def _model_config(**pooler_overrides):
+        return _pooling_model_config(
+            hf_config=_hf_config(
+                classifier_from_token=["p", "t"],
+                method="no_post_processing",
+            ),
+            pooler_config=_pooler_config(
+                task="token_classify",
+                pooling_type="STEP",
+                tok_pooling_type="STEP",
+                **pooler_overrides,
+            ),
+        )
+
+    def _params(self, **overrides) -> PoolingParams:
+        return _pooling_params("token_classify", step_tag_id=self.STEP_TAG, **overrides)
+
+    @pytest.mark.parametrize("use_activation", [False, True])
+    def test_paged_step_rows_keep_request_order(self, use_activation) -> None:
+        class _PositionSequenceModel(_SequenceModel):
+            """Each packed row is [position, token, 1]."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed_tokens = nn.Embedding(2, 3)
+                # Classifier tokens "p" -> 0 and "t" -> 1 read position and token.
+                self.embed_tokens.weight = mx.array([[1.0, 0, 0], [0, 1.0, 0]])
+
+            def __call__(self, input_ids, cache=None):
+                token_ids = np.array(input_ids).reshape(-1).tolist()
+                rows = [[float(i), float(t), 1.0] for i, t in enumerate(token_ids)]
+                return mx.array([rows], dtype=mx.float32)
+
+        model = _PoolingModel(_PositionSequenceModel())
+        model.args = SimpleNamespace(tie_word_embeddings=True)
+        tokenizer = SimpleNamespace(convert_tokens_to_ids={"p": 0, "t": 1}.get)
+        runner = _make_runner(
+            model=model, model_config=self._model_config(), tokenizer=tokenizer
+        )
+        params = self._params(use_activation=use_activation)
+        req_b = _new_req("req-b", [4, 9, 5, 9], pooling_params=params)
+        req_a = _new_req("req-a", [9, 3], pooling_params=params)
+
+        assert runner.supported_worker_tasks() == ("token_classify",)
+        with (
+            patch("vllm_metal.v1.model_runner.prepare_grouped"),
+            patch("vllm_metal.v1.model_runner.clear_context"),
+        ):
+            out = _execute_pooling(runner, _scheduler_output(new_reqs=[req_b, req_a]))
+
+        expected = [
+            torch.tensor([[1.0, 9.0], [3.0, 9.0]]),
+            torch.tensor([[4.0, 9.0]]),
+        ]
+        if use_activation:
+            expected = [torch.softmax(rows, dim=-1) for rows in expected]
+        assert out.req_ids == ["req-b", "req-a"]
+        for got, want in zip(out.pooler_output, expected, strict=True):
+            assert torch.allclose(got, want)
+
+    @pytest.mark.parametrize("head", ["tied", "dense", "quantized"])
+    def test_step_logits_match_lm_head_logits(self, head) -> None:
+        """The score rows are the head the MLX logits use, as upstream's
+        no_post_processing loader takes LM-head rows."""
+        mx.random.seed(0)
+        embed = nn.Embedding(16, 64)
+        lm_head = nn.Linear(64, 16, bias=False)
+        if head == "quantized":
+            lm_head = nn.QuantizedLinear.from_linear(lm_head)
+        body = _SequenceModel()
+        body.embed_tokens = embed
+        text_model = SimpleNamespace(
+            args=SimpleNamespace(tie_word_embeddings=head == "tied"), lm_head=lm_head
+        )
+        model = SimpleNamespace(model=body, language_model=text_model)
+        tokenizer = SimpleNamespace(convert_tokens_to_ids={"p": 3, "t": 11}.get)
+        config = PoolingConfigView(self._model_config())
+        pooler = StepTokenClassifyPooler(
+            model, DecoderModelView(model), config, tokenizer
+        )
+        hidden = mx.random.normal((1, 4, 64))
+        span = DecoderPoolingSpan(
+            start_row=0,
+            num_tokens=4,
+            is_complete=True,
+            pooling_params=self._params(use_activation=False),
+            token_ids=(9, 2, 9, 3),
+        )
+
+        got = pooler.pool_one(hidden, span)
+
+        step_rows = hidden[0, mx.array([0, 2])]
+        head_fn = embed.as_linear if head == "tied" else lm_head
+        want = mlx_to_torch(head_fn(step_rows)[:, mx.array([3, 11])], device="cpu")
+        assert got.shape == (2, 2)
+        assert torch.allclose(got, want, rtol=1e-4, atol=1e-4)
+
+    def test_prompt_split_across_steps_fails_fast(self) -> None:
+        """The runner gives each span its prompt position, so a prompt that
+        arrives in two steps is refused instead of scored in part."""
+        model = _PoolingModel(_ClassifierSequenceModel())
+        model.model.embed_tokens = nn.Embedding(2, 3)
+        model.args = SimpleNamespace(tie_word_embeddings=True)
+        tokenizer = SimpleNamespace(convert_tokens_to_ids={"p": 0, "t": 1}.get)
+        runner = _make_runner(
+            model=model, model_config=self._model_config(), tokenizer=tokenizer
+        )
+        req = _new_req("req-0", [4, 9, 5, 9], pooling_params=self._params())
+        first = _scheduler_output(new_reqs=[req], num_scheduled_tokens={"req-0": 2})
+        second = _scheduler_output(
+            cached_req_ids=["req-0"],
+            cached_num_computed_tokens=[2],
+            num_scheduled_tokens={"req-0": 2},
+        )
+
+        with (
+            patch("vllm_metal.v1.model_runner.prepare_grouped"),
+            patch("vllm_metal.v1.model_runner.clear_context"),
+        ):
+            assert _execute_pooling(runner, first).pooler_output == [None]
+            with pytest.raises(RuntimeError, match="prompt position 2"):
+                _execute_pooling(runner, second)
+
+    def test_head_without_tied_embeddings_or_lm_head_weight_is_refused(self) -> None:
+        """Gemma-style models tie the head without a flag and have no lm_head."""
+        model = _PoolingModel(_ClassifierSequenceModel())
+        tokenizer = SimpleNamespace(convert_tokens_to_ids={"p": 0, "t": 1}.get)
+        config = PoolingConfigView(self._model_config())
+
+        with pytest.raises(NotImplementedError, match="found neither"):
+            StepTokenClassifyPooler(model, DecoderModelView(model), config, tokenizer)

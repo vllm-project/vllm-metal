@@ -20,7 +20,10 @@ def unsupported_pooling_option(
         return "late_interaction_params", "late-interaction parameters"
     if pooling_params.requires_token_ids and pooling_params.task != "token_classify":
         return "requires_token_ids", "token-level ALL pooling outputs"
-    if pooling_params.step_tag_id is not None:
+    if (
+        pooling_params.step_tag_id is not None
+        and pooling_params.task != "token_classify"
+    ):
         return "step_tag_id", "STEP pooling parameters"
     if pooling_params.returned_token_ids is not None:
         return "returned_token_ids", "returned_token_ids"

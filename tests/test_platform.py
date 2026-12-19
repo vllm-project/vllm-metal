@@ -277,6 +277,41 @@ class TestMetalPlatform:
         MetalPlatform.check_and_update_config(first)
         MetalPlatform.check_and_update_config(second)
 
+    @pytest.mark.parametrize(
+        ("is_hybrid", "chunked_prefill", "option"),
+        [
+            (False, True, "--enable-chunked-prefill"),
+            (True, False, "--enable-prefix-caching"),
+        ],
+    )
+    def test_step_pooling_refuses_options_that_split_a_prompt(
+        self, is_hybrid, chunked_prefill, option
+    ) -> None:
+        """vLLM honors either flag when set, and the scheduler then hands the
+        STEP pooler part of a prompt, which stops the engine."""
+        config = self._detection_platform_config(model="llama", model_type="llama")
+        config.model_config.runner_type = "pooling"
+        config.model_config.pooler_config = SimpleNamespace(tok_pooling_type="STEP")
+        config.model_config.is_hybrid = is_hybrid
+        config.scheduler_config.enable_chunked_prefill = chunked_prefill
+        config.cache_config.enable_prefix_caching = True
+
+        with pytest.raises(NotImplementedError, match=option):
+            MetalPlatform.check_and_update_config(config)
+
+    def test_step_pooling_keeps_prefix_caching_without_hybrid_state(self) -> None:
+        """Only a hybrid model's prefix caching splits prompts."""
+        config = self._detection_platform_config(model="llama", model_type="llama")
+        config.model_config.runner_type = "pooling"
+        config.model_config.pooler_config = SimpleNamespace(tok_pooling_type="STEP")
+        config.model_config.is_hybrid = False
+        config.scheduler_config.enable_chunked_prefill = False
+        config.cache_config.enable_prefix_caching = True
+
+        MetalPlatform.check_and_update_config(config)
+
+        assert config.cache_config.enable_prefix_caching is True
+
     def test_moe_offload_is_accepted_on_the_draft_runner(self) -> None:
         """Metal runs the draft runner on the generate path."""
         config = self._detection_platform_config(model="llama", model_type="llama")

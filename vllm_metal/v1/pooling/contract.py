@@ -36,6 +36,10 @@ class DecoderPoolingSpan:
     num_tokens: int
     is_complete: bool
     pooling_params: PoolingParams
+    token_ids: tuple[int, ...] = ()
+    # Prompt position of the span's first row; > 0 after earlier chunks or a
+    # prefix-cache hit.
+    start_pos: int = 0
 
 
 @dataclass(frozen=True, slots=True)
