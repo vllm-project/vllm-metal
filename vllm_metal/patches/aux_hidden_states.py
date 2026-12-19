@@ -225,9 +225,10 @@ class NativeBackboneCapture:
     Looped models such as Inkling 2 tap execution visits rather than physical
     layer modules, and their ``TextModel.__call__`` returns the captures. The
     other mlx-vlm text models append decoder outputs to a caller's
-    ``hidden_sink`` instead, so they cannot tap the embeddings (ID 0).
-    Intercepting at ``owner.model`` covers both full-model forwards and
-    selective-logits backbone forwards without duplicating final norms.
+    ``hidden_sink`` instead, so they cannot tap the embeddings (ID 0) or the
+    normed final output (ID = layer count). Intercepting at ``owner.model``
+    covers both full-model forwards and selective-logits backbone forwards
+    without duplicating final norms.
     """
 
     def __init__(self, model: nn.Module, layer_ids: tuple[int, ...]) -> None:
@@ -244,12 +245,12 @@ class NativeBackboneCapture:
             else len(getattr(backbone, "layers", ()))
         )
         hidden_sink = "hidden_sink" in inspect.signature(backbone.__call__).parameters
-        min_tap = 1 if hidden_sink else 0
+        min_tap, top_tap = (1, max_tap - 1) if hidden_sink else (0, max_tap)
         if (
             not layer_ids
             or max_tap <= 0
             or len(set(layer_ids)) != len(layer_ids)
-            or any(type(i) is not int or i < min_tap or i > max_tap for i in layer_ids)
+            or any(type(i) is not int or i < min_tap or i > top_tap for i in layer_ids)
         ):
             raise ValueError(f"Invalid auxiliary layer IDs: {layer_ids}")
         self.layer_ids = layer_ids
