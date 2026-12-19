@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from itertools import accumulate
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import mlx.core as mx
 import numpy as np
@@ -37,6 +38,7 @@ from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec, QSAIndexerCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
+from vllm_metal.attention.impls import qsa
 from vllm_metal.attention.impls.qsa import (
     QSAPagedAttentionWrapper,
     paged_qsa_attention,
@@ -544,8 +546,53 @@ class TestQSASparseAttention:
             query_ends,
             scale=256**-0.5,
             group_size=4,
+            num_decode_tokens=4,
         )
         return out, contexts, queries, selected, query_ends, row_requests
+
+    @pytest.mark.parametrize(
+        ("decode_tokens", "q_heads", "dim", "dtype", "groups_per_row"),
+        [
+            (0, 16, 64, mx.bfloat16, 8),  # prefill
+            (1, 16, 64, mx.bfloat16, 8),  # mixed
+            (3, 16, 64, mx.bfloat16, 16),  # pure decode
+            (None, 16, 64, mx.bfloat16, 16),  # no scheduling metadata
+            (0, 6, 64, mx.bfloat16, 6),  # odd GQA ratio
+            (0, 16, 64, mx.float16, 16),
+            (0, 16, 512, mx.bfloat16, 16),
+        ],
+    )
+    def test_head_pairing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        decode_tokens: int | None,
+        q_heads: int,
+        dim: int,
+        dtype: mx.Dtype,
+        groups_per_row: int,
+    ) -> None:
+        # Identical outputs alone cannot detect a dispatch regression.
+        launch = Mock(wraps=qsa._sparse_attention_kernel())
+        monkeypatch.setattr(qsa, "_sparse_attention_kernel", lambda: launch)
+        q = mx.zeros((3, q_heads, dim), dtype)
+        k = mx.zeros((1, 4, 2, dim), dtype)
+        v = mx.contiguous(mx.broadcast_to(mx.array([1, 2], dtype)[:, None], k.shape))
+        out = paged_qsa_attention(
+            q,
+            k,
+            v,
+            mx.zeros((1, 1), mx.int32),
+            mx.zeros((3,), mx.int32),
+            mx.full((3, 1), -1, mx.int32),
+            mx.arange(1, 4, dtype=mx.int32),
+            scale=dim**-0.5,
+            group_size=4,
+            num_decode_tokens=decode_tokens,
+        )
+        assert launch.call_args.kwargs["grid"][1] == 3 * groups_per_row
+        assert mx.array_equal(
+            out, mx.repeat(v[:, :3].reshape(3, 2, dim), q_heads // 2, axis=1)
+        )
 
     def test_bf16_rows_equal_mlx_vlm_kernel_bit_for_bit(self) -> None:
         out, contexts, queries, selected, query_ends, row_requests = self._launch(
