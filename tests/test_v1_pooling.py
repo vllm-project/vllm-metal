@@ -1307,6 +1307,20 @@ class TestMetalPoolingCapabilities:
         ):
             load_encoder_pooling_backend(model_config)
 
+    def test_bge_m3_resolves_one_snapshot_for_backbone_and_sparse_head(self, tmp_path):
+        config, _ = _save_tiny_encoder_checkpoint(tmp_path, "BgeM3EmbeddingModel")
+        _save_bge_m3_sparse_head(tmp_path, config.hidden_size)
+        model_config = _bge_m3_model_config(
+            model="org/bge", revision="main", hf_config=config
+        )
+        hub = MagicMock()
+        hub.snapshot.return_value = hub.weights.return_value = tmp_path
+
+        load_encoder_pooling_backend(model_config, hub)
+
+        hub.snapshot.assert_called_once()
+        hub.weights.assert_called_once()
+
     @pytest.mark.parametrize("use_activation", [True, False])
     @pytest.mark.parametrize(
         "token_ids,kept_indices",

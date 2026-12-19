@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 from mlx_vlm.models.xlm_roberta import Model, ModelConfig
@@ -30,10 +31,9 @@ def supports_xlm_roberta_encoder(model_config: Any) -> bool:
     return model_type in _MODEL_TYPES
 
 
-def load_xlm_roberta_backend(
-    model_config: Any,
-    hub: HubCache = DEFAULT_HUB_CACHE,
-) -> LoadedEncoderBackend:
+def load_xlm_roberta_encoder(
+    model_config: Any, hub: HubCache
+) -> tuple[MLXVLMEncoderAdapter, Path]:
     hf_config = model_config.hf_config
     config = hf_config.to_dict()
     if model_config.quantization is not None or config.get("quantization") is not None:
@@ -51,15 +51,21 @@ def load_xlm_roberta_backend(
 
     args = ModelConfig.from_dict(config)
     model = Model(args)
-    load_encoder_checkpoint(model, model_config, hub)
+    model_path = load_encoder_checkpoint(model, model_config, hub)
+    return MLXVLMEncoderAdapter(model), model_path
 
-    encoder = MLXVLMEncoderAdapter(model)
+
+def load_xlm_roberta_backend(
+    model_config: Any,
+    hub: HubCache = DEFAULT_HUB_CACHE,
+) -> LoadedEncoderBackend:
+    encoder, _ = load_xlm_roberta_encoder(model_config, hub)
     pooling_backend = MetalEncoderPoolingBackend(
         PoolingConfigView(model_config),
         encoder,
     )
     return LoadedEncoderBackend(
         model=encoder,
-        model_args=asdict(args),
+        model_args=asdict(encoder.config),
         pooling_backend=pooling_backend,
     )

@@ -14,12 +14,11 @@ from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE, torch_to_mlx
 from vllm_metal.utils import indexed_shard_names
 
 
-def load_encoder_checkpoint(model: Any, model_config: Any, hub: HubCache) -> None:
-    """Load and materialize checkpoint weights in an encoder model."""
+def load_encoder_checkpoint(model: Any, model_config: Any, hub: HubCache) -> Path:
+    """Load the encoder weights and return the resolved checkpoint directory."""
     target_dtype = TORCH_TO_MLX_DTYPE[model_config.dtype]
-    weights = model.sanitize(
-        load_encoder_weights(encoder_model_path(model_config, hub))
-    )
+    model_path = encoder_model_path(model_config, hub)
+    weights = model.sanitize(load_encoder_weights(model_path))
     weights = {
         name: value.astype(target_dtype)
         if mx.issubdtype(value.dtype, mx.floating)
@@ -28,6 +27,7 @@ def load_encoder_checkpoint(model: Any, model_config: Any, hub: HubCache) -> Non
     }
     model.load_weights(list(weights.items()), strict=True)
     mx.eval(model.parameters())
+    return model_path
 
 
 def encoder_model_path(model_config: Any, hub: HubCache) -> Path:
