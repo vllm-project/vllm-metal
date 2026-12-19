@@ -46,10 +46,6 @@ def register_model_compat() -> None:
     if not isinstance(current_platform, MetalPlatform):
         return
 
-    # The platform plugin loads during vLLM import, before vllm.sampling_params
-    # is initialized; the general-plugin hook runs once vLLM is fully imported.
-    _patch_vllm_generation_config_stop_tokens()
-
     from transformers import AutoConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm.model_executor.models import ModelRegistry
@@ -136,7 +132,6 @@ def apply_compat_patches() -> None:
     _patch_mlx_lm_qwen35_text_model_type()
     _patch_mlx_lm_muse_glimmer_vision_keys()
     _patch_transformers_exaone4_config()
-    _patch_vllm_generation_config_stop_tokens()
 
 
 def _patch_torch_mps_empty_host_cache() -> None:
@@ -1230,43 +1225,6 @@ def _drop_muse_glimmer_vision_tensors(
         for key, value in weights.items()
         if not key.startswith(_MUSE_GLIMMER_VISION_PREFIXES)
     }
-
-
-def _patch_vllm_generation_config_stop_tokens() -> bool:
-    """Refresh ``SamplingParams.stop_token_ids_set`` after generation-config EOS.
-
-    ``update_from_generation_config`` adds extra ``eos_token_id`` values from a
-    checkpoint's ``generation_config.json`` to ``stop_token_ids``, but the
-    cached ``_stop_token_ids_set`` that the scheduler's stop check reads is
-    built once in ``SamplingParams.__post_init__`` and never refreshed. Muse
-    Glimmer 1.5 ends turns with ``<|eot|>`` (200008) from its generation config
-    while the tokenizer EOS is 200001, so without the refresh generation runs
-    to ``max_tokens``.
-
-    TODO: remove when the pinned vLLM refreshes the set.
-    """
-    try:
-        from vllm.sampling_params import SamplingParams
-    except ImportError as exc:
-        logger.debug("Skipping vLLM generation-config stop token patch: %s", exc)
-        return False
-    original = getattr(SamplingParams, "update_from_generation_config", None)
-    if original is None:
-        return False
-    if getattr(original, "_metal_generation_config_stop_patch", False):
-        return False
-
-    @wraps(original)
-    def update_from_generation_config(
-        self: Any, generation_config: dict[str, Any], eos_token_id: int | None = None
-    ) -> None:
-        original(self, generation_config, eos_token_id)
-        self._stop_token_ids_set = frozenset(self.stop_token_ids or ())
-
-    update_from_generation_config._metal_generation_config_stop_patch = True  # type: ignore[attr-defined]
-    SamplingParams.update_from_generation_config = update_from_generation_config
-    logger.debug("Patched vLLM generation-config stop token set")
-    return True
 
 
 def _patch_mlx_lm_qwen35_text_model_type() -> None:

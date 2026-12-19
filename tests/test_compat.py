@@ -269,11 +269,6 @@ class TestApplyCompatPatches:
             "_patch_mlx_lm_muse_glimmer_vision_keys",
             lambda: calls.append("muse_glimmer_vision"),
         )
-        monkeypatch.setattr(
-            compat,
-            "_patch_vllm_generation_config_stop_tokens",
-            lambda: calls.append("vllm_generation_config_stop"),
-        )
 
         compat.apply_compat_patches()
 
@@ -283,29 +278,7 @@ class TestApplyCompatPatches:
             "qwen3_flat_prefix",
             "minicpm4_model_type",
             "muse_glimmer_vision",
-            "vllm_generation_config_stop",
         ]
-
-
-def test_generation_config_eos_enters_scheduler_stop_set() -> None:
-    """A generation-config EOS beyond the tokenizer EOS must be a stop token.
-
-    Muse Glimmer 1.5 ends turns with ``<|eot|>`` (200008) while the tokenizer
-    EOS is ``<|end_of_text|>`` (200001). The scheduler stops on
-    ``stop_token_ids_set``; it must include the extra generation-config EOS.
-    """
-    from vllm import SamplingParams
-
-    compat._patch_vllm_generation_config_stop_tokens()
-    params = SamplingParams(temperature=0, max_tokens=8)
-    params.update_from_generation_config(
-        {"eos_token_id": [200001, 200008]}, eos_token_id=200001
-    )
-
-    assert params.eos_token_id == 200001
-    assert 200008 in params.stop_token_ids
-    assert 200008 in params.stop_token_ids_set
-    assert 200008 in params.all_stop_token_ids
 
 
 def test_muse_glimmer_sanitize_drops_prefixed_vision_tensors() -> None:
