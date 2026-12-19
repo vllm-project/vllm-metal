@@ -97,8 +97,10 @@ class AlignStateManager:
             )
         num_groups = len(state_block_ids[0]) if state_block_ids else 0
 
-        # Prefix caching materializes checkpoints. Without it, compact decode
-        # updates stay pending until a slot is copied, reset, or released.
+        # Publish prefix-cache updates before planning slot motion. Their
+        # evaluation is deferred to the checkpoint boundaries below. Without
+        # prefix caching, compact updates stay pending until a slot is copied,
+        # reset, or released.
         if self._prefix_caching:
             for state_cache in self._state_caches:
                 state_cache.apply_pending_states()
@@ -126,14 +128,22 @@ class AlignStateManager:
                     )
                 dst = row[dst_idx]
                 dst_ids.append(dst)
+                crosses_block = False
                 if num_computed == 0:
                     zero_ids.append(dst)
-                    continue
-                src_idx = (num_computed - 1) // self._block_size
-                src = row[src_idx]
-                if src != dst:
-                    copy_src.append(src)
-                    copy_dst.append(dst)
+                else:
+                    src_idx = (num_computed - 1) // self._block_size
+                    crosses_block = src_idx != dst_idx
+                    src = row[src_idx]
+                    if src != dst:
+                        copy_src.append(src)
+                        copy_dst.append(dst)
+                if self._prefix_caching and (
+                    crosses_block
+                    or num_scheduled > self._block_size
+                    or (num_computed + num_scheduled) % self._block_size == 0
+                ):
+                    self._needs_materialize = True
 
             # A freed block can come back in another kind's group, so every
             # cache lands its deferred writes to these blocks before they move.
@@ -148,7 +158,6 @@ class AlignStateManager:
             group_mappings.append(dst_ids)
 
         ctx.state_group_slot_mappings = tuple(group_mappings)
-        self._needs_materialize |= self._prefix_caching
 
     def extend_forward_eval_outputs(self, outputs: list[mx.array]) -> None:
         """Append authoritative state arrays that the forward mutates."""
@@ -166,11 +175,19 @@ class AlignStateManager:
         self._needs_materialize = False
 
     def materialize_pending_state(self) -> None:
-        """Force stable state arrays out of the lazy graph between steps."""
+        """Publish step updates and force checkpoint state when required.
+
+        Prefix-cache/KV-offload steps must scatter their updates before the
+        connector closes and queues this step's saves. Keep that publication
+        separate from the expensive whole-pool evaluation: ordinary decode
+        still leaves the arrays in the lazy forward graph until a checkpoint,
+        slot motion, or request release requires a host-visible barrier.
+        """
+        if self._prefix_caching or self._needs_materialize:
+            for state_cache in self._state_caches:
+                state_cache.apply_pending_states()
         if not self._needs_materialize:
             return
-        for state_cache in self._state_caches:
-            state_cache.apply_pending_states()
         mx.eval(
             *(
                 array
