@@ -11,6 +11,7 @@ Key contracts:
 - Outputs align with scheduler expectations for paged prefill and decode.
 """
 
+import inspect
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
@@ -160,6 +161,32 @@ def _lora_id_from_request_data(new_req: NewRequestData) -> int | None:
     if new_req.lora_request is None:
         return None
     return int(new_req.lora_request.lora_int_id)
+
+
+def _build_kv_connector_driver(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig | None, kv_caches: Any
+) -> ActiveKVConnector:
+    """MRv2's connector driver on vLLM 0.35 and 0.36.
+
+    0.36 also takes the KV cache config and an output copy stream. Only KV
+    checksums read them, and vLLM refuses KV checksums off CUDA, ROCm and XPU.
+    """
+    if "kv_cache_config" not in inspect.signature(ActiveKVConnector).parameters:
+        return ActiveKVConnector(vllm_config, kv_caches)
+    return ActiveKVConnector(vllm_config, kv_cache_config, kv_caches, None)  # type: ignore[call-arg]
+
+
+def _handle_kv_connector_preemptions(
+    connector: KVConnector, scheduler_output: SchedulerOutput
+) -> None:
+    """Drain the transfers that read pages this step may reuse.
+
+    vLLM 0.36 moves this out of the driver's pre_forward and no_forward, which
+    still do it on 0.35, where the driver has no handle_preemptions.
+    """
+    handle_preemptions = getattr(connector, "handle_preemptions", None)
+    if handle_preemptions is not None:
+        handle_preemptions(scheduler_output)
 
 
 @dataclass
@@ -1034,9 +1061,8 @@ class MetalModelRunner:
             )
         # MRv2's driver registers the caches it is given. The Metal connector
         # takes KVCacheStorage where upstream annotates a torch tensor dict.
-        self._kv_connector_driver = ActiveKVConnector(
-            self.vllm_config,
-            storage,  # type: ignore[arg-type]
+        self._kv_connector_driver = _build_kv_connector_driver(
+            self.vllm_config, storage.config, storage
         )
 
     def _kv_connector(self) -> KVConnector:
@@ -1057,7 +1083,9 @@ class MetalModelRunner:
         forward, so sync loads land before attention reads.
         """
         self._close_leaked_kv_connector_step()
-        self._kv_connector().pre_forward(scheduler_output)
+        connector = self._kv_connector()
+        _handle_kv_connector_preemptions(connector, scheduler_output)
+        connector.pre_forward(scheduler_output)
         self._kv_step_finished_req_ids = scheduler_output.finished_req_ids
 
     def _close_leaked_kv_connector_step(self) -> None:
@@ -3184,9 +3212,10 @@ class MetalModelRunner:
                 runtime = self._paged_attention_runtime
                 if runtime is not None:
                     runtime.materialize_pending_state()
-                # Handles preemptions, as pre_forward does on other steps.
                 self._close_leaked_kv_connector_step()
-                return self._kv_connector().no_forward(scheduler_output)
+                connector = self._kv_connector()
+                _handle_kv_connector_preemptions(connector, scheduler_output)
+                return connector.no_forward(scheduler_output)
             # Handles preemptions before opening the step.
             self._kv_connector_start_step(scheduler_output)
 
