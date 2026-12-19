@@ -189,14 +189,14 @@ def _no_room_message(kv_budget: int, request: int, min_pool: int) -> str:
     )
 
 
-def _paging_message(room: int, request: int, min_pool: int) -> str:
-    """Startup error when a paging machine has no room for one request and
-    one host chunk. Never advises --kv-offloading-size, which the user did
-    not set."""
+def _free_memory_message(room: int, request: int, min_pool: int) -> str:
+    """Startup error when free memory has no room for one request and one
+    host chunk. Never advises --kv-offloading-size, which the user did not
+    set."""
     left = (
-        "KV offloading on Metal: the machine is paging, and the memory left "
-        f"for KV cache and host pool ({room / 2**20:.1f} MiB) cannot hold one "
-        f"--max-model-len request ({request / 2**20:.1f} MiB)"
+        "KV offloading on Metal: the machine is short of free memory, and the "
+        f"memory left for KV cache and host pool ({room / 2**20:.1f} MiB) "
+        f"cannot hold one --max-model-len request ({request / 2**20:.1f} MiB)"
     )
     if request > room:
         # Not even one request fits, with or without offloading.
@@ -275,7 +275,7 @@ class _PagedAttentionPlan:
         if self.sized_down_by_probe:
             mitigations = [
                 "close other applications to free memory (the startup probe "
-                "saw this machine page memory out, so raising "
+                "found less free memory than the pool needs, so raising "
                 "--gpu-memory-utilization will not help)",
                 "use a smaller or more quantized model",
             ]
@@ -358,14 +358,17 @@ def kv_pool_bytes_after_probe(
     reserve_bytes: int,
     future_reserved_bytes: int,
     swap_tolerance_bytes: int,
+    automatic: bool,
 ) -> int:
     """Pool bytes to allocate after a commit probe.
 
-    The probe answers two different questions and only one of them is a reason
-    to give capacity back. If the kernel had to move memory out of the way, into
-    the compressor or out to swap, to fault the sample in, the machine has no
-    headroom *now*: a pool it cannot back is served from swap, so size it to
-    what is free, less ``reserve_bytes`` and less ``future_reserved_bytes``.
+    The cap is what is free, less ``reserve_bytes`` and less
+    ``future_reserved_bytes``. An ``automatic`` pool, sized from
+    ``--gpu-memory-utilization``, always gets it: the first request makes the
+    whole pool resident however few blocks it writes (#1198), so a pool larger
+    than free memory is served from swap. An explicit pool gets it only when
+    the kernel had to move memory into the compressor or out to swap to fault
+    the sample in, which the caller refuses.
 
     ``future_reserved_bytes`` is memory the engine will allocate later out of
     the same free pool -- the TurboQuant prefill workspace, the KV offload host
@@ -373,14 +376,8 @@ def kv_pool_bytes_after_probe(
     subtracting it is not double counting. Memory already allocated (the
     weights, the profiling buffers) is inside that measurement already and must
     not be subtracted again.
-
-    If the probe merely ran on a machine with less free memory than the plan
-    asks for, that is reported rather than acted on: the plan is a cap, not a
-    commitment. The lazy pool backs blocks as requests use them, and giving
-    back capacity an idle pool never needed is the regression the lazy
-    allocation exists to avoid.
     """
-    if probe.displaced_bytes <= swap_tolerance_bytes:
+    if not automatic and probe.displaced_bytes <= swap_tolerance_bytes:
         return plan_bytes
     cap = probe.available_before - reserve_bytes - future_reserved_bytes
     return min(plan_bytes, max(0, cap))
@@ -1222,7 +1219,7 @@ class WorkerCachePlanner:
 
         ``total`` is the room the probe sees for KV cache and pool together.
         The pool only shrinks. If one request and the smallest pool do not
-        fit, startup fails and says the machine is paging.
+        fit, startup fails and says the machine is short of free memory.
         """
         limits = self._auto_pool_limits(total, per_block_bytes)
         if limits is None:
@@ -1230,7 +1227,7 @@ class WorkerCachePlanner:
         cap, min_pool, request, extra = limits
         new_pool = min(pool, _bounded_pool(pool, cap, min_pool))
         if request and total - new_pool < request:
-            raise ValueError(_paging_message(total, request, min_pool))
+            raise ValueError(_free_memory_message(total, request, min_pool))
         if total < new_pool:
             # No request reserved (--max-model-len -1 or a block override) and
             # not even one chunk fits. Plan validation, or vLLM with the
@@ -1255,17 +1252,17 @@ class WorkerCachePlanner:
 
         The budget follows ``--gpu-memory-utilization`` against Metal's
         recommended working set, which knows nothing about what else is using
-        the machine, and the pool is allocated lazily, so a plan the machine
-        cannot hold stays invisible until a request writes a block -- by which
-        point it is a swap storm or a jetsam kill mid-generation. Forcing a
-        sample resident here makes the machine answer at load time, where the
+        the machine, and the pool only becomes resident at the first request,
+        so a plan the machine cannot hold stays invisible until then -- by
+        which point it is a swap storm or a jetsam kill mid-generation. Forcing
+        a sample resident here makes the machine answer at load time, where the
         answer is still cheap to act on, and it costs no RSS because
         ``probe_commit`` drops the sample again.
 
-        Only paging is acted on. Free memory below the plan is reported: the
-        pool backs blocks as requests use them, so an idle pool never needs the
-        capacity the plan allows, and shrinking to whatever happens to be free
-        today would hand back the capacity the lazy allocation exists to keep.
+        An automatic plan is capped at free memory less a reserve, because the
+        first request makes the whole pool resident. An explicit
+        ``--kv-cache-memory-bytes`` is refused if backing the sample paged, and
+        otherwise kept, with a warning when it is larger than free memory.
 
         Also returns the room the probe sees for KV cache and pool together
         when it shrank the plan, else None.
@@ -1301,13 +1298,14 @@ class WorkerCachePlanner:
             reserve_bytes=reserve_bytes,
             future_reserved_bytes=future_reserved_bytes,
             swap_tolerance_bytes=kv_swap_tolerance_bytes(probe.probed_bytes),
+            automatic=plan.explicit_kv_budget is None,
         )
         if fit >= plan.kv_budget:
             if plan.kv_budget > probe.available_before:
                 logger.warning(
                     "KV commit probe: the pool (%.2f GB) is larger than this "
-                    "machine's free memory (%.2f GB). An idle pool does not "
-                    "need those blocks; blocks a request writes will page. %s",
+                    "machine's free memory (%.2f GB). The first request makes "
+                    "the whole pool resident, so the machine will page. %s",
                     plan.kv_budget / 1e9,
                     probe.available_before / 1e9,
                     probe.describe(),
@@ -1333,11 +1331,13 @@ class WorkerCachePlanner:
         num_blocks = fit // plan.per_block_bytes
         logger.warning(
             "Paged attention: KV cache sized down from %.2f GB to %.2f GB "
-            "(%d blocks): the machine paged memory out to back a sample, so it "
+            "(%d blocks) to fit free memory less the %.2f GB held back. The "
+            "first request makes the whole pool resident, so this machine "
             "cannot hold what --gpu-memory-utilization=%.2f asks for. %s",
             plan.kv_budget / 1e9,
             fit / 1e9,
             num_blocks,
+            (reserve_bytes + future_reserved_bytes) / 1e9,
             plan.fraction,
             probe.describe(),
         )
