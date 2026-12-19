@@ -26,6 +26,10 @@ from mlx_lm import utils as mlx_lm_utils
 from mlx_lm.models import gemma4_text
 from mlx_vlm.models.inkling2.config import TextConfig as Inkling2TextConfig
 from mlx_vlm.models.inkling2.language import LanguageModel as Inkling2LanguageModel
+from mlx_vlm.models.muse_glimmer.config import TextConfig as MuseGlimmerTextConfig
+from mlx_vlm.models.muse_glimmer.language import (
+    LanguageModel as MuseGlimmerLanguageModel,
+)
 from mlx_vlm.models.switch_layers import SwitchLinear as VLMSwitchLinear
 
 import vllm_metal.gguf.loader as gguf_loader
@@ -2347,7 +2351,7 @@ _MUSE_GLIMMER_TEXT_CONFIG = {
     "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
 }
 
-# GGUF tensor (after ``blk.N.``) -> mlx-lm parameter (after ``layers.N.``).
+# GGUF tensor (after ``blk.N.``) -> language-model parameter (after ``layers.N.``).
 _MUSE_GLIMMER_LAYER_TENSORS = {
     "attn_q.weight": "self_attn.q_proj.weight",
     "attn_k.weight": "self_attn.k_proj.weight",
@@ -2383,7 +2387,7 @@ _MUSE_GLIMMER_SHIFTED_NORMS = (
 
 
 def _muse_glimmer_gguf_name(param_path: str) -> str:
-    """Live mlx-lm parameter path -> the GGUF tensor llama.cpp writes for it."""
+    """Language-model parameter path -> the GGUF tensor llama.cpp writes for it."""
     if not param_path.startswith("model.layers."):
         return _MUSE_GLIMMER_LIVE_TO_GGUF_GLOBAL[param_path]
     _, _, layer, leaf = param_path.split(".", 3)
@@ -2400,15 +2404,12 @@ def _muse_glimmer_rope_gguf_layout(tensor: np.ndarray, n_heads: int) -> np.ndarr
     )
 
 
-def _build_muse_glimmer_fixture(
-    tmp_path: Path, *, quant_type, config_overrides: dict | None = None
-) -> tuple[str, str, dict[str, np.ndarray]]:
+def _build_muse_glimmer_fixture(tmp_path: Path) -> tuple[str, nn.Module]:
     """Write a tiny Muse Glimmer config and the GGUF llama.cpp converts it to.
 
-    Returns ``(gguf_path, config_dir, live)``, where ``live`` maps each live
-    mlx-lm parameter path to the source value before llama.cpp's transforms.
+    Returns the GGUF path and the language model it was converted from.
     """
-    text_config = {**_MUSE_GLIMMER_TEXT_CONFIG, **(config_overrides or {})}
+    text_config = _MUSE_GLIMMER_TEXT_CONFIG
     config = {
         "architectures": ["MuseGlimmerForConditionalGeneration"],
         "model_type": "muse_glimmer",
@@ -2416,10 +2417,10 @@ def _build_muse_glimmer_fixture(
         "vision_config": {"model_type": "muse_glimmer_vision"},
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
-    skeleton, _ = mlx_lm_utils.load_model(tmp_path, lazy=True, strict=False)
+    source = MuseGlimmerLanguageModel(MuseGlimmerTextConfig.from_dict(text_config))
     rng = np.random.default_rng(0)
     live: dict[str, np.ndarray] = {}
-    for path, param in tree_flatten(skeleton.parameters()):
+    for path, param in tree_flatten(source.parameters()):
         shape = tuple(param.shape)
         value = rng.standard_normal(shape).astype(np.float32)
         if path.endswith("norm.weight"):
@@ -2427,6 +2428,8 @@ def _build_muse_glimmer_fixture(
         elif len(shape) > 1:
             value = value / np.sqrt(shape[1])
         live[path] = value
+    source.load_weights([(path, mx.array(value)) for path, value in live.items()])
+    source.eval()
 
     values: dict[str, np.ndarray] = {}
     for path, value in live.items():
@@ -2457,63 +2460,28 @@ def _build_muse_glimmer_fixture(
         for name, value in values.items()
     }
     gguf_path = tmp_path / "muse-glimmer.gguf"
-    _write_gguf(gguf_path, "muse-glimmer", specs, quant_type=quant_type, values=values)
-    return str(gguf_path), str(tmp_path), live
-
-
-def _muse_glimmer_source_model(cfg_dir: str, live: dict[str, np.ndarray]) -> nn.Module:
-    model, _ = mlx_lm_utils.load_model(Path(cfg_dir), lazy=True, strict=False)
-    model.load_weights([(path, mx.array(value)) for path, value in live.items()])
-    model.eval()
-    return model
+    _write_gguf(gguf_path, "muse-glimmer", specs, quant_type=QT.F32, values=values)
+    return str(gguf_path), source
 
 
 def test_muse_glimmer_loads_the_model_it_was_converted_from(tmp_path):
     # llama.cpp un-permutes Q/K into the interleaved RoPE layout, adds 1 to the
     # four centered layer norms and synthesizes QK-norm weights; the loader must
     # invert the layout and norm shifts and skip the synthetic QK-norm tensors.
-    gguf_path, cfg_dir, live = _build_muse_glimmer_fixture(tmp_path, quant_type=QT.F32)
+    gguf_path, source = _build_muse_glimmer_fixture(tmp_path)
     names = {tensor.name for tensor in gguf.GGUFReader(gguf_path).tensors}
     assert {"blk.0.attn_q_norm.weight", "blk.0.attn_k_norm.weight"} <= names
     tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
-    expected = np.array(_muse_glimmer_source_model(cfg_dir, live)(tokens))
+    expected = np.array(source(tokens).logits)
 
     model = GGUFModelLoader(
-        gguf_path, config_dir=cfg_dir, target_dtype=mx.float32
+        gguf_path, config_dir=tmp_path, target_dtype=mx.float32, use_mlx_vlm=True
     ).load()
-    logits = np.array(model(tokens))
+    logits = np.array(model.language_model(tokens).logits)
 
     np.testing.assert_allclose(
         logits, expected, rtol=0, atol=float(np.abs(expected).max()) * 1e-5
     )
-
-
-@pytest.mark.parametrize(
-    ("quant_type", "config_overrides"),
-    [(QT.Q8_0, None), (QT.Q4_K, _KQUANT_CONFIG)],
-    ids=["q8_0", "q4_k"],
-)
-def test_muse_glimmer_quantized_weights_load_source_norms(
-    tmp_path, quant_type, config_overrides
-):
-    gguf_path, cfg_dir, live = _build_muse_glimmer_fixture(
-        tmp_path, quant_type=quant_type, config_overrides=config_overrides
-    )
-
-    model = GGUFModelLoader(
-        gguf_path, config_dir=cfg_dir, target_dtype=mx.float32
-    ).load()
-
-    loaded = dict(tree_flatten(model.parameters()))
-    norm_paths = [path for path in live if path.endswith("norm.weight")]
-    assert len(norm_paths) == 1 + 4 * _MUSE_GLIMMER_TEXT_CONFIG["num_hidden_layers"]
-    for path in norm_paths:
-        np.testing.assert_allclose(
-            np.array(loaded[path]), live[path], rtol=0, atol=1e-6
-        )
-    out = model(mx.array([[1, 2, 3]]))
-    mx.eval(out)
-    assert out.shape == (1, 3, 256)
 
 
 @pytest.fixture

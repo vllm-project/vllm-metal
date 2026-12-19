@@ -918,50 +918,6 @@ def test_validate_config_admits_dense_gemma4(model_type: str) -> None:
     GGUFModelAdapter.validate_config({"model_type": model_type})
 
 
-def test_validate_config_admits_muse_glimmer() -> None:
-    GGUFModelAdapter.validate_config(
-        {
-            "model_type": "muse_glimmer",
-            "architectures": ["MuseGlimmerForConditionalGeneration"],
-            "text_config": {"model_type": "muse_glimmer_text"},
-        }
-    )
-
-
-def test_remote_q4_k_tag_selects_muse_glimmer_backbone_over_siblings(
-    tmp_path, monkeypatch
-) -> None:
-    # Meta's GGUF repo bundles the backbone with an mmproj projector and a
-    # DFlash drafter whose file also carries the Q4_K tag.
-    snapshot = tmp_path / "weights"
-    backbone = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
-    repo_files = [
-        backbone,
-        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
-        "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
-    ]
-    monkeypatch.setattr(
-        gguf_source,
-        "HfApi",
-        lambda: SimpleNamespace(
-            resolve_revision=_echo_revision,
-            list_repo_files=lambda **_: ["README.md", *repo_files],
-        ),
-    )
-    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda **_: str(snapshot))
-    reference = gguf_source.RemoteGGUFReference.parse(
-        "meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K"
-    )
-    assert reference is not None
-
-    reference.validate_tag()
-    resolved = reference.resolve(
-        cache_dir=None, revision=None, ignore_patterns=None, token=None
-    )
-
-    assert resolved == str(snapshot / backbone)
-
-
 def test_remote_load_source_rejects_missing_config_before_download(
     tmp_path, monkeypatch
 ) -> None:

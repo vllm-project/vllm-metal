@@ -1286,6 +1286,39 @@ class TestModelLifecycle:
         assert runner.model is text_model
         assert loader_use_mlx_vlm == [True]
 
+    def test_muse_glimmer_text_only_load_keeps_the_language_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Text-only Glimmer loads mlx-vlm's composite lazily and serves its
+        language model, so the vision tower's weights are never read."""
+        language_model = SimpleNamespace(
+            model=SimpleNamespace(layers=[]), parameters=dict
+        )
+        composite = SimpleNamespace(
+            language_model=language_model, vision_tower=object()
+        )
+        lazy_loads: list[bool] = []
+
+        def _load_vlm(_model_path: Path, *, lazy: bool) -> object:
+            lazy_loads.append(lazy)
+            return composite
+
+        monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", _load_vlm)
+        monkeypatch.setattr(
+            "huggingface_hub.snapshot_download", lambda repo_id, **_: str(repo_id)
+        )
+        model_config = _runner_model_config(
+            hf_config=SimpleNamespace(model_type="muse_glimmer")
+        )
+        lifecycle, _ = _make_lifecycle(model_config=model_config)
+
+        model = lifecycle._load_generation_model(
+            "stub-model", False, model_config=model_config
+        )
+
+        assert model is language_model
+        assert lazy_loads == [True]
+
     def test_non_gguf_model_does_not_route_or_import_gguf(
         self,
         monkeypatch: pytest.MonkeyPatch,

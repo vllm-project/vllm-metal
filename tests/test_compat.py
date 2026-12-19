@@ -264,11 +264,6 @@ class TestApplyCompatPatches:
             "_patch_mlx_lm_minicpm4_model_type",
             lambda: calls.append("minicpm4_model_type"),
         )
-        monkeypatch.setattr(
-            compat,
-            "_patch_mlx_lm_muse_glimmer_vision_keys",
-            lambda: calls.append("muse_glimmer_vision"),
-        )
 
         compat.apply_compat_patches()
 
@@ -277,49 +272,7 @@ class TestApplyCompatPatches:
             "qwen35_fp8",
             "qwen3_flat_prefix",
             "minicpm4_model_type",
-            "muse_glimmer_vision",
         ]
-
-
-def test_muse_glimmer_sanitize_drops_prefixed_vision_tensors() -> None:
-    """Meta's composite Muse Glimmer exports nest vision tensors under model.*.
-
-    The text-only mlx_lm port must drop them so strict loading accepts the
-    checkpoint, while keeping the nested language-model weights.
-    """
-    import mlx.core as mx
-    from mlx_lm.models import muse_glimmer
-
-    compat._patch_mlx_lm_muse_glimmer_vision_keys()
-    model = muse_glimmer.Model(
-        muse_glimmer.ModelArgs(
-            hidden_size=32,
-            num_hidden_layers=1,
-            intermediate_size=32,
-            num_attention_heads=2,
-            num_key_value_heads=1,
-            head_dim=16,
-            vocab_size=16,
-        )
-    )
-    embedding = mx.zeros((16, 32))
-    sanitized = model.sanitize(
-        {
-            "model.vision_tower.layers.0.attn.q_proj.weight": mx.zeros((16, 16)),
-            "model.vision_adapter.fc1.weight": mx.zeros((16, 16)),
-            "model.vision_projection.weight": mx.zeros((16, 16)),
-            "model.perception_emb_norm.weight": mx.zeros((32,)),
-            "model.language_model.embed_tokens.weight": embedding,
-            "model.language_model.layers.0.self_attn.q_proj.weight": mx.zeros((32, 32)),
-            "lm_head.weight": embedding,
-        }
-    )
-
-    assert set(sanitized) == {
-        "model.embed_tokens.weight",
-        "model.layers.0.self_attn.q_proj.weight",
-        "lm_head.weight",
-    }
 
 
 # vLLM's own LFM3 registrations (vllm/model_executor/models/registry.py).

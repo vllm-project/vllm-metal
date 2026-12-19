@@ -232,9 +232,9 @@ class GGUFModelAdapter:
         "controllers.mlp.forget_weight": "loop_ffn_ctrl_forget.weight",
     }
 
-    # gguf-py releases predate llama.cpp's muse-glimmer arch, so mlx-lm's Muse
-    # Glimmer text model maps onto the tensor names conversion/muse_glimmer.py
-    # writes (gguf-py MODEL_TENSOR names).
+    # gguf-py releases predate llama.cpp's muse-glimmer arch, so mlx-vlm's Muse
+    # Glimmer language model maps onto the tensor names
+    # conversion/muse_glimmer.py writes (gguf-py MODEL_TENSOR names).
     _MUSE_GLIMMER_PARAM_TO_GGUF: Mapping[str, str] = {
         "self_attn.q_proj.weight": "attn_q.weight",
         "self_attn.k_proj.weight": "attn_k.weight",
@@ -262,8 +262,8 @@ class GGUFModelAdapter:
         ),
         # conversion/muse_glimmer.py adds 1 to the four centered layer norms
         # and un-permutes Q/K into llama.cpp's interleaved RoPE layout. It also
-        # synthesizes QK-norm weights that absorb qk_scale_factor; mlx-lm's
-        # port applies the weightless QK norm and query scale inline instead.
+        # synthesizes QK-norm weights that absorb qk_scale_factor; mlx-vlm's
+        # port applies the weightless QK norm and query scale itself.
         "muse_glimmer": GGUFArchSpec(
             layer_transforms={
                 "attn_norm.weight": _ShiftedByOne(),

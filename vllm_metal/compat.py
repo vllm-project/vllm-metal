@@ -130,7 +130,6 @@ def apply_compat_patches() -> None:
     _patch_mlx_lm_d3_weight_layout()
     _patch_mlx_lm_minicpm4_model_type()
     _patch_mlx_lm_qwen35_text_model_type()
-    _patch_mlx_lm_muse_glimmer_vision_keys()
     _patch_transformers_exaone4_config()
 
 
@@ -1158,73 +1157,6 @@ def _patch_mlx_lm_minicpm4_model_type() -> None:
         return
 
     MODEL_REMAPPING.setdefault("minicpm4", "minicpm")
-
-
-def _patch_mlx_lm_muse_glimmer_vision_keys() -> bool:
-    """Let mlx_lm load Meta's composite Muse Glimmer checkpoints text-only.
-
-    Meta's exports (``meta-models/Muse-Glimmer-30B`` and
-    ``Muse-Glimmer-1.5-30B``) keep the text tower under
-    ``model.language_model.*`` beside ``model.vision_tower.*``,
-    ``model.vision_adapter.*``, ``model.vision_projection.*`` and
-    ``model.perception_emb_norm.*``. mlx_lm's text-only ``muse_glimmer`` port
-    drops the unprefixed vision tensors its own conversions write, but not the
-    ``model.``-prefixed ones, so strict loading rejects the official layout.
-    Drop the vision tensors before upstream ``sanitize`` remaps the backbone.
-
-    TODO: remove when the pinned mlx_lm's ``muse_glimmer.Model.sanitize``
-    drops the prefixed vision tensors too.
-    """
-    from importlib import import_module
-    from importlib.util import find_spec
-
-    if find_spec("mlx_lm.models.muse_glimmer") is None:
-        return False
-    try:
-        muse_glimmer = import_module("mlx_lm.models.muse_glimmer")
-    except ImportError as exc:
-        logger.warning(
-            "Could not import mlx_lm.models.muse_glimmer while installing the "
-            "Muse Glimmer compatibility patch: %s",
-            exc,
-        )
-        return False
-    model_cls = getattr(muse_glimmer, "Model", None)
-    if model_cls is None:
-        logger.warning(
-            "Could not install the Muse Glimmer compatibility patch: "
-            "mlx_lm.models.muse_glimmer has no Model class."
-        )
-        return False
-    patched = _wrap_model_sanitize(
-        model_cls,
-        "_vllm_metal_muse_glimmer_vision_patch",
-        _drop_muse_glimmer_vision_tensors,
-    )
-    if patched:
-        logger.debug("Patched mlx_lm Muse Glimmer composite checkpoint loading")
-    return patched
-
-
-_MUSE_GLIMMER_VISION_PREFIXES = (
-    "model.vision_tower.",
-    "model.vision_adapter.",
-    "model.vision_projection.",
-    "model.perception_emb_norm.",
-)
-
-
-def _drop_muse_glimmer_vision_tensors(
-    model: Any, weights: Mapping[str, Any]
-) -> Mapping[str, Any]:
-    """Drop the vision bundle from Meta's composite Muse Glimmer layout."""
-    if not any(key.startswith(_MUSE_GLIMMER_VISION_PREFIXES) for key in weights):
-        return weights
-    return {
-        key: value
-        for key, value in weights.items()
-        if not key.startswith(_MUSE_GLIMMER_VISION_PREFIXES)
-    }
 
 
 def _patch_mlx_lm_qwen35_text_model_type() -> None:
