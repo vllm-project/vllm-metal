@@ -4,7 +4,7 @@
 The weekly benchmark workflow runs it once per model with a fixed KV pool, so
 the numbers compare across weeks. Each run records available memory and swap
 next to the numbers, because a pool larger than free memory slows serving.
-A run fails when any request fails.
+Every request must complete with the requested number of output tokens.
 
     python -m tools.benchmark.serving_benchmark run --model Qwen/Qwen3-0.6B \
         --output-dir results/kv-8gib --kv-cache-memory-bytes 8589934592
@@ -25,14 +25,16 @@ from tools.check_parity import local_checkpoint, serving
 
 GIB = 2**30
 MAX_MODEL_LEN = 9216
+NUM_PROMPTS = 8
+OUTPUT_LEN = 128
 # A KV pool larger than free memory can make each output token many times slower.
 BENCH_TIMEOUT_S = 600
 SERVE_ARGS = ["--served-model-name", "bench", "--max-num-batched-tokens", "2048"]
 BENCH_ARGS = [
     "--served-model-name", "bench", "--backend", "openai",
     "--endpoint", "/v1/completions", "--dataset-name", "random",
-    "--random-input-len", "8192", "--random-output-len", "128",
-    "--random-range-ratio", "0", "--num-prompts", "8", "--num-warmups", "2",
+    "--random-input-len", "8192", "--random-output-len", str(OUTPUT_LEN),
+    "--random-range-ratio", "0", "--num-prompts", str(NUM_PROMPTS), "--num-warmups", "2",
     "--request-rate", "inf", "--max-concurrency", "1", "--ignore-eos",
     "--temperature", "0", "--seed", "713",
     "--percentile-metrics", "ttft,tpot,e2el", "--metric-percentiles", "50,95,99",
@@ -45,6 +47,17 @@ def memory() -> dict[str, float]:
         "available_gib": psutil.virtual_memory().available / GIB,
         "swap_used_gib": psutil.swap_memory().used / GIB,
     }
+
+
+def _workload_error(result: dict) -> str | None:
+    # A successful HTTP response can still contain a short completion.
+    if result["failed"]:
+        return f"{result['failed']} of {result['num_prompts']} requests failed"
+    if result["completed"] != NUM_PROMPTS:
+        return f"Expected {NUM_PROMPTS} completions, got {result['completed']}"
+    if result["output_lens"] != [OUTPUT_LEN] * NUM_PROMPTS:
+        return f"Expected {OUTPUT_LEN} tokens per request, got {result['output_lens']}"
+    return None
 
 
 def run(model: str, output_dir: Path, kv_cache_memory_bytes: int) -> None:
@@ -81,15 +94,15 @@ def run(model: str, output_dir: Path, kv_cache_memory_bytes: int) -> None:
             (output_dir / "memory.json").write_text(json.dumps(record, indent=1) + "\n")
     # vllm bench serve exits 0 even when requests fail.
     result = json.loads((output_dir / "result.json").read_text())
-    if result["failed"]:
-        sys.exit(f"{result['failed']} of {result['num_prompts']} requests failed")
+    if error := _workload_error(result):
+        sys.exit(error)
 
 
 def summarize(directory: Path, *, title: str) -> str:
     lines = [
         f"### {title}",
-        "\n8 prompts, 8192 input and 128 output tokens, one at a time "
-        "(docs/benchmarking-macos.md).\n",
+        f"\n{NUM_PROMPTS} prompts, 8192 input and {OUTPUT_LEN} output tokens, "
+        "one at a time (docs/benchmarking-macos.md).\n",
         "| Run | Startup (s) | TTFT p50 (ms) | TPOT p50 (ms) | Output tok/s "
         "| Available at start (GiB) | Swap used, start → end (GiB) |",
         "|---|---:|---:|---:|---:|---:|---|",
@@ -104,8 +117,8 @@ def summarize(directory: Path, *, title: str) -> str:
         result = json.loads(result_path.read_text()) if result_path.exists() else None
         if result is None:
             metrics = "No result | |"
-        elif result["failed"]:
-            metrics = f"{result['failed']} of {result['num_prompts']} failed | |"
+        elif error := _workload_error(result):
+            metrics = f"{error} | |"
         else:
             metrics = (
                 f"{result['median_ttft_ms']:.0f} | {result['median_tpot_ms']:.2f} "

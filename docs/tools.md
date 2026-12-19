@@ -86,3 +86,6 @@ then the PR back to back on the same Mac. The `Benchmark` check links to one
 table per model with both runs. The PR runs as its branch stands, so merge
 `main` into it first, or the table also shows whatever `main` gained since.
 Each side runs once, and small differences can be run-to-run variation.
+
+All 8 requests must return 128 tokens apiece. If a run falls short or exceeds
+that limit, it fails and the summary replaces latency and throughput with the error.
