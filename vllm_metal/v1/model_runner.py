@@ -138,6 +138,7 @@ from vllm_metal.v1.spec_decode.proposer import (
     PendingDraftTokens,
     ProposeContext,
 )
+from vllm_metal.v1.spec_decode.qwen_mtp import QwenMTPProposer, is_qwen_mtp
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 if TYPE_CHECKING:
@@ -737,6 +738,10 @@ class MetalModelRunner:
             # same device budget. Cache views bind after scheduler planning.
             self._drafter = BlockDraftProposer.build(self)
             self._aux_capture = self._drafter.target_capture(self._forward_model)
+        elif is_qwen_mtp(spec):
+            # Load before memory profiling so the MTP weights count against
+            # the device budget; its paged KV binds after scheduler planning.
+            self._drafter = QwenMTPProposer.build(self)
         elif spec is not None and spec.method == "draft_model":
             self._drafter = DraftModelProposer.build(
                 hub=HubCache.from_config(self.vllm_config, draft=True),
@@ -1356,6 +1361,11 @@ class MetalModelRunner:
             return
         if Gemma4MTPAssistantSource.is_gemma4_mtp(spec):
             self._drafter = Gemma4MTPProposer(self)
+        elif is_qwen_mtp(spec):
+            # Built in load_model() and bound to scheduler KV immediately
+            # before this call.
+            if not isinstance(self._drafter, QwenMTPProposer):
+                raise RuntimeError("Qwen MTP was not loaded before cache planning")
         elif spec.method in ("dflash", "dspark"):
             from vllm_metal.v1.spec_decode.block_draft_proposer import (
                 BlockDraftProposer,
@@ -1383,7 +1393,8 @@ class MetalModelRunner:
         else:
             raise NotImplementedError(
                 f"Speculative method {spec.method!r} is not supported on Metal "
-                "(supported: Gemma4 MTP, draft_model, ngram, dflash, dspark)."
+                "(supported: Gemma4 MTP, Qwen3.5 MTP, draft_model, ngram, dflash, "
+                "dspark)."
             )
 
     def get_draft_model_stats(self) -> dict[str, int] | None:
