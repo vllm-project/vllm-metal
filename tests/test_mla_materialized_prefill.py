@@ -766,3 +766,157 @@ def test_batched_decode_matches_single_request(
         rtol=2e-3,
         atol=2e-3,
     )
+
+
+def _mixed_step_ctx(
+    tables: list[list[int]], entries: list[tuple[int, int]]
+) -> pac.PagedAttentionContext:
+    slots = [
+        tbl[(p + k) // _BLK] * _BLK + (p + k) % _BLK
+        for tbl, (p, q) in zip(tables, entries, strict=True)
+        for k in range(q)
+    ]
+    return pac.PagedAttentionContext(
+        slot_mapping=slots,
+        block_tables=tables,
+        context_lens=[p + q for p, q in entries],
+        cu_seqlens=[0] + [int(c) for c in np.cumsum([q for _, q in entries])],
+        offsets=[p for p, _ in entries],
+    )
+
+
+@pytest.mark.parametrize(
+    ("quantize", "entries", "expected_reqs", "expect_slice"),
+    [
+        (False, [(25, 1), (0, 20), (12, 1), (0, 1)], (0, 2), False),
+        (True, [(25, 1), (0, 20), (12, 1), (0, 1)], (0, 2), False),
+        (False, [(25, 1), (12, 1), (0, 20), (0, 1)], (0, 1), True),
+        (False, [(7, 1), (18, 3), (12, 1), (0, 1)], (0, 2), False),
+    ],
+    ids=[
+        "dense-materialized",
+        "quantized-materialized",
+        "contiguous-slice",
+        "non-materialized",
+    ],
+)
+def test_mixed_prefill_decode_kernel_matches_sdpa(
+    quantize: bool,
+    entries: list[tuple[int, int]],
+    expected_reqs: tuple[int, ...],
+    expect_slice: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed prefill/continuation + decode batches match SDPA and route only
+    cached singletons (ctx_len > 1) via one MQA plan shared across layers."""
+    tables = [[0, 1], [2, 3], [4, 5], [6]]
+    inner, _, _ = _make(quantize=quantize, num_blocks=1)
+    mx.random.seed(11)
+    init_cache = (mx.random.normal((7, _BLK, _KVL + _ROPE)) * 0.1).astype(mx.float16)
+    n_tok = sum(q for _, q in entries)
+    x1 = (mx.random.normal((1, n_tok, _HID)) * 0.2).astype(mx.float16)
+    x2 = (mx.random.normal((1, len(entries), _HID)) * 0.2).astype(mx.float16)
+    mx.eval(init_cache, x1, x2)
+
+    def run(use_kernel: bool) -> tuple[mx.array, mx.array, object]:
+        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", use_kernel)
+        cache = MLAPagedLatentCache(2, _KVL + _ROPE, 7, _BLK, dtype=mx.float16)
+        cache.latent_caches[0] = mx.array(init_cache)
+        cache.latent_caches[1] = mx.array(init_cache)
+        w0 = MLAPagedAttentionWrapper(inner, 0, cache)
+        w1 = MLAPagedAttentionWrapper(inner, 1, cache)
+        ctx1 = _mixed_step_ctx(tables, entries)
+        pac.set_context(ctx1)
+        out1 = w0(x1)
+        plan0 = ctx1.mla_metadata.mqa_plan if ctx1.mla_metadata else None
+        out1_l1 = w1(x1)
+        plan1 = ctx1.mla_metadata.mqa_plan if ctx1.mla_metadata else None
+        assert plan1 is plan0
+        pac.set_context(_mixed_step_ctx(tables, [(p + q, 1) for p, q in entries]))
+        out2 = w0(x2)
+        mx.eval(out1, out1_l1, out2)
+        return out1, out2, plan0
+
+    ref1, ref2, ref_plan = run(False)
+    got1, got2, got_plan = run(True)
+    assert ref_plan is None
+    assert got_plan is not None and got_plan.req_indices == expected_reqs
+    assert isinstance(got_plan.q_selector, slice) is expect_slice
+    atol = 6e-2 if quantize else 2e-2
+    np.testing.assert_allclose(np.array(got1), np.array(ref1), rtol=1e-2, atol=atol)
+    np.testing.assert_allclose(np.array(got2), np.array(ref2), rtol=1e-2, atol=atol)
+
+
+def test_fresh_singleton_stays_off_decode_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fresh singletons (ctx_len == 1) stay off Metal MQA and legacy SDPA batching."""
+    monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    inner, _, wrapper = _make(quantize=False, num_blocks=20)
+
+    def fail(*args, **kwargs):
+        pytest.fail("fresh singleton hit decode batch path")
+
+    monkeypatch.setattr("vllm_metal.metal.metal_mla_paged_attention", fail)
+    monkeypatch.setattr(MLAPagedAttentionWrapper, "_absorbed_decode_batch", fail)
+
+    pure_ctx = _mixed_step_ctx([[0]], [(0, 1)])
+    assert not wrapper._can_use_kernel(inner, wrapper._mla_latent_cache, pure_ctx)
+    mixed_ctx = _mixed_step_ctx([[i] for i in range(17)], [(0, 1)] * 16 + [(0, 16)])
+    for ctx in (pure_ctx, mixed_ctx):
+        n_tok = len(ctx.slot_mapping)
+        pac.set_context(ctx)
+        out = wrapper(mx.random.normal((1, n_tok, _HID)).astype(mx.float16))
+        mx.eval(out)
+        assert out.shape == (1, n_tok, _HID)
+        assert ctx.mla_metadata is not None and ctx.mla_metadata.mqa_plan is None
+
+
+def test_quantized_mixed_batch_shared_padded_cache_matches_dense(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4-bit mixed prefill+decode on a shared padded KV pool matches dense cache."""
+    from tests.stub_runner import initialize_hybrid_runtime, make_bailing_hybrid_plan
+    from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+
+    monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    inner, _, dense_wrapper = _make(quantize=True, num_blocks=12)
+    runtime = HybridPagedAttentionRuntime(
+        hybrid_plan=make_bailing_hybrid_plan(2, head_dim=128), dtype=mx.float16
+    )
+    initialize_hybrid_runtime(
+        runtime, 12, block_size=_BLK, head_dim=_KVL + _ROPE, mla=True
+    )
+    assert runtime.kv_cache.has_strided_pages is True
+    shared_wrapper = MLAPagedAttentionWrapper(inner, 0, runtime.kv_cache)
+
+    step_specs = [
+        ([[0, 1], [2]], [(0, 20), (0, 5)]),
+        ([[0, 1], [3], [2], [4]], [(20, 1), (0, 16), (5, 1), (0, 1)]),
+        ([[0, 1], [3, 5], [2], [4]], [(21, 1), (16, 1), (6, 1), (1, 1)]),
+    ]
+    mx.random.seed(77)
+    xs = [
+        (mx.random.normal((1, sum(q for _, q in entries), _HID)) * 0.2).astype(
+            mx.float16
+        )
+        for _, entries in step_specs
+    ]
+
+    def run(wrapper: MLAPagedAttentionWrapper) -> list[mx.array]:
+        ctxs = [_mixed_step_ctx(t, e) for t, e in step_specs]
+        outs = []
+        for ctx, x in zip(ctxs, xs, strict=True):
+            pac.set_context(ctx)
+            outs.append(wrapper(x))
+        mx.eval(*outs)
+        assert ctxs[1].mla_metadata is not None
+        assert ctxs[1].mla_metadata.mqa_plan is not None
+        return outs
+
+    try:
+        dense_outs, shared_outs = run(dense_wrapper), run(shared_wrapper)
+        for got, ref in zip(shared_outs[1:], dense_outs[1:], strict=True):
+            np.testing.assert_array_equal(np.array(got), np.array(ref))
+    finally:
+        runtime.release_kv_memory()
