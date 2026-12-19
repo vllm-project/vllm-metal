@@ -392,6 +392,8 @@ class MetalModelRunner:
 
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        masked = self.model_config.masked_token_ids
+        self._masked_token_ids = mx.array(masked, dtype=mx.int32) if masked else None
         self.cache_config = vllm_config.cache_config
         self.scheduler_config = vllm_config.scheduler_config
         self.use_async_scheduling = bool(self.scheduler_config.async_scheduling)
@@ -1882,6 +1884,18 @@ class MetalModelRunner:
         self._native_sampling_step += 1
         return key
 
+    def _mask_sampling_logits(self, logits: mx.array) -> mx.array:
+        """Return ``logits`` with the ``--masked-token-ids`` columns at -inf.
+
+        Builds a new array: item assignment would also change every other
+        reference to ``logits``, including the rows prompt logprobs read.
+        """
+        if self._masked_token_ids is None:
+            return logits
+        banned = mx.zeros((logits.shape[-1],), dtype=mx.bool_)
+        banned[self._masked_token_ids] = True
+        return mx.where(banned, -float("inf"), logits)
+
     def _sample_paged_batch(
         self,
         grammar_output: GrammarOutput | None = None,
@@ -1970,6 +1984,10 @@ class MetalModelRunner:
         # is a redundant per-step sync.
         if target_hidden_states is not None:
             mx.eval(logits, target_hidden_states)
+
+        # Prompt logprobs score the unmasked rows, as upstream does.
+        prompt_logits = logits
+        logits = self._mask_sampling_logits(logits)
 
         # ---- apply structured output bitmask if present ----
         if grammar_output is not None:
@@ -2120,7 +2138,7 @@ class MetalModelRunner:
         self._gather_prefill_prompt_logprobs(
             batch,
             prefill_reqs,
-            logits,
+            prompt_logits,
             logits_cu_seqlens,
             num_decode_segments,
         )
@@ -3334,7 +3352,7 @@ class MetalModelRunner:
         self._draft_token_ids = None
 
         tokens = SamplingBatch.native_sample_tokens(
-            logits[0, : len(decode_reqs), :],
+            self._mask_sampling_logits(logits[0, : len(decode_reqs), :]),
             [state.sampling_params for _, state in decode_reqs],
             next_native_rng_key=(
                 self._next_native_sample_key if self._native_sampling_enabled else None

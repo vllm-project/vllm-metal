@@ -31,6 +31,7 @@ class Mode(Enum):
     MOE_OFFLOAD = "MoE expert offloading"
     TURBOQUANT = "TurboQuant"
     KV_OFFLOAD = "KV offloading"
+    MASKED_TOKEN_IDS = "masked token ids"
     # Both a feature of the generate runner and a path for the features above.
     PIPELINE_PARALLEL = "pipeline parallelism"
     DATA_PARALLEL = "data parallelism"
@@ -80,6 +81,11 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
     # cap the same disk root and evict the others' files. The connector takes
     # one full-attention KV group; diffusion models add a sliding-window one.
     Mode.KV_OFFLOAD: frozenset(),
+    # The generate runner masks its sampling logits, and each data-parallel
+    # replica runs its own. MPS runs vLLM's own model runner, which applies the
+    # mask. The STT and diffusion samplers do not, and pipeline parallelism is
+    # untested with it.
+    Mode.MASKED_TOKEN_IDS: frozenset({Mode.MPS, Mode.DATA_PARALLEL}),
     # Stages slice the generate runner's layers; no other runner has a split
     # path. Under data parallelism each replica would need its own ring
     # bootstrap and ports.
@@ -109,6 +115,7 @@ def active_modes(
         Mode.MOE_OFFLOAD: bool(moe_expert_cache_bytes(vllm_config.additional_config)),
         Mode.TURBOQUANT: turboquant,
         Mode.KV_OFFLOAD: kv_offloading_requested(vllm_config),
+        Mode.MASKED_TOKEN_IDS: bool(getattr(model_config, "masked_token_ids", None)),
         Mode.PIPELINE_PARALLEL: parallel_config.pipeline_parallel_size > 1,
         Mode.DATA_PARALLEL: parallel_config.data_parallel_size > 1,
         Mode.DIFFUSION: serves_diffusion,

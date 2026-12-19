@@ -620,8 +620,6 @@ class MetalPlatform(Platform):
             )
             if getattr(model_config, name, False)
         ]
-        if backend == "mlx" and getattr(model_config, "masked_token_ids", None):
-            unsupported.append("masked_token_ids")
         if unsupported:
             raise NotImplementedError(
                 f"Metal does not support {', '.join(unsupported)}."
