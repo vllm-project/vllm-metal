@@ -59,7 +59,6 @@ from weakref import WeakValueDictionary
 import mlx.core as mx
 from mlx_lm.utils import load_model as mlx_lm_load_model
 from vllm.logger import init_logger
-from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
 from vllm_metal import envs
@@ -76,6 +75,7 @@ from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
 from vllm_metal.v1.spec_decode.proposer import (
     _DECODE_INGEST_MAX_TOKENS,
     NoOwnKVProposer,
+    PendingDraftTokens,
     validate_scheduler_blocks,
 )
 
@@ -395,7 +395,7 @@ class DraftModelProposer(NoOwnKVProposer):
             logits = self._extract_logits(self._model(warmup, cache=None))
         mx.eval(logits)
 
-    def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+    def propose(self, ctx: ProposeContext) -> PendingDraftTokens | None:
         num_speculative_tokens = ctx.num_speculative_tokens
         if self._scheduler_group_index is None:
             raise RuntimeError(
@@ -454,27 +454,27 @@ class DraftModelProposer(NoOwnKVProposer):
             )
 
         drafts = mx.stack(draft_cols, axis=1)  # [num_drafting, K]
-        mx.eval(drafts)
-        rows: list[list[int]] = drafts.tolist()  # type: ignore[assignment]
-
-        # Record the speculative KV this round's lookahead steps wrote, for
-        # next round's ingest skip (see module docstring). Draft step i fed
-        # row[i-1] at position committed_len + i - 1 for i in 1..K-1, writing
-        # its KV there; the K-th draft's KV is never written (no step feeds
-        # it before verification).
-        for plan, row in zip(drafting_plans, rows, strict=True):
+        # Snapshot the K-1 slots actually written by lookahead. A late read
+        # must never populate a replacement request's ledger.
+        ledgers = []
+        for plan in drafting_plans:
             writes: dict[int, tuple[int, int]] = {}
-            for i in range(num_speculative_tokens - 1):
-                position = plan.committed_len + i
-                writes[position] = (
-                    plan.block_ids[position // self._block_size],
-                    int(row[i]),
-                )
             self._spec_kv_writes[plan.req_id] = writes
+            slots = [
+                (pos, plan.block_ids[pos // self._block_size])
+                for pos in range(
+                    plan.committed_len, plan.committed_len + num_speculative_tokens - 1
+                )
+            ]
+            ledgers.append((writes, slots))
 
-        return DraftTokenIds(
-            req_ids=[plan.req_id for plan in drafting_plans],
-            draft_token_ids=[[int(token) for token in row] for row in rows],
+        def record_writes(rows: list[list[int]]) -> None:
+            for (writes, slots), row in zip(ledgers, rows, strict=True):
+                for (pos, block), token in zip(slots, row[:-1], strict=True):
+                    writes[pos] = (block, token)
+
+        return PendingDraftTokens(
+            [plan.req_id for plan in drafting_plans], drafts, on_ready=record_writes
         )
 
     def release_requests(self, req_ids: set[str]) -> None:
