@@ -320,3 +320,25 @@ def test_draft_block_fits_the_lookahead_vllm_reserves(
     )
     reserved = DFlash2SpeculatorConfig(fake_spec).num_lookahead_tokens
     assert head.block_width(5) == reserved
+
+
+def test_draft_projects_through_a_parameterless_target_head(tmp_path: Path):
+    """A GGUF target's lm_head holds no parameter leaves, so it reads as an empty
+    module; the draft must still project through it, not the tied embeddings."""
+
+    class _ParameterlessHead(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            object.__setattr__(self, "_inner", inner)
+
+        def __call__(self, x: mx.array) -> mx.array:
+            return self._inner(x)
+
+    target_raw, target = _tiny_inkling2_target()
+    target.lm_head = _ParameterlessHead(target.lm_head)
+    assert not target.lm_head
+    draft = _save_dflash2_checkpoint(tmp_path, _tiny_native_dflash2_raw(), target_raw)
+
+    dflash2_spec(draft, target_model=target)
+
+    assert draft.lm_head is target.lm_head

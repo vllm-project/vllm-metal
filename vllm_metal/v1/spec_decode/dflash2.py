@@ -621,8 +621,13 @@ def dflash2_spec(
     if not isinstance(meta, DFlash2SpecMetadata):
         raise ValueError("DFlash2 model is missing validated DFlash2SpecMetadata")
     DFlashDraftModel.bind(model, target_model)
+    lm = getattr(target_model, "language_model", target_model)
+    lm_head = getattr(lm, "lm_head", None)
+    if lm_head is not None:
+        # mlx-vlm's bind picks the head with ``or``, and a GGUF head holds no
+        # parameters, so it reads as empty and bind falls back to the embeddings.
+        model.lm_head = lm_head
     if not meta.is_speculators:
-        lm = getattr(target_model, "language_model", target_model)
         inner = getattr(lm, "model", lm)
         embed_fn = getattr(inner, "embed", None)
         if callable(embed_fn):
