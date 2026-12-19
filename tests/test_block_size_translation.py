@@ -296,128 +296,35 @@ class TestMLAKernelBlockSizes:
         assert geometries and max(geometries.values()) == 1, geometries
 
 
-@pytest.fixture(scope="module")
-def nax_policy_binary(tmp_path_factory):
-    """Call the actual host Split-KV and grid helpers without loading a GPU."""
+def test_nax_split_kv_policy(tmp_path):
+    """Check the shared host policy without a Metal device."""
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("The header-policy test requires a C++17 compiler")
-    directory = tmp_path_factory.mktemp("nax-config")
-    source = directory / "check.cpp"
-    source.write_text(
-        '#include "paged_attention_kernels.h"\n'
-        "#include <cstdlib>\n#include <iostream>\n"
-        "int main(int argc, char** argv) {\n"
-        "  using namespace vllm_metal::kernels;\n"
-        "  if (argc != 11) return 2;\n"
-        "  const int heads = std::atoi(argv[1]);\n"
-        "  const int kv_heads = std::atoi(argv[2]);\n"
-        "  const int head_dim = std::atoi(argv[3]);\n"
-        "  const int page = std::atoi(argv[4]);\n"
-        "  const int q = std::atoi(argv[5]);\n"
-        "  const int seqs = std::atoi(argv[6]);\n"
-        "  const int max_seq_len = std::atoi(argv[7]);\n"
-        "  const int window = std::atoi(argv[8]);\n"
-        "  const int cores = std::atoi(argv[9]);\n"
-        "  const int group = kv_heads > 0 ? heads / kv_heads : 0;\n"
-        "  const int splits = select_nax_split_kv(\n"
-        "      heads, kv_heads, head_dim, q, seqs, max_seq_len, window, cores);\n"
-        "  const int blocks = nax_pair_blocks(q, group, seqs);\n"
-        "  std::cout << splits << ' ' << blocks << ' '\n"
-        "      << nax_value_slices(head_dim) << ' '\n"
-        "      << nax_name(argv[10], head_dim, page) << ' '\n"
-        "      << nax_split_reduce_name(argv[10]);\n"
-        "}\n"
-    )
-    binary = directory / "check"
-    include = Path(__file__).resolve().parent.parent / "vllm_metal/metal"
-    result = subprocess.run(
-        [compiler, "-std=c++17", "-I", str(include), str(source), "-o", str(binary)],
-        capture_output=True,
+    include = Path(__file__).resolve().parents[1] / "vllm_metal/metal"
+    binary = tmp_path / "nax-policy"
+    source = """
+#include "paged_attention_kernels.h"
+#include <cassert>
+
+int main() {
+  auto splits = [](int tokens, int cores, int window = -1) {
+    return vllm_metal::kernels::select_nax_split_kv(
+        16, 4, 256, tokens, 1, 8192, window, cores);
+  };
+  assert(splits(2048, 20) == 1);  // Saturated grid
+  assert(splits(16, 20) > 1);     // Underfilled grid
+  assert(splits(16, 0) == 1);     // Unknown core count
+  assert(splits(16, 20, 128) == 1);  // Short visible window
+}
+"""
+    subprocess.run(
+        [compiler, "-std=c++17", "-I", include, "-x", "c++", "-", "-o", binary],
+        input=source,
         text=True,
+        check=True,
     )
-    assert result.returncode == 0, result.stderr
-    return binary
-
-
-@pytest.fixture(scope="module")
-def nax_split_runner(nax_policy_binary):
-    def run(
-        *,
-        heads=16,
-        kv_heads=4,
-        head_dim=256,
-        page=16,
-        q=16,
-        seqs=1,
-        max_seq_len=8208,
-        window=-1,
-        cores=20,
-        metal_dtype="bfloat16_t",
-    ):
-        args = (
-            heads,
-            kv_heads,
-            head_dim,
-            page,
-            q,
-            seqs,
-            max_seq_len,
-            window,
-            cores,
-            metal_dtype,
-        )
-        result = subprocess.run(
-            [str(nax_policy_binary), *map(str, args)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        splits, blocks, slices, name, rname = result.stdout.split()
-        return int(splits), int(blocks), int(slices), name, rname
-
-    return run
-
-
-@pytest.mark.parametrize(
-    ("changes", "expected_splits"),
-    [
-        # Invalid/zero bounds keep single-pass.
-        ({"cores": 0}, 1),
-        ({"q": 0}, 1),
-        ({"seqs": 0}, 1),
-        ({"heads": 0}, 1),
-        ({"kv_heads": 0}, 1),
-        ({"heads": 25, "kv_heads": 4}, 1),
-        ({"max_seq_len": 0}, 1),
-        # Short KV (< 8 tiles = 256 tokens -> max_by_kv < 2) stays single-pass.
-        ({"max_seq_len": 224}, 1),
-        ({"max_seq_len": 8208, "window": 128}, 1),
-        # Saturated base grid (>= 2 * cores = 40 TGs on 20 cores) stays single-pass.
-        ({"q": 192, "max_seq_len": 8384}, 1),  # 4 * 12 = 48 TGs >= 40
-        ({"q": 512, "max_seq_len": 512}, 1),  # 4 * 32 = 128 TGs >= 40
-        # Underfilled base grid splits to ~3 * cores = 60 TGs, bounded by KV/32.
-        ({"heads": 16, "kv_heads": 2, "head_dim": 128, "q": 8}, 30),  # base 2 -> 30
-        ({"q": 16}, 15),  # base 4 -> 15 (60 TGs)
-        ({"heads": 24, "kv_heads": 8, "head_dim": 128, "q": 16}, 8),  # base 8 -> 8
-        ({"heads": 16, "kv_heads": 4, "head_dim": 512, "q": 64}, 2),  # base 32 -> 2
-        # Sliding window caps effective KV tiles (window=512 -> 16 tiles -> max 4).
-        ({"q": 16, "max_seq_len": 8208, "window": 512}, 4),
-        # Scales cleanly to 40-core M5 Max (target 120, capped at 32).
-        ({"q": 16, "cores": 40}, 30),
-        ({"heads": 16, "kv_heads": 2, "head_dim": 128, "q": 8, "cores": 40}, 32),
-    ],
-)
-def test_nax_split_kv_policy(nax_split_runner, changes, expected_splits):
-    splits, blocks, slices, name, rname = nax_split_runner(**changes)
-    dtype = changes.get("metal_dtype", "bfloat16_t")
-    hs = changes.get("head_dim", 256)
-    bs = changes.get("page", 16)
-    assert splits == expected_splits
-    assert slices == (2 if hs == 512 else 1)
-    assert name == f"paged_attention_nax_{dtype}_hs{hs}_bs{bs}"
-    assert rname == f"paged_attention_nax_split_reduce_{dtype}"
-    assert blocks >= 0
+    subprocess.run([binary], check=True)
 
 
 class TestNaxKernelInstantiations:

@@ -149,7 +149,8 @@ class PagedAttention {
     const int parts = (max_seq_len + kPartitionSize - 1) / kPartitionSize;
     TORCH_CHECK(out.sizes() == q.sizes() && out.is_contiguous() &&
                 blocks.dim() == 2 && blocks.size(0) == seqs &&
-                cu.numel() == seqs + 1 && heads % kv_heads == 0,
+                cu.numel() == seqs + 1 && (tokens == 0 || seqs > 0) &&
+                heads > 0 && kv_heads > 0 && heads % kv_heads == 0,
                 "Inconsistent attention shapes/strides");
     TORCH_CHECK(k.has_value() == v.has_value(),
                 "Key and value must both be provided or both be omitted");

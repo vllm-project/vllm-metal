@@ -6,6 +6,22 @@ import numpy as np
 import pytest
 
 from tests.gqa_test_utils import _mixed_call, _mixed_inputs, _primitive
+from vllm_metal.metal import get_ops
+
+
+@pytest.mark.parametrize("kv_heads", [0, 3])
+def test_paged_attention_rejects_invalid_head_groups(kv_heads):
+    inputs = _mixed_inputs([16])
+    inputs["num_kv_heads"] = kv_heads
+    with pytest.raises(ValueError, match="positive multiple of KV heads"):
+        get_ops().paged_attention_primitive(**inputs)
+
+
+def test_paged_attention_rejects_non_vector_boundaries():
+    inputs = _mixed_inputs([16])
+    inputs["cu_seqlens_q"] = inputs["cu_seqlens_q"][None, :]
+    with pytest.raises(ValueError, match="vector of query sequence boundaries"):
+        get_ops().paged_attention_primitive(**inputs)
 
 
 @pytest.mark.parametrize(

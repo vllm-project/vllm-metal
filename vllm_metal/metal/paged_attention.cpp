@@ -827,7 +827,6 @@ static PagedAttentionPlan select_paged_attention_route(
   const bool gqa_score_terms = m.use_relative_bias || m.query_sinks;
   const bool use_nax = has_prefill && !window_batch
       && dtype_ok && !m.use_mm_prefix && !m.block_anchored_window && !gqa_score_terms
-      && m.num_kv_heads > 0 && m.num_heads % m.num_kv_heads == 0
       && nax_eligible(m.query_dtype, m.head_size, m.block_size, m.nax_ready, m.nax_enabled);
   const auto tile_config = (has_prefill || m.block_anchored_window) && !window_batch
       && dtype_ok
@@ -1613,6 +1612,15 @@ array paged_attention_primitive_fn(
     int forced_gqa_partition_size,
     const array* relative_bias,
     bool block_anchored_window) {
+  if (num_kv_heads <= 0 || query.shape(1) <= 0 ||
+      query.shape(1) % num_kv_heads != 0) {
+    throw std::invalid_argument(
+        "Query heads must be a positive multiple of KV heads");
+  }
+  if (cu_seqlens_q.ndim() != 1 ||
+      (query.shape(0) > 0 && cu_seqlens_q.shape(0) < 2)) {
+    throw std::invalid_argument("Expected a vector of query sequence boundaries");
+  }
   const auto lengths =
       gqa_length_plan ? *gqa_length_plan : GqaDecodeLengthPlan{};
   if (gqa_length_plan) {
