@@ -161,83 +161,22 @@ inline int select_gqa_kv_splits(
   return 1;
 }
 
-inline constexpr int kNaxBQ = 64;
-inline constexpr int kNaxGroupedBQ = 16;
-inline constexpr int kNaxThreads = 128;
-// Each M5 GPU core holds up to 2 resident 128-thread (4-SG) NAX threadgroups.
-// At 2 full waves per core (4 * gpu_cores threadgroups), wave quantization is
-// small enough that 3-SG/4-SG L1 KV sharing beats finer 2-SG threadgroups.
-inline constexpr int kNaxSaturatedGroupsPerCore = 4;
-
-struct NaxConfig {
-  int BQ;
-  int HEADS_PER_TG;
-  int NUM_THREADS;
-};
-
-inline constexpr NaxConfig kNaxBaseline{kNaxBQ, 1, kNaxThreads};
-
-inline NaxConfig select_nax_config(
-    int num_heads, int num_kv_heads, int head_size, int block_size,
-    int query_tokens, int num_seqs, int max_seq_len, int q_block_offset,
-    bool grouped_enabled, bool dtype_ok, bool unmasked, bool split_full,
-    int gpu_cores) {
-  if (!grouped_enabled || !dtype_ok || !unmasked ||
-      (head_size != 128 && head_size != 256) ||
-      (block_size != 8 && block_size != 16 && block_size != 32) ||
-      num_seqs != 1 || q_block_offset != 0 || query_tokens <= 1 ||
-      max_seq_len < query_tokens || num_heads <= 0 || num_kv_heads <= 0 ||
-      num_heads % num_kv_heads != 0 || gpu_cores <= 0) {
-    return kNaxBaseline;
-  }
-
-  // Pick the widest <= 128-thread group (W in {2, 3, 4}) that partitions one
-  // KV head's query group without crossing the 128-thread occupancy cliff.
-  const int ratio = num_heads / num_kv_heads;
-  int max_width = 1;
-  for (int w : {4, 3, 2}) {
-    if (ratio % w == 0) {
-      max_width = w;
-      break;
-    }
-  }
-  if (max_width == 1) return kNaxBaseline;
-
-  // Grouped BQ=16 compiles the split (unguarded + guarded) loop body. Keep
-  // partial 16-row tails on ordinary BQ=64 when BQ=64 runs unsplit.
-  if (query_tokens % kNaxGroupedBQ != 0 && !split_full) {
-    return kNaxBaseline;
-  }
-
-  // Split-full ordinary BQ=64 has zero tail waste and skips bounds checks;
-  // keep it once its grid fills 2 full waves per core and cached prefix
-  // dominates the causal triangle. Unsplit grouped kernels use a different
-  // loop body and can remain faster past the same occupancy threshold.
-  const int64_t saturated_groups =
-      int64_t(kNaxSaturatedGroupsPerCore) * gpu_cores;
-  const int prefix_tokens = max_seq_len - query_tokens;
-  if (split_full && query_tokens % kNaxBQ == 0 &&
-      prefix_tokens >= query_tokens &&
-      int64_t(num_heads) * (query_tokens / kNaxBQ) >= saturated_groups) {
-    return kNaxBaseline;
-  }
-
-  // Prefer W=2 (64 threads/TG, 2x finer grid) until the wider group fills 2
-  // full waves per core.
-  const int64_t q_blocks_16 =
-      (int64_t(query_tokens) + kNaxGroupedBQ - 1) / kNaxGroupedBQ;
-  const int width =
-      (ratio % 2 == 0 &&
-       int64_t(num_heads / max_width) * q_blocks_16 < saturated_groups)
-          ? 2
-          : max_width;
-  return NaxConfig{kNaxGroupedBQ, width, 32 * width};
+// A KV split walks its tokens serially, like a two-pass partition. Merge in
+// one pass only while each split walks at most one 128-token partition.
+inline bool gqa_kv_splits_cover(int kv_splits, int64_t visible_bound) {
+  return visible_bound <= int64_t(kv_splits) * 128;
 }
 
-inline constexpr NaxConfig nax_config_for_pipeline(
-    NaxConfig cfg, size_t max_threads) {
-  return cfg.HEADS_PER_TG > 1 && static_cast<size_t>(cfg.NUM_THREADS) > max_threads
-      ? kNaxBaseline : cfg;
+inline constexpr int kNaxBQ = 64;        // (token, head) pairs per TG
+inline constexpr int kNaxThreads = 128;  // 4 simdgroups x 32 lanes
+
+inline constexpr int nax_value_slices(int head_size) {
+  return head_size == 512 ? 2 : 1;
+}
+
+// Match first_q_block in utils.metal for both the grid and the decode prefix.
+inline int64_t nax_pair_blocks(int tokens, int group_size, int num_seqs) {
+  return int64_t(tokens) * group_size / kNaxBQ + num_seqs;
 }
 
 inline std::string tiled_name(
@@ -272,14 +211,10 @@ inline size_t tiled_shared_bytes(
 }
 
 inline std::string nax_name(
-    const std::string& dtype, int head_size, int block_size,
-    NaxConfig cfg = kNaxBaseline) {
-  std::string name = "paged_attention_nax_" + dtype +
+    const std::string& dtype, int head_size, int block_size) {
+  return "paged_attention_nax_" + dtype +
       "_hs" + std::to_string(head_size) +
       "_bs" + std::to_string(block_size);
-  if (cfg.HEADS_PER_TG > 1)
-    name += "_h" + std::to_string(cfg.HEADS_PER_TG);
-  return name;
 }
 
 inline std::string reshape_and_cache_name(

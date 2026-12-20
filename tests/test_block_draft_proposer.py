@@ -19,7 +19,7 @@ from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeContr
 from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
 from vllm_metal.v1.spec_decode.dflash import dflash_spec
 from vllm_metal.v1.spec_decode.dspark import dspark_spec
-from vllm_metal.v1.spec_decode.proposer import ProposeContext
+from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 
 
 @pytest.fixture(params=["dflash", "dspark"])
@@ -443,6 +443,7 @@ def test_mixed_output_budgets_share_one_bounded_draft_batch(
 
     monkeypatch.setattr(proposer, "_compile_draft", record_compile)
     result = proposer.propose(ctx)
+    assert isinstance(result, PendingDraftTokens)
     assert result.req_ids == ["short", "long"]
     assert calls == [(width, [3, 4], [(([2, 3],), 15), (([4, 5],), 15)])]
     expected = _dense_tokens(

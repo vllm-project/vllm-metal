@@ -57,7 +57,7 @@ class PagedAttention {
     if (it != pipelines_.end()) return it->second;
     auto constants = [[MTLFunctionConstantValues alloc] init];
     bool no = false;
-    for (NSUInteger i : {10, 40, 41, 120, 130, 141, 150, 151, 160, 170})
+    for (NSUInteger i : {10, 40, 120, 130, 141, 150, 151, 160, 170})
       [constants setConstantValue:&no type:MTLDataTypeBool atIndex:i];
     int zero = 0;
     [constants setConstantValue:&zero type:MTLDataTypeInt atIndex:140];
@@ -205,7 +205,8 @@ class PagedAttention {
     const int kv_tokens = slots.numel();
     TORCH_CHECK(out.sizes() == q.sizes() && out.is_contiguous() &&
                 blocks.dim() == 2 && blocks.size(0) == seqs &&
-                cu.numel() == seqs + 1 && heads % kv_heads == 0,
+                cu.numel() == seqs + 1 && (tokens == 0 || seqs > 0) &&
+                heads > 0 && kv_heads > 0 && heads % kv_heads == 0,
                 "Inconsistent attention shapes/strides");
     TORCH_CHECK(k.has_value() == v.has_value(),
                 "Key and value must both be provided or both be omitted");
@@ -237,6 +238,7 @@ class PagedAttention {
     const bool nax = prefill && nax_library_ != nil &&
         (head_size == 64 || head_size == 96 || head_size == 128 ||
          head_size == 256 || head_size == 512);
+    const int group_size = heads / kv_heads;
     const std::string dt = q.scalar_type() == at::kHalf ? "half" : "bfloat16_t";
     const auto cfg = *tile_cfg;
     id<MTLComputePipelineState> scatter =
@@ -258,7 +260,9 @@ class PagedAttention {
               heads, kv_heads, head_size, block_size, seqs, visible, cores);
         }
       }
-      int parts = (kv_splits > 1 || visible <= 384)
+      const bool long_split =
+          kv_splits > 1 && !kernels::gqa_kv_splits_cover(kv_splits, visible);
+      int parts = (!long_split && (kv_splits > 1 || visible <= 384))
           ? 1
           : static_cast<int>(std::max<int64_t>(1, (visible + psize - 1) / psize));
       while (parts > 1 &&
@@ -391,14 +395,22 @@ class PagedAttention {
         scalar<int>(enc, 16, kc.stride(0)); scalar<int>(enc, 17, kc.stride(2));
         buffer(enc, 19, cu); scalar<int>(enc, 20, seqs);
         scalar<int>(enc, 21, sliding_window);
-        const int grid_y = tokens / (nax ? kernels::kNaxBQ : cfg.BQ) + seqs;
-        const int threads = nax ? kernels::kNaxThreads : cfg.NUM_THREADS;
         scalar<int>(enc, 30, 0);  // q_block_offset: this launch covers every block.
-        if (!nax) {
+        int grid_x = heads;
+        int grid_y = tokens / cfg.BQ + seqs;
+        int grid_z = 1;
+        int threads = cfg.NUM_THREADS;
+        if (nax) {
+          scalar<int>(enc, 7, group_size);
+          grid_x = kv_heads;
+          grid_y = kernels::nax_pair_blocks(tokens, group_size, seqs);
+          grid_z = kernels::nax_value_slices(head_size);
+          threads = kernels::kNaxThreads;
+        } else {
           [enc setThreadgroupMemoryLength:
               kernels::tiled_shared_bytes(cfg, head_size, q.element_size()) atIndex:0];
         }
-        [enc dispatchThreadgroups:MTLSizeMake(heads, grid_y, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
       }
     });

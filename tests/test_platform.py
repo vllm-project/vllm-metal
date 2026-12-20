@@ -14,6 +14,7 @@ import torch
 from vllm.config import (
     AuxOutputConfig,
     CacheConfig,
+    CompilationConfig,
     LoadConfig,
     LoRAConfig,
     ParallelConfig,
@@ -229,26 +230,6 @@ class TestMetalPlatform:
         config.additional_config = {}
         return config
 
-    def _patch_stt_resolution(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        is_stt: bool,
-        expected_revision: str | None = None,
-    ) -> None:
-        def resolve(model, *, revision):
-            assert revision == expected_revision
-            return model
-
-        def detect(_model, *, revision, hub):
-            assert revision == expected_revision
-            return is_stt
-
-        monkeypatch.setattr(
-            "vllm_metal.utils.get_model_download_path",
-            resolve,
-        )
-        monkeypatch.setattr("vllm_metal.stt.detection.is_stt_model", detect)
-
     def _detection_platform_config(
         self,
         *,
@@ -285,7 +266,6 @@ class TestMetalPlatform:
         )
 
     def test_moe_offload_budget_is_scoped_to_its_engine(self, monkeypatch) -> None:
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         first, second = (
             self._detection_platform_config(model="llama", model_type="llama")
             for _ in range(2)
@@ -297,9 +277,8 @@ class TestMetalPlatform:
         MetalPlatform.check_and_update_config(first)
         MetalPlatform.check_and_update_config(second)
 
-    def test_moe_offload_is_accepted_on_the_draft_runner(self, monkeypatch) -> None:
+    def test_moe_offload_is_accepted_on_the_draft_runner(self) -> None:
         """Metal runs the draft runner on the generate path."""
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         config = self._detection_platform_config(model="llama", model_type="llama")
         config.model_config.runner_type = "draft"
         config.additional_config = {"moe_expert_offload": {"cache_gb": 0.125}}
@@ -307,15 +286,15 @@ class TestMetalPlatform:
 
     def test_turboquant_is_scoped_to_its_engine(self, monkeypatch) -> None:
         """An earlier engine's TurboQuant does not refuse a speech-to-text one."""
+        monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
         first = self._detection_platform_config(model="llama", model_type="llama")
         first.additional_config = {"turboquant": True}
-        second = self._detection_platform_config()
+        second = self._stt_mps_config()
         second.additional_config = {"turboquant": False}
         reset_config()
         try:
-            self._patch_stt_resolution(monkeypatch, is_stt=False)
             MetalPlatform.check_and_update_config(first)
-            self._patch_stt_resolution(monkeypatch, is_stt=True)
+            monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
             MetalPlatform.check_and_update_config(second)
         finally:
             reset_config()
@@ -324,7 +303,6 @@ class TestMetalPlatform:
         self, monkeypatch
     ) -> None:
         """A refused engine does not change how the served one checks requests."""
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         monkeypatch.setattr(MetalPlatform, "_serves_diffusion", True)
         refused = self._detection_platform_config(model="llama", model_type="llama")
         refused.lora_config = LoRAConfig()
@@ -422,8 +400,18 @@ class TestMetalPlatform:
             SamplingParams(temperature=0.0, allowed_token_ids=[1, 2]),
             SamplingParams(temperature=0.0, logit_bias={1: 2.0}),
             SamplingParams(temperature=0.0, min_tokens=2),
+            SamplingParams(temperature=0.0, repetition_penalty=1.1),
+            SamplingParams(temperature=0.0, frequency_penalty=0.2),
+            SamplingParams(temperature=0.0, presence_penalty=0.2),
         ],
-        ids=["allowed-token-ids", "logit-bias", "min-tokens"],
+        ids=[
+            "allowed-token-ids",
+            "logit-bias",
+            "min-tokens",
+            "repetition-penalty",
+            "frequency-penalty",
+            "presence-penalty",
+        ],
     )
     def test_validate_request_accepts_logits_processor_controls(
         self,
@@ -650,17 +638,6 @@ class TestMetalPlatform:
     def test_validate_request_accepts_min_p(self) -> None:
         MetalPlatform.validate_request({}, SamplingParams(min_p=0.2))
 
-    @pytest.mark.parametrize("omni", [False, True])
-    def test_mps_repetition_penalty_requires_omni(self, monkeypatch, omni):
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mps")
-        monkeypatch.setattr(MetalPlatform, "_serves_omni", omni)
-        params = SamplingParams(temperature=0, repetition_penalty=1.05)
-        if omni:
-            MetalPlatform.validate_request({}, params)
-        else:
-            with pytest.raises(VLLMValidationError, match="repetition_penalty"):
-                MetalPlatform.validate_request({}, params)
-
     def test_mps_accepts_prompt_logprobs(self, monkeypatch):
         monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mps")
         MetalPlatform.validate_request(
@@ -731,7 +708,6 @@ class TestMetalPlatform:
         rejects_pp: bool,
     ) -> None:
         """PP admits lazy loaders and rejects proven eager text loaders."""
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         reset_config()
         try:
             vllm_config = self._platform_config(
@@ -872,45 +848,6 @@ class TestMetalPlatform:
                 MetalPlatform.check_and_update_config(vllm_config)
         finally:
             reset_config()
-
-    @pytest.mark.parametrize("revision", [None, "release-tag", "a" * 40])
-    def test_check_and_update_config_rejects_pipeline_with_stt(
-        self, monkeypatch: pytest.MonkeyPatch, revision: str | None
-    ) -> None:
-        """PP>1 with an STT model is rejected at config time.
-
-        STT checkpoints use a dedicated runner with no pipeline-split path, so
-        reject before any worker spawns rather than fail after startup.
-        """
-        self._patch_stt_resolution(monkeypatch, is_stt=True, expected_revision=revision)
-        vllm_config = self._platform_config(
-            cache_config=SimpleNamespace(kv_cache_dtype_skip_layers=[]),
-            parallel_config=SimpleNamespace(
-                worker_cls="auto",
-                distributed_executor_backend="auto",
-                pipeline_parallel_size=2,
-                tensor_parallel_size=1,
-                disable_custom_all_reduce=False,
-            ),
-            model_config=SimpleNamespace(
-                enable_sleep_mode=False,
-                model="openai/whisper-tiny",
-                revision=revision,
-                disable_cascade_attn=False,
-                tokenizer=None,
-                multimodal_config=None,
-                hf_config=SimpleNamespace(model_type="whisper"),
-                is_hybrid=False,
-            ),
-            scheduler_config=SimpleNamespace(
-                async_scheduling=False,
-                enable_chunked_prefill=False,
-            ),
-            speculative_config=None,
-            lora_config=None,
-        )
-        with pytest.raises(NotImplementedError, match="speech-to-text"):
-            MetalPlatform.check_and_update_config(vllm_config)
 
     def test_check_and_update_config_rejects_uni_executor_with_pipeline_parallel(
         self,
@@ -1176,7 +1113,6 @@ class TestMetalPlatform:
         per-actor runtime_env the DP engine manager uses), and the registered hook
         string resolves to a real callable. ray.init is stubbed (no real cluster).
         """
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         init_calls = self._stub_ray(monkeypatch)
         reset_config()
         try:
@@ -1210,7 +1146,6 @@ class TestMetalPlatform:
         """A model whose multimodal_config is cleared by normalize (served on the
         text-only backbone) is NOT rejected under DP — the DP multimodal guard runs
         AFTER normalize_model_config, not before."""
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         self._stub_ray(monkeypatch)
         # normalize clears multimodal_config (text-only backbone).
         monkeypatch.setattr(
@@ -1430,7 +1365,6 @@ class TestMetalPlatform:
     ) -> None:
         """A genuine multimodal model (multimodal_config survives normalize) is
         rejected under DP — the tensor-IPC path is DP=1 only."""
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         init_calls = self._stub_ray(monkeypatch)
         # normalize leaves multimodal_config in place (genuine multimodal model).
         monkeypatch.setattr(
@@ -1447,27 +1381,6 @@ class TestMetalPlatform:
                 model={"multimodal_config": MultiModalConfig()},
             )
             with pytest.raises(NotImplementedError, match="multimodal models"):
-                MetalPlatform.check_and_update_config(vllm_config)
-            # Fail fast before any ray.init side effect.
-            assert init_calls == []
-        finally:
-            reset_config()
-
-    def test_check_and_update_config_rejects_dp_stt(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """STT models use a dedicated runner with no DP path; reject DP."""
-        self._patch_stt_resolution(monkeypatch, is_stt=True)
-        init_calls = self._stub_ray(monkeypatch)
-        reset_config()
-        try:
-            vllm_config = self._dp_vllm_config(
-                parallel={
-                    "distributed_executor_backend": "ray",
-                    "ray_runtime_env": None,
-                }
-            )
-            with pytest.raises(NotImplementedError, match="speech-to-text"):
                 MetalPlatform.check_and_update_config(vllm_config)
             # Fail fast before any ray.init side effect.
             assert init_calls == []
@@ -1554,7 +1467,6 @@ class TestMetalPlatform:
         pytest.importorskip("ray")
         from ray.runtime_env import RuntimeEnv
 
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         init_calls = self._stub_ray(monkeypatch)
         reset_config()
         try:
@@ -1600,7 +1512,6 @@ class TestMetalPlatform:
 
         # Admit path: the supported shape on a real config is accepted and
         # registers the job-level Ray worker hook.
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         init_calls = self._stub_ray(monkeypatch)
         admit_pc = ParallelConfig(
             data_parallel_size=2,
@@ -1717,7 +1628,6 @@ class TestMetalPlatform:
         The unified varlen Metal kernel handles mixed prefill + decode,
         so chunked prefill works correctly on the paged path.
         """
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         reset_config()
         try:
             vllm_config = self._platform_config(
@@ -1834,7 +1744,6 @@ class TestMetalPlatform:
         rather than at the first verify forward. Rejecting (not downgrading)
         is safe: no hybrid+speculative configuration ran before.
         """
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         reset_config()
         try:
             vllm_config = self._hybrid_vllm_config(
@@ -1868,7 +1777,6 @@ class TestMetalPlatform:
         mamba2/KDA/shortconv wrappers flush span-final state in place with no
         rollback, so a partial accept would silently corrupt recurrent state.
         """
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         reset_config()
         try:
             vllm_config = self._hybrid_vllm_config(
@@ -1902,7 +1810,6 @@ class TestMetalPlatform:
         Verification stages GDN state per verify span and caps drafts at the
         state-block boundary (gdn_spec), keeping align checkpoints exact.
         """
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         reset_config()
         try:
             vllm_config = self._hybrid_vllm_config(
@@ -1939,7 +1846,6 @@ class TestMetalPlatform:
         mamba_block_size with block_size before the hook, so any other value
         is the user's, which needs prefix caching.
         """
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         reset_config()
         try:
             vllm_config = self._hybrid_vllm_config(
@@ -2048,7 +1954,6 @@ class TestMetalPlatform:
     def test_check_and_update_config_downgrades_prefix_caching_for_slot_keyed_families(
         self, monkeypatch: pytest.MonkeyPatch, model_type: str
     ) -> None:
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         reset_config()
         try:
             vllm_config = self._hybrid_vllm_config(
@@ -2073,7 +1978,6 @@ class TestMetalPlatform:
     def test_hybrid_family_lookup_uses_the_text_model_type(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         reset_config()
         try:
             vllm_config = self._hybrid_vllm_config(
@@ -2097,7 +2001,6 @@ class TestMetalPlatform:
     def test_check_and_update_config_rejects_paged_hybrid_without_a_family(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         reset_config()
         try:
             vllm_config = self._hybrid_vllm_config(
@@ -2118,7 +2021,6 @@ class TestMetalPlatform:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Paged hybrid + prefix caching (align mode) passes config checks."""
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         reset_config()
         try:
             vllm_config = self._hybrid_vllm_config(
@@ -2146,99 +2048,107 @@ class TestMetalPlatform:
         )
         vllm_config = self._hybrid_vllm_config(cache_config)
 
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         MetalPlatform.check_and_update_config(vllm_config)
         assert cache_config.mamba_ssm_cache_dtype == dtype
 
-    def test_check_and_update_config_applies_stt_scheduler_policy(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """STT models should get tokenizer fallback and async scheduling disabled."""
-        self._patch_stt_resolution(monkeypatch, is_stt=True)
-        vllm_config = self._detection_platform_config()
-
-        MetalPlatform.check_and_update_config(vllm_config)
-
-        assert vllm_config.model_config.tokenizer == "openai/whisper-tiny"
-        assert vllm_config.scheduler_config.async_scheduling is False
-
-    @pytest.mark.parametrize("mode", ["auto", "multimodal-native", "text-only"])
-    def test_check_and_update_config_keeps_audio_for_stt(
-        self, monkeypatch: pytest.MonkeyPatch, mode: str
-    ) -> None:
-        """STT models keep their audio in every multimodal mode; the STT
-        runner, not a multimodal adapter, consumes it."""
-        self._patch_stt_resolution(monkeypatch, is_stt=True)
-        monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", mode)
-        multimodal_config = MultiModalConfig(limit_per_prompt={"audio": 1})
-        model_config = SimpleNamespace(
-            quantization=None,
-            enable_sleep_mode=False,
-            model="openai/whisper-tiny",
-            tokenizer=None,
-            max_model_len=128,
-            multimodal_config=multimodal_config,
-            hf_config=SimpleNamespace(
-                model_type="whisper",
-                architectures=["WhisperForConditionalGeneration"],
-            ),
-            is_hybrid=False,
+    def _stt_mps_config(
+        self,
+        *,
+        model: str = "openai/whisper-small",
+        model_type: str = "whisper",
+        quantization: str | None = None,
+        hf_quantization: dict | None = None,
+    ) -> VllmConfig:
+        hf_config = SimpleNamespace(
+            model_type=model_type,
+            quantization=hf_quantization,
         )
-        reset_config()
-        try:
-            vllm_config = self._platform_config(
-                model_config=model_config,
-                cache_config=SimpleNamespace(enable_prefix_caching=False),
-            )
-
-            MetalPlatform.check_and_update_config(vllm_config)
-        finally:
-            reset_config()
-
-        assert model_config.multimodal_config is multimodal_config
-        assert multimodal_config.get_limit_per_prompt("audio") == 1
-
-    def test_check_and_update_config_preserves_existing_tokenizer_for_stt(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """STT policy should not overwrite an explicitly configured tokenizer."""
-        self._patch_stt_resolution(monkeypatch, is_stt=True)
-        vllm_config = self._detection_platform_config(tokenizer="custom-tokenizer")
-
-        MetalPlatform.check_and_update_config(vllm_config)
-
-        assert vllm_config.model_config.tokenizer == "custom-tokenizer"
-        assert vllm_config.scheduler_config.async_scheduling is False
+        model_config = SimpleNamespace(
+            enable_sleep_mode=False,
+            model=model,
+            disable_cascade_attn=False,
+            tokenizer=model,
+            multimodal_config=None,
+            hf_config=hf_config,
+            hf_text_config=SimpleNamespace(),
+            is_hybrid=False,
+            is_diffusion=False,
+            is_mm_prefix_lm=False,
+            is_moe=False,
+            has_inner_state=False,
+            use_mla=False,
+            quantization=quantization,
+            runner_type="generate",
+            dtype=torch.float16,
+            max_model_len=448,
+            is_encoder_decoder=model_type == "whisper",
+            get_head_size=lambda: 64,
+        )
+        config = self._platform_config(
+            speculative_config=None,
+            parallel_config=SimpleNamespace(
+                worker_cls="auto",
+                distributed_executor_backend="auto",
+                pipeline_parallel_size=1,
+                tensor_parallel_size=1,
+                world_size=1,
+                data_parallel_size=1,
+                disable_custom_all_reduce=False,
+            ),
+            cache_config=SimpleNamespace(
+                kv_cache_dtype_skip_layers=[],
+                block_size=16,
+                enable_prefix_caching=False,
+            ),
+            model_config=model_config,
+            scheduler_config=SimpleNamespace(
+                async_scheduling=None,
+                enable_chunked_prefill=False,
+            ),
+        )
+        config.kv_transfer_config = None
+        config.compilation_config = CompilationConfig()
+        return config
 
     @pytest.mark.parametrize(
-        ("model", "model_type", "is_stt", "prefix_caching"),
+        ("model", "model_type"),
         [
-            ("Qwen/Qwen3-ASR-0.6B", "qwen3_asr", True, False),
-            ("Qwen/Qwen3-0.6B", "qwen3", False, True),
+            ("openai/whisper-small", "whisper"),
+            ("Qwen/Qwen3-ASR-0.6B", "qwen3_asr"),
         ],
-        ids=["stt", "text"],
+        ids=["whisper", "qwen3-asr"],
     )
-    def test_check_and_update_config_disables_prefix_caching_for_stt(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        model: str,
-        model_type: str,
-        is_stt: bool,
-        prefix_caching: bool,
+    def test_stt_requires_mps(
+        self, monkeypatch: pytest.MonkeyPatch, model: str, model_type: str
     ) -> None:
-        """The one-shot STT runner keeps no KV cache for a prefix-cache hit to
-        reuse, and vLLM strips the audio features of any request whose audio
-        placeholder the hit covers, so a repeated request would reach the
-        runner without its audio."""
-        self._patch_stt_resolution(monkeypatch, is_stt=is_stt)
-        vllm_config = self._detection_platform_config(
-            model=model, model_type=model_type
-        )
-        assert vllm_config.cache_config.enable_prefix_caching is True
-
+        monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
+        with pytest.raises(NotImplementedError, match="VLLM_METAL_BACKEND=mps"):
+            MetalPlatform.check_and_update_config(
+                self._stt_mps_config(model=model, model_type=model_type)
+            )
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+        vllm_config = self._stt_mps_config(model=model, model_type=model_type)
         MetalPlatform.check_and_update_config(vllm_config)
+        assert (
+            vllm_config.parallel_config.worker_cls
+            == "vllm_metal.pytorch_backend.worker.MPSWorker"
+        )
 
-        assert vllm_config.cache_config.enable_prefix_caching is prefix_caching
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"quantization": "mlx"},
+            {"hf_quantization": {"bits": 4, "group_size": 64}},
+        ],
+        ids=["model-quantization", "hf-mlx-quantization"],
+    )
+    def test_stt_rejects_quantized_mlx_checkpoints(
+        self, monkeypatch: pytest.MonkeyPatch, kwargs: dict
+    ) -> None:
+        monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
+        vllm_config = self._stt_mps_config(**kwargs)
+        with pytest.raises(NotImplementedError, match="Quantized or MLX-format STT"):
+            MetalPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
         ("mode", "quantization", "hf_fields", "should_clear"),
@@ -2301,7 +2211,6 @@ class TestMetalPlatform:
         hf_fields: dict[str, object],
         should_clear: bool,
     ) -> None:
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         if mode is not None:
             monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", mode)
         reset_config()
@@ -2419,7 +2328,6 @@ class TestMetalPlatform:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """MLX vision towers take the processor's normalized pixels."""
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
         multimodal_config = MultiModalConfig(mm_device_do_normalize=True)
         model_config = SimpleNamespace(
             quantization=None,
@@ -2586,7 +2494,6 @@ class TestMetalPlatform:
             "normalize_model_config",
             lambda self, mc, speculative_config=None: None,
         )
-        self._patch_stt_resolution(monkeypatch, False)
         model_config = SimpleNamespace(
             enable_sleep_mode=False,
             model="test-model",

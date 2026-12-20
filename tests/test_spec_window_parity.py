@@ -343,6 +343,7 @@ def test_windowed_forced_split_family() -> None:
             6,
             r"must start at 0 and end at the query row count \(6\), got 0 segment",
         ),
+        ([0], 6, 1, r"nonempty query needs at least one segment"),
         (
             [0, 0, 6],
             6,
@@ -369,6 +370,7 @@ def test_windowed_forced_split_family() -> None:
         "cu-end-mismatch",
         "cu-start-nonzero",
         "cu-no-segments",
+        "cu-no-segments-without-window",
         "empty-segment",
         "hint-zero",
         "hint-negative",

@@ -27,8 +27,6 @@ static bool set_paged_dispatch_diagnostics(bool enabled) {
   g_last_gqa_partition.store(0, std::memory_order_relaxed);
   g_last_gqa_partitions.store(0, std::memory_order_relaxed);
   g_last_gqa_requests.store(0, std::memory_order_relaxed);
-  g_last_nax_split.store(-1, std::memory_order_relaxed);
-  g_last_nax_heads_per_tg.store(0, std::memory_order_relaxed);
   return previous;
 }
 static int gqa_decode_plan_for_shape(int num_heads, int num_kv_heads,
@@ -290,7 +288,7 @@ NB_MODULE(_paged_ops, m) {
               block_size, max_seq_len, sliding_window, 1, sinks, nullptr,
               q.shape(0), q.shape(0), max_seq_len,
               /*force_gqa=*/true,
-              gqa_length_plan, -1, -1, partition_size, relative_bias);
+              gqa_length_plan, partition_size, relative_bias);
         }, nb::arg("query"), nb::arg("key_cache"), nb::arg("value_cache"),
         nb::arg("scale"), nb::arg("block_tables"), nb::arg("seq_lens"),
         nb::arg("block_size"), nb::arg("max_seq_len"),
@@ -418,7 +416,6 @@ NB_MODULE(_paged_ops, m) {
            int num_decode_tokens,
            int max_decode_context_len,
            const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
-           int nax_split_hint, int nax_prefill_split_hint,
            const array* relative_bias,
            bool block_anchored_window) {
           return paged_attention_primitive_fn(
@@ -428,8 +425,8 @@ NB_MODULE(_paged_ops, m) {
               block_size, max_seq_len, sliding_window,
               window_seqlen_q, sinks, mm_prefix_ranges, num_decode_requests,
               num_decode_tokens, max_decode_context_len,
-              /*force_gqa=*/false, gqa_length_plan, nax_split_hint,
-              nax_prefill_split_hint, /*forced_gqa_partition_size=*/0,
+              /*force_gqa=*/false, gqa_length_plan,
+              /*forced_gqa_partition_size=*/0,
               relative_bias, block_anchored_window);
         },
         nb::arg("query"),
@@ -446,8 +443,6 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("num_decode_tokens") = 0,
         nb::arg("max_decode_context_len") = 0,
         nb::arg("gqa_length_plan") = nb::none(),
-        nb::arg("nax_split_hint") = -1,
-        nb::arg("nax_prefill_split_hint") = -1,
         nb::arg("relative_bias").none() = nb::none(),
         nb::arg("block_anchored_window") = false,
         // Window validation may evaluate metadata with a Python-backed reader.
@@ -478,30 +473,7 @@ NB_MODULE(_paged_ops, m) {
         "gqa_length_plan is per-request KV lengths for ordinary decode rows, "
         "built once per forward with gqa_decode_length_plan; its immutable "
         "offsets are shared by the nodes. Without it, partitions and scratch "
-        "are sized from max_seq_len. "
-        "nax_split_hint (M5 NAX prefill only) selects the split full-tile "
-        "pipeline (1) or the original loop (0); -1 uses the batch-average "
-        "rule for head_size below 512. nax_prefill_split_hint optionally "
-        "overrides it only when native dispatch separates the ordinary "
-        "decode prefix from NAX prefill; -1 retains nax_split_hint. The "
-        "override describes only the remaining prefill sequences. "
-        "Outputs are identical either way. For head_size 512, an effective "
-        "hint of 1 selects two 256-column output slices; 0 or -1 keeps the "
-        "original loop.");
-
-  m.def(
-      "last_nax_heads_per_threadgroup",
-      []() { return g_last_nax_heads_per_tg.load(std::memory_order_relaxed); },
-      "Heads per threadgroup of the most recent recorded NAX launch, after "
-      "pipeline-capacity fallback: 1 for ordinary NAX, > 1 for grouped NAX, 0 "
-      "for another family or when diagnostics are cleared/disabled.");
-
-  m.def(
-      "last_nax_split_pipeline",
-      []() { return g_last_nax_split.load(std::memory_order_relaxed); },
-      "NAX prefill pipeline used by the most recent recorded NAX launch: 1 for "
-      "the split full-tile pipeline, 0 for the original loop, -1 when the last "
-      "recorded dispatch was not ordinary NAX or diagnostics are disabled.");
+        "are sized from max_seq_len.");
 
   m.def(
       "last_paged_dispatch",
@@ -509,7 +481,7 @@ NB_MODULE(_paged_ops, m) {
         static constexpr const char* names[] = {
             "", "gqa_decode", "gqa_window", "nax_prefill", "tiled_prefill",
             "mixed_prefill_decode", "mixed_nax_prefill_decode",
-            "nax_grouped_prefill", "turboquant_decode"};
+            "turboquant_decode"};
         static_assert(std::size(names) == static_cast<size_t>(PagedDispatch::Count),
                       "PagedDispatch and its diagnostic names must stay in sync");
         return names[static_cast<size_t>(
@@ -518,7 +490,7 @@ NB_MODULE(_paged_ops, m) {
       "Dispatch family chosen by the most recent recorded paged_attention_primitive "
       "eval (\"gqa_decode\", \"gqa_window\", \"nax_prefill\", \"tiled_prefill\", "
       "\"mixed_prefill_decode\", \"mixed_nax_prefill_decode\", "
-      "\"nax_grouped_prefill\", \"turboquant_decode\"). "
+      "\"turboquant_decode\"). "
       "Diagnostic surface for routing tests; empty "
       "when diagnostics are disabled, cleared or before the first recorded eval.");
 

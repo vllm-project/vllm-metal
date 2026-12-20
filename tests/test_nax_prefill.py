@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Packed NAX prefill on M5."""
+
+import mlx.core as mx
+import pytest
+
+from tests.gqa_test_utils import _assert_close, _mixed_call, _mixed_inputs
+from vllm_metal.metal import get_ops
+
+
+@pytest.mark.parametrize("kv_heads", [0, 3])
+def test_paged_attention_rejects_invalid_head_groups(kv_heads):
+    inputs = _mixed_inputs([16])
+    inputs["num_kv_heads"] = kv_heads
+    with pytest.raises(ValueError, match="positive multiple of KV heads"):
+        get_ops().paged_attention_primitive(**inputs)
+
+
+def test_paged_attention_rejects_non_vector_boundaries():
+    inputs = _mixed_inputs([16])
+    inputs["cu_seqlens_q"] = inputs["cu_seqlens_q"][None, :]
+    with pytest.raises(ValueError, match="vector of query sequence boundaries"):
+        get_ops().paged_attention_primitive(**inputs)
+
+
+@pytest.mark.parametrize(
+    ("query_tokens", "prefix", "geometry", "cache_block"),
+    [
+        (16, 4096, (24, 4, 256, 16), 784),
+        (144, 4096, (24, 4, 256, 16), 784),
+        (2048, 0, (16, 2, 256, 32), 1056),
+    ],
+)
+def test_nax_translated_pages_match_compact_cache(
+    nax_prefill, query_tokens, prefix, geometry, cache_block
+):
+    """Translated strided subpages must address the same keys as compact pages."""
+    heads, kv_heads, head_size, page = geometry
+    inputs = _mixed_inputs(
+        [1],
+        prefill_kv=prefix + query_tokens,
+        geometry=geometry,
+        cache_block=cache_block,
+    )
+    inputs.update(
+        query=mx.random.normal((query_tokens, heads, head_size)).astype(mx.bfloat16),
+        block_tables=inputs["block_tables"][-1:],
+        seq_lens=inputs["seq_lens"][-1:],
+        cu_seqlens_q=mx.array([0, query_tokens], mx.int32),
+        num_decode_requests=0,
+        num_decode_tokens=0,
+        max_decode_context_len=0,
+    )
+    translated = _mixed_call(inputs)
+    assert nax_prefill.last_paged_dispatch() == "nax_prefill"
+    for key in ("key_cache", "value_cache"):
+        inputs[key] = mx.contiguous(inputs[key]).reshape(-1, page, kv_heads, head_size)
+    direct = _mixed_call(inputs)
+    assert nax_prefill.last_paged_dispatch() == "nax_prefill"
+    assert mx.array_equal(translated, direct).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("head_size", [64, 96, 128, 256, 512])
+@pytest.mark.parametrize("block_size", [8, 16, 32])
+def test_nax_odd_gqa_matches_tiled_prefill(nax_prefill, dtype, head_size, block_size):
+    """GQA=5 crosses both the 16-pair SIMD boundary and the 64-pair tile."""
+    inputs = _mixed_inputs(
+        [128], prefill_kv=512, geometry=(10, 2, head_size, block_size), dtype=dtype
+    )
+    inputs.update(
+        query=(mx.random.normal((18, 10, head_size)) * 0.25).astype(dtype),
+        cu_seqlens_q=mx.array([0, 1, 18], mx.int32),
+        sinks=mx.random.normal((10,)) * 0.2,
+    )
+    mixed = _mixed_call(inputs)
+    assert nax_prefill.last_paged_dispatch() == "mixed_nax_prefill_decode"
+    whole = _mixed_call(
+        inputs, num_decode_requests=0, num_decode_tokens=0, max_decode_context_len=0
+    )
+    assert nax_prefill.last_paged_dispatch() == "nax_prefill"
+    assert mx.array_equal(mixed[1:], whole[1:]).item()
+
+    nax_prefill.set_nax_enabled(False)
+    try:
+        tiled = _mixed_call(
+            inputs, num_decode_requests=0, num_decode_tokens=0, max_decode_context_len=0
+        )
+        assert nax_prefill.last_paged_dispatch() == "tiled_prefill"
+        _assert_close(whole, tiled, dtype)
+    finally:
+        nax_prefill.set_nax_enabled(True)

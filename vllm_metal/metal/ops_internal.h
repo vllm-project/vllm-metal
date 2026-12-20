@@ -33,7 +33,7 @@ constexpr int kPartitionSize = VLLM_METAL_PARTITION_SIZE;
 enum class PagedDispatch {
   None, GqaDecode, GqaWindow, NaxPrefill,
   TiledPrefill, MixedPrefillDecode, MixedNaxPrefillDecode,
-  NaxGroupedPrefill, TurboQuantDecode, Count
+  TurboQuantDecode, Count
 };
 using hardware::detected_gpu_core_count;
 using hardware::gpu_core_count;
@@ -80,8 +80,6 @@ extern std::atomic<int> g_last_gqa_partition;
 extern std::atomic<int> g_last_gqa_partitions;
 extern std::atomic<int> g_last_gqa_requests;
 extern std::atomic<bool> g_dispatch_diagnostics_enabled;
-extern std::atomic<int> g_last_nax_split;
-extern std::atomic<int> g_last_nax_heads_per_tg;
 extern bool nax_lib_ready_;
 extern bool nax_enabled_;
 template <typename Lengths>
@@ -128,7 +126,6 @@ inline void check_threadgroup_size(
 
 void record_paged_dispatch(
     PagedDispatch family, int gqa_partition = 0, int gqa_requests = 0,
-    int nax_heads_per_tg = 0,
     int gqa_partitions = 0);
 void validate_window_seqlen_q(
     const array& query, const array& cu_seqlens_q, int window_seqlen_q);
@@ -169,7 +166,6 @@ array paged_attention_primitive_fn(
     int max_decode_context_len = 0,
     bool force_gqa = false,
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
-    int nax_split_hint = -1, int nax_prefill_split_hint = -1,
     int forced_gqa_partition_size = 0,
     const array* relative_bias = nullptr,
     bool block_anchored_window = false);

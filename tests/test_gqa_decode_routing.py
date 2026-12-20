@@ -298,9 +298,6 @@ def _assert_mixed_matches_standalone(inputs, lengths, family, partition, **routi
     rows = len(lengths)
     mixed = _mixed_call(inputs, **routing)
     assert _dispatch_family() == family
-    assert ops.last_nax_heads_per_threadgroup() == int(
-        family == "mixed_nax_prefill_decode"
-    )
     assert ops.last_gqa_partition_size() == partition
     assert ops.last_gqa_num_requests() == rows
     pure = _primitive(
@@ -680,7 +677,7 @@ def test_mixed_decode_prefix_takes_windowed_gqa(mixed_family) -> None:
     [
         ([128] * 8, -1, 40, 128, 1),
         ([192], -1, 40, 128, 1),
-        ([384], -1, 40, 128, 1),
+        ([384], -1, 40, 128, 3),
         ([512], -1, 40, 128, 4),
         ([4096], 128, 40, 128, 1),
         ([4096], 1024, 40, 128, 8),
@@ -688,7 +685,7 @@ def test_mixed_decode_prefix_takes_windowed_gqa(mixed_family) -> None:
     ids=[
         "batched_short_1pass",
         "single_request_192_1pass_kv_splits",
-        "single_request_384_1pass_kv_splits",
+        "single_request_384_p128",
         "single_request_512_p128",
         "window_128_1pass",
         "window_1024_p128",
