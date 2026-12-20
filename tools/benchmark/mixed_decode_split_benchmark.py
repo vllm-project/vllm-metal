@@ -69,10 +69,6 @@ from tools.attention_bench_utils import (  # noqa: E402
     attention_tolerances,
     package_versions,
 )
-from vllm_metal.attention.nax_split import (  # noqa: E402
-    nax_split_kwargs,
-    nax_tile_work,
-)
 from vllm_metal.metal import get_ops  # noqa: E402
 
 ARMS = ("unsplit", "split_native", "split_emulated", "split_emulated_pertoken")
@@ -185,11 +181,7 @@ class Arms:
         d = shape.num_decode
         cu = _cumsum(shape.query_lens)
         self.decode_lens = shape.kv_lens[:d]
-        # Whole-batch and prefill-only NAX hints, as sdpa_forward computes them.
-        self.work_all = nax_tile_work(cu, shape.kv_lens)
-        self.work_prefill = nax_tile_work(cu[d:], shape.kv_lens[d:])
         prefill_cu = [c - cu[d] for c in cu[d:]]
-        self.work_prefill_only = nax_tile_work(prefill_cu, shape.kv_lens[d:])
         self.decode_cu = mx.arange(d + 1, dtype=mx.int32)
         self.prefill_cu = mx.array(prefill_cu, dtype=mx.int32)
         mx.eval(self.decode_cu, self.prefill_cu)
@@ -233,13 +225,10 @@ class Arms:
             **kwargs,
         )
 
-    def _nax(self, work, prefill_work=None) -> dict[str, int]:
-        return nax_split_kwargs(work, self.shape.head_size, prefill_work=prefill_work)
-
     def unsplit(self, x: Inputs) -> mx.array:
-        kwargs = {"num_decode_requests": 0, "num_decode_tokens": 0}
-        kwargs.update(self._nax(self.work_all))
-        return self._call(x, max(self.shape.kv_lens), **kwargs)
+        return self._call(
+            x, max(self.shape.kv_lens), num_decode_requests=0, num_decode_tokens=0
+        )
 
     def split_native(self, x: Inputs) -> mx.array:
         d = self.shape.num_decode
@@ -249,7 +238,6 @@ class Arms:
             "max_decode_context_len": max(self.decode_lens),
             "gqa_length_plan": self.ops.gqa_decode_length_plan(self.decode_lens),
         }
-        kwargs.update(self._nax(self.work_all, self.work_prefill))
         return self._call(x, max(self.shape.kv_lens), **kwargs)
 
     def _decode_only(self, x: Inputs, gqa_disabled: bool = False) -> mx.array:
@@ -267,9 +255,12 @@ class Arms:
         return self._call(self._decode_rows(x), max(self.decode_lens), **kwargs)
 
     def _prefill_only(self, x: Inputs) -> mx.array:
-        kwargs = {"num_decode_requests": 0, "num_decode_tokens": 0}
-        kwargs.update(self._nax(self.work_prefill_only))
-        return self._call(self._prefill_rows(x), self.shape.prefill_len, **kwargs)
+        return self._call(
+            self._prefill_rows(x),
+            self.shape.prefill_len,
+            num_decode_requests=0,
+            num_decode_tokens=0,
+        )
 
     def split_emulated(self, x: Inputs) -> mx.array:
         return mx.concatenate([self._decode_only(x, False), self._prefill_only(x)])

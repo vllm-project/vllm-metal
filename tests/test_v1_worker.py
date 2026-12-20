@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for v1 MetalWorker STT boundary delegation."""
+"""Tests for v1 MetalWorker delegation."""
 
 from __future__ import annotations
 
@@ -36,8 +36,6 @@ from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT  # noqa: E402
 from vllm_metal.attention.runtime.mla import MLAPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.config import MetalConfig
-from vllm_metal.hub import HubCache
-from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES  # noqa: E402
 from vllm_metal.utils import CommitProbe  # noqa: E402
 from vllm_metal.v1 import worker as worker_mod  # noqa: E402
 from vllm_metal.v1.cache_policy import (  # noqa: E402
@@ -183,49 +181,6 @@ class TestWorkerRunnerBoundaryDelegation:
         assert inspection.splitlines()[0] == "Sequential("
         assert "Linear(input_dims=4, output_dims=8, bias=True)" in inspection
         assert "RMSNorm(8, eps=1e-05)" in inspection
-
-    @pytest.mark.parametrize("revision", [None, "release-tag", "a" * 40])
-    def test_init_device_preserves_stt_revision(self, monkeypatch, revision) -> None:
-        from vllm_metal.v1 import worker as worker_module
-        from vllm_metal.v1.stt_model_runner import STTModelRunner
-
-        worker = _make_worker(None)
-        worker.model_config = SimpleNamespace(
-            model="org/model", revision=revision, seed=0
-        )
-        worker.vllm_config.load_config = SimpleNamespace(download_dir="/speech-cache")
-        worker.vllm_config.model_config = worker.model_config
-        worker.vllm_config.scheduler_config = SimpleNamespace()
-        worker.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
-        worker.rank = worker.local_rank = 0
-        worker.distributed_init_method = "unused"
-        monkeypatch.setattr(worker_module, "set_wired_limit", lambda: None)
-        monkeypatch.setattr(
-            worker_module, "init_worker_distributed_environment", lambda *_: None
-        )
-        resolve = MagicMock(return_value="org/model")
-        detect = MagicMock(return_value=True)
-        monkeypatch.setattr("vllm_metal.utils.get_model_download_path", resolve)
-        monkeypatch.setattr("vllm_metal.stt.detection.is_stt_model", detect)
-
-        worker.init_device()
-
-        assert isinstance(worker.model_runner, STTModelRunner)
-        resolve.assert_called_once_with("org/model", revision=revision)
-        detect.assert_called_once_with(
-            "org/model", revision=revision, hub=HubCache("/speech-cache")
-        )
-
-    def test_determine_available_memory_stt_nominal_mode(self) -> None:
-        model_runner = SimpleNamespace(
-            scheduler_memory_reporting_mode=MagicMock(return_value="stt_nominal"),
-        )
-        worker = _make_worker(model_runner)
-
-        available = MetalWorker.determine_available_memory(worker)
-
-        assert available == STT_SCHED_AVAILABLE_BYTES
-        model_runner.scheduler_memory_reporting_mode.assert_called_once_with()
 
     def _make_layout_budget_worker(
         self,
@@ -860,7 +815,7 @@ class TestShutdownClosesConnectorStep:
         assert order == ["close", "shutdown"]
 
     def test_shutdown_survives_a_runner_without_the_hook(self, monkeypatch) -> None:
-        """STT runners have no connector step; shutdown must not care."""
+        """Runners without a connector step should still allow clean shutdown."""
         calls: list[str] = []
         worker = _make_worker(SimpleNamespace())
         worker._metal_profiler = None
@@ -992,12 +947,14 @@ class TestKVConnectorLifecycle:
             MetalWorker.initialize_from_config(worker, kv_cache_config)
         assert calls == []
 
-    def test_stt_runner_rejects_offloading(self, monkeypatch) -> None:
+    def test_runner_without_offloading_hook_rejects_offloading(
+        self, monkeypatch
+    ) -> None:
         configured = SimpleNamespace(kv_connector="MetalOffloadingConnector")
         worker, _ = self._worker(
             monkeypatch, configured, has_group=True, runner_has_hook=False
         )
-        with pytest.raises(NotImplementedError, match="STT"):
+        with pytest.raises(NotImplementedError, match="KV offloading"):
             MetalWorker.initialize_from_config(worker, self._kv_cache_config())
 
     def test_handshake_metadata_is_none_without_a_connector(self, monkeypatch) -> None:

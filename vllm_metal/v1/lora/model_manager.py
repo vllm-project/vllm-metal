@@ -73,17 +73,11 @@ class MLXLoRAModelManager:
         self,
         model: nn.Module,
         lora_config: LoRAConfig,
-        max_num_seqs: int,
-        max_num_batched_tokens: int,
         dtype: mx.Dtype,
         encoder: EncoderLoRATarget | None = None,
     ):
         self.model, self.lora_config = model, lora_config
         self.encoder = encoder
-        self.max_num_seqs, self.max_num_batched_tokens = (
-            max_num_seqs,
-            max_num_batched_tokens,
-        )
         self.dtype = dtype
         self._disabled_embedding_modules = (
             _EMBEDDING_MODULES
@@ -109,9 +103,7 @@ class MLXLoRAModelManager:
         self.lora_index_to_id: list[int | None] = [None] * self.lora_slots
 
         self.modules: dict[str, _WrappedModule] = {}
-        self.punica_wrapper = PunicaWrapperMLX(
-            max_num_batched_tokens, max_num_seqs, self.lora_slots
-        )
+        self.punica_wrapper = PunicaWrapperMLX(max_loras=self.lora_slots)
         self.encoder_punica_wrapper = EncoderPunicaWrapperMLX()
         self._last_mapping: LoRAMapping | None = None
         self._wrap_target_modules()

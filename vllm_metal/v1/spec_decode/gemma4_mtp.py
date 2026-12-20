@@ -97,7 +97,7 @@ class Gemma4MTPAssistantRuntime:
         target_hidden_states: mx.array,
         embed_target_tokens: Callable[[mx.array], mx.array],
         num_speculative_tokens: int,
-    ) -> list[list[int]]:
+    ) -> mx.array:
         """Draft ``num_speculative_tokens`` tokens per seed, recurrently.
 
         The assistant is one module, so depth comes from re-running it on its
@@ -111,7 +111,7 @@ class Gemma4MTPAssistantRuntime:
         the whole recurrence; keep it that way when editing the loop.
         """
         if not seeds:
-            return []
+            return mx.zeros((0, num_speculative_tokens), dtype=mx.int32)
         if self.kv_sharing is None:
             raise RuntimeError("Gemma4 MTP assistant requires target KV sharing")
 
@@ -140,13 +140,9 @@ class Gemma4MTPAssistantRuntime:
                 )
                 step_token_ids.append(draft_token_ids)
                 input_ids = draft_token_ids[None, :]
-            drafts = mx.stack(step_token_ids, axis=-1)
+            return mx.stack(step_token_ids, axis=-1)
         finally:
             clear_context()
-
-        # [num_seeds, num_speculative_tokens]; tolist() resolves the whole
-        # lazy recurrence in one evaluation.
-        return drafts.tolist()  # type: ignore[return-value]
 
 
 @dataclass(frozen=True, slots=True)

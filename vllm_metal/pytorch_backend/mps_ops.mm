@@ -63,9 +63,6 @@ class PagedAttention {
       [constants setConstantValue:&no type:MTLDataTypeBool atIndex:i];
     int zero = 0;
     [constants setConstantValue:&zero type:MTLDataTypeInt atIndex:140];
-    // NAX prefill: 41 (nax_split_full) = false keeps the original guarded
-    // loop. The split pipeline is only chosen by the MLX launcher.
-    [constants setConstantValue:&no type:MTLDataTypeBool atIndex:41];
     [constants setConstantValue:&split type:MTLDataTypeBool atIndex:10];
     [constants setConstantValue:&window_q type:MTLDataTypeInt atIndex:110];
     auto lib = name.find("paged_attention_nax_") == 0 ? nax_library_ : library_;
@@ -212,7 +209,8 @@ class PagedAttention {
     const int kv_tokens = slots.numel();
     TORCH_CHECK(out.sizes() == q.sizes() && out.is_contiguous() &&
                 blocks.dim() == 2 && blocks.size(0) == seqs &&
-                cu.numel() == seqs + 1 && heads % kv_heads == 0,
+                cu.numel() == seqs + 1 && (tokens == 0 || seqs > 0) &&
+                heads > 0 && kv_heads > 0 && heads % kv_heads == 0,
                 "Inconsistent attention shapes/strides");
     TORCH_CHECK(k.has_value() == v.has_value(),
                 "Key and value must both be provided or both be omitted");
@@ -244,6 +242,7 @@ class PagedAttention {
     const bool nax = prefill && nax_library_ != nil &&
         (head_size == 64 || head_size == 96 || head_size == 128 ||
          head_size == 256 || head_size == 512);
+    const int group_size = heads / kv_heads;
     const std::string dt = q.scalar_type() == at::kHalf ? "half" : "bfloat16_t";
     const auto cfg = *tile_cfg;
     id<MTLComputePipelineState> scatter =
@@ -404,12 +403,21 @@ class PagedAttention {
         scalar<int>(enc, 16, kc.stride(0)); scalar<int>(enc, 17, kc.stride(2));
         buffer(enc, 19, cu); scalar<int>(enc, 20, seqs);
         scalar<int>(enc, 21, sliding_window);
-        int grid_y = window ? seqs * window_q : tokens, threads = 256;
+        int grid_x = heads;
+        int grid_y = window ? seqs * window_q : tokens;
+        int grid_z = split ? parts : 1;
+        int threads = 256;
         if (prefill) {
-          grid_y = tokens / (nax ? kernels::kNaxBQ : cfg.BQ) + seqs;
-          threads = nax ? kernels::kNaxThreads : cfg.NUM_THREADS;
           scalar<int>(enc, 30, 0);  // q_block_offset: this launch covers every block.
-          if (!nax) {
+          if (nax) {
+            scalar<int>(enc, 7, group_size);
+            grid_x = kv_heads;
+            grid_y = kernels::nax_pair_blocks(tokens, group_size, seqs);
+            grid_z = kernels::nax_value_slices(head_size);
+            threads = kernels::kNaxThreads;
+          } else {
+            grid_y = tokens / cfg.BQ + seqs;
+            threads = cfg.NUM_THREADS;
             [enc setThreadgroupMemoryLength:
                 kernels::tiled_shared_bytes(cfg, head_size, q.element_size()) atIndex:0];
           }
@@ -419,7 +427,7 @@ class PagedAttention {
               window, VLLM_METAL_PA_WINDOW_ROWS) atIndex:0];
         }
         if (split) { buffer(enc, 0, sums); buffer(enc, 1, maxes); }
-        [enc dispatchThreadgroups:MTLSizeMake(heads, grid_y, split ? parts : 1)
+        [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         if (split) {
           [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
