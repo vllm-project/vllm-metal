@@ -154,18 +154,24 @@ Ling-3.0 Tiny supports the official BF16 checkpoint and MLX-native MXFP8
 checkpoints converted from it. Direct loading of the official serialized
 block-FP8 checkpoint is not supported.
 
-Muse Glimmer checkpoints are vision-language, but vllm-metal serves only their
-text: it builds them with mlx-vlm, serves the language model, and the frontend
-rejects image input. This covers Meta's official `Muse-Glimmer-30B` and
-`Muse-Glimmer-1.5-30B` checkpoints and the 1.5 GGUF Q4_K file (see
-[GGUF](gguf.md)). Glimmer 1.5 serves DFlash-2 speculative decoding with
-Meta's BF16 assistant, `meta-models/Muse-Glimmer-1.5-30B-assistant`
-(`--speculative-config '{"method": "dflash", "model":
-"meta-models/Muse-Glimmer-1.5-30B-assistant", "num_speculative_tokens": 15}'`),
-or its NVFP4 assistant, `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`,
-which accepts as many draft tokens in about 4.5 GB less memory, on the BF16 and
-GGUF Q4_K checkpoints. The INT4 assistant's packed format does not load. N-gram
-and draft-model speculation and TurboQuant are not validated.
+**Muse Glimmer** serves text only. Image and video input are refused.
+
+- Loads Meta's `Muse-Glimmer-30B` and `Muse-Glimmer-1.5-30B` checkpoints and
+  the 1.5 4-bit GGUF file (see [GGUF](gguf.md)).
+- For reasoning output, add `--reasoning-parser muse_glimmer`. For tool calls,
+  add `--enable-auto-tool-choice --tool-call-parser muse_glimmer`.
+- Glimmer 1.5 supports DFlash-2 speculative decoding on both the BF16 and the
+  GGUF checkpoint, with either of Meta's draft models:
+    - `meta-models/Muse-Glimmer-1.5-30B-assistant` (BF16).
+    - `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`, which accepts as
+      many drafted tokens and uses about 4.5 GB less memory.
+
+    ```bash
+    --speculative-config '{"method": "dflash", "model": "meta-models/Muse-Glimmer-1.5-30B-assistant", "num_speculative_tokens": 15}'
+    ```
+
+- Meta's INT4 draft model does not load.
+- Not checked yet: n-gram and draft-model speculation, and TurboQuant.
 
 Muse Spark has no multimodal adapter, so vllm-metal serves it through mlx-vlm
 and refuses image, video and audio input.

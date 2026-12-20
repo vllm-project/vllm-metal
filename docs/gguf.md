@@ -51,15 +51,15 @@ missing, ambiguous, or shard-only matches also fail before model load.
   Mistral, Qwen3.5 (`qwen35`), Qwen3.5 MoE (`qwen35moe`), Gemma 3 (`gemma3`),
   dense Gemma 4 (`gemma4`), Muse Glimmer (`muse_glimmer`), and Inkling 2 Mini
   (`inkling2_loop`).
-- Muse Glimmer serves text only. Point `--tokenizer` at
-  `meta-models/Muse-Glimmer-1.5-30B` (or a local copy of its config and
-  tokenizer). The official `Muse-Glimmer-1.5-30B-GGUF` Q4_K file
-  (`meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K`) loads; the `mmproj` projector
-  and bundled DFlash drafter are not loaded, so image/video input is
-  unavailable. For DFlash-2, pass Meta's BF16 or NVFP4 safetensors assistant
-  (see [Supported Models](supported_models.md)). Use `--reasoning-parser muse_glimmer`
-  and `--enable-auto-tool-choice --tool-call-parser muse_glimmer` for the
-  checkpoint's reasoning and ATEM tool-call format.
+- Muse Glimmer serves text only:
+    - Point `--tokenizer` at `meta-models/Muse-Glimmer-1.5-30B`, or at a local
+      copy of its config and tokenizer.
+    - Meta's 4-bit file loads as `meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K`.
+    - The `mmproj` projector and the drafter in that repository are not
+      loaded, so image and video input are unavailable.
+    - For reasoning and tool-call flags and for speculative decoding, see the
+      Muse Glimmer notes under
+      [Text-Only Language Models](supported_models.md#text-only-language-models).
 - Gemma 3 serves text only. Point `--tokenizer` at the 1B text config or a 4B+
   `Gemma3ForConditionalGeneration` repository, such as `google/gemma-3-4b-it`.
 - Gemma 4 serves text only, for the dense E2B, E4B, 12B and 31B checkpoints.
