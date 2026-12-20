@@ -1485,19 +1485,20 @@ inline void gqa_dot4_single(
       d3 += qv[FULL] * float(k3[FULL * 32]);
     }
   } else {
-    float fk[SLICE];
-    gqa_load_slice<T, HEAD_SIZE>(k_cache + r0, lane, fk);
+    // Load all four rows before using any. With bf16 on an M1 Pro, loading and
+    // using one row at a time made decode 2x slower.
+    float k0[SLICE], k1[SLICE], k2[SLICE], k3[SLICE];
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r0, lane, k0);
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r1, lane, k1);
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r2, lane, k2);
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r3, lane, k3);
 #pragma unroll
-    for (int i = 0; i < SLICE; i++) d0 += qv[i] * fk[i];
-    gqa_load_slice<T, HEAD_SIZE>(k_cache + r1, lane, fk);
-#pragma unroll
-    for (int i = 0; i < SLICE; i++) d1 += qv[i] * fk[i];
-    gqa_load_slice<T, HEAD_SIZE>(k_cache + r2, lane, fk);
-#pragma unroll
-    for (int i = 0; i < SLICE; i++) d2 += qv[i] * fk[i];
-    gqa_load_slice<T, HEAD_SIZE>(k_cache + r3, lane, fk);
-#pragma unroll
-    for (int i = 0; i < SLICE; i++) d3 += qv[i] * fk[i];
+    for (int i = 0; i < SLICE; i++) {
+      d0 += qv[i] * k0[i];
+      d1 += qv[i] * k1[i];
+      d2 += qv[i] * k2[i];
+      d3 += qv[i] * k3[i];
+    }
   }
 }
 
@@ -1526,19 +1527,17 @@ inline void gqa_acc4_single(
                   p3 * float(v3[FULL * 32]);
     }
   } else {
-    float fv[SLICE];
-    gqa_load_slice<T, HEAD_SIZE>(v_cache + r0, lane, fv);
+    // Load first, as in gqa_dot4_single.
+    float v0[SLICE], v1[SLICE], v2[SLICE], v3[SLICE];
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r0, lane, v0);
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r1, lane, v1);
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r2, lane, v2);
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r3, lane, v3);
 #pragma unroll
-    for (int i = 0; i < SLICE; i++) acc[i] = acc[i] * alpha + p0 * fv[i];
-    gqa_load_slice<T, HEAD_SIZE>(v_cache + r1, lane, fv);
-#pragma unroll
-    for (int i = 0; i < SLICE; i++) acc[i] += p1 * fv[i];
-    gqa_load_slice<T, HEAD_SIZE>(v_cache + r2, lane, fv);
-#pragma unroll
-    for (int i = 0; i < SLICE; i++) acc[i] += p2 * fv[i];
-    gqa_load_slice<T, HEAD_SIZE>(v_cache + r3, lane, fv);
-#pragma unroll
-    for (int i = 0; i < SLICE; i++) acc[i] += p3 * fv[i];
+    for (int i = 0; i < SLICE; i++) {
+      acc[i] = acc[i] * alpha + p0 * v0[i] + p1 * v1[i] + p2 * v2[i] +
+               p3 * v3[i];
+    }
   }
 }
 
