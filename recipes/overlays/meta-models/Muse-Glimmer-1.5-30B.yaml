@@ -5,14 +5,14 @@ meta:
     apple_96gb: supported
     apple_128gb: verified
   default_variant:
-    apple_96gb: gguf_q4_k
     apple_128gb: default
 
 variants:
   # Meta's BF16 release: the model and its overhead take about 59 GB before
-  # any KV cache, more than a 64 GB Mac gives the GPU.
+  # any KV cache, and its default DFlash-2 drafter 9 GB more, too close to a
+  # 96 GB Mac's GPU budget to offer unmeasured.
   default:
-    supported_hardware: [apple_96gb, apple_128gb]
+    supported_hardware: [apple_128gb]
     hardware_overrides:
       metal:
         extra_args:
@@ -49,6 +49,10 @@ variants:
     supported_frontends: [python]
     supported_features: [tool_calling, reasoning]
     base_args:
+      # Replaces the base recipe's arguments; keep its generation config, which
+      # holds the <|eot|> stop token.
+      - --generation-config
+      - auto
       - --host
       - "127.0.0.1"
       - --tokenizer
@@ -70,7 +74,7 @@ notes:
         `--speculative-config '{"method": "dflash", "model": "meta-models/Muse-Glimmer-1.5-30B-assistant", "num_speculative_tokens": 15}'`
   - title: BF16 serving on Metal
     when:
-      hardware: [apple_96gb, apple_128gb]
+      hardware: [apple_128gb]
       variants: [default]
     body: |
       - The first run downloads about 60 GB, and 5.5 GB more for the DFlash-2

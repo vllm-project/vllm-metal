@@ -132,7 +132,8 @@ vllm-metal's GGUF engine integration sets `quantization=gguf` from the file
 [vllm-gguf-plugin](https://github.com/vllm-project/vllm-gguf-plugin)). Dense
 `qwen2`/`qwen3`/`llama`/`mistral`, Qwen3 MoE (`qwen3moe`), and text-only
 Qwen3.5 (`qwen35`), Qwen3.5 MoE (`qwen35moe`), Gemma 3 (`gemma3`), dense
-Gemma 4 (`gemma4`) and Inkling 2 Mini (`inkling2_loop`) checkpoints load from a
+Gemma 4 (`gemma4`), Inkling 2 Mini (`inkling2_loop`) and Muse Glimmer
+(`muse_glimmer`) checkpoints load from a
 local `.gguf` (including llama.cpp's Q4_K_M and Q5_K_M exports) or a remote
 `repo_id:quant` reference and stay quantized in memory. See
 [GGUF](gguf.md) for the supported qtypes, exclusions, and serve examples.
@@ -207,7 +208,7 @@ and refuses image, video and audio input.
 | OLMo 2 | ✅ | 🔵 | MHA + full-projection QK norm (paged) | ✅ | `allenai/OLMo-2-0425-1B-Instruct` |
 | OLMoE | ✅ | | MHA + full-projection QK norm (paged) | ✅ | `mlx-community/OLMoE-1B-7B-0125-Instruct-4bit` |
 | OLMo 3 | 🔵 | | MHA + per-layer sliding window (paged) | ✅ | `mlx-community/Olmo-3-7B-Instruct-4bit` |
-| Muse Glimmer | 🔵 | | GQA + per-layer sliding window, gated attention with QK norm (paged) | ✅ | `mlx-community/Muse-Glimmer-30B-4bit` |
+| Muse Glimmer | 🔵 | | GQA + per-layer sliding window, gated attention with QK norm (paged) | ✅ | `meta-models/Muse-Glimmer-1.5-30B` |
 | Muse Spark | 🟡 | | GQA + per-layer sliding window, fused QKV and gate projection, gated attention with QK norm (paged) | Not verified | — |
 | Nanbeige 4.2 | 🔵 | | GQA, weight-tied looped decoder (paged) | ✅ | `mlx-community/Nanbeige4.2-3B-OptiQ-4bit` |
 | ERNIE 4.5 (dense) | ✅ | | GQA (paged) | ✅ | `baidu/ERNIE-4.5-0.3B-PT` |
