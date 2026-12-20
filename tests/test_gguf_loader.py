@@ -1579,6 +1579,8 @@ def _qwen35_config(
 def _qwen35_gguf_name(param_path: str) -> str:
     """Live mlx-lm parameter path -> the GGUF tensor llama.cpp writes for it."""
     path = param_path.removeprefix("language_model.")
+    if path.startswith("model.language_model."):
+        path = "model." + path.removeprefix("model.language_model.")
     if not path.startswith("model.layers."):
         return _QWEN35_LIVE_TO_GGUF_GLOBAL[path]
     _, _, layer, leaf = path.split(".", 3)
@@ -1811,7 +1813,7 @@ def _packed_arrays(qt: GGUFMLXQuantizedTensor | GGUFRawBlockTensor) -> list:
 
 
 def _gdn(model: nn.Module, layer: int) -> nn.Module:
-    return model.language_model.model.layers[layer].linear_attn
+    return getattr(model, "language_model", model).layers[layer].linear_attn
 
 
 @pytest.mark.parametrize(
@@ -1942,30 +1944,38 @@ def test_qwen35_ssm_out_reads_hf_order_columns(tmp_path, ssm_out_type, geometry)
 
 
 @pytest.mark.parametrize(
-    ("tie", "with_output", "has_lm_head"),
+    ("tie", "output_kind", "has_lm_head"),
     [
-        pytest.param(True, False, False, id="text-tie-true"),
-        pytest.param(True, True, True, id="text-tie-true-with-output"),
-        pytest.param(False, True, True, id="text-tie-false"),
-        pytest.param(None, True, True, id="text-tie-omitted"),
+        pytest.param(True, None, False, id="text-tie-true"),
+        pytest.param(True, "q", True, id="text-tie-true-with-output"),
+        pytest.param(True, "tq2_0", False, id="text-tie-true-unsupported-output"),
+        pytest.param(False, "q", True, id="text-tie-false"),
+        pytest.param(False, "tq2_0", False, id="text-tie-false-unsupported-output"),
+        pytest.param(None, "q", True, id="text-tie-omitted"),
     ],
 )
 def test_qwen35_tie_flag_resolves_on_text_model(
-    tmp_path, tie, with_output, has_lm_head
+    tmp_path, tie, output_kind, has_lm_head
 ):
     # A tied text config reads the embedding unless the file carries its own
     # output.weight, which the logits then use, as llama.cpp does.
     text = _QWEN35_TEXT_CONFIG
-    output = {"output.weight": ("q", (text["vocab_size"], text["hidden_size"]))}
+    output = {"output.weight": (output_kind, (text["vocab_size"], text["hidden_size"]))}
     gguf_path, cfg_dir, _ = _build_qwen35_fixture(
-        tmp_path, _GDN_R1, tie=tie, inject=output if with_output else None
+        tmp_path, _GDN_R1, tie=tie, inject=output if output_kind else None
     )
 
-    model = GGUFModelLoader(
-        gguf_path, config_dir=cfg_dir, target_dtype=mx.float32
-    ).load()
+    loader = GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32)
+    if tie is False and output_kind == "tq2_0":
+        with pytest.raises(
+            GGUFLoadError, match="Unsupported qtype TQ2_0 .*output.weight"
+        ):
+            loader.load()
+        return
+    model = loader.load()
 
-    assert isinstance(model.language_model.get("lm_head"), GGUFLinear) is has_lm_head
+    text_model = getattr(model, "language_model", model)
+    assert isinstance(text_model.get("lm_head"), GGUFLinear) is has_lm_head
 
 
 @pytest.mark.parametrize(

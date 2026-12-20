@@ -521,6 +521,10 @@ class GGUFModelAdapter:
         reverse: dict[str, str] = {}
         table_transforms: dict[str, GGUFPlainTransform] = {}
         params = cast("list[tuple[str, Any]]", tree_flatten(model.parameters()))
+        checkpoint_prefix = "model.language_model."
+        nested_qwen = arch in {"qwen35", "qwen35moe"} and any(
+            name.startswith(checkpoint_prefix) for name, _ in params
+        )
         if spec.param_to_gguf:
             for mlx_name, _ in params:
                 key, prefix = cls._table_key(mlx_name)
@@ -535,8 +539,11 @@ class GGUFModelAdapter:
                 raise GGUFLoadError(f"Unknown GGUF architecture {arch!r}.")
             name_map = gguf.get_tensor_name_map(arch_enum, num_hidden_layers)
             for mlx_name, _ in params:
+                lookup_name = mlx_name
+                if nested_qwen and mlx_name.startswith(checkpoint_prefix):
+                    lookup_name = "model." + mlx_name.removeprefix(checkpoint_prefix)
                 gguf_name = name_map.get_name(
-                    cls._converted_name(mlx_name, spec),
+                    cls._converted_name(lookup_name, spec),
                     try_suffixes=(".weight", ".bias"),
                 )
                 if gguf_name is not None:
@@ -547,7 +554,9 @@ class GGUFModelAdapter:
                 f"({num_hidden_layers} layers); cannot map any weight."
             )
         translation_map: dict[str, str | None] = dict(reverse)
-        translation_map.update(cls._STATIC_GLOBAL_OVERRIDE)
+        for name, path in cls._STATIC_GLOBAL_OVERRIDE.items():
+            if not nested_qwen or name not in translation_map:
+                translation_map[name] = path
         for name in cls._KNOWN_SKIP:
             translation_map[name] = None
         if spec.appended_mtp_blocks:
