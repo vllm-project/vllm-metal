@@ -9,8 +9,6 @@ kernel-compatible block sizes (8, 16, 32).
 from __future__ import annotations
 
 import re
-import shutil
-import subprocess
 from collections import Counter
 from pathlib import Path
 
@@ -294,37 +292,6 @@ class TestMLAKernelBlockSizes:
         matches; a second row with the same geometry could never dispatch."""
         geometries = Counter(row[:4] for row in self._gate_rows())
         assert geometries and max(geometries.values()) == 1, geometries
-
-
-def test_nax_split_kv_policy(tmp_path):
-    """Check the shared host policy without a Metal device."""
-    compiler = shutil.which("c++")
-    if compiler is None:
-        pytest.skip("The header-policy test requires a C++17 compiler")
-    include = Path(__file__).resolve().parents[1] / "vllm_metal/metal"
-    binary = tmp_path / "nax-policy"
-    source = """
-#include "paged_attention_kernels.h"
-#include <cassert>
-
-int main() {
-  auto splits = [](int tokens, int cores, int window = -1) {
-    return vllm_metal::kernels::select_nax_split_kv(
-        16, 4, 256, tokens, 1, 8192, window, cores);
-  };
-  assert(splits(2048, 20) == 1);  // Saturated grid
-  assert(splits(16, 20) > 1);     // Underfilled grid
-  assert(splits(16, 0) == 1);     // Unknown core count
-  assert(splits(16, 20, 128) == 1);  // Short visible window
-}
-"""
-    subprocess.run(
-        [compiler, "-std=c++17", "-I", include, "-x", "c++", "-", "-o", binary],
-        input=source,
-        text=True,
-        check=True,
-    )
-    subprocess.run([binary], check=True)
 
 
 class TestNaxKernelInstantiations:

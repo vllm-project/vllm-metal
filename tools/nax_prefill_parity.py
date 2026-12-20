@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Manual M5 parity check for unified NAX (single-pass & Split-KV) vs tiled prefill.
+"""Manual M5 parity check for packed NAX vs tiled prefill.
 
 Deliberately not wired into CI: no GitHub runner has an M5, and a check that
 silently skips itself is worse than no check. Run it on an M5 before touching
@@ -21,8 +21,7 @@ Covers every compiled specialization -- {float16, bfloat16} x head_size
 
 Additional boundary and GQA cases poison unused cache slots with NaNs, exercise
 odd/prime GQA ratios (G=1, 3, 5, 6, 7, 8), translated subpages, small sliding
-windows (0, 1, 31..65), softcap, and sinks. Every case runs in single-pass mode
-(``cores=0``) and, when eligible, also in Split-KV mode (``cores=40``).
+windows (0, 1, 31..65), softcap, and sinks.
 """
 
 from __future__ import annotations
@@ -77,7 +76,6 @@ class Case:
     q_heads: int = Q_HEADS
     kv_heads: int = KV_HEADS
     cache_page: int = 0
-    expect_split_kv: bool = False
 
     def __str__(self) -> str:
         return (
@@ -155,8 +153,8 @@ def _boundary_cases() -> list[Case]:
     return cases
 
 
-def _gqa_and_split_cases() -> list[Case]:
-    """GQA ratios (1, 3, 5, 6, 7, 8), tails, translated pages, and Split-KV."""
+def _gqa_cases() -> list[Case]:
+    """GQA ratios (1, 3, 5, 6, 7, 8), tails, and translated pages."""
     cases = [
         Case(
             mx.bfloat16,
@@ -167,7 +165,6 @@ def _gqa_and_split_cases() -> list[Case]:
             poison_padding=True,
             q_heads=h,
             kv_heads=k,
-            expect_split_kv=(k * ((q * (h // k) + 63) // 64) < 80 and prefix >= 256),
         )
         for h, k, q, prefix in [
             (24, 4, 16, 8193),
@@ -189,7 +186,6 @@ def _gqa_and_split_cases() -> list[Case]:
             poison_padding=True,
             q_heads=h,
             kv_heads=k,
-            expect_split_kv=(k * ((q * (h // k) + 63) // 64) < 80 and prefix >= 256),
         )
         for h, k, q, prefix in [
             (16, 2, 10, 8193),
@@ -199,25 +195,24 @@ def _gqa_and_split_cases() -> list[Case]:
             (16, 2, 2048, 0),
         ]
     )
-    # Odd/prime GQA ratios, translated subpages, D512/D64/D96 Split-KV + masks.
+    # Odd/prime GQA ratios, translated subpages, and masked tails.
     cases.extend(
         [
             Case(
                 mx.bfloat16,
                 128,
                 16,
-                "mha-g1-split",
+                "mha-g1",
                 seqs=((8, 2048),),
                 poison_padding=True,
                 q_heads=8,
                 kv_heads=8,
-                expect_split_kv=True,
             ),
             Case(
                 mx.bfloat16,
                 128,
                 16,
-                "gqa3-masked-split",
+                "gqa3-masked",
                 softcap=SOFTCAP,
                 sliding_window=1024,
                 use_sinks=True,
@@ -225,25 +220,23 @@ def _gqa_and_split_cases() -> list[Case]:
                 poison_padding=True,
                 q_heads=24,
                 kv_heads=8,
-                expect_split_kv=True,
             ),
             Case(
                 mx.bfloat16,
                 128,
                 16,
-                "gqa5-prime-split",
+                "gqa5-prime",
                 use_sinks=True,
                 seqs=((13, 2049), (7, 1025)),
                 poison_padding=True,
                 q_heads=20,
                 kv_heads=4,
-                expect_split_kv=True,
             ),
             Case(
                 mx.bfloat16,
                 256,
                 16,
-                "gqa7-prime-split",
+                "gqa7-prime",
                 softcap=SOFTCAP,
                 sliding_window=512,
                 use_sinks=True,
@@ -251,64 +244,58 @@ def _gqa_and_split_cases() -> list[Case]:
                 poison_padding=True,
                 q_heads=14,
                 kv_heads=2,
-                expect_split_kv=True,
             ),
             Case(
                 mx.bfloat16,
                 256,
                 16,
-                "translated-subpage-split",
+                "translated-subpage",
                 seqs=((144, 8193),),
                 poison_padding=True,
                 q_heads=24,
                 kv_heads=4,
                 cache_page=784,
-                expect_split_kv=True,
             ),
             Case(
                 mx.float16,
                 128,
                 8,
-                "fp16-d128-bs8-split",
+                "fp16-d128-bs8",
                 seqs=((16, 4096),),
                 poison_padding=True,
                 q_heads=32,
                 kv_heads=8,
-                expect_split_kv=True,
             ),
             Case(
                 mx.bfloat16,
                 64,
                 16,
-                "d64-split",
+                "d64",
                 seqs=((16, 4097),),
                 poison_padding=True,
                 q_heads=24,
                 kv_heads=4,
-                expect_split_kv=True,
             ),
             Case(
                 mx.bfloat16,
                 96,
                 16,
-                "d96-split",
+                "d96",
                 seqs=((16, 4097),),
                 poison_padding=True,
                 q_heads=24,
                 kv_heads=4,
-                expect_split_kv=True,
             ),
             Case(
                 mx.bfloat16,
                 512,
                 16,
-                "d512-split",
+                "d512",
                 use_sinks=True,
                 seqs=((16, 4097),),
                 poison_padding=True,
                 q_heads=16,
                 kv_heads=4,
-                expect_split_kv=True,
             ),
         ]
     )
@@ -372,7 +359,7 @@ def _build_case(case: Case):
     return key_cache, value_cache, query, block_tables, seq_lens, cu_seqlens, sinks
 
 
-def _run(ops, case: Case, built, *, enabled: bool) -> tuple[mx.array, str, int]:
+def _run(ops, case: Case, built, *, enabled: bool) -> tuple[mx.array, str]:
     key_cache, value_cache, query, block_tables, seq_lens, cu_seqlens, sinks = built
     ops.set_nax_enabled(enabled)
     out = ops.paged_attention_primitive(
@@ -391,11 +378,7 @@ def _run(ops, case: Case, built, *, enabled: bool) -> tuple[mx.array, str, int]:
         sinks=sinks,
     )
     mx.eval(out)
-    return (
-        out.astype(mx.float32),
-        ops.last_paged_dispatch(),
-        ops.last_nax_split_kv(),
-    )
+    return out.astype(mx.float32), ops.last_paged_dispatch()
 
 
 def _compare(case: Case, nax: mx.array, tiled: mx.array) -> tuple[bool, str]:
@@ -415,33 +398,14 @@ def _compare(case: Case, nax: mx.array, tiled: mx.array) -> tuple[bool, str]:
 
 def _check(ops, case: Case) -> tuple[bool, str]:
     built = _build_case(case)
-    tiled, tiled_dispatch, _ = _run(ops, case, built, enabled=False)
+    tiled, tiled_dispatch = _run(ops, case, built, enabled=False)
     if tiled_dispatch != "tiled_prefill":
         return False, f"unexpected dispatch: tiled={tiled_dispatch}"
 
-    details = []
-    modes = (0, 40) if case.expect_split_kv else (0,)
-    try:
-        for cores in modes:
-            ops._override_detected_gpu_core_count_for_test(cores)
-            nax, nax_dispatch, splits = _run(ops, case, built, enabled=True)
-            if nax_dispatch != "nax_prefill":
-                return False, f"cores={cores}: unexpected dispatch NAX={nax_dispatch}"
-            if cores == 0 and splits != 1:
-                return False, f"cores=0: expected splits=1, got {splits}"
-            if cores > 0 and splits <= 1:
-                return (
-                    False,
-                    f"cores={cores}: expected Split-KV (splits>1), got {splits}",
-                )
-            mx.eval(nax, tiled)
-            ok, detail = _compare(case, nax, tiled)
-            details.append(f"{nax_dispatch}/s{splits}: {detail}")
-            if not ok:
-                return False, "; ".join(details)
-    finally:
-        ops._override_detected_gpu_core_count_for_test(-1)
-    return True, "; ".join(details)
+    nax, nax_dispatch = _run(ops, case, built, enabled=True)
+    if nax_dispatch != "nax_prefill":
+        return False, f"unexpected dispatch: NAX={nax_dispatch}"
+    return _compare(case, nax, tiled)
 
 
 def main() -> int:
@@ -453,7 +417,7 @@ def main() -> int:
         )
         return 2
 
-    cases = _cases() + _boundary_cases() + _gqa_and_split_cases()
+    cases = _cases() + _boundary_cases() + _gqa_cases()
     failures = []
     previous_diagnostics = ops._set_paged_dispatch_diagnostics(True)
     try:
@@ -475,11 +439,7 @@ def main() -> int:
         for failure in failures:
             print(f"  {failure}", file=sys.stderr)
         return 1
-    split_cases = sum(case.expect_split_kv for case in cases)
-    print(
-        f"\nPARITY PASS ({len(cases)} cases, {split_cases} verified in both "
-        f"single-pass and Split-KV)"
-    )
+    print(f"\nPARITY PASS ({len(cases)} cases)")
     return 0
 
 

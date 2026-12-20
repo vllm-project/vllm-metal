@@ -78,12 +78,6 @@ inline std::optional<TileConfig> select_tile_config(int head_size) {
 
 inline constexpr int kNaxBQ = 64;        // (token, head) pairs per TG
 inline constexpr int kNaxThreads = 128;  // 4 simdgroups x 32 lanes
-inline constexpr int kNaxTileKV = 32;
-inline constexpr int kNaxMaxSplits = 32;
-// Split underfilled grids and aim above the cutoff to reduce tail latency.
-inline constexpr int kNaxSplitMinGroupsPerCore = 2;
-inline constexpr int kNaxSplitTargetGroupsPerCore = 3;
-inline constexpr int kNaxSplitMinTilesPerSplit = 4;
 
 inline constexpr int nax_value_slices(int head_size) {
   return head_size == 512 ? 2 : 1;
@@ -97,27 +91,6 @@ inline int64_t nax_pair_blocks(int q_tokens, int group_size, int num_seqs) {
   if (num_seqs == 1)
     return (int64_t(q_tokens) * group_size + kNaxBQ - 1) / kNaxBQ;
   return nax_pair_block_offset(q_tokens, group_size, num_seqs);
-}
-
-inline int select_nax_split_kv(
-    int num_heads, int num_kv_heads, int head_size, int prefill_tokens,
-    int prefill_seqs, int max_seq_len, int sliding_window, int gpu_cores) {
-  if (gpu_cores <= 0) return 1;
-  const auto blocks = nax_pair_blocks(
-      prefill_tokens, num_heads / num_kv_heads, prefill_seqs);
-  const auto groups = uint64_t(blocks) * num_kv_heads * nax_value_slices(head_size);
-  if (groups >= uint64_t(kNaxSplitMinGroupsPerCore) * gpu_cores) return 1;
-
-  const int visible = sliding_window >= 0
-      ? std::min(max_seq_len, sliding_window) : max_seq_len;
-  const int tiles = (int64_t(visible) + kNaxTileKV - 1) / kNaxTileKV;
-  const int max_by_kv = tiles / kNaxSplitMinTilesPerSplit;
-  if (max_by_kv < 2) return 1;
-
-  // Rounding up adds less than one base grid of partials to the target.
-  const auto target = uint64_t(kNaxSplitTargetGroupsPerCore) * gpu_cores;
-  const auto splits = (target + groups - 1) / groups;
-  return std::min<uint64_t>(splits, std::min(max_by_kv, kNaxMaxSplits));
 }
 
 inline std::string tiled_name(
@@ -156,10 +129,6 @@ inline std::string nax_name(
   return "paged_attention_nax_" + dtype +
       "_hs" + std::to_string(head_size) +
       "_bs" + std::to_string(block_size);
-}
-
-inline std::string nax_split_reduce_name(const std::string& dtype) {
-  return "paged_attention_nax_split_reduce_" + dtype;
 }
 
 // Engage the split while the base decode grid (num_q_heads * num_seqs) stays

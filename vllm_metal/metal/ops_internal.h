@@ -121,7 +121,6 @@ extern std::atomic<int> g_last_gqa_partition;
 extern std::atomic<int> g_last_gqa_partitions;
 extern std::atomic<int> g_last_gqa_requests;
 extern std::atomic<bool> g_dispatch_diagnostics_enabled;
-extern std::atomic<int> g_last_nax_split_kv;
 extern bool nax_lib_ready_;
 extern bool nax_enabled_;
 template <typename Lengths>
@@ -168,7 +167,6 @@ inline void check_threadgroup_size(
 
 void record_paged_dispatch(
     PagedDispatch family, int gqa_partition = 0, int gqa_requests = 0,
-    int nax_split_kv = 0,
     PagedFallbackReason fallback_reason = PagedFallbackReason::None,
     int gqa_partitions = 0);
 void validate_window_seqlen_q(

@@ -53,16 +53,14 @@ class PagedAttention {
   int gpu_cores_;
 
   id<MTLComputePipelineState> pipeline(const std::string& name, bool split = false,
-                                      int window_q = 0, bool nax_split_kv = false) {
-    const auto key = name + "_wq" + std::to_string(window_q) +
-        "_skv" + std::to_string(nax_split_kv ? 1 : 0);
+                                      int window_q = 0) {
+    const auto key = name + "_wq" + std::to_string(window_q);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
     auto constants = [[MTLFunctionConstantValues alloc] init];
     bool no = false;
     for (NSUInteger i : {40, 120, 130})
       [constants setConstantValue:&no type:MTLDataTypeBool atIndex:i];
-    [constants setConstantValue:&nax_split_kv type:MTLDataTypeBool atIndex:42];
     [constants setConstantValue:&split type:MTLDataTypeBool atIndex:10];
     [constants setConstantValue:&window_q type:MTLDataTypeInt atIndex:110];
     auto lib = name.find("paged_attention_nax_") == 0 ? nax_library_ : library_;
@@ -180,12 +178,6 @@ class PagedAttention {
     const bool prefill = tokens > seqs && !window;
     const bool nax = prefill && nax_library_ != nil;
     const int group_size = heads / kv_heads;
-    const int nax_splits = nax
-        ? kernels::select_nax_split_kv(
-              heads, kv_heads, head_size, tokens, seqs, max_seq_len,
-              sliding_window, gpu_cores_)
-        : 1;
-    const bool nax_split_kv = nax_splits > 1;
     const bool split = !prefill
         && kernels::should_split_decode(heads, tokens, parts, gpu_cores_);
     const std::string dt = q.scalar_type() == at::kHalf ? "half" : "bfloat16_t";
@@ -196,21 +188,15 @@ class PagedAttention {
         prefill ? kernels::tiled_name(dt, head_size, block_size, cfg) :
         kernels::paged_name(
             dt, dt, dt, head_size, block_size, split ? kPartitionSize : 0);
-    auto attn = pipeline(name, split, window_q, nax_split_kv);
+    auto attn = pipeline(name, split, window_q);
     id<MTLComputePipelineState> reduce = nil;
-    Tensor tmp, sums, maxes, nax_po, nax_ml;
+    Tensor tmp, sums, maxes;
     if (split) {
       tmp = at::empty({tokens, heads, parts, head_size}, q.options());
       sums = at::empty({tokens, heads, parts}, q.options().dtype(at::kFloat));
       maxes = at::empty_like(sums);
       reduce = pipeline(
           kernels::paged_reduce_kernel_name(dt, head_size, kPartitionSize));
-    } else if (nax_split_kv) {
-      nax_po = at::empty(
-          {tokens, heads, nax_splits, head_size}, q.options().dtype(at::kFloat));
-      nax_ml = at::empty(
-          {tokens, heads, nax_splits, 2}, q.options().dtype(at::kFloat));
-      reduce = pipeline(kernels::nax_split_reduce_name(dt));
     }
     auto stream = at::mps::getCurrentMPSStream();
     at::mps::dispatch_sync_with_rethrow(stream->queue(), ^{
@@ -251,12 +237,8 @@ class PagedAttention {
             scalar<int>(enc, 7, group_size);
             grid_x = kv_heads;
             grid_y = kernels::nax_pair_blocks(tokens, group_size, seqs);
-            grid_z = nax_splits * kernels::nax_value_slices(head_size);
+            grid_z = kernels::nax_value_slices(head_size);
             threads = kernels::kNaxThreads;
-            if (nax_split_kv) {
-              buffer(enc, 23, nax_po); buffer(enc, 24, nax_ml);
-              scalar<int>(enc, 25, nax_splits); scalar<int>(enc, 26, 0);
-            }
           } else {
             grid_y = tokens / cfg.BQ + seqs;
             threads = cfg.NUM_THREADS;
@@ -281,14 +263,6 @@ class PagedAttention {
           buffer(enc, 7, cu); scalar<int>(enc, 8, seqs);
           [enc dispatchThreadgroups:MTLSizeMake(heads, tokens, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        } else if (nax_split_kv) {
-          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-          [enc setComputePipelineState:reduce];
-          buffer(enc, 0, out); buffer(enc, 1, nax_po); buffer(enc, 2, nax_ml);
-          scalar<int>(enc, 3, nax_splits); scalar<int>(enc, 4, head_size);
-          scalar<int>(enc, 5, heads * head_size); scalar<int>(enc, 6, 0);
-          [enc dispatchThreadgroups:MTLSizeMake(heads, tokens, 1)
-              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
       }
     });

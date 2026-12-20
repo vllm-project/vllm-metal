@@ -76,17 +76,6 @@ ops.forward(
     torch.tensor([0, 40], dtype=torch.int32, device="mps"),
     torch.empty_like(q), 40, 128**-0.5, -1, 0.0, 1,
 )
-# Also exercise Split-KV NAX prefill + reduce under Metal API validation.
-q_sp = torch.randn(16, 16, 128, dtype=torch.bfloat16, device="mps")
-cache_sp = torch.zeros(33, 16, 4, 256, dtype=torch.bfloat16, device="mps")
-ops.forward(
-    q_sp, None, None, cache_sp[..., :128], cache_sp[..., 128:],
-    torch.empty(0, dtype=torch.int64, device="mps"),
-    torch.arange(1, 33, dtype=torch.int32, device="mps").unsqueeze(0),
-    torch.tensor([512], dtype=torch.int32, device="mps"),
-    torch.tensor([0, 16], dtype=torch.int32, device="mps"),
-    torch.empty_like(q_sp), 512, 128**-0.5, -1, 0.0, 1,
-)
 torch.mps.synchronize()
 """,
             str(metallib),

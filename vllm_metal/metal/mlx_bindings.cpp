@@ -29,7 +29,6 @@ static bool set_paged_dispatch_diagnostics(bool enabled) {
   g_last_gqa_partition.store(0, std::memory_order_relaxed);
   g_last_gqa_partitions.store(0, std::memory_order_relaxed);
   g_last_gqa_requests.store(0, std::memory_order_relaxed);
-  g_last_nax_split_kv.store(0, std::memory_order_relaxed);
   return previous;
 }
 static int gqa_decode_plan_for_shape(int num_heads, int num_kv_heads,
@@ -519,13 +518,6 @@ NB_MODULE(_paged_ops, m) {
         "gqa_length_plan is per-request KV lengths for ordinary decode rows, "
         "built once per forward with gqa_decode_length_plan; its immutable "
         "offsets are shared by the nodes. Omit it to retain legacy batch routing.");
-
-  m.def(
-      "last_nax_split_kv",
-      []() { return g_last_nax_split_kv.load(std::memory_order_relaxed); },
-      "Split-KV partition count of the most recent recorded NAX launch: 1 for "
-      "single-pass NAX, > 1 for Split-KV NAX, 0 for another family or when "
-      "diagnostics are cleared/disabled.");
 
   m.def(
       "last_paged_dispatch",

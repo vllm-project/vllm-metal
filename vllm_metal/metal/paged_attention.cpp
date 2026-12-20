@@ -2,8 +2,6 @@
 // Uncompressed paged attention dispatch and fused K/V cache scatter.
 #include "ops_internal.h"
 
-#include <cstdlib>
-
 // ---------------------------------------------------------------------------
 // Library caching
 // ---------------------------------------------------------------------------
@@ -14,12 +12,9 @@ std::atomic<int> g_last_gqa_partition{0};
 std::atomic<int> g_last_gqa_partitions{0};
 std::atomic<int> g_last_gqa_requests{0};
 std::atomic<bool> g_dispatch_diagnostics_enabled{false};
-// Split-KV partition count of the most recent recorded NAX launch: 1 for
-// single-pass NAX, > 1 for Split-KV NAX, 0 when non-NAX or diagnostics off.
-std::atomic<int> g_last_nax_split_kv{0};
+
 void record_paged_dispatch(
     PagedDispatch family, int gqa_partition, int gqa_requests,
-    int nax_split_kv,
     PagedFallbackReason fallback_reason,
     int gqa_partitions) {
   if (!g_dispatch_diagnostics_enabled.load(std::memory_order_relaxed)) return;
@@ -28,9 +23,6 @@ void record_paged_dispatch(
   g_last_gqa_partitions.store(gqa_partitions, std::memory_order_relaxed);
   g_last_gqa_requests.store(gqa_requests, std::memory_order_relaxed);
   g_last_fallback_reason.store(fallback_reason, std::memory_order_relaxed);
-  // The mixed wrapper records its family after NAX records the executed split count.
-  if (family != PagedDispatch::MixedNaxPrefillDecode)
-    g_last_nax_split_kv.store(nax_split_kv, std::memory_order_relaxed);
 }
 
 // Window mode for spec-decode verification (per-token kernel): query rows
@@ -332,8 +324,7 @@ static void bind_paged_attn_buffers(
   enc.set_bytes(sliding_window_i, 21);
 }
 
-// Unified FlashInfer-style (token, head) packed NAX prefill dispatch with
-// optional Split-KV + SIMD reduce when the base grid underfills the GPU.
+// NAX packs (token, local head) pairs into 64-row tiles per KV head.
 static void dispatch_paged_attention_nax(
     array& out, const array& query,
     const array& key_cache, const array& value_cache,
@@ -342,7 +333,7 @@ static void dispatch_paged_attention_nax(
     const array& cu_seqlens_q,
     int block_size, int sliding_window,
     int num_decode_requests, int num_decode_tokens,
-    int num_splits, Stream s, const array* sinks) {
+    Stream s, const array* sinks) {
   auto& d = metal::device(s.device);
 
   const int total_q_tokens = static_cast<int>(query.shape(0));
@@ -362,83 +353,31 @@ static void dispatch_paged_attention_nax(
   }
 
   const int value_slices = kernels::nax_value_slices(head_size);
-  const int prefill_tokens = total_q_tokens - num_decode_tokens;
   const std::string dt = dtype_to_metal(query.dtype());
   const std::string base_kname = kernels::nax_name(dt, head_size, block_size);
   bool use_sinks = sinks != nullptr;
-  bool split_kv = num_splits > 1;
-  const std::string hash_name = base_kname + "_sk" + (use_sinks ? "1" : "0") +
-      "_kv" + (split_kv ? "1" : "0");
+  const std::string hash_name = base_kname + "_sk" + (use_sinks ? "1" : "0");
   auto* lib = d.get_library("paged_attention_nax_kern");
   auto* kernel = d.get_kernel(
       base_kname, lib, hash_name,
-      {{&use_sinks, MTL::DataType::DataTypeBool, NS::UInteger(40)},
-       {&split_kv, MTL::DataType::DataTypeBool, NS::UInteger(42)}});
-  if (g_dispatch_diagnostics_enabled.load(std::memory_order_relaxed)) {
-    g_last_nax_split_kv.store(num_splits, std::memory_order_relaxed);
-  }
+      {{&use_sinks, MTL::DataType::DataTypeBool, NS::UInteger(40)}});
 
   auto& enc = kv_cache_command_encoder(s);
-  if (!split_kv) {
-    enc.set_compute_pipeline_state(kernel);
-    bind_paged_attn_buffers(enc, out, query, key_cache, value_cache,
-                            num_kv_heads, softcap, block_tables, seq_lens,
-                            cu_seqlens_q, block_size, sliding_window);
-    int32_t group_size_i = static_cast<int32_t>(group_size);
-    enc.set_bytes(group_size_i, 7);
-    enc.set_bytes(scale, 9);
-    enc.set_bytes(pair_block_offset, 30);
-    if (use_sinks) {
-      enc.set_input_array(*sinks, 18);
-    }
-    enc.dispatch_threadgroups(
-        MTL::Size::Make(num_kv_heads, total_pair_blocks - pair_block_offset,
-                        value_slices),
-        MTL::Size::Make(kernels::kNaxThreads, 1, 1));
-    return;
-  }
-
-  array partial_out = make_paged_attention_temp(
-      enc, Shape{prefill_tokens, num_heads, num_splits, head_size}, float32);
-  array partial_ml = make_paged_attention_temp(
-      enc, Shape{prefill_tokens, num_heads, num_splits, 2}, float32);
-
   enc.set_compute_pipeline_state(kernel);
   bind_paged_attn_buffers(enc, out, query, key_cache, value_cache,
                           num_kv_heads, softcap, block_tables, seq_lens,
                           cu_seqlens_q, block_size, sliding_window);
   int32_t group_size_i = static_cast<int32_t>(group_size);
-  int32_t num_splits_i = static_cast<int32_t>(num_splits);
-  int32_t num_dec_tok_i = static_cast<int32_t>(num_decode_tokens);
   enc.set_bytes(group_size_i, 7);
   enc.set_bytes(scale, 9);
-  enc.set_output_array(partial_out, 23);
-  enc.set_output_array(partial_ml, 24);
-  enc.set_bytes(num_splits_i, 25);
-  enc.set_bytes(num_dec_tok_i, 26);
   enc.set_bytes(pair_block_offset, 30);
   if (use_sinks) {
     enc.set_input_array(*sinks, 18);
   }
   enc.dispatch_threadgroups(
       MTL::Size::Make(num_kv_heads, total_pair_blocks - pair_block_offset,
-                      num_splits * value_slices),
+                      value_slices),
       MTL::Size::Make(kernels::kNaxThreads, 1, 1));
-
-  auto* rkernel = d.get_kernel(kernels::nax_split_reduce_name(dt), lib);
-  enc.set_compute_pipeline_state(rkernel);
-  enc.set_output_array(out, 0);
-  enc.set_input_array(partial_out, 1);
-  enc.set_input_array(partial_ml, 2);
-  enc.set_bytes(num_splits_i, 3);
-  int32_t head_size_i = static_cast<int32_t>(head_size);
-  int32_t q_stride_i = static_cast<int32_t>(num_heads * head_size);
-  enc.set_bytes(head_size_i, 4);
-  enc.set_bytes(q_stride_i, 5);
-  enc.set_bytes(num_dec_tok_i, 6);
-  enc.dispatch_threadgroups(
-      MTL::Size::Make(num_heads, prefill_tokens, 1),
-      MTL::Size::Make(32, 1, 1));
 }
 
 struct TiledAttentionPlan {
@@ -967,7 +906,7 @@ static void dispatch_paged_attention_gqa_decode(
   auto& enc = *encoding.encoder;
   const int gqa_num_partitions = static_cast<int>(plan.gqa_partitions);
   record_paged_dispatch(
-      PagedDispatch::GqaDecode, plan.gqa_partition_size, plan.num_seqs, 0,
+      PagedDispatch::GqaDecode, plan.gqa_partition_size, plan.num_seqs,
       PagedFallbackReason::None, gqa_num_partitions);
   const bool use_partitioning = plan.partition;
   const bool producer_sinks = !use_partitioning && metadata.use_sinks;
@@ -1096,7 +1035,7 @@ static void dispatch_paged_attention_per_token(
     // Single-pass path (grid.z = 1): the original decode/per-token kernel.
     record_paged_dispatch(
         plan.window_batch ? PagedDispatch::Window : PagedDispatch::PerToken,
-        0, 0, 0, plan.fallback_reason);
+        0, 0, plan.fallback_reason);
     enc.set_compute_pipeline_state(kernel);
     enc.set_threadgroup_memory_length(shmem, 0);
     bind_paged_attn_buffers(
@@ -1115,7 +1054,7 @@ static void dispatch_paged_attention_per_token(
   // ----- Split-KV path: paged_attention(_ps512) -> paged_attention_v2_reduce.
   record_paged_dispatch(
       plan.window_batch ? PagedDispatch::WindowSplitKv : PagedDispatch::SplitKv,
-      0, 0, 0, plan.fallback_reason);
+      0, 0, plan.fallback_reason);
   Shape stats_shape{plan.total_q_tokens, metadata.num_heads, plan.max_num_partitions};
   Shape output_shape = stats_shape;
   output_shape.push_back(metadata.head_size);
@@ -1269,20 +1208,15 @@ static void encode_paged_attention(const PreparedPagedAttention& prepared) {
     case PagedAttentionRoute::MixedTiled:
       dispatch_paged_attention_mixed(arrays, metadata, plan);
       return;
-    case PagedAttentionRoute::Nax: {
-      const int nax_splits = kernels::select_nax_split_kv(
-          metadata.num_heads, metadata.num_kv_heads, metadata.head_size,
-          plan.total_q_tokens, plan.num_seqs, metadata.max_seq_len,
-          metadata.sliding_window, detected_gpu_core_count());
-      record_paged_dispatch(PagedDispatch::NaxPrefill, 0, 0, nax_splits);
+    case PagedAttentionRoute::Nax:
+      record_paged_dispatch(PagedDispatch::NaxPrefill);
       dispatch_paged_attention_nax(
           arrays.out, arrays.query, arrays.key_cache, arrays.value_cache,
           metadata.num_kv_heads, metadata.scale, metadata.softcap,
           arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
           metadata.block_size, metadata.sliding_window,
-          0, 0, nax_splits, arrays.s, arrays.sinks);
+          0, 0, arrays.s, arrays.sinks);
       return;
-    }
     // TurboQuant stays excluded from the tiled kernel. Sink prefill can use it:
     // pagedattention_tiled.metal folds the sink into each row's denominator-only
     // softmax state before final normalization.
@@ -1336,27 +1270,17 @@ static void dispatch_paged_attention_mixed(
       prefix_plan ? metadata.gqa_length_plan : GqaDecodeLengthPlan{},
       /*forced_gqa_partition_size=*/0, arrays.relative_bias);
   const bool nax = plan.route == PagedAttentionRoute::MixedNax;
-  const int nax_splits = nax
-      ? kernels::select_nax_split_kv(
-            metadata.num_heads, metadata.num_kv_heads, metadata.head_size,
-            plan.total_q_tokens - metadata.num_decode_tokens,
-            plan.num_seqs - metadata.num_decode_requests,
-            metadata.max_seq_len, metadata.sliding_window,
-            detected_gpu_core_count())
-      : 1;
   // The halves write disjoint rows of `out`; the prefill goes first. A
   // two-pass decode then overlaps it under MLX's own hazard tracking: its
   // first pass writes only scratch, and MLX places one barrier before the
   // reduce, which reads that scratch and writes `out`. A one-pass decode
   // writes `out` itself, which MLX tracks per buffer and would serialize
   // behind a one-pass prefill, so those two kernels share a concurrent scope,
-  // as MLX's concatenate does for disjoint slices. Two-pass split-KV prefill
-  // must stay outside a concurrent scope so MLX keeps its internal barrier.
+  // as MLX's concatenate does for disjoint slices.
   std::optional<metal::CommandEncoder::ConcurrentContext> scope;
-  if (nax_splits == 1 &&
-      (decode.plan.route == PagedAttentionRoute::PerToken ||
-       (decode.plan.route == PagedAttentionRoute::GqaDecode &&
-        !decode.plan.partition)))
+  if (decode.plan.route == PagedAttentionRoute::PerToken ||
+      (decode.plan.route == PagedAttentionRoute::GqaDecode &&
+       !decode.plan.partition))
     scope.emplace(metal::get_command_encoder(arrays.s));
   // Decode rows lead the batch, so the first prefill sequence starts after
   // the leading decode blocks.
@@ -1367,7 +1291,7 @@ static void dispatch_paged_attention_mixed(
         arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
         metadata.block_size, metadata.sliding_window,
         metadata.num_decode_requests, metadata.num_decode_tokens,
-        nax_splits, arrays.s, arrays.sinks);
+        arrays.s, arrays.sinks);
   } else {
     const int q_block_offset =
         metadata.num_decode_tokens / plan.tile_config->BQ + metadata.num_decode_requests;
@@ -1379,12 +1303,8 @@ static void dispatch_paged_attention_mixed(
         q_block_offset, *plan.tile_config, arrays.s, arrays.sinks,
         arrays.mm_prefix_ranges, arrays.relative_bias);
   }
-  // The decode dispatch's own diagnostics clear the NAX split record.
-  const int recorded_nax_splits =
-      g_last_nax_split_kv.load(std::memory_order_relaxed);
   encode_paged_attention(decode);
   scope.reset();
-  g_last_nax_split_kv.store(recorded_nax_splits, std::memory_order_relaxed);
   // Keep the decode prefix's GQA or fallback selection visible in the diagnostics.
   const int decode_partition = g_last_gqa_partition.load(std::memory_order_relaxed);
   const int decode_partitions = g_last_gqa_partitions.load(std::memory_order_relaxed);
@@ -1393,7 +1313,7 @@ static void dispatch_paged_attention_mixed(
       g_last_fallback_reason.load(std::memory_order_relaxed);
   record_paged_dispatch(nax ? PagedDispatch::MixedNaxPrefillDecode
                             : PagedDispatch::MixedPrefillDecode,
-                        decode_partition, decode_requests, 0,
+                        decode_partition, decode_requests,
                         decode_fallback_reason, decode_partitions);
   return;
 }

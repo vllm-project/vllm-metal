@@ -348,7 +348,7 @@ def test_mixed_batch_without_length_plan_still_splits(
     [
         (1, 4096, 128, mx.float16, -1, False),
         (9, 16384, 128, mx.bfloat16, -1, False),
-        # Decode prefix lands on and crosses NAX's 64-row q-block boundary.
+        # At GQA=4, 64 decode rows fill four 64-pair tiles and 65 starts a fifth.
         (64, 4096, 128, mx.float16, -1, False),
         (65, 4096, 256, mx.bfloat16, 100, True),
         (3, 4096, 64, mx.float16, 100, True),
@@ -392,11 +392,9 @@ def test_nax_mixed_batch_splits_decode_prefix(
         sinks=sinks,
         decode_lengths=decode_lengths,
     )
-    mixed_splits = nax_prefill.last_nax_split_kv()
     whole_nax, whole_family = _run_attention(
         d, sliding_window=sliding_window, sinks=sinks
     )
-    whole_splits = nax_prefill.last_nax_split_kv()
     decode = {
         **d,
         "query": d["query"][:decode_rows],
@@ -416,12 +414,7 @@ def test_nax_mixed_batch_splits_decode_prefix(
     assert whole_family == "nax_prefill"
     assert mixed_family == "mixed_nax_prefill_decode"
     np.testing.assert_array_equal(mixed[:decode_rows], expected_decode)
-    if mixed_splits == whole_splits:
-        np.testing.assert_array_equal(mixed[decode_rows:], whole_nax[decode_rows:])
-    else:
-        np.testing.assert_allclose(
-            mixed[decode_rows:], whole_nax[decode_rows:], rtol=1e-2, atol=1e-2
-        )
+    np.testing.assert_array_equal(mixed[decode_rows:], whole_nax[decode_rows:])
 
     if sinks is None:
         # Independent fp32 reference for every row of the mixed batch.
