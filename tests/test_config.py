@@ -130,6 +130,43 @@ class TestMetalConfig:
         assert not enabled
         assert config == MetalConfig(mlx_device="gpu")
 
+    @pytest.mark.parametrize(
+        "additional_config",
+        [None, {}, {"turboquant": False}, {"moe_expert_offload": {"cache_gb": 2}}],
+    )
+    def test_options_without_turboquant_reset_active_config_to_defaults(
+        self, additional_config: object
+    ) -> None:
+        """Clearing or disabling TurboQuant must not leave prior engine state sticky."""
+        config = MetalConfig(
+            mlx_device="gpu",
+            turboquant=True,
+            k_quant="q4_0",
+            v_quant="q5_0",
+        )
+
+        enabled = config.apply_turboquant(additional_config)
+
+        assert not enabled
+        assert config == MetalConfig(mlx_device="gpu")
+
+    def test_with_turboquant_resolves_without_mutating(self) -> None:
+        """with_turboquant validates and resolves options on a copy."""
+        default = MetalConfig(mlx_device="gpu")
+        enabled = default.with_turboquant(
+            {"turboquant": True, "k_quant": "q4_0", "v_quant": "q5_0"}
+        )
+        assert enabled == MetalConfig(
+            mlx_device="gpu", turboquant=True, k_quant="q4_0", v_quant="q5_0"
+        )
+        assert default == MetalConfig(mlx_device="gpu")
+
+        disabled = enabled.with_turboquant({})
+        assert disabled == MetalConfig(mlx_device="gpu")
+        assert enabled == MetalConfig(
+            mlx_device="gpu", turboquant=True, k_quant="q4_0", v_quant="q5_0"
+        )
+
     @pytest.mark.parametrize("field", ["k_quant", "v_quant"])
     @pytest.mark.parametrize("value", ["bogus", ["q4_0"], {}, None])
     @pytest.mark.parametrize("enabled", [False, True])

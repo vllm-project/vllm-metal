@@ -11,6 +11,9 @@ DSPARK_DRAFT_QUANTIZATION_KEY = "dspark_draft_quantization"
 DSPARK_DRAFT_QUANTIZATION_Q4 = "q4"
 DSPARK_Q4_GROUP_SIZE = 64
 
+TURBOQUANT_DEFAULT_K_QUANT = "q8_0"
+TURBOQUANT_DEFAULT_V_QUANT = "q3_0"
+
 # Valid key quantization types for TurboQuant (mirrors QUANT_PARAMS in turboquant.py).
 # Kept here as a plain set so config can be imported without MLX.
 TURBOQUANT_VALID_K_QUANTS: frozenset[str] = frozenset(
@@ -36,8 +39,12 @@ class MetalConfig:
     mlx_device: Literal["gpu", "cpu"]
     multimodal_mode: MultimodalMode = "auto"
     turboquant: bool = False  # Enable TurboQuant KV cache compression
-    k_quant: str = "q8_0"  # Key quantization type: q8_0, q4_0, int8, uint8, etc.
-    v_quant: str = "q3_0"  # Value quantization type: q2_0, q3_0, q4_0, q5_0 (Lloyd-Max)
+    k_quant: str = (
+        TURBOQUANT_DEFAULT_K_QUANT  # Key quant: q8_0, q4_0, int8, uint8, etc.
+    )
+    v_quant: str = (
+        TURBOQUANT_DEFAULT_V_QUANT  # Value quant: q2_0, q3_0, q4_0, q5_0 (Lloyd-Max)
+    )
 
     def __post_init__(self) -> None:
         if self.multimodal_mode not in VALID_MULTIMODAL_MODES:
@@ -64,10 +71,15 @@ class MetalConfig:
                     f"Available quantization types: {available}"
                 )
 
-    def apply_turboquant(self, additional_config: object) -> bool:
-        """Apply valid TurboQuant options and report whether they enable it."""
+    def with_turboquant(self, additional_config: object) -> "MetalConfig":
+        """Return a copy with validated TurboQuant options (or defaults)."""
         if not isinstance(additional_config, dict):
-            return False
+            return replace(
+                self,
+                turboquant=False,
+                k_quant=TURBOQUANT_DEFAULT_K_QUANT,
+                v_quant=TURBOQUANT_DEFAULT_V_QUANT,
+            )
         turboquant = additional_config.get("turboquant", False)
         if not isinstance(turboquant, bool):
             raise ValueError(f"turboquant must be true or false, got {turboquant!r}")
@@ -78,17 +90,26 @@ class MetalConfig:
                     f"turboquant must be true to set {' and '.join(quant_keys)}, e.g. "
                     '--additional-config \'{"turboquant": true, "k_quant": "q4_0"}\''
                 )
-            return False
-        validated = replace(
+            return replace(
+                self,
+                turboquant=False,
+                k_quant=TURBOQUANT_DEFAULT_K_QUANT,
+                v_quant=TURBOQUANT_DEFAULT_V_QUANT,
+            )
+        return replace(
             self,
             turboquant=True,
-            k_quant=additional_config.get("k_quant", "q8_0"),
-            v_quant=additional_config.get("v_quant", "q3_0"),
+            k_quant=additional_config.get("k_quant", TURBOQUANT_DEFAULT_K_QUANT),
+            v_quant=additional_config.get("v_quant", TURBOQUANT_DEFAULT_V_QUANT),
         )
+
+    def apply_turboquant(self, additional_config: object) -> bool:
+        """Apply valid TurboQuant options (resetting defaults if disabled)."""
+        validated = self.with_turboquant(additional_config)
         self.turboquant = validated.turboquant
         self.k_quant = validated.k_quant
         self.v_quant = validated.v_quant
-        return True
+        return self.turboquant
 
     @classmethod
     def from_env(cls) -> "MetalConfig":
