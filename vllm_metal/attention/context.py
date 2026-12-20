@@ -23,8 +23,6 @@ from typing import TYPE_CHECKING, Any
 
 from mlx_lm.models.base import create_causal_mask
 
-from vllm_metal import envs
-
 if TYPE_CHECKING:
     from vllm_metal.attention.impls.mla import MLAForwardMetadata
     from vllm_metal.attention.impls.qsa_indexer import QSAStepPlan
@@ -154,11 +152,6 @@ class PagedAttentionContext:
     mla_metadata: MLAForwardMetadata | None = None
     # QSA indexer step plan memo (``impls.qsa_indexer.QSAStepPlan``); same lifetime.
     qsa_step_plan: QSAStepPlan | None = None
-    # Snapshot once per forward, rather than reading the environment in every
-    # layer. A subsequent forward sees updates to the operational kill switch.
-    gqa_disabled: bool = field(
-        default_factory=lambda: envs.VLLM_METAL_DISABLE_GQA_DECODE
-    )
     # Immutable native length statistics, shared by all KV groups/layers.
     gqa_length_plan: Any = None
     # Per-row Llama 4 query scale memo keyed by (beta, original_max); every

@@ -63,6 +63,7 @@ def _build_v2_paged_attention_source() -> str:
     """Concatenate utils + reshape_and_cache + v2 paged_attention + tiled prefill."""
     parts = [
         f"#define VLLM_METAL_PARTITION_SIZE {PARTITION_SIZE}",
+        f"#define VLLM_METAL_GQA_MAX_SIMDGROUPS {GQA_MAX_SIMDGROUPS}",
         f"#define VLLM_METAL_PA_WINDOW_ROWS {PA_WINDOW_ROWS}",
         "#define VLLM_METAL_KERNEL_HEAD_SIZES(X, ...) "
         + " ".join(f"X({size}, __VA_ARGS__)" for size in KERNEL_HEAD_SIZES),

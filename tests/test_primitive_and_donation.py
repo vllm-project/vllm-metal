@@ -401,6 +401,7 @@ def test_nax_mixed_batch_splits_decode_prefix(
         "block_tables": d["block_tables"][:decode_rows],
         "kv_lens_arr": d["kv_lens_arr"][:decode_rows],
         "cu_seqlens_q": mx.arange(decode_rows + 1, dtype=mx.int32),
+        "max_kv_len": decode_context,
     }
     expected_decode, _ = _run_attention(
         decode,
