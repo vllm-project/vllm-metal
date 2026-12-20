@@ -117,7 +117,10 @@ inline int select_gqa_sub_group(
     for (int sg = kGqaMaxSimdgroups / kv_splits; sg >= 1; --sg) {
       if (num_heads % sg != 0) continue;
       if (full_group >= 4 && (sg > full_group || full_group % sg != 0)) continue;
-      if (full_group < 4 && (sg > 4 || sg % full_group != 0)) continue;
+      if (full_group < 4 && (sg < full_group ? full_group % sg != 0
+                                             : (sg > 4 || sg % full_group != 0))) {
+        continue;
+      }
       if (gqa_kv_splits_threadgroup_bytes(sg, kv_splits, head_size) > max_shmem) {
         continue;
       }
@@ -128,19 +131,13 @@ inline int select_gqa_sub_group(
   if (full_group >= 4) {
     return gqa_group_part(full_group);
   }
-  for (int sg : {4, 3, 2}) {
-    if (sg >= full_group && sg % full_group == 0 && num_heads % sg == 0) {
-      return sg;
-    }
-  }
   return full_group;
 }
 
 inline int select_gqa_kv_splits(
     int num_heads, int num_kv_heads, int head_size, int block_size,
     int requests, int64_t visible_bound, int gpu_cores) {
-  // Single-partition spans (<= 128) already run 1-pass with zero shmem/barriers.
-  if (visible_bound <= 128 || visible_bound > 384 ||
+  if (visible_bound > 384 ||
       num_kv_heads <= 0 || num_heads <= 0 || requests <= 0) {
     return 1;
   }
@@ -149,16 +146,22 @@ inline int select_gqa_kv_splits(
   // Keep multi-request batches <= 8.5 KB shmem so 3+ threadgroups co-reside per core.
   const size_t max_shmem = requests > 2 ? 8448 : 16640;
   const int64_t num_pages = (visible_bound + block_size - 1) / block_size;
-  // Heads first: sibling heads share each KV load, so splits only fill the
-  // simdgroups the heads leave.
+  // Keep sibling heads in one threadgroup, where they share each KV load,
+  // while that still gives every core a threadgroup. Otherwise, or when only
+  // one head fits and there is nothing to share, split the KV span as far as
+  // the threadgroup allows.
+  int most_splits = 1;
   for (int splits : {2, 4, 8}) {
     if (splits > num_pages) continue;
-    if (select_gqa_sub_group(
-            num_heads, num_kv_heads, splits, head_size, max_shmem) > 0) {
+    const int sub_group = select_gqa_sub_group(
+        num_heads, num_kv_heads, splits, head_size, max_shmem);
+    if (sub_group == 0) continue;
+    most_splits = splits;
+    if (sub_group > 1 && int64_t(requests) * (num_heads / sub_group) >= cores) {
       return splits;
     }
   }
-  return 1;
+  return most_splits;
 }
 
 // A KV split walks its tokens serially, like a two-pass partition. Merge in
