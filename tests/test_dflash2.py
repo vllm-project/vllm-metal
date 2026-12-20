@@ -322,21 +322,14 @@ def test_draft_block_fits_the_lookahead_vllm_reserves(
     assert head.block_width(5) == reserved
 
 
-def test_draft_projects_through_a_parameterless_target_head(tmp_path: Path):
-    """A GGUF target's lm_head holds no parameter leaves, so it reads as an empty
-    module; the draft must still project through it, not the tied embeddings."""
-
-    class _ParameterlessHead(nn.Module):
-        def __init__(self, inner: nn.Module) -> None:
-            super().__init__()
-            object.__setattr__(self, "_inner", inner)
-
-        def __call__(self, x: mx.array) -> mx.array:
-            return self._inner(x)
+def test_draft_projects_through_a_gguf_target_head(tmp_path: Path):
+    """A bias-free GGUF head keeps its blocks outside MLX's parameters; mlx-vlm
+    still binds it as the draft's head, not the tied embeddings."""
+    from tests.test_gguf_wrappers import _RecordingTensor
+    from vllm_metal.gguf.wrappers import GGUFLinear
 
     target_raw, target = _tiny_inkling2_target()
-    target.lm_head = _ParameterlessHead(target.lm_head)
-    assert not target.lm_head
+    target.lm_head = GGUFLinear(_RecordingTensor(out_features=96, in_features=128))
     draft = _save_dflash2_checkpoint(tmp_path, _tiny_native_dflash2_raw(), target_raw)
 
     dflash2_spec(draft, target_model=target)
