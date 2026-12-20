@@ -83,14 +83,9 @@ inline constexpr int nax_value_slices(int head_size) {
   return head_size == 512 ? 2 : 1;
 }
 
-inline int64_t nax_pair_block_offset(int tokens, int group_size, int sequences) {
-  return int64_t(tokens) * group_size / kNaxBQ + sequences;
-}
-
-inline int64_t nax_pair_blocks(int q_tokens, int group_size, int num_seqs) {
-  if (num_seqs == 1)
-    return (int64_t(q_tokens) * group_size + kNaxBQ - 1) / kNaxBQ;
-  return nax_pair_block_offset(q_tokens, group_size, num_seqs);
+// Match first_q_block in utils.metal for both the grid and the decode prefix.
+inline int64_t nax_pair_blocks(int tokens, int group_size, int num_seqs) {
+  return int64_t(tokens) * group_size / kNaxBQ + num_seqs;
 }
 
 inline std::string tiled_name(

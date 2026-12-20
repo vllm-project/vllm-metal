@@ -344,7 +344,7 @@ static void dispatch_paged_attention_nax(
   const int total_pair_blocks =
       kernels::nax_pair_blocks(total_q_tokens, group_size, num_seqs);
   const int pair_block_offset =
-      kernels::nax_pair_block_offset(num_decode_tokens, group_size, num_decode_requests);
+      kernels::nax_pair_blocks(num_decode_tokens, group_size, num_decode_requests);
   if (pair_block_offset < 0 || pair_block_offset > total_pair_blocks) {
     throw std::invalid_argument(
         "dispatch_paged_attention_nax: pair_block_offset (" +

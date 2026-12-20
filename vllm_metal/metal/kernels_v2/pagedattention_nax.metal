@@ -103,30 +103,6 @@ METAL_FUNC void nax_row_reduce(const thread nax_frag8<float>& f,
   }
 }
 
-// Varlen block mapping in flattened (token, local_head) pair space. Reserves
-// one extra block per sequence (same disjointness invariant as first_q_block)
-// so sequences never share a threadgroup without needing an extra host buffer.
-template <int BQ>
-inline int first_pair_block(int seq_tok_start, int seq_idx, int group_size) {
-  return int((long(seq_tok_start) * long(group_size)) / BQ) + seq_idx;
-}
-
-template <int BQ, typename SeqStarts>
-inline int find_pair_seq_idx(
-    SeqStarts cu_seqlens, int target, int num_seqs, int group_size) {
-  int lo = 0, hi = num_seqs - 1;
-  while (lo < hi) {
-    const int mid = (lo + hi + 1) / 2;
-    const int start = first_pair_block<BQ>(cu_seqlens[mid], mid, group_size);
-    if (start <= target) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return lo;
-}
-
 // One 32-token KV tile of the online-softmax loop. GUARDED=false is called for
 // every tile whose 32 KV tokens are all < seq_len (for both full and partial Q
 // blocks, since invalid Q rows are clamped in the prologue). GUARDED=true
@@ -378,13 +354,12 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
   const long kv_token_stride = long(num_kv_heads) * kv_head_stride;
 
   // Varlen: map global pair-block -> (sequence, pair offset within sequence).
-  const int seq_idx = find_pair_seq_idx<BQ>(
+  const int seq_idx = find_seq_idx<BQ>(
       cu_seqlens_q, q_block_global_idx, num_seqs, group_size);
   const int q_seq_start = cu_seqlens_q[seq_idx];
   const int cur_batch_query_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
   const int seq_pairs = cur_batch_query_len * group_size;
-  const int q_block_start =
-      first_pair_block<BQ>(q_seq_start, seq_idx, group_size);
+  const int q_block_start = first_q_block<BQ>(q_seq_start, seq_idx, group_size);
   const int pair_pos_start = (q_block_global_idx - q_block_start) * BQ;
   if (pair_pos_start >= seq_pairs) return;
 
