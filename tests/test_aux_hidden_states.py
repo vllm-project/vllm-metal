@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The compatibility bridge must observe, not replace, native model execution."""
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
@@ -371,7 +373,10 @@ def test_capture_preserves_paged_writes_and_packed_row_order(family):
         clear_context()
 
 
-def test_native_backbone_capture_supports_loop_visits_and_selective_logits():
+# Inkling 2's paged runtime replaces the backbone with a ``(*args, **kwargs)``
+# wrapper before serving, so capture must reach the backbone through it.
+@pytest.mark.parametrize("paged", [False, True], ids=["plain", "inkling2_paged"])
+def test_native_backbone_capture_supports_loop_visits_and_selective_logits(paged):
     class LoopedBackbone(nn.Module):
         def __init__(self):
             super().__init__()
@@ -407,6 +412,11 @@ def test_native_backbone_capture_supports_loop_visits_and_selective_logits():
 
     model = LoopedModel()
     mx.eval(model.parameters())
+    if paged:
+        from vllm_metal.attention.runtime.inkling2 import _Backbone
+
+        plan = SimpleNamespace(layer_indices=model.model.layer_indices)
+        model.model = _Backbone(model.model, plan)
     orig_backbone = model.model
     capture = NativeBackboneCapture(model, (1, 3, 4))
     adapter = DefaultModelAdapter()

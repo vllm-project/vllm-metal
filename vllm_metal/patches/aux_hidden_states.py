@@ -178,7 +178,6 @@ class _CaptureBackbone(nn.Module):
         object.__setattr__(self, "_layer_ids", layer_ids)
         object.__setattr__(self, "_record", record)
         object.__setattr__(self, "_hidden_sink", hidden_sink)
-        object.__setattr__(self, "_signature", inspect.signature(inner.__call__))
         self._no_grad = inner._no_grad
         self._training = inner.training
 
@@ -186,15 +185,19 @@ class _CaptureBackbone(nn.Module):
         return getattr(self._inner, name)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        # Some mlx-vlm language models pass the capture arguments by position.
-        call = self._signature.bind(*args, **kwargs)
         if not self._hidden_sink:
-            call.arguments["capture_layer_ids"] = self._layer_ids
-            result, captured = self._inner(*call.args, **call.kwargs)
+            # Inkling 2's paged runtime wraps this backbone in a module that
+            # takes ``(*args, **kwargs)``, whose signature would drop the
+            # argument, so pass it by keyword.
+            kwargs["capture_layer_ids"] = self._layer_ids
+            result, captured = self._inner(*args, **kwargs)
             self._record(tuple(captured))
             return result
-        # Tap i is decoder i-1's output, which the backbone appends to the sink
-        # in layer order.
+        # Some mlx-vlm language models pass the capture arguments by position,
+        # so set them on the call bound to the backbone's signature. Tap i is
+        # decoder i-1's output, which the backbone appends to the sink in
+        # layer order.
+        call = inspect.signature(self._inner.__call__).bind(*args, **kwargs)
         layers = sorted(i - 1 for i in self._layer_ids)
         sink: list[mx.array] = []
         call.arguments["capture_layer_ids"] = layers
