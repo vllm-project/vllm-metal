@@ -630,7 +630,7 @@ class TestQSAPagedRuntime:
             head_dim=args.head_dim,
             qsa_pages=True,
         )
-        patched = runtime.patch_model(paged_lm.model)
+        patched = runtime.patch_model(paged_lm)
         num_kv_groups = len(runtime.kv_scheduler_group_indices())
         num_state_groups = len(runtime.state_scheduler_group_indices())
         # Block sets: a, b, d and d's after preemption; c inherits a's.
