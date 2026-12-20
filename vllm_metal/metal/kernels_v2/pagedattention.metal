@@ -1342,7 +1342,7 @@ inline uint32_t gqa_broadcast_page_id(device const uint32_t *bt, int page,
 // [context_len - sliding_window, context_len), so keys left of the window are
 // never read; the first partition may start inside a page. The reduce is
 // passed the same window, so it counts the same partitions.
-inline float gqa_finalize_score(
+METAL_FUNC float gqa_finalize_score(
     float raw_dot, float scale, float log2e_scale, float softcap) {
   if (use_softcap) {
     const float scaled = raw_dot * scale;
@@ -1352,7 +1352,7 @@ inline float gqa_finalize_score(
 }
 
 template <typename T, int HEAD_SIZE>
-inline void gqa_load_slice(
+METAL_FUNC void gqa_load_slice(
     device const T *row_base, uint lane,
     thread float (&dst)[(HEAD_SIZE + 31) / 32]) {
   constexpr int SLICE = (HEAD_SIZE + 31) / 32;
@@ -1400,7 +1400,7 @@ inline void gqa_load_slice(
 }
 
 template <typename T, int HEAD_SIZE>
-inline void gqa_store_slice(
+METAL_FUNC void gqa_store_slice(
     device T *row_base, uint lane,
     thread const float (&src)[(HEAD_SIZE + 31) / 32], float inv_l) {
   constexpr int SLICE = (HEAD_SIZE + 31) / 32;
@@ -1452,14 +1452,14 @@ inline void gqa_store_slice(
 }
 
 template <typename T, int HEAD_SIZE>
-inline void gqa_zero_slice(device T *row_base, uint lane) {
+METAL_FUNC void gqa_zero_slice(device T *row_base, uint lane) {
   constexpr int SLICE = (HEAD_SIZE + 31) / 32;
   float zeros[SLICE] = {0.f};
   gqa_store_slice<T, HEAD_SIZE>(row_base, lane, zeros, 0.f);
 }
 
 template <typename T, int HEAD_SIZE>
-inline void gqa_dot4_single(
+METAL_FUNC void gqa_dot4_single(
     device const T *k_cache, int64_t r0, int64_t r1, int64_t r2, int64_t r3,
     uint lane, thread const float (&qv)[(HEAD_SIZE + 31) / 32],
     thread float &d0, thread float &d1, thread float &d2, thread float &d3) {
@@ -1502,7 +1502,7 @@ inline void gqa_dot4_single(
 }
 
 template <typename T, int HEAD_SIZE>
-inline void gqa_acc4_single(
+METAL_FUNC void gqa_acc4_single(
     device const T *v_cache, int64_t r0, int64_t r1, int64_t r2, int64_t r3,
     uint lane, float alpha, float p0, float p1, float p2, float p3,
     thread float (&acc)[(HEAD_SIZE + 31) / 32]) {
