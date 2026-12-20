@@ -174,7 +174,7 @@ class ModelLifecycle:
     ) -> None:
         self._runner = runner
         self._model_adapter = model_adapter
-        # Set by ``_load_mlx_lm_text_model``; ``None`` for GGUF/AWQ/VLM loads.
+        # The checkpoint directory the loader read; ``None`` for GGUF loads.
         self._resolved_model_path: Path | None = None
 
     def load(self) -> None:
@@ -206,10 +206,12 @@ class ModelLifecycle:
         if uses_metal_offloading(config):
             assert config.kv_transfer_config is not None
             extra = config.kv_transfer_config.kv_connector_extra_config
+            checkpoint_dir = self._resolved_model_path
             for tier in extra.get("secondary_tiers") or ():
                 tier["gguf_weights_path"] = (
                     request.gguf_source.weights_path if request.gguf_source else None
                 )
+                tier["checkpoint_dir"] = str(checkpoint_dir) if checkpoint_dir else None
 
         self._install_generation_model(loaded_model, request)
 
@@ -443,6 +445,7 @@ class ModelLifecycle:
                     "*.jinja",
                 ],
             )
+            self._resolved_model_path = model_path
             model = mlx_vlm_load_model(model_path, lazy=lazy_weights or vlm_text_only)
             if vlm_text_only:
                 model = model.language_model
@@ -531,7 +534,11 @@ class ModelLifecycle:
         token: str | bool | None = None,
         cache_dir: str | None = None,
     ) -> Any:
-        with _mlx_lm_compatible_model_path(model_name) as compatible_model_name:
+        model_path = resolve_mlx_lm_model_path(
+            model_name, revision=revision, token=token, cache_dir=cache_dir
+        )
+        self._resolved_model_path = model_path
+        with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
             return awq_loader.load(
                 str(compatible_model_name),
                 revision=revision,
