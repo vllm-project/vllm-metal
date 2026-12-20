@@ -2167,12 +2167,18 @@ _GEMMA_LIVE_TO_GGUF_GLOBAL = {
 }
 
 
-def _gemma_gguf_name(param_path: str) -> str:
-    """Live mlx-lm parameter path -> the GGUF tensor llama.cpp writes for it."""
+def _gguf_name(
+    param_path: str, layer_names: dict[str, str], global_names: dict[str, str]
+) -> str:
+    """Live parameter path -> the GGUF tensor llama.cpp writes for it."""
     if not param_path.startswith("model.layers."):
-        return _GEMMA_LIVE_TO_GGUF_GLOBAL[param_path]
+        return global_names[param_path]
     _, _, layer, leaf = param_path.split(".", 3)
-    return f"blk.{layer}.{_GEMMA_LIVE_TO_GGUF_LAYER[leaf]}"
+    return f"blk.{layer}.{layer_names[leaf]}"
+
+
+def _gemma_gguf_name(param_path: str) -> str:
+    return _gguf_name(param_path, _GEMMA_LIVE_TO_GGUF_LAYER, _GEMMA_LIVE_TO_GGUF_GLOBAL)
 
 
 def _build_gemma3_fixture(
@@ -2351,31 +2357,15 @@ _MUSE_GLIMMER_TEXT_CONFIG = {
     "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
 }
 
-# GGUF tensor (after ``blk.N.``) -> language-model parameter (after ``layers.N.``).
-_MUSE_GLIMMER_LAYER_TENSORS = {
-    "attn_q.weight": "self_attn.q_proj.weight",
-    "attn_k.weight": "self_attn.k_proj.weight",
-    "attn_v.weight": "self_attn.v_proj.weight",
-    "attn_output.weight": "self_attn.o_proj.weight",
-    "attn_gate.weight": "self_attn.gate_proj.weight",
-    "ffn_gate.weight": "mlp.gate_proj.weight",
-    "ffn_up.weight": "mlp.up_proj.weight",
-    "ffn_down.weight": "mlp.down_proj.weight",
-    "attn_norm.weight": "input_layernorm.weight",
-    "post_attention_norm.weight": "post_attention_layernorm.weight",
-    "ffn_norm.weight": "pre_feedforward_layernorm.weight",
-    "post_ffw_norm.weight": "post_feedforward_layernorm.weight",
-}
-_MUSE_GLIMMER_GLOBAL_TENSORS = {
-    "token_embd.weight": "model.embed_tokens.weight",
-    "output_norm.weight": "model.norm.weight",
-    "output.weight": "lm_head.weight",
-}
+# Glimmer's language model shares Gemma's parameter names, which llama.cpp writes
+# under the same GGUF names, plus an attention output gate and an untied head.
 _MUSE_GLIMMER_LIVE_TO_GGUF_LAYER = {
-    live: kind for kind, live in _MUSE_GLIMMER_LAYER_TENSORS.items()
+    **_GEMMA_LIVE_TO_GGUF_LAYER,
+    "self_attn.gate_proj.weight": "attn_gate.weight",
 }
 _MUSE_GLIMMER_LIVE_TO_GGUF_GLOBAL = {
-    live: name for name, live in _MUSE_GLIMMER_GLOBAL_TENSORS.items()
+    **_GEMMA_LIVE_TO_GGUF_GLOBAL,
+    "lm_head.weight": "output.weight",
 }
 # llama.cpp's conversion/muse_glimmer.py adds 1 to the four centered norms.
 _MUSE_GLIMMER_SHIFTED_NORMS = (
@@ -2384,14 +2374,6 @@ _MUSE_GLIMMER_SHIFTED_NORMS = (
     "ffn_norm.weight",
     "post_ffw_norm.weight",
 )
-
-
-def _muse_glimmer_gguf_name(param_path: str) -> str:
-    """Language-model parameter path -> the GGUF tensor llama.cpp writes for it."""
-    if not param_path.startswith("model.layers."):
-        return _MUSE_GLIMMER_LIVE_TO_GGUF_GLOBAL[param_path]
-    _, _, layer, leaf = param_path.split(".", 3)
-    return f"blk.{layer}.{_MUSE_GLIMMER_LIVE_TO_GGUF_LAYER[leaf]}"
 
 
 def _muse_glimmer_rope_gguf_layout(tensor: np.ndarray, n_heads: int) -> np.ndarray:
@@ -2433,7 +2415,9 @@ def _build_muse_glimmer_fixture(tmp_path: Path) -> tuple[str, nn.Module]:
 
     values: dict[str, np.ndarray] = {}
     for path, value in live.items():
-        name = _muse_glimmer_gguf_name(path)
+        name = _gguf_name(
+            path, _MUSE_GLIMMER_LIVE_TO_GGUF_LAYER, _MUSE_GLIMMER_LIVE_TO_GGUF_GLOBAL
+        )
         if name.endswith(".attn_q.weight"):
             value = _muse_glimmer_rope_gguf_layout(
                 value, text_config["num_attention_heads"]
