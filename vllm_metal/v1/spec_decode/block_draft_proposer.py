@@ -231,11 +231,15 @@ class BlockDraftProposer:
                 )
 
     @classmethod
-    def _is_dflash2(cls, runner: MetalModelRunner, checkpoint_path: str) -> bool:
+    def _is_native_dflash2(cls, runner: MetalModelRunner) -> bool:
         spec = runner.vllm_config.speculative_config
         assert spec is not None and spec.draft_model_config is not None
         hf_config = spec.draft_model_config.hf_config
-        if getattr(hf_config, "architectures", None) == ["DFlash2DraftModel"]:
+        return getattr(hf_config, "architectures", None) == ["DFlash2DraftModel"]
+
+    @classmethod
+    def _is_dflash2(cls, runner: MetalModelRunner, checkpoint_path: str) -> bool:
+        if cls._is_native_dflash2(runner):
             return True
         config_file = Path(checkpoint_path) / "config.json"
         if not config_file.is_file():
@@ -246,15 +250,10 @@ class BlockDraftProposer:
     @classmethod
     def _build_dflash(cls, runner: MetalModelRunner) -> BlockDraftProposer:
         cls._validate_sampling_options(runner, name="DFlash")
-        spec = runner.vllm_config.speculative_config
-        assert spec is not None and spec.draft_model_config is not None
-        # A DFlash2 draft, in either layout, may be stored as ModelOpt NVFP4;
-        # the DFlash2 parser refuses every other quantized format.
-        dflash2_draft = getattr(
-            spec.draft_model_config.hf_config, "architectures", None
-        ) == ["DFlash2DraftModel"]
+        # A native DFlash2 draft may be stored as ModelOpt NVFP4; the DFlash2
+        # parser refuses every other quantized format.
         cls._validate_checkpoint_options(
-            runner, name="DFlash", reads_stored=dflash2_draft
+            runner, name="DFlash", reads_stored=cls._is_native_dflash2(runner)
         )
         path = cls._checkpoint_path(runner)
         target_cfg = runner.model_config.hf_config.to_dict()
