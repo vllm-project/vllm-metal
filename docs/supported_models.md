@@ -162,8 +162,10 @@ rejects image input. This covers Meta's official `Muse-Glimmer-30B` and
 Meta's BF16 assistant, `meta-models/Muse-Glimmer-1.5-30B-assistant`
 (`--speculative-config '{"method": "dflash", "model":
 "meta-models/Muse-Glimmer-1.5-30B-assistant", "num_speculative_tokens": 15}'`),
-on the BF16 and GGUF Q4_K checkpoints. The INT4 assistant's packed format does
-not load. N-gram and draft-model speculation and TurboQuant are not validated.
+or its NVFP4 assistant, `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`,
+which accepts as many draft tokens in about 4.5 GB less memory, on the BF16 and
+GGUF Q4_K checkpoints. The INT4 assistant's packed format does not load. N-gram
+and draft-model speculation and TurboQuant are not validated.
 
 Muse Spark has no multimodal adapter, so vllm-metal serves it through mlx-vlm
 and refuses image, video and audio input.

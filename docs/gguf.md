@@ -56,9 +56,8 @@ missing, ambiguous, or shard-only matches also fail before model load.
   tokenizer). The official `Muse-Glimmer-1.5-30B-GGUF` Q4_K file
   (`meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K`) loads; the `mmproj` projector
   and bundled DFlash drafter are not loaded, so image/video input is
-  unavailable. For DFlash-2, pass the safetensors assistant
-  `meta-models/Muse-Glimmer-1.5-30B-assistant` (see
-  [Supported Models](supported_models.md)). Use `--reasoning-parser muse_glimmer`
+  unavailable. For DFlash-2, pass Meta's BF16 or NVFP4 safetensors assistant
+  (see [Supported Models](supported_models.md)). Use `--reasoning-parser muse_glimmer`
   and `--enable-auto-tool-choice --tool-call-parser muse_glimmer` for the
   checkpoint's reasoning and ATEM tool-call format.
 - Gemma 3 serves text only. Point `--tokenizer` at the 1B text config or a 4B+

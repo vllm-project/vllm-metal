@@ -24,6 +24,7 @@
 Extracted from the MIT-licensed loader in dflash.py.
 """
 
+import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -31,6 +32,8 @@ from typing import Any, cast
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
+from mlx_vlm.quantization.checkpoint import transform_quantized_weights
+from mlx_vlm.quantization.nvfp4 import replace_scaled_quantized_linears
 from safetensors import safe_open
 
 # Full-attention Qwen3 semantics shared by DFlash and DSpark checkpoints.
@@ -209,11 +212,7 @@ def load_draft_weights(
             raise ValueError(f"{model_name} checkpoint is missing {weight_file}")
         files = [candidate]
     else:
-        files = sorted(path.glob("*.safetensors"))
-        if len(files) != 1 or (path / "model.safetensors.index.json").exists():
-            raise ValueError(
-                f"{model_name} qualification requires one unsharded safetensors file"
-            )
+        files = [_single_checkpoint_file(path, model_name)]
     parameters = cast(list[tuple[str, mx.array]], tree_flatten(model.parameters()))
     names = {name.removeprefix(strip_prefix): name for name, _ in parameters}
     if len(names) != len(parameters):
@@ -267,8 +266,75 @@ def load_draft_weights(
         ],
         strict=True,
     )
+    _evaluate_finite(model, model_name)
+
+
+def load_nvfp4_draft_weights(
+    model: nn.Module,
+    path: Path,
+    *,
+    model_name: str,
+    quantization: Mapping[str, Any],
+    skip: frozenset[str],
+    key_map: Callable[[str], str],
+) -> None:
+    """Load a ModelOpt NVFP4 checkpoint whose other tensors share one precision.
+
+    mlx-vlm converts each packed linear to MLX's NVFP4 layout and keeps its
+    per-tensor scale, which ``ScaledQuantizedLinear`` applies to the output.
+    The strict load checks names and shapes against the quantized model.
+    """
+    file = _single_checkpoint_file(path, model_name)
+    weights = {
+        key_map(key): value
+        for key, value in cast(dict[str, mx.array], mx.load(str(file))).items()
+        if key not in skip
+    }
+    packed = {
+        key.removesuffix(".weight_scale_2")
+        for key in weights
+        if key.endswith(".weight_scale_2")
+    }
+    dtypes = {
+        value.dtype
+        for key, value in weights.items()
+        if key.rpartition(".")[0] not in packed
+    }
+    if len(dtypes) != 1 or not mx.issubdtype(next(iter(dtypes)), mx.floating):
+        raise ValueError(
+            f"{model_name} qualification requires uniform checkpoint precision"
+        )
+    weights, nvfp4 = transform_quantized_weights(weights, dict(quantization))
+    if nvfp4 is None:
+        raise ValueError(f"{model_name} checkpoint packs no NVFP4 linear")
+    nn.quantize(model, **nvfp4, class_predicate=lambda name, _: name in packed)
+    replace_scaled_quantized_linears(model, weights)
+    model.load_weights(list(weights.items()), strict=True)
+    _evaluate_finite(model, model_name)
+
+
+def _single_checkpoint_file(path: Path, model_name: str) -> Path:
+    files = sorted(path.glob("*.safetensors"))
+    index = path / "model.safetensors.index.json"
+    # Meta's DFlash-2 assistants ship an index that names their one file.
+    if len(files) != 1 or (
+        index.exists()
+        and set(json.loads(index.read_text()).get("weight_map", {}).values())
+        != {files[0].name}
+    ):
+        raise ValueError(
+            f"{model_name} qualification requires one unsharded safetensors file"
+        )
+    return files[0]
+
+
+def _evaluate_finite(model: nn.Module, model_name: str) -> None:
     model.eval()
     mx.eval(model.parameters())
     parameters = cast(list[tuple[str, mx.array]], tree_flatten(model.parameters()))
-    if not all(bool(mx.all(mx.isfinite(t))) for _, t in parameters):
+    if not all(
+        bool(mx.all(mx.isfinite(t)))
+        for _, t in parameters
+        if mx.issubdtype(t.dtype, mx.floating)
+    ):
         raise ValueError(f"{model_name} checkpoint contains non-finite weights")

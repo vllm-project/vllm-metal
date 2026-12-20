@@ -33,6 +33,7 @@ from vllm_metal.v1.spec_decode.block_draft_paged import (
 from vllm_metal.v1.spec_decode.draft_checkpoint import (
     default_rope_theta,
     load_draft_weights,
+    load_nvfp4_draft_weights,
     validate_anchor_metadata,
     validate_num_draft_tokens,
 )
@@ -45,6 +46,13 @@ _DFLASH2_SKIP_KEYS = frozenset(
         "model.lm_head.weight",
     }
 )
+# Meta's NVFP4 DFlash-2 assistants pack their linears as ModelOpt W4A16 NVFP4.
+_MODELOPT_W4A16_NVFP4 = {
+    "quant_method": "modelopt",
+    "quant_algo": "W4A16_NVFP4",
+    "group_size": 16,
+    "kv_cache_quant_algo": None,
+}
 _CODEBOOK_KEYS = frozenset(
     {
         "candidate_selector.predecessor_codebook",
@@ -94,6 +102,7 @@ class DFlash2SpecMetadata:
     causal_blocks: bool
     sample_from_anchor: bool
     is_speculators: bool = False
+    quantization: Mapping[str, Any] | None = None
 
 
 def _validate_positive_int(value: Any, name: str) -> int:
@@ -217,10 +226,15 @@ def parse_dflash2_config(
             ("attention_dropout", 0.0),
             ("rope_scaling", None),
             ("quantization", None),
-            ("quantization_config", None),
         ):
             if source.get(key, expected) != expected:
                 raise ValueError(f"Unsupported DFlash2 {key}: {source[key]!r}")
+    quantization = raw.get("quantization_config")
+    if quantization is not None and (
+        not isinstance(quantization, Mapping)
+        or any(quantization.get(k) != v for k, v in _MODELOPT_W4A16_NVFP4.items())
+    ):
+        raise ValueError(f"Unsupported DFlash2 quantization_config: {quantization!r}")
 
     rope_theta = _validate_finite_positive(
         default_rope_theta(rope_source, "DFlash2"), "rope_theta"
@@ -422,6 +436,7 @@ def parse_dflash2_config(
         causal_blocks=causal_blocks,
         sample_from_anchor=sample_from_anchor,
         is_speculators=is_speculators,
+        quantization=quantization,
     )
 
 
@@ -435,13 +450,23 @@ def load_dflash2(
         raise ValueError("DFlash2 config.json must contain an object")
     meta = parse_dflash2_config(raw, target_config=target_config)
     model = DFlash2DraftModel(meta.config)
-    load_draft_weights(
-        model,
-        path,
-        model_name="DFlash2",
-        skip=_DFLASH2_SKIP_KEYS,
-        key_map=_sanitize_dflash2_key,
-    )
+    if meta.quantization is None:
+        load_draft_weights(
+            model,
+            path,
+            model_name="DFlash2",
+            skip=_DFLASH2_SKIP_KEYS,
+            key_map=_sanitize_dflash2_key,
+        )
+    else:
+        load_nvfp4_draft_weights(
+            model,
+            path,
+            model_name="DFlash2",
+            quantization=meta.quantization,
+            skip=_DFLASH2_SKIP_KEYS,
+            key_map=_sanitize_dflash2_key,
+        )
     object.__setattr__(model, "_vllm_metal_meta", meta)
     return model
 
@@ -628,7 +653,8 @@ def dflash2_spec(
         if callable(embed_fn):
             model.embed_tokens = embed_fn
     cfg = meta.config
-    activation_dtype = model.fc.weight.dtype
+    # The norms keep the checkpoint's float precision when its linears are packed.
+    activation_dtype = model.hidden_norm.weight.dtype
 
     def build_capture(target: nn.Module) -> TargetAuxCapture:
         if _resolve_native_capture_owner(target) is not None:

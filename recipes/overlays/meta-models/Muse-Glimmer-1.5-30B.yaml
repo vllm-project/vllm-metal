@@ -69,9 +69,9 @@ notes:
       - The first run downloads about 16 GB.
       - Text chat and completions are supported. Image and video inputs are
         unsupported on Metal.
-      - For about twice the speed with one request, add DFlash-2 speculative
-        decoding with Meta's assistant, a further 5.5 GB download:
-        `--speculative-config '{"method": "dflash", "model": "meta-models/Muse-Glimmer-1.5-30B-assistant", "num_speculative_tokens": 15}'`
+      - For faster replies, add DFlash-2 speculative decoding with Meta's NVFP4
+        assistant, a further 1.9 GB download:
+        `--speculative-config '{"method": "dflash", "model": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "num_speculative_tokens": 15}'`
   - title: BF16 serving on Metal
     when:
       hardware: [apple_128gb]
