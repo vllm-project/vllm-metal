@@ -444,7 +444,7 @@ inline void gqa_acc4_single(
 }
 
 template <typename T, int HEAD_SIZE, int W_ROWS>
-METAL_FUNC void gqa_dot4_window(
+inline void gqa_dot4_window(
     device const T *k_cache, int64_t r0, int64_t r1, int64_t r2, int64_t r3,
     uint lane, thread const float (&qv)[W_ROWS][(HEAD_SIZE + 31) / 32],
     thread float (&d0)[W_ROWS], thread float (&d1)[W_ROWS],
@@ -514,7 +514,7 @@ METAL_FUNC void gqa_dot4_window(
 }
 
 template <typename T, int HEAD_SIZE, int W_ROWS>
-METAL_FUNC void gqa_acc4_window(
+inline void gqa_acc4_window(
     device const T *v_cache, int64_t r0, int64_t r1, int64_t r2, int64_t r3,
     uint lane, thread const float (&alpha_r)[W_ROWS],
     thread const float (&p0_r)[W_ROWS], thread const float (&p1_r)[W_ROWS],
