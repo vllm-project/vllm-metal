@@ -27,6 +27,7 @@ from vllm_metal.v1.lora import peft_loader as peft_loader_mod
 from vllm_metal.v1.lora import punica_wrapper as punica_mod
 from vllm_metal.v1.lora import runtime as runtime_mod
 from vllm_metal.v1.lora import worker_manager as worker_manager_mod
+from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
 
 # PunicaWrapperMLX.add_lora_linear
@@ -2229,10 +2230,14 @@ def test_hf_vlm_adapter_loads_on_text_backbone(tmp_path: Path, layout: str) -> N
     model = qwen3_5.Model(
         qwen3_5.ModelArgs(model_type="qwen3_5", text_config=_TINY_QWEN3_5_TEXT_CONFIG)
     )
+    text_model = DefaultModelAdapter().text_model(model)
+    backbone = getattr(text_model.model, "language_model", text_model.model)
     if layout == "text":
-        model = model.language_model
+        if text_model is model:
+            text_model = nn.Module()
+            text_model.model = backbone
+        model = text_model
     elif layout == "checkpoint":
-        backbone = model.language_model.model
         model = nn.Module()
         model.model = nn.Module()
         model.model.language_model = backbone
