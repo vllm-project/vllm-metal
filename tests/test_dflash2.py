@@ -339,7 +339,8 @@ def test_draft_projects_through_a_gguf_target_head(tmp_path: Path):
 
 def test_modelopt_nvfp4_draft_loads_and_drafts(tmp_path: Path):
     """Meta's NVFP4 assistant packs its linears as ModelOpt W4A16 NVFP4 beside a
-    one-file index; each linear scales its output by its tensor scale."""
+    one-file index; each linear scales its output by its tensor scale. A NaN
+    block scale is refused although the packed bytes are integers."""
     from safetensors.torch import save_file as save_torch
 
     target_raw, target = _tiny_inkling2_target()
@@ -392,3 +393,8 @@ def test_modelopt_nvfp4_draft_loads_and_drafts(tmp_path: Path):
         widths=(5,),
         sample_from_anchor=False,
     )
+
+    tensors["fc.weight_scale"].view(torch.uint8)[0, 0] = 0x7F  # E4M3 NaN
+    save_torch(tensors, str(tmp_path / "model.safetensors"))
+    with pytest.raises(ValueError, match="non-finite"):
+        load_dflash2(tmp_path, target_config=target_raw)

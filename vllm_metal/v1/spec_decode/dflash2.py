@@ -230,6 +230,11 @@ def parse_dflash2_config(
             if source.get(key, expected) != expected:
                 raise ValueError(f"Unsupported DFlash2 {key}: {source[key]!r}")
     quantization = raw.get("quantization_config")
+    if any(
+        source.get("quantization_config") not in (None, quantization)
+        for source in sources[1:]
+    ):
+        raise ValueError("DFlash2 nested quantization_config must match the top level")
     if quantization is not None and (
         not isinstance(quantization, Mapping)
         or any(quantization.get(k) != v for k, v in _MODELOPT_W4A16_NVFP4.items())

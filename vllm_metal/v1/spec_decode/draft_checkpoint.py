@@ -285,11 +285,14 @@ def load_nvfp4_draft_weights(
     The strict load checks names and shapes against the quantized model.
     """
     file = _single_checkpoint_file(path, model_name)
-    weights = {
-        key_map(key): value
+    stored = {
+        key: value
         for key, value in cast(dict[str, mx.array], mx.load(str(file))).items()
         if key not in skip
     }
+    weights = {key_map(key): value for key, value in stored.items()}
+    if len(weights) != len(stored):
+        raise ValueError(f"{model_name} checkpoint tensor names collide after renaming")
     packed = {
         key.removesuffix(".weight_scale_2")
         for key in weights
@@ -332,9 +335,19 @@ def _evaluate_finite(model: nn.Module, model_name: str) -> None:
     model.eval()
     mx.eval(model.parameters())
     parameters = cast(list[tuple[str, mx.array]], tree_flatten(model.parameters()))
-    if not all(
-        bool(mx.all(mx.isfinite(t)))
-        for _, t in parameters
-        if mx.issubdtype(t.dtype, mx.floating)
-    ):
+    floats = [t for _, t in parameters if mx.issubdtype(t.dtype, mx.floating)]
+    # Packed weights are integers, so check them dequantized to cover their scales.
+    packed = [
+        mx.dequantize(
+            m["weight"],
+            m["scales"],
+            m.get("biases"),
+            group_size=m.group_size,
+            bits=m.bits,
+            mode=m.mode,
+        )
+        for _, m in model.named_modules()
+        if "scales" in m
+    ]
+    if not all(bool(mx.all(mx.isfinite(t))) for t in floats + packed):
         raise ValueError(f"{model_name} checkpoint contains non-finite weights")

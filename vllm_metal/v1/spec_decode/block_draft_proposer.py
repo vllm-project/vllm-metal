@@ -248,13 +248,13 @@ class BlockDraftProposer:
         cls._validate_sampling_options(runner, name="DFlash")
         spec = runner.vllm_config.speculative_config
         assert spec is not None and spec.draft_model_config is not None
-        # A native DFlash2 draft may be stored as ModelOpt NVFP4; the DFlash2
-        # parser refuses every other quantized format.
-        native_dflash2 = getattr(
+        # A DFlash2 draft, in either layout, may be stored as ModelOpt NVFP4;
+        # the DFlash2 parser refuses every other quantized format.
+        dflash2_draft = getattr(
             spec.draft_model_config.hf_config, "architectures", None
         ) == ["DFlash2DraftModel"]
         cls._validate_checkpoint_options(
-            runner, name="DFlash", reads_stored=native_dflash2
+            runner, name="DFlash", reads_stored=dflash2_draft
         )
         path = cls._checkpoint_path(runner)
         target_cfg = runner.model_config.hf_config.to_dict()
