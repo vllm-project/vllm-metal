@@ -178,6 +178,7 @@ class _CaptureBackbone(nn.Module):
         object.__setattr__(self, "_layer_ids", layer_ids)
         object.__setattr__(self, "_record", record)
         object.__setattr__(self, "_hidden_sink", hidden_sink)
+        object.__setattr__(self, "_signature", inspect.signature(inner.__call__))
         self._no_grad = inner._no_grad
         self._training = inner.training
 
@@ -185,18 +186,20 @@ class _CaptureBackbone(nn.Module):
         return getattr(self._inner, name)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        # Some mlx-vlm language models pass the capture arguments by position.
+        call = self._signature.bind(*args, **kwargs)
         if not self._hidden_sink:
-            kwargs["capture_layer_ids"] = self._layer_ids
-            result, captured = self._inner(*args, **kwargs)
+            call.arguments["capture_layer_ids"] = self._layer_ids
+            result, captured = self._inner(*call.args, **call.kwargs)
             self._record(tuple(captured))
             return result
         # Tap i is decoder i-1's output, which the backbone appends to the sink
         # in layer order.
         layers = sorted(i - 1 for i in self._layer_ids)
         sink: list[mx.array] = []
-        kwargs["capture_layer_ids"] = layers
-        kwargs["hidden_sink"] = sink
-        result = self._inner(*args, **kwargs)
+        call.arguments["capture_layer_ids"] = layers
+        call.arguments["hidden_sink"] = sink
+        result = self._inner(*call.args, **call.kwargs)
         by_layer = dict(zip(layers, sink, strict=True))
         self._record(tuple(by_layer[i - 1] for i in self._layer_ids))
         return result
