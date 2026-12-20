@@ -484,7 +484,7 @@ inline void gqa_dot4_window(
         d3[r] += qv[r][FULL] * fk3;
       }
     }
-  } else {
+  } else if constexpr (SLICE <= 6) {
     // Load first, as in gqa_dot4_single.
     float k0[SLICE], k1[SLICE], k2[SLICE], k3[SLICE];
     gqa_load_slice<T, HEAD_SIZE>(k_cache + r0, lane, k0);
@@ -500,6 +500,34 @@ inline void gqa_dot4_window(
         d2[r] += qv[r][i] * k2[i];
         d3[r] += qv[r][i] * k3[i];
       }
+    }
+  } else {
+    // Head size 256 keeps loading one row at a time. Holding four made windows
+    // 2x slower on an M1 Pro.
+    float fk[SLICE];
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r0, lane, fk);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) d0[r] += qv[r][i] * fk[i];
+    }
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r1, lane, fk);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) d1[r] += qv[r][i] * fk[i];
+    }
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r2, lane, fk);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) d2[r] += qv[r][i] * fk[i];
+    }
+    gqa_load_slice<T, HEAD_SIZE>(k_cache + r3, lane, fk);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) d3[r] += qv[r][i] * fk[i];
     }
   }
 }
@@ -542,7 +570,7 @@ inline void gqa_acc4_window(
                        p1_r[r] * fv1 + p2_r[r] * fv2 + p3_r[r] * fv3;
       }
     }
-  } else {
+  } else if constexpr (SLICE <= 6) {
     // Load first, as in gqa_dot4_single.
     float v0[SLICE], v1[SLICE], v2[SLICE], v3[SLICE];
     gqa_load_slice<T, HEAD_SIZE>(v_cache + r0, lane, v0);
@@ -556,6 +584,34 @@ inline void gqa_acc4_window(
         acc[r][i] = acc[r][i] * alpha_r[r] + p0_r[r] * v0[i] +
                     p1_r[r] * v1[i] + p2_r[r] * v2[i] + p3_r[r] * v3[i];
       }
+    }
+  } else {
+    // One row at a time, as in gqa_dot4_window.
+    float fv[SLICE];
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r0, lane, fv);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++)
+        acc[r][i] = acc[r][i] * alpha_r[r] + p0_r[r] * fv[i];
+    }
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r1, lane, fv);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) acc[r][i] += p1_r[r] * fv[i];
+    }
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r2, lane, fv);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) acc[r][i] += p2_r[r] * fv[i];
+    }
+    gqa_load_slice<T, HEAD_SIZE>(v_cache + r3, lane, fv);
+#pragma unroll
+    for (int i = 0; i < SLICE; i++) {
+#pragma unroll
+      for (int r = 0; r < W_ROWS; r++) acc[r][i] += p3_r[r] * fv[i];
     }
   }
 }
