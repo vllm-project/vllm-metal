@@ -185,11 +185,17 @@ static GqaDecodeAdmission admit_gqa_decode_lengths(
     }
   }
 
+  // A span the KV splits cannot cover takes the two-pass path.
+  const bool long_split =
+      kv_splits > 1 && !kernels::gqa_kv_splits_cover(kv_splits, length);
+  if (long_split) kv_splits = 1;
   auto compute_partitions = [&](int part_size) -> int64_t {
     if (kv_splits > 1) return 1;
     // Short spans (<= 384 tokens) execute faster in 1 direct pass than paying
     // 2-pass temporary buffer allocation and reducer launch overhead.
-    if (!force_gqa && !strict_planner_query && length <= 384) return 1;
+    if (!force_gqa && !strict_planner_query && !long_split && length <= 384) {
+      return 1;
+    }
     return std::max<int64_t>(1, (length + part_size - 1) / part_size);
   };
   int64_t partitions = compute_partitions(psize);

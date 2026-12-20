@@ -262,7 +262,9 @@ class PagedAttention {
         kv_splits = kernels::select_gqa_kv_splits(
             heads, kv_heads, head_size, block_size, seqs, visible, cores);
       }
-      int parts = (kv_splits > 1 || visible <= 384)
+      const bool long_split =
+          kv_splits > 1 && !kernels::gqa_kv_splits_cover(kv_splits, visible);
+      int parts = (!long_split && (kv_splits > 1 || visible <= 384))
           ? 1
           : static_cast<int>(std::max<int64_t>(1, (visible + psize - 1) / psize));
       while (parts > 1 &&

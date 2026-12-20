@@ -149,6 +149,12 @@ inline int select_gqa_kv_splits(
   return 1;
 }
 
+// A KV split walks its tokens serially, like a two-pass partition. Merge in
+// one pass only while each split walks at most one 128-token partition.
+inline bool gqa_kv_splits_cover(int kv_splits, int64_t visible_bound) {
+  return visible_bound <= int64_t(kv_splits) * 128;
+}
+
 inline constexpr int kNaxBQ = 64;        // (token, head) pairs per TG
 inline constexpr int kNaxThreads = 128;  // 4 simdgroups x 32 lanes
 
