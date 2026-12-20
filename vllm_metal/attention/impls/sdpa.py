@@ -66,7 +66,6 @@ from vllm_metal.attention.impls.turboquant_prefill import (
 from vllm_metal.attention.impls.varlen_rope_compat import (
     apply_attention_rope,
 )
-from vllm_metal.attention.nax_split import nax_split_kwargs, nax_tile_work
 from vllm_metal.metal import get_ops
 
 logger = init_logger(__name__)
@@ -1079,8 +1078,6 @@ def sdpa_forward(
                 batch.max_seq_len,
                 layer_sliding_window,
                 window_seqlen_q=ctx.verify_window_q,
-                # The dequantized lane only admits full-attention layers.
-                **nax_split_kwargs(batch.nax_work, q_3d.shape[2]),
             )
             if plan.fallback is not None:
                 fallback = plan.fallback
@@ -1103,40 +1100,6 @@ def sdpa_forward(
         paged_kwargs: dict[str, Any] = _whole_batch_decode_routing_kwargs(
             ctx, q_3d.shape[0], ops
         )
-        num_decode = ctx.num_decode_requests
-        if q_3d.shape[0] > len(ctx.context_lens):
-            # Prefill batch: pick the NAX pipeline from per-sequence lengths
-            # the kernel dispatcher could only read back from the GPU.
-            # Native alone decides whether to split off ordinary decode rows.
-            work = prefill_work = None
-            if (
-                ctx.cu_seqlens is not None
-                and len(ctx.cu_seqlens) == len(ctx.context_lens) + 1
-                and ctx.cu_seqlens[-1] == q_3d.shape[0]
-            ):
-                if ctx.nax_tile_work is None:
-                    ctx.nax_tile_work = {}
-
-                def tile_work(first_seq: int):
-                    key = (layer_sliding_window, first_seq)
-                    if key not in ctx.nax_tile_work:
-                        ctx.nax_tile_work[key] = nax_tile_work(
-                            ctx.cu_seqlens[first_seq:],
-                            ctx.context_lens[first_seq:],
-                            layer_sliding_window,
-                        )
-                    return ctx.nax_tile_work[key]
-
-                work = tile_work(0)
-                if (
-                    0 < num_decode < len(ctx.context_lens)
-                    and num_decode == ctx.num_decode_tokens
-                    and ctx.verify_window_q == 1
-                ):
-                    prefill_work = tile_work(num_decode)
-            paged_kwargs.update(
-                nax_split_kwargs(work, q_3d.shape[2], prefill_work=prefill_work)
-            )
         out = ops.paged_attention_primitive(
             q_3d,
             kernel_k_cache,

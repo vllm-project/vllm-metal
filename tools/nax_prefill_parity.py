@@ -1,56 +1,32 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Manual M5 parity check for NAX versus tiled paged prefill attention.
+"""Manual M5 parity check for packed NAX vs tiled prefill.
 
 Deliberately not wired into CI: no GitHub runner has an M5, and a check that
 silently skips itself is worse than no check. Run it on an M5 before touching
 ``pagedattention_nax.metal`` or the NAX dispatch::
 
     python tools/nax_prefill_parity.py
-    VLLM_METAL_NAX_GQA_PREFILL=0 python tools/nax_prefill_parity.py
-
-The default run includes grouped head widths (h2/h3/h4) and tails. Run the
-second command in a fresh process for the upstream control; the feature flag is
-read at load.
 
 Covers every compiled specialization -- {float16, bfloat16} x head_size
 {64, 96, 128, 256, 512} x block_size {8, 16, 32} -- in both masking regimes:
 
 ``fast``
     Softcap off, no sliding window, sinks off. Reaches the ``tile_no_mask``
-    arm (where ``min_q_abs_sg`` and the ``row_lim >= 16`` guard are
-    load-bearing) and the ``_sk0`` pipeline, whose softmax init is the one that
-    can end a row with a zero denominator.
+    arm and the ``_sk0`` pipeline, whose softmax init is the one that can end
+    a row with a zero denominator.
 ``masked``
     Softcap, sliding window and sinks all on: the per-element mask arm and the
     ``_sk1`` pipeline.
 
-Block size matters beyond the kernel name: at 8 the four half-row bases of a
-32-token KV tile land on four different pages, at 32 they collapse onto one.
-Head sizes 64/96 (TD=4/6) skip the mid-loop scheduling barrier. Head sizes
-128/256/512 (TD=8/16/32) split the PV loop at its midpoint; their output
-accumulators hold 64/128/256 fp32 values per thread, respectively. D512's
-split pipeline assigns 256 output columns to each of two threadgroups,
-reducing its per-thread output accumulators to 128 fp32 values.
-
-Additional boundary cases poison unused cache slots with NaNs and independently
-exercise small sliding windows, softcap and sinks. Dispatch diagnostics verify
-that both kernels ran; zero- and one-token windows can legitimately produce
-identical outputs.
-
-Without a hint these batches take the original loop. A subset -- every
-boundary case (NaN padding, windows, softcap, sinks), including one each at
-head sizes 64/96/512, all D512 page sizes, and block size 16 at head sizes
-128/256 -- also runs
-with ``nax_split_hint`` forced to 0 and 1 and checks the pipeline that actually
-ran. All forced-hint cases exercise both pipelines; D512 hint 1 selects the
-two-slice ``_v256`` kernel.
+Additional boundary and GQA cases poison unused cache slots with NaNs, exercise
+odd/prime GQA ratios (G=1, 3, 5, 6, 7, 8), translated subpages, small sliding
+windows (0, 1, 31..65), softcap, and sinks.
 """
 
 from __future__ import annotations
 
 import math
-import os
 import sys
 from dataclasses import dataclass
 
@@ -81,17 +57,6 @@ KV_HEADS = 8
 SOFTCAP = 30.0
 SLIDING_WINDOW = 64
 
-# NAX truncates the fp32 P operand of PV (relaxed_precision) and accumulates in
-# a different order than the tiled kernel, so exact agreement is not the bar --
-# but output-dtype rounding is. Divergence is measured in ULPs of the output
-# dtype at the batch's peak magnitude, which keeps one bound meaningful for both
-# fp16 and bf16 (a plain absolute bound loose enough for bf16 is 8x too loose
-# for fp16, and a per-element relative error is meaningless where attention
-# outputs approach zero).
-#
-# Measured across the full matrix on an M5 Pro (macOS 26.6): worst case
-# 0.88 ULP max / 0.022 ULP mean. The mean is the one that catches a mask or
-# geometry bug -- those shift whole rows, while rounding noise stays scattered.
 _DTYPE_EPS = {mx.float16: 2**-10, mx.bfloat16: 2**-7}
 MAX_ULP = 2.0
 MEAN_ULP = 0.05
@@ -111,7 +76,6 @@ class Case:
     q_heads: int = Q_HEADS
     kv_heads: int = KV_HEADS
     cache_page: int = 0
-    expected_widths: tuple[int, int] | None = None
 
     def __str__(self) -> str:
         return (
@@ -122,9 +86,6 @@ class Case:
 
 
 def _cases() -> list[Case]:
-    """The full instantiated matrix: instantiate_paged_attention_nax_all emits
-    {half, bfloat16_t} x hs{64, 96, 128, 256, 512} x bs{8, 16, 32}, and the
-    dispatcher picks a separate pipeline per sinks constant."""
     return [
         Case(
             dtype,
@@ -156,7 +117,6 @@ def _boundary_cases() -> list[Case]:
                     poison_padding=True,
                 )
             )
-        # Keep masking independent without multiplying the full shape matrix.
         for name, window, softcap, sinks in [
             *[(f"window-{w}", w, 0.0, False) for w in (0, 1, 31, 32, 33, 63, 64, 65)],
             ("softcap", -1, SOFTCAP, False),
@@ -175,7 +135,6 @@ def _boundary_cases() -> list[Case]:
                     poison_padding=True,
                 )
             )
-    # Cover TD=4/6 and D512 output slices without expanding the matrix.
     cases.extend(
         Case(
             dtype,
@@ -194,14 +153,14 @@ def _boundary_cases() -> list[Case]:
     return cases
 
 
-def _grouped_cases() -> list[Case]:
-    """Grouped widths (h2/h3/h4), tails, translated pages and fallbacks."""
+def _gqa_cases() -> list[Case]:
+    """GQA ratios (1, 3, 5, 6, 7, 8), tails, and translated pages."""
     cases = [
         Case(
             mx.bfloat16,
             256,
             16,
-            f"gqa6-geometry-q{q}-p{prefix}",
+            f"gqa6-q{q}-p{prefix}",
             seqs=((q, prefix),),
             poison_padding=True,
             q_heads=h,
@@ -209,16 +168,12 @@ def _grouped_cases() -> list[Case]:
         )
         for h, k, q, prefix in [
             (24, 4, 16, 8193),
-            (24, 4, 63, 31360),
-            (24, 4, 64, 31360),
-            (24, 4, 65, 31360),
-            (24, 4, 128, 31681),
-            (24, 4, 144, 31361),
-            (24, 4, 784, 31360),
-            (24, 4, 1328, 31360),
+            (24, 4, 63, 8193),
+            (24, 4, 64, 8193),
+            (24, 4, 65, 8193),
+            (24, 4, 128, 8193),
             (24, 4, 2048, 0),
-            (12, 2, 240, 31360),
-            (48, 8, 1280, 8193),
+            (12, 2, 240, 8193),
         ]
     ]
     cases.extend(
@@ -226,95 +181,124 @@ def _grouped_cases() -> list[Case]:
             mx.bfloat16,
             256,
             32,
-            f"gqa8-geometry-q{q}-p{prefix}",
+            f"gqa8-q{q}-p{prefix}",
             seqs=((q, prefix),),
             poison_padding=True,
             q_heads=h,
             kv_heads=k,
         )
         for h, k, q, prefix in [
-            (16, 2, 16, 31680),
-            (16, 2, 65, 31680),
-            (16, 2, 128, 31681),
-            (16, 2, 144, 31680),
-            (32, 4, 256, 31680),
+            (16, 2, 10, 8193),
+            (16, 2, 16, 8193),
+            (16, 2, 65, 8193),
+            (16, 2, 144, 8193),
             (16, 2, 2048, 0),
         ]
     )
+    # Odd/prime GQA ratios, translated subpages, and masked tails.
     cases.extend(
         [
             Case(
                 mx.bfloat16,
-                256,
+                128,
                 16,
-                "grouped-required-h2",
-                seqs=((144, 31360),),
+                "mha-g1",
+                seqs=((8, 2048),),
+                poison_padding=True,
+                q_heads=8,
+                kv_heads=8,
+            ),
+            Case(
+                mx.bfloat16,
+                128,
+                16,
+                "gqa3-masked",
+                softcap=SOFTCAP,
+                sliding_window=1024,
+                use_sinks=True,
+                seqs=((20, 4097),),
                 poison_padding=True,
                 q_heads=24,
+                kv_heads=8,
+            ),
+            Case(
+                mx.bfloat16,
+                128,
+                16,
+                "gqa5-prime",
+                use_sinks=True,
+                seqs=((13, 2049), (7, 1025)),
+                poison_padding=True,
+                q_heads=20,
                 kv_heads=4,
-                cache_page=784,
-                expected_widths=(2, 2),
             ),
             Case(
                 mx.bfloat16,
                 256,
                 16,
-                "grouped-required-h3",
-                seqs=((784, 31360),),
+                "gqa7-prime",
+                softcap=SOFTCAP,
+                sliding_window=512,
+                use_sinks=True,
+                seqs=((11, 2048),),
                 poison_padding=True,
-                q_heads=24,
-                kv_heads=4,
-                cache_page=784,
-                expected_widths=(3, 3),
-            ),
-            Case(
-                mx.bfloat16,
-                256,
-                32,
-                "grouped-required-h4",
-                seqs=((2048, 0),),
-                poison_padding=True,
-                q_heads=16,
+                q_heads=14,
                 kv_heads=2,
-                cache_page=1056,
-                expected_widths=(4, 4),
+            ),
+            Case(
+                mx.bfloat16,
+                256,
+                16,
+                "translated-subpage",
+                seqs=((144, 8193),),
+                poison_padding=True,
+                q_heads=24,
+                kv_heads=4,
+                cache_page=784,
             ),
             Case(
                 mx.float16,
                 128,
                 8,
-                "grouped-required-fp16-d128-bs8-h2",
-                seqs=((144, 8192),),
+                "fp16-d128-bs8",
+                seqs=((16, 4096),),
                 poison_padding=True,
                 q_heads=32,
                 kv_heads=8,
-                expected_widths=(2, 2),
+            ),
+            Case(
+                mx.bfloat16,
+                64,
+                16,
+                "d64",
+                seqs=((16, 4097),),
+                poison_padding=True,
+                q_heads=24,
+                kv_heads=4,
+            ),
+            Case(
+                mx.bfloat16,
+                96,
+                16,
+                "d96",
+                seqs=((16, 4097),),
+                poison_padding=True,
+                q_heads=24,
+                kv_heads=4,
+            ),
+            Case(
+                mx.bfloat16,
+                512,
+                16,
+                "d512",
+                use_sinks=True,
+                seqs=((16, 4097),),
+                poison_padding=True,
+                q_heads=16,
+                kv_heads=4,
             ),
         ]
     )
-    for dtype, d, page, window, softcap, sinks in [
-        (mx.bfloat16, 64, 16, -1, 0.0, False),
-        (mx.bfloat16, 96, 16, -1, 0.0, False),
-        (mx.bfloat16, 512, 16, -1, 0.0, False),
-        (mx.bfloat16, 256, 16, 31, 0.0, False),
-        (mx.bfloat16, 256, 16, -1, SOFTCAP, False),
-        (mx.bfloat16, 256, 16, -1, 0.0, True),
-    ]:
-        cases.append(
-            Case(
-                dtype,
-                d,
-                page,
-                "grouped-fallback",
-                softcap,
-                window,
-                sinks,
-                ((144, 31361),),
-                True,
-                24,
-                4,
-            )
-        )
     return cases
 
 
@@ -332,7 +316,6 @@ def _build_case(case: Case):
         mx.random.normal((sum(q for q, _ in case.seqs), case.q_heads, head_size)) * 0.5
     ).astype(case.dtype)
 
-    # Non-contiguous physical pages exercise the block-table gather.
     block_ids = [*range(1, num_blocks, 2), *range(2, num_blocks, 2)]
     rows, offset = [], 0
     for count in blocks_per:
@@ -376,9 +359,7 @@ def _build_case(case: Case):
     return key_cache, value_cache, query, block_tables, seq_lens, cu_seqlens, sinks
 
 
-def _run(
-    ops, case: Case, built, *, enabled: bool, split_hint: int | None = None
-) -> tuple[mx.array, str, int]:
+def _run(ops, case: Case, built, *, enabled: bool) -> tuple[mx.array, str]:
     key_cache, value_cache, query, block_tables, seq_lens, cu_seqlens, sinks = built
     ops.set_nax_enabled(enabled)
     out = ops.paged_attention_primitive(
@@ -395,14 +376,9 @@ def _run(
         max(int(x) for x in seq_lens.tolist()),
         case.sliding_window,
         sinks=sinks,
-        **({} if split_hint is None else {"nax_split_hint": split_hint}),
     )
     mx.eval(out)
-    return (
-        out.astype(mx.float32),
-        ops.last_paged_dispatch(),
-        ops.last_nax_split_pipeline(),
-    )
+    return out.astype(mx.float32), ops.last_paged_dispatch()
 
 
 def _compare(case: Case, nax: mx.array, tiled: mx.array) -> tuple[bool, str]:
@@ -420,64 +396,16 @@ def _compare(case: Case, nax: mx.array, tiled: mx.array) -> tuple[bool, str]:
     return True, detail
 
 
-def _forced_hints(case: Case) -> bool:
-    return (
-        case.regime.startswith(("boundary", "grouped", "gqa"))
-        or case.head_size == 512
-        or (case.block_size == 16 and case.head_size >= 128)
-    )
-
-
 def _check(ops, case: Case) -> tuple[bool, str]:
-    # This is route correctness under fixed host planning, not GPU timing.
-    if case.expected_widths is not None:
-        ops._override_detected_gpu_core_count_for_test(40)
-    try:
-        return _check_case(ops, case)
-    finally:
-        if case.expected_widths is not None:
-            ops._override_detected_gpu_core_count_for_test(-1)
-
-
-def _check_case(ops, case: Case) -> tuple[bool, str]:
     built = _build_case(case)
-    tiled, tiled_dispatch, _ = _run(ops, case, built, enabled=False)
+    tiled, tiled_dispatch = _run(ops, case, built, enabled=False)
     if tiled_dispatch != "tiled_prefill":
         return False, f"unexpected dispatch: tiled={tiled_dispatch}"
-    details = []
-    for hint in (0, 1) if _forced_hints(case) else (None,):
-        nax, nax_dispatch, pipeline = _run(
-            ops, case, built, enabled=True, split_hint=hint
-        )
-        grouped = nax_dispatch == "nax_grouped_prefill"
-        if grouped and os.environ.get("VLLM_METAL_NAX_GQA_PREFILL", "1") != "1":
-            return False, "Grouped route ran with the feature disabled"
-        width = ops.last_nax_heads_per_threadgroup()
-        if case.expected_widths is not None:
-            assert hint is not None
-            expected = (
-                case.expected_widths[hint]
-                if os.environ.get("VLLM_METAL_NAX_GQA_PREFILL", "1") == "1"
-                else 1
-            )
-            if width != expected:
-                return False, f"hint={hint}: executed h{width}, expected h{expected}"
-        can_group = (
-            case.regime.startswith(("boundary-fast", "grouped-", "gqa"))
-            or (case.regime == "fast" and len(case.seqs) == 1)
-        ) and case.regime != "grouped-fallback"
-        if nax_dispatch != "nax_prefill" and not (can_group and grouped):
-            return False, f"hint={hint}: unexpected dispatch NAX={nax_dispatch}"
-        if hint is not None and not grouped:
-            expected = hint
-            if pipeline != expected:
-                return False, f"hint={hint}: ran pipeline {pipeline}, want {expected}"
-        mx.eval(nax, tiled)
-        ok, detail = _compare(case, nax, tiled)
-        details.append(f"{nax_dispatch}/h{width}/{pipeline}: {detail}")
-        if not ok:
-            return False, "; ".join(details)
-    return True, "; ".join(details)
+
+    nax, nax_dispatch = _run(ops, case, built, enabled=True)
+    if nax_dispatch != "nax_prefill":
+        return False, f"unexpected dispatch: NAX={nax_dispatch}"
+    return _compare(case, nax, tiled)
 
 
 def main() -> int:
@@ -489,7 +417,7 @@ def main() -> int:
         )
         return 2
 
-    cases = _cases() + _boundary_cases() + _grouped_cases()
+    cases = _cases() + _boundary_cases() + _gqa_cases()
     failures = []
     previous_diagnostics = ops._set_paged_dispatch_diagnostics(True)
     try:
@@ -511,11 +439,7 @@ def main() -> int:
         for failure in failures:
             print(f"  {failure}", file=sys.stderr)
         return 1
-    forced = sum(_forced_hints(case) for case in cases)
-    print(
-        f"\nPARITY PASS ({len(cases)} cases, {forced} forced-hint cases: "
-        f"{forced} on both NAX pipelines)"
-    )
+    print(f"\nPARITY PASS ({len(cases)} cases)")
     return 0
 
 
