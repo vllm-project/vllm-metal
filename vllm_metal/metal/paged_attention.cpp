@@ -1537,9 +1537,11 @@ array paged_attention_primitive_fn(
     throw std::invalid_argument(
         "Query heads must be a positive multiple of KV heads");
   }
-  if (cu_seqlens_q.ndim() != 1 ||
-      (query.shape(0) > 0 && cu_seqlens_q.shape(0) < 2)) {
+  if (cu_seqlens_q.ndim() != 1) {
     throw std::invalid_argument("Expected a vector of query sequence boundaries");
+  }
+  if (window_seqlen_q == 1 && query.shape(0) > 0 && cu_seqlens_q.shape(0) < 2) {
+    throw std::invalid_argument("A nonempty query needs at least one segment");
   }
   const auto lengths =
       gqa_length_plan ? *gqa_length_plan : GqaDecodeLengthPlan{};
