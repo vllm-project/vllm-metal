@@ -331,7 +331,7 @@ static void dispatch_paged_attention_nax(
     const array& cu_seqlens_q,
     int block_size, int sliding_window,
     int num_decode_requests, int num_decode_tokens,
-    Stream s, const array* sinks) {
+    Stream s, const array* sinks, const array* relative_bias) {
   auto& d = metal::device(s.device);
 
   const int total_q_tokens = static_cast<int>(query.shape(0));
@@ -352,12 +352,19 @@ static void dispatch_paged_attention_nax(
 
   const std::string dt = dtype_to_metal(query.dtype());
   const std::string base_kname = kernels::nax_name(dt, head_size, block_size);
-  bool use_sinks = sinks != nullptr;
-  const std::string hash_name = base_kname + "_sk" + (use_sinks ? "1" : "0");
+  const bool use_sinks = sinks != nullptr;
+  const bool query_sinks = use_sinks && sinks->ndim() == 2;
+  const int bias_extent =
+      relative_bias ? static_cast<int>(relative_bias->shape(2)) : 0;
+  std::string hash_name = base_kname + "_sk" + (use_sinks ? "1" : "0");
+  if (query_sinks) hash_name += "_qs";
+  if (relative_bias) hash_name += "_rb" + std::to_string(bias_extent);
   auto* lib = d.get_library("paged_attention_nax_kern");
   auto* kernel = d.get_kernel(
       base_kname, lib, hash_name,
-      {{&use_sinks, MTL::DataType::DataTypeBool, NS::UInteger(40)}});
+      {{&use_sinks, MTL::DataType::DataTypeBool, NS::UInteger(40)},
+       {&bias_extent, MTL::DataType::DataTypeInt, NS::UInteger(140)},
+       {&query_sinks, MTL::DataType::DataTypeBool, NS::UInteger(141)}});
 
   auto& enc = kv_cache_command_encoder(s);
   enc.set_compute_pipeline_state(kernel);
@@ -370,6 +377,9 @@ static void dispatch_paged_attention_nax(
   enc.set_bytes(pair_block_offset, 30);
   if (use_sinks) {
     enc.set_input_array(*sinks, 18);
+  }
+  if (relative_bias) {
+    enc.set_input_array(*relative_bias, 28);
   }
   enc.dispatch_threadgroups(
       MTL::Size::Make(num_kv_heads, total_pair_blocks - pair_block_offset, 1),
@@ -696,9 +706,20 @@ static PagedAttentionPlan select_paged_attention_route(
       has_prefill && m.window_seqlen_q > 1 && m.head_size <= kWindowMaxHeadSize;
 
   const bool gqa_score_terms = m.use_relative_bias || m.query_sinks;
-  const bool use_nax = has_prefill && !window_batch
-      && dtype_ok && !m.use_mm_prefix && !m.block_anchored_window && !gqa_score_terms
+  bool use_nax = has_prefill && !window_batch
+      && dtype_ok && !m.use_mm_prefix && !m.block_anchored_window
       && nax_eligible(m.query_dtype, m.head_size, m.block_size, m.nax_ready, m.nax_enabled);
+  if (use_nax && gqa_score_terms && m.softcap > 0.f) {
+    // Softcap makes small NAX grids slower than tiled. Estimate useful work
+    // from the prefill suffix, discounting the causal triangle on cold prompts.
+    constexpr int kMinElementsPerCore = 12 * 1024;
+    const int cores = get_detected_gpu_cores();
+    const int rows = total_q_tokens - m.num_decode_tokens;
+    const double fill = rows < m.max_seq_len
+        ? 1.0 - 0.5 * rows / m.max_seq_len : 0.5;
+    use_nax = cores > 0 && fill * rows * m.num_heads * m.head_size >=
+        kMinElementsPerCore * cores;
+  }
   const auto tile_config = (has_prefill || m.block_anchored_window) && !window_batch
       && dtype_ok
       ? kernels::select_tile_config(m.head_size) : std::nullopt;
@@ -708,9 +729,8 @@ static PagedAttentionPlan select_paged_attention_route(
   // KV-length parallelism. The two halves run concurrently, so the split
   // pays no serialization cost and needs no decode-work floor, even for one
   // short decode row (tools/benchmark/mixed_decode_split_benchmark.py).
-  // Spec verify windows keep their whole-batch route. When gqa_score_terms is
-  // set, split only if the decode prefix is served by GqaDecode; otherwise keep
-  // the whole batch on tiled prefill rather than routing the prefix to per-token.
+  // Spec verify windows keep their whole-batch route. Only split a decode
+  // prefix that GQA can serve, including any per-query score terms.
   const bool gqa_prefix_supported = gqa_decode_kernel_supported(
       m.num_heads, m.num_kv_heads, m.head_size, m.block_size);
   const bool split_mixed_batch = m.num_decode_requests > 0
@@ -744,7 +764,7 @@ static PagedAttentionPlan select_paged_attention_route(
   }
   if (gqa_score_terms && has_prefill && !window_batch) {
     throw std::invalid_argument(
-        "2-D sinks and relative_bias prefill need the tiled prefill kernel, "
+        "2-D sinks and relative_bias prefill need a NAX or tiled kernel, "
         "but this batch was routed to the per-token kernel");
   }
 
@@ -1116,7 +1136,7 @@ static void encode_paged_attention(const PreparedPagedAttention& prepared) {
           metadata.num_kv_heads, metadata.scale, metadata.softcap,
           arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
           metadata.block_size, metadata.sliding_window,
-          0, 0, arrays.s, arrays.sinks);
+          0, 0, arrays.s, arrays.sinks, arrays.relative_bias);
       return;
     // TurboQuant stays excluded from the tiled kernel. Sink prefill can use it:
     // pagedattention_tiled.metal folds the sink into each row's denominator-only
@@ -1186,7 +1206,7 @@ static void dispatch_paged_attention_mixed(
         arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
         metadata.block_size, metadata.sliding_window,
         metadata.num_decode_requests, metadata.num_decode_tokens,
-        arrays.s, arrays.sinks);
+        arrays.s, arrays.sinks, arrays.relative_bias);
   } else {
     const int q_block_offset =
         metadata.num_decode_tokens / plan.tile_config->BQ + metadata.num_decode_requests;
