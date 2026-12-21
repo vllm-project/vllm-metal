@@ -27,8 +27,6 @@ from vllm_metal.metal import _read_v2_metal_source, get_ops
 logger = init_logger(__name__)
 
 _SPARSE_ATTENTION_SOURCE = _read_v2_metal_source("qsa_sparse_attention.metal")
-# One threadgroup per row and head tile: SIMD_SIZE SIMD groups of SIMD_SIZE
-# lanes, each lane holding head_dim / SIMD_SIZE values.
 _SIMD_SIZE = 32
 QSA_KERNEL_HEAD_SIZES = (64, 96, 128, 192, 256, 512)
 
@@ -95,6 +93,10 @@ def paged_qsa_attention(
         and q_heads % (2 * kv_heads) == 0
     ):
         heads_per_tg = 2
+    # Wide accumulators can lower the pipeline's thread limit below 1024.
+    # Use two logical KV stripes per SIMD group to preserve reduction order.
+    simdgroups = 16 if head_dim * heads_per_tg > 256 else 32
+    threads = _SIMD_SIZE * simdgroups
     return _sparse_attention_kernel()(
         inputs=[
             mx.contiguous(queries),
@@ -117,9 +119,10 @@ def paged_qsa_attention(
             ("BLOCK_SIZE", block_size),
             ("TOPK_GROUPS", selected_groups.shape[-1]),
             ("SIMD_SIZE", _SIMD_SIZE),
+            ("NUM_SIMDGROUPS", simdgroups),
         ],
-        grid=(_SIMD_SIZE * _SIMD_SIZE, rows * (q_heads // heads_per_tg), 1),
-        threadgroup=(_SIMD_SIZE * _SIMD_SIZE, 1, 1),
+        grid=(threads, rows * (q_heads // heads_per_tg), 1),
+        threadgroup=(threads, 1, 1),
         output_shapes=[queries.shape],
         output_dtypes=[queries.dtype],
     )[0]

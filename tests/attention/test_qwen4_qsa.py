@@ -559,6 +559,7 @@ class TestQSASparseAttention:
             (None, 16, 64, mx.bfloat16, 16),  # no scheduling metadata
             (0, 6, 64, mx.bfloat16, 6),  # odd GQA ratio
             (0, 16, 64, mx.float16, 16),
+            (1, 16, 256, mx.bfloat16, 8),
             (0, 16, 512, mx.bfloat16, 16),
         ],
     )
@@ -575,24 +576,30 @@ class TestQSASparseAttention:
         launch = Mock(wraps=qsa._sparse_attention_kernel())
         monkeypatch.setattr(qsa, "_sparse_attention_kernel", lambda: launch)
         q = mx.zeros((3, q_heads, dim), dtype)
-        k = mx.zeros((1, 4, 2, dim), dtype)
-        v = mx.contiguous(mx.broadcast_to(mx.array([1, 2], dtype)[:, None], k.shape))
+        # Five complete groups exercise both halves of the reduction. The
+        # open group starts at token 20, off the 32-token stripe boundary.
+        k = mx.zeros((1, 24, 2, dim), dtype)
+        values = 2 * mx.arange(24)[:, None] + mx.array([1, 2])
+        v = mx.contiguous(mx.broadcast_to(values[..., None].astype(dtype), k.shape))
         out = paged_qsa_attention(
             q,
             k,
             v,
             mx.zeros((1, 1), mx.int32),
             mx.zeros((3,), mx.int32),
-            mx.full((3, 1), -1, mx.int32),
-            mx.arange(1, 4, dtype=mx.int32),
+            mx.broadcast_to(mx.arange(5), (3, 5)),
+            mx.arange(21, 24, dtype=mx.int32),
             scale=dim**-0.5,
             group_size=4,
             num_decode_tokens=decode_tokens,
         )
         assert launch.call_args.kwargs["grid"][1] == 3 * groups_per_row
-        assert mx.array_equal(
-            out, mx.repeat(v[:, :3].reshape(3, 2, dim), q_heads // 2, axis=1)
-        )
+        if dim >= 256:
+            assert launch.call_args.kwargs["threadgroup"][0] <= 512
+        # With zero queries the two KV heads average to end and end + 1.
+        expected = mx.arange(21, 24)[:, None] + mx.arange(2)
+        expected = mx.repeat(expected, q_heads // 2, axis=1)
+        assert mx.array_equal(out, mx.broadcast_to(expected[..., None], q.shape))
 
     def test_bf16_rows_equal_mlx_vlm_kernel_bit_for_bit(self) -> None:
         out, contexts, queries, selected, query_ends, row_requests = self._launch(
