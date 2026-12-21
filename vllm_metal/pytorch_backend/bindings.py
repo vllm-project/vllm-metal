@@ -114,6 +114,17 @@ def install():
     torch.library.impl("vllm::torch_sdpa_wrapper", "MPS")(
         vit_attn_wrappers.torch_sdpa_wrapper
     )
+    # Same for the MoE forward ops; importing moe registers the MPS experts.
+    import vllm._custom_ops as custom_ops
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner
+
+    from vllm_metal.pytorch_backend import moe
+
+    custom_ops.topk_softmax = moe.topk_softmax
+    torch.library.impl("vllm::moe_forward", "MPS")(moe_runner._moe_forward)
+    torch.library.impl("vllm::moe_forward_shared", "MPS")(
+        moe_runner._moe_forward_shared
+    )
 
     # MRV2 uses these CUDA names even with an MPS device. Use native
     # PyTorch objects; partial avoids duplicate Dynamo handler registration.

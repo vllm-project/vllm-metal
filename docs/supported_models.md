@@ -209,6 +209,7 @@ and refuses image, video and audio input.
 | Yi-1.5-9B | ✅ | | GQA (paged, LlamaForCausalLM) | ✅ | `mlx-community/Yi-1.5-9B-Chat-4bit` |
 | SmolLM3-3B | ✅ | | GQA (paged) | ✅ | `mlx-community/SmolLM3-3B-4bit` |
 | Granite 3.3 | 🔵 | | GQA (paged) | ✅ | `mlx-community/granite-3.3-8b-instruct-4bit` |
+| Granite 3.1 MoE | 🔵 | 🔵 | GQA (paged) | 🔵 | `ibm-granite/granite-3.1-1b-a400m-instruct` |
 | EXAONE 4.0 | 🔵 | | GQA (paged) | ✅ | `mlx-community/exaone-4.0-1.2b-4bit` |
 | Laguna | ✅  | | GQA (paged) | ✅ | `poolside/Laguna-XS-2.1-NVFP4-mlx` |
 | Hunyuan (dense) | ✅ | 🔵 | GQA + QK norm (paged) | ✅ | `tencent/Hunyuan-1.8B-Instruct` |
