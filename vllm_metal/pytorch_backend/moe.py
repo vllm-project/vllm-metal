@@ -3,12 +3,14 @@ import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from torch.nn.functional import linear, silu
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 
 
 def topk_softmax(
@@ -53,6 +55,17 @@ class MPSExperts(mk.FusedMoEExpertsModular):
     @staticmethod
     def _supports_quant_scheme(weight_key, activation_key) -> bool:
         return (weight_key, activation_key) == (None, None)
+
+    @staticmethod
+    def _supports_routing_method(
+        routing_method: RoutingMethodType,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return routing_method in (
+            RoutingMethodType.Default,
+            RoutingMethodType.RenormalizeNaive,
+        )
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
