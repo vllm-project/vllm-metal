@@ -1511,7 +1511,7 @@ def test_moe_experts_match_per_token_reference(num_tokens):
     from vllm_metal.pytorch_backend.moe import MPSExperts, topk_softmax
 
     torch.manual_seed(0)
-    num_experts, topk, hidden, intermediate = 6, 2, 16, 8
+    num_experts, topk, hidden, intermediate = 6, 4, 16, 8
     w1 = torch.randn(num_experts, 2 * intermediate, hidden)
     w2 = torch.randn(num_experts, hidden, intermediate)
     x = torch.randn(num_tokens, hidden)
@@ -1529,6 +1529,14 @@ def test_moe_experts_match_per_token_reference(num_tokens):
     experts = MPSExperts.__new__(MPSExperts)
     experts.quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
     out = torch.empty(num_tokens, hidden, device="mps")
-    args = (t.to("mps") for t in (x, w1, w2, weights, ids))
-    experts.apply(out, *args, MoEActivation.SILU, num_experts, *[None] * 6, False)
+    args = [t.to("mps") for t in (x, w1, w2, weights, ids)]
+    rest = (MoEActivation.SILU, num_experts, *[None] * 6, False)
+    experts.apply(out, *args, *rest)
     torch.testing.assert_close(out.cpu(), expected, rtol=1e-4, atol=1e-4)
+
+    # BF16 sums depend on their order, so a token's rows need a fixed one.
+    args[:3] = [t.to(torch.bfloat16) for t in args[:3]]
+    repeats = [out.to(torch.bfloat16).clone() for _ in range(8)]
+    for repeat in repeats:
+        experts.apply(repeat, *args, *rest)
+    assert all(torch.equal(repeat, repeats[0]) for repeat in repeats)
