@@ -1240,6 +1240,109 @@ class TestMetalPoolingCapabilities:
         with pytest.raises(NotImplementedError, match="quantization"):
             load_xlm_roberta_backend(model_config)
 
+    @pytest.mark.parametrize(
+        ("config_cls", "model_cls"),
+        [
+            (TorchRobertaConfig, TorchRobertaModel),
+            (TorchXLMRobertaConfig, TorchXLMRobertaModel),
+        ],
+    )
+    def test_xlm_roberta_loader_handles_missing_position_embedding_type(
+        self, tmp_path, config_cls, model_cls
+    ) -> None:
+        """Transformers 5.x omits position_embedding_type on default RoBERTa configs."""
+        config = config_cls(
+            vocab_size=32,
+            hidden_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            intermediate_size=32,
+            max_position_embeddings=16,
+        )
+        assert not hasattr(config, "position_embedding_type")
+        model_cls(config).save_pretrained(tmp_path, safe_serialization=True)
+        model_config = _encoder_model_config(model=str(tmp_path), hf_config=config)
+
+        loaded = load_xlm_roberta_backend(model_config)
+        assert loaded.pooling_backend is not None
+
+    def test_xlm_roberta_loader_rejects_non_absolute_position_embedding_type(
+        self,
+    ) -> None:
+        config = TorchXLMRobertaConfig(position_embedding_type="relative_key")
+        model_config = _encoder_model_config(
+            model="missing-xlm-roberta-model",
+            hf_config=config,
+        )
+
+        with pytest.raises(NotImplementedError, match="absolute position embeddings"):
+            load_xlm_roberta_backend(model_config)
+
+    @pytest.mark.parametrize(
+        ("config_cls", "architecture"),
+        [
+            (TorchRobertaConfig, "RobertaForMaskedLM"),
+            (TorchXLMRobertaConfig, "XLMRobertaForMaskedLM"),
+        ],
+    )
+    def test_xlm_roberta_encoder_supports_masked_lm_checkpoints(
+        self, tmp_path, config_cls, architecture: str
+    ) -> None:
+        """MaskedLM checkpoints served with --runner pooling strip lm_head and match HF."""
+        from transformers import RobertaForMaskedLM, XLMRobertaForMaskedLM
+
+        torch.manual_seed(0)
+        model_cls = (
+            RobertaForMaskedLM
+            if architecture == "RobertaForMaskedLM"
+            else XLMRobertaForMaskedLM
+        )
+        config = config_cls(
+            vocab_size=32,
+            hidden_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            intermediate_size=32,
+            max_position_embeddings=16,
+            architectures=[architecture],
+        )
+        reference = model_cls(config).eval()
+        reference.save_pretrained(tmp_path, safe_serialization=True)
+        model_config = _encoder_model_config(
+            model=str(tmp_path), hf_config=config, dtype=torch.float32
+        )
+
+        assert supports_encoder_pooling_backend(model_config)
+        loaded = load_xlm_roberta_backend(model_config)
+        ids = torch.tensor([[0, 4, 5, 2]], dtype=torch.long)
+        mask = torch.ones_like(ids)
+        with torch.no_grad():
+            expected = reference.roberta(ids, attention_mask=mask).last_hidden_state
+        actual = loaded.pooling_backend.forward_padded(
+            mx.array(ids.numpy()), mx.array(mask.numpy())
+        )
+        np.testing.assert_allclose(
+            np.array(actual.astype(mx.float32)),
+            expected.numpy(),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+    @pytest.mark.parametrize(
+        ("config_cls", "architecture"),
+        [
+            (TorchRobertaConfig, "RobertaForSequenceClassification"),
+            (TorchXLMRobertaConfig, "XLMRobertaForSequenceClassification"),
+        ],
+    )
+    def test_xlm_roberta_encoder_excludes_sequence_classification_checkpoints(
+        self, config_cls, architecture: str
+    ) -> None:
+        """Classification checkpoints carry classifier heads unsupported by embed pooling."""
+        config = config_cls(architectures=[architecture])
+        model_config = _encoder_model_config(hf_config=config)
+        assert not supports_encoder_pooling_backend(model_config)
+
     def test_encoder_torch_weight_loader_accepts_bfloat16(self, tmp_path) -> None:
         weight_path = tmp_path / "pytorch_model.bin"
         torch.save(

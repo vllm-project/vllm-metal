@@ -18,7 +18,14 @@ from vllm_metal.v1.pooling.contract import LoadedEncoderBackend
 from vllm_metal.v1.pooling.validation import PoolingConfigView
 
 _MODEL_TYPES = frozenset({"xlm-roberta", "roberta"})
-_ARCHITECTURES = frozenset({"XLMRobertaModel", "RobertaModel"})
+_ARCHITECTURES = frozenset(
+    {
+        "XLMRobertaModel",
+        "RobertaModel",
+        "XLMRobertaForMaskedLM",
+        "RobertaForMaskedLM",
+    }
+)
 
 
 def supports_xlm_roberta_encoder(model_config: Any) -> bool:
@@ -40,11 +47,12 @@ def load_xlm_roberta_backend(
         raise NotImplementedError(
             "Metal XLM-R encoder pooling does not support quantization yet."
         )
-    if hf_config.position_embedding_type != "absolute":
+    position_embedding_type = getattr(hf_config, "position_embedding_type", "absolute")
+    if position_embedding_type is not None and position_embedding_type != "absolute":
         raise NotImplementedError(
             "Metal XLM-R encoder pooling supports only absolute position embeddings."
         )
-    if hf_config.hidden_act != "gelu":
+    if getattr(hf_config, "hidden_act", "gelu") != "gelu":
         raise NotImplementedError(
             "Metal XLM-R encoder pooling supports only GELU activation."
         )
