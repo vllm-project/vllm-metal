@@ -23,10 +23,9 @@ from typing import TYPE_CHECKING, Any
 
 from mlx_lm.models.base import create_causal_mask
 
-from vllm_metal import envs
-
 if TYPE_CHECKING:
     from vllm_metal.attention.impls.mla import MLAForwardMetadata
+    from vllm_metal.attention.impls.qsa_indexer import QSAStepPlan
 
 # ---------------------------------------------------------------------------
 # Global context (thread-local)
@@ -126,6 +125,11 @@ class PagedAttentionContext:
     # the per-token kernel's window mode; prefill batches keep the tiled
     # kernel and stay numerically identical to the non-speculative path.
     verify_window_q: int = 1
+    # Unexpanded per-request spans ``(first_segment_idx, start_offset, tok_lo, tok_hi)``,
+    # populated unconditionally by ``prepare_grouped`` so causal short-convolution
+    # layers can gather pre-step histories once per request even when verification
+    # windows are expanded into one attention segment per row.
+    request_spans: tuple[tuple[int, int, int, int], ...] = ()
     # Per scheduler KV-cache-group slot mappings and block tables.
     # ``slot_mapping`` / ``block_tables`` above mirror group zero for the
     # legacy single-group path.
@@ -146,16 +150,10 @@ class PagedAttentionContext:
     # MLA kernel-format metadata memo (``impls.mla.MLAForwardMetadata``);
     # same one-forward lifetime as ``kernel_metadata_cache``.
     mla_metadata: MLAForwardMetadata | None = None
-    # Snapshot once per forward, rather than reading the environment in every
-    # layer. A subsequent forward sees updates to the operational kill switch.
-    gqa_disabled: bool = field(
-        default_factory=lambda: envs.VLLM_METAL_DISABLE_GQA_DECODE
-    )
+    # QSA indexer step plan memo (``impls.qsa_indexer.QSAStepPlan``); same lifetime.
+    qsa_step_plan: QSAStepPlan | None = None
     # Immutable native length statistics, shared by all KV groups/layers.
     gqa_length_plan: Any = None
-    # NAX tile counts keyed by (sliding window, first sequence), so whole
-    # batches and prefill subsets are shared only by matching layers.
-    nax_tile_work: Any = None
     # Per-row Llama 4 query scale memo keyed by (beta, original_max); every
     # scaled layer of this forward shares it (``impls.sdpa.llama4_query_scale``).
     llama4_query_scales: dict[tuple[float, int], Any] = field(default_factory=dict)
@@ -272,6 +270,7 @@ def prepare_grouped(
     cu_seqlens: list[int] = [0]
     context_lens: list[int] = []
     offsets: list[int] = []
+    request_spans: list[tuple[int, int, int, int]] = []
 
     max_decode_window = 1
     num_decode_tokens = 0
@@ -286,6 +285,9 @@ def prepare_grouped(
             num_tokens = 1
         else:
             block_ids_by_group, seq_len, num_tokens = decode_request
+        first_seg_idx = len(cu_seqlens) - 1
+        tok_lo = cu_seqlens[-1]
+        request_spans.append((first_seg_idx, seq_len, tok_lo, tok_lo + num_tokens))
         num_decode_tokens += num_tokens
         max_decode_context_len = max(max_decode_context_len, seq_len + num_tokens)
 
@@ -319,6 +321,9 @@ def prepare_grouped(
 
     # Prefill requests (variable tokens each, starting at start_pos)
     for block_ids_by_group, num_tokens, start_pos in prefill_requests:
+        first_seg_idx = len(cu_seqlens) - 1
+        tok_lo = cu_seqlens[-1]
+        request_spans.append((first_seg_idx, start_pos, tok_lo, tok_lo + num_tokens))
         for group_index, block_size in enumerate(block_sizes):
             block_ids = block_ids_by_group[group_index]
             block_table = list(block_ids)
@@ -356,6 +361,7 @@ def prepare_grouped(
             # prefill segment keeps the whole batch on a prefill kernel (tiled,
             # or NAX on M5), never the verification-window kernel.
             verify_window_q=1 if prefill_requests else max_decode_window,
+            request_spans=tuple(request_spans),
             kv_groups=kv_groups,
             tq_prefill_workspace_bytes=tq_prefill_workspace_bytes,
             all_rows_consumed=all_rows_consumed,

@@ -348,7 +348,7 @@ def test_mixed_batch_without_length_plan_still_splits(
     [
         (1, 4096, 128, mx.float16, -1, False),
         (9, 16384, 128, mx.bfloat16, -1, False),
-        # Decode prefix lands on and crosses NAX's 64-row q-block boundary.
+        # At GQA=4, 64 decode rows fill four 64-pair tiles and 65 starts a fifth.
         (64, 4096, 128, mx.float16, -1, False),
         (65, 4096, 256, mx.bfloat16, 100, True),
         (3, 4096, 64, mx.float16, 100, True),
@@ -401,6 +401,7 @@ def test_nax_mixed_batch_splits_decode_prefix(
         "block_tables": d["block_tables"][:decode_rows],
         "kv_lens_arr": d["kv_lens_arr"][:decode_rows],
         "cu_seqlens_q": mx.arange(decode_rows + 1, dtype=mx.int32),
+        "max_kv_len": decode_context,
     }
     expected_decode, _ = _run_attention(
         decode,

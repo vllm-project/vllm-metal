@@ -66,7 +66,6 @@ from vllm_metal.attention.impls.turboquant_prefill import (
 from vllm_metal.attention.impls.varlen_rope_compat import (
     apply_attention_rope,
 )
-from vllm_metal.attention.nax_split import nax_split_kwargs, nax_tile_work
 from vllm_metal.metal import get_ops
 
 logger = init_logger(__name__)
@@ -621,26 +620,20 @@ def llama4_query_scale(
     return scale
 
 
-def _gqa_disabled_kwargs(ctx: PagedAttentionContext) -> dict[str, Any]:
-    """The GQA kill switch for any native call."""
-    return {"gqa_disabled": True} if ctx.gqa_disabled else {}
-
-
 def _whole_batch_decode_routing_kwargs(
-    ctx: PagedAttentionContext, num_query_rows: int, ops: Any
+    ctx: PagedAttentionContext,
+    num_query_rows: int,
+    ops: Any,
 ) -> dict[str, Any]:
     """Decode routing keywords for a call over every query row of the batch."""
-    kwargs = _gqa_disabled_kwargs(ctx)
-    kwargs.update(
-        num_decode_requests=ctx.num_decode_requests,
-        num_decode_tokens=ctx.num_decode_tokens,
-        max_decode_context_len=ctx.max_decode_context_len,
-    )
+    kwargs: dict[str, Any] = {
+        "num_decode_requests": ctx.num_decode_requests,
+        "num_decode_tokens": ctx.num_decode_tokens,
+        "max_decode_context_len": ctx.max_decode_context_len,
+    }
     num_decode = ctx.num_decode_requests
     ordinary_decode_rows = (
-        not ctx.gqa_disabled
-        and num_decode == ctx.num_decode_tokens
-        and ctx.verify_window_q == 1
+        num_decode == ctx.num_decode_tokens and ctx.verify_window_q == 1
     )
     if (
         ordinary_decode_rows
@@ -960,7 +953,7 @@ def sdpa_forward(
             batch: _AttentionBatch | _KernelMetadata,
             **routing: Any,
         ) -> mx.array:
-            return ops.paged_attention_primitive(
+            return ops.turboquant_paged_attention_primitive(
                 query,
                 kernel_k_cache,
                 kernel_v_cache,
@@ -973,16 +966,15 @@ def sdpa_forward(
                 kernel_block_size,
                 batch.max_seq_len,
                 layer_sliding_window,
-                sinks=sinks,
-                mm_prefix_ranges=mm_prefix_ranges,
-                key_scale_cache=kernel_key_scale,
-                value_scale_cache=kernel_value_scale,
-                key_zero_cache=kernel_key_zero,
-                v_centroids=v_centroids,
-                use_turboquant=True,
-                quant_type=kv_cache.k_quant,
+                kernel_key_scale,
+                kernel_value_scale,
+                kernel_key_zero,
+                v_centroids,
+                kv_cache.k_quant,
                 v_bits=kv_cache.v_bits,
                 window_seqlen_q=ctx.verify_window_q,
+                sinks=sinks,
+                mm_prefix_ranges=mm_prefix_ranges,
                 **routing,
             )
 
@@ -1022,7 +1014,7 @@ def sdpa_forward(
 
         if plan is None and not has_prefill:
             # A whole decode batch carries the same routing metadata as the
-            # ordinary cache path, so native code can admit it to GQA decode.
+            # ordinary cache path, so native code can size compact scratch.
             out = quantized_attention(
                 q_3d,
                 meta,
@@ -1074,17 +1066,12 @@ def sdpa_forward(
                 batch.max_seq_len,
                 layer_sliding_window,
                 window_seqlen_q=ctx.verify_window_q,
-                # The dequantized lane only admits full-attention layers.
-                **nax_split_kwargs(batch.nax_work, q_3d.shape[2]),
             )
             if plan.fallback is not None:
                 fallback = plan.fallback
-                # A lone compressed decode row would otherwise be admitted to
-                # GQA decode as a one-request batch despite the kill switch.
                 rest = quantized_attention(
                     q_3d[fallback.query_indices],
                     fallback,
-                    **_gqa_disabled_kwargs(ctx),
                 )
                 out = mx.concatenate((out, rest), axis=0)[plan.restore_indices]
             # Finish this lane before building the next layer. Otherwise MLX
@@ -1101,40 +1088,6 @@ def sdpa_forward(
         paged_kwargs: dict[str, Any] = _whole_batch_decode_routing_kwargs(
             ctx, q_3d.shape[0], ops
         )
-        num_decode = ctx.num_decode_requests
-        if q_3d.shape[0] > len(ctx.context_lens):
-            # Prefill batch: pick the NAX pipeline from per-sequence lengths
-            # the kernel dispatcher could only read back from the GPU.
-            # Native alone decides whether to split off ordinary decode rows.
-            work = prefill_work = None
-            if (
-                ctx.cu_seqlens is not None
-                and len(ctx.cu_seqlens) == len(ctx.context_lens) + 1
-                and ctx.cu_seqlens[-1] == q_3d.shape[0]
-            ):
-                if ctx.nax_tile_work is None:
-                    ctx.nax_tile_work = {}
-
-                def tile_work(first_seq: int):
-                    key = (layer_sliding_window, first_seq)
-                    if key not in ctx.nax_tile_work:
-                        ctx.nax_tile_work[key] = nax_tile_work(
-                            ctx.cu_seqlens[first_seq:],
-                            ctx.context_lens[first_seq:],
-                            layer_sliding_window,
-                        )
-                    return ctx.nax_tile_work[key]
-
-                work = tile_work(0)
-                if (
-                    0 < num_decode < len(ctx.context_lens)
-                    and num_decode == ctx.num_decode_tokens
-                    and ctx.verify_window_q == 1
-                ):
-                    prefill_work = tile_work(num_decode)
-            paged_kwargs.update(
-                nax_split_kwargs(work, q_3d.shape[2], prefill_work=prefill_work)
-            )
         out = ops.paged_attention_primitive(
             q_3d,
             kernel_k_cache,

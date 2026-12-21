@@ -23,6 +23,7 @@ class _Paths:
     gdn: Path
     sampling: Path
     mla: Path
+    inkling: Path
     internal: Path
     patch: Path
     kernels: Path
@@ -44,6 +45,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
     sampling = tmp_path / "sampling.cpp"
     mla = tmp_path / "mla.cpp"
     kv_residency = tmp_path / "kv_residency.cpp"
+    inkling = tmp_path / "inkling.cpp"
     internal = tmp_path / "ops_internal.h"
     patch = tmp_path / "mlx_patch.cpp"
     kernels = tmp_path / "paged_attention_kernels.h"
@@ -71,6 +73,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
         ("_SAMPLING", sampling),
         ("_MLA", mla),
         ("_KV_RESIDENCY", kv_residency),
+        ("_INKLING", inkling),
         ("_INTERNAL", internal),
     ):
         path.write_bytes(b"// source v1")
@@ -94,6 +97,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
         gdn,
         sampling,
         mla,
+        inkling,
         internal,
         patch,
         kernels,
@@ -166,6 +170,7 @@ def test_old_content_with_newer_so_mtime_still_rebuilds(patched):
         "gdn",
         "sampling",
         "mla",
+        "inkling",
         "internal",
         "device_src",
     ],

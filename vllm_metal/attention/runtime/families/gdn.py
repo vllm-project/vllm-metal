@@ -22,6 +22,8 @@ from vllm_metal.attention.runtime.hybrid_plan import (
     LayerRole,
     RecurrentStateGeometry,
     StateFamilySpec,
+    StateKindPlan,
+    StateKindSpec,
 )
 
 
@@ -109,14 +111,14 @@ GDN_MODEL_TYPES = frozenset(
     }
 )
 
-GDN_FAMILY = StateFamilySpec(
-    label="gdn",
+GDN_STATE_KIND = StateKindSpec(
     wrapper_cls=GDNPagedAttentionWrapper,
     is_state_module=is_linear_attention,
     mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-    supports_prefix_caching=True,
     layer_name="linear_attn",
 )
+
+GDN_FAMILY = StateFamilySpec(label="gdn", supports_prefix_caching=True)
 
 
 def build_gdn_hybrid_plan(
@@ -126,9 +128,16 @@ def build_gdn_hybrid_plan(
 ) -> HybridRuntimePlan:
     """Resolve GDN layer topology and recurrent geometry from model args."""
     gdn_config = GDNHybridConfig.from_model_args(model_args)
+    layer_plan = HybridLayerPlan(layer_roles=gdn_config.layer_roles(num_layers))
     return HybridRuntimePlan(
-        layers=HybridLayerPlan(layer_roles=gdn_config.layer_roles(num_layers)),
+        layers=layer_plan,
         family=GDN_FAMILY,
-        geometry=gdn_config.state_geometry(),
-        state_dtypes=state_dtypes,
+        state_kinds=(
+            StateKindPlan(
+                spec=GDN_STATE_KIND,
+                layer_indices=layer_plan.state_indices,
+                geometry=gdn_config.state_geometry(),
+                state_dtypes=state_dtypes,
+            ),
+        ),
     )

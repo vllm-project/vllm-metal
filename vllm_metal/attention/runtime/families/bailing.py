@@ -22,6 +22,8 @@ from vllm_metal.attention.runtime.hybrid_plan import (
     LayerRole,
     RecurrentStateGeometry,
     StateFamilySpec,
+    StateKindPlan,
+    StateKindSpec,
 )
 
 
@@ -96,15 +98,15 @@ class BailingV3HybridConfig:
 
 BAILING_MODEL_TYPES = frozenset({"bailing_hybrid"})
 
-BAILING_FAMILY = StateFamilySpec(
-    label="kda",
+BAILING_STATE_KIND = StateKindSpec(
     wrapper_cls=KDAPagedAttentionWrapper,
     is_state_module=is_kda_attention,
     # vLLM exposes Bailing KDA through the GDN attention backend enum.
     mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-    supports_prefix_caching=True,
     layer_name="linear_attn",
 )
+
+BAILING_FAMILY = StateFamilySpec(label="kda", supports_prefix_caching=True)
 
 
 def build_bailing_hybrid_plan(
@@ -114,9 +116,16 @@ def build_bailing_hybrid_plan(
 ) -> HybridRuntimePlan:
     """Resolve Bailing V3's MLA/KDA topology and recurrent geometry."""
     config = BailingV3HybridConfig.from_model_args(model_args)
+    layer_plan = HybridLayerPlan(layer_roles=config.layer_roles(num_layers))
     return HybridRuntimePlan(
-        layers=HybridLayerPlan(layer_roles=config.layer_roles(num_layers)),
+        layers=layer_plan,
         family=BAILING_FAMILY,
-        geometry=config.state_geometry(),
-        state_dtypes=state_dtypes,
+        state_kinds=(
+            StateKindPlan(
+                spec=BAILING_STATE_KIND,
+                layer_indices=layer_plan.state_indices,
+                geometry=config.state_geometry(),
+                state_dtypes=state_dtypes,
+            ),
+        ),
     )

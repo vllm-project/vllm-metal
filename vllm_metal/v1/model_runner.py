@@ -61,7 +61,6 @@ from vllm_metal.attention.context import (
 )
 from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
 from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
-from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.impls.mm_prefix import image_block_path
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
@@ -91,15 +90,6 @@ from vllm_metal.v1.decode_pipeline import (
     SchedulerStepShape,
 )
 from vllm_metal.v1.diffusion import DiffusionGemmaRuntime, validate_diffusion_model
-from vllm_metal.v1.draft_model_proposer import (
-    DraftDims,
-    DraftModelProposer,
-    resolve_draft_dims,
-)
-from vllm_metal.v1.gemma4_mtp import (
-    Gemma4MTPAssistantRuntime,
-    Gemma4MTPAssistantSource,
-)
 from vllm_metal.v1.lora import EncoderLoRATarget, MetalLoRARuntime
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import (
@@ -120,11 +110,6 @@ from vllm_metal.v1.pooling.validation import validate_pooling_request
 from vllm_metal.v1.prompt_logprobs import (
     PromptLogprobsTracker,
 )
-from vllm_metal.v1.proposer import (
-    Gemma4MTPProposer,
-    MetalProposer,
-    ProposeContext,
-)
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
@@ -138,19 +123,33 @@ from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
 )
+from vllm_metal.v1.spec_decode.draft_model_proposer import (
+    DraftDims,
+    DraftModelProposer,
+    resolve_draft_dims,
+)
+from vllm_metal.v1.spec_decode.gemma4_mtp import (
+    Gemma4MTPAssistantRuntime,
+    Gemma4MTPAssistantSource,
+)
+from vllm_metal.v1.spec_decode.proposer import (
+    Gemma4MTPProposer,
+    MetalProposer,
+    PendingDraftTokens,
+    ProposeContext,
+)
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 if TYPE_CHECKING:
     from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
     from vllm_metal.moe_offload import ExpertStore
-    from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture
+    from vllm_metal.patches.aux_hidden_states import TargetAuxCapture
     from vllm_metal.v1.kv_offload.connector import MetalOffloadingConnector
 
 logger = init_logger(__name__)
 
 
 SchedulerMemoryReportingMode: TypeAlias = Literal[
-    "stt_nominal",
     "paged_attention_layout_budget",
     "pooling_no_kv",
 ]
@@ -424,7 +423,7 @@ class MetalModelRunner:
             if getattr(self.model_config, "is_diffusion", False)
             else None
         )
-        self._aux_capture: AuxHiddenStateCapture | None = None
+        self._aux_capture: TargetAuxCapture | None = None
         # Cache planning needs the draft shape before weights load.
         # The paged cache binds after planning.
         self._draft_dims: DraftDims | None = None
@@ -445,7 +444,7 @@ class MetalModelRunner:
         # It takes the configured logprobs mode, as vLLM's GPU runner does.
         self._sampler = Sampler(logprobs_mode=self.model_config.logprobs_mode)
 
-        self._draft_token_ids: DraftTokenIds | None = None
+        self._draft_token_ids: DraftTokenIds | PendingDraftTokens | None = None
         # KV connector driver, built by register_kv_connector_caches.
         self._kv_connector_driver: KVConnector | None = None
         # KV connector step, open across the execute_model / sample_tokens
@@ -454,7 +453,6 @@ class MetalModelRunner:
 
         # Paged attention state (set by worker during cache initialization)
         self._paged_attention_runtime: PagedAttentionRuntime | None = None
-        self._paged_block_size: int = 0
         self._paged_scheduler_group_indices: tuple[int, ...] = ()
         self._paged_group_block_sizes: tuple[int, ...] = ()
         self._paged_state_group_indices: tuple[int, ...] = ()
@@ -601,6 +599,8 @@ class MetalModelRunner:
             return None
         if not envs.VLLM_METAL_SPEC_VERIFY_WINDOW:
             return "VLLM_METAL_SPEC_VERIFY_WINDOW is off"
+        if self.inkling2_plan is not None:
+            return "window mode does not support Inkling 2 GQA score terms"
         if self.is_mla:
             return "window mode does not support MLA models"
         if self.is_hybrid:
@@ -634,29 +634,12 @@ class MetalModelRunner:
             return self._model_adapter.text_model(self.model)
         return self.model
 
-    @property
-    def mla_latent_dim(self) -> int:
-        """Combined latent dimension for MLA cache: kv_lora_rank + qk_rope_head_dim.
-
-        Only valid when is_mla is True. Derived directly from model_args so
-        callers do not depend on resolved runtime head_dim overrides.
-        """
-        if not self.is_mla:
-            raise AttributeError("mla_latent_dim is only valid for MLA models")
-        return int(self.model_args["kv_lora_rank"]) + int(
-            self.model_args.get("qk_rope_head_dim", MLA_DEFAULT_QK_ROPE_HEAD_DIM)
-        )
-
     def validate_paged_attention_support(self) -> None:
         """Validate that the loaded model can run on the paged-attention path."""
         self._cache_policy.validate_paged_attention_support()
 
     def scheduler_memory_reporting_mode(self) -> SchedulerMemoryReportingMode:
-        """Return which scheduler memory-reporting mode worker should use.
-
-        Worker delegates this decision to the runner so STT-specific policy is
-        not open-coded in `worker.py`.
-        """
+        """Return which scheduler memory-reporting mode worker should use."""
         return self._cache_policy.scheduler_memory_reporting_mode()
 
     def supported_worker_tasks(self) -> tuple[SupportedTask, ...]:
@@ -723,10 +706,7 @@ class MetalModelRunner:
         self._lora.setup(
             model=self._forward_model,
             lora_config=lora_config,
-            is_stt=False,
             speculative_decode_enabled=self.vllm_config.speculative_config is not None,
-            max_num_seqs=self.scheduler_config.max_num_seqs,
-            max_num_batched_tokens=self.scheduler_config.max_num_batched_tokens,
             max_position_embeddings=max_position_embeddings,
             encoder=self._lora_encoder_target(lora_config),
             weights_mapper=getattr(
@@ -749,13 +729,13 @@ class MetalModelRunner:
 
         spec = self.vllm_config.speculative_config
         if spec is not None and spec.method in ("dflash", "dspark"):
-            from vllm_metal.v1.dflash_proposer import DFlashProposer
-            from vllm_metal.v1.dspark_proposer import DSparkProposer
+            from vllm_metal.v1.spec_decode.block_draft_proposer import (
+                BlockDraftProposer,
+            )
 
             # Load before memory profiling so draft weights count against the
             # same device budget. Cache views bind after scheduler planning.
-            proposer = DFlashProposer if spec.method == "dflash" else DSparkProposer
-            self._drafter = proposer.build(self)
+            self._drafter = BlockDraftProposer.build(self)
             self._aux_capture = self._drafter.target_capture(self._forward_model)
         elif spec is not None and spec.method == "draft_model":
             self._drafter = DraftModelProposer.build(
@@ -995,11 +975,20 @@ class MetalModelRunner:
         """Return and clear draft tokens generated by the last sampled step."""
         draft_token_ids = self._draft_token_ids
         self._draft_token_ids = None
+        if isinstance(draft_token_ids, PendingDraftTokens):
+            return DraftTokenIds(
+                req_ids=draft_token_ids.req_ids,
+                draft_token_ids=draft_token_ids.draft_token_ids,
+            )
         return draft_token_ids
 
     @property
     def tq_prefill_workspace_bytes(self) -> int:
         return self._cache_policy.tq_prefill_workspace_bytes
+
+    @property
+    def qsa_selection_workspace_bytes(self) -> int:
+        return self._cache_policy.qsa_selection_workspace_bytes
 
     @property
     def moe_expert_reserved_bytes(self) -> int:
@@ -1324,15 +1313,9 @@ class MetalModelRunner:
         """Return the installed paged-attention backend, if any."""
         return self._paged_attention_runtime
 
-    def install_paged_attention_runtime(
-        self,
-        backend: PagedAttentionRuntime,
-        *,
-        block_size: int,
-    ) -> None:
+    def install_paged_attention_runtime(self, backend: PagedAttentionRuntime) -> None:
         """Record the initialized paged-attention backend owned by this runner."""
         self._paged_attention_runtime = backend
-        self._paged_block_size = block_size
         self._paged_scheduler_group_indices = backend.kv_scheduler_group_indices()
         self._paged_group_block_sizes = backend.kv_group_block_sizes()
         self._paged_state_group_indices = backend.state_scheduler_group_indices()
@@ -1366,18 +1349,6 @@ class MetalModelRunner:
             )
         return [list(block_ids[index]) for index in group_indices]
 
-    def install_gemma4_mtp_kv_sharing(
-        self,
-        backend: PagedAttentionRuntime,
-        *,
-        block_size: int,
-    ) -> None:
-        """Wire Gemma4 MTP assistant sharing after paged cache initialization."""
-        self._cache_policy.install_gemma4_mtp_kv_sharing(
-            backend,
-            block_size=block_size,
-        )
-
     def install_drafter(self) -> None:
         """Install or bind the configured drafter after cache planning."""
         spec = self.vllm_config.speculative_config
@@ -1386,7 +1357,9 @@ class MetalModelRunner:
         if Gemma4MTPAssistantSource.is_gemma4_mtp(spec):
             self._drafter = Gemma4MTPProposer(self)
         elif spec.method in ("dflash", "dspark"):
-            from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
+            from vllm_metal.v1.spec_decode.block_draft_proposer import (
+                BlockDraftProposer,
+            )
 
             if (
                 not isinstance(self._drafter, BlockDraftProposer)
@@ -1400,7 +1373,7 @@ class MetalModelRunner:
             # immediately before this call.
             pass
         elif spec.method == "ngram":
-            from vllm_metal.v1.ngram_proposer import NgramProposer
+            from vllm_metal.v1.spec_decode.ngram_proposer import NgramProposer
 
             # N-gram drafts from token history alone.
             self._drafter = NgramProposer.build(
@@ -1501,7 +1474,8 @@ class MetalModelRunner:
         # or dropped when that step's verification resolved); start clean.
         hybrid_runtime = self._paged_attention_runtime
         if isinstance(hybrid_runtime, HybridPagedAttentionRuntime):
-            hybrid_runtime.state_cache.spec_verify_stash = None
+            for state_cache in hybrid_runtime.state_caches:
+                state_cache.spec_verify_stash = None
         num_decode_tokens = sum(segment.num_query_tokens for segment in decode_segments)
         has_pooling_work = self._has_paged_pooling_work(prefill_reqs, decode_reqs)
 
@@ -1850,11 +1824,6 @@ class MetalModelRunner:
             paged_runtime_active=self._paged_attention_runtime is not None,
             is_pooling=self._is_pooling,
             pp_active=self.pp is not None and self.pp.size > 1,
-            hybrid_without_lazy_gdn=(
-                self.hybrid_runtime_plan is not None
-                and self.hybrid_runtime_plan.family.label == "gdn"
-                and not envs.VLLM_METAL_GDN_LAZY_KERNELS
-            ),
             spec_decode_configured=(
                 self.vllm_config.speculative_config is not None
                 or self._drafter is not None
@@ -1996,13 +1965,11 @@ class MetalModelRunner:
 
         # ---- wait for MLX forward to complete ----
         # Only force logits here when something before sampling consumes them
-        # eagerly: the Gemma4 MTP drafter (target_hidden_states) or the
-        # structured-output bitmask. Otherwise the sampler's own eval pulls the
-        # forward through, so a separate wait here is a redundant per-step sync.
+        # eagerly: the Gemma4 MTP drafter (target_hidden_states). Otherwise the
+        # sampler's own eval pulls the forward through, so a separate wait here
+        # is a redundant per-step sync.
         if target_hidden_states is not None:
             mx.eval(logits, target_hidden_states)
-        elif grammar_output is not None:
-            mx.eval(logits)
 
         # ---- apply structured output bitmask if present ----
         if grammar_output is not None:
@@ -2142,12 +2109,12 @@ class MetalModelRunner:
         # accepts its full span, the staged updates need no re-scan.
         hybrid_runtime = self._paged_attention_runtime
         if isinstance(hybrid_runtime, HybridPagedAttentionRuntime):
-            state_cache = hybrid_runtime.state_cache
-            if state_cache.spec_verify_stash is not None:
-                committed_rows = [len(ids) for ids in decode_token_ids]
-                apply_spec_decode_acceptance(
-                    state_cache, GDNLazyKernels.shared(), committed_rows
-                )
+            committed_rows = [len(ids) for ids in decode_token_ids]
+            for state_cache in hybrid_runtime.state_caches:
+                if state_cache.spec_verify_stash is not None:
+                    apply_spec_decode_acceptance(
+                        state_cache, GDNLazyKernels.shared(), committed_rows
+                    )
 
         # ---- prompt logprobs for requests that asked for them ----
         self._gather_prefill_prompt_logprobs(
@@ -2834,7 +2801,9 @@ class MetalModelRunner:
             and len(state.token_ids) == state.prompt_len
         ):
             self._prompt_logprobs_tracker.register(
-                req_id, sampling_params.prompt_logprobs
+                req_id,
+                sampling_params.prompt_logprobs,
+                scoring_start_pos=sampling_params.prompt_logprob_start or 0,
             )
         return state
 

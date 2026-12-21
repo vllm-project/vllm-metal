@@ -273,7 +273,9 @@ class TestRunnerWiring:
         runner = self._runner()
         prompt = [3, 1, 4, 1, 5, 9]
         vocab = 16
-        params = SamplingParams(temperature=0, prompt_logprobs=1)
+        params = SamplingParams(
+            temperature=0, prompt_logprobs=1, prompt_logprob_start=3
+        )
 
         def _prefill(start: int, end: int, prompt_len: int | None):
             return mr.PrefillRequest(
@@ -287,21 +289,23 @@ class TestRunnerWiring:
                 full_prompt_token_ids=prompt,
             )
 
-        admit_prefill_request(runner, _prefill(0, len(prompt), len(prompt)))
+        # Rows 0 and 1 are cached. Scoring starts at row 3, so skip only row 2.
+        admit_prefill_request(runner, _prefill(2, len(prompt), len(prompt)))
         batch = mr._ExecutionBatch()
-        chunk1 = mx.zeros((1, 4, vocab))
+        logits = mx.eye(vocab)  # Each row's top token ID is its prompt position.
+        chunk1 = logits[None, 2:4]
         runner._gather_prefill_prompt_logprobs(
-            batch, [_prefill(0, 4, None)], chunk1, [0, 4], 0
+            batch, [_prefill(2, 4, None)], chunk1, [0, 2], 0
         )
         assert batch.prompt_logprobs_dict == {}
 
-        chunk2 = mx.zeros((1, 2, vocab))
+        chunk2 = logits[None, 4:6]
         runner._gather_prefill_prompt_logprobs(
             batch, [_prefill(4, 6, len(prompt))], chunk2, [0, 2], 0
         )
         tensors = batch.prompt_logprobs_dict["req-p"]
-        assert tensors.logprob_token_ids.shape == (len(prompt) - 1, 2)
-        assert tensors.logprob_token_ids[:, 0].tolist() == prompt[1:]
+        # Rows 3 and 4 score the next prompt tokens. Row 5 predicts generation.
+        assert tensors.logprob_token_ids.tolist() == [[prompt[4], 3], [prompt[5], 4]]
 
         replay = mr._ExecutionBatch()
         runner._gather_prefill_prompt_logprobs(

@@ -15,13 +15,13 @@ import pytest
 
 from tests.stub_draft_model import StubDraftModel
 from vllm_metal.attention.context import get_context
-from vllm_metal.v1 import draft_model_proposer as dmp
-from vllm_metal.v1.draft_model_proposer import (
+from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+from vllm_metal.v1.spec_decode import draft_model_proposer as dmp
+from vllm_metal.v1.spec_decode.draft_model_proposer import (
     DraftModelProposer,
     _DraftPlan,
 )
-from vllm_metal.v1.proposer import _DECODE_INGEST_MAX_TOKENS
-from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.proposer import _DECODE_INGEST_MAX_TOKENS
 
 BLOCK_SIZE = 16
 VOCAB = 32

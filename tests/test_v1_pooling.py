@@ -327,7 +327,7 @@ def _make_runner(
         _paged_attention_runtime=(
             SDPAPagedAttentionRuntime(block_size=4, dtype=mx.float32) if paged else None
         ),
-        _paged_block_size=4,
+        block_size=4,
         num_layers=1,
     )
 

@@ -43,6 +43,16 @@ number of decode rows in an actual scheduler step. Synthetic prompts help
 control workload size; use representative prompts as well when content affects
 the work, particularly speculative acceptance or MoE routing.
 
+With `--ignore-eos` and one output length, concurrent closed-loop requests
+that start together finish on the same decode step, and their replacements
+then arrive and prefill together, which inflates target-only TTFT.
+Speculative decoding staggers requests because accepted lengths differ, so the
+two arms run under different arrival patterns. For concurrent comparisons, vary
+the output length with the same seed in each arm, for example
+`--random-range-ratio '{"input": 0, "output": 0.5}'` with the random dataset,
+or per-prompt `output_tokens` with `--dataset-name custom --custom-output-len -1`.
+Otherwise state the fixed length next to any TTFT result.
+
 Setting `VLLM_ENABLE_V1_MULTIPROCESSING=0` changes the engine process topology
 and can change CPU/GPU overlap and throughput. `LLM(...)` does not itself imply
 that this setting is off. Offline measurements remain useful when labeled with
@@ -91,10 +101,6 @@ concurrency fixed. Record actual input/output token counts and the timed KV
 length range; requested lengths alone may not describe the executed workload.
 Disable prefix caching for uncached comparisons, as above, or deliberately
 control the cached prefixes in both arms.
-
-For a GQA decode comparison, run the same workload with the default routing
-and with `VLLM_METAL_DISABLE_GQA_DECODE=1`. Restart the server and its workers
-between runs. Short contexts can take the same path in both runs.
 
 To verify the route in an idle worker, get `ops` from `vllm_metal.metal.get_ops()`
 and save the previous setting returned by `ops._set_paged_dispatch_diagnostics(True)`.

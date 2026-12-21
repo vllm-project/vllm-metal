@@ -131,7 +131,7 @@ def sd_engine():
     )
 
     runner = llm.llm_engine.model_executor.driver_worker.model_runner
-    from vllm_metal.v1.draft_model_proposer import DraftModelProposer
+    from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 
     assert isinstance(runner._drafter, DraftModelProposer), (
         f"expected DraftModelProposer drafter, got {type(runner._drafter)!r}"

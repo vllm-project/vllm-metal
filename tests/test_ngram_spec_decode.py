@@ -16,11 +16,12 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from vllm.sampling_params import SamplingParams
+from vllm.v1.outputs import DraftTokenIds
 
-from vllm_metal.v1 import ngram_proposer as ngram_mod
-from vllm_metal.v1.ngram_proposer import NgramProposer
-from vllm_metal.v1.proposer import ProposeContext
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
+from vllm_metal.v1.spec_decode import ngram_proposer as ngram_mod
+from vllm_metal.v1.spec_decode.ngram_proposer import NgramProposer
+from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
 def _proposer(
@@ -158,7 +159,7 @@ class TestNgramProposePropose:
 
         drafts = proposer.propose(ctx)
 
-        assert drafts is not None
+        assert isinstance(drafts, DraftTokenIds)
         assert drafts.req_ids == ["r0"]
         assert drafts.draft_token_ids == [[3, 1, 2]]
 

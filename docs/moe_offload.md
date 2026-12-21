@@ -52,5 +52,5 @@ waits for its routing before it reads experts, and misses read from the SSD.
 - Shared experts, attention and embeddings stay resident.
 
 Not supported: the MPS backend, AWQ and multimodal checkpoints,
-pipeline parallelism, LoRA, speculative decoding, and checkpoints that name
+pipeline and data parallelism, LoRA, speculative decoding, and checkpoints that name
 expert projections differently (Mixtral's `w1`/`w2`/`w3`).

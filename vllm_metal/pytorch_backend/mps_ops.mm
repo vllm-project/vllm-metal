@@ -52,23 +52,15 @@ class PagedAttention {
   std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines_;
   int gpu_cores_;
 
-  id<MTLComputePipelineState> pipeline(const std::string& name, bool split = false,
-                                      int window_q = 0) {
-    const auto key = name + "_wq" + std::to_string(window_q);
-    auto it = pipelines_.find(key);
+  id<MTLComputePipelineState> pipeline(const std::string& name) {
+    auto it = pipelines_.find(name);
     if (it != pipelines_.end()) return it->second;
     auto constants = [[MTLFunctionConstantValues alloc] init];
     bool no = false;
-    for (NSUInteger i : {40, 50, 120, 130})
+    for (NSUInteger i : {10, 40, 120, 130, 141, 150, 151, 160, 170})
       [constants setConstantValue:&no type:MTLDataTypeBool atIndex:i];
-    // NAX prefill: 41 (nax_split_full) = false keeps the original guarded
-    // loop. The split pipeline is only chosen by the MLX launcher.
-    [constants setConstantValue:&no type:MTLDataTypeBool atIndex:41];
-    [constants setConstantValue:&split type:MTLDataTypeBool atIndex:10];
-    int kbits = 8, vbits = 3;
-    [constants setConstantValue:&kbits type:MTLDataTypeInt atIndex:60];
-    [constants setConstantValue:&vbits type:MTLDataTypeInt atIndex:70];
-    [constants setConstantValue:&window_q type:MTLDataTypeInt atIndex:110];
+    int zero = 0;
+    [constants setConstantValue:&zero type:MTLDataTypeInt atIndex:140];
     auto lib = name.find("paged_attention_nax_") == 0 ? nax_library_ : library_;
     NSError* error = nil;
     auto fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]
@@ -80,6 +72,68 @@ class PagedAttention {
         newComputePipelineStateWithFunction:fn error:&error];
     [fn release];
     TORCH_CHECK(pso, "MPS attention pipeline: ", error.localizedDescription.UTF8String);
+    pipelines_[name] = pso;
+    return pso;
+  }
+
+  id<MTLComputePipelineState> gqa_decode_pipeline(
+      const std::string& name, bool split, int kv_splits, bool use_softcap,
+      bool unit_stride) {
+    const auto key = name + (split ? "_p1" : "_p0") +
+        "_ks" + std::to_string(kv_splits) +
+        (use_softcap ? "_sc1" : "_sc0") +
+        (unit_stride ? "_us1" : "_us0");
+    auto it = pipelines_.find(key);
+    if (it != pipelines_.end()) return it->second;
+    auto constants = [[MTLFunctionConstantValues alloc] init];
+    bool no = false;
+    int zero = 0;
+    [constants setConstantValue:&split type:MTLDataTypeBool atIndex:10];
+    [constants setConstantValue:&kv_splits type:MTLDataTypeInt atIndex:15];
+    [constants setConstantValue:&no type:MTLDataTypeBool atIndex:40];
+    [constants setConstantValue:&no type:MTLDataTypeBool atIndex:130];
+    [constants setConstantValue:&zero type:MTLDataTypeInt atIndex:140];
+    [constants setConstantValue:&no type:MTLDataTypeBool atIndex:141];
+    [constants setConstantValue:&use_softcap type:MTLDataTypeBool atIndex:160];
+    [constants setConstantValue:&no type:MTLDataTypeBool atIndex:170];
+    [constants setConstantValue:&unit_stride type:MTLDataTypeBool atIndex:180];
+    NSError* error = nil;
+    auto fn = [library_ newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]
+                             constantValues:constants error:&error];
+    [constants release];
+    TORCH_CHECK(fn, "MPS GQA decode function ", name, ": ",
+                error ? error.localizedDescription.UTF8String : "missing function");
+    auto pso = [at::mps::getCurrentMPSStream()->device()
+        newComputePipelineStateWithFunction:fn error:&error];
+    [fn release];
+    TORCH_CHECK(pso, "MPS GQA decode pipeline: ", error.localizedDescription.UTF8String);
+    pipelines_[key] = pso;
+    return pso;
+  }
+
+  id<MTLComputePipelineState> gqa_reduce_pipeline(
+      const std::string& name, bool windowed, bool runtime_psize) {
+    const auto key = name + (windowed ? "_vw1" : "_vw0") +
+        (runtime_psize ? "_rp1" : "_rp0");
+    auto it = pipelines_.find(key);
+    if (it != pipelines_.end()) return it->second;
+    auto constants = [[MTLFunctionConstantValues alloc] init];
+    bool no = false;
+    [constants setConstantValue:&no type:MTLDataTypeBool atIndex:40];
+    [constants setConstantValue:&no type:MTLDataTypeBool atIndex:130];
+    [constants setConstantValue:&no type:MTLDataTypeBool atIndex:141];
+    [constants setConstantValue:&windowed type:MTLDataTypeBool atIndex:150];
+    [constants setConstantValue:&runtime_psize type:MTLDataTypeBool atIndex:151];
+    NSError* error = nil;
+    auto fn = [library_ newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]
+                             constantValues:constants error:&error];
+    [constants release];
+    TORCH_CHECK(fn, "MPS reduce function ", name, ": ",
+                error ? error.localizedDescription.UTF8String : "missing function");
+    auto pso = [at::mps::getCurrentMPSStream()->device()
+        newComputePipelineStateWithFunction:fn error:&error];
+    [fn release];
+    TORCH_CHECK(pso, "MPS reduce pipeline: ", error.localizedDescription.UTF8String);
     pipelines_[key] = pso;
     return pso;
   }
@@ -126,11 +180,10 @@ class PagedAttention {
                double softcap, int window_seqlen_q) {
     for (auto* t : {&q, &kc, &vc, &slots, &blocks, &lens, &cu, &out})
       TORCH_CHECK(t->is_mps(), "All paged attention buffers must be on MPS");
-    TORCH_CHECK(q.dim() == 3 && q.is_contiguous() &&
-                (q.size(2) == 64 || q.size(2) == 96 || q.size(2) == 128 ||
-                 q.size(2) == 256 || q.size(2) == 512),
-                "MPS attention requires contiguous Q with head_dim=64/96/128/256/512");
-    const int head_size = q.size(2);
+    const int head_size = q.dim() == 3 ? static_cast<int>(q.size(2)) : 0;
+    const auto tile_cfg = kernels::select_tile_config(head_size);
+    TORCH_CHECK(q.dim() == 3 && q.is_contiguous() && tile_cfg.has_value(),
+                "MPS attention requires contiguous Q with a supported head_dim");
     TORCH_CHECK(kc.dim() == 4 &&
                 (kc.size(1) == 8 || kc.size(1) == 16 || kc.size(1) == 32) &&
                 kc.size(3) == head_size &&
@@ -150,10 +203,10 @@ class PagedAttention {
     const int tokens = q.size(0), heads = q.size(1), kv_heads = kc.size(2);
     const int seqs = lens.numel();
     const int kv_tokens = slots.numel();
-    const int parts = (max_seq_len + kPartitionSize - 1) / kPartitionSize;
     TORCH_CHECK(out.sizes() == q.sizes() && out.is_contiguous() &&
                 blocks.dim() == 2 && blocks.size(0) == seqs &&
-                cu.numel() == seqs + 1 && heads % kv_heads == 0,
+                cu.numel() == seqs + 1 && (tokens == 0 || seqs > 0) &&
+                heads > 0 && kv_heads > 0 && heads % kv_heads == 0,
                 "Inconsistent attention shapes/strides");
     TORCH_CHECK(k.has_value() == v.has_value(),
                 "Key and value must both be provided or both be omitted");
@@ -175,33 +228,144 @@ class PagedAttention {
       TORCH_CHECK(k->size(0) == 0 && v->size(0) == 0,
                   "Empty slot_mapping cannot be paired with non-empty key/value");
     }
-    // Reuse the same short verification-window shader mode as the MLX launcher.
+    // Reuse the same GQA verification-window shader mode as the MLX launcher.
     const bool window = tokens > seqs && window_seqlen_q > 1 &&
         head_size <= VLLM_METAL_PA_WINDOW_MAX_HEAD;
-    const int window_q = window ?
-        (window_seqlen_q + VLLM_METAL_PA_WINDOW_ROWS - 1) / VLLM_METAL_PA_WINDOW_ROWS : 0;
+    const int sub_windows = window
+        ? (window_seqlen_q + kernels::kGqaWindowRows - 1) / kernels::kGqaWindowRows
+        : 1;
     const bool prefill = tokens > seqs && !window;
-    const bool nax = prefill && nax_library_ != nil;
-    const bool split = !prefill
-        && kernels::should_split_decode(heads, tokens, parts, gpu_cores_);
+    const bool nax = prefill && nax_library_ != nil &&
+        (head_size == 64 || head_size == 96 || head_size == 128 ||
+         head_size == 256 || head_size == 512);
+    const int group_size = heads / kv_heads;
     const std::string dt = q.scalar_type() == at::kHalf ? "half" : "bfloat16_t";
-    const auto cfg = kernels::select_tile_config(head_size).value();
+    const auto cfg = *tile_cfg;
     id<MTLComputePipelineState> scatter =
         kv_tokens > 0 ? pipeline(kernels::reshape_and_cache_name(dt, dt)) : nil;
-    auto name = nax ? kernels::nax_name(dt, head_size, block_size) :
-        prefill ? kernels::tiled_name(dt, head_size, block_size, cfg) :
-        kernels::paged_name(
-            dt, dt, dt, head_size, block_size, split ? kPartitionSize : 0);
-    auto attn = pipeline(name, split, window_q);
-    id<MTLComputePipelineState> reduce = nil;
-    Tensor tmp, sums, maxes;
-    if (split) {
-      tmp = at::empty({tokens, heads, parts, head_size}, q.options());
-      sums = at::empty({tokens, heads, parts}, q.options().dtype(at::kFloat));
-      maxes = at::empty_like(sums);
-      reduce = pipeline(
-          kernels::paged_reduce_kernel_name(dt, head_size, kPartitionSize));
+
+    const int cores = std::max(gpu_cores_, 14);
+    if (!prefill) {
+      const int64_t visible = std::max<int64_t>(
+          0, sliding_window >= 0 ? std::min(max_seq_len, sliding_window) : max_seq_len);
+      int psize = 256;
+      int kv_splits = 1;
+      if (!window && int64_t(seqs) * heads >= 33LL * cores && visible > 256) {
+        psize = static_cast<int>(((visible + block_size - 1) / block_size) * block_size);
+      } else {
+        const int64_t work = int64_t(tokens) * (visible / 256);
+        psize = (work * heads >= 33LL * cores) ? 256 : 128;
+        if (!window) {
+          kv_splits = kernels::select_gqa_kv_splits(
+              heads, kv_heads, head_size, block_size, seqs, visible, cores);
+        }
+      }
+      const bool long_split =
+          kv_splits > 1 && !kernels::gqa_kv_splits_cover(kv_splits, visible);
+      int parts = (!long_split && (kv_splits > 1 || visible <= 384))
+          ? 1
+          : static_cast<int>(std::max<int64_t>(1, (visible + psize - 1) / psize));
+      while (parts > 1 &&
+             kernels::paged_reduce_threadgroup_bytes(parts) > 24576) {
+        psize = ((psize * 2 + block_size - 1) / block_size) * block_size;
+        parts = static_cast<int>(std::max<int64_t>(1, (visible + psize - 1) / psize));
+      }
+      const bool split = parts > 1;
+      if (split) kv_splits = 1;
+      const bool use_softcap = softcap > 0.0;
+      const size_t max_shmem = tokens > 2 ? 8448 : 16640;
+      const int sub_group = kernels::select_gqa_sub_group(
+          heads, kv_heads, kv_splits, head_size, max_shmem);
+      const int num_head_groups = (heads + sub_group - 1) / sub_group;
+      const int gqa_threads = 32 * sub_group * kv_splits;
+      const int grid_z = window ? (seqs * sub_windows) : tokens;
+      const bool unit_stride = kernels::gqa_use_unit_stride(
+          heads, kv_heads, head_size);
+      auto attn = gqa_decode_pipeline(
+          window ? kernels::gqa_window_name(dt, head_size, block_size)
+                 : kernels::gqa_decode_name(dt, head_size, block_size),
+          split, kv_splits, use_softcap, unit_stride);
+      TORCH_CHECK(static_cast<NSUInteger>(gqa_threads) <=
+                      attn.maxTotalThreadsPerThreadgroup,
+                  "MPS GQA attention needs ", gqa_threads,
+                  " threads per threadgroup, but its pipeline allows ",
+                  attn.maxTotalThreadsPerThreadgroup);
+      id<MTLComputePipelineState> reduce = nil;
+      Tensor tmp, sums, maxes;
+      const bool windowed = sliding_window > 0;
+      if (split) {
+        tmp = at::empty({tokens, heads, parts, head_size}, q.options());
+        sums = at::empty({tokens, heads, parts}, q.options().dtype(at::kFloat));
+        maxes = at::empty_like(sums);
+        reduce = gqa_reduce_pipeline(
+            kernels::paged_reduce_kernel_name(dt, head_size, kPartitionSize),
+            windowed, psize != kPartitionSize);
+      }
+      auto stream = at::mps::getCurrentMPSStream();
+      at::mps::dispatch_sync_with_rethrow(stream->queue(), ^{
+        @autoreleasepool {
+          auto enc = stream->commandEncoder();
+          if (kv_tokens > 0) {
+            [enc setComputePipelineState:scatter];
+            buffer(enc, 0, *k); buffer(enc, 1, *v);
+            buffer(enc, 2, kc); buffer(enc, 3, vc); buffer(enc, 4, slots);
+            scalar<int>(enc, 7, k->stride(0)); scalar<int>(enc, 8, v->stride(0));
+            scalar<int>(enc, 9, kv_heads); scalar<int>(enc, 10, head_size);
+            scalar<int>(enc, 11, block_size);
+            scalar<int64_t>(enc, 12, kc.stride(0));
+            scalar<int64_t>(enc, 13, kc.stride(1));
+            scalar<int64_t>(enc, 14, kc.stride(2));
+            [enc dispatchThreadgroups:MTLSizeMake(kv_tokens, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          }
+          [enc setComputePipelineState:attn];
+          if (!split && kv_splits > 1) {
+            [enc setThreadgroupMemoryLength:
+                kernels::gqa_kv_splits_threadgroup_bytes(sub_group, kv_splits, head_size)
+                atIndex:0];
+          }
+          if (split) { buffer(enc, 0, sums); buffer(enc, 1, maxes); }
+          buffer(enc, 2, split ? tmp : out); buffer(enc, 3, q);
+          buffer(enc, 4, kc); buffer(enc, 5, vc);
+          scalar<int>(enc, 6, heads);
+          scalar<int>(enc, 8, kv_heads); scalar<float>(enc, 9, scale);
+          if (use_softcap) scalar<float>(enc, 10, softcap);
+          buffer(enc, 11, blocks); buffer(enc, 12, lens);
+          scalar<int>(enc, 13, blocks.size(1));
+          scalar<int>(enc, 15, heads * head_size);
+          scalar<int>(enc, 16, kc.stride(0)); scalar<int>(enc, 17, kc.stride(2));
+          scalar<int>(enc, 19, sliding_window);
+          if (split) scalar<int>(enc, 20, psize);
+          if (window) {
+            buffer(enc, 22, cu);
+            scalar<int>(enc, 23, sub_windows);
+          }
+          [enc dispatchThreadgroups:MTLSizeMake(split ? parts : 1,
+                                                num_head_groups,
+                                                grid_z)
+              threadsPerThreadgroup:MTLSizeMake(gqa_threads, 1, 1)];
+          if (split) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:reduce];
+            [enc setThreadgroupMemoryLength:
+                kernels::paged_reduce_threadgroup_bytes(parts) atIndex:0];
+            buffer(enc, 0, out); buffer(enc, 1, sums); buffer(enc, 2, maxes);
+            buffer(enc, 3, tmp); buffer(enc, 4, lens); scalar<int>(enc, 5, parts);
+            buffer(enc, 7, cu); scalar<int>(enc, 8, seqs);
+            if (windowed) scalar<int>(enc, 10, sliding_window);
+            if (psize != kPartitionSize) scalar<int>(enc, 11, psize);
+            [enc dispatchThreadgroups:MTLSizeMake(heads, tokens, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          }
+        }
+      });
+      return;
     }
+
+    auto name = nax ? kernels::nax_name(dt, head_size, block_size)
+                    : kernels::tiled_name(dt, head_size, block_size, cfg);
+    auto attn = pipeline(name);
     auto stream = at::mps::getCurrentMPSStream();
     at::mps::dispatch_sync_with_rethrow(stream->queue(), ^{
       @autoreleasepool {
@@ -221,7 +385,7 @@ class PagedAttention {
           [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
         [enc setComputePipelineState:attn];
-        buffer(enc, 2, split ? tmp : out); buffer(enc, 3, q);
+        buffer(enc, 2, out); buffer(enc, 3, q);
         buffer(enc, 4, kc); buffer(enc, 5, vc);
         scalar<int>(enc, 8, kv_heads); scalar<float>(enc, 9, scale);
         scalar<float>(enc, 10, softcap);
@@ -231,34 +395,23 @@ class PagedAttention {
         scalar<int>(enc, 16, kc.stride(0)); scalar<int>(enc, 17, kc.stride(2));
         buffer(enc, 19, cu); scalar<int>(enc, 20, seqs);
         scalar<int>(enc, 21, sliding_window);
-        int grid_y = window ? seqs * window_q : tokens, threads = 256;
-        if (prefill) {
-          grid_y = tokens / (nax ? kernels::kNaxBQ : cfg.BQ) + seqs;
-          threads = nax ? kernels::kNaxThreads : cfg.NUM_THREADS;
-          scalar<int>(enc, 30, 0);  // q_block_offset: this launch covers every block.
-          if (!nax) {
-            [enc setThreadgroupMemoryLength:
-                kernels::tiled_shared_bytes(cfg, head_size, q.element_size()) atIndex:0];
-          }
+        scalar<int>(enc, 30, 0);  // q_block_offset: this launch covers every block.
+        int grid_x = heads;
+        int grid_y = tokens / cfg.BQ + seqs;
+        int grid_z = 1;
+        int threads = cfg.NUM_THREADS;
+        if (nax) {
+          scalar<int>(enc, 7, group_size);
+          grid_x = kv_heads;
+          grid_y = kernels::nax_pair_blocks(tokens, group_size, seqs);
+          grid_z = kernels::nax_value_slices(head_size);
+          threads = kernels::kNaxThreads;
         } else {
-          [enc setThreadgroupMemoryLength:kernels::paged_threadgroup_bytes(
-              head_size, block_size, static_cast<int>(q.element_size()),
-              window, VLLM_METAL_PA_WINDOW_ROWS) atIndex:0];
-        }
-        if (split) { buffer(enc, 0, sums); buffer(enc, 1, maxes); }
-        [enc dispatchThreadgroups:MTLSizeMake(heads, grid_y, split ? parts : 1)
-            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-        if (split) {
-          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-          [enc setComputePipelineState:reduce];
           [enc setThreadgroupMemoryLength:
-              kernels::paged_reduce_threadgroup_bytes(parts) atIndex:0];
-          buffer(enc, 0, out); buffer(enc, 1, sums); buffer(enc, 2, maxes);
-          buffer(enc, 3, tmp); buffer(enc, 4, lens); scalar<int>(enc, 5, parts);
-          buffer(enc, 7, cu); scalar<int>(enc, 8, seqs);
-          [enc dispatchThreadgroups:MTLSizeMake(heads, tokens, 1)
-              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              kernels::tiled_shared_bytes(cfg, head_size, q.element_size()) atIndex:0];
         }
+        [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
+            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
       }
     });
   }

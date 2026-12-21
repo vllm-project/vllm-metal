@@ -132,7 +132,8 @@ vllm-metal's GGUF engine integration sets `quantization=gguf` from the file
 [vllm-gguf-plugin](https://github.com/vllm-project/vllm-gguf-plugin)). Dense
 `qwen2`/`qwen3`/`llama`/`mistral`, Qwen3 MoE (`qwen3moe`), and text-only
 Qwen3.5 (`qwen35`), Qwen3.5 MoE (`qwen35moe`), Gemma 3 (`gemma3`), dense
-Gemma 4 (`gemma4`) and Inkling 2 Mini (`inkling2_loop`) checkpoints load from a
+Gemma 4 (`gemma4`), Inkling 2 Mini (`inkling2_loop`) and Muse Glimmer
+(`muse_glimmer`) checkpoints load from a
 local `.gguf` (including llama.cpp's Q4_K_M and Q5_K_M exports) or a remote
 `repo_id:quant` reference and stay quantized in memory. See
 [GGUF](gguf.md) for the supported qtypes, exclusions, and serve examples.
@@ -153,11 +154,24 @@ Ling-3.0 Tiny supports the official BF16 checkpoint and MLX-native MXFP8
 checkpoints converted from it. Direct loading of the official serialized
 block-FP8 checkpoint is not supported.
 
-Muse Glimmer checkpoints are vision-language, but vllm-metal serves only their
-text backbone: auto mode loads the mlx-lm text model and the frontend rejects
-image input. DFlash and DSpark speculative decoding need a Qwen3 target, so
-Glimmer's DFlash assistant is not supported; n-gram and draft-model speculation
-and TurboQuant are not validated.
+**Muse Glimmer** serves text only. Image and video input are refused.
+
+- Loads Meta's `Muse-Glimmer-30B` and `Muse-Glimmer-1.5-30B` checkpoints and
+  the 1.5 4-bit GGUF file (see [GGUF](gguf.md)).
+- For reasoning output, add `--reasoning-parser muse_glimmer`. For tool calls,
+  add `--enable-auto-tool-choice --tool-call-parser muse_glimmer`.
+- Glimmer 1.5 supports DFlash-2 speculative decoding on both the BF16 and the
+  GGUF checkpoint, with either of Meta's draft models:
+    - `meta-models/Muse-Glimmer-1.5-30B-assistant` (BF16).
+    - `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`, which accepts as
+      many drafted tokens and uses about 4.5 GB less memory.
+
+    ```bash
+    --speculative-config '{"method": "dflash", "model": "meta-models/Muse-Glimmer-1.5-30B-assistant", "num_speculative_tokens": 15}'
+    ```
+
+- Meta's INT4 draft model does not load.
+- Not checked yet: n-gram and draft-model speculation, and TurboQuant.
 
 Muse Spark has no multimodal adapter, so vllm-metal serves it through mlx-vlm
 and refuses image, video and audio input.
@@ -170,6 +184,7 @@ and refuses image, video and audio input.
 | LFM2 / LFM2.5 | ✅ | 🔵 | Hybrid SDPA + ShortConv | ✅ | `LiquidAI/LFM2.5-1.2B-Instruct` |
 | LFM3 | 🔵 | | Hybrid full/sliding SDPA + ShortConv | ✅ | `LiquidAI/LFM3-1.7B-MLX-4bit` |
 | Inkling 2 Mini | 🔵 | | Looped relative-position GQA + short convolutions; GQA decode + tiled prefill | ✅ | `thinkingmachines/Inkling-2-Mini` |
+| Qwen4 (35B-A3B) | 🔵 | | Hybrid QSA sparse attention (SDPA at `--max-model-len 2051` or less) + GDN linear (MoE) + per-layer n-gram embedding | ❌ | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` |
 | Nemotron-H (Nemotron 3.5 Lightning) | 🔵 | | Hybrid SDPA + Mamba-2 (MoE) | ❌ | `mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` |
 | Granite 4.0-h-micro | 🔵 | | Hybrid SDPA + Mamba-2 | ❌ | `mlx-community/granite-4.0-h-micro-4bit` |
 | Gemma 4 | ✅ | | GQA + per-layer sliding window + YOCO | ✅ | `mlx-community/gemma-4-e2b-it-4bit` |
@@ -201,7 +216,7 @@ and refuses image, video and audio input.
 | OLMo 2 | ✅ | 🔵 | MHA + full-projection QK norm (paged) | ✅ | `allenai/OLMo-2-0425-1B-Instruct` |
 | OLMoE | ✅ | | MHA + full-projection QK norm (paged) | ✅ | `mlx-community/OLMoE-1B-7B-0125-Instruct-4bit` |
 | OLMo 3 | 🔵 | | MHA + per-layer sliding window (paged) | ✅ | `mlx-community/Olmo-3-7B-Instruct-4bit` |
-| Muse Glimmer | 🔵 | | GQA + per-layer sliding window, gated attention with QK norm (paged) | ✅ | `mlx-community/Muse-Glimmer-30B-4bit` |
+| Muse Glimmer | 🔵 | | GQA + per-layer sliding window, gated attention with QK norm (paged) | ✅ | `meta-models/Muse-Glimmer-1.5-30B` |
 | Muse Spark | 🟡 | | GQA + per-layer sliding window, fused QKV and gate projection, gated attention with QK norm (paged) | Not verified | — |
 | Nanbeige 4.2 | 🔵 | | GQA, weight-tied looped decoder (paged) | ✅ | `mlx-community/Nanbeige4.2-3B-OptiQ-4bit` |
 | ERNIE 4.5 (dense) | ✅ | | GQA (paged) | ✅ | `baidu/ERNIE-4.5-0.3B-PT` |
@@ -219,8 +234,15 @@ tiled prefill read KV pages directly and apply the learned distance bias and
 query-dependent sink. MLX-VLM supplies the model and weight loader. Cache block
 sizes 8, 16, and 32 with FP16 or BF16 KV caches are supported. Images,
 speculative decoding (including DSpark), LoRA, pipeline parallelism, KV
-transfer, and TurboQuant are unsupported. Decode runs only on GQA decode, so
-the server refuses to start with `VLLM_METAL_DISABLE_GQA_DECODE=1`.
+transfer, and TurboQuant are unsupported.
+
+Qwen4-35B-A3B supports text generation from MLX-VLM-layout checkpoints such as
+`mlx-community/Qwen4-35B-A3B-oQ4e-mtp` and MLX-LM-layout checkpoints such as
+`mlx-community/Qwen4-35B-A3B-4bit`. The oQ4e checkpoint ships no chat template,
+so chat requests to it need `--chat-template`, such as
+`tokenizer-compat/chat_template.jinja` from `Qwen/Qwen4-35B-A3B`. Images,
+speculative decoding (including MTP) and KV offloading are unsupported, prefix
+caching is turned off, and TurboQuant needs `--max-model-len 2051` or less.
 
 LFM3-Audio accepts waveform input through the offline API and audio chat
 requests, resampled to 16 kHz mono. Clips must be nonempty and at most
@@ -249,3 +271,13 @@ The canvas sampler follows the checkpoint's `generation_config.json`
 top-k and top-p are unsupported, and penalties are ignored with a warning.
 Async scheduling is turned off automatically, since each step's canvas must
 reach the scheduler before the next one is scheduled.
+
+## Image Generation
+
+Diffusion image models run through vLLM-Omni on the PyTorch MPS backend
+(`VLLM_METAL_BACKEND=mps`). See [Omni](omni.md) for setup, serving commands,
+and the other Omni models.
+
+| Model | PyTorch MPS | Scope | Example checkpoint |
+| --- | --- | --- | --- |
+| MOSS-Image | 🔵 | text-to-image, BF16, one request at a time; rank-local layer offload needs a MOSS-Image checkpoint adapter in vLLM-Omni ([#1578](https://github.com/vllm-project/vllm-metal/issues/1578)) | `OpenMOSS-Team/MOSS-Image-Base` |

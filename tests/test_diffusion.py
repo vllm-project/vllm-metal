@@ -364,7 +364,7 @@ def _stub_runner():
         vllm_config=config,
         model_config=config.model_config,
         _paged_attention_runtime=_StubRuntime(),
-        _paged_block_size=16,
+        block_size=16,
         model=None,
     )
 

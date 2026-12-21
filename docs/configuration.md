@@ -8,15 +8,12 @@ vllm-metal validates these variables when the engine configuration is created an
 |----------|---------|-------------|
 | `VLLM_MLX_DEVICE` | `gpu` | MLX device (`gpu` or `cpu`) |
 | `VLLM_METAL_DISABLE_NAX` | `0` | Emergency override for automatic M5 NAX prefill attention. Set to `1` to force the non-NAX fallback. |
-| `VLLM_METAL_NAX_GQA_PREFILL` | `1` | Automatically select grouped NAX prefill (`BQ=16`, 2/3/4 query heads per threadgroup) on the MLX backend for single-sequence causal attention without sliding windows, softcap, or sinks when `head_size` is 128 or 256, `dtype` is FP16 or BF16, and the GQA ratio is divisible by 2, 3, or 4. Set to `0` before worker startup to retain ordinary `BQ=64` NAX. `VLLM_METAL_DISABLE_NAX=1` disables all NAX. |
-| `VLLM_METAL_DISABLE_GQA_DECODE` | `0` | The MLX backend automatically uses grouped-query attention (GQA) for eligible one-token decode rows, including the decode prefix of a mixed batch. Eligibility depends on the head layout and the amount of cached context. Set to `1` before starting the server to use the per-token or split-KV kernels for those rows. |
 | `VLLM_METAL_TQ_PREFILL` | `auto` | Materialize eligible TurboQuant prefills when NAX is available. `1` explicitly enables the tiled fallback on other GPUs; `0` keeps compressed attention. Set before worker startup. |
 | `VLLM_METAL_TQ_PREFILL_MAX_MIB` | `auto` | TurboQuant prefill workspace, reserved inside `gpu_memory_utilization` before KV sizing. `auto` caps the device allowance by model and scheduler limits for non-speculative serving, and can fall below 256 MiB. A number sets an explicit MiB limit; `0` disables materialization. See [automatic sizing and memory bounds](turboquant.md#prefill-acceleration). |
 | `VLLM_METAL_MULTIMODAL_MODE` | `auto` | Multimodal serve mode: `auto` uses the compatibility allowlist (Gemma 4 gets the vision sidecar when its checkpoint allows); `multimodal-native` disables overrides; `text-only` forces the text-only path for every multimodal checkpoint |
 | `VLLM_METAL_MM_PREFIX_PATH` | `kernel` | Gemma 4 image-block attention path: `kernel` hands each query row's image-block range to the tiled Metal prefill kernel; `recompute` keeps the MLX SDPA recompute of the block rows after the kernel (the reference path). Any other value fails the startup |
 | `VLLM_USE_MODELSCOPE` | `False` | Set True to change model registry to <https://www.modelscope.cn/> |
 | `VLLM_METAL_MODELSCOPE_CACHE` | None | Specify the absolute path of the local model |
-| `VLLM_METAL_GDN_LAZY_KERNELS` | `1` | Enable lazy GDN kernels for eligible hybrid batches. Set to `0` to force the eager conv / C++ recurrent fallback path. |
 | `VLLM_METAL_GGUF_FAST_QMV` | `1` | Use the SIMD raw-block kernels for GGUF `Q2_K`, `Q3_K`, and `Q6_K` matmul, MoE gather, and dequantization (prefill, embeddings, and dense MoE). Set to `0` before loading a model to restore the previous per-row kernels (temporary fallback switch). |
 | `VLLM_METAL_DECODE_PIPELINE` | `1` | One-step-ahead decode sampling pipeline: eligible pure-decode greedy or native-random steps (including seeded requests) defer the sampling sync one step so the next step's graph build and submit overlap the in-flight GPU forward. Greedy output is unchanged. Disabled automatically when speculative decoding is configured. Set to `0` to force the fully synchronous per-step sample path. |
 | `VLLM_METAL_COMPILED_MLP` | `0` | Opt-in compiled stateless-MLP dispatch: decode-shaped MLP/MoE block calls run through an `mx.compile` trace, fusing the per-layer elementwise glue and cutting the per-step op count. Outputs are bitwise identical to the eager dispatch for quantized checkpoints (unquantized fp16 fusion may differ at the ulp level). LoRA serves keep the eager path. Off by default while the dispatch gathers serve mileage; set to `1` to enable. |
@@ -75,6 +72,14 @@ The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler conf
 
 The MLX backend supports `--async-scheduling-depth 2` (the default); larger
 depths are rejected. `--masked-token-ids` is not supported on MLX.
+
+## Scoring a prompt suffix
+
+On MLX, use `SamplingParams(prompt_logprobs=0, prompt_logprob_start=19)`
+to score the actual prompt tokens from index 20 onward. Row 19 predicts
+token 20, so the first 20 entries of `prompt_logprobs` are `None`.
+Set `skip_reading_prefix_cache=False` to allow reuse of cached prefix
+blocks before the first scored row when prefix caching is enabled.
 
 ## Full-vocabulary output logprobs
 

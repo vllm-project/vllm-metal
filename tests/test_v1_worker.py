@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for v1 MetalWorker STT boundary delegation."""
+"""Tests for v1 MetalWorker delegation."""
 
 from __future__ import annotations
 
@@ -36,8 +36,6 @@ from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT  # noqa: E402
 from vllm_metal.attention.runtime.mla import MLAPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.config import MetalConfig
-from vllm_metal.hub import HubCache
-from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES  # noqa: E402
 from vllm_metal.utils import CommitProbe  # noqa: E402
 from vllm_metal.v1 import worker as worker_mod  # noqa: E402
 from vllm_metal.v1.cache_policy import (  # noqa: E402
@@ -49,12 +47,12 @@ from vllm_metal.v1.cache_policy import (  # noqa: E402
     kv_pool_bytes_after_probe,
     kv_swap_tolerance_bytes,
 )
-from vllm_metal.v1.draft_model_proposer import (  # noqa: E402
-    DraftDims,
-    DraftModelProposer,
-)
 from vllm_metal.v1.kv_offload.connector import (  # noqa: E402
     MetalOffloadingConnector,
+)
+from vllm_metal.v1.spec_decode.draft_model_proposer import (  # noqa: E402
+    DraftDims,
+    DraftModelProposer,
 )
 from vllm_metal.v1.worker import MetalWorker  # noqa: E402
 
@@ -184,49 +182,6 @@ class TestWorkerRunnerBoundaryDelegation:
         assert "Linear(input_dims=4, output_dims=8, bias=True)" in inspection
         assert "RMSNorm(8, eps=1e-05)" in inspection
 
-    @pytest.mark.parametrize("revision", [None, "release-tag", "a" * 40])
-    def test_init_device_preserves_stt_revision(self, monkeypatch, revision) -> None:
-        from vllm_metal.v1 import worker as worker_module
-        from vllm_metal.v1.stt_model_runner import STTModelRunner
-
-        worker = _make_worker(None)
-        worker.model_config = SimpleNamespace(
-            model="org/model", revision=revision, seed=0
-        )
-        worker.vllm_config.load_config = SimpleNamespace(download_dir="/speech-cache")
-        worker.vllm_config.model_config = worker.model_config
-        worker.vllm_config.scheduler_config = SimpleNamespace()
-        worker.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
-        worker.rank = worker.local_rank = 0
-        worker.distributed_init_method = "unused"
-        monkeypatch.setattr(worker_module, "set_wired_limit", lambda: None)
-        monkeypatch.setattr(
-            worker_module, "init_worker_distributed_environment", lambda *_: None
-        )
-        resolve = MagicMock(return_value="org/model")
-        detect = MagicMock(return_value=True)
-        monkeypatch.setattr("vllm_metal.utils.get_model_download_path", resolve)
-        monkeypatch.setattr("vllm_metal.stt.detection.is_stt_model", detect)
-
-        worker.init_device()
-
-        assert isinstance(worker.model_runner, STTModelRunner)
-        resolve.assert_called_once_with("org/model", revision=revision)
-        detect.assert_called_once_with(
-            "org/model", revision=revision, hub=HubCache("/speech-cache")
-        )
-
-    def test_determine_available_memory_stt_nominal_mode(self) -> None:
-        model_runner = SimpleNamespace(
-            scheduler_memory_reporting_mode=MagicMock(return_value="stt_nominal"),
-        )
-        worker = _make_worker(model_runner)
-
-        available = MetalWorker.determine_available_memory(worker)
-
-        assert available == STT_SCHED_AVAILABLE_BYTES
-        model_runner.scheduler_memory_reporting_mode.assert_called_once_with()
-
     def _make_layout_budget_worker(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -241,6 +196,7 @@ class TestWorkerRunnerBoundaryDelegation:
                 return_value="paged_attention_layout_budget"
             ),
             moe_expert_reserved_bytes=0,
+            qsa_selection_workspace_bytes=0,
             profile_run=MagicMock(return_value=overhead),
         )
         worker = _make_worker(model_runner)
@@ -668,6 +624,7 @@ class TestPagedAttentionPlanDiagnostics:
         runner = SimpleNamespace(
             is_hybrid=False,
             moe_expert_reserved_bytes=0,
+            qsa_selection_workspace_bytes=0,
             scheduler_memory_reporting_mode=lambda: "paged_attention_layout_budget",
             profile_run=lambda: 100_000_000,
         )
@@ -690,7 +647,11 @@ class TestPagedAttentionPlanDiagnostics:
         assert mitigation in str(exc_info.value)
 
     def test_non_hybrid_oom_error_omits_gdn_reservation(self, monkeypatch) -> None:
-        runner = SimpleNamespace(is_hybrid=False, moe_expert_reserved_bytes=0)
+        runner = SimpleNamespace(
+            is_hybrid=False,
+            moe_expert_reserved_bytes=0,
+            qsa_selection_workspace_bytes=0,
+        )
         planner = self._make_planner(runner, gpu_memory_utilization=0.1)
         monkeypatch.setattr(
             WorkerCachePlanner,
@@ -854,7 +815,7 @@ class TestShutdownClosesConnectorStep:
         assert order == ["close", "shutdown"]
 
     def test_shutdown_survives_a_runner_without_the_hook(self, monkeypatch) -> None:
-        """STT runners have no connector step; shutdown must not care."""
+        """Runners without a connector step should still allow clean shutdown."""
         calls: list[str] = []
         worker = _make_worker(SimpleNamespace())
         worker._metal_profiler = None
@@ -986,12 +947,14 @@ class TestKVConnectorLifecycle:
             MetalWorker.initialize_from_config(worker, kv_cache_config)
         assert calls == []
 
-    def test_stt_runner_rejects_offloading(self, monkeypatch) -> None:
+    def test_runner_without_offloading_hook_rejects_offloading(
+        self, monkeypatch
+    ) -> None:
         configured = SimpleNamespace(kv_connector="MetalOffloadingConnector")
         worker, _ = self._worker(
             monkeypatch, configured, has_group=True, runner_has_hook=False
         )
-        with pytest.raises(NotImplementedError, match="STT"):
+        with pytest.raises(NotImplementedError, match="KV offloading"):
             MetalWorker.initialize_from_config(worker, self._kv_cache_config())
 
     def test_handshake_metadata_is_none_without_a_connector(self, monkeypatch) -> None:
@@ -1022,12 +985,14 @@ class TestCommitProbeBudget:
         swap_out_bytes: int = 0,
         per_block_bytes: int = 1_000_000,
         turboquant_workspace: int = 0,
+        qsa_workspace: int = 0,
         compressed_bytes: int = 0,
     ):
         worker = _make_worker(
             SimpleNamespace(
                 is_hybrid=False,
                 moe_expert_reserved_bytes=0,
+                qsa_selection_workspace_bytes=qsa_workspace,
                 tq_prefill_workspace_bytes=turboquant_workspace,
             )
         )
@@ -1165,14 +1130,15 @@ class TestCommitProbeBudget:
 
         assert plan.kv_budget == (2 << 30) - _PROBE_RESERVE
 
+    @pytest.mark.parametrize("kind", ["turboquant_workspace", "qsa_workspace"])
     def test_engine_workspace_is_carved_out_of_the_cap(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, kind: str
     ) -> None:
         """Retained workspace is not part of what is free for the pool.
 
-        The TurboQuant prefill workspace is reserved before sizing and kept for
-        the life of the server, so a cap that spends all of free memory on KV
-        would put the engine's own workspace back into swap.
+        The TurboQuant prefill and QSA selection workspaces are reserved before
+        sizing and kept for the life of the server, so a cap that spends all of
+        free memory on KV would put the engine's own workspace back into swap.
         """
         workspace = 1 << 30
 
@@ -1180,12 +1146,22 @@ class TestCommitProbeBudget:
             monkeypatch,
             free_bytes=3 << 30,
             swap_out_bytes=kv_swap_tolerance_bytes(KV_COMMIT_SAMPLE_BYTES) + 1,
-            turboquant_workspace=workspace,
+            **{kind: workspace},
         )
 
         # Without the carve-out the cap would be 2 GiB (free less the reserve),
         # which is above the 1.7 GiB plan; with it the pool gets 1 GiB.
         assert plan.kv_budget == (3 << 30) - _PROBE_RESERVE - workspace
+
+    @pytest.mark.parametrize("kind", ["turboquant_workspace", "qsa_workspace"])
+    def test_engine_workspace_is_reserved_before_kv_sizing(
+        self, monkeypatch: pytest.MonkeyPatch, kind: str
+    ) -> None:
+        workspace = 512 << 20
+
+        plan = self._plan(monkeypatch, free_bytes=8 << 30, **{kind: workspace})
+
+        assert plan.kv_budget == _PLANNED_KV_BUDGET - workspace
 
     def test_background_paging_is_not_pressure(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1197,7 +1173,11 @@ class TestCommitProbeBudget:
 
     def test_probe_can_be_switched_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
         worker = _make_worker(
-            SimpleNamespace(is_hybrid=False, moe_expert_reserved_bytes=0)
+            SimpleNamespace(
+                is_hybrid=False,
+                moe_expert_reserved_bytes=0,
+                qsa_selection_workspace_bytes=0,
+            )
         )
         worker.cache_config.gpu_memory_utilization = 0.5
         worker.get_cache_block_size_bytes = MagicMock(return_value=1_000_000)

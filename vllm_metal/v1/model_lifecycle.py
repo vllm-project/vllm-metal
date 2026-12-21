@@ -15,10 +15,10 @@ from mlx_lm.utils import load_model as mlx_lm_load_model
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
 from vllm.logger import init_logger
 
-from vllm_metal import envs
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.patching import find_num_loops
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
+from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
 from vllm_metal.compat import (
     apply_compat_patches,
     ensure_lfm2_vl_torch_outputs,
@@ -35,12 +35,11 @@ from vllm_metal.safetensors_offload import find_expert_stacks
 from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
 from vllm_metal.v1.cache_policy import uses_metal_offloading
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPAssistantLoader
 from vllm_metal.v1.mlx_lm_paths import (
     mlx_lm_compatible_model_path as _mlx_lm_compatible_model_path,
 )
 from vllm_metal.v1.mm import EncoderCache
-from vllm_metal.v1.model_adapter import ModelAdapter
+from vllm_metal.v1.model_adapter import MLX_VLM_TEXT_ONLY_MODEL_TYPES, ModelAdapter
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
 )
@@ -53,6 +52,7 @@ from vllm_metal.v1.pooling.backends.encoder.factory import (
     supports_encoder_pooling_backend,
 )
 from vllm_metal.v1.pooling.contract import LoadedEncoderBackend
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantLoader
 
 # Engine-core subprocesses don't always re-invoke `vllm_metal._register()`,
 # so the compat patches applied there may be missing here. Reapply on import
@@ -64,22 +64,6 @@ if TYPE_CHECKING:
     from vllm_metal.v1.model_runner import MetalModelRunner
 
 logger = init_logger(__name__)
-
-
-def load_stt_model(model_name: str, dtype: torch.dtype) -> Any:
-    """Load an STT model in the serving ``dtype``.
-
-    Returns the loaded STT model. The caller (``STTModelRunner``) builds the
-    per-model runtime adapter and wires it onto the runner.
-    """
-    start_time = time.time()
-
-    from vllm_metal.stt.loader import load_model as stt_load_model
-
-    logger.info("Loading STT model: %s", model_name)
-    model = stt_load_model(model_name, TORCH_TO_MLX_DTYPE[dtype])
-    logger.info("STT model loaded in %.2fs: %s", time.time() - start_time, model_name)
-    return model
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,9 +408,12 @@ class ModelLifecycle:
                 "files only, not AWQ models or models that load through MLX-VLM."
             )
 
-        inkling_text = (
+        # Load lazily and keep the language model, so the encoders' weights are
+        # never read.
+        vlm_text_only = (
             not is_vlm
-            and getattr(model_config.hf_config, "model_type", None) == "inkling2_loop"
+            and getattr(model_config.hf_config, "model_type", None)
+            in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
         if is_gguf:
             load_label = "GGUF model"
@@ -436,7 +423,7 @@ class ModelLifecycle:
                 expert_cache_bytes,
                 use_mlx_vlm=use_mlx_vlm,
             )
-            if inkling_text:
+            if vlm_text_only:
                 model = model.language_model
 
         elif use_mlx_vlm:
@@ -456,8 +443,8 @@ class ModelLifecycle:
                     "*.jinja",
                 ],
             )
-            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or inkling_text)
-            if inkling_text:
+            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or vlm_text_only)
+            if vlm_text_only:
                 model = model.language_model
                 if not lazy_weights:
                     # Bound checkpoint conversion work per Metal command buffer.
@@ -602,16 +589,13 @@ class ModelLifecycle:
         if runner.model_args.get("model_type") == "inkling2_loop_text":
             from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
 
-            if envs.VLLM_METAL_DISABLE_GQA_DECODE:
-                # Per-token paged attention has no distance bias or per-query
-                # sinks, so there is no kernel for the switch to fall back to.
-                raise NotImplementedError(
-                    "Inkling Mini decodes only on the GQA decode kernel; unset "
-                    "VLLM_METAL_DISABLE_GQA_DECODE to serve it."
-                )
             config = runner.vllm_config
+            spec = config.speculative_config
             if (
-                config.speculative_config is not None
+                (
+                    spec is not None
+                    and getattr(spec, "method", None) not in ("dflash", "dspark")
+                )
                 or config.lora_config is not None
                 or config.parallel_config.pipeline_parallel_size != 1
                 or config.kv_transfer_config is not None
@@ -619,7 +603,8 @@ class ModelLifecycle:
             ):
                 raise NotImplementedError(
                     "Inkling Mini currently requires single-GPU text generation "
-                    "without speculation, LoRA, KV transfer, or TurboQuant."
+                    "without LoRA, KV transfer, TurboQuant, or unsupported "
+                    "speculative methods (only dflash and dspark are supported)."
                 )
             runner.inkling2_plan = Inkling2Plan.from_config(runner.model.config)
             runner.model_args["vocab_size"] = runner.model.config.unpadded_vocab_size
@@ -656,11 +641,7 @@ class ModelLifecycle:
 
         runner = self._runner
         runner.num_layers = int(num_layers)
-        runner.num_attention_heads = (
-            int(num_attention_heads) if num_attention_heads is not None else None
-        )
         runner.num_kv_heads = int(num_kv_heads)
-        runner.hidden_size = int(hidden_size) if hidden_size is not None else None
         runner.head_dim = int(head_dim)
 
         if runner.is_mla:
@@ -758,8 +739,9 @@ class ModelLifecycle:
                 self._runner.num_layers,
                 model_cls.get_mamba_state_dtype_from_config(self._runner.vllm_config),
             )
-            if plan.family.label == "gdn":
-                conv, ssm = plan.state_dtypes
+            gdn_state = plan.state_kind(GDN_STATE_KIND)
+            if gdn_state is not None:
+                conv, ssm = gdn_state.state_dtypes
                 if ssm != torch.float32 and not (model_config.dtype == conv == ssm):
                     raise ValueError(
                         "GDN requires matching model/cache dtypes or "

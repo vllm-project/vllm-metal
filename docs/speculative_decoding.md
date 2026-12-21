@@ -47,9 +47,6 @@ linear-attention hybrids), with text and image input:
   request in the batch fully accepts its span, no acceptance re-scan runs.
   A partial acceptance currently re-scans all requests in that batch,
   including any prefill spans.
-- Hybrid verification requires the lazy GDN kernels
-  (`VLLM_METAL_GDN_LAZY_KERNELS`, on by default); disabling them is rejected
-  at startup.
 - The resolved recurrent-state dtype must be `float32`. Set
   `--mamba-ssm-cache-dtype float32` if `auto` resolves to a lower precision.
   Low precision recurrent state is rejected with hybrid speculation because
