@@ -767,21 +767,33 @@ def test_mla_non_contiguous_queries_match_contiguous() -> None:
         ),
         (
             lambda kw: kw.update(
+                q_nope=kw["q_nope"][:1],
+                q_pe=kw["q_pe"][:1],
+            ),
+            "total_q_tokens >= num_seqs",
+        ),
+        (
+            lambda kw: kw.update(
                 block_tables=kw["block_tables"][:1],
                 context_lens=kw["context_lens"][:1],
-                cu_seqlens_q=mx.array([0, 2], dtype=mx.int32),
+                cu_seqlens_q=mx.array([0, 3], dtype=mx.int32),
             ),
-            "total_q_tokens == num_seqs",
+            "cu_seqlens_q must start at 0 and end at total_q_tokens",
         ),
         (
             lambda kw: kw.update(block_tables=kw["block_tables"].astype(mx.int64)),
             "metadata buffers",
         ),
     ],
-    ids=["non-contiguous-cache", "mismatched-q-tokens", "bad-metadata-dtype"],
+    ids=[
+        "non-contiguous-cache",
+        "fewer-q-tokens-than-seqs",
+        "bad-cu-seqlens-end",
+        "bad-metadata-dtype",
+    ],
 )
 def test_mla_rejects_invalid_inputs(mutate, match: str) -> None:
-    """Reject strided latent_cache, multi-token Q, and non-32-bit metadata buffers."""
+    """Reject strided latent_cache, malformed cu_seqlens_q, and non-32-bit metadata buffers."""
     q_nope, q_pe, latent_cache, block_tables, context_lens, cu_seqlens_q, _ = (
         _make_inputs(
             num_seqs=2, num_heads=4, ctx_len=4, block_size=16, dtype=mx.float16
@@ -799,3 +811,57 @@ def test_mla_rejects_invalid_inputs(mutate, match: str) -> None:
     mutate(kw)
     with pytest.raises(RuntimeError, match=match):
         mx.eval(metal_mla_paged_attention(**kw))
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("heads_per_tg", [1, 2])
+def test_mla_verification_window_matches_expanded_decode(
+    dtype: mx.Dtype, heads_per_tg: int
+) -> None:
+    """Merged multi-token verification windows match expanded 1-token MLA decode
+    bit for bit across G=1 and G=2."""
+    mx.random.seed(41)
+    block_size = 16
+    num_heads = 4
+    prefixes = [37, 19]
+    windows = [4, 3]
+    total_q = sum(windows)
+    lens = [p + w for p, w in zip(prefixes, windows, strict=True)]
+    blocks_per_seq = (max(lens) + block_size - 1) // block_size
+    num_blocks = blocks_per_seq * len(windows)
+
+    q_nope = mx.random.normal((total_q, num_heads, _KV_LORA_RANK)).astype(dtype)
+    q_pe = mx.random.normal((total_q, num_heads, _QK_ROPE_HEAD_DIM)).astype(dtype)
+    latent_cache = mx.random.normal((num_blocks, block_size, _LATENT_DIM)).astype(dtype)
+    tables = [
+        list(range(s * blocks_per_seq, (s + 1) * blocks_per_seq))
+        for s in range(len(windows))
+    ]
+    exp_tables, exp_lens = [], []
+    for s, (p, w) in enumerate(zip(prefixes, windows, strict=True)):
+        for j in range(w):
+            exp_tables.append(tables[s])
+            exp_lens.append(p + j + 1)
+
+    expanded = metal_mla_paged_attention(
+        q_nope=q_nope,
+        q_pe=q_pe,
+        latent_cache=latent_cache,
+        block_tables=mx.array(exp_tables, dtype=mx.int32),
+        context_lens=mx.array(exp_lens, dtype=mx.uint32),
+        cu_seqlens_q=mx.array(list(range(total_q + 1)), dtype=mx.int32),
+        scale=0.125,
+        heads_per_tg=heads_per_tg,
+    )
+    windowed = metal_mla_paged_attention(
+        q_nope=q_nope,
+        q_pe=q_pe,
+        latent_cache=latent_cache,
+        block_tables=mx.array(tables, dtype=mx.int32),
+        context_lens=mx.array(lens, dtype=mx.uint32),
+        cu_seqlens_q=mx.array([0, 4, 7], dtype=mx.int32),
+        scale=0.125,
+        heads_per_tg=heads_per_tg,
+    )
+    mx.eval(expanded, windowed)
+    assert mx.array_equal(expanded, windowed)

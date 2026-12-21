@@ -874,9 +874,7 @@ class TestSDPAForward:
             sdpa_forward(inner, x, ctx, cache, layer_idx=0)
         assert spy.calls[-1].num_decode_requests == 1
 
-    @pytest.mark.parametrize(
-        "kind", ["decode", "mixed", "merged_verify", "expanded_verify"]
-    )
+    @pytest.mark.parametrize("kind", ["decode", "mixed", "verify", "mixed_verify"])
     def test_gqa_batch_metadata_is_only_forwarded_for_ordinary_decode(
         self, kind
     ) -> None:
@@ -885,16 +883,17 @@ class TestSDPAForward:
         elif kind == "mixed":
             decode = [([[0]], 1), ([[1]], 3)]
             prefill = [([[2]], 1, 0)]
-        else:
+        elif kind == "verify":
             decode, prefill = [([[0]], 1, 2), ([[1]], 3, 2)], []
-        prepare_grouped(
-            decode, prefill, (8,), merge_verify_windows=(kind == "merged_verify")
-        )
+        else:
+            decode = [([[0]], 1, 2), ([[1]], 3, 2)]
+            prefill = [([[2]], 1, 0)]
+        prepare_grouped(decode, prefill, (8,))
         ctx = get_context()
         assert ctx is not None and ctx.num_decode_requests == 2
         if kind == "mixed":
             assert ctx.num_decode_tokens == 2 and len(ctx.context_lens) == 3
-        elif kind in ("merged_verify", "expanded_verify"):
+        elif kind in ("verify", "mixed_verify"):
             assert ctx.num_decode_tokens == 4
         spy = _PagedRoutingOpsSpy()
         inner = _make_inner()
@@ -913,7 +912,7 @@ class TestSDPAForward:
         expected_plan = (
             (2, 4)
             if kind in ("decode", "mixed")
-            else ((2, 3, 4, 5) if kind == "merged_verify" else None)
+            else ((2, 3, 4, 5) if kind == "verify" else None)
         )
         eligible = expected_plan is not None
         with (
@@ -952,9 +951,19 @@ class TestSDPAForward:
                     assert spy.calls[-1].gqa_length_plan == next_plan
                     assert spy.calls[-1].num_decode_requests == len(next_plan)
 
-    def test_turboquant_decode_batch_forwards_gqa_metadata(self) -> None:
+    @pytest.mark.parametrize(
+        "decode,expected_tokens,expected_plan",
+        [
+            ([([[0]], 1), ([[1]], 3)], 2, (2, 4)),
+            ([([[0]], 1, 2), ([[1]], 3, 2)], 4, (2, 3, 4, 5)),
+        ],
+        ids=["decode", "verify"],
+    )
+    def test_turboquant_decode_and_verify_batches_forward_gqa_metadata(
+        self, decode, expected_tokens, expected_plan
+    ) -> None:
         head_dim = 64
-        prepare_grouped([([[0]], 1), ([[1]], 3)], [], (8,))
+        prepare_grouped(decode, [], (8,))
         ctx = get_context()
         spy = _TurboQuantRoutingOpsSpy()
         inner = _make_inner(head_dim=head_dim)
@@ -970,8 +979,8 @@ class TestSDPAForward:
             k_quant="q8_0",
             v_quant="q3_0",
         )
-        x = mx.ones((1, 2, _HIDDEN), mx.float16)
-        zeros = mx.zeros((1, 2, _N_HEADS * head_dim), mx.float16)
+        x = mx.ones((1, expected_tokens, _HIDDEN), mx.float16)
+        zeros = mx.zeros((1, expected_tokens, _N_HEADS * head_dim), mx.float16)
 
         with (
             patch.object(sdpa_mod, "get_ops", return_value=spy),
@@ -981,9 +990,12 @@ class TestSDPAForward:
 
         call = spy.calls[-1]
         assert call.op == "turboquant_paged_attention_primitive"
-        assert (call.num_decode_requests, call.num_decode_tokens) == (2, 2)
-        assert call.max_decode_context_len == 4
-        assert call.gqa_length_plan == (2, 4)
+        assert (call.num_decode_requests, call.num_decode_tokens) == (
+            2,
+            expected_tokens,
+        )
+        assert call.max_decode_context_len == expected_plan[-1]
+        assert call.gqa_length_plan == expected_plan
 
     def test_mixed_batch_routes_slots_and_page_tables_by_layer_group(self) -> None:
         """Full and sliding layers consume their scheduler-group metadata."""

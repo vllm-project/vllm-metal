@@ -74,7 +74,6 @@ from vllm_metal.distributed import (
 )
 from vllm_metal.hub import HubCache
 from vllm_metal.metal import get_ops
-from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.multimodal import merge_multimodal_embeddings
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
 from vllm_metal.v1.cache_policy import ModelCachePolicy
@@ -541,67 +540,20 @@ class MetalModelRunner:
         """Whether the model mixes attention layers with recurrent state layers."""
         return self.model_config.is_hybrid
 
-    @property
-    def merge_verify_windows(self) -> bool:
-        """Whether spec-verify windows stay one cu_seqlens segment.
-
-        Eligible uncompressed attention models merge verification windows by
-        default; unsupported shapes (TurboQuant compressed caches, MLA, or
-        head sizes above 256) keep the expanded per-token layout. Hybrid GDN
-        speculation requires one segment per request for state rollback, so an
-        unsupported window layout must fail instead. The head bound uses the
-        resolved per-layer maximum, since every layer shares the same verify
-        layout.
-        """
-        mismatch = self._verify_window_mismatch()
-        if (
-            mismatch is not None
-            and self.is_hybrid
-            and self.vllm_config.speculative_config is not None
-        ):
-            raise NotImplementedError(
-                "Speculative decoding on hybrid models requires the GDN "
-                f"window layout: {mismatch}. The expanded per-token layout "
-                "cannot preserve per-request recurrent state."
-            )
-        return mismatch is None
-
-    def _verify_window_mismatch(self) -> str | None:
-        """Why spec-verify windows stay expanded, or ``None`` when they merge."""
-        if self.is_hybrid and self.vllm_config.speculative_config is not None:
-            # Hybrid GDN speculative verification REQUIRES the window layout:
-            # the GDN state scan needs one segment per request (the expanded
-            # layout splits a verify window into per-row segments, so request
-            # boundaries — and with them the per-request state slots — are
-            # unrecoverable from cu_seqlens). Other hybrid state families have
-            # no span staging.
-            family = (
-                self.hybrid_runtime_plan.family.label
-                if self.hybrid_runtime_plan is not None
-                else None
-            )
-            if family != "gdn":
-                return (
-                    "window mode does not support non-GDN hybrid state "
-                    f"families (this target is {family!r})"
-                )
-        else:
-            if get_config().turboquant:
-                return "window mode does not support TurboQuant KV caches"
-            if self.is_mla:
-                return "window mode does not support MLA models"
-            if self.is_hybrid:
-                return "window mode does not support hybrid models"
-        head_dims = self.head_dim_per_layer
-        max_head_dim = (
-            max(head_dims) if head_dims else self.model_config.get_head_size()
+    def _validate_hybrid_spec_decode(self) -> None:
+        """Reject non-GDN hybrid speculative configurations before warm-up."""
+        if not self.is_hybrid or self.vllm_config.speculative_config is None:
+            return
+        family = (
+            self.hybrid_runtime_plan.family.label
+            if self.hybrid_runtime_plan is not None
+            else None
         )
-        if max_head_dim > PA_WINDOW_MAX_HEAD_SIZE:
-            return (
-                f"head size {max_head_dim} exceeds the window mode's "
-                f"{PA_WINDOW_MAX_HEAD_SIZE}"
+        if family != "gdn":
+            raise NotImplementedError(
+                "Speculative decoding on hybrid models is implemented for the "
+                f"GDN state family only (this target is {family!r})."
             )
-        return None
 
     @property
     def _forward_model(self) -> Any:
@@ -1389,9 +1341,7 @@ class MetalModelRunner:
         """Warm up the model with a dummy forward pass, then load the kernels.
 
         For a model whose image blocks attend bidirectionally, also resolve
-        and log the image-block attention path (``_log_image_block_path``),
-        and with speculative decoding, log the verify layout
-        (``_log_verify_layout``).
+        and log the image-block attention path (``_log_image_block_path``).
         """
         if self.model is None:
             logger.warning("Model not loaded, skipping warm-up")
@@ -1401,7 +1351,7 @@ class MetalModelRunner:
             self._paged_attention_runtime is not None
             and self.vllm_config.speculative_config is not None
         ):
-            self._log_verify_layout()
+            self._validate_hybrid_spec_decode()
 
         logger.info("Warming up model...")
 
@@ -1413,16 +1363,6 @@ class MetalModelRunner:
             self._paged_attention_runtime.warm_up()
             if getattr(self._multimodal_adapter, "bidirectional_layer_kinds", None):
                 self._log_image_block_path()
-
-    def _log_verify_layout(self) -> None:
-        """Validate and log the startup layout for speculative verification."""
-        if self.merge_verify_windows:
-            logger.info("Metal: spec-decode verify uses the window layout")
-        else:
-            logger.info(
-                "Metal: spec-decode verify uses the expanded per-token layout (%s)",
-                self._verify_window_mismatch(),
-            )
 
     def _log_image_block_path(self) -> None:
         """Validate and log the image-block path before the first request."""
@@ -1557,7 +1497,6 @@ class MetalModelRunner:
             decode_info,
             prefill_info,
             self._paged_group_block_sizes,
-            merge_verify_windows=self.merge_verify_windows,
             tq_prefill_workspace_bytes=self.tq_prefill_workspace_bytes,
             # LoRA routing covers every packed row, so pruning rows (Gemma 4
             # YOCO) would leave the adapter layers with fewer rows than routes.
@@ -2475,8 +2414,8 @@ class MetalModelRunner:
         int-offset arange path on text segments.
 
         Any speculative-decode segment in the batch is rejected up
-        front: ``prepare_grouped`` may keep a ``num_query_tokens > 1``
-        verification window as one ``cu_seqlens`` segment, but this
+        front: ``prepare_grouped`` keeps a ``num_query_tokens > 1``
+        verification window as one ``cu_seqlens`` segment, and this
         method's M-RoPE position handling has only been exercised with
         single-token decode segments. Supplying and validating per-row
         positions for a multi-token verification window is untracked

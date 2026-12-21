@@ -1032,9 +1032,10 @@ def sdpa_forward(
                 value_bits=kv_cache.v_bits,
             )
 
-        if plan is None and not has_prefill:
-            # A whole decode batch carries the same routing metadata as the
-            # ordinary cache path, so native code can size compact scratch.
+        if plan is None and (not has_prefill or ctx.verify_window_q > 1):
+            # Whole decode and verification-window batches carry the same
+            # routing metadata as the ordinary cache path, so native code can
+            # size compact scratch.
             out = quantized_attention(
                 q_3d,
                 meta,

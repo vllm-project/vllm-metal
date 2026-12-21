@@ -482,32 +482,39 @@ def test_window_hint_rejects_non_int32_cu() -> None:
         )
 
 
-def test_window_hint_rejected_past_head_size_bound() -> None:
-    """Heads past PA_WINDOW_MAX_HEAD_SIZE never take window mode (per-thread
-    register state scales with rows * head_size); the binding rejects the
-    hint outright so a merged wide-head window can never silently fall to
-    the tiled kernel and break the bitwise contract.  prepare_unified keeps
-    those models on the expanded per-token layout."""
-    mx.random.seed(12)
-    window, head_size = 4, 512
-    key_cache = _cache(4, 8, mx.float16, head_size=head_size)
-    value_cache = _cache(4, 8, mx.float16, head_size=head_size)
-    query = mx.random.normal(shape=(window, 16, head_size)).astype(mx.float16)
-    mx.eval(key_cache, value_cache, query)
-    with pytest.raises(ValueError, match=r"requires head_size <= 256, got 512"):
-        _run(
-            query,
-            key_cache,
-            value_cache,
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize(
+    "ctx,windows,compact",
+    [
+        (50, [4], False),
+        (2048, [4, 2], False),
+        ([4096, 96], [4, 2], True),
+    ],
+    ids=["single-pass", "split-kv", "compact-skewed"],
+)
+def test_wide_head_window_routes_to_varlen_gqa_decode(
+    dtype: mx.Dtype, ctx: int | list[int], windows: list[int], compact: bool
+) -> None:
+    """Heads past PA_WINDOW_MAX_HEAD_SIZE (512) route merged verification
+    windows to 1-row varlen GqaDecode, matching expanded decode bit for bit."""
+    ops = get_ops()
+    prev = ops._set_paged_dispatch_diagnostics(True)
+    try:
+        expanded, windowed, _ = _expanded_and_windowed(
+            16,
             8,
-            [list(range(4))],
-            [50 + window],
-            [0, window],
-            50 + window,
-            window,
-            -1,
-            head_size=head_size,
+            dtype,
+            ctx,
+            windows,
+            sliding_window=-1,
+            seed=12,
+            head_size=512,
+            compact=compact,
         )
+        assert ops.last_paged_dispatch() == "gqa_decode"
+    finally:
+        ops._set_paged_dispatch_diagnostics(prev)
+    assert mx.array_equal(expanded, windowed)
 
 
 def test_windowed_skips_masked_inf_v() -> None:
@@ -644,18 +651,33 @@ def test_windowed_relative_bias_and_query_sinks_matches_expanded(
 
 
 @pytest.mark.parametrize("quant", ["q8_0", "q4_0"])
-@pytest.mark.parametrize("window", [4, 6])
-def test_windowed_matches_expanded_turboquant(quant: str, window: int) -> None:
-    """Bitwise parity holds for TurboQuant K/V caches."""
+@pytest.mark.parametrize("head_size", [HEAD_SIZE, 512])
+@pytest.mark.parametrize(
+    "prefixes,windows,compact",
+    [
+        ([8192], [4], False),
+        ([8192], [6], False),
+        ([4096, 96], [4, 2], True),
+    ],
+    ids=["w4", "w6", "compact-skewed"],
+)
+def test_windowed_matches_expanded_turboquant(
+    quant: str, head_size: int, prefixes: list[int], windows: list[int], compact: bool
+) -> None:
+    """Bitwise parity holds for TurboQuant K/V caches across head sizes and
+    skewed compact Split-KV verification windows."""
     mx.random.seed(4)
+    ops = get_ops()
     num_kv_heads, num_q_heads = 8, 16
-    ctx = 8192
-    total_len = ctx + window
-    nblocks = (total_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+    lens = [p + w for p, w in zip(prefixes, windows, strict=True)]
+    total_q = sum(windows)
+    max_len = max(lens)
+    blocks_per_seq = (max_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+    nblocks = blocks_per_seq * len(windows)
     kv_len = nblocks * BLOCK_SIZE
-    k = mx.random.normal(shape=(kv_len, num_kv_heads, HEAD_SIZE)).astype(mx.float16)
-    v = mx.random.normal(shape=(kv_len, num_kv_heads, HEAD_SIZE)).astype(mx.float16)
-    query = mx.random.normal(shape=(window, num_q_heads, HEAD_SIZE)).astype(mx.float16)
+    k = mx.random.normal(shape=(kv_len, num_kv_heads, head_size)).astype(mx.float16)
+    v = mx.random.normal(shape=(kv_len, num_kv_heads, head_size)).astype(mx.float16)
+    query = mx.random.normal(shape=(total_q, num_q_heads, head_size)).astype(mx.float16)
     mx.eval(k, v, query)
     (k_packed, k_scale, k_zero), (v_packed, v_scale) = turbo_quant_encode(k, v, quant)
     sg = k_scale.shape[-1]
@@ -665,21 +687,24 @@ def test_windowed_matches_expanded_turboquant(quant: str, window: int) -> None:
     vs = v_scale.reshape(nblocks, BLOCK_SIZE, num_kv_heads, sg)
     kz = k_zero.reshape(nblocks, BLOCK_SIZE, num_kv_heads, sg)
     mx.eval(kc, vc, ks, vs, kz)
-    blocks = list(range(nblocks))
+    tables = [
+        list(range(s * blocks_per_seq, (s + 1) * blocks_per_seq))
+        for s in range(len(windows))
+    ]
 
-    def run_tq(tables, seq_lens, cu, wq):
-        out = get_ops().turboquant_paged_attention_primitive(
+    def run_tq(bt, seq_lens, cu, wq, **extra):
+        out = ops.turboquant_paged_attention_primitive(
             query,
             kc,
             vc,
             num_kv_heads,
-            HEAD_SIZE**-0.5,
+            head_size**-0.5,
             0.0,
-            mx.array(tables, dtype=mx.int32),
+            mx.array(bt, dtype=mx.int32),
             mx.array(seq_lens, dtype=mx.int32),
             mx.array(cu, dtype=mx.int32),
             BLOCK_SIZE,
-            total_len,
+            max_len,
             -1,
             ks,
             vs,
@@ -688,15 +713,32 @@ def test_windowed_matches_expanded_turboquant(quant: str, window: int) -> None:
             quant,
             v_bits=V_BITS,
             window_seqlen_q=wq,
+            **extra,
         )
         mx.eval(out)
         return out
 
-    expanded = run_tq(
-        [blocks] * window,
-        [ctx + j + 1 for j in range(window)],
-        list(range(window + 1)),
-        1,
-    )
-    windowed = run_tq([blocks], [total_len], [0, window], window)
+    exp_tables, exp_seq, exp_cu = [], [], [0]
+    for s, (p, w) in enumerate(zip(prefixes, windows, strict=True)):
+        for j in range(w):
+            exp_tables.append(tables[s])
+            exp_seq.append(p + j + 1)
+            exp_cu.append(exp_cu[-1] + 1)
+    win_cu = [0]
+    for w in windows:
+        win_cu.append(win_cu[-1] + w)
+    exp_extra: dict[str, object] = {}
+    win_extra: dict[str, object] = {}
+    if compact:
+        row_plan = ops.gqa_decode_length_plan(exp_seq)
+        exp_extra.update(
+            num_decode_requests=total_q,
+            num_decode_tokens=total_q,
+            max_decode_context_len=max_len,
+            gqa_length_plan=row_plan,
+        )
+        win_extra["gqa_length_plan"] = row_plan
+
+    expanded = run_tq(exp_tables, exp_seq, exp_cu, 1, **exp_extra)
+    windowed = run_tq(tables, lens, win_cu, max(windows), **win_extra)
     assert mx.array_equal(expanded, windowed)

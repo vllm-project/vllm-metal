@@ -578,7 +578,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         )
 
     def test_start_paged_forward_includes_scheduled_drafts(self, monkeypatch) -> None:
-        # The captured kwarg pins the merge_verify_windows -> prepare_grouped chain.
         runner = self._make_runner()
         runner.vllm_config = self._make_gemma4_mtp_config()
         runner._drafter = Gemma4MTPProposer(runner)
@@ -587,13 +586,10 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         captured: dict[str, object] = {}
 
-        def capture_prepare_grouped(
-            decode_info, prefill_info, block_sizes, *, merge_verify_windows, **_kwargs
-        ):
+        def capture_prepare_grouped(decode_info, prefill_info, block_sizes, **_kwargs):
             captured["decode_info"] = decode_info
             captured["prefill_info"] = prefill_info
             captured["block_size"] = block_sizes[0]
-            captured["merge_verify_windows"] = merge_verify_windows
 
         def fake_target_forward(
             input_ids, *, cache, collect_hidden_states, logits_indices=None
@@ -631,7 +627,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert captured["decode_info"] == [([[0, 1]], 1, 3)]
         assert captured["prefill_info"] == []
         assert captured["block_size"] == 4
-        assert captured["merge_verify_windows"] is True
         assert runner._execute_model_state is not None
         assert runner._execute_model_state.target_hidden_states is not None
         assert runner._execute_model_state.cu_seqlens == [0, 3]
@@ -653,10 +648,8 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         captured: dict[str, object] = {}
 
-        def capture_prepare_grouped(
-            decode_info, prefill_info, block_sizes, *, merge_verify_windows, **_kwargs
-        ):
-            del prefill_info, block_sizes, merge_verify_windows
+        def capture_prepare_grouped(decode_info, prefill_info, block_sizes, **_kwargs):
+            del prefill_info, block_sizes
             captured["decode_info"] = decode_info
 
         def fake_target_forward(
@@ -700,10 +693,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         captured: dict[str, object] = {}
 
-        def capture_prepare_grouped(
-            decode_info, prefill_info, block_sizes, *, merge_verify_windows, **_kwargs
-        ):
-            del merge_verify_windows
+        def capture_prepare_grouped(decode_info, prefill_info, block_sizes, **_kwargs):
             captured["decode_info"] = decode_info
             captured["prefill_info"] = prefill_info
             captured["block_size"] = block_sizes[0]
@@ -845,10 +835,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         captured: dict[str, object] = {}
 
-        def capture_prepare_grouped(
-            decode_info, prefill_info, block_sizes, *, merge_verify_windows, **_kwargs
-        ):
-            del merge_verify_windows
+        def capture_prepare_grouped(decode_info, prefill_info, block_sizes, **_kwargs):
             captured["decode_info"] = decode_info
             captured["prefill_info"] = prefill_info
             captured["block_size"] = block_sizes[0]
@@ -900,10 +887,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         captured: dict[str, object] = {}
 
-        def capture_prepare_grouped(
-            decode_info, prefill_info, block_sizes, *, merge_verify_windows, **_kwargs
-        ):
-            del merge_verify_windows
+        def capture_prepare_grouped(decode_info, prefill_info, block_sizes, **_kwargs):
             captured["decode_info"] = decode_info
             captured["prefill_info"] = prefill_info
             captured["block_size"] = block_sizes[0]
@@ -964,10 +948,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         captured: dict[str, object] = {}
 
-        def capture_prepare_grouped(
-            decode_info, prefill_info, block_sizes, *, merge_verify_windows, **_kwargs
-        ):
-            del merge_verify_windows
+        def capture_prepare_grouped(decode_info, prefill_info, block_sizes, **_kwargs):
             captured["decode_info"] = decode_info
             captured["prefill_info"] = prefill_info
             captured["block_size"] = block_sizes[0]
@@ -2692,133 +2673,26 @@ class TestStartPagedForwardSelectiveLogits:
         )
 
 
-class TestMergeVerifyWindows:
-    """merge_verify_windows derivation: the runtime decision behind which
-    models keep spec-verify windows merged (window mode) vs expanded.
-    Eligible uncompressed attention models merge verification windows by
-    default; model-class and cache-layout exclusions keep the expanded
-    per-token layout."""
+class TestHybridSpecWarmUpValidation:
+    """Warm-up rejects non-GDN hybrid speculative configurations before running
+    any dummy forward, while admitting GDN hybrids across supported head sizes."""
 
-    def test_true_by_default_for_plain_attention(self) -> None:
-        assert make_stub_runner().merge_verify_windows is True
-
-    def test_false_for_turboquant(self, monkeypatch) -> None:
-        monkeypatch.setattr(mr.get_config(), "turboquant", True)
-        assert make_stub_runner().merge_verify_windows is False
-
-    def test_false_for_mla(self) -> None:
-        runner = make_stub_runner(model_args={"kv_lora_rank": 512})
-        assert runner.merge_verify_windows is False
-
-    def test_false_for_hybrid_without_spec(self) -> None:
-        runner = make_stub_runner(is_hybrid=True)
-        assert runner.merge_verify_windows is False
-
-    def test_false_past_window_head_bound(self) -> None:
-        runner = make_stub_runner(
-            model_config=SimpleNamespace(
-                runner_type="generate", get_head_size=lambda: 512, is_hybrid=False
-            )
-        )
-        assert runner.merge_verify_windows is False
-
-
-class TestVerifyLayoutLog:
-    """With speculative decoding on, warm-up names the verify layout the
-    forward will use (``merge_verify_windows``) and why it stays expanded."""
-
-    def _warm_up(self, monkeypatch, runner, *, speculative: bool = True) -> list[str]:
+    def _warm_up(self, runner, *, speculative: bool = True) -> None:
         runner.vllm_config.speculative_config = (
             SimpleNamespace(method="ngram") if speculative else None
         )
         runner._dummy_forward_outputs = Mock(return_value=[])
         runner._paged_attention_runtime = Mock()
-        info = Mock()
-        monkeypatch.setattr(mr.logger, "info", info)
         runner.warm_up()
-        return [call.args[0] % call.args[1:] for call in info.call_args_list]
-
-    def test_window_layout(self, monkeypatch) -> None:
-        lines = self._warm_up(monkeypatch, make_stub_runner())
-
-        assert "Metal: spec-decode verify uses the window layout" in lines
-
-    @pytest.mark.parametrize(
-        ("turboquant", "runner_kwargs", "reason"),
-        [
-            (True, {}, "window mode does not support TurboQuant KV caches"),
-            (
-                False,
-                {"model_args": {"kv_lora_rank": 512}},
-                "window mode does not support MLA models",
-            ),
-            (
-                False,
-                {
-                    "model_config": SimpleNamespace(
-                        runner_type="generate",
-                        get_head_size=lambda: 512,
-                        is_hybrid=False,
-                    )
-                },
-                "head size 512 exceeds the window mode's 256",
-            ),
-        ],
-        ids=["turboquant", "mla", "head-size"],
-    )
-    def test_expanded_layout_names_the_reason(
-        self, monkeypatch, turboquant, runner_kwargs, reason
-    ) -> None:
-        monkeypatch.setattr(mr.get_config(), "turboquant", turboquant)
-
-        lines = self._warm_up(monkeypatch, make_stub_runner(**runner_kwargs))
-
-        assert (
-            f"Metal: spec-decode verify uses the expanded per-token layout ({reason})"
-            in lines
-        )
-
-    def test_hybrid_spec_forces_window_layout(self, monkeypatch) -> None:
-        runner = make_stub_runner(
-            is_hybrid=True,
-            hybrid_runtime_plan=make_gdn_hybrid_plan(
-                2,
-                [1],
-                conv_kernel_dim=4,
-                conv_dim=64,
-                num_v_heads=1,
-                value_head_dim=64,
-                key_head_dim=64,
-            ),
-        )
-        lines = self._warm_up(monkeypatch, runner)
-        assert "Metal: spec-decode verify uses the window layout" in lines
-
-    def test_non_gdn_hybrid_spec_rejects_before_warm_up(self, monkeypatch) -> None:
-        # The forced window layout is a GDN-family capability: other hybrid
-        # state families have no span staging to recover per-request slots.
-        runner = make_stub_runner(
-            is_hybrid=True,
-            hybrid_runtime_plan=make_nemotron_hybrid_plan("M*"),
-        )
-        with pytest.raises(
-            NotImplementedError,
-            match="window mode does not support non-GDN hybrid state families",
-        ):
-            self._warm_up(monkeypatch, runner)
-        runner._dummy_forward_outputs.assert_not_called()
-        runner._paged_attention_runtime.warm_up.assert_not_called()
 
     @pytest.mark.parametrize(
         ("config_head_size", "head_dims"),
-        [(512, []), (128, [128, 512])],
-        ids=["config-head-size", "per-layer-head-size"],
+        [(64, []), (512, []), (128, [128, 512])],
+        ids=["small-head", "wide-head", "mixed-head"],
     )
-    def test_hybrid_spec_rejects_unsupported_head_before_warm_up(
-        self, monkeypatch, config_head_size, head_dims
+    def test_gdn_hybrid_spec_admits_all_gqa_head_sizes(
+        self, config_head_size, head_dims
     ) -> None:
-        # Expanded rows lose the per-request state mapping; the head bound
-        # must reject the configuration before any warm-up forward runs.
         runner = make_stub_runner(
             model_config=SimpleNamespace(
                 runner_type="generate",
@@ -2836,25 +2710,29 @@ class TestVerifyLayoutLog:
                 key_head_dim=64,
             ),
         )
+        self._warm_up(runner)
+        runner._dummy_forward_outputs.assert_called_once()
+        runner._paged_attention_runtime.warm_up.assert_called_once()
+
+    def test_non_gdn_hybrid_spec_rejects_before_warm_up(self) -> None:
+        runner = make_stub_runner(
+            is_hybrid=True,
+            hybrid_runtime_plan=make_nemotron_hybrid_plan("M*"),
+        )
         with pytest.raises(
-            NotImplementedError, match="head size 512 exceeds the window mode's 256"
+            NotImplementedError,
+            match="GDN state family only",
         ):
-            self._warm_up(monkeypatch, runner)
+            self._warm_up(runner)
         runner._dummy_forward_outputs.assert_not_called()
         runner._paged_attention_runtime.warm_up.assert_not_called()
-        with pytest.raises(NotImplementedError, match="requires the GDN window layout"):
-            _ = runner.merge_verify_windows
 
-    @pytest.mark.parametrize("is_hybrid", [False, True])
-    def test_no_line_without_speculative_decoding(self, monkeypatch, is_hybrid) -> None:
+    def test_non_gdn_hybrid_without_spec_warms_up(self) -> None:
         runner = make_stub_runner(
-            model_config=SimpleNamespace(
-                runner_type="generate", get_head_size=lambda: 512, is_hybrid=is_hybrid
-            ),
+            is_hybrid=True,
+            hybrid_runtime_plan=make_nemotron_hybrid_plan("M*"),
         )
-        lines = self._warm_up(monkeypatch, runner, speculative=False)
-
-        assert not any("spec-decode verify" in line for line in lines)
+        self._warm_up(runner, speculative=False)
         runner._dummy_forward_outputs.assert_called_once()
         runner._paged_attention_runtime.warm_up.assert_called_once()
 

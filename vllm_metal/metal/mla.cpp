@@ -283,12 +283,14 @@ array mla_paged_attention_primitive_fn(
   const int64_t total_q_tokens = q_nope.shape(0);
   const int64_t num_heads = q_nope.shape(1);
   const int64_t num_seqs = cu_seqlens_q.shape(0) - 1;
+  const bool seqs_ok =
+      total_q_tokens == 0 ? num_seqs == 0 : (num_seqs > 0 && total_q_tokens >= num_seqs);
   if (q_pe.shape(0) != total_q_tokens || q_pe.shape(1) != num_heads ||
-      num_seqs < 0 || total_q_tokens != num_seqs ||
-      block_tables.shape(0) != num_seqs || context_lens.shape(0) != num_seqs) {
+      !seqs_ok || block_tables.shape(0) != num_seqs ||
+      context_lens.shape(0) != num_seqs) {
     throw std::runtime_error(
         "MLA kernel: decode inputs must agree on batch size and heads "
-        "(expected total_q_tokens == num_seqs)");
+        "(expected total_q_tokens >= num_seqs)");
   }
   if ((block_tables.dtype() != int32 && block_tables.dtype() != uint32) ||
       (context_lens.dtype() != uint32 && context_lens.dtype() != int32) ||
@@ -296,6 +298,21 @@ array mla_paged_attention_primitive_fn(
     throw std::runtime_error(
         "MLA kernel: metadata buffers must be int32/uint32 block_tables and "
         "context_lens and int32 cu_seqlens_q");
+  }
+  if (total_q_tokens > num_seqs) {
+    array cu = cu_seqlens_q;
+    cu.eval();
+    const int32_t* cu_data = cu.data<int32_t>();
+    if (cu_data[0] != 0 || cu_data[num_seqs] != total_q_tokens) {
+      throw std::runtime_error(
+          "MLA kernel: cu_seqlens_q must start at 0 and end at total_q_tokens");
+    }
+    for (int64_t i = 0; i < num_seqs; ++i) {
+      if (cu_data[i + 1] <= cu_data[i]) {
+        throw std::runtime_error(
+            "MLA kernel: cu_seqlens_q segments must be strictly positive");
+      }
+    }
   }
   auto prim = std::make_shared<MlaPagedAttentionPrimitive>(
       default_stream(Device::gpu), block_size, scale, heads_per_tg);

@@ -78,10 +78,11 @@ class PagedAttention {
 
   id<MTLComputePipelineState> gqa_decode_pipeline(
       const std::string& name, bool split, int kv_splits, bool use_softcap,
-      bool unit_stride) {
+      bool unit_stride, bool use_varlen_q = false) {
     const auto key = name + (split ? "_p1" : "_p0") +
         "_ks" + std::to_string(kv_splits) +
         (use_softcap ? "_sc1" : "_sc0") +
+        (use_varlen_q ? "_vq1" : "_vq0") +
         (unit_stride ? "_us1" : "_us0");
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
@@ -95,7 +96,7 @@ class PagedAttention {
     [constants setConstantValue:&zero type:MTLDataTypeInt atIndex:140];
     [constants setConstantValue:&no type:MTLDataTypeBool atIndex:141];
     [constants setConstantValue:&use_softcap type:MTLDataTypeBool atIndex:160];
-    [constants setConstantValue:&no type:MTLDataTypeBool atIndex:170];
+    [constants setConstantValue:&use_varlen_q type:MTLDataTypeBool atIndex:170];
     [constants setConstantValue:&unit_stride type:MTLDataTypeBool atIndex:180];
     NSError* error = nil;
     auto fn = [library_ newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]
@@ -228,13 +229,16 @@ class PagedAttention {
       TORCH_CHECK(k->size(0) == 0 && v->size(0) == 0,
                   "Empty slot_mapping cannot be paired with non-empty key/value");
     }
-    // Reuse the same GQA verification-window shader mode as the MLX launcher.
-    const bool window = tokens > seqs && window_seqlen_q > 1 &&
-        head_size <= VLLM_METAL_PA_WINDOW_MAX_HEAD;
+    // Reuse the same GQA verification-window routing as the MLX launcher:
+    // head_size <= 256 uses 2-row GqaWindow; 512 uses 1-row varlen GqaDecode.
+    const bool verify_window = tokens > seqs && window_seqlen_q > 1;
+    const bool window =
+        verify_window && head_size <= VLLM_METAL_PA_WINDOW_MAX_HEAD;
+    const bool varlen_decode = verify_window && !window;
     const int sub_windows = window
         ? (window_seqlen_q + kernels::kGqaWindowRows - 1) / kernels::kGqaWindowRows
         : 1;
-    const bool prefill = tokens > seqs && !window;
+    const bool prefill = tokens > seqs && !verify_window;
     const bool nax = prefill && nax_library_ != nil &&
         (head_size == 64 || head_size == 96 || head_size == 128 ||
          head_size == 256 || head_size == 512);
@@ -250,14 +254,14 @@ class PagedAttention {
           0, sliding_window >= 0 ? std::min(max_seq_len, sliding_window) : max_seq_len);
       int psize = 256;
       int kv_splits = 1;
-      if (!window && int64_t(seqs) * heads >= 33LL * cores && visible > 256) {
+      if (!verify_window && int64_t(tokens) * heads >= 33LL * cores && visible > 256) {
         psize = static_cast<int>(((visible + block_size - 1) / block_size) * block_size);
       } else {
         const int64_t work = int64_t(tokens) * (visible / 256);
         psize = (work * heads >= 33LL * cores) ? 256 : 128;
-        if (!window) {
+        if (!verify_window) {
           kv_splits = kernels::select_gqa_kv_splits(
-              heads, kv_heads, head_size, block_size, seqs, visible, cores);
+              heads, kv_heads, head_size, block_size, tokens, visible, cores);
         }
       }
       const bool long_split =
@@ -273,7 +277,7 @@ class PagedAttention {
       const bool split = parts > 1;
       if (split) kv_splits = 1;
       const bool use_softcap = softcap > 0.0;
-      const size_t max_shmem = tokens > 2 ? 8448 : 16640;
+      const size_t max_shmem = (!window && tokens > 2) ? 8448 : 16640;
       const int sub_group = kernels::select_gqa_sub_group(
           heads, kv_heads, kv_splits, head_size, max_shmem);
       const int num_head_groups = (heads + sub_group - 1) / sub_group;
@@ -284,7 +288,7 @@ class PagedAttention {
       auto attn = gqa_decode_pipeline(
           window ? kernels::gqa_window_name(dt, head_size, block_size)
                  : kernels::gqa_decode_name(dt, head_size, block_size),
-          split, kv_splits, use_softcap, unit_stride);
+          split, kv_splits, use_softcap, unit_stride, varlen_decode);
       TORCH_CHECK(static_cast<NSUInteger>(gqa_threads) <=
                       attn.maxTotalThreadsPerThreadgroup,
                   "MPS GQA attention needs ", gqa_threads,
@@ -337,9 +341,9 @@ class PagedAttention {
           scalar<int>(enc, 16, kc.stride(0)); scalar<int>(enc, 17, kc.stride(2));
           scalar<int>(enc, 19, sliding_window);
           if (split) scalar<int>(enc, 20, psize);
-          if (window) {
+          if (verify_window) {
             buffer(enc, 22, cu);
-            scalar<int>(enc, 23, sub_windows);
+            scalar<int>(enc, 23, window ? sub_windows : seqs);
           }
           [enc dispatchThreadgroups:MTLSizeMake(split ? parts : 1,
                                                 num_head_groups,

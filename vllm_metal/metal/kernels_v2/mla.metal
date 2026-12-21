@@ -108,9 +108,6 @@ template <typename T, int KV_LORA_RANK, int QK_ROPE_HEAD_DIM, int BLOCK_SIZE,
     uint3 threadgroups_per_grid [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  (void)cu_seqlens_q;
-  (void)num_seqs;
-
   constexpr int LATENT_DIM = KV_LORA_RANK + QK_ROPE_HEAD_DIM;
   constexpr int BD = NUM_SIMD_LANES;          // lanes per simdgroup
   constexpr int BN = NUM_THREADS / BD;        // simdgroups per threadgroup
@@ -137,9 +134,17 @@ template <typename T, int KV_LORA_RANK, int QK_ROPE_HEAD_DIM, int BLOCK_SIZE,
   const int lane = (int)simd_lid;
   const int sg = (int)simd_gid;
 
-  // P1 decode: q_token_idx == seq_idx (wrapper-enforced).
-  const int seq_idx = q_token_idx;
-  const int ctx_len = (int)context_lens[seq_idx];
+  const int total_q_tokens = (int)threadgroups_per_grid.y;
+  int seq_idx = q_token_idx;
+  int ctx_len = 0;
+  if (total_q_tokens == num_seqs) {
+    ctx_len = (int)context_lens[seq_idx];
+  } else {
+    seq_idx = find_seq_idx(cu_seqlens_q, q_token_idx, num_seqs);
+    const int q_seq_start = cu_seqlens_q[seq_idx];
+    const int q_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
+    ctx_len = (int)context_lens[seq_idx] - q_len + (q_token_idx - q_seq_start) + 1;
+  }
 
   const int token_start =
       USE_PARTITIONING ? partition_idx * PARTITION_SIZE : 0;
