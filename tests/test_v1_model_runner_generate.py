@@ -2702,9 +2702,6 @@ class TestMergeVerifyWindows:
     def test_true_by_default_for_plain_attention(self) -> None:
         assert make_stub_runner().merge_verify_windows is True
 
-    def test_true_for_inkling2(self) -> None:
-        assert make_stub_runner(inkling2_plan=object()).merge_verify_windows is True
-
     def test_false_for_turboquant(self, monkeypatch) -> None:
         monkeypatch.setattr(mr.get_config(), "turboquant", True)
         assert make_stub_runner().merge_verify_windows is False

@@ -661,7 +661,6 @@ def _whole_batch_decode_routing_kwargs(
         and num_decode == len(ctx.context_lens)
         and num_query_rows == ctx.num_decode_tokens
         and ctx.cu_seqlens is not None
-        and len(ctx.cu_seqlens) == num_decode + 1
     ):
         # Multi-request verification window batch: expand each request's causal
         # KV span into per-query-row lengths so skewed windows pack compact

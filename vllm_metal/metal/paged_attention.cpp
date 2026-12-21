@@ -823,12 +823,12 @@ static void dispatch_paged_attention_gqa(
             encoding.dt, metadata.head_size, metadata.block_size);
   std::string hash = name
       + (use_partitioning ? "_p1" : "_p0")
-      + (is_window ? "" : ("_ks" + std::to_string(kv_splits)))
+      + "_ks" + std::to_string(kv_splits)
       + (plan.compact ? "_compact1" : "_compact0")
       + std::string("_sk") + (producer_sinks ? "1" : "0")
       + "_qs" + (producer_query_sinks ? "1" : "0")
       + "_sc" + (use_softcap ? "1" : "0")
-      + (is_window ? "" : (std::string("_vq") + (use_varlen_q ? "1" : "0")))
+      + "_vq" + (use_varlen_q ? "1" : "0")
       + "_us" + (unit_stride ? "1" : "0")
       + "_rb" + std::to_string(bias_extent);
   const size_t max_shmem =
@@ -838,27 +838,19 @@ static void dispatch_paged_attention_gqa(
       metadata.head_size, max_shmem);
   const int num_head_groups = (metadata.num_heads + sub_group - 1) / sub_group;
   const int num_threads = 32 * sub_group * kv_splits;
-  auto* gkernel = is_window
-      ? encoding.device->get_kernel(
-            name, encoding.library, hash,
-            {{&use_partitioning,     MTL::DataType::DataTypeBool, NS::UInteger(10)},
-             {&producer_sinks,       MTL::DataType::DataTypeBool, NS::UInteger(40)},
-             {&plan.compact,         MTL::DataType::DataTypeBool, NS::UInteger(130)},
-             {&bias_extent,          MTL::DataType::DataTypeInt,  NS::UInteger(140)},
-             {&producer_query_sinks, MTL::DataType::DataTypeBool, NS::UInteger(141)},
-             {&use_softcap,          MTL::DataType::DataTypeBool, NS::UInteger(160)},
-             {&unit_stride,          MTL::DataType::DataTypeBool, NS::UInteger(180)}})
-      : encoding.device->get_kernel(
-            name, encoding.library, hash,
-            {{&use_partitioning,     MTL::DataType::DataTypeBool, NS::UInteger(10)},
-             {&kv_splits,            MTL::DataType::DataTypeInt,  NS::UInteger(15)},
-             {&producer_sinks,       MTL::DataType::DataTypeBool, NS::UInteger(40)},
-             {&plan.compact,         MTL::DataType::DataTypeBool, NS::UInteger(130)},
-             {&bias_extent,          MTL::DataType::DataTypeInt,  NS::UInteger(140)},
-             {&producer_query_sinks, MTL::DataType::DataTypeBool, NS::UInteger(141)},
-             {&use_softcap,          MTL::DataType::DataTypeBool, NS::UInteger(160)},
-             {&use_varlen_q,         MTL::DataType::DataTypeBool, NS::UInteger(170)},
-             {&unit_stride,          MTL::DataType::DataTypeBool, NS::UInteger(180)}});
+  // The window kernel reads neither kv_splits nor use_varlen_q; they are fixed
+  // at 1 and false above, so both kernels share one constant list.
+  auto* gkernel = encoding.device->get_kernel(
+      name, encoding.library, hash,
+      {{&use_partitioning,     MTL::DataType::DataTypeBool, NS::UInteger(10)},
+       {&kv_splits,            MTL::DataType::DataTypeInt,  NS::UInteger(15)},
+       {&producer_sinks,       MTL::DataType::DataTypeBool, NS::UInteger(40)},
+       {&plan.compact,         MTL::DataType::DataTypeBool, NS::UInteger(130)},
+       {&bias_extent,          MTL::DataType::DataTypeInt,  NS::UInteger(140)},
+       {&producer_query_sinks, MTL::DataType::DataTypeBool, NS::UInteger(141)},
+       {&use_softcap,          MTL::DataType::DataTypeBool, NS::UInteger(160)},
+       {&use_varlen_q,         MTL::DataType::DataTypeBool, NS::UInteger(170)},
+       {&unit_stride,          MTL::DataType::DataTypeBool, NS::UInteger(180)}});
   check_threadgroup_size(gkernel, num_threads, name);
 
   const int32_t window = plan.gqa_window;
@@ -1506,8 +1498,7 @@ array paged_attention_primitive_fn(
     const int num_q_heads = static_cast<int>(query.shape(1));
     const int head_size_q = static_cast<int>(query.shape(2));
     const bool has_prefill_q = total_q > num_segments;
-    const bool window_batch_q =
-        has_prefill_q && window_seqlen_q > 1 && head_size_q <= kWindowMaxHeadSize;
+    const bool window_batch_q = has_prefill_q && window_seqlen_q > 1;
     const bool dtype_supported =
         (query.dtype() == float16 || query.dtype() == bfloat16) &&
         query.dtype() == key_cache.dtype() &&

@@ -244,8 +244,9 @@ class DraftModelProposer(NoOwnKVProposer):
             # conditions, reduced to what can arise here: this proposer
             # patches drafts through `SDPAPagedAttentionRuntime`, so the
             # runner's MLA-native-decode and GDN-pure-decode arms are
-            # vacuous, and `_load_draft_model` resolves one uniform
-            # head_dim.  Only the decode kernel's head bound remains.
+            # vacuous; draft layers get a plain `AttentionSpec`, so the
+            # TurboQuant arm is too; and `_load_draft_model` resolves one
+            # uniform head_dim.  Only the decode kernel's head bound remains.
             merge_ingest_windows=dims.head_dim <= PA_WINDOW_MAX_HEAD_SIZE,
             allow_deferred_zero_k_ingest=allow_deferred_zero_k_ingest,
         )
