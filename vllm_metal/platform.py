@@ -124,6 +124,9 @@ class MetalPlatform(Platform):
     device_name: str = "cpu"  # PyTorch device name (use CPU for compatibility)
     device_type: str = "cpu"  # PyTorch device type (use CPU for compatibility)
     dispatch_key: str = "CPU"  # PyTorch dispatch key
+    # Metal/MPS does not use TorchInductor; eager avoids Inductor failures on
+    # upstream @torch.compile helpers (e.g. per_block_cast_to_fp8).
+    simple_compile_backend: str = "eager"
 
     # The MLX_MAX_MB_PER_BUFFER value this plugin installed, or ``None`` —
     # distinguishes a plugin default from a user export so reconfiguration

@@ -19,6 +19,47 @@ _MPS_WATERMARK_ENVS = (
     "PYTORCH_MPS_LOW_WATERMARK_RATIO",
     "PYTORCH_MPS_HIGH_WATERMARK_RATIO",
 )
+_SUPPORTED_MPS_QUANTIZATIONS = frozenset(
+    {
+        "fp8",
+        "fp8_per_tensor",
+        "fp8_per_channel",
+        "fp8_per_block",
+        "modelopt",
+    }
+)
+_COMPRESSED_TENSORS_FP8_STRATEGIES = frozenset({"tensor", "channel", "block"})
+
+
+def _is_supported_mps_quantization(model) -> bool:
+    quant = model.quantization
+    if quant is None:
+        return True
+    if getattr(model, "is_moe", False):
+        return False
+    if quant in _SUPPORTED_MPS_QUANTIZATIONS:
+        return True
+    if quant == "compressed-tensors":
+        qcfg = getattr(model.hf_config, "quantization_config", None)
+        if not isinstance(qcfg, dict):
+            return False
+        groups = qcfg.get("config_groups")
+        return (
+            isinstance(groups, dict)
+            and bool(groups)
+            and qcfg.get("format") == "float-quantized"
+            and qcfg.get("kv_cache_scheme") is None
+            and all(
+                isinstance(group, dict)
+                and isinstance(group.get("weights"), dict)
+                and group["weights"].get("type") == "float"
+                and group["weights"].get("num_bits") == 8
+                and group["weights"].get("strategy")
+                in _COMPRESSED_TENSORS_FP8_STRATEGIES
+                for group in groups.values()
+            )
+        )
+    return False
 
 
 def configure_mps(config, *, omni=False):
@@ -47,7 +88,7 @@ def configure_mps(config, *, omni=False):
             and config.cache_config.mamba_ssm_cache_dtype not in ("auto", "float32")
         )
         or model.use_mla
-        or model.quantization is not None
+        or not _is_supported_mps_quantization(model)
         or (model.runner_type != "generate" and not omni)
         or model.dtype not in (torch.float16, torch.bfloat16)
         or config.parallel_config.world_size != 1
@@ -57,7 +98,7 @@ def configure_mps(config, *, omni=False):
         or config.additional_config.get("turboquant", False)
     ):
         raise NotImplementedError(
-            "Experimental MPS requires an unquantized autoregressive "
+            "Experimental MPS requires an unquantized or dense FP8 autoregressive "
             "decoder or encoder-decoder model with a supported attention head "
             "size, optional ShortConv or Gated DeltaNet state, fp16/bf16, "
             "one GPU, and no LoRA/KV transfer."
