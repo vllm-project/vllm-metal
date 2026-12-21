@@ -1566,11 +1566,12 @@ class MetalModelRunner:
         # Prompt logprobs read every prompt row, so no forward path may prune rows.
         needs_prompt_logprob_rows = self._needs_prompt_logprob_rows(prefill_reqs)
 
+        merge_verify_windows = self.merge_verify_windows
         prepare_grouped(
             decode_info,
             prefill_info,
             self._paged_group_block_sizes,
-            merge_verify_windows=self.merge_verify_windows,
+            merge_verify_windows=merge_verify_windows,
             tq_prefill_workspace_bytes=self.tq_prefill_workspace_bytes,
             # LoRA routing covers every packed row, so pruning rows (Gemma 4
             # YOCO) would leave the adapter layers with fewer rows than routes.
@@ -1675,6 +1676,7 @@ class MetalModelRunner:
                     offset_caches,
                     prefill_reqs,
                     decode_segments,
+                    merge_verify_windows=merge_verify_windows,
                     hidden_states_only=logits_layout.indices is not None,
                 )
                 if logits_layout.indices is None:
@@ -2466,6 +2468,7 @@ class MetalModelRunner:
         prefill_reqs: list[PrefillRequest],
         decode_segments: tuple[PagedDecodeSegment, ...],
         *,
+        merge_verify_windows: bool,
         hidden_states_only: bool = False,
     ) -> tuple[Any, dict[str, int]]:
         """Run paged forward through ``adapter.call_lm`` with packed splice.
@@ -2487,10 +2490,9 @@ class MetalModelRunner:
         caller-supplied positions on mm segments and falls back to the
         int-offset arange path on text segments.
 
-        A speculative verify window (``num_query_tokens > 1``) is one
-        decode segment whose rows take consecutive positions, ``delta``
-        included for an mm request: the same positions the window's tokens
-        would get decoded one at a time.
+        Verification rows use the same positions as single-token decode.
+        Attention metadata expands the positions to one segment per row
+        when the verification window is not merged.
         """
         adapter = self._multimodal_adapter
         assert adapter is not None and adapter.forward_ready
@@ -2549,8 +2551,16 @@ class MetalModelRunner:
             seg_positions = mx.broadcast_to(
                 mx.array(offset_arr)[None, None, :], (3, 1, n)
             )
-            ctx_segment_positions.append(seg_positions if is_mm_decode else None)
-            ctx_segment_bidi.append(None)
+            num_attention_segments = 1 if merge_verify_windows else n
+            if not is_mm_decode:
+                ctx_segment_positions.extend([None] * num_attention_segments)
+            elif num_attention_segments == 1:
+                ctx_segment_positions.append(seg_positions)
+            else:
+                ctx_segment_positions.extend(
+                    mx.split(seg_positions, num_attention_segments, axis=2)
+                )
+            ctx_segment_bidi.extend([None] * num_attention_segments)
             position_ids_parts.append(seg_positions)
             cursor += n
 

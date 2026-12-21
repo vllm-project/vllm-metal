@@ -118,8 +118,10 @@ class _MmAdapter:
         visual_pos_masks: Any | None = None,
         deepstack_visual_embeds: Any | None = None,
     ) -> Any:
+        context = get_context()
         self.call_lm_calls.append(
             {
+                "segment_positions": context.segment_positions if context else None,
                 "input_ids": input_ids,
                 "inputs_embeds": inputs_embeds,
                 "cache": cache,
@@ -578,13 +580,18 @@ class TestMmDecodeSegmentPositions:
         # No visual mask positions on a decode token.
         assert call["visual_pos_masks"].tolist() == [[False]]
 
+    @pytest.mark.parametrize("merged", [False, True], ids=["expanded", "merged"])
     def test_verify_window_for_mm_request_gets_consecutive_positions(
         self,
+        monkeypatch,
+        merged,
     ) -> None:
+        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", str(int(merged)))
         # A verify window's rows take the positions its tokens would get
         # decoded one at a time: cache_start_pos + delta + arange(n).
         adapter = _MmAdapter()
         runner = _runner(adapter)
+        runner.head_dim_per_layer = [64]
         state = RequestState(
             token_ids=[1, 2, 3, 4, 5, 6],
             prompt_len=5,
@@ -615,10 +622,16 @@ class TestMmDecodeSegmentPositions:
         call = adapter.call_lm_calls[0]
         assert call["position_ids"].tolist() == [[[2, 3, 4, 5]]] * 3
         assert call["visual_pos_masks"].tolist() == [[False] * 4]
+        expected = [[2, 3, 4, 5]] if merged else [[2], [3], [4], [5]]
+        assert [pos.tolist() for pos in call["segment_positions"]] == [
+            [[rows]] * 3 for rows in expected
+        ]
 
     def test_text_verify_window_alongside_mm_prefill_keeps_text_positions(
         self,
+        monkeypatch,
     ) -> None:
+        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "0")
         # An mm prefill routes the whole batch through the mm path; a text
         # request's verify window riding along keeps plain positions and no
         # caller-supplied segment positions.
@@ -647,14 +660,6 @@ class TestMmDecodeSegmentPositions:
         runner._spec_decode_controller.build_decode_segments = MagicMock(
             return_value=(text_segment,)
         )
-        captured: dict[str, Any] = {}
-        original_call_lm = adapter.call_lm
-
-        def capturing_call_lm(*args, **kwargs):
-            captured["segment_positions"] = list(get_context().segment_positions)
-            return original_call_lm(*args, **kwargs)
-
-        adapter.call_lm = capturing_call_lm  # type: ignore[method-assign]
         mm_prefill = _mm_prefill(
             "req-mm",
             token_ids=[99, 99],
@@ -672,8 +677,8 @@ class TestMmDecodeSegmentPositions:
 
         call = adapter.call_lm_calls[0]
         assert call["position_ids"][:, :, :3].tolist() == [[[4, 5, 6]]] * 3
-        assert captured["segment_positions"][0] is None
-        assert captured["segment_positions"][1] is not None
+        assert call["segment_positions"][:3] == [None] * 3
+        assert call["segment_positions"][3].tolist() == [[[0, 1]]] * 3
 
 
 class TestMixedMmAndText:
