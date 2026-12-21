@@ -13,11 +13,10 @@
 // multi-sequence batches, mixed decode+prefill offsets, sliding windows,
 // softcap, and sinks. Invalid tail pairs are clamped to a valid row in the
 // prologue (and masked out at store), so both full and partial Q blocks run
-// the unguarded inner loop on every complete KV tile. Head size 256 pairs
-// simdgroups on 16 queries (BQ=32), splitting the 32 keys and exchanging FP32
-// scores in threadgroup memory so each group accumulates 128 output columns
-// (VD=8). Head size 512 uses two 256-column output slices (VD=16) to avoid
-// 32-fragment register spilling.
+// the unguarded inner loop on every complete KV tile. Head sizes 256 and 512
+// pair simdgroups on 16 queries (BQ=32), splitting the 32 keys and exchanging
+// FP32 scores in threadgroup memory so each group accumulates half the output
+// columns (VD=8 or 16; a full 512-column accumulator would spill).
 //
 // Each 16-row K/V fragment is two 8-token page-local loads. Block sizes
 // 8/16/32 therefore need four block-table lookups per 32-token KV tile.
@@ -413,11 +412,11 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     uint3 tgp [[threadgroup_position_in_grid]],
     uint sg_idx [[simdgroup_index_in_threadgroup]])
 {
-  constexpr bool SPLIT_KEYS = HEAD_SIZE == 256;
+  // Match nax_bq in paged_attention_kernels.h.
+  constexpr bool SPLIT_KEYS = HEAD_SIZE >= 256;
   constexpr int BQ = SPLIT_KEYS ? 32 : 64;
   constexpr int TILE_KV = 32;  // 2 K fragments of 16 tokens
-  constexpr int VALUE_SIZE =
-      SPLIT_KEYS ? 128 : (HEAD_SIZE == 512 ? 256 : HEAD_SIZE);
+  constexpr int VALUE_SIZE = SPLIT_KEYS ? HEAD_SIZE / 2 : HEAD_SIZE;
   constexpr int VD = VALUE_SIZE / 16;
   static_assert(HEAD_SIZE % 16 == 0, "HEAD_SIZE must be a multiple of 16");
   static_assert(VALUE_SIZE % 32 == 0 && HEAD_SIZE % VALUE_SIZE == 0,
@@ -430,7 +429,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
   // pair-blocks of the leading decode rows.
   const int q_block_global_idx = int(tgp.y) + q_block_offset;
   const int sg = SPLIT_KEYS ? int(sg_idx) / 2 : int(sg_idx);
-  const int v_slice = SPLIT_KEYS ? (int(sg_idx) & 1) : int(tgp.z);
+  const int v_slice = SPLIT_KEYS ? (int(sg_idx) & 1) : 0;
   const uint slot = 32 * sg + __metal_get_thread_index_in_simdgroup(ushort());
   threadgroup float4 exchange[SPLIT_KEYS ? BQ * TILE_KV / 4 : 1];
   const long kv_token_stride = long(num_kv_heads) * kv_head_stride;

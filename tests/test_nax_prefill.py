@@ -66,7 +66,8 @@ def test_nax_translated_pages_match_compact_cache(
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-def test_nax_d256_key_halves_match_fp32(nax_prefill, dtype):
+@pytest.mark.parametrize("head_size", [256, 512])
+def test_nax_paired_key_halves_match_fp32(nax_prefill, dtype, head_size):
     """Guarded last-tile key halves (1, 16, 17, 32 valid keys) match FP32."""
     out, ref = _run_primitive(
         [97, 112, 113, 128],
@@ -76,7 +77,7 @@ def test_nax_d256_key_halves_match_fp32(nax_prefill, dtype):
         query_lens=[13, 5, 7, 4],
         num_query_heads=10,
         num_kv_heads=2,
-        head_size=256,
+        head_size=head_size,
         block_size=8,
         sliding_window=64,
         softcap=30.0,

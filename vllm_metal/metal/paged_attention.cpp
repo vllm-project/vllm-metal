@@ -350,7 +350,6 @@ static void dispatch_paged_attention_nax(
         "(" + std::to_string(total_pair_blocks) + ")");
   }
 
-  const int value_slices = kernels::nax_value_slices(head_size);
   const std::string dt = dtype_to_metal(query.dtype());
   const std::string base_kname = kernels::nax_name(dt, head_size, block_size);
   bool use_sinks = sinks != nullptr;
@@ -373,8 +372,7 @@ static void dispatch_paged_attention_nax(
     enc.set_input_array(*sinks, 18);
   }
   enc.dispatch_threadgroups(
-      MTL::Size::Make(num_kv_heads, total_pair_blocks - pair_block_offset,
-                      value_slices),
+      MTL::Size::Make(num_kv_heads, total_pair_blocks - pair_block_offset, 1),
       MTL::Size::Make(kernels::kNaxThreads, 1, 1));
 }
 

@@ -173,12 +173,9 @@ inline bool gqa_kv_splits_cover(int kv_splits, int64_t visible_bound) {
 inline constexpr int kNaxBQ = 64;        // default (token, head) pairs per TG
 inline constexpr int kNaxThreads = 128;  // 4 simdgroups x 32 lanes
 
+// Match SPLIT_KEYS in pagedattention_nax.metal.
 inline constexpr int nax_bq(int head_size) {
-  return head_size == 256 ? kNaxBQ / 2 : kNaxBQ;
-}
-
-inline constexpr int nax_value_slices(int head_size) {
-  return head_size == 512 ? 2 : 1;
+  return head_size >= 256 ? kNaxBQ / 2 : kNaxBQ;
 }
 
 // Match first_q_block in utils.metal for both the grid and the decode prefix.

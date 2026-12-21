@@ -25,8 +25,8 @@ example, MLX sends multimodal prefix ranges to tiled prefill.
 ### How a query maps to the grid
 
 Let `G = query_heads / kv_heads`. Each threadgroup handles one KV head (x)
-and one tile of `BQ` rows (y), where `BQ = 32` for head size 256 and `64`
-otherwise. Each row is a `(token, local head)` pair. If `G` does not divide
+and one tile of `BQ` rows (y), where `BQ = 32` for head sizes 256 and 512
+and `64` otherwise. Each row is a `(token, local head)` pair. If `G` does not divide
 `BQ`, the heads of one token can span two tiles.
 
 The host's `nax_pair_blocks` and the shader's `first_q_block` in
@@ -45,13 +45,11 @@ Q or KV.
 - Within a partial query tile, inactive rows read a valid query and skip
   the store. Only the final incomplete KV tile needs guarded loads.
   Causal and sliding-window masks still apply.
-- For head size 256, pairs of SIMD groups share 16 rows (`BQ = 32`), split
-  the 32 keys during QK, exchange FP32 scores in 4 KiB of threadgroup
-  memory, and each accumulate 128 output columns.
-- For head size 512, both launchers use two 256-column output slices (z).
-  Each threadgroup keeps half the output accumulators at the cost of
-  repeating QK and softmax. The groups write disjoint columns, so no
-  reduction is needed. Other head sizes use one slice.
+- For head sizes 256 and 512, pairs of SIMD groups share 16 rows
+  (`BQ = 32`), split the 32 keys during QK, exchange FP32 scores in 4 KiB
+  of threadgroup memory, and each accumulate half the output columns. QK
+  runs once, and the groups write disjoint columns, so no reduction is
+  needed.
 
 ## Finding a shader
 
