@@ -16,6 +16,8 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
 Release wheels include both native launchers and the shared Metal shaders;
 no compiler is needed. Source checkouts use the [development setup](CONTRIBUTING.md#development-setup).
 Use unquantized FP16/BF16 checkpoints.
+MoE models with SiLU experts and softmax top-k routing run their experts in
+PyTorch operations; decode is slower than on MLX.
 Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,
 `allowed_token_ids`, `logit_bias`, `min_tokens`, `repetition_penalty`,
 `frequency_penalty`, and `presence_penalty` are supported. Output-token and

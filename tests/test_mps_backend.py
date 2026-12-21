@@ -1490,3 +1490,38 @@ def test_mrope_decode_positions_follow_token_order(mapping):
     )
     expected = [20 + [3, 7][mapping[0]], 10 + [3, 7][mapping[1]]]
     assert state.get_positions(2).tolist() == [expected] * 3
+
+
+@pytest.mark.parametrize("num_tokens", [1, 33], ids=["decode", "prefill"])
+def test_moe_experts_match_per_token_reference(num_tokens):
+    """Routing and the per-expert GEMMs equal running each token's experts."""
+    from torch.nn.functional import silu
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+    )
+
+    from vllm_metal.pytorch_backend.moe import MPSExperts, topk_softmax
+
+    torch.manual_seed(0)
+    num_experts, topk, hidden, intermediate = 6, 2, 16, 8
+    w1 = torch.randn(num_experts, 2 * intermediate, hidden)
+    w2 = torch.randn(num_experts, hidden, intermediate)
+    x = torch.randn(num_tokens, hidden)
+    logits = torch.randn(num_tokens, num_experts)
+    weights = torch.empty(num_tokens, topk)
+    ids = torch.empty(num_tokens, topk, dtype=torch.int32)
+    topk_softmax(weights, ids, None, logits, renormalize=True)
+
+    expected = torch.zeros(num_tokens, hidden)
+    for token, top in enumerate(logits.topk(topk).indices):
+        for expert, weight in zip(top, logits[token, top].softmax(-1), strict=True):
+            gate, up = (w1[expert] @ x[token]).chunk(2)
+            expected[token] += weight * (w2[expert] @ (silu(gate) * up))
+
+    experts = MPSExperts.__new__(MPSExperts)
+    experts.quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
+    out = torch.empty(num_tokens, hidden, device="mps")
+    args = (t.to("mps") for t in (x, w1, w2, weights, ids))
+    experts.apply(out, *args, MoEActivation.SILU, num_experts, *[None] * 6, False)
+    torch.testing.assert_close(out.cpu(), expected, rtol=1e-4, atol=1e-4)

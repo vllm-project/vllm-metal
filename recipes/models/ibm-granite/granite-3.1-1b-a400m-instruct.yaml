@@ -1,0 +1,82 @@
+meta:
+  title: Granite-3.1-1B-A400M-Instruct
+  slug: granite-3.1-1b-a400m-instruct
+  provider: IBM Granite
+  description: Run IBM's 1B mixture-of-experts Granite 3.1 text model on Apple Silicon.
+  date_added: "2026-12-21"
+  date_updated: "2026-12-21"
+  tasks:
+    - text
+  hardware:
+    apple_16gb: supported
+    apple_32gb: supported
+
+model:
+  model_id: ibm-granite/granite-3.1-1b-a400m-instruct
+  min_vllm_version: "0.35.0"
+  architecture: moe
+  parameter_count: 1.3B
+  active_parameters: 400M
+  context_length: 131072
+  base_args:
+    - --host
+    - "127.0.0.1"
+    - --max-model-len
+    - "4096"
+  install:
+    pip:
+      note: Requires Apple Silicon and macOS 15 or later. Install vLLM Metal.
+      command: |
+        curl -fsSL https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh | bash
+        source ~/.venv-vllm-metal/bin/activate
+    docker: false
+
+variants:
+  default:
+    label: MLX BF16
+    precision: bf16
+    # ceil(2,670,000,000 checkpoint bytes / 1e9 * 1.2), not a serving budget.
+    vram_minimum_gb: 4
+    description: The original BF16 weights on the default MLX backend.
+    supported_hardware: [apple_16gb, apple_32gb]
+  mps_bf16:
+    label: PyTorch MPS BF16
+    precision: bf16
+    vram_minimum_gb: 4
+    description: The same weights on the experimental PyTorch MPS backend.
+    supported_hardware: [apple_16gb, apple_32gb]
+    extra_args: [--dtype, bfloat16, --no-enable-prefix-caching]
+    extra_env:
+      VLLM_METAL_BACKEND: mps
+      PYTORCH_ENABLE_MPS_FALLBACK: "0"
+
+compatible_strategies:
+  - single_node_tp
+
+notes:
+  - title: Backends on Metal
+    when:
+      hardware: [apple_16gb, apple_32gb]
+    body: |
+      - The first run downloads about 2.7 GB.
+      - Both variants were run on an M5 Pro with 24 GB of unified memory at
+        `--max-model-len 4096`.
+      - MLX is the faster backend for this model. PyTorch MPS runs the experts
+        in PyTorch operations and was run with prefix caching off.
+
+guide: |
+  ## Overview
+
+  Granite-3.1-1B-A400M-Instruct is a mixture-of-experts text model: 32 experts
+  per layer, 8 active per token. On a Mac it serves from the original BF16
+  checkpoint on either vLLM Metal backend.
+
+  ## Prerequisites
+
+  - Apple Silicon Mac with macOS 15 or later
+  - vLLM Metal with vLLM >= 0.35.0
+
+  ## References
+
+  - [Model card](https://huggingface.co/ibm-granite/granite-3.1-1b-a400m-instruct)
+  - [PyTorch MPS backend](https://docs.vllm.ai/projects/vllm-metal/en/latest/pytorch-mps/)
