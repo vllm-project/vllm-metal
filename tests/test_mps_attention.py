@@ -339,3 +339,164 @@ def test_mps_cross_attention_through_upstream_builder():
 
     step([1, 4], [7, 4], k_new.to("mps"), v_new.to("mps"))
     step([1, 1], [8, 5], None, None)
+
+
+def _make_cu_seqlens(lens: list[int], device: str = "mps") -> torch.Tensor:
+    cu = [0]
+    for length in lens:
+        cu.append(cu[-1] + length)
+    return torch.tensor(cu, dtype=torch.int32, device=device)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.bfloat16, torch.float16, torch.float32],
+    ids=["bf16", "fp16", "fp32"],
+)
+@pytest.mark.parametrize(
+    "lens",
+    [
+        None,
+        [91],
+        [91] * 4,
+        [104, 91] * 8,
+        [104, 104, 104, 78],
+        [104, 52, 104, 17, 52],
+        [104, 0, 91, 0, 104, 91],
+        [0, 0],
+    ],
+    ids=[
+        "none",
+        "single",
+        "uniform",
+        "alternating",
+        "contig_prefix",
+        "irregular",
+        "zero_segments",
+        "all_zero",
+    ],
+)
+def test_mps_torch_sdpa_wrapper_parity(dtype, lens):
+    """Dispatched MPS SDPA matches upstream exactly across window layouts."""
+    from vllm.v1.attention.ops import vit_attn_wrappers
+
+    from vllm_metal.pytorch_backend.bindings import install
+
+    install()
+    torch.manual_seed(0)
+    num_heads, head_dim = 14, 64
+    seq_len = 91 if lens is None else sum(lens)
+    # Match Qwen3OmniMoeAudioAttention's strided Q/K/V views from packed QKV.
+    qkv = torch.randn(seq_len, 3 * num_heads * head_dim, dtype=dtype, device="mps")
+    q, k, v = (x.view(1, seq_len, num_heads, head_dim) for x in qkv.chunk(3, dim=-1))
+    cu_seqlens = None if lens is None else _make_cu_seqlens(lens)
+    scale = head_dim**-0.5
+
+    expected = vit_attn_wrappers.torch_sdpa_wrapper(
+        q, k, v, scale=scale, cu_seqlens=cu_seqlens
+    )
+    actual = vit_attn_wrappers.vit_torch_sdpa_wrapper(
+        q, k, v, scale=scale, cu_seqlens=cu_seqlens
+    )
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("lens", [[32, 32], [32, 19, 32, 19]], ids=["uniform", "mixed"])
+def test_mps_torch_sdpa_wrapper_batch_and_gqa_parity(lens):
+    """Batched windows preserve bsz > 1, custom scale, and enable_gqa parity."""
+    from vllm.v1.attention.ops import vit_attn_wrappers
+
+    from vllm_metal.pytorch_backend.bindings import install
+
+    install()
+    torch.manual_seed(3)
+    bsz, seq_len, num_q_heads, num_kv_heads, head_dim = 2, sum(lens), 8, 2, 64
+    q = torch.randn(
+        bsz, seq_len, num_q_heads, head_dim, dtype=torch.bfloat16, device="mps"
+    )
+    k = torch.randn(
+        bsz, seq_len, num_kv_heads, head_dim, dtype=torch.bfloat16, device="mps"
+    )
+    v = torch.randn(
+        bsz, seq_len, num_kv_heads, head_dim, dtype=torch.bfloat16, device="mps"
+    )
+    cu_seqlens = _make_cu_seqlens(lens)
+    scale = 0.1
+
+    expected = vit_attn_wrappers.torch_sdpa_wrapper(
+        q, k, v, scale=scale, cu_seqlens=cu_seqlens, enable_gqa=True
+    )
+    actual = vit_attn_wrappers.vit_torch_sdpa_wrapper(
+        q, k, v, scale=scale, cu_seqlens=cu_seqlens, enable_gqa=True
+    )
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_mps_torch_sdpa_wrapper_cu_seqlens_cache(monkeypatch):
+    """Plan cache reuses per pass, works in inference_mode, invalidates, and frees."""
+    import gc
+    import weakref
+
+    from vllm.v1.attention.ops import vit_attn_wrappers
+
+    from vllm_metal.pytorch_backend import attention
+    from vllm_metal.pytorch_backend.bindings import install
+
+    install()
+    monkeypatch.setattr(attention, "_CU_SEQLENS_CACHE", None)
+    build_calls = 0
+    real_build = attention._build_window_plan
+
+    def spy_build(cu_seqlens, device):
+        nonlocal build_calls
+        build_calls += 1
+        return real_build(cu_seqlens, device)
+
+    monkeypatch.setattr(attention, "_build_window_plan", spy_build)
+    torch.manual_seed(7)
+    num_heads, head_dim = 4, 64
+    q = torch.randn(1, 208, num_heads, head_dim, dtype=torch.bfloat16, device="mps")
+    k = torch.randn(1, 208, num_heads, head_dim, dtype=torch.bfloat16, device="mps")
+    v = torch.randn(1, 208, num_heads, head_dim, dtype=torch.bfloat16, device="mps")
+    cu_seqlens = _make_cu_seqlens([104, 104])
+    cu_ref = weakref.ref(cu_seqlens)
+
+    for _ in range(3):
+        vit_attn_wrappers.vit_torch_sdpa_wrapper(q, k, v, cu_seqlens=cu_seqlens)
+    assert build_calls == 1
+
+    # In-place mutation bumps _version and must rebuild the cached plan.
+    cu_seqlens[1] = 52
+    actual = vit_attn_wrappers.vit_torch_sdpa_wrapper(q, k, v, cu_seqlens=cu_seqlens)
+    expected = vit_attn_wrappers.torch_sdpa_wrapper(q, k, v, cu_seqlens=cu_seqlens)
+    assert build_calls == 2
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    # Inference tensors do not track _version; cache must still hit without error.
+    with torch.inference_mode():
+        cu_inf = _make_cu_seqlens([104, 52, 52])
+        cu_inf_ref = weakref.ref(cu_inf)
+        for _ in range(2):
+            actual_inf = vit_attn_wrappers.vit_torch_sdpa_wrapper(
+                q, k, v, cu_seqlens=cu_inf
+            )
+        expected_inf = vit_attn_wrappers.torch_sdpa_wrapper(q, k, v, cu_seqlens=cu_inf)
+    assert build_calls == 3
+    torch.testing.assert_close(actual_inf, expected_inf, atol=0, rtol=0)
+
+    # A freshly allocated cu_seqlens invalidates the prior entry.
+    cu_new = _make_cu_seqlens([104, 104])
+    vit_attn_wrappers.vit_torch_sdpa_wrapper(q, k, v, cu_seqlens=cu_new)
+    assert build_calls == 4
+
+    del cu_seqlens, cu_inf, cu_new
+    gc.collect()
+    assert cu_ref() is None
+    assert cu_inf_ref() is None
+    assert attention._CU_SEQLENS_CACHE is None

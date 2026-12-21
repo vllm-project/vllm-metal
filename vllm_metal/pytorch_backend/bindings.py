@@ -85,8 +85,8 @@ def install_omni():
 
 
 def install():
+    import vllm.v1.attention.ops.vit_attn_wrappers  # noqa: F401
     from vllm.model_executor.layers.mamba.short_conv import ShortConv
-    from vllm.v1.attention.ops import vit_attn_wrappers
     from vllm.v1.worker.gpu import buffer_utils, model_runner
     from vllm.v1.worker.gpu.sample import (
         logit_bias,
@@ -97,7 +97,7 @@ def install():
         states,
     )
 
-    from vllm_metal.pytorch_backend import runtime, sampling
+    from vllm_metal.pytorch_backend import attention, runtime, sampling
     from vllm_metal.pytorch_backend.models.qwen3_5 import install as install_qwen3_5
 
     if getattr(buffer_utils, "_metal_installed", False):
@@ -110,10 +110,10 @@ def install():
 
     install_qwen3_5()
 
-    # Vision encoders call this op. Upstream registers it for the platform's
-    # CPU dispatch key only; its Torch body runs on MPS unchanged.
+    # Multimodal encoders call this op. Upstream registers it for the platform's
+    # CPU dispatch key only and loops per window with a host sync per layer.
     torch.library.impl("vllm::torch_sdpa_wrapper", "MPS")(
-        vit_attn_wrappers.torch_sdpa_wrapper
+        attention.mps_torch_sdpa_wrapper
     )
     # Same for the MoE forward ops; importing moe registers the MPS experts.
     import vllm._custom_ops as custom_ops
