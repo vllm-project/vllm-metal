@@ -322,7 +322,7 @@ static void bind_paged_attn_buffers(
   enc.set_bytes(sliding_window_i, 21);
 }
 
-// NAX packs (token, local head) pairs into 64-row tiles per KV head.
+// NAX packs (token, local head) pairs into BQ-row tiles per KV head.
 static void dispatch_paged_attention_nax(
     array& out, const array& query,
     const array& key_cache, const array& value_cache,
@@ -340,9 +340,9 @@ static void dispatch_paged_attention_nax(
   const int num_seqs = static_cast<int>(cu_seqlens_q.shape(0)) - 1;
   const int group_size = num_heads / num_kv_heads;
   const int total_pair_blocks =
-      kernels::nax_pair_blocks(total_q_tokens, group_size, num_seqs);
-  const int pair_block_offset =
-      kernels::nax_pair_blocks(num_decode_tokens, group_size, num_decode_requests);
+      kernels::nax_pair_blocks(total_q_tokens, group_size, num_seqs, head_size);
+  const int pair_block_offset = kernels::nax_pair_blocks(
+      num_decode_tokens, group_size, num_decode_requests, head_size);
   if (pair_block_offset < 0 || pair_block_offset > total_pair_blocks) {
     throw std::invalid_argument(
         "dispatch_paged_attention_nax: pair_block_offset (" +

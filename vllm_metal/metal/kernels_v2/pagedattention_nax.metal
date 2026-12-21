@@ -2,19 +2,22 @@
 // NAX (M5 tensor-unit) unified paged prefill attention. Portions adapted from
 // MLX steel_attention_nax (MIT, Copyright © 2025 Apple Inc.).
 //
-// QK^T and PV use MPP 16x32x16 matmul2d operations. Q/K/V move directly from
+// QK^T and PV use MPP matmul2d operations. Q/K/V move directly from
 // device memory to register fragments without threadgroup staging.
 // relaxed_precision=true is required by the cooperative-tensor register layout
 // mirrored in nax_coord(); it also truncates the fp32 P operand of PV.
 //
-// Each threadgroup owns one KV head and BQ=64 token-major (tok, local_head)
-// query pairs (4 simdgroups x 16 pairs), sharing every 32-token KV tile across
-// all 4 simdgroups in L1 for any GQA ratio (G >= 1), varlen multi-sequence
-// batches, mixed decode+prefill offsets, sliding windows, softcap, and sinks.
-// Invalid tail pairs are clamped to a valid row in the prologue (and masked out
-// at store), so both full and partial Q blocks run the unguarded inner loop on
-// every complete KV tile. Head size 512 always uses two 256-column output
-// slices (VD=16) to avoid 32-fragment register spilling.
+// Each threadgroup owns one KV head and BQ token-major (tok, local_head)
+// query pairs across 4 simdgroups (BQ=64 by default, 16 pairs per simdgroup),
+// sharing every 32-token KV tile in L1 for any GQA ratio (G >= 1), varlen
+// multi-sequence batches, mixed decode+prefill offsets, sliding windows,
+// softcap, and sinks. Invalid tail pairs are clamped to a valid row in the
+// prologue (and masked out at store), so both full and partial Q blocks run
+// the unguarded inner loop on every complete KV tile. Head size 256 pairs
+// simdgroups on 16 queries (BQ=32), splitting the 32 keys and exchanging FP32
+// scores in threadgroup memory so each group accumulates 128 output columns
+// (VD=8). Head size 512 uses two 256-column output slices (VD=16) to avoid
+// 32-fragment register spilling.
 //
 // Each 16-row K/V fragment is two 8-token page-local loads. Block sizes
 // 8/16/32 therefore need four block-table lookups per 32-token KV tile.
@@ -80,6 +83,35 @@ METAL_FUNC void nax_mma(thread nax_frag8<CT>& Cn0, thread nax_frag8<CT>& Cn1,
   }
 }
 
+// C[16x16] += Q[16x32] @ K[16x32]^T, one simdgroup.
+template <typename T>
+METAL_FUNC void nax_qk_16x16(
+    thread nax_frag8<float>& scores,
+    const thread metal::vec<T, 16>& q,
+    const thread metal::vec<T, 16>& k) {
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16, 16, 32,
+      /*transpose_left=*/false, /*transpose_right=*/true,
+      /*relaxed_precision=*/true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto a = op.template get_left_input_cooperative_tensor<T, T, float>();
+  auto b = op.template get_right_input_cooperative_tensor<T, T, float>();
+  auto c = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(a)>,
+      metal::remove_addrspace_t<decltype(b)>, float>();
+#pragma clang loop unroll(full)
+  for (short j = 0; j < 16; j++) {
+    a[j] = q[j];
+    b[j] = k[j];
+  }
+#pragma clang loop unroll(full)
+  for (short j = 0; j < 8; j++) c[j] = scores[j];
+  op.run(a, b, c);
+#pragma clang loop unroll(full)
+  for (short j = 0; j < 8; j++) scores[j] = c[j];
+}
+
 struct NaxMaxOp {
   METAL_FUNC static float apply(float a, float b) { return metal::max(a, b); }
 };
@@ -108,7 +140,7 @@ METAL_FUNC void nax_row_reduce(const thread nax_frag8<float>& f,
 // blocks, since invalid Q rows are clamped in the prologue). GUARDED=true
 // handles only the final partial KV tile when seq_len is not a multiple of 32.
 template <typename T, int HEAD_SIZE, int BLOCK_SIZE, bool GUARDED,
-          int VALUE_SIZE>
+          int VALUE_SIZE, bool SPLIT_KEYS>
 METAL_FUNC void nax_kv_tile(
     const int tile_start,
     const thread metal::array<const device T *, 2> &q_row,
@@ -131,10 +163,15 @@ METAL_FUNC void nax_kv_tile(
     const int sliding_window,
     thread nax_frag8<float> *Otile,
     thread float *max_score,
-    thread float *sum_score) {
+    thread float *sum_score,
+    threadgroup float4 *exchange,
+    uint slot,
+    int side) {
   constexpr int TILE_KV = 32;
   constexpr int TD = HEAD_SIZE / 16;
   constexpr int VD = VALUE_SIZE / 16;
+  static_assert(!SPLIT_KEYS || (TD % 2 == 0 && VD >= 8 && VD % 4 == 0),
+                "paired groups require 32-dim QK steps and a PV midpoint barrier");
   using T4 = metal::vec<T, 4>;
 
   // Resolve the tile's 4 half-bases (one block lookup each) and fold in
@@ -166,30 +203,69 @@ METAL_FUNC void nax_kv_tile(
   // is clamped to a valid pair in the prologue so Q loads are always in bounds.
   nax_frag8<float> S0 = nax_frag8<float>(0.0f);
   nax_frag8<float> S1 = nax_frag8<float>(0.0f);
+  if constexpr (SPLIT_KEYS) {
 #pragma clang loop unroll_count(4)
-  for (short id = 0; id < TD; id++) {
-    nax_frag8<T> Qf, K0, K1;
+    for (short id = 0; id < TD; id += 2) {
+      metal::vec<T, 16> Qf, Kf;
 #pragma clang loop unroll(full)
-    for (short i = 0; i < 2; i++) {
-      const T4 qv = *(const device T4 *)(q_row[i] + id * 16);
-      T4 k0, k1;
-      if (GUARDED) {
-        // K frag 0 rows 0-15 = halves {0,1}; frag 1 rows 16-31 = {2,3}.
-        k0 = kv_ok[i] ? *(const device T4 *)(k_row[i] + id * 16) : T4(T(0));
-        k1 = kv_ok[2 + i]
-            ? *(const device T4 *)(k_row[2 + i] + id * 16) : T4(T(0));
-      } else {
-        k0 = *(const device T4 *)(k_row[i] + id * 16);
-        k1 = *(const device T4 *)(k_row[2 + i] + id * 16);
-      }
+      for (short sub = 0; sub < 2; sub++) {
 #pragma clang loop unroll(full)
-      for (short j = 0; j < 4; j++) {
-        Qf[i * 4 + j] = qv[j];
-        K0[i * 4 + j] = k0[j];
-        K1[i * 4 + j] = k1[j];
+        for (short i = 0; i < 2; i++) {
+          const short off = (id + sub) * 16;
+          const short h = short(2 * side + i);
+          const T4 qv = *(const device T4 *)(q_row[i] + off);
+          const T4 k = (!GUARDED || kv_ok[h])
+              ? *(const device T4 *)(k_row[h] + off) : T4(T(0));
+#pragma clang loop unroll(full)
+          for (short j = 0; j < 4; j++) {
+            Qf[sub * 8 + i * 4 + j] = qv[j];
+            Kf[sub * 8 + i * 4 + j] = k[j];
+          }
+        }
       }
+      nax_qk_16x16<T>(S0, Qf, Kf);
     }
-    nax_mma<float, T, T, true>(S0, S1, Qf, K0, K1);
+    // Exchange FP32 scores so both groups hold keys 0-15 in S0 and 16-31 in S1.
+    constexpr int paired_lanes = 2 * 32;
+    const uint dst = slot + 2 * paired_lanes * side;
+    exchange[dst] = float4(S0[0], S0[1], S0[2], S0[3]);
+    exchange[dst + paired_lanes] = float4(S0[4], S0[5], S0[6], S0[7]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint src = slot + 2 * paired_lanes * (1 - side);
+    const float4 lo = exchange[src], hi = exchange[src + paired_lanes];
+#pragma clang loop unroll(full)
+    for (short j = 0; j < 4; j++) {
+      S1[j] = side == 0 ? lo[j] : S0[j];
+      S1[j + 4] = side == 0 ? hi[j] : S0[j + 4];
+      S0[j] = side == 0 ? S0[j] : lo[j];
+      S0[j + 4] = side == 0 ? S0[j + 4] : hi[j];
+    }
+  } else {
+#pragma clang loop unroll_count(4)
+    for (short id = 0; id < TD; id++) {
+      nax_frag8<T> Qf, K0, K1;
+#pragma clang loop unroll(full)
+      for (short i = 0; i < 2; i++) {
+        const T4 qv = *(const device T4 *)(q_row[i] + id * 16);
+        T4 k0, k1;
+        if (GUARDED) {
+          // K frag 0 rows 0-15 = halves {0,1}; frag 1 rows 16-31 = {2,3}.
+          k0 = kv_ok[i] ? *(const device T4 *)(k_row[i] + id * 16) : T4(T(0));
+          k1 = kv_ok[2 + i]
+              ? *(const device T4 *)(k_row[2 + i] + id * 16) : T4(T(0));
+        } else {
+          k0 = *(const device T4 *)(k_row[i] + id * 16);
+          k1 = *(const device T4 *)(k_row[2 + i] + id * 16);
+        }
+#pragma clang loop unroll(full)
+        for (short j = 0; j < 4; j++) {
+          Qf[i * 4 + j] = qv[j];
+          K0[i * 4 + j] = k0[j];
+          K1[i * 4 + j] = k1[j];
+        }
+      }
+      nax_mma<float, T, T, true>(S0, S1, Qf, K0, K1);
+    }
   }
 
   // Scale + softcap + mask. Fast path when the whole tile is strictly
@@ -280,8 +356,9 @@ METAL_FUNC void nax_kv_tile(
 #pragma clang loop unroll(full)
   for (short id = 0; id < VD; id += 2) {
     if (VD >= 8 && id == VD / 2) {
-      // Keep the scheduling barrier at the midpoint of the output slice.
-      threadgroup_barrier(mem_flags::mem_none);
+      // Also fences score-buffer reads before the next tile overwrites exchange.
+      threadgroup_barrier(
+          SPLIT_KEYS ? mem_flags::mem_threadgroup : mem_flags::mem_none);
     }
 #pragma clang loop unroll(full)
     for (short f = 0; f < 2; f++) {
@@ -336,9 +413,11 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     uint3 tgp [[threadgroup_position_in_grid]],
     uint sg_idx [[simdgroup_index_in_threadgroup]])
 {
-  constexpr int BQ = 64;       // 16 (tok, head) pairs per SG x 4 SGs
+  constexpr bool SPLIT_KEYS = HEAD_SIZE == 256;
+  constexpr int BQ = SPLIT_KEYS ? 32 : 64;
   constexpr int TILE_KV = 32;  // 2 K fragments of 16 tokens
-  constexpr int VALUE_SIZE = HEAD_SIZE == 512 ? 256 : HEAD_SIZE;
+  constexpr int VALUE_SIZE =
+      SPLIT_KEYS ? 128 : (HEAD_SIZE == 512 ? 256 : HEAD_SIZE);
   constexpr int VD = VALUE_SIZE / 16;
   static_assert(HEAD_SIZE % 16 == 0, "HEAD_SIZE must be a multiple of 16");
   static_assert(VALUE_SIZE % 32 == 0 && HEAD_SIZE % VALUE_SIZE == 0,
@@ -350,7 +429,10 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
   // Mixed batches dispatch only the prefill suffix; the host skips the
   // pair-blocks of the leading decode rows.
   const int q_block_global_idx = int(tgp.y) + q_block_offset;
-  const int sg = int(sg_idx);
+  const int sg = SPLIT_KEYS ? int(sg_idx) / 2 : int(sg_idx);
+  const int v_slice = SPLIT_KEYS ? (int(sg_idx) & 1) : int(tgp.z);
+  const uint slot = 32 * sg + __metal_get_thread_index_in_simdgroup(ushort());
+  threadgroup float4 exchange[SPLIT_KEYS ? BQ * TILE_KV / 4 : 1];
   const long kv_token_stride = long(num_kv_heads) * kv_head_stride;
 
   // Varlen: map global pair-block -> (sequence, pair offset within sequence).
@@ -373,7 +455,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
   using T4 = metal::vec<T, 4>;
 
   const int value_offset =
-      VALUE_SIZE == HEAD_SIZE ? 0 : int(tgp.z) * VALUE_SIZE;
+      VALUE_SIZE == HEAD_SIZE ? 0 : v_slice * VALUE_SIZE;
   v_cache += value_offset;
 
   const int min_tok_tg = pair_pos_start / group_size;
@@ -426,18 +508,18 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
   const int kb_full_end = max(kb_start, min(kb_end, seq_len / TILE_KV));
 
   for (int kb = kb_start; kb < kb_full_end; kb++) {
-    nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, false, VALUE_SIZE>(
+    nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, false, VALUE_SIZE, SPLIT_KEYS>(
         kb * TILE_KV, q_row, tok_rel, min_q_abs_tg, k_cache, v_cache,
         block_tables, bt_row, kv_block_stride, kv_token_stride, kv_head_idx,
         kv_head_stride, seq_len, fm, fn, min_q_abs_sg, scale_log2, softcapping,
-        sliding_window, Otile, max_score, sum_score);
+        sliding_window, Otile, max_score, sum_score, exchange, slot, v_slice);
   }
   for (int kb = kb_full_end; kb < kb_end; kb++) {
-    nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, true, VALUE_SIZE>(
+    nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, true, VALUE_SIZE, SPLIT_KEYS>(
         kb * TILE_KV, q_row, tok_rel, min_q_abs_tg, k_cache, v_cache,
         block_tables, bt_row, kv_block_stride, kv_token_stride, kv_head_idx,
         kv_head_stride, seq_len, fm, fn, min_q_abs_sg, scale_log2, softcapping,
-        sliding_window, Otile, max_score, sum_score);
+        sliding_window, Otile, max_score, sum_score, exchange, slot, v_slice);
   }
 
   threadgroup_barrier(mem_flags::mem_none);

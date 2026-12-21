@@ -25,27 +25,29 @@ example, MLX sends multimodal prefix ranges to tiled prefill.
 ### How a query maps to the grid
 
 Let `G = query_heads / kv_heads`. Each threadgroup handles one KV head (x)
-and one tile of `BQ = 64` rows (y). Each row is a `(token, local head)` pair.
-Four SIMD groups each process 16 rows and reuse the same 32-token KV tile.
-For `G = 4`, a full tile covers 16 tokens. If `G` does not divide 64, the
-heads of one token can span two tiles.
+and one tile of `BQ` rows (y), where `BQ = 32` for head size 256 and `64`
+otherwise. Each row is a `(token, local head)` pair. If `G` does not divide
+`BQ`, the heads of one token can span two tiles.
 
 The host's `nax_pair_blocks` and the shader's `first_q_block` in
 [utils.metal](kernels_v2/utils.metal) use the same formula. Sequence `i`
-starts at block `floor(cu_seqlens_q[i] * G / 64) + i`. The extra block per
+starts at block `floor(cu_seqlens_q[i] * G / BQ) + i`. The extra block per
 sequence keeps partial tiles disjoint. The final boundary gives the grid
 height. The shader uses `find_seq_idx<BQ>` to map each block back to its
 sequence.
 
-When estimating parallelism, count only active tiles. For a single request
-with 16 tokens and `G = 4`, the grid has two blocks along y. The first covers
-all 64 pairs. The second exits before loading Q or KV.
+When estimating parallelism, count only active tiles. When a sequence's
+pairs are an exact multiple of `BQ`, its trailing block exits before loading
+Q or KV.
 
 - In mixed MLX batches, the same formula skips the decode prefix when
   decode runs separately. The prefill kernel still indexes the full batch.
 - Within a partial query tile, inactive rows read a valid query and skip
   the store. Only the final incomplete KV tile needs guarded loads.
   Causal and sliding-window masks still apply.
+- For head size 256, pairs of SIMD groups share 16 rows (`BQ = 32`), split
+  the 32 keys during QK, exchange FP32 scores in 4 KiB of threadgroup
+  memory, and each accumulate 128 output columns.
 - For head size 512, both launchers use two 256-column output slices (z).
   Each threadgroup keeps half the output accumulators at the cost of
   repeating QK and softmax. The groups write disjoint columns, so no

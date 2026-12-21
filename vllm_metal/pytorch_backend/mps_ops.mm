@@ -403,7 +403,7 @@ class PagedAttention {
         if (nax) {
           scalar<int>(enc, 7, group_size);
           grid_x = kv_heads;
-          grid_y = kernels::nax_pair_blocks(tokens, group_size, seqs);
+          grid_y = kernels::nax_pair_blocks(tokens, group_size, seqs, head_size);
           grid_z = kernels::nax_value_slices(head_size);
           threads = kernels::kNaxThreads;
         } else {
