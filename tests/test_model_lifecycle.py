@@ -298,7 +298,8 @@ class TestModelLifecycle:
         )
         resolve_path.assert_called_once_with("org/model", revision=revision)
         if backend == "awq":
-            loader.assert_called_once_with("resolved/model", revision=revision, **hub)
+            download.assert_called_once_with("resolved/model", revision=revision, **hub)
+            loader.assert_called_once_with("cached-model", revision=revision, **hub)
         else:
             if backend in {"vlm", "lfm3"}:
                 download.assert_called_once()
@@ -327,6 +328,46 @@ class TestModelLifecycle:
             detect_awq.assert_called_once_with(
                 "resolved/model", revision=revision, **hub
             )
+
+    @pytest.mark.parametrize("backend", ["text", "vlm", "awq"])
+    def test_load_points_disk_tiers_at_the_loaded_checkpoint(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str
+    ) -> None:
+        is_vlm = backend == "vlm"
+        config = (
+            SimpleNamespace(text_config=_text_config()) if is_vlm else _text_config()
+        )
+        model = SimpleNamespace(config=config)
+        loader = Mock(return_value=model)
+        awq_loader = SimpleNamespace(load=loader) if backend == "awq" else None
+        monkeypatch.setattr(
+            model_lifecycle.AWQQuantLoader, "for_model", Mock(return_value=awq_loader)
+        )
+        monkeypatch.setattr(
+            model_lifecycle, "mlx_lm_load_model", Mock(return_value=(model, {}))
+        )
+        monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", loader)
+        download = Mock(return_value=tmp_path)
+        monkeypatch.setattr(model_lifecycle, "resolve_mlx_lm_model_path", download)
+        monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+        lifecycle, runner = _make_lifecycle(
+            model_config=_runner_model_config(
+                model="org/model",
+                hf_config=SimpleNamespace(model_type="phi3_v", architectures=[]),
+                is_multimodal_model=is_vlm,
+            )
+        )
+        # An earlier engine in this process may have used the same config.
+        tier = {"type": "fs", "gguf_weights_path": "earlier.gguf"}
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(
+            kv_connector="MetalOffloadingConnector",
+            kv_connector_extra_config={"secondary_tiers": [tier]},
+        )
+
+        lifecycle.load()
+
+        assert tier["gguf_weights_path"] is None
+        assert tier["checkpoint_dir"] == str(tmp_path)
 
     @pytest.mark.parametrize(
         "shard", ["layers-0.safetensors", "model-part.safetensors"]

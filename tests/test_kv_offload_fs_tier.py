@@ -75,6 +75,7 @@ def _fake_spec(block_bytes: int) -> SimpleNamespace:
 def _tier(tmp_path, block_bytes=BLOCK, num_blocks=4, pool=None, **kwargs):
     if pool is None:
         pool = np.zeros((num_blocks, block_bytes), dtype=np.uint8)
+    kwargs.setdefault("checkpoint_dir", str(tmp_path))
     return MetalFileSystemTierManager(
         offloading_spec=_fake_spec(block_bytes),
         primary_kv_view=memoryview(pool),
@@ -225,16 +226,28 @@ def test_blocks_round_trip_through_disk(tmp_path: Path) -> None:
         tier.shutdown()
 
 
-def test_restart_restores_only_the_loaded_weights(tmp_path: Path) -> None:
-    q4, q8 = tmp_path / "q4.gguf", tmp_path / "q8.gguf"
+@pytest.mark.parametrize("checkpoint", ["gguf", "safetensors"])
+def test_restart_restores_only_the_loaded_weights(
+    tmp_path: Path, checkpoint: str
+) -> None:
+    def weights_file(name: str) -> Path:
+        if checkpoint == "gguf":
+            return tmp_path / f"{name}.gguf"
+        (tmp_path / name).mkdir()
+        return tmp_path / name / "model.safetensors"
+
+    q4, q8, alias = (weights_file(name) for name in ("q4", "q8", "alias"))
     q4.write_bytes(b"q4")
     q8.write_bytes(b"q8")
-    alias = tmp_path / "alias.gguf"
     alias.symlink_to(q4)
     key = _key(b"same prompt")
 
-    def restart(weights: Path | None, expected: LookupResult) -> None:
-        tier = _tier(tmp_path, gguf_weights_path=str(weights) if weights else None)
+    def restart(weights: Path, expected: LookupResult) -> None:
+        if checkpoint == "gguf":
+            source = {"gguf_weights_path": str(weights)}
+        else:
+            source = {"checkpoint_dir": str(weights.parent)}
+        tier = _tier(tmp_path, **source)
         try:
             assert _lookup(tier, key, ReqContext(req_id="probe")) is expected
             if expected is LookupResult.MISS:
@@ -242,9 +255,9 @@ def test_restart_restores_only_the_loaded_weights(tmp_path: Path) -> None:
         finally:
             tier.shutdown()
 
-    for weights in (q4, q8, None):
+    for weights in (q4, q8):
         restart(weights, LookupResult.MISS)
-    for weights in (alias, q8, None):
+    for weights in (alias, q8):
         restart(weights, LookupResult.HIT)
     q8.replace(q4)
     restart(alias, LookupResult.MISS)
