@@ -41,7 +41,7 @@ from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.spec_decode import PagedDecodeSegment
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
-from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer
+from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer, PendingDraftTokens
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 
@@ -413,6 +413,30 @@ class TestV1MetalModelRunnerSampleTokens:
         assert out is draft_token_ids
         assert runner._draft_token_ids is None
 
+    def test_take_pending_draft_notifies_proposer_at_handoff(self) -> None:
+        runner = self._make_runner()
+        record_writes = Mock()
+        runner._draft_token_ids = PendingDraftTokens(
+            ["req"], mx.array([[1, 2]]), on_ready=record_writes
+        )
+        record_writes.assert_not_called()
+
+        assert runner.take_draft_token_ids() == DraftTokenIds(["req"], [[1, 2]])
+        record_writes.assert_called_once_with([[1, 2]])
+
+    def test_take_pending_draft_preserves_row_budgets_and_edits(self) -> None:
+        runner = self._make_runner()
+        tokens = mx.array([[1, 2], [3, 4]])
+        pending = PendingDraftTokens(["short", "long"], tokens, limits=[1, 2])
+        runner._draft_token_ids = pending
+        # A rejection probe can replace a proposal before the scheduler takes it.
+        pending.draft_token_ids[0][0] = 5
+
+        assert runner.take_draft_token_ids() == DraftTokenIds(
+            ["short", "long"], [[5], [3, 4]]
+        )
+        assert runner.take_draft_token_ids() is None
+
     def test_returns_none_when_no_pending_output(self) -> None:
         runner = self._make_runner()
         out = runner.sample_tokens(grammar_output=None)
@@ -554,9 +578,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         )
 
     def test_start_paged_forward_includes_scheduled_drafts(self, monkeypatch) -> None:
-        # Opt into window mode so the captured kwarg pins the full
-        # flag -> merge_verify_windows -> prepare_grouped chain.
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
+        # The captured kwarg pins the merge_verify_windows -> prepare_grouped chain.
         runner = self._make_runner()
         runner.vllm_config = self._make_gemma4_mtp_config()
         runner._drafter = Gemma4MTPProposer(runner)
@@ -1047,7 +1069,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                     [[seed.token_id for seed in seeds]], dtype=mx.int32
                 )
                 captured["embeddings"] = embed_target_tokens(input_ids).tolist()
-                return [[42, 43, 44]]
+                return mx.array([[42, 43, 44]])
 
         class Adapter:
             def target_input_embeddings(self, model, input_ids):
@@ -1085,6 +1107,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         )
 
         output = runner.sample_tokens(grammar_output=None)
+        assert isinstance(runner._draft_token_ids, PendingDraftTokens)
         draft_token_ids = runner.take_draft_token_ids()
 
         assert output is not None
@@ -1183,7 +1206,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                     mx.array([[seed.token_id for seed in seeds]], dtype=mx.int32)
                 )
                 captured["seeds"] = seeds
-                return [[43]]
+                return mx.array([[43]])
 
         class Adapter:
             def target_input_embeddings(self, model, input_ids):
@@ -2672,27 +2695,26 @@ class TestStartPagedForwardSelectiveLogits:
 class TestMergeVerifyWindows:
     """merge_verify_windows derivation: the runtime decision behind which
     models keep spec-verify windows merged (window mode) vs expanded.
-    Non-hybrid models opt in; their model-class exclusions still apply."""
+    Eligible uncompressed attention models merge verification windows by
+    default; model-class and cache-layout exclusions keep the expanded
+    per-token layout."""
 
-    def test_false_by_default_without_opt_in(self) -> None:
-        assert make_stub_runner().merge_verify_windows is False
-
-    def test_true_for_plain_attention_when_opted_in(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
+    def test_true_by_default_for_plain_attention(self) -> None:
         assert make_stub_runner().merge_verify_windows is True
 
-    def test_false_for_mla_even_when_opted_in(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
+    def test_false_for_turboquant(self, monkeypatch) -> None:
+        monkeypatch.setattr(mr.get_config(), "turboquant", True)
+        assert make_stub_runner().merge_verify_windows is False
+
+    def test_false_for_mla(self) -> None:
         runner = make_stub_runner(model_args={"kv_lora_rank": 512})
         assert runner.merge_verify_windows is False
 
-    def test_false_for_hybrid_even_when_opted_in(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
+    def test_false_for_hybrid_without_spec(self) -> None:
         runner = make_stub_runner(is_hybrid=True)
         assert runner.merge_verify_windows is False
 
-    def test_false_past_window_head_bound_even_when_opted_in(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
+    def test_false_past_window_head_bound(self) -> None:
         runner = make_stub_runner(
             model_config=SimpleNamespace(
                 runner_type="generate", get_head_size=lambda: 512, is_hybrid=False
@@ -2717,23 +2739,21 @@ class TestVerifyLayoutLog:
         return [call.args[0] % call.args[1:] for call in info.call_args_list]
 
     def test_window_layout(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
-
         lines = self._warm_up(monkeypatch, make_stub_runner())
 
         assert "Metal: spec-decode verify uses the window layout" in lines
 
     @pytest.mark.parametrize(
-        ("window_env", "runner_kwargs", "reason"),
+        ("turboquant", "runner_kwargs", "reason"),
         [
-            ("0", {}, "VLLM_METAL_SPEC_VERIFY_WINDOW is off"),
+            (True, {}, "window mode does not support TurboQuant KV caches"),
             (
-                "1",
+                False,
                 {"model_args": {"kv_lora_rank": 512}},
                 "window mode does not support MLA models",
             ),
             (
-                "1",
+                False,
                 {
                     "model_config": SimpleNamespace(
                         runner_type="generate",
@@ -2744,12 +2764,12 @@ class TestVerifyLayoutLog:
                 "head size 512 exceeds the window mode's 256",
             ),
         ],
-        ids=["off", "mla", "head-size"],
+        ids=["turboquant", "mla", "head-size"],
     )
     def test_expanded_layout_names_the_reason(
-        self, monkeypatch, window_env, runner_kwargs, reason
+        self, monkeypatch, turboquant, runner_kwargs, reason
     ) -> None:
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", window_env)
+        monkeypatch.setattr(mr.get_config(), "turboquant", turboquant)
 
         lines = self._warm_up(monkeypatch, make_stub_runner(**runner_kwargs))
 
@@ -2759,9 +2779,6 @@ class TestVerifyLayoutLog:
         )
 
     def test_hybrid_spec_forces_window_layout(self, monkeypatch) -> None:
-        # Hybrid verification needs per-request segments, so the window
-        # layout is forced regardless of the opt-in env.
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "0")
         runner = make_stub_runner(
             is_hybrid=True,
             hybrid_runtime_plan=make_gdn_hybrid_plan(
@@ -2780,7 +2797,6 @@ class TestVerifyLayoutLog:
     def test_non_gdn_hybrid_spec_rejects_before_warm_up(self, monkeypatch) -> None:
         # The forced window layout is a GDN-family capability: other hybrid
         # state families have no span staging to recover per-request slots.
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "0")
         runner = make_stub_runner(
             is_hybrid=True,
             hybrid_runtime_plan=make_nemotron_hybrid_plan("M*"),
@@ -2793,18 +2809,16 @@ class TestVerifyLayoutLog:
         runner._dummy_forward_outputs.assert_not_called()
         runner._paged_attention_runtime.warm_up.assert_not_called()
 
-    @pytest.mark.parametrize("window_env", ["0", "1"])
     @pytest.mark.parametrize(
         ("config_head_size", "head_dims"),
         [(512, []), (128, [128, 512])],
         ids=["config-head-size", "per-layer-head-size"],
     )
     def test_hybrid_spec_rejects_unsupported_head_before_warm_up(
-        self, monkeypatch, window_env, config_head_size, head_dims
+        self, monkeypatch, config_head_size, head_dims
     ) -> None:
         # Expanded rows lose the per-request state mapping; the head bound
         # must reject the configuration before any warm-up forward runs.
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", window_env)
         runner = make_stub_runner(
             model_config=SimpleNamespace(
                 runner_type="generate",

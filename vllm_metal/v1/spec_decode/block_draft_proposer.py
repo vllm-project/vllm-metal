@@ -12,7 +12,6 @@ import mlx.core as mx
 import mlx.nn as nn
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
-from vllm.v1.outputs import DraftTokenIds
 
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.config import (
@@ -42,7 +41,7 @@ from vllm_metal.v1.spec_decode.inkling2_dspark import (
     inkling2_dspark_spec,
     load_inkling2_dspark,
 )
-from vllm_metal.v1.spec_decode.proposer import ProposeContext
+from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 
 if TYPE_CHECKING:
     from vllm_metal.v1.model_runner import MetalModelRunner
@@ -188,14 +187,24 @@ class BlockDraftProposer:
 
     @classmethod
     def _validate_checkpoint_options(
-        cls, runner: MetalModelRunner, *, name: str, bundled: bool = False
+        cls,
+        runner: MetalModelRunner,
+        *,
+        name: str,
+        bundled: bool = False,
+        reads_stored: bool = False,
     ) -> None:
         spec = runner.vllm_config.speculative_config
         assert spec is not None and spec.draft_model_config is not None
         # The MLX loader reads draft weights as stored. A draft bundled in the
         # target checkpoint inherits the target's method, which only describes
-        # that checkpoint; any other method would be silently ignored.
-        stored = runner.model_config.quantization if bundled else None
+        # that checkpoint; any other method would be silently ignored. A loader
+        # that reads a quantized draft as stored (``reads_stored``) checks its
+        # format itself.
+        if bundled:
+            stored = runner.model_config.quantization
+        else:
+            stored = spec.draft_model_config.quantization if reads_stored else None
         if spec.quantization not in (None, stored) or (
             spec.draft_model_config.quantization not in (None, stored)
         ):
@@ -222,11 +231,15 @@ class BlockDraftProposer:
                 )
 
     @classmethod
-    def _is_dflash2(cls, runner: MetalModelRunner, checkpoint_path: str) -> bool:
+    def _is_native_dflash2(cls, runner: MetalModelRunner) -> bool:
         spec = runner.vllm_config.speculative_config
         assert spec is not None and spec.draft_model_config is not None
         hf_config = spec.draft_model_config.hf_config
-        if getattr(hf_config, "architectures", None) == ["DFlash2DraftModel"]:
+        return getattr(hf_config, "architectures", None) == ["DFlash2DraftModel"]
+
+    @classmethod
+    def _is_dflash2(cls, runner: MetalModelRunner, checkpoint_path: str) -> bool:
+        if cls._is_native_dflash2(runner):
             return True
         config_file = Path(checkpoint_path) / "config.json"
         if not config_file.is_file():
@@ -237,7 +250,11 @@ class BlockDraftProposer:
     @classmethod
     def _build_dflash(cls, runner: MetalModelRunner) -> BlockDraftProposer:
         cls._validate_sampling_options(runner, name="DFlash")
-        cls._validate_checkpoint_options(runner, name="DFlash")
+        # A native DFlash2 draft may be stored as ModelOpt NVFP4; the DFlash2
+        # parser refuses every other quantized format.
+        cls._validate_checkpoint_options(
+            runner, name="DFlash", reads_stored=cls._is_native_dflash2(runner)
+        )
         path = cls._checkpoint_path(runner)
         target_cfg = runner.model_config.hf_config.to_dict()
         if cls._is_dflash2(runner, path):
@@ -433,7 +450,7 @@ class BlockDraftProposer:
         assert self.cache is not None
         return self.cache.compile_tokens(num_draft_tokens=width)
 
-    def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+    def propose(self, ctx: ProposeContext) -> PendingDraftTokens | None:
         cache = self.cache
         if cache is None:
             raise RuntimeError(f"{self.name} must bind scheduler KV before proposing")
@@ -576,10 +593,6 @@ class BlockDraftProposer:
             tokens = self._drafts[width](anchor_array, rows, anchor_features)
         else:
             tokens = self._drafts[width](anchor_array, rows)
-        mx.eval(tokens, *cache.storage.buffers)
-        return DraftTokenIds(
-            req_ids=req_ids,
-            draft_token_ids=[
-                ids[:limit] for ids, limit in zip(tokens.tolist(), limits, strict=True)
-            ],
+        return PendingDraftTokens(
+            req_ids, tokens, buffers=cache.storage.buffers, limits=limits
         )

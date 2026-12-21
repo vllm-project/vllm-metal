@@ -17,6 +17,7 @@ import shutil
 import stat
 import time
 from collections.abc import Iterable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
@@ -99,10 +100,20 @@ def layout_signature() -> str:
     return f"tq-{cfg.k_quant}-{cfg.v_quant}"
 
 
-def _weights_namespace(gguf_weights_path: str | None) -> str:
-    """Separate weights that upstream's mapper sees as the same companion model."""
+def _weights_namespace(
+    gguf_weights_path: str | None, checkpoint_dir: str | None
+) -> str:
+    """Separate weights that upstream's mapper sees as the same model."""
     if gguf_weights_path is None:
-        return "native"
+        assert checkpoint_dir is not None  # set by ModelLifecycle.load
+        shards = []
+        for shard in Path(checkpoint_dir).glob("*.safetensors"):
+            path = os.path.realpath(shard, strict=True)
+            st = os.stat(path)
+            # No st_dev: macOS can renumber the same disk after a reboot.
+            shards.append((path, st.st_ino, st.st_size, st.st_ctime_ns))
+        identity = json.dumps(sorted(shards)).encode()
+        return "native-" + hashlib.sha256(identity).hexdigest()
     path = os.path.realpath(gguf_weights_path, strict=True)
     st = os.stat(path)
     identity = json.dumps(
@@ -129,6 +140,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         max_size_gib: float | None = None,
         *,
         gguf_weights_path: str | None = None,
+        checkpoint_dir: str | None = None,
         hybrid_layout: str = "",
         **kwargs,
     ) -> None:
@@ -150,7 +162,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             offloading_spec,
             primary_kv_view,
             tier_type,
-            os.path.join(layout_dir, _weights_namespace(gguf_weights_path)),
+            os.path.join(
+                layout_dir, _weights_namespace(gguf_weights_path, checkpoint_dir)
+            ),
             **kwargs,
         )
         # Scheduler-thread bookkeeping. Paths of in-flight jobs pin their files.

@@ -15,9 +15,7 @@ import pytest
 from tests.gqa_test_utils import (
     GQA_PARTITION_SIZE,
     _assert_close,
-    _assert_fallback,
     _dispatch_family,
-    _fallback_reason,
     _mixed_call,
     _mixed_inputs,
     _primitive,
@@ -104,7 +102,6 @@ def test_core_count_override_changes_default_routing() -> None:
         )
         assert _dispatch_family() == "gqa_decode"
         assert ops.last_gqa_partition_size() == 128
-        assert _fallback_reason() == ""
         _assert_close(out, ref, mx.bfloat16)
         ops._override_detected_gpu_core_count_for_test(10)
         out, ref = _run_primitive(
@@ -116,18 +113,16 @@ def test_core_count_override_changes_default_routing() -> None:
         )
         assert _dispatch_family() == "gqa_decode"
         assert ops.last_gqa_partition_size() == 256
-        assert _fallback_reason() == ""
         _assert_close(out, ref, mx.bfloat16)
     finally:
         _restore_test_gpu_cores()
 
 
-def test_unknown_core_count_keeps_measured_shape_on_baseline() -> None:
+def test_unknown_core_count_uses_fallback_core_estimate_on_gqa() -> None:
     ops = get_ops()
     ops._override_detected_gpu_core_count_for_test(0)
     try:
         assert ops.detected_gpu_core_count() == 0
-        assert ops.min_decode_grid() == 14 * 8
         out, ref = _run_primitive(
             [32768],
             mx.bfloat16,
@@ -135,8 +130,7 @@ def test_unknown_core_count_keeps_measured_shape_on_baseline() -> None:
             seed=37,
             num_decode_requests=1,
         )
-        assert _dispatch_family() == "per_token_ps512"
-        assert _fallback_reason() == "unknown_gpu_cores"
+        assert _dispatch_family() == "gqa_decode"
         _assert_close(out, ref, mx.bfloat16)
     finally:
         _restore_test_gpu_cores()
@@ -190,22 +184,22 @@ def test_each_geometry_stays_on_gqa_at_long_context(q, kv, head, block_size, n, 
     _assert_close(out, ref, dtype)
 
 
-# Every unselected geometry is pinned by test_policy_rejects_unmeasured_geometries;
-# these run a representative subset natively: one case per unshipped head dim
-# (64, 96, 256), plus MHA and an unmeasured page size on a shipped geometry.
-# MLX SDPA is the oracle because the fp32 CPU reference dominates at this length.
 @pytest.mark.parametrize(
     "q,kv,head,block_size",
     [
-        (32, 4, 64, 16),  # Head dim 64 is not a shipped GQA specialization.
-        (16, 2, 96, 16),  # Neither is head dim 96.
-        (16, 4, 256, 16),  # 16/4/256 is outside default routing.
-        (16, 16, 128, 16),  # MHA.
-        (32, 8, 128, 8),  # Unmeasured page size on a shipped geometry.
+        (32, 4, 64, 16),
+        (16, 4, 80, 16),
+        (16, 2, 96, 16),
+        (16, 4, 112, 16),
+        (16, 4, 192, 16),
+        (16, 4, 256, 16),
+        (16, 16, 128, 16),  # MHA
+        (64, 1, 128, 16),  # GQA > 32
+        (32, 8, 128, 8),
         (16, 4, 256, 32),
     ],
 )
-def test_unselected_shapes_really_use_fallback(q, kv, head, block_size):
+def test_all_supported_geometries_take_universal_gqa_decode(q, kv, head, block_size):
     out, ref = _run_primitive(
         [32768],
         mx.bfloat16,
@@ -217,12 +211,12 @@ def test_unselected_shapes_really_use_fallback(q, kv, head, block_size):
         block_size=block_size,
         native_reference=True,
     )
-    _assert_fallback("unsupported_geometry")
+    assert _dispatch_family() == "gqa_decode"
     _assert_close(out, ref, mx.bfloat16)
 
 
 @pytest.mark.parametrize("num_decode_requests", [-1, 2])
-def test_multi_request_decode_stays_off_gqa(num_decode_requests):
+def test_unmarked_multi_request_decode_takes_gqa(num_decode_requests):
     n = 32768
     out, ref = _run_primitive(
         [n, n + 1],
@@ -231,12 +225,12 @@ def test_multi_request_decode_stays_off_gqa(num_decode_requests):
         seed=2,
         num_decode_requests=num_decode_requests,
     )
-    _assert_fallback("unmarked_decode_rows")
+    assert _dispatch_family() == "gqa_decode"
     _assert_close(out, ref, mx.float16)
 
 
 @pytest.mark.parametrize("num_decode_requests", [-2, 0, 2])
-def test_scheduler_must_confirm_one_decode_or_omit_count(num_decode_requests):
+def test_unmarked_single_row_takes_gqa(num_decode_requests):
     out, ref = _run_primitive(
         [32768],
         mx.float16,
@@ -244,7 +238,7 @@ def test_scheduler_must_confirm_one_decode_or_omit_count(num_decode_requests):
         seed=3,
         num_decode_requests=num_decode_requests,
     )
-    _assert_fallback("unmarked_decode_rows")
+    assert _dispatch_family() == "gqa_decode"
     _assert_close(out, ref, mx.float16)
 
 
@@ -260,7 +254,6 @@ def test_prefill_and_mixed_batches_stay_off_gqa(query_lens):
         num_decode_requests=1 if len(query_lens) == 2 else 0,
     )
     assert _dispatch_family() in {"nax_prefill", "tiled_prefill"}
-    assert _fallback_reason() == ""
     _assert_close(out, ref, mx.float16)
 
 
@@ -305,12 +298,8 @@ def _assert_mixed_matches_standalone(inputs, lengths, family, partition, **routi
     rows = len(lengths)
     mixed = _mixed_call(inputs, **routing)
     assert _dispatch_family() == family
-    assert ops.last_nax_heads_per_threadgroup() == int(
-        family == "mixed_nax_prefill_decode"
-    )
     assert ops.last_gqa_partition_size() == partition
-    assert ops.last_gqa_num_requests() == (rows if partition else 0)
-    assert (_fallback_reason() == "") == bool(partition)
+    assert ops.last_gqa_num_requests() == rows
     pure = _primitive(
         inputs["query"][:rows],
         inputs["key_cache"],
@@ -320,13 +309,9 @@ def _assert_mixed_matches_standalone(inputs, lengths, family, partition, **routi
         inputs["block_size"],
         max(lengths),
         lengths,
-        gqa_disabled=partition == 0,
     )
     mx.eval(pure)
-    if partition:
-        assert _dispatch_family() == "gqa_decode"
-    else:
-        _assert_fallback()
+    assert _dispatch_family() == "gqa_decode"
     assert ops.last_gqa_partition_size() == partition
     whole = _mixed_call(
         inputs, num_decode_requests=0, num_decode_tokens=0, max_decode_context_len=0
@@ -540,22 +525,11 @@ def test_mixed_prefix_plan_ignores_allocation_bound(mixed_family):
         )
 
 
-@pytest.mark.parametrize(
-    "lengths,disabled",
-    [([4096], False), ([4096, 4353], True)],
-    ids=["missing-plan", "disabled-with-plan"],
-)
-def test_mixed_decode_prefix_retains_per_token(mixed_family, lengths, disabled):
+def test_mixed_decode_prefix_without_plan_still_uses_gqa(mixed_family):
+    lengths = [4096]
     inputs = _mixed_inputs(lengths)
-    routing = (
-        {"gqa_length_plan": get_ops().gqa_decode_length_plan(lengths)}
-        if disabled
-        else {}
-    )
     with _gpu_cores(8):
-        _assert_mixed_matches_standalone(
-            inputs, lengths, mixed_family, 0, gqa_disabled=disabled, **routing
-        )
+        _assert_mixed_matches_standalone(inputs, lengths, mixed_family, 256)
 
 
 @pytest.mark.parametrize("plan_lengths", [[2, 2, 2], [2, 3]], ids=["count", "length"])
@@ -566,7 +540,7 @@ def test_mixed_prefix_plan_must_match_decode_rows(plan_lengths):
         _mixed_call(inputs, max_seq_len=3, gqa_length_plan=plan)
 
 
-def test_spec_window_does_not_switch_kernel_family() -> None:
+def test_spec_window_routes_to_gqa_window() -> None:
     out, ref = _run_primitive(
         [32768 + 4],
         mx.float16,
@@ -575,12 +549,12 @@ def test_spec_window_does_not_switch_kernel_family() -> None:
         window_seqlen_q=4,
         query_lens=[4],
     )
-    assert _dispatch_family().startswith("window_")
-    assert _fallback_reason() == "spec_verify_window"
+    assert _dispatch_family() == "gqa_window"
+    assert get_ops().last_gqa_num_partitions() > 1
     _assert_close(out, ref, mx.float16)
 
 
-def test_special_attention_features_use_fallback():
+def test_softcap_routes_to_universal_gqa_decode():
     with _gpu_cores(10):
         out, ref = _run_primitive(
             [32768],
@@ -589,7 +563,7 @@ def test_special_attention_features_use_fallback():
             seed=10,
             softcap=2.0,
         )
-        _assert_fallback("logit_softcap")
+        assert _dispatch_family() == "gqa_decode"
     _assert_close(out, ref, mx.float16)
 
 
@@ -647,38 +621,10 @@ def test_turboquant_shares_the_work_budget(kv_len, expected_partition) -> None:
         _restore_test_gpu_cores()
 
 
-def test_matching_float32_uses_fallback() -> None:
+def test_matching_float32_takes_universal_gqa_decode() -> None:
     out, ref = _run_primitive([32768], mx.float32, interleaved=True, seed=11)
-    _assert_fallback("unsupported_dtype")
-    _assert_close(out, ref, mx.float32)
-
-
-def test_gqa_disable_flag_forces_established_kernels(monkeypatch) -> None:
-    from vllm_metal import envs
-
-    monkeypatch.delenv("VLLM_METAL_DISABLE_GQA_DECODE", raising=False)
-    assert envs.VLLM_METAL_DISABLE_GQA_DECODE is False
-    n = _eligible_context(minimum=0)
-    out_on, ref = _run_primitive([n], mx.bfloat16, interleaved=True, seed=7)
     assert _dispatch_family() == "gqa_decode"
-    out_off, _ = _run_primitive(
-        [n], mx.bfloat16, interleaved=True, seed=7, gqa_disabled=True
-    )
-    _assert_fallback()
-    _assert_close(out_on, ref, mx.bfloat16)
-    _assert_close(out_off, ref, mx.bfloat16)
-
-    monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", "1")
-    assert envs.VLLM_METAL_DISABLE_GQA_DECODE is True
-    out_env, _ = _run_primitive(
-        [n],
-        mx.bfloat16,
-        interleaved=True,
-        seed=7,
-        gqa_disabled=envs.VLLM_METAL_DISABLE_GQA_DECODE,
-    )
-    _assert_fallback()
-    _assert_close(out_env, ref, mx.bfloat16)
+    _assert_close(out, ref, mx.float32)
 
 
 # Golden boundaries remain independent of the exported budget. Sharing the
@@ -723,23 +669,13 @@ def test_policy_has_no_fixed_long_context_ceiling(q, kv, head, block, n):
 @pytest.mark.parametrize(
     "q,kv,head,block",
     [
-        (16, 4, 256, 16),
-        (32, 4, 64, 16),
-        (64, 8, 64, 16),
-        (16, 2, 96, 16),
-        (32, 4, 256, 16),
-        (16, 8, 128, 16),
-        (16, 16, 128, 16),
-        (8, 1, 128, 16),
         (18, 4, 128, 16),
         (16, 0, 128, 16),
-        (32, 8, 128, 8),
-        (32, 8, 128, 32),
-        (16, 2, 256, 8),
-        (16, 4, 256, 32),
+        (16, 4, 72, 16),
+        (16, 4, 128, 64),
     ],
 )
-def test_policy_rejects_unmeasured_geometries(q, kv, head, block):
+def test_policy_rejects_invalid_geometries(q, kv, head, block):
     assert get_ops().gqa_decode_partition_size(q, kv, head, 65536, 40, block) == 0
 
 
@@ -869,7 +805,6 @@ def test_mixed_decode_prefix_takes_windowed_gqa(mixed_family) -> None:
     with _gpu_cores(20):
         stepped = _mixed_call(inputs, gqa_length_plan=plan)
         assert ops.last_gqa_partition_size() == 128
-        assert _fallback_reason() == ""
     rows = len(lengths)
     _assert_close(mixed[:rows], stepped[:rows], mx.bfloat16)
     assert mx.array_equal(mixed[rows:], stepped[rows:]).item()
@@ -879,12 +814,18 @@ def test_mixed_decode_prefix_takes_windowed_gqa(mixed_family) -> None:
     "lengths,sliding_window,cores,expected_partition,expected_num_partitions",
     [
         ([128] * 8, -1, 40, 128, 1),
+        ([192], -1, 40, 128, 1),
+        ([384], -1, 40, 128, 1),
+        ([384] * 8, -1, 40, 128, 3),
         ([512], -1, 40, 128, 4),
         ([4096], 128, 40, 128, 1),
         ([4096], 1024, 40, 128, 8),
     ],
     ids=[
         "batched_short_1pass",
+        "single_request_192_1pass_kv_splits",
+        "single_request_384_1pass_kv_splits",
+        "batched_384_p128",
         "single_request_512_p128",
         "window_128_1pass",
         "window_1024_p128",
@@ -911,7 +852,6 @@ def test_short_and_windowed_decode_select_direct_or_p128(
             gqa_lengths=lengths,
         )
         assert _dispatch_family() == "gqa_decode"
-        assert _fallback_reason() == ""
         assert ops.last_gqa_partition_size() == expected_partition
         assert ops.last_gqa_num_partitions() == expected_num_partitions
     _assert_close(out, ref, mx.bfloat16)
@@ -975,58 +915,52 @@ def test_score_terms_route_to_gqa_decode(
             **feature,
         )
         assert _dispatch_family() == "gqa_decode"
-        assert _fallback_reason() == ""
         assert ops.last_gqa_num_partitions() == expected_partitions
     _assert_close(out, ref, mx.bfloat16)
 
 
-@pytest.mark.parametrize(
-    "dtype,cu_seqlens,sliding_window,num_decode,expected_reason",
-    [
-        (mx.float32, [0, 2], -1, 0, "non_tiled_prefill"),
-        (mx.float16, [0, 1], 0, 1, "zero_sliding_window"),
-        (mx.float16, [0, 1, 2], -1, 2, "missing_length_plan"),
-    ],
-    ids=["non_tiled_prefill", "zero_sliding_window", "missing_length_plan"],
-)
-def test_metadata_fallback_reasons(
-    dtype, cu_seqlens, sliding_window, num_decode, expected_reason
-) -> None:
+def test_float32_prefill_and_zero_window_route_to_gqa_decode() -> None:
     ops = get_ops()
-    num_seqs = len(cu_seqlens) - 1
-    total_q = cu_seqlens[-1]
-    out = ops.paged_attention_primitive(
-        mx.ones((total_q, 32, 128), dtype),
-        mx.ones((4, 16, 8, 128), dtype),
-        mx.ones((4, 16, 8, 128), dtype),
+    out, ref = _run_primitive(
+        [64], mx.float32, interleaved=False, seed=21, query_lens=[2]
+    )
+    assert _dispatch_family() == "gqa_decode"
+    _assert_close(out, ref, mx.float32)
+
+    zero_win = ops.paged_attention_primitive(
+        mx.ones((1, 32, 128), mx.float16),
+        mx.ones((4, 16, 8, 128), mx.float16),
+        mx.ones((4, 16, 8, 128), mx.float16),
         8,
         128**-0.5,
         0.0,
-        mx.zeros((num_seqs, 4), mx.int32),
-        mx.full((num_seqs,), 64, mx.int32),
-        mx.array(cu_seqlens, mx.int32),
+        mx.zeros((1, 4), mx.int32),
+        mx.full((1,), 64, mx.int32),
+        mx.array([0, 1], mx.int32),
         16,
         64,
-        sliding_window,
-        num_decode_requests=num_decode,
-        num_decode_tokens=num_decode,
+        0,
+        num_decode_requests=1,
+        num_decode_tokens=1,
     )
-    mx.eval(out)
-    _assert_fallback(expected_reason)
+    mx.eval(zero_win)
+    assert _dispatch_family() == "gqa_decode"
+    assert mx.all(zero_win == 0).item()
 
 
 @pytest.mark.parametrize(
-    "batch,q_heads,kv_heads,head,maximum,length,expected_reason",
+    "batch,q_heads,kv_heads,head,maximum,length,expected_partition",
     [
-        (256, 24, 4, 256, 131072, 131072, "scratch_limit"),
-        (10, 32, 8, 128, 1046529, 1536, "reducer_threadgroup_memory"),
+        (256, 24, 4, 256, 131072, 131072, 1024),
+        (10, 32, 8, 128, 1046529, 1536, 512),
     ],
-    ids=["scratch_limit", "reducer_threadgroup_memory"],
+    ids=["scratch_escalation", "reducer_shmem_escalation"],
 )
-def test_resource_limit_fallback_reasons(
-    batch, q_heads, kv_heads, head, maximum, length, expected_reason
+def test_resource_limits_escalate_partition_size_on_gqa(
+    batch, q_heads, kv_heads, head, maximum, length, expected_partition
 ) -> None:
     block = 16
+    ops = get_ops()
     with _gpu_cores(10):
         out = _primitive(
             mx.zeros((batch, q_heads, head), mx.float16),
@@ -1040,15 +974,15 @@ def test_resource_limit_fallback_reasons(
             max_decode_context_len=length,
         )
         mx.eval(out)
-        assert _dispatch_family() == "per_token_ps0"
-        assert _fallback_reason() == expected_reason
+        assert _dispatch_family() == "gqa_decode"
+        assert ops.last_gqa_partition_size() == expected_partition
 
 
-def test_fallback_reason_clears_with_diagnostics() -> None:
+def test_dispatch_diagnostics_clear_on_toggle() -> None:
     ops = get_ops()
-    _run_primitive([64], mx.float32, interleaved=False, seed=21)
-    assert _fallback_reason() == "unsupported_dtype"
+    _run_primitive([64], mx.float32, interleaved=False, seed=21, query_lens=[2])
+    assert _dispatch_family() == "gqa_decode"
     ops._set_paged_dispatch_diagnostics(False)
-    assert _fallback_reason() == ""
+    assert _dispatch_family() == ""
     ops._set_paged_dispatch_diagnostics(True)
-    assert _fallback_reason() == ""
+    assert _dispatch_family() == ""

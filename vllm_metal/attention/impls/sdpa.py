@@ -66,7 +66,6 @@ from vllm_metal.attention.impls.turboquant_prefill import (
 from vllm_metal.attention.impls.varlen_rope_compat import (
     apply_attention_rope,
 )
-from vllm_metal.attention.nax_split import nax_split_kwargs, nax_tile_work
 from vllm_metal.metal import get_ops
 
 logger = init_logger(__name__)
@@ -624,30 +623,20 @@ def llama4_query_scale(
     return scale
 
 
-def _gqa_disabled_kwargs(ctx: PagedAttentionContext) -> dict[str, Any]:
-    """The GQA kill switch for any native call."""
-    return {"gqa_disabled": True} if ctx.gqa_disabled else {}
-
-
 def _whole_batch_decode_routing_kwargs(
     ctx: PagedAttentionContext,
     num_query_rows: int,
     ops: Any,
-    *,
-    allow_gqa_disable: bool = True,
 ) -> dict[str, Any]:
     """Decode routing keywords for a call over every query row of the batch."""
-    kwargs = _gqa_disabled_kwargs(ctx) if allow_gqa_disable else {}
-    kwargs.update(
-        num_decode_requests=ctx.num_decode_requests,
-        num_decode_tokens=ctx.num_decode_tokens,
-        max_decode_context_len=ctx.max_decode_context_len,
-    )
+    kwargs: dict[str, Any] = {
+        "num_decode_requests": ctx.num_decode_requests,
+        "num_decode_tokens": ctx.num_decode_tokens,
+        "max_decode_context_len": ctx.max_decode_context_len,
+    }
     num_decode = ctx.num_decode_requests
     ordinary_decode_rows = (
-        (not ctx.gqa_disabled or not allow_gqa_disable)
-        and num_decode == ctx.num_decode_tokens
-        and ctx.verify_window_q == 1
+        num_decode == ctx.num_decode_tokens and ctx.verify_window_q == 1
     )
     if (
         ordinary_decode_rows
@@ -668,6 +657,26 @@ def _whole_batch_decode_routing_kwargs(
             ctx.gqa_length_plan = ops.gqa_decode_length_plan(
                 ctx.context_lens[:num_decode]
             )
+        kwargs["gqa_length_plan"] = ctx.gqa_length_plan
+    elif (
+        ctx.verify_window_q > 1
+        and num_decode > 1
+        and num_decode == len(ctx.context_lens)
+        and num_query_rows == ctx.num_decode_tokens
+        and ctx.cu_seqlens is not None
+    ):
+        # Multi-request verification window batch: expand each request's causal
+        # KV span into per-query-row lengths so skewed windows pack compact
+        # Split-KV scratch. The lengths can also pick a smaller partition, so
+        # outputs match the expanded layout within tolerance, not bit for bit.
+        if ctx.gqa_length_plan is None:
+            cu = ctx.cu_seqlens
+            row_lens = [
+                seq_len - (cu[i + 1] - cu[i]) + r + 1
+                for i, seq_len in enumerate(ctx.context_lens)
+                for r in range(cu[i + 1] - cu[i])
+            ]
+            ctx.gqa_length_plan = ops.gqa_decode_length_plan(row_lens)
         kwargs["gqa_length_plan"] = ctx.gqa_length_plan
     return kwargs
 
@@ -1032,9 +1041,7 @@ def sdpa_forward(
             out = quantized_attention(
                 q_3d,
                 meta,
-                **_whole_batch_decode_routing_kwargs(
-                    ctx, q_3d.shape[0], ops, allow_gqa_disable=False
-                ),
+                **_whole_batch_decode_routing_kwargs(ctx, q_3d.shape[0], ops),
             )
         elif plan is None:
             out = quantized_attention(q_3d, meta)
@@ -1082,8 +1089,6 @@ def sdpa_forward(
                 batch.max_seq_len,
                 layer_sliding_window,
                 window_seqlen_q=ctx.verify_window_q,
-                # The dequantized lane only admits full-attention layers.
-                **nax_split_kwargs(batch.nax_work, q_3d.shape[2]),
             )
             if plan.fallback is not None:
                 fallback = plan.fallback
@@ -1107,39 +1112,6 @@ def sdpa_forward(
             ctx, q_3d.shape[0], ops
         )
         num_decode = ctx.num_decode_requests
-        if q_3d.shape[0] > len(ctx.context_lens):
-            # Prefill batch: pick the NAX pipeline from per-sequence lengths
-            # the kernel dispatcher could only read back from the GPU.
-            # Native alone decides whether to split off ordinary decode rows.
-            work = prefill_work = None
-            if (
-                ctx.cu_seqlens is not None
-                and len(ctx.cu_seqlens) == len(ctx.context_lens) + 1
-                and ctx.cu_seqlens[-1] == q_3d.shape[0]
-            ):
-                if ctx.nax_tile_work is None:
-                    ctx.nax_tile_work = {}
-
-                def tile_work(first_seq: int):
-                    key = (layer_sliding_window, first_seq)
-                    if key not in ctx.nax_tile_work:
-                        ctx.nax_tile_work[key] = nax_tile_work(
-                            ctx.cu_seqlens[first_seq:],
-                            ctx.context_lens[first_seq:],
-                            layer_sliding_window,
-                        )
-                    return ctx.nax_tile_work[key]
-
-                work = tile_work(0)
-                if (
-                    0 < num_decode < len(ctx.context_lens)
-                    and num_decode == ctx.num_decode_tokens
-                    and ctx.verify_window_q == 1
-                ):
-                    prefill_work = tile_work(num_decode)
-            paged_kwargs.update(
-                nax_split_kwargs(work, q_3d.shape[2], prefill_work=prefill_work)
-            )
         range_plan = None
         if (
             ctx.state_group_slot_mappings is not None

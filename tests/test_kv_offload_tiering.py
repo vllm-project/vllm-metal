@@ -299,7 +299,12 @@ def test_tiering_spec_builds_manager_through_upstream(tmp_path) -> None:
             extra_config={
                 "cpu_bytes_to_use": 64 << 20,
                 "secondary_tiers": [
-                    {"type": "fs", "root_dir": str(tmp_path), "max_size_gib": 1}
+                    {
+                        "type": "fs",
+                        "root_dir": str(tmp_path),
+                        "checkpoint_dir": str(tmp_path),
+                        "max_size_gib": 1,
+                    }
                 ],
             }
         )
@@ -332,7 +337,12 @@ def test_pool_under_one_request_warns(
     extra_config: dict = {"cpu_bytes_to_use": 64 << 20}
     if disk_tier:
         extra_config["secondary_tiers"] = [
-            {"type": "fs", "root_dir": str(tmp_path), "max_size_gib": 1}
+            {
+                "type": "fs",
+                "root_dir": str(tmp_path),
+                "checkpoint_dir": str(tmp_path),
+                "max_size_gib": 1,
+            }
         ]
     if auto_pool:
         extra_config[AUTO_POOL_KEY] = True
@@ -403,6 +413,7 @@ def test_events_reach_the_manager_from_the_disk_tier(tmp_path) -> None:
                     {
                         "type": "fs",
                         "root_dir": str(tmp_path),
+                        "checkpoint_dir": str(tmp_path),
                         "max_size_gib": 1,
                         "enable_kv_events": True,
                     }
