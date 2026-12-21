@@ -10,12 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
-from huggingface_hub import HfApi, get_cached_repo_tree, snapshot_download
+from huggingface_hub import HfApi, get_cached_repo_tree
 from huggingface_hub import constants as hf_constants
 from huggingface_hub.errors import IncompleteSnapshotError
 from huggingface_hub.utils import filter_repo_objects
 
 from vllm_metal.gguf.adapter import GGUFLoadError, GGUFModelAdapter
+from vllm_metal.hub import HubCache
 
 _GGUF_SUFFIX = ".gguf"
 _REMOTE_REF_RE = re.compile(
@@ -47,6 +48,7 @@ _SUPPORTED_REMOTE_TAGS = frozenset(
         "Q3_K_S",
         "Q3_K_M",
         "Q3_K_L",
+        "Q4_K",
         "Q4_K_S",
         "Q4_K_M",
         "Q4_K_L",
@@ -59,6 +61,12 @@ _SUPPORTED_REMOTE_TAGS = frozenset(
         "IQ4_XS",
         "IQ3_S",
         "IQ3_M",
+        "IQ3_XS",
+        "IQ3_XXS",
+        "IQ2_M",
+        "IQ2_S",
+        "IQ2_XS",
+        "IQ2_XXS",
         "F16",
         "F32",
         "BF16",
@@ -123,16 +131,13 @@ class RemoteGGUFReference:
         snapshot_dir = None
         if hf_constants.HF_HUB_OFFLINE:
             try:
-                snapshot_dir = Path(
-                    snapshot_download(
-                        repo_id=self.repo_id,
-                        cache_dir=cache_dir,
-                        allow_patterns=list(self.allow_patterns),
-                        ignore_patterns=ignore_patterns,
-                        revision=revision,
-                        token=token,
-                        local_files_only=True,
-                    )
+                snapshot_dir = HubCache(cache_dir, token).snapshot(
+                    self.repo_id,
+                    repo_only=True,
+                    allow_patterns=list(self.allow_patterns),
+                    ignore_patterns=ignore_patterns,
+                    revision=revision,
+                    local_files_only=True,
                 )
             except IncompleteSnapshotError:
                 # Raised only with a cached repo listing; select from it like online.
@@ -164,15 +169,12 @@ class RemoteGGUFReference:
             )
         )
         if snapshot_dir is None:
-            snapshot_dir = Path(
-                snapshot_download(
-                    repo_id=self.repo_id,
-                    cache_dir=cache_dir,
-                    allow_patterns=[filename],
-                    revision=revision,
-                    token=token,
-                    local_files_only=hf_constants.HF_HUB_OFFLINE,
-                )
+            snapshot_dir = HubCache(cache_dir, token).snapshot(
+                self.repo_id,
+                repo_only=True,
+                allow_patterns=[filename],
+                revision=revision,
+                local_files_only=hf_constants.HF_HUB_OFFLINE,
             )
         return str(snapshot_dir / filename)
 
@@ -243,10 +245,8 @@ class GGUFLoadSource:
         if remote_ref is None:
             weights_path = weights_ref
         else:
-            # The loader rejects the same families, but only after the download.
-            GGUFModelAdapter.validate_config_model_type(
-                cls._read_config_model_type(config_dir)
-            )
+            # The loader rejects the same configs, but only after the download.
+            GGUFModelAdapter.validate_config(cls._read_config(config_dir))
             weights_path = remote_ref.resolve(
                 cache_dir=cache_dir,
                 revision=model_config.revision,
@@ -256,6 +256,46 @@ class GGUFLoadSource:
         return cls(
             weights_path=weights_path,
             config_dir=config_dir,
+        )
+
+    @classmethod
+    def vocab_overrides(
+        cls,
+        weights_ref: str,
+        config_source: str,
+        *,
+        cache_dir: str | None,
+        revision: str | None,
+        token: bool | str | None,
+    ) -> dict[str, Any]:
+        """``hf_overrides`` that give vLLM the vocab a local .gguf holds.
+
+        A trimmed-vocab family's file has fewer embedding rows than its config's
+        ``vocab_size``; without these, vLLM accepts token ids the model cannot
+        index. Only a trimmed-vocab config opens the file. A remote reference is
+        not downloaded yet, so it gets none, as in vllm-gguf-plugin.
+        """
+        if not cls.is_weights_path(weights_ref) or not Path(weights_ref).is_file():
+            return {}
+        config_dir = cls._resolve_companion_source(
+            config_source,
+            cache_dir=cache_dir,
+            revision=revision,
+            token=token,
+            allow_patterns=_CONFIG_ALLOW_PATTERNS,
+        )
+        config = cls._read_config(config_dir)
+        model_type = str(config.get("model_type", ""))
+        if GGUFModelAdapter.trimmed_vocab_arch(model_type) is None:
+            return {}
+        from vllm_metal.gguf.loader import GGUFModelLoader
+
+        gguf_arch, embedding_rows = GGUFModelLoader.read_vocab_header(weights_ref)
+        arch = GGUFModelAdapter.resolve_arch(
+            gguf_arch=gguf_arch, config_model_type=model_type
+        )
+        return GGUFModelAdapter.vocab_overrides(
+            config, arch=arch, embedding_rows=embedding_rows
         )
 
     @staticmethod
@@ -280,17 +320,15 @@ class GGUFLoadSource:
         source_path = Path(source)
         if source_path.exists() or source_path.is_absolute():
             return source
-        return snapshot_download(
-            repo_id=source,
-            cache_dir=cache_dir,
-            allow_patterns=list(allow_patterns),
-            revision=revision,
-            token=token,
+        return str(
+            HubCache(cache_dir, token).snapshot(
+                source, allow_patterns=list(allow_patterns), revision=revision
+            )
         )
 
     @staticmethod
-    def _read_config_model_type(config_dir: str) -> str:
+    def _read_config(config_dir: str) -> dict[str, Any]:
         config_file = Path(config_dir) / "config.json"
         if not config_file.is_file():
             raise GGUFLoadError(f"No config.json in config_dir {config_dir!r}")
-        return str(json.loads(config_file.read_text()).get("model_type", ""))
+        return json.loads(config_file.read_text())

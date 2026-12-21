@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The compatibility bridge must observe, not replace, native model execution."""
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
@@ -8,7 +10,10 @@ import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models import gemma4, gemma4_text, llama, qwen3
 
-from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture
+from vllm_metal.patches.aux_hidden_states import (
+    AuxHiddenStateCapture,
+    NativeBackboneCapture,
+)
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
 
@@ -268,7 +273,10 @@ def test_capture_preserves_paged_writes_and_packed_row_order(family):
     import torch
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, ManagerConfig
 
     from vllm_metal.attention.context import (
         OffsetCache,
@@ -281,15 +289,23 @@ def test_capture_preserves_paged_writes_and_packed_row_order(family):
     models = [_model(family, head_dim=64) for _ in range(2)]
     models[1].load_weights(tree_flatten(models[0].parameters()))
     names = tuple(f"layers.{i}.self_attn" for i in range(6))
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16, num_kv_heads=2, head_size=64, dtype=torch.float32
     )
     config = VllmConfig()
     config.cache_config.kv_cache_layout = "LBNHC"
     kv_config = get_kv_cache_config_from_groups(
         config,
-        [KVCacheGroupSpec(layer_names=list(names), kv_cache_spec=spec)],
-        6 * 8 * spec.page_size_bytes,
+        [
+            KVCacheGroup(
+                kv_cache_specs=dict.fromkeys(list(names), spec),
+                manager_config=ManagerConfig(
+                    FullAttentionManager, FullAttentionManager.Params()
+                ),
+                block_size=spec.block_size,
+            )
+        ],
+        num_blocks=8,
     )
     kv_config.kv_cache_layout = "LBNHC"
     runtimes = []
@@ -355,3 +371,136 @@ def test_capture_preserves_paged_writes_and_packed_row_order(family):
                     )
     finally:
         clear_context()
+
+
+# Inkling 2's paged runtime replaces the backbone with a ``(*args, **kwargs)``
+# wrapper before serving, so capture must reach the backbone through it.
+@pytest.mark.parametrize("paged", [False, True], ids=["plain", "inkling2_paged"])
+def test_native_backbone_capture_supports_loop_visits_and_selective_logits(paged):
+    class LoopedBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(32, 16)
+            self.layers = [nn.Linear(16, 16, bias=False) for _ in range(2)]
+            self.layer_indices = (0, 1, 0, 1)
+            self.norm = nn.RMSNorm(16)
+
+        def __call__(self, inputs, cache=None, capture_layer_ids=None):
+            del cache
+            x = self.embed_tokens(inputs)
+            captures = {}
+            wanted = set(capture_layer_ids or ())
+            for visit, idx in enumerate(self.layer_indices):
+                if visit in wanted:
+                    captures[visit] = x
+                x = x + self.layers[idx](x)
+            out = self.norm(x)
+            if len(self.layer_indices) in wanted:
+                captures[len(self.layer_indices)] = out
+            if capture_layer_ids is not None:
+                return out, [captures[i] for i in capture_layer_ids]
+            return out
+
+    class LoopedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = LoopedBackbone()
+            self.lm_head = nn.Linear(16, 32, bias=False)
+
+        def __call__(self, inputs, cache=None):
+            return self.lm_head(self.model(inputs, cache=cache))
+
+    model = LoopedModel()
+    mx.eval(model.parameters())
+    if paged:
+        from vllm_metal.attention.runtime.inkling2 import _Backbone
+
+        plan = SimpleNamespace(layer_indices=model.model.layer_indices)
+        model.model = _Backbone(model.model, plan)
+    orig_backbone = model.model
+    capture = NativeBackboneCapture(model, (1, 3, 4))
+    adapter = DefaultModelAdapter()
+    tokens = mx.array([[2, 5, 7, 9]])
+    full = adapter.target_forward(model, tokens, aux_capture=capture)
+    selected = adapter.target_forward(
+        model, tokens, logits_indices=mx.array([0, 3]), aux_capture=capture
+    )
+    assert model.model is orig_backbone
+    _, direct_taps = orig_backbone(tokens, capture_layer_ids=(1, 3, 4))
+    mx.eval(full.logits, selected.logits, full.aux_hidden_states, direct_taps)
+    np.testing.assert_array_equal(
+        np.array(selected.logits), np.array(full.logits[:, [0, 3]])
+    )
+    for got, sel, exp in zip(
+        full.aux_hidden_states, selected.aux_hidden_states, direct_taps, strict=True
+    ):
+        np.testing.assert_array_equal(np.array(got), np.array(exp[0]))
+        np.testing.assert_array_equal(np.array(sel), np.array(exp[0]))
+
+
+def _tiny_muse_glimmer() -> nn.Module:
+    from mlx_vlm.models.muse_glimmer import language
+
+    return language.LanguageModel(
+        language.TextConfig(
+            hidden_size=32,
+            num_hidden_layers=4,
+            intermediate_size=64,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            vocab_size=64,
+        )
+    )
+
+
+def _tiny_qwen3() -> nn.Module:
+    from mlx_vlm.models.qwen3.config import ModelConfig
+    from mlx_vlm.models.qwen3.language import LanguageModel
+
+    return LanguageModel(
+        ModelConfig(
+            model_type="qwen3",
+            hidden_size=32,
+            num_hidden_layers=4,
+            intermediate_size=64,
+            num_attention_heads=2,
+            rms_norm_eps=1e-6,
+            vocab_size=64,
+            num_key_value_heads=1,
+            max_position_embeddings=64,
+            rope_theta=10000.0,
+            head_dim=16,
+            tie_word_embeddings=False,
+        )
+    )
+
+
+# Glimmer passes the capture arguments to its backbone by keyword, Qwen3 by position.
+@pytest.mark.parametrize("build", [_tiny_muse_glimmer, _tiny_qwen3])
+def test_native_backbone_capture_reads_mlx_vlm_hidden_sinks(build):
+    """mlx-vlm text models append decoder outputs to a ``hidden_sink``; tap i
+    must still be decoder i-1's output, in the requested order, for full and
+    selective forwards. A sink has no normed final output, so the last tap is
+    refused like tap 0."""
+    model = build()
+    mx.eval(model.parameters())
+    capture = NativeBackboneCapture(model, (3, 1))
+    adapter = DefaultModelAdapter()
+    tokens = mx.array([[2, 5, 7, 9]])
+
+    full = adapter.target_forward(model, tokens, aux_capture=capture)
+    selected = adapter.target_forward(
+        model, tokens, logits_indices=mx.array([0, 3]), aux_capture=capture
+    )
+    sink: list[mx.array] = []
+    model.model(tokens, capture_layer_ids=[0, 2], hidden_sink=sink)
+    mx.eval(full.aux_hidden_states, selected.aux_hidden_states, sink)
+    for got, sel, exp in zip(
+        full.aux_hidden_states, selected.aux_hidden_states, sink[::-1], strict=True
+    ):
+        np.testing.assert_array_equal(np.array(got), np.array(exp[0]))
+        np.testing.assert_array_equal(np.array(sel), np.array(exp[0]))
+    for layer_ids in ((0, 2), (2, 4)):
+        with pytest.raises(ValueError, match="Invalid auxiliary layer IDs"):
+            NativeBackboneCapture(model, layer_ids)

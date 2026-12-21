@@ -19,7 +19,13 @@ import re
 from pathlib import Path
 from types import ModuleType
 
-from vllm_metal.metal.constants import PA_WINDOW_ROWS, PARTITION_SIZE
+from vllm_metal.metal.constants import (
+    GQA_MAX_SIMDGROUPS,
+    GQA_WINDOW_ROWS,
+    KERNEL_HEAD_SIZES,
+    PARTITION_SIZE,
+    TQ_KERNEL_HEAD_SIZES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,37 +38,6 @@ _native_module: ModuleType | None = None
 # Cached after first get_ops() call. Source mode rebuilds artifacts before
 # loading them; both modes keep libraries in MLX's cache until process exit.
 _ops_module: ModuleType | None = None
-
-
-def paged_attention_capabilities(ops: ModuleType) -> dict[str, bool]:
-    """Normalize public native capabilities.
-
-    Callers cache this for a forward, rather than probing every layer. Kernel
-    availability is distinct from automatic routing and disable support. The
-    structured query is part of the required extension ABI; unstamped
-    artifacts that predate it still load, so a missing binding raises a
-    rebuild error rather than a bare AttributeError.
-    """
-    query = getattr(ops, "paged_attention_capabilities", None)
-    if query is None:
-        raise RuntimeError(
-            "The loaded native extension does not export "
-            "paged_attention_capabilities; rebuild the vllm-metal native "
-            "extension."
-        )
-    values = query()
-    return {
-        key: bool(values.get(key, False))
-        for key in (
-            "gqa_decode",
-            "gqa_disable",
-            "decode_routing_metadata",
-            "gqa_length_plan",
-            "gqa_mixed_decode_plan",
-            "nax_split_hint",
-            "nax_prefill_split_hint",
-        )
-    }
 
 
 @functools.cache
@@ -85,13 +60,14 @@ def _read_v2_metal_source(filename: str) -> str:
 
 
 def _build_v2_paged_attention_source() -> str:
-    """Concatenate float8 + utils + turboquant + v2 paged_attention (online softmax)."""
+    """Concatenate utils + reshape_and_cache + GQA decode/window/reduce + tiled prefill."""
     parts = [
         f"#define VLLM_METAL_PARTITION_SIZE {PARTITION_SIZE}",
-        f"#define VLLM_METAL_PA_WINDOW_ROWS {PA_WINDOW_ROWS}",
-        _read_metal_source(_KERNELS_V2_DIR / "float8.metal"),
+        f"#define VLLM_METAL_GQA_MAX_SIMDGROUPS {GQA_MAX_SIMDGROUPS}",
+        f"#define VLLM_METAL_GQA_WINDOW_ROWS {GQA_WINDOW_ROWS}",
+        "#define VLLM_METAL_KERNEL_HEAD_SIZES(X, ...) "
+        + " ".join(f"X({size}, __VA_ARGS__)" for size in KERNEL_HEAD_SIZES),
         _read_metal_source(_KERNELS_V2_DIR / "utils.metal"),
-        _read_metal_source(_KERNELS_V2_DIR / "turboquant.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "reshape_and_cache.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "pagedattention.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "pagedattention_tiled.metal"),
@@ -99,12 +75,27 @@ def _build_v2_paged_attention_source() -> str:
     return "\n".join(parts)
 
 
+def _build_turboquant_source() -> str:
+    """Standalone TurboQuant encode, GQA paged attention, and FWHT reducer."""
+    parts = [
+        f"#define VLLM_METAL_PARTITION_SIZE {PARTITION_SIZE}",
+        f"#define VLLM_METAL_GQA_MAX_SIMDGROUPS {GQA_MAX_SIMDGROUPS}",
+        "#define VLLM_METAL_TQ_HEAD_SIZES(X, ...) "
+        + " ".join(f"X({size}, __VA_ARGS__)" for size in TQ_KERNEL_HEAD_SIZES),
+        _read_metal_source(_KERNELS_V2_DIR / "utils.metal"),
+        _read_metal_source(_KERNELS_V2_DIR / "turboquant.metal"),
+    ]
+    return "\n".join(parts)
+
+
 def _build_gdn_source() -> str:
-    """GDN linear attention kernel source."""
+    """GDN convolution, linear attention, state scatter and Inkling kernel source."""
     parts = [
         _read_metal_source(_KERNELS_V2_DIR / "utils.metal"),
+        _read_metal_source(_KERNELS_V2_DIR / "gdn_conv1d_update.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "gdn_linear_attention.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "gdn_state_scatter.metal"),
+        _read_metal_source(_KERNELS_V2_DIR / "inkling_short_conv.metal"),
     ]
     return "\n".join(parts)
 
@@ -123,7 +114,10 @@ def _build_rope_source() -> str:
 
 
 def _build_sampling_source() -> str:
-    return _read_v2_metal_source("sampling.metal")
+    return "\n".join(
+        _read_v2_metal_source(name)
+        for name in ("sampling.metal", "sampling_filter.metal")
+    )
 
 
 def _build_normalization_source() -> str:
@@ -131,8 +125,11 @@ def _build_normalization_source() -> str:
 
 
 def _build_nax_source() -> str:
-    """Read the self-contained NAX prefill attention source."""
-    return _read_metal_source(_KERNELS_V2_DIR / "pagedattention_nax.metal")
+    """Build the optional NAX prefill library with shared sequence lookup."""
+    return "\n".join(
+        _read_v2_metal_source(name)
+        for name in ("utils.metal", "pagedattention_nax.metal")
+    )
 
 
 def _try_init_nax_library(
@@ -256,8 +253,9 @@ def _load_native_module() -> ModuleType:
         if stale:
             raise RuntimeError(
                 f"Prebuilt Metal artifacts are stale vs the current sources "
-                f"({', '.join(p.name for p in stale)}): a kernel source was "
-                f"edited without rebuilding. Set VLLM_METAL_BUILD_FROM_SOURCE=1 "
+                f"({', '.join(p.name for p in stale)}): something they were built "
+                f"from has changed (e.g. a kernel edit, a branch switch or pull, "
+                f"or an MLX/nanobind upgrade). Set VLLM_METAL_BUILD_FROM_SOURCE=1 "
                 f"to build from source, or run `python -m vllm_metal.metal.build` "
                 f"to refresh the prebuilt artifacts."
             )

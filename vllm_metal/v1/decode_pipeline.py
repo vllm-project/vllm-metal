@@ -61,7 +61,6 @@ class RunnerCapabilities:
     paged_runtime_active: bool
     is_pooling: bool
     pp_active: bool
-    hybrid_without_lazy_gdn: bool
     spec_decode_configured: bool
     uniproc_executor: bool
 
@@ -73,10 +72,6 @@ class RunnerCapabilities:
             (not self.paged_runtime_active, "paged runtime not initialized"),
             (self.is_pooling, "pooling model"),
             (self.pp_active, "pipeline parallelism"),
-            (
-                self.hybrid_without_lazy_gdn,
-                "hybrid model without lazy GDN kernels",
-            ),
             (self.spec_decode_configured, "speculative decode"),
             # Positive check: the pipeline's pending-step state assumes the
             # in-process uniproc executor's single-threaded output ordering;
@@ -174,6 +169,7 @@ class PendingSampleStep:
     # Collected at submit, because the connector step must close before the
     # next step runs. None when no KV connector is configured.
     kv_connector_output: KVConnectorOutput | None
+    take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None
 
 
 class MetalAsyncModelRunnerOutput(AsyncModelRunnerOutput):
@@ -386,4 +382,6 @@ class DecodePipeline:
         output = self._build_output(pending.batch)
         if pending.kv_connector_output is not None:
             output.kv_connector_output = pending.kv_connector_output
+        if pending.take_kv_transfer_results is not None:
+            pending.take_kv_transfer_results(output)
         self._resolved = (self._pending_serial, output)

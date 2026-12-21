@@ -78,9 +78,7 @@ class SDPAPagedAttentionRuntime(PagedAttentionRuntimeBase):
             if any(name in layer_names for name in group.layer_names)
         ]
         self._scheduler_group_indices = tuple(i for i, _ in groups)
-        self._group_block_sizes = tuple(
-            group.kv_cache_spec.block_size for _, group in groups
-        )
+        self._group_block_sizes = tuple(group.block_size for _, group in groups)
         self._block_size = self._group_block_sizes[0]
 
     def kv_scheduler_group_indices(self) -> tuple[int, ...]:

@@ -218,7 +218,7 @@ class TestParityTool:
             extra_args=None,
         ):
             assert speculative_config == spec
-            assert extra_args is None
+            assert extra_args == ["--max-logprobs", "32"]
             assert not trust_remote_code
             assert max_num_seqs == 2
             assert gpu_memory_utilization == 0.65
@@ -231,6 +231,7 @@ class TestParityTool:
             events.append("server stopped")
 
         def generate(base_url, model, reference, max_tokens, top_k, batch_size):
+            assert top_k == 32
             events.append(f"batch size {batch_size}")
             return [self._result([3], [[3, 2]])]
 
@@ -241,7 +242,7 @@ class TestParityTool:
             str(tmp_path),
             ["test prompt"],
             1,
-            top_k=2,
+            top_k=32,
             output_dir=tmp_path,
             speculative_config=spec,
         )
@@ -406,3 +407,29 @@ def test_serving_sets_prefix_caching_and_appends_args(
     assert flag in command
     assert ("--no-enable-prefix-caching" in command) != prefix_caching
     assert command[-2:] == extra
+
+
+def test_serving_leaves_unset_memory_utilization_to_vllm(monkeypatch, tmp_path):
+    commands = []
+
+    class Exited:
+        pid = 12345
+
+        def __init__(self, command, **kwargs):
+            commands.append(command)
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+    monkeypatch.setattr("subprocess.Popen", Exited)
+    monkeypatch.setattr("os.killpg", lambda pid, sig: None)
+    with (
+        pytest.raises(RuntimeError, match="exited during startup"),
+        serving("model", 64, 1, None, tmp_path / "log", {}),
+    ):
+        pass
+    [command] = commands
+    assert "--gpu-memory-utilization" not in command

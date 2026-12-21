@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -18,6 +19,10 @@ from transformers import XLMRobertaModel as TorchXLMRobertaModel
 
 pytest.importorskip("vllm", reason="vllm not installed")
 
+from vllm.multimodal.inputs import (  # noqa: E402
+    MultiModalFieldConfig,
+    MultiModalKwargsItem,
+)
 from vllm.pooling_params import LateInteractionParams, PoolingParams  # noqa: E402
 from vllm.v1.core.sched.output import NewRequestData  # noqa: E402
 from vllm.v1.kv_cache_interface import KVCacheConfig  # noqa: E402
@@ -49,11 +54,9 @@ from vllm_metal.v1.pooling.backends.encoder.factory import (  # noqa: E402
     load_encoder_pooling_backend,
     supports_encoder_pooling_backend,
 )
+from vllm_metal.v1.pooling.backends.encoder.models import loading  # noqa: E402
 from vllm_metal.v1.pooling.backends.encoder.models.embedding_gemma2 import (  # noqa: E402
     load_embedding_gemma2_backend,
-)
-from vllm_metal.v1.pooling.backends.encoder.models.loading import (  # noqa: E402
-    load_encoder_weight_file,
 )
 from vllm_metal.v1.pooling.backends.encoder.models.xlm_roberta import (  # noqa: E402
     load_xlm_roberta_backend,
@@ -324,7 +327,7 @@ def _make_runner(
         _paged_attention_runtime=(
             SDPAPagedAttentionRuntime(block_size=4, dtype=mx.float32) if paged else None
         ),
-        _paged_block_size=4,
+        block_size=4,
         num_layers=1,
     )
 
@@ -345,6 +348,7 @@ def _new_req(
     return NewRequestData(
         req_id=req_id,
         prompt_token_ids=token_ids,
+        prefill_token_ids=token_ids,
         mm_features=[],
         sampling_params=None,
         pooling_params=pooling_params or _pooling_params(task),
@@ -358,9 +362,7 @@ def _new_req(
 def _cached_req_data(req_ids: list[str], num_computed_tokens: list[int]):
     return SimpleNamespace(
         req_ids=req_ids,
-        resumed_req_ids=set(),
         new_token_ids=[],
-        all_token_ids={},
         new_block_ids=[None] * len(req_ids),
         num_computed_tokens=num_computed_tokens,
         num_output_tokens=[0] * len(req_ids),
@@ -392,11 +394,9 @@ def _scheduler_output(
         num_scheduled_tokens=num_scheduled_tokens,
         total_num_scheduled_tokens=sum(num_scheduled_tokens.values()),
         scheduled_spec_decode_tokens={},
-        num_invalid_spec_tokens=None,
         kv_cache_block_copies=None,
         new_block_ids_to_zero=None,
         scheduled_encoder_inputs={},
-        num_common_prefix_blocks=[],
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
         preempted_req_ids=set(),
@@ -649,7 +649,7 @@ class TestMetalPoolingCapabilities:
         )
 
         assert runner.scheduler_memory_reporting_mode() == ("pooling_no_kv")
-        assert runner.get_kv_cache_spec() == {}
+        assert runner.get_kv_cache_layer_configs() == {}
         runner.initialize_kv_cache(
             KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
         )
@@ -845,6 +845,157 @@ class TestMetalPoolingCapabilities:
                     > 0.9998
                 )
 
+    @pytest.mark.parametrize("modality", ["image", "audio", "video"])
+    def test_embedding_gemma2_multimodal_matches_hf_and_reuses_cached_features(
+        self, tmp_path, modality
+    ) -> None:
+        hf = pytest.importorskip("transformers.models.embedding_gemma2")
+        torch.manual_seed(1)
+        config = hf.EmbeddingGemma2Config(
+            image_token_id=28,
+            audio_token_id=29,
+            video_token_id=30,
+            text_config=hf.EmbeddingGemma2TextConfig(
+                vocab_size=32,
+                hidden_size=8,
+                intermediate_size=16,
+                num_hidden_layers=2,
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                head_dim=4,
+                global_head_dim=8,
+                num_global_key_value_heads=1,
+                hidden_size_per_layer_input=8,
+                embedding_dim=12,
+            ),
+            vision_config={
+                "hidden_size": 8,
+                "intermediate_size": 16,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 4,
+                "patch_size": 2,
+                "position_embedding_size": 16,
+            },
+            audio_config={
+                "hidden_size": 8,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "subsampling_conv_channels": [128, 2],
+                "output_proj_dims": 8,
+            },
+        )
+        reference = hf.EmbeddingGemma2Model(config).eval()
+        reference.save_pretrained(tmp_path)
+        model_config = _encoder_model_config(
+            model=str(tmp_path),
+            hf_config=config,
+            dtype=torch.float32,
+            multimodal_config=SimpleNamespace(),
+            pooler_config=_pooler_config(seq_pooling_type="MEAN"),
+        )
+        backend = load_encoder_pooling_backend(model_config).pooling_backend
+        assert backend.supported_tasks() == ("embed",)
+
+        positions = torch.tensor([[x, y] for y in range(3) for x in range(3)])
+        pixels = torch.randn(2, 9, 12)
+        if modality == "image":
+            fields = {
+                "pixel_values": pixels[0],
+                "pixel_position_ids": positions,
+            }
+            inputs = {
+                "pixel_values": pixels[:1],
+                "image_position_ids": positions[None],
+            }
+            count, token = 1, config.image_token_id
+        elif modality == "video":
+            fields = {
+                "pixel_values_videos": pixels,
+                "pixel_position_ids_videos": positions.repeat(2, 1, 1),
+            }
+            inputs = {
+                "pixel_values_videos": pixels,
+                "video_position_ids": positions.repeat(2, 1, 1),
+                "num_frames_per_video": torch.tensor([2]),
+            }
+            count, token = 2, config.video_token_id
+        else:
+            audio = torch.randn(32, 128)
+            audio_mask = torch.ones(32, dtype=torch.bool)
+            audio_mask[-8:] = False
+            fields = {
+                "input_features_padded": audio,
+                "input_features_mask": audio_mask,
+            }
+            inputs = {
+                "input_features": audio[None],
+                "input_features_mask": audio_mask[None],
+            }
+            with torch.no_grad():
+                count = int(reference.get_audio_features(**inputs).attention_mask.sum())
+            token = config.audio_token_id
+
+        field = MultiModalFieldConfig.batched(modality)
+        data = MultiModalKwargsItem(
+            {
+                key: field.build_elems(key, value[None])[0]
+                for key, value in fields.items()
+            }
+        )
+        feature = MultiModalFeatureSpec(
+            modality=modality,
+            data=data,
+            identifier="media",
+            mm_position=PlaceholderRange(
+                offset=1,
+                length=count + 2,
+                is_embed=torch.tensor([False] + [True] * count + [False]),
+            ),
+        )
+        ids = [1, 2] + [token] * count + [3, 4]
+        request = _new_req("first", ids)
+        request.mm_features = [feature]
+        scheduled = _scheduler_output(new_reqs=[request])
+        scheduled.scheduled_encoder_inputs = {"first": [0]}
+        with torch.no_grad():
+            hidden = reference(
+                input_ids=torch.tensor([ids]), **inputs
+            ).last_hidden_state
+            expected = normalize(hidden[0].mean(dim=0), dim=0)
+        first = backend.pool_scheduler_output(scheduled, model_config)[0].pooler_output
+        torch.testing.assert_close(first, expected, atol=2e-4, rtol=2e-4)
+
+        cached_request = _new_req("second", ids)
+        cached_request.mm_features = [
+            MultiModalFeatureSpec(
+                modality=modality,
+                data=None,
+                identifier="media",
+                mm_position=feature.mm_position,
+            )
+        ]
+        second = backend.pool_scheduler_output(
+            _scheduler_output(new_reqs=[cached_request]), model_config
+        )[0].pooler_output
+        torch.testing.assert_close(second, first)
+        evicted = _scheduler_output(new_reqs=[cached_request])
+        evicted.free_encoder_mm_hashes = ["media"]
+        with pytest.raises(RuntimeError, match="Encoder cache missing"):
+            backend.pool_scheduler_output(evicted, model_config)
+
+        backend.pool_scheduler_output(scheduled, model_config)
+        runner = _make_runner(paged=False, model_config=model_config)
+        runner._pooling_backend = backend
+        runner.reset_encoder_cache()
+        with pytest.raises(RuntimeError, match="Encoder cache missing"):
+            backend.pool_scheduler_output(
+                _scheduler_output(new_reqs=[cached_request]), model_config
+            )
+        reencoded = backend.pool_scheduler_output(scheduled, model_config)[0]
+        torch.testing.assert_close(reencoded.pooler_output, first)
+
     @pytest.mark.parametrize("quantization", ["mlx", None])
     def test_embedding_gemma2_rejects_quantization_before_loading(self, quantization):
         config = _encoder_model_config(
@@ -856,6 +1007,62 @@ class TestMetalPoolingCapabilities:
         )
         with pytest.raises(NotImplementedError, match="does not support quantization"):
             load_embedding_gemma2_backend(config)
+
+    def test_encoder_loads_only_shards_named_in_the_index(self, tmp_path):
+        shards = {"query": "model-part.safetensors", "key": "layers-part.safetensors"}
+        for name, filename in shards.items():
+            mx.save_safetensors(str(tmp_path / filename), {name: mx.ones((1,))})
+        mx.save_safetensors(
+            str(tmp_path / "model-extra.safetensors"), {"extra": mx.zeros((1,))}
+        )
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": shards})
+        )
+
+        assert set(loading.load_encoder_weights(tmp_path)) == set(shards)
+
+    def test_encoder_download_uses_requested_cache_and_pins_weights_to_config_commit(
+        self, tmp_path
+    ):
+        download_dir = str(tmp_path)
+        snapshot = tmp_path / ("a" * 40)
+        snapshot.mkdir()
+        hf_config, _ = _save_tiny_encoder_checkpoint(snapshot, pytorch_weights=True)
+        config = _encoder_model_config(
+            model="org/encoder", revision="main", hf_config=hf_config
+        )
+        runner = _make_runner(paged=False, model_config=config)
+        runner.vllm_config.load_config.download_dir = download_dir
+
+        with (
+            patch(
+                "huggingface_hub.snapshot_download", return_value=str(snapshot)
+            ) as metadata,
+            patch(
+                "vllm.model_executor.model_loader.weight_utils.download_weights_from_hf",
+                return_value=str(snapshot),
+            ) as download,
+        ):
+            backend = ModelLifecycle(
+                runner, runner._model_adapter
+            )._load_encoder_pooling()
+
+        metadata.assert_called_once_with(
+            repo_id="org/encoder",
+            revision="main",
+            cache_dir=download_dir,
+            token=None,
+            local_files_only=False,
+            ignore_patterns=None,
+            allow_patterns=["config.json", "sparse_linear.pt"],
+        )
+        download.assert_called_once_with(
+            "org/encoder",
+            cache_dir=download_dir,
+            revision=snapshot.name,
+            allow_patterns=["*.safetensors", "pytorch_model*.bin"],
+        )
+        assert backend is not None
 
     @pytest.mark.parametrize("model_type", ["xlm-roberta", "roberta"])
     @pytest.mark.parametrize("pooling_type", ["CLS", "LAST", "MEAN"])
@@ -873,8 +1080,7 @@ class TestMetalPoolingCapabilities:
         )
 
         model_config = _encoder_model_config(
-            model="encoder-checkpoint",
-            revision="model-revision",
+            model=str(tmp_path),
             trust_remote_code=True,
             tokenizer="custom-tokenizer",
             tokenizer_revision="tokenizer-revision",
@@ -888,16 +1094,7 @@ class TestMetalPoolingCapabilities:
             embedding_size=torch_config.hidden_size,
         )
 
-        with (
-            patch(
-                "vllm_metal.v1.pooling.backends.encoder.models.loading.snapshot_download",
-                return_value=str(tmp_path),
-            ) as download,
-            patch(
-                "transformers.AutoTokenizer.from_pretrained",
-                return_value=object(),
-            ) as load_tokenizer,
-        ):
+        with patch("transformers.AutoTokenizer.from_pretrained") as load_tokenizer:
             loaded_backend = load_xlm_roberta_backend(model_config)
 
         input_ids = torch.tensor(
@@ -953,9 +1150,6 @@ class TestMetalPoolingCapabilities:
             atol=1e-5,
             rtol=1e-5,
         )
-        assert download.call_count == 1
-        assert download.call_args.kwargs["repo_id"] == "encoder-checkpoint"
-        assert download.call_args.kwargs["revision"] == "model-revision"
         load_tokenizer.assert_not_called()
 
     @pytest.mark.parametrize("model_type", ["xlm-roberta", "roberta"])
@@ -1053,7 +1247,7 @@ class TestMetalPoolingCapabilities:
             weight_path,
         )
 
-        weights = load_encoder_weight_file(weight_path)
+        weights = loading.load_encoder_weight_file(weight_path)
 
         assert weights["encoder.layer.weight"].dtype == mx.bfloat16
         assert weights["encoder.layer.weight"].shape == (2, 2)
@@ -1399,7 +1593,6 @@ class TestMetalPoolingFailFast:
     @pytest.mark.parametrize(
         ("model_type", "architecture"),
         [
-            ("embedding_gemma2", "EmbeddingGemma2Model"),
             ("xlm-roberta", "BgeM3EmbeddingModel"),
             ("xlm-roberta", "XLMRobertaModel"),
             ("roberta", "RobertaModel"),
@@ -1717,7 +1910,10 @@ class TestD3ReadoutPooler:
     ) -> None:
         """/v1/systemone sends False and softmaxes over one question's codes;
         True is upstream PoolerClassify over the whole code space."""
-        pooler = D3ReadoutPooler(self._model_config(tmp_path))
+        config = self._model_config(tmp_path)
+        config.pooler_config.logit_mean = 1.0
+        config.pooler_config.logit_sigma = 2.0
+        pooler = D3ReadoutPooler(config)
         span = DecoderPoolingSpan(
             start_row=0,
             num_tokens=2,
@@ -1734,11 +1930,11 @@ class TestD3ReadoutPooler:
 
         if use_activation:
             assert logits.tolist() == pytest.approx(
-                mx.softmax(mx.array([1.0, 4.0, 1.5])).tolist()
+                mx.softmax(mx.array([0.0, 1.5, 0.25])).tolist()
             )
             assert float(logits.sum()) == pytest.approx(1.0, abs=1e-6)
         else:
-            assert logits.tolist() == pytest.approx([1.0, 4.0, 1.5])
+            assert logits.tolist() == pytest.approx([0.0, 1.5, 0.25])
 
     def test_pooler_config_activation_applies_when_params_are_silent(
         self, tmp_path

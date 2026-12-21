@@ -27,7 +27,9 @@ from huggingface_hub import HfApi, RepoFile
 from huggingface_hub import constants as hf_constants
 from huggingface_hub.errors import IncompleteSnapshotError
 from safetensors.numpy import save_file
+from vllm import SamplingParams
 from vllm.engine.arg_utils import EngineArgs
+from vllm.exceptions import VLLMValidationError
 
 from vllm_metal.gguf import source as gguf_source
 from vllm_metal.gguf import vllm_integration
@@ -355,6 +357,73 @@ def test_explicit_gguf_on_quantized_checkpoint_fails_at_load_source(
     )
 
 
+@pytest.fixture()
+def gemma3_gguf(tmp_path):
+    """A real tiny Gemma 3 .gguf with 256 embedding rows, and its text config."""
+    loader_tests = pytest.importorskip("tests.test_gguf_loader")
+    gguf_path, _, _ = loader_tests._build_gemma3_fixture(
+        tmp_path, quant_type=loader_tests.QT.F32
+    )
+    return gguf_path, loader_tests._GEMMA3_TEXT_CONFIG
+
+
+def _gemma3_config_dir(tmp_path: Path, text_config: dict, *, multimodal: bool) -> str:
+    """A text or 4B+ multimodal config whose vocab_size exceeds the file's rows."""
+    text_config = {**text_config, "vocab_size": 320}
+    if multimodal:
+        config = {
+            "model_type": "gemma3",
+            "architectures": ["Gemma3ForConditionalGeneration"],
+            "text_config": text_config,
+        }
+    else:
+        config = {**text_config, "architectures": ["Gemma3ForCausalLM"]}
+    directory = tmp_path / "gemma3-config"
+    directory.mkdir()
+    (directory / "config.json").write_text(json.dumps(config))
+    return str(directory)
+
+
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text", "multimodal"])
+@pytest.mark.parametrize(
+    ("params", "message"),
+    [
+        ({"logit_bias": {256: 1.0}}, r"\[256\] in logit_bias .* Vocabulary size: 256"),
+        ({"allowed_token_ids": [1, 256]}, "allowed_token_ids contains out-of-vocab"),
+    ],
+    ids=["logit_bias", "allowed_token_ids"],
+)
+def test_gemma3_gguf_rejects_token_ids_past_the_file_vocab(
+    tmp_path, gemma3_gguf, multimodal, params, message
+) -> None:
+    # The model has only the file's 256 rows; without the override vLLM checks
+    # these ids against the config and the sampler indexes past the logits.
+    gguf_path, text_config = gemma3_gguf
+    config_dir = _gemma3_config_dir(tmp_path, text_config, multimodal=multimodal)
+
+    model_config = _engine_args(
+        model=gguf_path, tokenizer=config_dir
+    ).create_model_config()
+
+    assert model_config.get_vocab_size() == 256
+    with pytest.raises(VLLMValidationError, match=message):
+        SamplingParams(**params).verify(model_config, None, None, None)
+
+
+def test_gemma3_gguf_keeps_the_users_hf_overrides(tmp_path, gemma3_gguf) -> None:
+    gguf_path, text_config = gemma3_gguf
+    config_dir = _gemma3_config_dir(tmp_path, text_config, multimodal=True)
+
+    model_config = _engine_args(
+        model=gguf_path,
+        tokenizer=config_dir,
+        hf_overrides={"text_config": {"rms_norm_eps": 1e-5}},
+    ).create_model_config()
+
+    assert model_config.get_vocab_size() == 256
+    assert model_config.hf_text_config.rms_norm_eps == 1e-5
+
+
 @pytest.mark.parametrize("offline", [False, True])
 def test_create_model_config_routes_remote_gguf_reference(
     config_dir, monkeypatch, offline
@@ -535,6 +604,9 @@ def test_remote_reference_grammar() -> None:
 def test_remote_load_source_downloads_weights_and_config_without_tokenizer(
     tmp_path, monkeypatch, quant: str
 ) -> None:
+    monkeypatch.chdir(tmp_path)
+    # An explicit repo:quant reference still names the Hub.
+    (tmp_path / "Qwen/Qwen3-0.6B-GGUF").mkdir(parents=True)
     weight_snapshot = tmp_path / "weights"
     config_snapshot = tmp_path / "config"
     for directory in (weight_snapshot, config_snapshot):
@@ -570,7 +642,7 @@ def test_remote_load_source_downloads_weights_and_config_without_tokenizer(
             list_repo_files=fake_list_repo_files,
         ),
     )
-    monkeypatch.setattr(gguf_source, "snapshot_download", fake_snapshot_download)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_snapshot_download)
     load_config = SimpleNamespace(
         download_dir=str(tmp_path / "cache"), ignore_patterns=["*.md"]
     )
@@ -608,6 +680,7 @@ def test_remote_load_source_downloads_weights_and_config_without_tokenizer(
     ]
     config_call, weight_call = calls
     assert weight_call == {
+        "ignore_patterns": None,
         "repo_id": "Qwen/Qwen3-0.6B-GGUF",
         "cache_dir": str(tmp_path / "cache"),
         "allow_patterns": [gguf_path.name],
@@ -616,6 +689,8 @@ def test_remote_load_source_downloads_weights_and_config_without_tokenizer(
         "local_files_only": False,
     }
     assert config_call == {
+        "ignore_patterns": None,
+        "local_files_only": False,
         "repo_id": "Qwen/Qwen3-0.6B",
         "cache_dir": str(tmp_path / "cache"),
         "allow_patterns": ["config.json", "generation_config.json"],
@@ -729,7 +804,7 @@ def test_remote_load_source_rejects_unsupported_remote_matches(
             list_repo_files=lambda **_: filenames,
         ),
     )
-    monkeypatch.setattr(gguf_source, "snapshot_download", fail_snapshot_download)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fail_snapshot_download)
 
     with pytest.raises(ValueError) as excinfo:
         gguf_source.GGUFLoadSource.from_model_config(
@@ -759,7 +834,7 @@ def test_remote_load_source_rejects_unsupported_tag_before_download(
             list_repo_files=fail_list_repo_files,
         ),
     )
-    monkeypatch.setattr(gguf_source, "snapshot_download", fail_snapshot_download)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fail_snapshot_download)
 
     with pytest.raises(ValueError) as excinfo:
         gguf_source.GGUFLoadSource.from_model_config(
@@ -778,9 +853,8 @@ def test_remote_load_source_rejects_unsupported_tag_before_download(
 @pytest.mark.parametrize(
     ("model_type", "architecture"),
     [
-        ("qwen3_moe", "Qwen3MoeForCausalLM"),
         ("phi3", "Phi3ForCausalLM"),
-        ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
+        ("qwen3_next", "Qwen3NextForCausalLM"),
         ("qwen3_5_text", "Qwen3_5ForCausalLM"),
     ],
 )
@@ -791,7 +865,7 @@ def test_remote_load_source_rejects_unsupported_family_before_download(
         raise AssertionError("unsupported family must not reach the weights repo")
 
     monkeypatch.setattr(gguf_source, "HfApi", fail_hub)
-    monkeypatch.setattr(gguf_source, "snapshot_download", fail_hub)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fail_hub)
     config = {**_TINY_CONFIG, "model_type": model_type, "architectures": [architecture]}
     (tmp_path / "config.json").write_text(json.dumps(config))
     model_config = _engine_args(
@@ -808,6 +882,42 @@ def test_remote_load_source_rejects_unsupported_family_before_download(
     )
 
 
+@pytest.mark.parametrize(
+    "moe_config",
+    [
+        {"text_config": {**_TINY_CONFIG, "enable_moe_block": True}},
+        {"enable_moe_block": True},
+    ],
+    ids=["text-config", "root-config"],
+)
+def test_remote_load_source_rejects_gemma4_moe_before_download(
+    tmp_path, monkeypatch, moe_config
+) -> None:
+    def fail_hub(*_: object, **__: object) -> None:
+        raise AssertionError("an MoE config must not reach the weights repo")
+
+    monkeypatch.setattr(gguf_source, "HfApi", fail_hub)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fail_hub)
+    config = {
+        "model_type": "gemma4",
+        "architectures": ["Gemma4ForConditionalGeneration"],
+        "text_config": _TINY_CONFIG,
+        **moe_config,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    model_config = _engine_args(
+        model="org/gemma-4-26B-A4B-it-GGUF:Q4_0", tokenizer=str(tmp_path)
+    ).create_model_config()
+
+    with pytest.raises(GGUFLoadError, match="enable_moe_block=true"):
+        gguf_source.GGUFLoadSource.from_model_config(model_config)
+
+
+@pytest.mark.parametrize("model_type", ["gemma4", "gemma4_text", "gemma4_unified"])
+def test_validate_config_admits_dense_gemma4(model_type: str) -> None:
+    GGUFModelAdapter.validate_config({"model_type": model_type})
+
+
 def test_remote_load_source_rejects_missing_config_before_download(
     tmp_path, monkeypatch
 ) -> None:
@@ -820,7 +930,7 @@ def test_remote_load_source_rejects_missing_config_before_download(
         return str(tmp_path)
 
     monkeypatch.setattr(gguf_source, "HfApi", fail_hub)
-    monkeypatch.setattr(gguf_source, "snapshot_download", config_snapshot)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", config_snapshot)
 
     with pytest.raises(GGUFLoadError) as excinfo:
         gguf_source.GGUFLoadSource.from_model_config(
@@ -840,7 +950,7 @@ def test_remote_load_source_admits_mistral_repo_config(tmp_path, monkeypatch) ->
             list_repo_files=lambda **_: ["model-Q4_K_M.gguf"],
         ),
     )
-    monkeypatch.setattr(gguf_source, "snapshot_download", lambda **_: str(snapshot))
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda **_: str(snapshot))
     # mistralai repos also ship params.json and consolidated weights, so vLLM parses
     # params.json and reports model_type "transformer"; the loader reads config.json.
     (tmp_path / "config.json").write_text(json.dumps(_MISTRAL_CONFIG))
@@ -885,7 +995,7 @@ def test_remote_plain_type_tags_resolve_past_projector_and_draft_siblings(
             list_repo_files=lambda **_: ["README.md", *repo_files],
         ),
     )
-    monkeypatch.setattr(gguf_source, "snapshot_download", lambda **_: str(snapshot))
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda **_: str(snapshot))
     reference = gguf_source.RemoteGGUFReference.parse(f"org/model:{tag}")
     assert reference is not None
 
@@ -910,7 +1020,7 @@ def test_remote_tag_selects_embedded_mtp_model_over_draft_sibling(
             list_repo_files=lambda **_: [model_name, "mtp-model-Q8_0.gguf"],
         ),
     )
-    monkeypatch.setattr(gguf_source, "snapshot_download", lambda **_: str(snapshot))
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda **_: str(snapshot))
     reference = gguf_source.RemoteGGUFReference(repo_id="org/model", quant_type="Q8_0")
 
     resolved = reference.resolve(
@@ -921,7 +1031,22 @@ def test_remote_tag_selects_embedded_mtp_model_over_draft_sibling(
 
 
 @pytest.mark.parametrize(
-    "tag", ["Q6_K", "Q6_K_L", "Q8_0", "IQ4_NL", "IQ4_XS", "IQ3_S", "IQ3_M"]
+    "tag",
+    [
+        "Q6_K",
+        "Q6_K_L",
+        "Q8_0",
+        "IQ4_NL",
+        "IQ4_XS",
+        "IQ3_S",
+        "IQ3_M",
+        "IQ3_XS",
+        "IQ3_XXS",
+        "IQ2_M",
+        "IQ2_S",
+        "IQ2_XS",
+        "IQ2_XXS",
+    ],
 )
 def test_remote_tag_resolves_its_own_file(tmp_path, monkeypatch, tag) -> None:
     snapshot = tmp_path / "weights"
@@ -936,6 +1061,12 @@ def test_remote_tag_resolves_its_own_file(tmp_path, monkeypatch, tag) -> None:
         "model-IQ4_XS.gguf",
         "model-IQ3_S.gguf",
         "model-IQ3_M.gguf",
+        "model-IQ3_XS.gguf",
+        "model-IQ3_XXS.gguf",
+        "model-IQ2_M.gguf",
+        "model-IQ2_S.gguf",
+        "model-IQ2_XS.gguf",
+        "model-IQ2_XXS.gguf",
     ]
     monkeypatch.setattr(
         gguf_source,
@@ -945,7 +1076,7 @@ def test_remote_tag_resolves_its_own_file(tmp_path, monkeypatch, tag) -> None:
             list_repo_files=lambda **_: repo_files,
         ),
     )
-    monkeypatch.setattr(gguf_source, "snapshot_download", lambda **_: str(snapshot))
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda **_: str(snapshot))
     reference = gguf_source.RemoteGGUFReference(repo_id="org/model", quant_type=tag)
 
     reference.validate_tag()
@@ -991,7 +1122,7 @@ def test_remote_offline_selects_from_cached_listing(tmp_path, monkeypatch) -> No
         lambda: SimpleNamespace(resolve_revision=lambda *_, **__: "weights-rev"),
     )
     monkeypatch.setattr(gguf_source, "get_cached_repo_tree", cached_repo_tree)
-    monkeypatch.setattr(gguf_source, "snapshot_download", partial_snapshot_download)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", partial_snapshot_download)
     reference = gguf_source.RemoteGGUFReference(repo_id="org/model", quant_type="Q8_0")
 
     resolved = reference.resolve(
@@ -1003,6 +1134,7 @@ def test_remote_offline_selects_from_cached_listing(tmp_path, monkeypatch) -> No
         ("org/model", {"revision": "weights-rev", "cache_dir": "cache"})
     ]
     assert downloads[-1] == {
+        "ignore_patterns": None,
         "repo_id": "org/model",
         "cache_dir": "cache",
         "allow_patterns": ["model-Q8_0.gguf"],
@@ -1031,7 +1163,7 @@ def test_remote_offline_rejects_ambiguous_cached_listing(tmp_path, monkeypatch) 
         lambda: SimpleNamespace(resolve_revision=_echo_revision),
     )
     monkeypatch.setattr(gguf_source, "get_cached_repo_tree", lambda *_, **__: listing)
-    monkeypatch.setattr(gguf_source, "snapshot_download", partial_snapshot_download)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", partial_snapshot_download)
     reference = gguf_source.RemoteGGUFReference(repo_id="org/model", quant_type="Q8_0")
 
     with pytest.raises(ValueError) as excinfo:

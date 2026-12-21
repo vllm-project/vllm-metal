@@ -11,15 +11,18 @@ def register_kernel_overrides():
     from vllm_metal.pytorch_backend import input_ops, sampling, speculative_ops
 
     module = "vllm.v1.worker.gpu.spec_decode.rejection_sampler"
+    draft_module = "vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator"
     sample_module = "vllm.v1.worker.gpu.sample"
     register_kernels(
         {
-            f"{sample_module}.gumbel._gumbel_sample_kernel": sampling.gumbel_sample,
             f"{sample_module}.gumbel._temperature_kernel": sampling.temperature,
             f"{sample_module}.min_p._min_p_kernel": sampling.min_p,
             f"{sample_module}.logprob._ranks_kernel": sampling.ranks,
             f"{module}._gather_draft_sampled_kernel": speculative_ops.gather_draft_sampled,
             f"{module}._flatten_sampled_kernel": speculative_ops.flatten_sampled,
+            f"{draft_module}._prepare_decode_inputs_kernel": (
+                speculative_ops.prepare_decode_inputs
+            ),
             f"{sample_module}.prompt_logprob._prompt_logprobs_token_ids_kernel": (
                 input_ops.prompt_logprobs_token_ids
             ),
@@ -30,6 +33,7 @@ def register_kernel_overrides():
 def _install_input_ops():
     from vllm.v1.worker.gpu import block_table, input_batch, model_runner
     from vllm.v1.worker.gpu.mm.rope import RopeState
+    from vllm.v1.worker.gpu.model_states import mamba_hybrid
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
     from vllm.v1.worker.gpu.sample import sampler
 
@@ -55,6 +59,7 @@ def _install_input_ops():
     block_table.BlockTables._make_ptr_tensor = input_ops.make_block_pointer_tensor
     MambaHybridModelState.preprocess_state = input_ops.preprocess_state
     MambaHybridModelState.postprocess_state = input_ops.postprocess_state
+    mamba_hybrid.MambaSpecDecodeGPUContext = input_ops.MPSMambaContext
 
 
 def _install_speculative_ops():
@@ -64,7 +69,6 @@ def _install_speculative_ops():
     from vllm_metal.pytorch_backend import input_ops, speculative_ops
 
     speculator.prepare_prefill_inputs = speculative_ops.prepare_prefill_inputs
-    speculator.prepare_decode_inputs = speculative_ops.prepare_decode_inputs
     speculator.update_draft_inputs = speculative_ops.update_draft_inputs
     rejection_sampler.rejection_sample = speculative_ops.rejection_sample
     rejection_sampler.get_num_sampled_and_rejected = (
@@ -73,23 +77,25 @@ def _install_speculative_ops():
 
 
 def install_omni():
-    from vllm.v1.worker.gpu.sample import penalties
-
-    from vllm_metal.pytorch_backend import omni_logits
     from vllm_metal.pytorch_backend.models.qwen3_code_predictor import (
         install as install_predictor,
     )
 
     install_predictor()
-    penalties.bincount = omni_logits.bincount
-    penalties.apply_penalties = omni_logits.apply_penalties
 
 
 def install():
     from vllm.model_executor.layers.mamba.short_conv import ShortConv
     from vllm.v1.attention.ops import vit_attn_wrappers
     from vllm.v1.worker.gpu import buffer_utils, model_runner
-    from vllm.v1.worker.gpu.sample import logprob, prompt_logprob
+    from vllm.v1.worker.gpu.sample import (
+        logit_bias,
+        logprob,
+        penalties,
+        prompt_logprob,
+        sampler,
+        states,
+    )
 
     from vllm_metal.pytorch_backend import runtime, sampling
     from vllm_metal.pytorch_backend.models.qwen3_5 import install as install_qwen3_5
@@ -110,13 +116,13 @@ def install():
         vit_attn_wrappers.torch_sdpa_wrapper
     )
 
-    # MRV2 0.32 uses these CUDA names even with an MPS device. Use native
+    # MRV2 uses these CUDA names even with an MPS device. Use native
     # PyTorch objects; partial avoids duplicate Dynamo handler registration.
     torch.cuda.Stream = torch.Stream
     torch.cuda.Event = partial(torch.Event, device="mps")
     torch.cuda.current_stream = partial(torch.accelerator.current_stream)
     torch.cuda.set_stream = partial(torch.accelerator.set_stream)
-    # Explicit vLLM 0.32 bindings for the supported single-device path.
+    # Explicit vLLM bindings for the supported single-device path.
     buffer_utils.NonUvaBuffer = runtime.MPSStagingBuffer
     model_runner.async_tensor_h2d = runtime.copy_to_device
     buffer_utils.StagedWriteTensor.apply_write = runtime.staged_write
@@ -124,6 +130,12 @@ def install():
 
     _install_input_ops()
     _install_speculative_ops()
+    sampler.gumbel_sample = sampling.gumbel_sample
+    sampler.apply_top_k_top_p = sampling.apply_top_k_top_p
+    states.apply_top_k_top_p = sampling.apply_top_k_top_p
+    logit_bias.apply_logit_bias = sampling.apply_logit_bias
+    penalties.bincount = sampling.bincount
+    penalties.apply_penalties = sampling.apply_penalties
     logprob.compute_token_logprobs = sampling.compute_token_logprobs
     prompt_logprob.compute_token_logprobs = sampling.compute_token_logprobs
     # MPS topk over a chunk's logits peaks at about 6x their size: 3 GB for

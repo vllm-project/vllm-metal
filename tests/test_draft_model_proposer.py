@@ -24,11 +24,11 @@ from vllm.utils.math_utils import cdiv
 from tests.stub_draft_model import VOCAB_SIZE, StubDraftModel
 from tests.stub_runner import adopt_draft_group
 from vllm_metal.attention.context import OffsetCache, get_context
-from vllm_metal.v1 import draft_model_proposer
-from vllm_metal.v1.draft_model_proposer import DraftDims, DraftModelProposer
+from vllm_metal.hub import HubCache
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
-from vllm_metal.v1.proposer import ProposeContext
-from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+from vllm_metal.v1.spec_decode import SpeculativeDecodeController, draft_model_proposer
+from vllm_metal.v1.spec_decode.draft_model_proposer import DraftDims, DraftModelProposer
+from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 
 BLOCK_SIZE = 16
 SCHEDULER_GROUP_INDEX = 0
@@ -144,9 +144,13 @@ def test_draft_load_preserves_revision(monkeypatch, revision):
     monkeypatch.setattr(draft_model_proposer, "resolve_mlx_lm_model_path", download)
     monkeypatch.setattr(draft_model_proposer, "mlx_lm_load_model", load)
 
-    assert draft_model_proposer._load_draft_model(config, None) == (model, dims)
+    assert draft_model_proposer._load_draft_model(
+        config, None, HubCache("/draft-cache", "test-token")
+    ) == (model, dims)
     resolve_path.assert_called_once_with("org/draft", revision=revision)
-    download.assert_called_once_with("org/draft", revision=revision)
+    download.assert_called_once_with(
+        "org/draft", revision=revision, cache_dir="/draft-cache", token="test-token"
+    )
     load.assert_called_once_with("cached-draft")
 
 
@@ -578,7 +582,7 @@ def _draft_two_rounds(
     num_speculative_tokens: int = 3,
     first_round_len: int = PROMPT_LEN,
     first_round_blocks: list[int] | None = None,
-) -> None:
+) -> int:
     """Round 1 drafts from a fresh prompt; round 2 re-proposes after the
     verifier committed ``second_round_tokens`` (drafts + bonus).
 
@@ -594,17 +598,13 @@ def _draft_two_rounds(
         scheduler_block_ids=first_round_blocks,
         token_ids=list(range(first_round_len)),
     )
-    assert (
-        proposer.propose(
-            _context(
-                "r1",
-                state1,
-                {"r1": state1},
-                num_speculative_tokens=num_speculative_tokens,
-            )
+    drafts = proposer.propose(
+        _context(
+            "r1", state1, {"r1": state1}, num_speculative_tokens=num_speculative_tokens
         )
-        is not None
     )
+    assert isinstance(drafts, PendingDraftTokens)
+    assert drafts.draft_token_ids == [[0] * num_speculative_tokens]
     round2_ingest_index = len(model.input_lens)
     state2 = _request_state(
         scheduler_block_ids=second_round_blocks,
@@ -715,13 +715,13 @@ def test_spec_kv_ledger_cleared_on_release() -> None:
     proposer = _proposer(model)
 
     state1 = _request_state(scheduler_block_ids=[0, 1])
-    assert (
-        proposer.propose(
-            _context("r1", state1, {"r1": state1}, num_speculative_tokens=3)
-        )
-        is not None
+    pending = proposer.propose(
+        _context("r1", state1, {"r1": state1}, num_speculative_tokens=3)
     )
+    assert pending is not None
     proposer.release_requests({"r1"})
+    # A late hand-off must not restore the released request's writes.
+    assert pending.draft_token_ids == [[0, 0, 0]]
 
     state2 = _request_state(
         scheduler_block_ids=[0, 1],
@@ -950,7 +950,9 @@ class _FakeModelConfig:
 
 def test_sliding_window_draft_rejected() -> None:
     """A draft model with sliding_window must be rejected at config time."""
-    from vllm_metal.v1.draft_model_proposer import _require_full_attention_draft
+    from vllm_metal.v1.spec_decode.draft_model_proposer import (
+        _require_full_attention_draft,
+    )
 
     cfg = _FakeModelConfig(sliding_window=4096)
     with pytest.raises(NotImplementedError, match="sliding_window=4096"):
@@ -959,7 +961,9 @@ def test_sliding_window_draft_rejected() -> None:
 
 def test_hybrid_layer_types_draft_rejected() -> None:
     """A draft model with mixed layer types (e.g. Gemma4) must be rejected."""
-    from vllm_metal.v1.draft_model_proposer import _require_full_attention_draft
+    from vllm_metal.v1.spec_decode.draft_model_proposer import (
+        _require_full_attention_draft,
+    )
 
     cfg = _FakeModelConfig(
         layer_types=["sliding_attention", "full_attention"] * 2,
@@ -970,7 +974,9 @@ def test_hybrid_layer_types_draft_rejected() -> None:
 
 def test_full_attention_draft_accepted() -> None:
     """A plain full-attention draft model must pass the check."""
-    from vllm_metal.v1.draft_model_proposer import _require_full_attention_draft
+    from vllm_metal.v1.spec_decode.draft_model_proposer import (
+        _require_full_attention_draft,
+    )
 
     # No sliding window, no layer_types at all (standard transformer)
     cfg_plain = _FakeModelConfig()

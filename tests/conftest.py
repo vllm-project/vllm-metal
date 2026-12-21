@@ -6,7 +6,6 @@ import multiprocessing as mp
 import os
 import random
 import signal
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -41,53 +40,6 @@ def inspect_vllm_models_in_process():
     with pytest.MonkeyPatch.context() as mp_patch:
         mp_patch.setattr(registry, "_run_in_subprocess", lambda fn: fn())
         yield
-
-
-@pytest.fixture(scope="session")
-def _whisper_hub_tokenizers() -> dict:
-    """Session-lifetime cache behind ``whisper_hub_tokenizer_cache``."""
-    return {}
-
-
-@pytest.fixture
-def whisper_hub_tokenizer_cache(
-    _whisper_hub_tokenizers: dict, monkeypatch: pytest.MonkeyPatch
-):
-    """Serve hub Whisper tokenizers from a session cache of deep copies.
-
-    ``WhisperTranscriber.load_tokenizer`` resolves a tokenizer-free snapshot
-    by loading one of three ``openai/whisper-*`` checkpoints from the hub —
-    a ~1.5s metadata round-trip per call even with a warm local cache. Every
-    fallback test constructs its own transcriber, so a plain run pays that
-    per parameter. Copies (not a shared instance) are handed out even
-    though nothing mutates a tokenizer today: ``len`` is read-only, and a
-    future mutation would otherwise leak across tests. Only the exact
-    no-argument form hits the cache; load-shaping arguments such as
-    ``revision=`` must reach the real loader.
-
-    Non-hub paths (the local-snapshot attempt) still hit the real loader.
-    """
-    import copy
-
-    from transformers import WhisperTokenizer
-
-    real = WhisperTokenizer.from_pretrained
-
-    def cached_from_pretrained(name_or_path, *args, **kwargs):
-        if (
-            isinstance(name_or_path, str)
-            and name_or_path.startswith("openai/whisper-")
-            and not args
-            and not kwargs
-        ):
-            if name_or_path not in _whisper_hub_tokenizers:
-                _whisper_hub_tokenizers[name_or_path] = real(name_or_path)
-            return copy.deepcopy(_whisper_hub_tokenizers[name_or_path])
-        return real(name_or_path, *args, **kwargs)
-
-    monkeypatch.setattr(
-        WhisperTokenizer, "from_pretrained", staticmethod(cached_from_pretrained)
-    )
 
 
 @pytest.fixture
@@ -164,7 +116,7 @@ def nax_prefill():
     """Route eligible prefill to NAX and record the dispatch family.
 
     Skips off M5: the NAX kernel cannot run there, and the tiled twin of this
-    path is covered by test_mixed_batch_splits_decode_by_work.
+    path is covered by test_mixed_batch_splits_decode_rows.
     """
     import mlx.core as mx
 
@@ -220,6 +172,7 @@ def _no_kv_commit_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 def spy_group(monkeypatch) -> SpyTransferGroup:
     """Install a spy as the KV transfer group the runner's connector uses."""
     import vllm.v1.worker.gpu.kv_connector as upstream
+    from vllm.config import VllmConfig
 
     import vllm_metal.v1.model_runner as mr
     from tests.kv_connector_spy import SpyTransferGroup
@@ -235,6 +188,6 @@ def spy_group(monkeypatch) -> SpyTransferGroup:
     monkeypatch.setattr(
         mr.MetalModelRunner,
         "_kv_connector_driver",
-        upstream.ActiveKVConnector(SimpleNamespace(), {}),
+        upstream.ActiveKVConnector(VllmConfig(), {}),
     )
     return group

@@ -23,6 +23,7 @@ class _Paths:
     gdn: Path
     sampling: Path
     mla: Path
+    inkling: Path
     internal: Path
     patch: Path
     kernels: Path
@@ -43,6 +44,8 @@ def patched(tmp_path, monkeypatch) -> _Paths:
     gdn = tmp_path / "gdn.cpp"
     sampling = tmp_path / "sampling.cpp"
     mla = tmp_path / "mla.cpp"
+    kv_residency = tmp_path / "kv_residency.cpp"
+    inkling = tmp_path / "inkling.cpp"
     internal = tmp_path / "ops_internal.h"
     patch = tmp_path / "mlx_patch.cpp"
     kernels = tmp_path / "paged_attention_kernels.h"
@@ -69,6 +72,8 @@ def patched(tmp_path, monkeypatch) -> _Paths:
         ("_GDN", gdn),
         ("_SAMPLING", sampling),
         ("_MLA", mla),
+        ("_KV_RESIDENCY", kv_residency),
+        ("_INKLING", inkling),
         ("_INTERNAL", internal),
     ):
         path.write_bytes(b"// source v1")
@@ -92,6 +97,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
         gdn,
         sampling,
         mla,
+        inkling,
         internal,
         patch,
         kernels,
@@ -164,6 +170,7 @@ def test_old_content_with_newer_so_mtime_still_rebuilds(patched):
         "gdn",
         "sampling",
         "mla",
+        "inkling",
         "internal",
         "device_src",
     ],
@@ -884,9 +891,9 @@ def test_metallib_toolchain_change_rebuilds(metallib_env):
     build.build_metallibs()
     assert set(metallib_env["compiled"]) == {_LIB, "nax_fake"}
     old_dir, new_dir = metallib_env["build_dirs"]
-    assert old_dir.parent.parent.name == "tc-a"
-    assert new_dir.parent.parent.name == "tc-b"
-    assert old_dir.name == new_dir.name == build._input_hash()
+    assert old_dir.parent.parent.parent.name == "tc-a"
+    assert new_dir.parent.parent.parent.name == "tc-b"
+    assert old_dir.parent.name == new_dir.parent.name == build._input_hash()
 
 
 @pytest.mark.parametrize(
@@ -938,6 +945,17 @@ def test_metallib_unavailable_toolchain_never_skips(metallib_env):
     build.build_metallibs()
     assert metallib_env["build_dirs"][-1] != first_dir
     assert not first_dir.exists()
+
+
+def test_each_python_abi_gets_its_own_cmake_tree(patched, metallib_env, monkeypatch):
+    monkeypatch.setattr(build, "_EXT_SUFFIX", ".cpython-312-darwin.so")
+    build.build_metallibs()
+    patched.out.unlink()
+    monkeypatch.setattr(build, "_EXT_SUFFIX", ".cpython-313-darwin.so")
+    build.build_metallibs()
+    first_dir, second_dir = metallib_env["build_dirs"]
+    assert first_dir.name == "cpython-312-darwin.so"
+    assert second_dir == first_dir.parent / "cpython-313-darwin.so"
 
 
 def test_runtime_staleness_does_not_query_toolchain(monkeypatch, tmp_path):

@@ -6,16 +6,17 @@
 #   * metadata / ops.penalties / ops.bad_words / ops.logprobs /
 #     ops.topk_topp_sampler import from the sibling vendored copies.
 #   * the ROCm-only aiter fused sample path (mixed_sample_eligible /
-#     _aiter_raw_fused_sample) is omitted; it never triggers on Metal.
-#   * zip() calls carry an explicit strict=False (default semantics) to
-#     satisfy the repo linter; imports regrouped by the repo formatter.
+#     _aiter_raw_fused_sample), CPU-platform greedy_argmax, speculative bonus
+#     token combining, and thinking-budget hook are omitted (unused on Metal).
+#   * imports regrouped by the repo formatter.
+#   * specific-token gathering also accepts tensor indices from mixed batches.
 """A layer that samples the next tokens from the model's outputs."""
+
+from collections.abc import Mapping
 
 import torch
 import torch.nn as nn
 from vllm.config.model import LogprobsMode
-from vllm.platforms import current_platform
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.outputs import LogprobsTensors, SamplerOutput
 
@@ -83,7 +84,6 @@ class Sampler(nn.Module):
         self,
         logits: torch.Tensor,
         sampling_metadata: SamplingMetadata,
-        predict_bonus_token: bool = False,
         logprobs_mode_override: LogprobsMode | None = None,
     ) -> SamplerOutput:
         logprobs_mode = logprobs_mode_override or self.logprobs_mode
@@ -105,9 +105,7 @@ class Sampler(nn.Module):
         # Use float32 for the logits.
         logits = logits.to(torch.float32)
 
-        logits = self.apply_logits_processors(
-            logits, sampling_metadata, predict_bonus_token
-        )
+        logits = self.apply_logits_processors(logits, sampling_metadata)
         # Sample the next token.
         sampled, processed_logprobs = self.sample(logits, sampling_metadata)
         if processed_logprobs is not None:
@@ -161,7 +159,7 @@ class Sampler(nn.Module):
     def gather_specific_token_logprobs(
         self,
         logprobs: torch.Tensor,
-        logprob_token_ids: dict[int, list[int]],
+        logprob_token_ids: Mapping[int, list[int] | torch.Tensor],
         sampled: torch.Tensor,
     ) -> LogprobsTensors | None:
         """Gather logprobs for specific token IDs requested per request.
@@ -223,10 +221,6 @@ class Sampler(nn.Module):
         # Compute ranks for the sampled token. log_softmax is monotonic w.r.t.
         # the original logits, so ranks computed from logprobs are equivalent.
         sampled_logprobs = logprobs.gather(-1, sampled.unsqueeze(-1))
-        # Avoid 0/1 specialization recompile on the batch dimension of the
-        # compiled batched_count_greater_than. See gather_logprobs for context.
-        torch._dynamo.decorators.mark_unbacked(logprobs, 0)
-        torch._dynamo.decorators.mark_unbacked(sampled_logprobs, 0)
         token_ranks = batched_count_greater_than(logprobs, sampled_logprobs)
 
         return LogprobsTensors(
@@ -249,8 +243,6 @@ class Sampler(nn.Module):
 
     @staticmethod
     def greedy_sample(logits: torch.Tensor) -> torch.Tensor:
-        if current_platform.is_cpu():
-            return torch.ops._C.greedy_argmax(logits)
         return logits.argmax(dim=-1).view(-1)
 
     def sample(
@@ -349,15 +341,7 @@ class Sampler(nn.Module):
         token_ids = token_ids.unsqueeze(-1)
         token_logprobs = logprobs.gather(-1, token_ids)
 
-        # Compute the ranks of the actual token.
-        # Avoid 0/1 specialization recompile on the batch dimension
-        # of the compiled batched_count_greater_than. mark_unbacked makes
-        # the size fully symbolic so dynamo doesn't specialize when
-        # batch_size transitions from 1 to >=2.
-        with gpu_sync_allowed(first_only=True):
-            torch._dynamo.decorators.mark_unbacked(logprobs, 0)
-            torch._dynamo.decorators.mark_unbacked(token_logprobs, 0)
-            token_ranks = batched_count_greater_than(logprobs, token_logprobs)
+        token_ranks = batched_count_greater_than(logprobs, token_logprobs)
 
         # Concatenate together with the topk.
         indices = torch.cat((token_ids, topk_indices), dim=1)
@@ -368,37 +352,13 @@ class Sampler(nn.Module):
 
         return LogprobsTensors(indices, logprobs, token_ranks)
 
-    @staticmethod
-    def _combine_outputs_with_spec_tokens(
-        output_token_ids: list[list[int]],
-        spec_token_ids: list[list[int]] | None = None,
-    ) -> list[list[int]]:
-        if spec_token_ids is None:
-            return output_token_ids
-
-        return [
-            [*out, *spec] if spec else out
-            for out, spec in zip(output_token_ids, spec_token_ids, strict=False)
-        ]
-
     def apply_logits_processors(
         self,
         logits: torch.Tensor,
         sampling_metadata: SamplingMetadata,
-        predict_bonus_token: bool,
     ) -> torch.Tensor:
         bad_words_token_ids = sampling_metadata.bad_words_token_ids
-        any_penalties_or_bad_words = (
-            bool(bad_words_token_ids) or not sampling_metadata.no_penalties
-        )
         output_token_ids = sampling_metadata.output_token_ids
-        if predict_bonus_token and any_penalties_or_bad_words:
-            # Combine base outputs with spec tokens when speculative decoding
-            # is enabled.
-            output_token_ids = self._combine_outputs_with_spec_tokens(
-                output_token_ids,
-                sampling_metadata.spec_token_ids,
-            )
 
         # Apply allowed token ids.
         if sampling_metadata.allowed_token_ids_mask is not None:
@@ -413,21 +373,7 @@ class Sampler(nn.Module):
             logits = processor.apply(logits)
 
         # Apply penalties (e.g., freq_penalties).
-        logits = self.apply_penalties(logits, sampling_metadata, output_token_ids)
-        holder = sampling_metadata.thinking_budget_state_holder
-        if holder is not None and holder.has_tracked_requests():
-            # Committed outputs only; spec drafts live in ``spec_token_ids``.
-            holder.update_state(
-                sampling_metadata.output_token_ids,
-                sampling_metadata.spec_token_ids,
-                repeat_indices=None,
-            )
-            logits = holder.apply_to_logits(
-                logits,
-                predict_bonus_token,
-                sampling_metadata.spec_token_ids,
-            )
-        return logits
+        return self.apply_penalties(logits, sampling_metadata, output_token_ids)
 
     @staticmethod
     def apply_penalties(

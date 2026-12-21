@@ -25,10 +25,14 @@ import torch
 from mlx.utils import tree_flatten
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
+    AttentionSpec,
+    KVCacheGroup,
+    ManagerConfig,
 )
 
 import vllm_metal.attention.impls.sdpa as sdpa_mod
@@ -60,8 +64,8 @@ _SEQ_LEN = 4
 _HIDDEN = 8
 _N_HEADS = 2
 _N_KV_HEADS = 2
-_HEAD_DIM = 4  # small enough for fast unit tests
-_CACHE_HEAD_DIM = 8  # Gemma4-style: cache wider than layer head_dim
+_HEAD_DIM = 64  # smallest head size the paged kernel serves
+_CACHE_HEAD_DIM = 128  # Gemma4-style: cache wider than layer head_dim
 
 
 @pytest.fixture(autouse=True)
@@ -220,7 +224,7 @@ class TestPadQKVToCacheHeadDim:
         assert vp is v
 
     def test_pads_last_axis_with_zeros(self) -> None:
-        # Arrange — Gemma4 sliding layer: head_dim=4, cache_head_dim=8
+        # Arrange — Gemma4 sliding layer: head_dim=64, cache_head_dim=128
         shape = (_BATCH, _N_HEADS, _SEQ_LEN, _HEAD_DIM)
         q = mx.ones(shape)
         k = mx.ones(shape)
@@ -659,33 +663,10 @@ class TestPrepareSDPAQKV:
         assert kv_for_sharing == (expected_k, values)
 
 
-class _PagedOpsCapsOff:
-    """Baseline capability answer: a current build reporting no GQA features."""
-
-    def paged_attention_capabilities(self) -> dict[str, bool]:
-        return {
-            "gqa_decode": False,
-            "gqa_disable": False,
-            "decode_routing_metadata": False,
-        }
-
-
 class _PagedRoutingOpsSpy:
-    def __init__(self, *, supports_mm_prefix: bool = True) -> None:
+    def __init__(self) -> None:
         self.calls: list[SimpleNamespace] = []
-        self._supports_mm_prefix = supports_mm_prefix
         self.length_plans: list[tuple[int, ...]] = []
-
-    def supports_mm_prefix(self) -> bool:
-        return self._supports_mm_prefix
-
-    def paged_attention_capabilities(self) -> dict[str, bool]:
-        return {
-            "gqa_decode": True,
-            "gqa_disable": True,
-            "decode_routing_metadata": True,
-            "gqa_length_plan": True,
-        }
 
     def gqa_decode_length_plan(self, lengths):
         plan = tuple(lengths)
@@ -728,22 +709,16 @@ class _PagedRoutingOpsSpy:
         num_decode_requests: int = -1,
         num_decode_tokens: int = 0,
         max_decode_context_len: int = 0,
-        gqa_disabled: bool = False,
         gqa_length_plan: object = None,
-        nax_split_hint: int = -1,
-        nax_prefill_split_hint: int = -1,
     ) -> mx.array:
         del window_seqlen_q, sinks
         self.calls[-1].block_tables = block_tables.tolist()
         self.calls[-1].block_size = block_size
         self.calls[-1].num_decode_requests = num_decode_requests
-        self.calls[-1].gqa_disabled = gqa_disabled
         self.calls[-1].mm_prefix_ranges = mm_prefix_ranges
         self.calls[-1].num_decode_tokens = num_decode_tokens
         self.calls[-1].max_decode_context_len = max_decode_context_len
         self.calls[-1].gqa_length_plan = gqa_length_plan
-        self.calls[-1].nax_split_hint = nax_split_hint
-        self.calls[-1].nax_prefill_split_hint = nax_prefill_split_hint
         return mx.zeros_like(_query)
 
 
@@ -754,7 +729,12 @@ class _TurboQuantRoutingOpsSpy(_PagedRoutingOpsSpy):
         self.calls.append(SimpleNamespace(cache_block_size=k_cache.shape[1]))
         return k_cache, v_cache, k_scale, v_scale, k_zero
 
-    def paged_attention_primitive(self, *args, use_turboquant=False, **kwargs):
+    def paged_attention_primitive(self, *args, **kwargs):
+        out = super().paged_attention_primitive(*args, **kwargs)
+        self.calls[-1].op = "paged_attention_primitive"
+        return out
+
+    def turboquant_paged_attention_primitive(self, *args, **kwargs):
         for name in (
             "key_scale_cache",
             "value_scale_cache",
@@ -764,34 +744,9 @@ class _TurboQuantRoutingOpsSpy(_PagedRoutingOpsSpy):
             "v_bits",
         ):
             kwargs.pop(name, None)
-        out = super().paged_attention_primitive(*args, **kwargs)
-        self.calls[-1].use_turboquant = use_turboquant
+        out = super().paged_attention_primitive(*args[:12], **kwargs)
+        self.calls[-1].op = "turboquant_paged_attention_primitive"
         return out
-
-
-class _PreMmPrefixOps(_PagedOpsCapsOff):
-    """Old native signature: reports no new capability and rejects new keywords."""
-
-    def __init__(self) -> None:
-        self._spy = _PagedRoutingOpsSpy()
-        self.calls = self._spy.calls
-
-    def reshape_and_cache(self, *args):
-        return self._spy.reshape_and_cache(*args)
-
-    def paged_attention_primitive(
-        self,
-        *args,
-        window_seqlen_q=1,
-        sinks=None,
-        num_decode_requests=-1,
-    ):
-        return self._spy.paged_attention_primitive(
-            *args,
-            window_seqlen_q=window_seqlen_q,
-            sinks=sinks,
-            num_decode_requests=num_decode_requests,
-        )
 
 
 class TestSDPAForward:
@@ -831,28 +786,29 @@ class TestSDPAForward:
         """DeepSeek exposes ``num_kv_heads``, not ``num_key_value_heads``."""
         from mlx_lm.models.deepseek import DeepseekAttention, ModelArgs
 
+        n_heads, n_kv_heads, head_dim = 4, 2, 64
         args = ModelArgs(
             model_type="deepseek",
             vocab_size=32,
-            hidden_size=16,
+            hidden_size=n_heads * head_dim,
             intermediate_size=32,
             num_hidden_layers=1,
-            num_attention_heads=4,
-            num_key_value_heads=2,
+            num_attention_heads=n_heads,
+            num_key_value_heads=n_kv_heads,
         )
         inner = DeepseekAttention(args)
-        x = mx.zeros((1, 2, 16), dtype=mx.float16)
+        x = mx.zeros((_BATCH, _SEQ_LEN, args.hidden_size), dtype=mx.float16)
         cache = make_kv_cache(
             num_layers=1,
-            num_kv_heads=2,
-            head_dim=4,
+            num_kv_heads=n_kv_heads,
+            head_dim=head_dim,
             num_blocks=1,
             block_size=8,
             dtype=mx.float16,
         )
         captured: dict[str, int | float] = {}
 
-        class _FakeOps(_PagedOpsCapsOff):
+        class _FakeOps:
             def reshape_and_cache(
                 self,
                 _keys,
@@ -877,37 +833,25 @@ class TestSDPAForward:
                 captured["scale"] = scale
                 return mx.zeros_like(_query)
 
-        with (
-            patch.object(sdpa_mod, "get_ops", return_value=_FakeOps()),
-            patch.object(
-                sdpa_mod,
-                "truncate_padded_output",
-                return_value=mx.zeros((1, 2, 16), dtype=mx.float16),
-            ),
-        ):
+        with patch.object(sdpa_mod, "get_ops", return_value=_FakeOps()):
             output, (keys, values) = sdpa_forward(
                 inner,
                 x,
-                _make_ctx(2),
+                _make_ctx(_SEQ_LEN),
                 cache,
                 layer_idx=0,
             )
 
         mx.eval(output, keys, values)
-        assert output.shape == (1, 2, 16)
-        assert keys.shape == (1, 2, 2, 4)
-        assert values.shape == (1, 2, 2, 4)
-        assert captured["num_kv_heads"] == 2
-        assert captured["scale"] == 0.5
+        kv_shape = (_BATCH, n_kv_heads, _SEQ_LEN, head_dim)
+        assert output.shape == x.shape
+        assert keys.shape == kv_shape
+        assert values.shape == kv_shape
+        assert captured["num_kv_heads"] == n_kv_heads
+        assert captured["scale"] == head_dim**-0.5
 
-    @pytest.mark.parametrize("disabled", [False, True])
-    def test_gqa_policy_reaches_primitive(
-        self, monkeypatch: pytest.MonkeyPatch, disabled: bool
-    ) -> None:
-        """The environment escape hatch and scheduler decode count reach native code."""
-        from vllm_metal import envs
-
-        # Built first: creating the storage's VllmConfig also reads the switch.
+    def test_decode_count_reaches_primitive(self) -> None:
+        """The scheduler decode count reaches native code."""
         cache = make_kv_cache(
             num_layers=1,
             num_kv_heads=_N_KV_HEADS,
@@ -916,16 +860,7 @@ class TestSDPAForward:
             block_size=8,
             dtype=mx.float16,
         )
-        monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", str(int(disabled)))
-        read_env = MagicMock(
-            wraps=envs.environment_variables["VLLM_METAL_DISABLE_GQA_DECODE"]
-        )
-        monkeypatch.setitem(
-            envs.environment_variables, "VLLM_METAL_DISABLE_GQA_DECODE", read_env
-        )
         spy = _PagedRoutingOpsSpy()
-        capability_query = MagicMock(wraps=spy.paged_attention_capabilities)
-        monkeypatch.setattr(spy, "paged_attention_capabilities", capability_query)
         inner = _make_inner()
         inner.o_proj = lambda out: out
         ctx = _make_ctx(_SEQ_LEN)
@@ -937,26 +872,12 @@ class TestSDPAForward:
             patch.object(sdpa_mod, "truncate_padded_output", return_value=zeros),
         ):
             sdpa_forward(inner, x, ctx, cache, layer_idx=0)
-            monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", str(int(not disabled)))
-            sdpa_forward(inner, x, ctx, cache, layer_idx=0)
-            assert spy.calls[-1].gqa_disabled is disabled
-            assert read_env.call_count == 1
-            assert capability_query.call_count == 1
-            next_ctx = _make_ctx(_SEQ_LEN)
-            next_ctx.num_decode_requests = 1
-            sdpa_forward(inner, x, next_ctx, cache, layer_idx=0)
-        assert read_env.call_count == 2
-        assert capability_query.call_count == 2
-        assert spy.calls[-1].gqa_disabled is not disabled
         assert spy.calls[-1].num_decode_requests == 1
 
-    @pytest.mark.parametrize("disabled", [False, True])
-    @pytest.mark.parametrize("capability", ["none", "plan", "mixed_plan"])
     @pytest.mark.parametrize("kind", ["decode", "mixed", "expanded_verify"])
     def test_gqa_batch_metadata_is_only_forwarded_for_ordinary_decode(
-        self, monkeypatch, disabled, capability, kind
+        self, kind
     ) -> None:
-        monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", str(int(disabled)))
         if kind == "decode":
             decode, prefill = [([[0]], 1), ([[1]], 3)], []
         elif kind == "mixed":
@@ -972,16 +893,6 @@ class TestSDPAForward:
         elif kind == "expanded_verify":
             assert ctx.num_decode_tokens == 4
         spy = _PagedRoutingOpsSpy()
-        query = MagicMock(
-            return_value={
-                "gqa_decode": True,
-                "gqa_disable": True,
-                "decode_routing_metadata": True,
-                "gqa_length_plan": capability in ("plan", "mixed_plan"),
-                "gqa_mixed_decode_plan": capability == "mixed_plan",
-            }
-        )
-        monkeypatch.setattr(spy, "paged_attention_capabilities", query)
         inner = _make_inner()
         inner.o_proj = lambda out: out
         cache = make_kv_cache(
@@ -995,12 +906,9 @@ class TestSDPAForward:
         total = len(ctx.slot_mapping)
         x = mx.ones((1, total, _HIDDEN), mx.float16)
         zeros = mx.zeros((1, total, _N_HEADS * _HEAD_DIM), mx.float16)
-        # Ordinary decode rows: the whole decode batch, or (with the mixed
-        # capability) the leading decode rows of a mixed batch.
-        planned = capability in ("plan", "mixed_plan")
-        eligible = not disabled and (
-            kind == "decode" or (kind == "mixed" and capability == "mixed_plan")
-        )
+        # Ordinary decode rows: the whole decode batch, or the leading decode
+        # rows of a mixed batch.
+        eligible = kind in ("decode", "mixed")
         with (
             patch.object(sdpa_mod, "get_ops", return_value=spy),
             patch.object(sdpa_mod, "truncate_padded_output", return_value=zeros),
@@ -1008,17 +916,16 @@ class TestSDPAForward:
             for _layer in range(3):
                 sdpa_forward(inner, x, ctx, cache, layer_idx=0)
             plan = spy.calls[-1].gqa_length_plan
-            assert plan == ((2, 4) if eligible and planned else None)
-            assert len(spy.length_plans) == int(eligible and planned)
-            query.assert_called_once_with()
-            if eligible and planned and kind == "decode":
+            assert plan == ((2, 4) if eligible else None)
+            assert len(spy.length_plans) == int(eligible)
+            if eligible and kind == "decode":
                 # A new forward has new lengths and must not reuse the old plan.
                 prepare_grouped([([[1]], 4), ([[0]], 2)], [], (8,))
                 next_ctx = get_context()
                 sdpa_forward(inner, x, next_ctx, cache, layer_idx=0)
                 assert spy.length_plans == [(2, 4), (5, 3)]
                 assert spy.calls[-1].gqa_length_plan is not plan
-            if eligible and planned and kind == "mixed":
+            if eligible and kind == "mixed":
                 # Later forwards change decode membership, order and lengths;
                 # each plans only its own leading decode rows, once per forward.
                 forwards = [
@@ -1038,13 +945,7 @@ class TestSDPAForward:
                     assert spy.calls[-1].gqa_length_plan == next_plan
                     assert spy.calls[-1].num_decode_requests == len(next_plan)
 
-    @pytest.mark.parametrize(
-        ("disabled", "expected_plan"), [(False, (2, 4)), (True, None)]
-    )
-    def test_turboquant_decode_batch_forwards_gqa_metadata(
-        self, monkeypatch, disabled, expected_plan
-    ) -> None:
-        monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", str(int(disabled)))
+    def test_turboquant_decode_batch_forwards_gqa_metadata(self) -> None:
         head_dim = 64
         prepare_grouped([([[0]], 1), ([[1]], 3)], [], (8,))
         ctx = get_context()
@@ -1072,99 +973,46 @@ class TestSDPAForward:
             sdpa_forward(inner, x, ctx, cache, layer_idx=0)
 
         call = spy.calls[-1]
-        assert call.use_turboquant
-        assert call.gqa_disabled is disabled
+        assert call.op == "turboquant_paged_attention_primitive"
         assert (call.num_decode_requests, call.num_decode_tokens) == (2, 2)
         assert call.max_decode_context_len == 4
-        assert call.gqa_length_plan == expected_plan
-
-    @pytest.mark.parametrize(
-        "supported,kind",
-        [
-            ("subset", "decode"),
-            ("subset", "prefill"),
-            ("subset", "mixed"),
-            ("subset", "expanded_verify"),
-            ("whole", "mixed"),
-            ("none", "mixed"),
-        ],
-    )
-    def test_nax_hints_follow_batch_shape_and_native_capabilities(
-        self, monkeypatch, supported, kind
-    ) -> None:
-        decode = [([[0] * 65], 511), ([[1] * 65], 511)] if kind != "prefill" else []
-        if kind == "expanded_verify":
-            decode = [([[0] * 65], 511, 2), ([[1] * 65], 511, 2)]
-        prefill = [([[2] * 32], 256, 0)] if kind != "decode" else []
-        prepare_grouped(decode, prefill, (8,))
-        ctx = get_context()
-        # Disabling GQA does not disable native mixed-batch separation.
-        ctx.gqa_disabled = True
-        spy = _PagedRoutingOpsSpy()
-        caps = {
-            **spy.paged_attention_capabilities(),
-            "nax_split_hint": supported != "none",
-            "nax_prefill_split_hint": supported == "subset",
-        }
-        monkeypatch.setattr(spy, "paged_attention_capabilities", lambda: caps)
-        work = MagicMock(wraps=sdpa_mod.nax_tile_work)
-        monkeypatch.setattr(sdpa_mod, "nax_tile_work", work)
-        inner = _make_inner()
-        inner.o_proj = lambda out: out
-        cache = make_kv_cache(
-            num_layers=1,
-            num_kv_heads=_N_KV_HEADS,
-            head_dim=_HEAD_DIM,
-            num_blocks=3,
-            block_size=8,
-            dtype=mx.float16,
-        )
-        total = len(ctx.slot_mapping)
-        x = mx.ones((1, total, _HIDDEN), mx.float16)
-        zeros = mx.zeros((1, total, _N_HEADS * _HEAD_DIM), mx.float16)
-        subset = supported == "subset" and kind == "mixed"
-        windows = (-1, 128, -1, 128) if subset else (-1,)
-        with (
-            patch.object(sdpa_mod, "get_ops", return_value=spy),
-            patch.object(sdpa_mod, "truncate_padded_output", return_value=zeros),
-        ):
-            for window in windows:
-                cache.sliding_window_per_layer[0] = window
-                sdpa_forward(inner, x, ctx, cache, layer_idx=0)
-        forwarded = supported != "none" and kind != "decode"
-        # The full prefill blocks split on their own; decode partial tiles
-        # keep the whole mixed batch unsplit, including at window 128.
-        whole_hint = int(kind == "prefill")
-        assert spy.calls[-1].nax_split_hint == (whole_hint if forwarded else -1)
-        assert spy.calls[-1].nax_prefill_split_hint == (1 if subset else -1)
-        # Matching layers reuse each whole/subset plan for their window.
-        assert work.call_count == len(set(windows)) * (int(forwarded) + int(subset))
+        assert call.gqa_length_plan == (2, 4)
 
     def test_mixed_batch_routes_slots_and_page_tables_by_layer_group(self) -> None:
         """Full and sliding layers consume their scheduler-group metadata."""
-        full = FullAttentionSpec(
+        full = AttentionSpec(
             block_size=64,
             num_kv_heads=_N_KV_HEADS,
             head_size=_HEAD_DIM,
             dtype=torch.float16,
         )
-        sliding = SlidingWindowSpec(
+        sliding = AttentionSpec(
             block_size=16,
             num_kv_heads=_N_KV_HEADS,
             head_size=_HEAD_DIM,
             dtype=torch.float16,
-            sliding_window=1024,
             page_size_padded=full.page_size_bytes,
         )
         groups = [
-            KVCacheGroupSpec(layer_names=["full"], kv_cache_spec=full),
-            KVCacheGroupSpec(layer_names=["sliding"], kv_cache_spec=sliding),
+            KVCacheGroup(
+                kv_cache_specs=dict.fromkeys(["full"], full),
+                manager_config=ManagerConfig(
+                    FullAttentionManager, FullAttentionManager.Params()
+                ),
+                block_size=full.block_size,
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    name: SlidingWindowManager.layer_config(
+                        sliding, sliding_window=1024
+                    )
+                    for name in ["sliding"]
+                }
+            ),
         ]
         vllm_config = VllmConfig()
         vllm_config.cache_config.kv_cache_layout = "LBNHC"
-        config = get_kv_cache_config_from_groups(
-            vllm_config, groups, 11 * full.page_size_bytes
-        )
+        config = get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=11)
         config.kv_cache_layout = "LBNHC"
         cache = MetalPagedKVCache.from_upstream(
             KVCacheStorage(config), ["full", "sliding"]
@@ -1246,7 +1094,7 @@ class TestSDPAForward:
             ModelArgs(
                 model_type="stablelm",
                 vocab_size=32,
-                hidden_size=_HIDDEN,
+                hidden_size=_N_HEADS * _HEAD_DIM,
                 num_attention_heads=_N_HEADS,
                 num_hidden_layers=1,
                 num_key_value_heads=actual_kv_heads,
@@ -1267,7 +1115,7 @@ class TestSDPAForward:
 
         captured: dict[str, int | float] = {}
 
-        class _FakeOps(_PagedOpsCapsOff):
+        class _FakeOps:
             def reshape_and_cache(
                 self,
                 _key,
@@ -1351,7 +1199,7 @@ class TestSDPAForward:
         values = mx.ones((_BATCH, _N_KV_HEADS, _SEQ_LEN, _HEAD_DIM))
         captured: dict[str, object] = {}
 
-        class _FakeOps(_PagedOpsCapsOff):
+        class _FakeOps:
             def reshape_and_cache(
                 self,
                 _key,
@@ -1454,7 +1302,7 @@ class TestSDPAForward:
         values = mx.ones((_BATCH, _N_KV_HEADS, _SEQ_LEN, _HEAD_DIM))
         captured: dict[str, float] = {}
 
-        class _FakeOps(_PagedOpsCapsOff):
+        class _FakeOps:
             def reshape_and_cache(
                 self,
                 _key,
@@ -1548,7 +1396,7 @@ class TestSDPAForward:
         shared_v = mx.ones((_BATCH, _N_KV_HEADS, _SEQ_LEN, _HEAD_DIM))
         captured: dict[str, mx.array] = {}
 
-        class _FakeOps(_PagedOpsCapsOff):
+        class _FakeOps:
             def paged_attention_primitive(
                 self,
                 _query,
@@ -1609,7 +1457,7 @@ class TestSDPAForward:
         values = mx.zeros((_BATCH, _N_KV_HEADS, _SEQ_LEN, _HEAD_DIM))
         captured: dict[str, mx.array] = {}
 
-        class _FakeOps(_PagedOpsCapsOff):
+        class _FakeOps:
             def paged_attention_primitive(
                 self,
                 _query,
@@ -1652,18 +1500,17 @@ class TestBidirectionalDispatch:
         """Gemma 4's layer mix over upstream storage: one full-attention layer
         at block 32 beside one sliding layer (window 1024) at block 16."""
         torch_dtype = torch.float32 if dtype == mx.float32 else torch.float16
-        full = FullAttentionSpec(
+        full = AttentionSpec(
             block_size=32,
             num_kv_heads=_N_KV_HEADS,
             head_size=_HEAD_DIM,
             dtype=torch_dtype,
         )
-        sliding = SlidingWindowSpec(
+        sliding = AttentionSpec(
             block_size=16,
             num_kv_heads=_N_KV_HEADS,
             head_size=_HEAD_DIM,
             dtype=torch_dtype,
-            sliding_window=1024,
             page_size_padded=full.page_size_bytes,
         )
         vllm_config = VllmConfig()
@@ -1671,10 +1518,23 @@ class TestBidirectionalDispatch:
         config = get_kv_cache_config_from_groups(
             vllm_config,
             [
-                KVCacheGroupSpec(layer_names=["full"], kv_cache_spec=full),
-                KVCacheGroupSpec(layer_names=["sliding"], kv_cache_spec=sliding),
+                KVCacheGroup(
+                    kv_cache_specs=dict.fromkeys(["full"], full),
+                    manager_config=ManagerConfig(
+                        FullAttentionManager, FullAttentionManager.Params()
+                    ),
+                    block_size=full.block_size,
+                ),
+                KVCacheGroup.from_layers(
+                    {
+                        name: SlidingWindowManager.layer_config(
+                            sliding, sliding_window=1024
+                        )
+                        for name in ["sliding"]
+                    }
+                ),
             ],
-            11 * full.page_size_bytes,
+            num_blocks=11,
         )
         config.kv_cache_layout = "LBNHC"
         return MetalPagedKVCache.from_upstream(
@@ -1688,10 +1548,8 @@ class TestBidirectionalDispatch:
         layer_idx: int,
         *,
         path: str | None = None,
-        supports: bool = True,
         repeat: int = 1,
         dtype: mx.Dtype = mx.float16,
-        ops: object | None = None,
         window_at_block_start: bool = False,
     ):
         cache = self._cache(dtype)
@@ -1713,7 +1571,7 @@ class TestBidirectionalDispatch:
         keys = mx.ones((_BATCH, _N_KV_HEADS, 3, _HEAD_DIM))
         values = mx.ones((_BATCH, _N_KV_HEADS, 3, _HEAD_DIM))
         bidi = MagicMock(side_effect=lambda out, *a, **k: out)
-        spy = ops or _PagedRoutingOpsSpy(supports_mm_prefix=supports)
+        spy = _PagedRoutingOpsSpy()
         env = {k: v for k, v in os.environ.items() if k != "VLLM_METAL_MM_PREFIX_PATH"}
         if path is not None:
             env["VLLM_METAL_MM_PREFIX_PATH"] = path
@@ -1793,44 +1651,6 @@ class TestBidirectionalDispatch:
         assert bidi.call_count == 1
         assert spy.calls[-1].mm_prefix_ranges is None
         assert ctx.mm_prefix_rows_built is False
-
-    def test_unsupported_ops_fall_back_to_recompute(self) -> None:
-        bidi, spy, _ = self._run(
-            frozenset({"sliding"}), [None, [(0, 2)]], 1, supports=False
-        )
-        assert bidi.call_count == 1
-        assert spy.calls[-1].mm_prefix_ranges is None
-
-    @pytest.mark.parametrize("disable_env", [None, "0", "1"])
-    def test_ops_predating_mm_prefix_serve_the_recompute(
-        self, monkeypatch, disable_env
-    ) -> None:
-        # No probe and no keyword: the image rows still reach the recompute.
-        if disable_env is None:
-            monkeypatch.delenv("VLLM_METAL_DISABLE_GQA_DECODE", raising=False)
-        else:
-            monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", disable_env)
-        bidi, spy, _ = self._run(
-            frozenset({"sliding"}), [None, [(0, 2)]], 1, ops=_PreMmPrefixOps()
-        )
-        assert bidi.call_count == 1
-        assert spy.calls[-1].gqa_disabled is False
-
-    def test_unknown_gqa_native_cannot_silently_ignore_disable(self, monkeypatch):
-        monkeypatch.setenv("VLLM_METAL_DISABLE_GQA_DECODE", "1")
-        ops = _PreMmPrefixOps()
-        # A GQA build without disable support must fail, not drop the switch.
-        monkeypatch.setattr(
-            ops,
-            "paged_attention_capabilities",
-            lambda: {
-                "gqa_decode": True,
-                "gqa_disable": False,
-                "decode_routing_metadata": False,
-            },
-        )
-        with pytest.raises(RuntimeError, match="rebuild.*native extension"):
-            self._run(frozenset({"sliding"}), [None, [(0, 2)]], 1, ops=ops)
 
     def test_unknown_path_value_raises(self) -> None:
         with pytest.raises(ValueError, match="VLLM_METAL_MM_PREFIX_PATH"):
@@ -1996,7 +1816,7 @@ class TestPhiAttention:
         """is_sdpa accepts ``dense`` and the kernel sees head_dim**-0.5."""
         from mlx_lm.models.phi import ModelArgs, PhiAttention
 
-        n_heads, n_kv_heads, head_dim = 4, 2, 16
+        n_heads, n_kv_heads, head_dim = 4, 2, 64
         hidden = n_heads * head_dim
         inner = PhiAttention(
             ModelArgs(
@@ -2031,7 +1851,7 @@ class TestPhiAttention:
 
         captured: dict[str, float] = {}
 
-        class _FakeOps(_PagedOpsCapsOff):
+        class _FakeOps:
             def reshape_and_cache(
                 self, _key, _value, key_cache, value_cache, _slot_mapping
             ):

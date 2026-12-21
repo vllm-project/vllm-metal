@@ -31,7 +31,7 @@ from mlx.utils import tree_unflatten
 from vllm.logger import init_logger
 
 from vllm_metal import envs as metal_envs
-from vllm_metal.moe_offload import OffloadedSwitchGLU
+from vllm_metal.moe_offload import OffloadedSwitchLayer
 
 logger = init_logger(__name__)
 
@@ -86,7 +86,7 @@ class CompiledMLPBlocks:
             if type(module) in policies
             and not any(name.startswith(prefix) for prefix in wrapper_prefixes)
             and not any(
-                isinstance(child, OffloadedSwitchGLU)
+                isinstance(child, OffloadedSwitchLayer)
                 for _, child in module.named_modules()
             )
         }

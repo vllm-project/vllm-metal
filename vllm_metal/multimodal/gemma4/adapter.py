@@ -26,12 +26,12 @@ from vllm.logger import init_logger
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
 
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec, PlaceholderRange
+from vllm_metal.multimodal.gemma4.encoder import Gemma4MediaEncoder
 from vllm_metal.multimodal.gemma4.sidecar import Gemma4VisionSidecar
 from vllm_metal.multimodal.text_backbone import (
     resolve_backbone_embed_tokens,
     resolve_text_backbone,
 )
-from vllm_metal.tensor_bridge import torch_to_mlx
 
 logger = init_logger(__name__)
 
@@ -77,6 +77,7 @@ class Gemma4MultimodalAdapter:
         self._text_model = text_model
         self._backbone = backbone
         self._sidecar = sidecar
+        self._encoder = Gemma4MediaEncoder(sidecar, pixel_dtype=sidecar.pixel_dtype)
         self._embed_dtype = embed_dtype
         self.bidirectional_layer_kinds = bidirectional_layer_kinds
         """Layer kinds ("sliding", "full") whose image-block rows attend
@@ -150,87 +151,12 @@ class Gemma4MultimodalAdapter:
     ) -> list[Gemma4VisionEncodeResult]:
         outputs: list[Gemma4VisionEncodeResult] = []
         for feature in features:
-            self._validate_feature(feature, require_data=True)
-            assert feature.data is not None
-            if feature.modality == "audio":
-                projected = self._encode_audio(feature.data)
-            elif feature.modality == "video":
-                projected = self._encode_video(feature.data)
-            else:
-                projected = self._encode_image(feature.data)
-            if projected.ndim == 3:
-                projected = projected[0]
-            expected = feature.mm_position.get_num_embeds()
-            if feature.modality == "audio" and int(projected.shape[0]) > expected:
-                # vLLM's processor caps a clip's placeholders at the model's
-                # longest audio (30 s) and only warns; like vLLM's GPU runner,
-                # keep the first rows of a longer clip.
-                projected = projected[:expected]
-            if int(projected.shape[0]) != expected:
-                raise ValueError(
-                    f"Feature {feature.identifier!r}: {feature.modality} tower "
-                    f"produced {int(projected.shape[0])} rows for {expected} "
-                    "placeholder embeddings; the processor and the encoder "
-                    f"disagree on this {feature.modality}."
-                )
+            projected = self._encoder.encode(feature)
             scaled = (projected.astype(mx.float32) / self._embed_scale_rounded).astype(
                 self._embed_dtype
             )
             outputs.append(Gemma4VisionEncodeResult(hidden_states=scaled))
         return outputs
-
-    def _encode_image(self, data: MultiModalKwargsItem) -> mx.array:
-        # Encode at the tower's own dtype instead of passing the processor's
-        # float32 array straight through the way mlx-vlm does: the tower runs
-        # in its weight dtype either way, so the wider input is dropped at the
-        # first projection, and for the [0, 1] pixels the processor derives
-        # from uint8 the cast costs at most half a source quantum.
-        pixel_values = self._as_mlx(data["pixel_values"].data).astype(
-            self._sidecar.pixel_dtype
-        )
-        pixel_position_ids = self._as_mlx(data["pixel_position_ids"].data)
-        return self._sidecar.embed_vision(
-            self._sidecar.vision_tower(pixel_values, pixel_position_ids)
-        )
-
-    def _encode_video(self, data: MultiModalKwargsItem) -> mx.array:
-        """Encode a video's frames through the image tower, a few at a time.
-
-        vLLM stores one video as ``(frames, patches, patch_dim)`` pixels with
-        ``-1`` position ids on padding patches; mlx-vlm's tower drops those
-        and returns ``(1, valid_rows, D)`` across the frames it is given, in
-        frame order.  The frames go in as the processor's float32, like
-        mlx-vlm: on 70-token frames that keeps the rows within a few bf16
-        ulps of mlx-vlm, while a cast to the tower dtype moves rows by up to
-        a third of their range.  A float32 patch costs the tower about twice
-        the activation memory of the bf16 image :meth:`profile_features`
-        profiles, so each chunk holds at most half of ``max_patches`` (two
-        70-token frames) and is evaluated before the next one; a 32-frame
-        video then peaks below the profiled image encode.
-        """
-        pixel_values = self._as_mlx(data["pixel_values_videos"].data)
-        pixel_position_ids = self._as_mlx(data["pixel_position_ids_videos"].data)
-        tower = self._sidecar.vision_tower
-        frames, patches = int(pixel_values.shape[0]), int(pixel_values.shape[1])
-        per_chunk = max(1, int(tower.max_patches) // (2 * max(patches, 1)))
-        rows: list[mx.array] = []
-        for start in range(0, frames, per_chunk):
-            end = min(start + per_chunk, frames)
-            chunk = self._sidecar.embed_vision(
-                tower(pixel_values[start:end], pixel_position_ids[start:end])
-            )
-            mx.eval(chunk)
-            rows.append(chunk[0] if chunk.ndim == 3 else chunk)
-        return mx.concatenate(rows, axis=0)
-
-    def _encode_audio(self, data: MultiModalKwargsItem) -> mx.array:
-        # vLLM's processor stores each clip unpadded with a True-is-valid
-        # mask; the mlx-vlm encoder takes True-is-padding.  The mel features
-        # go in as the processor's float32, like mlx-vlm.
-        mel = self._as_mlx(data["input_features_padded"].data)[None]
-        valid = self._as_mlx(data["input_features_mask"].data).astype(mx.bool_)[None]
-        encodings, _ = self._sidecar.audio_tower(mel, ~valid)
-        return self._sidecar.embed_audio(encodings)
 
     def get_mrope_input_positions(
         self,
@@ -239,7 +165,7 @@ class Gemma4MultimodalAdapter:
     ) -> tuple[mx.array, int]:
         """Plain sequential positions, broadcast to the ``(3, 1, L)`` M-RoPE shape."""
         for feature in mm_features:
-            self._validate_feature(feature, require_data=False)
+            self._encoder.validate_feature(feature, require_data=False)
         seq_len = len(input_tokens)
         if seq_len == 0:
             return mx.zeros((3, 1, 0), dtype=mx.int32), 0
@@ -349,31 +275,3 @@ class Gemma4MultimodalAdapter:
                 mm_position=PlaceholderRange(offset=0, length=num_embeds),
             )
         ]
-
-    def _validate_feature(
-        self, feature: MultiModalFeatureSpec, *, require_data: bool
-    ) -> None:
-        has_audio = self._sidecar.audio_tower is not None
-        supported = ("image", "video", "audio") if has_audio else ("image", "video")
-        if feature.modality not in supported:
-            raise ValueError(
-                f"Feature {feature.identifier!r}: Gemma 4 adapter supports "
-                f"{', '.join(supported)} features on this checkpoint; got "
-                f"modality={feature.modality!r}."
-            )
-        if require_data and feature.data is None:
-            raise ValueError(
-                f"Feature {feature.identifier!r}: feature.data is required for "
-                f"{feature.modality} encoding."
-            )
-
-    @staticmethod
-    def _as_mlx(value: Any) -> mx.array:
-        # vLLM's multimodal cache hands the same tensors to every later request
-        # with this image, and the pixels already arrive in the tower dtype, so
-        # a shared import would reach the tower's first elementwise ops, which
-        # MLX may run in the donated input buffer: the cached pixels would be
-        # normalized in place and every re-encode would see a different image.
-        if isinstance(value, torch.Tensor):
-            return torch_to_mlx(value, copy=True)
-        return mx.array(value)

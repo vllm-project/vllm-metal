@@ -141,7 +141,7 @@ def _runner(adapter: _MmAdapter, *, num_layers: int = 1):
         _paged_attention_runtime=SDPAPagedAttentionRuntime(
             block_size=16, dtype=mx.float32
         ),
-        _paged_block_size=16,
+        block_size=16,
         num_layers=num_layers,
         model_args={"vocab_size": adapter.vocab_size},
     )

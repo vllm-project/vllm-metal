@@ -1,44 +1,85 @@
 # SPDX-License-Identifier: Apache-2.0
 """Physical sharing and native writes using vLLM-created cache views."""
 
+import gc
 from types import SimpleNamespace
+from weakref import finalize
 
 import mlx.core as mx
 import numpy as np
 import pytest
 import torch
 from vllm.config import AttentionConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheTensor,
     MambaSpec,
+    ManagerConfig,
 )
 
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper, _GDNForwardState
+from vllm_metal.attention.impls.gdn_lazy import (
+    GDNLazyKernels,
+    GDNRecurrentPrefillRequest,
+)
 from vllm_metal.metal import get_ops
 
 
-def make_storage(num_blocks=4):
-    attention = FullAttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16
+@pytest.mark.parametrize("offset_limit", [32, 2**31 - 1])
+def test_gather_rows_from_padded_pages(monkeypatch, offset_limit):
+    from vllm_metal.attention.caches import storage
+
+    monkeypatch.setattr(storage, "_INT32_MAX", offset_limit)
+    values = mx.arange(64).reshape(4, 4, 4)
+    pages = values[:, :2, :3]
+    expected = [[0, 1, 2], [20, 21, 22], [48, 49, 50]]
+    np.testing.assert_array_equal(
+        np.array(storage.gather_cache_rows(pages, mx.array([0, 3, 6]), 16)),
+        expected,
+    )
+    np.testing.assert_array_equal(
+        np.array(
+            storage.gather_cache_coords(
+                pages, mx.array([0, 1, 3]), mx.array([0, 1, 0]), 16
+            )
+        ),
+        expected,
+    )
+
+
+def make_storage(num_blocks=4, *, with_state=True):
+    attention = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
     )
     state = MambaSpec(
         block_size=16,
         shapes=((2, 4), (1, 4, 32)),
         dtypes=(torch.float16, torch.float32),
         page_size_padded=attention.page_size_bytes,
-        mamba_cache_mode="align",
     )
     page = attention.page_size_bytes
     groups = [
-        KVCacheGroupSpec(layer_names=["a0", "a1"], kv_cache_spec=attention),
-        KVCacheGroupSpec(layer_names=["s0", "s1"], kv_cache_spec=state),
+        KVCacheGroup(
+            dict.fromkeys(["a0", "a1"], attention),
+            ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+            attention.block_size,
+        )
     ]
+    if with_state:
+        groups.append(
+            KVCacheGroup(
+                dict.fromkeys(["s0", "s1"], state),
+                ManagerConfig(
+                    MambaManager, MambaManager.Params(enable_prefix_caching=True)
+                ),
+                state.block_size,
+            )
+        )
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_groups=groups,
@@ -70,32 +111,30 @@ def test_strided_state_writes_share_upstream_backing():
     assert torch.all(page[:16].view(torch.float16) == 7)
     assert torch.all(page[16:528].view(torch.float32) == 9)
     assert not storage.tensors["s0"].any()
-    assert storage.nbytes == 16384
+    assert storage.nbytes == 32768
 
 
 @pytest.mark.parametrize("reader", ["storage", "cross_stream"])
-def test_native_gdn_write_reaches_shared_state_readers(reader):
+def test_gdn_state_write_reaches_shared_state_readers(reader):
     storage = make_storage()
     cache = PagedStateCache(storage.state_views(["s0", "s1"]))
-    inner = SimpleNamespace(num_k_heads=1, num_v_heads=1, head_k_dim=32, head_v_dim=4)
-    wrapper = GDNPagedAttentionWrapper(inner, 0, 0, cache)
     mx.eval(*storage.buffers)
     q = mx.broadcast_to(mx.array([1.0] + [0.0] * 31), (1, 2, 1, 32))
-    output = wrapper._run_recurrent_fallback(
-        q,
-        q,
-        mx.full((1, 2, 1, 4), 2, dtype=mx.float32),
-        mx.ones((1, 2, 1)),
-        mx.full((1, 2, 1), 0.5),
-        _GDNForwardState(
-            x=mx.zeros((1, 2, 4)),
-            cu_seqlens=[0, 1, 2],
-            num_requests=2,
-            total_tokens=2,
+    output = GDNLazyKernels().try_recurrent_prefill(
+        GDNRecurrentPrefillRequest(
+            q=q,
+            k=q,
+            v=mx.full((1, 2, 1, 4), 2, dtype=mx.float32),
+            g=mx.ones((1, 2, 1)),
+            beta=mx.full((1, 2, 1), 0.5),
+            state_cache=cache,
+            cache_idx=0,
             slot_ids=[2, 0],
-            num_decode_requests=2,
-        ),
+            output_dtype=mx.float32,
+            cu_seqlens=[0, 1, 2],
+        )
     )
+    assert output is not None
     expected = np.zeros((4, 1, 4, 32), dtype=np.float32)
     expected[[2, 0], ..., 0] = 1
     if reader == "storage":
@@ -164,10 +203,10 @@ def test_packed_kv_store_preserves_strides_and_shared_backing():
     storage = make_storage()
     cache = MetalPagedKVCache.from_upstream(storage, ["a0", "a1"])
     tensor = storage.tensors["a0"].transpose(1, 2)
-    key, value = tensor.split(32, dim=-1)
+    key, value = tensor.split(64, dim=-1)
     new_k, new_v = get_ops().reshape_and_cache(
-        mx.full((1, 1, 32), 3, dtype=mx.float16),
-        mx.full((1, 1, 32), 5, dtype=mx.float16),
+        mx.full((1, 1, 64), 3, dtype=mx.float16),
+        mx.full((1, 1, 64), 5, dtype=mx.float16),
         cache.key_caches[0],
         cache.value_caches[0],
         mx.array([35], dtype=mx.int64),
@@ -213,6 +252,8 @@ def test_budget_above_buffer_limit_uses_shared_regions(monkeypatch):
     )
     runner = SimpleNamespace(
         is_hybrid=True,
+        moe_expert_reserved_bytes=0,
+        qsa_selection_workspace_bytes=0,
         scheduler_memory_reporting_mode=lambda: "paged_attention_layout_budget",
         profile_run=lambda: 0,
     )
@@ -234,7 +275,10 @@ def test_budget_above_buffer_limit_uses_shared_regions(monkeypatch):
     )
 
     budget = planner.determine_available_memory()
-    planned = get_kv_cache_config_from_groups(config, groups, budget)
+    one_block = get_kv_cache_config_from_groups(config, groups, num_blocks=1)
+    planned = get_kv_cache_config_from_groups(
+        config, groups, num_blocks=budget // one_block.kv_cache_tensors[0].size
+    )
     planned.kv_cache_layout = config.cache_config.kv_cache_layout
     storage = KVCacheStorage(planned)
 
@@ -245,22 +289,159 @@ def test_budget_above_buffer_limit_uses_shared_regions(monkeypatch):
     assert storage.state_views(["s0", "s1"])[0][0].shape[0] == planned.num_blocks
 
 
-def test_release_frees_backing_and_reallocate_rebinds_existing_views():
-    storage = make_storage(num_blocks=64)
-    views = storage.views([storage.tensors["a0"]])
+def test_release_frees_the_backing_and_existing_views_see_reallocated_memory():
+    storage = make_storage(num_blocks=64, with_state=False)
+    tensor = storage.tensors["a0"]
+    views = storage.views([tensor])
     offsets = storage.region_offsets
-    before = mx.get_active_memory()
 
     storage.release()
-
-    assert storage.released
-    assert before - mx.get_active_memory() >= storage.nbytes
-
+    asleep = (storage.released, tensor.untyped_storage().nbytes())
     storage.reallocate()
-    storage.tensors["a0"].fill_(3)
+    tensor.fill_(3)
 
+    assert asleep == (True, 0)
     assert storage.region_offsets == offsets
     np.testing.assert_array_equal(np.array(views[0]), 3)
+
+
+@pytest.fixture
+def metal_residency_device():
+    probe = make_storage(with_state=False)
+    active = probe._residency.active
+    probe.release()
+    if not active:
+        pytest.skip("Requires Metal residency sets")
+
+
+def test_decode_conv_declares_residency_and_rebinds_the_layer(metal_residency_device):
+    """A decode-only first write must reach the external pages, also after wake."""
+    gc.collect()
+    ops = get_ops()
+    storage = make_storage()
+    cache = PagedStateCache(storage.state_views(["s0", "s1"]))
+    inner = SimpleNamespace(
+        conv_kernel_size=3, conv1d=SimpleNamespace(weight=mx.ones((4, 3), mx.float16))
+    )
+    kernels = GDNLazyKernels()
+
+    def write_and_release(value):
+        assert not ops.kv_residency_requested()
+        x = mx.full((1, 1, 4), value, dtype=mx.float16)
+        kernels.try_conv_decode(x, inner, cache, 1, [2])
+        # Read the cache before evaluating the activation. Only the rebound
+        # storage dependency can order this cross-stream read after the write.
+        with mx.stream(mx.new_stream(mx.gpu)):
+            observed = cache.conv_states[1] + 0
+            mx.eval(observed)
+        assert ops.kv_residency_requested()
+        np.testing.assert_array_equal(np.array(observed[2, -1]), value)
+        expected = torch.zeros_like(storage.tensors["s1"]).reshape(4, -1)
+        expected[2, 8:16].view(torch.float16).fill_(value)
+        assert torch.equal(storage.tensors["s1"].reshape(4, -1), expected)
+        assert not storage.tensors["s0"].any()
+        storage.release()
+
+    write_and_release(3)
+    storage.reallocate()
+    write_and_release(5)
+
+
+def test_kv_residency_set_holds_the_buffers_of_each_bound_pool(
+    metal_residency_device,
+):
+    """Release drops one pool's buffers without evicting another live pool's."""
+    gc.collect()
+    count = get_ops().kv_residency_allocation_count
+    base = count()
+    owner = make_storage()
+    peer = make_storage()
+    # Each pool imports two physical regions, as two distinct Metal buffers.
+    assert count() == base + 4
+    owner.release()
+    assert count() == base + 2
+    owner.reallocate()
+    assert count() == base + 4
+    owner.release()
+    peer.release()
+    assert count() == base
+
+
+def test_kv_residency_is_requested_only_when_asked(metal_residency_device):
+    """A bound pool stays out of RAM until the first request, after wake too."""
+    gc.collect()
+    ops = get_ops()
+
+    ops.request_kv_residency()
+    assert not ops.kv_residency_requested()
+    storage = make_storage()
+    assert not ops.kv_residency_requested()
+    ops.request_kv_residency()
+    assert ops.kv_residency_requested()
+    storage.release()
+    assert not ops.kv_residency_requested()
+    storage.reallocate()
+    assert not ops.kv_residency_requested()
+    ops.request_kv_residency()
+    assert ops.kv_residency_requested()
+    storage.release()
+
+
+def test_kv_residency_lasts_until_the_last_pool_is_released(metal_residency_device):
+    """Releasing one pool must not end residency for another that is still live."""
+    gc.collect()
+    ops = get_ops()
+    owner = make_storage()
+    peer = make_storage()
+    ops.request_kv_residency()
+
+    owner.release()
+    assert ops.kv_residency_requested()
+    peer.release()
+    assert not ops.kv_residency_requested()
+
+
+def test_kv_residency_rejects_buffers_already_in_the_set(metal_residency_device):
+    """A buffer held twice would leave the set when either holder released it."""
+    gc.collect()
+    count = get_ops().kv_residency_allocation_count
+    base = count()
+    storage = make_storage()
+    with pytest.raises(ValueError, match="distinct Metal buffers"):
+        get_ops().KVCacheResidency(storage.buffers)
+    assert count() == base + 2
+    storage.release()
+    assert count() == base
+
+
+def test_release_drops_residency_before_freeing_the_backing(monkeypatch):
+    """Buffers leave the residency set while their memory still exists."""
+
+    class Residency:
+        active = True
+
+        def __init__(self, regions):
+            pass
+
+    monkeypatch.setattr(get_ops(), "KVCacheResidency", Residency)
+    storage = make_storage()
+    backing = storage.tensors["a0"].untyped_storage()
+    size_at_release = []
+    finalize(storage._residency, lambda: size_at_release.append(backing.nbytes()))
+    storage.release()
+    assert size_at_release == [storage.nbytes]
+
+
+def test_reallocate_zeroes_pages_when_vllm_needs_kv_cache_zeroing():
+    storage = make_storage(num_blocks=64)
+    tensor = storage.tensors["a0"]
+    views = storage.views([tensor])
+    tensor.fill_(7)
+
+    storage.release()
+    storage.reallocate()
+
+    np.testing.assert_array_equal(np.array(views[0]), 0)
 
 
 def test_unbound_runtime_refuses_sleep_release():
@@ -311,3 +492,46 @@ def test_state_gathers_read_slots_past_32_bit_offsets():
     cache.copy_slots([high], [1], [0])
     mx.eval(*storage.buffers)
     assert (raw[1, :32] == 9).all() and (raw[1, 64:96] == 10).all()
+
+
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_hybrid_layer_configs_publish_prefix_caching_policy(prefix_caching):
+    from tests.stub_runner import (
+        make_cache_config,
+        make_gdn_hybrid_plan,
+        make_stub_runner,
+    )
+
+    plan = make_gdn_hybrid_plan(
+        2,
+        [0],
+        conv_kernel_dim=3,
+        conv_dim=8,
+        num_v_heads=1,
+        value_head_dim=4,
+        key_head_dim=4,
+    )
+    runner = make_stub_runner(
+        is_hybrid=True,
+        num_layers=2,
+        num_kv_heads=1,
+        head_dim=32,
+        kv_cache_dtype=mx.float16,
+        hybrid_runtime_plan=plan,
+        cache_config=make_cache_config(
+            block_size=16,
+            mamba_block_size=16 if prefix_caching else 2048,
+            enable_prefix_caching=prefix_caching,
+        ),
+    )
+    layers = runner.get_kv_cache_layer_configs()
+    attention = layers["layers.0.self_attn"]
+    state = layers[f"layers.1.{plan.state_kinds[0].spec.layer_name}"]
+    assert attention.manager_cls is FullAttentionManager
+    assert state.manager_cls is MambaManager
+    assert state.manager_config.params.enable_prefix_caching is prefix_caching
+    assert isinstance(state.spec, MambaSpec)
+    group = KVCacheGroup.from_layers({"state": state})
+    assert group.max_allocated_blocks_per_request(runner.vllm_config) == (
+        2 if prefix_caching else 1
+    )

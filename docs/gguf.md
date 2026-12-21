@@ -1,6 +1,7 @@
 # GGUF
 
-vllm-metal supports dense decoder and Qwen3.5 GGUF checkpoints through the MLX
+vllm-metal supports dense decoder (including Gemma 3 and Gemma 4), Qwen3 MoE,
+Qwen3.5, Qwen3.5 MoE, and Inkling 2 Mini GGUF checkpoints through the MLX
 runtime. A GGUF file carries weights only, so it needs a Hugging Face config and
 tokenizer source. That source can be a quantized checkpoint, such as an
 mlx-community 4-bit, FP8, or AWQ repository; vllm-metal reads only its config
@@ -46,32 +47,56 @@ missing, ambiguous, or shard-only matches also fail before model load.
 
 ## Current scope
 
-- Supported model families: Qwen2, Qwen3, Llama, Mistral, and Qwen3.5
-  (`qwen35`).
-- Qwen3.5 serves text only and images are refused. Point `--tokenizer` at the
-  `Qwen3_5ForConditionalGeneration` repository, such as `Qwen/Qwen3.5-9B`.
+- Supported model families: Qwen2, Qwen3, Qwen3 MoE (`qwen3moe`), Llama,
+  Mistral, Qwen3.5 (`qwen35`), Qwen3.5 MoE (`qwen35moe`), Gemma 3 (`gemma3`),
+  dense Gemma 4 (`gemma4`), Muse Glimmer (`muse_glimmer`), and Inkling 2 Mini
+  (`inkling2_loop`).
+- Muse Glimmer serves text only:
+    - Point `--tokenizer` at `meta-models/Muse-Glimmer-1.5-30B`, or at a local
+      copy of its config and tokenizer.
+    - Meta's 4-bit file loads as `meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K`.
+    - The `mmproj` projector and the drafter in that repository are not
+      loaded, so image and video input are unavailable.
+    - For reasoning and tool-call flags and for speculative decoding, see the
+      Muse Glimmer notes under
+      [Text-Only Language Models](supported_models.md#text-only-language-models).
+- Gemma 3 serves text only. Point `--tokenizer` at the 1B text config or a 4B+
+  `Gemma3ForConditionalGeneration` repository, such as `google/gemma-3-4b-it`.
+- Gemma 4 serves text only, for the dense E2B, E4B, 12B and 31B checkpoints.
+  Point `--tokenizer` at the original repository, such as
+  `google/gemma-4-E2B-it`. The 26B-A4B MoE checkpoint is not supported.
+- Qwen3.5 and Qwen3.5 MoE serve text only and images are refused. Point
+  `--tokenizer` at the `Qwen3_5ForConditionalGeneration` or
+  `Qwen3_5MoeForConditionalGeneration` repository, such as `Qwen/Qwen3.5-9B`
+  or `Qwen/Qwen3.6-35B-A3B`.
   vllm-metal does not load `mmproj` files. Files that embed a
   multi-token-prediction block, such as unsloth's `-MTP-GGUF` repos, load
   with that block skipped. MTP speculative decoding is not supported.
+- Inkling 2 Mini serves text only. Point `--tokenizer` at
+  `thinkingmachines/Inkling-2-Mini`. Files that keep NVFP4 experts, such as
+  ggml-org's NVFP4 and every unsloth UD file, do not load.
 - Supported qtypes: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K,
-  Q6_K, IQ4_NL, IQ4_XS, and IQ3_S, plus plain F32/F16/BF16 tensors, mixed
-  freely within one file, so llama.cpp's Q4_K_M, Q5_K_M and IQ3_M exports,
+  Q6_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, and IQ2_XXS, plus plain
+  F32/F16/BF16 tensors, mixed freely within one file, so llama.cpp's Q4_K_M,
+  Q5_K_M, IQ3_M, IQ3_XS, IQ3_XXS, IQ2_M, IQ2_S, IQ2_XS and IQ2_XXS exports,
   bartowski's Q4_K_L, and unsloth's UD-Q4_K_XL load. Remote reference tags
   accept Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K and Q2_K_S/M/L, Q3_K and
-  Q3_K_S/M/L, Q4_K_S/M/L, Q5_K_S/M/L, Q6_K, Q6_K_L, IQ4_NL, IQ4_XS, IQ3_S,
-  IQ3_M, and the plain types.
+  Q3_K_S/M/L, Q4_K and Q4_K_S/M/L, Q5_K_S/M/L, Q6_K, Q6_K_L, IQ4_NL, IQ4_XS,
+  IQ3_S, IQ3_M, IQ3_XS, IQ3_XXS, IQ2_M, IQ2_S, IQ2_XS, IQ2_XXS, and the plain
+  types.
 - IQ4_NL and IQ4_XS weights need about twice their file size in memory, so
   a mostly-IQ4 file uses more than the same model's Q4_K_M. IQ3_S weights
   also need more memory than their file size, so an IQ3_M file uses about as
   much as the same model's Q4_K_M.
-- Q2_K/Q3_K/Q6_K weights stay in their GGUF blocks and run on custom Metal
-  kernels. Small batches use a fused kernel on the packed blocks, and larger
-  ones, such as a prefill, dequantize a transient dense copy of the weight
-  for one GEMM and free it afterwards.
+- Q2_K/Q3_K/Q6_K/IQ3_XXS/IQ2_S/IQ2_XS/IQ2_XXS weights stay in their GGUF
+  blocks and run on custom Metal kernels. Small batches use a fused kernel on
+  the packed blocks, and larger ones, such as a prefill, dequantize a
+  transient dense copy of the weight for one GEMM and free it afterwards.
 - When a tied model's file also carries `output.weight`, logits use it, as
   llama.cpp does: llama-quantize stores that table at the output qtype (for
   example Q6_K) even when `token_embd` uses a lower one. An `output.weight` in
   a qtype the loader cannot run is skipped and the head stays tied.
-- Unsupported: IQ1, IQ2, IQ3_XXS and T-quants, MoE, SSM or hybrid models
-  other than Qwen3.5, vision input, sharded GGUF files, and LoRA
+- Unsupported: IQ1, Q2_0, MXFP4, NVFP4 and T-quants, MoE models other than
+  Qwen3 MoE, Qwen3.5 MoE and Inkling 2 Mini, SSM or hybrid models other than
+  Qwen3.5 and Qwen3.5 MoE, vision input, sharded GGUF files, and LoRA
   (`--enable-lora`).

@@ -10,10 +10,7 @@ import os
 
 import pytest
 
-from tests.scheduler_helpers import (
-    assert_v2_model_runner,
-    track_preemptions_and_resumptions,
-)
+from tests.scheduler_helpers import track_preemptions_and_resumptions
 
 DRAFT_MODELS = {
     "dflash": "z-lab/Qwen3-4B-DFlash-b16",
@@ -140,7 +137,7 @@ def _serve(
         if draft_quantization is not None:
             import mlx.nn as nn
 
-            assert isinstance(proposer.draft_model.lm_head, nn.QuantizedLinear)
+            assert isinstance(proposer.spec.head.model.lm_head, nn.QuantizedLinear)
         assert proposer.cache.storage is runner.paged_attention_runtime.storage
         stats = {
             "drafted": 0,
@@ -174,7 +171,7 @@ def _serve(
                 correct = baseline[prompt_index][state.generated_tokens]
                 result.draft_token_ids[0][0] = (
                     correct + 1
-                ) % proposer.model.config.vocab_size
+                ) % proposer.spec.geometry.vocab_size
                 inject_rejection = False
                 stats["injected_rejection"] += 1
             return result
@@ -195,7 +192,6 @@ def _serve(
             return result
 
         runner._spec_decode_controller.verify_greedy = record_verify
-        assert_v2_model_runner(llm)
         track_preemptions_and_resumptions(scheduler, stats, resumption_key="resumed")
         # The prefill's first output can finish the request by itself.
         assert (

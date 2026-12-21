@@ -1096,7 +1096,9 @@ class TestQwen3VLMultimodalAdapterFromLoadedModel:
         assert adapter._embeds_kwarg == "inputs_embeds"
         assert adapter._spatial_merge_size == 2
 
-    def test_resolves_embed_tokens_at_load_time(self) -> None:
+    def test_embed_tokens_uses_module_replaced_after_load(self) -> None:
+        """LoRA setup wraps ``embed_tokens`` after the adapter is built; image
+        prefill must embed through the wrapper, not the module seen at load."""
         language_model = _RecordingLanguageModel()
 
         class _LoadedModel:
@@ -1113,8 +1115,13 @@ class TestQwen3VLMultimodalAdapterFromLoadedModel:
         loaded.language_model = language_model
 
         adapter = Qwen3VLMultimodalAdapter.from_loaded_model(loaded, _HF_CONFIG)
+        language_model.model.embed_tokens = lambda input_ids: input_ids * 10
+        input_ids = mx.array([[1, 2, 3]], dtype=mx.int32)
 
-        assert adapter._embed_tokens_fn is language_model.model.embed_tokens
+        out = adapter.embed_tokens(input_ids)
+
+        assert out.tolist() == [[10, 20, 30]]
+        assert language_model.embed_calls == []
 
     def test_detects_no_deepstack_on_qwen3_5_style_lm(self) -> None:
         class _LoadedModel:
@@ -1168,12 +1175,15 @@ class TestQwen3VLMultimodalAdapterFromLoadedModel:
 
 
 class TestQwen3VLMultimodalAdapterResolveEmbedTokens:
-    def test_returns_inner_embed_tokens_callable(self) -> None:
+    def test_returns_callable_for_inner_embed_tokens(self) -> None:
         language_model = _RecordingLanguageModel()
+        input_ids = mx.array([[1, 2]], dtype=mx.int32)
 
         resolved = Qwen3VLMultimodalAdapter._resolve_embed_tokens(language_model)
+        resolved(input_ids)
 
-        assert resolved is language_model.model.embed_tokens
+        assert len(language_model.embed_calls) == 1
+        assert language_model.embed_calls[0] is input_ids
 
     def test_raises_when_inner_model_missing(self) -> None:
         class _NoInner:

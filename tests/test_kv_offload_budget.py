@@ -25,13 +25,17 @@ def _planner(
     kv_transfer_config: object, max_model_len: int = 4096
 ) -> WorkerCachePlanner:
     runner = SimpleNamespace(
+        moe_expert_reserved_bytes=0,
+        qsa_selection_workspace_bytes=0,
         scheduler_memory_reporting_mode=lambda: "paged_attention_layout_budget",
         profile_run=lambda: _GB,
     )
     worker = MetalWorker.__new__(MetalWorker)
     worker.model_runner = runner  # type: ignore[assignment]
     worker.cache_config = SimpleNamespace(
-        block_size=16, gpu_memory_utilization=0.5, num_gpu_blocks_override=None
+        block_size=16,
+        resolved_gpu_memory_utilization=0.5,
+        num_gpu_blocks_override=None,
     )
     worker.vllm_config = SimpleNamespace(
         cache_config=worker.cache_config,
@@ -543,10 +547,6 @@ def test_moe_expert_reserve_stays_out_of_the_room(monkeypatch) -> None:
     """Streamed experts arrive after profiling, so the room excludes the
     expert reserve just as the probe does."""
     reserved = 200_000_000
-    monkeypatch.setattr(
-        "vllm_metal.v1.cache_policy.get_config",
-        lambda: MetalConfig(mlx_device="gpu", moe_expert_cache_bytes=reserved),
-    )
     kv_transfer_config = _auto_pool(4 * _GB)
     planner = _planner(kv_transfer_config, max_model_len=_MML)
     planner._worker.model_runner.moe_expert_reserved_bytes = reserved

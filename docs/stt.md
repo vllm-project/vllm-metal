@@ -1,12 +1,14 @@
 # Speech-to-Text (STT)
 
-vllm-metal supports OpenAI-compatible Speech-to-Text using Whisper and Qwen3-ASR models, running natively on Apple Silicon via MLX.
+Whisper and Qwen3-ASR use PyTorch MPS for speech-to-text on Apple Silicon.
+Set `VLLM_METAL_BACKEND=mps` when starting the server. MLX remains the default.
 
 ## Quick Start
 
 ```bash
 # Start server with a Whisper model
-vllm serve openai/whisper-small --port 8000
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
+  vllm serve openai/whisper-small --port 8000
 
 # Transcribe audio
 curl -X POST http://localhost:8000/v1/audio/transcriptions \
@@ -19,7 +21,7 @@ Some audio formats require FFmpeg (`brew install ffmpeg`).
 
 ### Whisper
 
-Any OpenAI Whisper checkpoint (HuggingFace or MLX format):
+Unquantized HuggingFace FP16/BF16 Whisper checkpoints:
 
 | Model | Parameters | HuggingFace ID |
 |-------|-----------|----------------|
@@ -30,7 +32,7 @@ Any OpenAI Whisper checkpoint (HuggingFace or MLX format):
 | Whisper Large V3 | 1.5B | `openai/whisper-large-v3` |
 | Whisper Large V3 Turbo | 809M | `openai/whisper-large-v3-turbo` |
 
-MLX-format weights (e.g. from `mlx-community`) are also supported.
+Quantized / MLX-format Whisper checkpoints (e.g. `mlx-community`) are not supported; use standard HuggingFace checkpoints instead.
 
 ### Qwen3-ASR
 
@@ -40,6 +42,9 @@ MLX-format weights (e.g. from `mlx-community`) are also supported.
 
 > Qwen3-ASR is transcription-only: translation (`/v1/audio/translations`) is not supported.
 > The model auto-detects language; `language` and `prompt` parameters are ignored.
+
+LoRA, sleep mode, MoE expert offloading, TurboQuant, KV offloading, and pipeline
+or data parallelism are refused at startup. Whisper also rejects speculative decoding.
 
 ## API Endpoints
 

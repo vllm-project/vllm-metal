@@ -182,6 +182,8 @@ class GGUFMLXQuantizedTensor:
         block_data: np.ndarray,
         logical_shape: tuple[int, int],
         qweight_type: GGMLQuantizationType,
+        *,
+        evaluate: bool = True,
     ) -> GGUFMLXQuantizedTensor:
         """Repack a tensor's raw GGUF block bytes into the affine triple.
 
@@ -189,7 +191,9 @@ class GGUFMLXQuantizedTensor:
         (``uint8``, ``gguf.GGUFReader`` order); ``logical_shape`` is
         ``(out_features, in_features)``. The raw source is validated before
         any transform, so a malformed payload fails with a source-aware error
-        instead of being reshaped into the expected layout.
+        instead of being reshaped into the expected layout. With ``evaluate``
+        False the repack stays lazy and runs with the graph that first uses
+        the tensor.
         """
         qweight_type = cls._normalize_qtype(qweight_type)
         if len(logical_shape) != 2 or any(dim < 1 for dim in logical_shape):
@@ -246,8 +250,9 @@ class GGUFMLXQuantizedTensor:
             )
             scales[start:stop] = chunk_scales.reshape(stop - start, num_groups)
             biases[start:stop] = chunk_biases.reshape(stop - start, num_groups)
-            # Evaluating per chunk writes it in place and frees its temporaries.
-            mx.eval(qweight, scales, biases)
+            if evaluate:
+                # Evaluating per chunk writes it in place and frees its temporaries.
+                mx.eval(qweight, scales, biases)
         return cls(
             qweight=qweight,
             scales=scales,
@@ -514,6 +519,47 @@ class GGUFMLXQuantizedTensor:
             group_size=_GROUP_SIZE,
             bits=self.bits,
             mode=_QUANT_MODE,
+        )
+        return out.astype(x.dtype)
+
+    def gather_matmul(
+        self,
+        x: mx.array,
+        indices: mx.array,
+        *,
+        num_experts: int,
+        sorted_indices: bool = False,
+    ) -> mx.array:
+        """Compute x @ dequantize(W_e).T for each expert e that indices selects.
+        Treats this tensor as a stack of experts.
+
+        ``sorted_indices`` may allow for a faster implementation if passed indices
+        are sorted.
+
+        ``x`` may be float16, bfloat16, or float32. ``indices`` may be any integer
+        dtype and is not bounds-checked. ``sorted_indices`` is passed through to
+        ``gather_qmm``, which trusts it. The result has the same dtype as ``x``
+        (``mx.gather_qmm`` may promote ``x`` against the stored scales to float32,
+        so it is cast back).
+
+        See ``GGUFTensor.gather_matmul`` for what input and output shapes are used in
+        a MoE forward pass.
+        """
+
+        def by_expert(array: mx.array) -> mx.array:
+            return array.reshape(num_experts, -1, array.shape[-1])
+
+        out = mx.gather_qmm(
+            x,
+            by_expert(self.qweight),
+            scales=by_expert(self.scales),
+            biases=by_expert(self.biases),
+            rhs_indices=indices,
+            transpose=True,
+            group_size=_GROUP_SIZE,
+            bits=self.bits,
+            mode=_QUANT_MODE,
+            sorted_indices=sorted_indices,
         )
         return out.astype(x.dtype)
 

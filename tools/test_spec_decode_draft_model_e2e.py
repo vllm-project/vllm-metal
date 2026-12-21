@@ -123,7 +123,7 @@ def sd_engine():
 
     vllm_config = llm.llm_engine.vllm_config
     spec_cfg = vllm_config.speculative_config
-    assert spec_cfg is not None and spec_cfg.uses_draft_model(), (
+    assert spec_cfg is not None and spec_cfg.method == "draft_model", (
         "expected vLLM to resolve method=draft_model for a Qwen3 draft"
     )
     assert vllm_config.scheduler_config.async_scheduling is False, (
@@ -131,7 +131,7 @@ def sd_engine():
     )
 
     runner = llm.llm_engine.model_executor.driver_worker.model_runner
-    from vllm_metal.v1.draft_model_proposer import DraftModelProposer
+    from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 
     assert isinstance(runner._drafter, DraftModelProposer), (
         f"expected DraftModelProposer drafter, got {type(runner._drafter)!r}"
