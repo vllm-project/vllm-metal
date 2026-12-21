@@ -24,32 +24,34 @@ example, MLX sends multimodal prefix ranges to tiled prefill.
 
 ### How a query maps to the grid
 
-Let `G = query_heads / kv_heads`. Each threadgroup handles one KV head (x)
-and one tile of `BQ = 64` rows (y). Each row is a `(token, local head)` pair.
-Four SIMD groups each process 16 rows and reuse the same 32-token KV tile.
-For `G = 4`, a full tile covers 16 tokens. If `G` does not divide 64, the
-heads of one token can span two tiles.
+Let `G = query_heads / kv_heads` and `W = ceil(head_size / 128)`. Each
+threadgroup handles one KV head (x) and one tile of `BQ = 64 / W` rows (y)
+(`64` for head sizes up to 128, `32` for 256, `16` for 512). Each row is a
+`(token, local head)` pair. If `G` does not divide `BQ`, the heads of one token
+can span two tiles.
 
 The host's `nax_pair_blocks` and the shader's `first_q_block` in
 [utils.metal](kernels_v2/utils.metal) use the same formula. Sequence `i`
-starts at block `floor(cu_seqlens_q[i] * G / 64) + i`. The extra block per
+starts at block `floor(cu_seqlens_q[i] * G / BQ) + i`. The extra block per
 sequence keeps partial tiles disjoint. The final boundary gives the grid
 height. The shader uses `find_seq_idx<BQ>` to map each block back to its
 sequence.
 
-When estimating parallelism, count only active tiles. For a single request
-with 16 tokens and `G = 4`, the grid has two blocks along y. The first covers
-all 64 pairs. The second exits before loading Q or KV.
+When estimating parallelism, count only active tiles. When a sequence's
+pairs are an exact multiple of `BQ`, its trailing block exits before loading
+Q or KV.
 
 - In mixed MLX batches, the same formula skips the decode prefix when
   decode runs separately. The prefill kernel still indexes the full batch.
 - Within a partial query tile, inactive rows read a valid query and skip
   the store. Only the final incomplete KV tile needs guarded loads.
   Causal and sliding-window masks still apply.
-- For head size 512, both launchers use two 256-column output slices (z).
-  Each threadgroup keeps half the output accumulators at the cost of
-  repeating QK and softmax. The groups write disjoint columns, so no
-  reduction is needed. Other head sizes use one slice.
+- Each SIMD group caps its output accumulator at 128 columns (`<= 64` FP32
+  registers per thread). Head size 256 teams two SIMD groups per 16 rows
+  (`BQ = 32`, splitting the 32 keys), and head size 512 teams all four SIMD
+  groups per 16 rows (`BQ = 16`, splitting two 16-key halves across two
+  256-dim halves). Each team exchanges FP32 scores in 4 KiB of threadgroup
+  memory, computes QK once, and writes disjoint 128-column output slices.
 
 ## Finding a shader
 

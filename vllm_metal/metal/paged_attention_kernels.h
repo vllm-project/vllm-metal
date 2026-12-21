@@ -170,16 +170,23 @@ inline bool gqa_kv_splits_cover(int kv_splits, int64_t visible_bound) {
   return visible_bound <= int64_t(kv_splits) * 128;
 }
 
-inline constexpr int kNaxBQ = 64;        // (token, head) pairs per TG
-inline constexpr int kNaxThreads = 128;  // 4 simdgroups x 32 lanes
+inline constexpr int kNaxBQ = 64;             // default (token, head) pairs per TG
+inline constexpr int kNaxMaxValueCols = 128;  // <= 64 FP32 accumulator regs/lane
+inline constexpr int kNaxThreads = 128;       // 4 simdgroups x 32 lanes
 
-inline constexpr int nax_value_slices(int head_size) {
-  return head_size == 512 ? 2 : 1;
+// Match TEAM_SIMDGROUPS and BQ in pagedattention_nax.metal.
+inline constexpr int nax_team_simdgroups(int head_size) {
+  return (head_size + kNaxMaxValueCols - 1) / kNaxMaxValueCols;
+}
+
+inline constexpr int nax_bq(int head_size) {
+  return kNaxBQ / nax_team_simdgroups(head_size);
 }
 
 // Match first_q_block in utils.metal for both the grid and the decode prefix.
-inline int64_t nax_pair_blocks(int tokens, int group_size, int num_seqs) {
-  return int64_t(tokens) * group_size / kNaxBQ + num_seqs;
+inline int64_t nax_pair_blocks(
+    int tokens, int group_size, int num_seqs, int head_size) {
+  return int64_t(tokens) * group_size / nax_bq(head_size) + num_seqs;
 }
 
 inline std::string tiled_name(
