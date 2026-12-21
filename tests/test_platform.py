@@ -17,8 +17,11 @@ from vllm.config import (
     CompilationConfig,
     LoadConfig,
     LoRAConfig,
+    OffloadConfig,
     ParallelConfig,
+    PrefetchOffloadConfig,
     SchedulerConfig,
+    UVAOffloadConfig,
     VllmConfig,
     WatermarkConfig,
 )
@@ -924,6 +927,35 @@ class TestMetalPlatform:
             NotImplementedError, match="watermark_config is not supported on Metal"
         ):
             VllmConfig(watermark_config=WatermarkConfig(key=0))
+
+    @pytest.mark.parametrize("backend", ["mlx", "mps"])
+    @pytest.mark.parametrize(
+        "offload",
+        [
+            OffloadConfig(uva=UVAOffloadConfig(cpu_offload_gb=8)),
+            OffloadConfig(prefetch=PrefetchOffloadConfig(offload_group_size=4)),
+        ],
+    )
+    def test_metal_rejects_weight_offloading(
+        self, monkeypatch: pytest.MonkeyPatch, backend: str, offload: OffloadConfig
+    ) -> None:
+        monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
+        config = self._platform_config(model_config=SimpleNamespace())
+        config.offload_config = offload
+
+        with pytest.raises(NotImplementedError, match="weight offloading"):
+            MetalPlatform.check_and_update_config(config)
+
+    @pytest.mark.parametrize("backend", ["mlx", "mps"])
+    def test_metal_rejects_dummy_load_format(
+        self, monkeypatch: pytest.MonkeyPatch, backend: str
+    ) -> None:
+        monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
+        config = self._platform_config(model_config=SimpleNamespace())
+        config.load_config = LoadConfig(load_format="dummy")
+
+        with pytest.raises(NotImplementedError, match="--load-format dummy"):
+            MetalPlatform.check_and_update_config(config)
 
     def test_mlx_rejects_masked_token_ids(self, monkeypatch) -> None:
         monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
