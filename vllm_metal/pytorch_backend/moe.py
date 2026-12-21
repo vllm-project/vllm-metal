@@ -122,7 +122,8 @@ class MPSExperts(mk.FusedMoEExpertsModular):
             y = y + b2[experts]
         if not apply_router_weight_on_input:
             y = y * topk_weights.reshape(-1)[order].unsqueeze(-1).to(y.dtype)
-        output.zero_().index_add_(0, tokens, y)
+        # index_add_ over a token's repeated rows would sum in no fixed order.
+        output.copy_(y[order.argsort()].view(-1, topk, y.shape[-1]).sum(1))
 
 
 @UnquantizedFusedMoEMethod.register_oot
