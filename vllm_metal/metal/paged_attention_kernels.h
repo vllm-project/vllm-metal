@@ -174,13 +174,13 @@ inline constexpr int kNaxBQ = 64;             // default (token, head) pairs per
 inline constexpr int kNaxMaxValueCols = 128;  // <= 64 FP32 accumulator regs/lane
 inline constexpr int kNaxThreads = 128;       // 4 simdgroups x 32 lanes
 
-// Match TEAM_WARPS and BQ in pagedattention_nax.metal.
-inline constexpr int nax_team_warps(int head_size) {
+// Match TEAM_SIMDGROUPS and BQ in pagedattention_nax.metal.
+inline constexpr int nax_team_simdgroups(int head_size) {
   return (head_size + kNaxMaxValueCols - 1) / kNaxMaxValueCols;
 }
 
 inline constexpr int nax_bq(int head_size) {
-  return kNaxBQ / nax_team_warps(head_size);
+  return kNaxBQ / nax_team_simdgroups(head_size);
 }
 
 // Match first_q_block in utils.metal for both the grid and the decode prefix.

@@ -140,7 +140,7 @@ METAL_FUNC void nax_row_reduce(const thread nax_frag8<float>& f,
 // blocks, since invalid Q rows are clamped in the prologue). GUARDED=true
 // handles only the final partial KV tile when seq_len is not a multiple of 32.
 template <typename T, int HEAD_SIZE, int BLOCK_SIZE, bool GUARDED,
-          int VALUE_SIZE, int TEAM_WARPS>
+          int VALUE_SIZE, int TEAM_SIMDGROUPS>
 METAL_FUNC void nax_kv_tile(
     const int tile_start,
     const thread metal::array<const device T *, 2> &q_row,
@@ -170,7 +170,8 @@ METAL_FUNC void nax_kv_tile(
   constexpr int TILE_KV = 32;
   constexpr int TD = HEAD_SIZE / 16;
   constexpr int VD = VALUE_SIZE / 16;
-  static_assert(TEAM_WARPS == 1 || TEAM_WARPS == 2 || TEAM_WARPS == 4,
+  static_assert(TEAM_SIMDGROUPS == 1 || TEAM_SIMDGROUPS == 2 ||
+                    TEAM_SIMDGROUPS == 4,
                 "simdgroup team size must be 1, 2, or 4");
   using T4 = metal::vec<T, 4>;
 
@@ -203,8 +204,8 @@ METAL_FUNC void nax_kv_tile(
   // is clamped to a valid pair in the prologue so Q loads are always in bounds.
   nax_frag8<float> S0 = nax_frag8<float>(0.0f);
   nax_frag8<float> S1 = nax_frag8<float>(0.0f);
-  if constexpr (TEAM_WARPS > 1) {
-    constexpr int DIM_SPLITS = TEAM_WARPS / 2;
+  if constexpr (TEAM_SIMDGROUPS > 1) {
+    constexpr int DIM_SPLITS = TEAM_SIMDGROUPS / 2;
     constexpr int STEP_TD = TD / DIM_SPLITS;
     static_assert(STEP_TD % 2 == 0 && VD >= 8 && VD % 4 == 0,
                   "cooperative QK teams require 32-dim QK steps and a PV midpoint barrier");
@@ -377,8 +378,8 @@ METAL_FUNC void nax_kv_tile(
   for (short id = 0; id < VD; id += 2) {
     if (VD >= 8 && id == VD / 2) {
       // Also fences score-buffer reads before the next tile overwrites exchange.
-      threadgroup_barrier(
-          TEAM_WARPS > 1 ? mem_flags::mem_threadgroup : mem_flags::mem_none);
+      threadgroup_barrier(TEAM_SIMDGROUPS > 1 ? mem_flags::mem_threadgroup
+                                              : mem_flags::mem_none);
     }
 #pragma clang loop unroll(full)
     for (short f = 0; f < 2; f++) {
@@ -433,13 +434,14 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     uint3 tgp [[threadgroup_position_in_grid]],
     uint sg_idx [[simdgroup_index_in_threadgroup]])
 {
-  // Match nax_team_warps and nax_bq in paged_attention_kernels.h: cap each
-  // simdgroup's output accumulator at 128 columns (<= 64 FP32 regs/lane).
+  // Match nax_team_simdgroups and nax_bq in paged_attention_kernels.h: cap
+  // each simdgroup's output accumulator at 128 columns (<= 64 FP32 regs/lane).
   constexpr int MAX_VALUE_COLS = 128;
-  constexpr int TEAM_WARPS = (HEAD_SIZE + MAX_VALUE_COLS - 1) / MAX_VALUE_COLS;
-  constexpr int BQ = 64 / TEAM_WARPS;
+  constexpr int TEAM_SIMDGROUPS =
+      (HEAD_SIZE + MAX_VALUE_COLS - 1) / MAX_VALUE_COLS;
+  constexpr int BQ = 64 / TEAM_SIMDGROUPS;
   constexpr int TILE_KV = 32;  // 2 K fragments of 16 tokens
-  constexpr int VALUE_SIZE = HEAD_SIZE / TEAM_WARPS;
+  constexpr int VALUE_SIZE = HEAD_SIZE / TEAM_SIMDGROUPS;
   constexpr int VD = VALUE_SIZE / 16;
   static_assert(HEAD_SIZE % 16 == 0, "HEAD_SIZE must be a multiple of 16");
   static_assert(VALUE_SIZE <= MAX_VALUE_COLS && VALUE_SIZE % 32 == 0 &&
@@ -452,11 +454,11 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
   // Mixed batches dispatch only the prefill suffix; the host skips the
   // pair-blocks of the leading decode rows.
   const int q_block_global_idx = int(tgp.y) + q_block_offset;
-  const int sg = int(sg_idx) / TEAM_WARPS;
-  const int v_slice = int(sg_idx) % TEAM_WARPS;
-  const uint team_base = uint(sg * TEAM_WARPS) * 64 +
+  const int sg = int(sg_idx) / TEAM_SIMDGROUPS;
+  const int v_slice = int(sg_idx) % TEAM_SIMDGROUPS;
+  const uint team_base = uint(sg * TEAM_SIMDGROUPS) * 64 +
                          __metal_get_thread_index_in_simdgroup(ushort());
-  threadgroup float4 exchange[TEAM_WARPS > 1 ? 256 : 1];
+  threadgroup float4 exchange[TEAM_SIMDGROUPS > 1 ? 256 : 1];
   const long kv_token_stride = long(num_kv_heads) * kv_head_stride;
 
   // Varlen: map global pair-block -> (sequence, pair offset within sequence).
@@ -532,14 +534,14 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
   const int kb_full_end = max(kb_start, min(kb_end, seq_len / TILE_KV));
 
   for (int kb = kb_start; kb < kb_full_end; kb++) {
-    nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, false, VALUE_SIZE, TEAM_WARPS>(
+    nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, false, VALUE_SIZE, TEAM_SIMDGROUPS>(
         kb * TILE_KV, q_row, tok_rel, min_q_abs_tg, k_cache, v_cache,
         block_tables, bt_row, kv_block_stride, kv_token_stride, kv_head_idx,
         kv_head_stride, seq_len, fm, fn, min_q_abs_sg, scale_log2, softcapping,
         sliding_window, Otile, max_score, sum_score, exchange, team_base, v_slice);
   }
   for (int kb = kb_full_end; kb < kb_end; kb++) {
-    nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, true, VALUE_SIZE, TEAM_WARPS>(
+    nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, true, VALUE_SIZE, TEAM_SIMDGROUPS>(
         kb * TILE_KV, q_row, tok_rel, min_q_abs_tg, k_cache, v_cache,
         block_tables, bt_row, kv_block_stride, kv_token_stride, kv_head_idx,
         kv_head_stride, seq_len, fm, fn, min_q_abs_sg, scale_log2, softcapping,
