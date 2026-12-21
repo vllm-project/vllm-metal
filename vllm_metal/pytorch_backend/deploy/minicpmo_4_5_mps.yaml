@@ -18,6 +18,7 @@ connectors:
       codec_left_context_frames: 3
       cfm_drop_upstream_att_buffer: true
       token2wav_device_spk: true
+      token2wav_n_timesteps: 5
 stages:
 - stage_id: 0
   async_chunk: false
