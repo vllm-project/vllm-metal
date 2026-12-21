@@ -3,8 +3,8 @@
 """Hybrid GDN prefix-caching parity matrix: cache-on vs cache-off, greedy.
 
 Runs the same deterministic prompt matrix in two spawned children (Metal is
-not fork-safe) — one with ``enable_prefix_caching=False`` (mamba_cache_mode
-"none") and one with ``True`` ("align") — and asserts token-identical
+not fork-safe) — one with ``enable_prefix_caching=False`` and one with
+``True`` (aligned state checkpoints) — and asserts token-identical
 outputs.  The matrix is shaped like PR #547's qualification gate:
 
 - token-exact prompts sliced at mamba block edges (k*544 - 1 / +0 / +1),
@@ -158,8 +158,7 @@ def run_child(model, enable_prefix_caching, mnbt, shared_corpus, quick, queue):
             kwargs["enable_chunked_prefill"] = True
         llm = LLM(**kwargs)
         cache_config = llm.llm_engine.vllm_config.cache_config
-        expected_mode = "align" if enable_prefix_caching else "none"
-        assert cache_config.mamba_cache_mode == expected_mode
+        assert cache_config.enable_prefix_caching is enable_prefix_caching
         if enable_prefix_caching:
             assert cache_config.mamba_block_size == cache_config.block_size
         block_size = cache_config.block_size

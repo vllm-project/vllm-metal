@@ -9,33 +9,37 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import mlx.core as mx
 import torch
 from mlx_lm.utils import load_model as mlx_lm_load_model
-from mlx_vlm.utils import get_model_path as mlx_vlm_model_path
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
 from vllm.logger import init_logger
 
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
+from vllm_metal.attention.patching import find_num_loops
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
+from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
 from vllm_metal.compat import (
     apply_compat_patches,
     ensure_lfm2_vl_torch_outputs,
     headless_load_scope,
 )
 from vllm_metal.compiled_mlp import CompiledMLPBlocks
-from vllm_metal.config import get_config
+from vllm_metal.config import get_config, moe_expert_cache_bytes
 from vllm_metal.gguf.source import GGUFLoadSource
-from vllm_metal.moe_offload import ExpertStore
+from vllm_metal.hub import HubCache
+from vllm_metal.moe_offload import offload_experts
 from vllm_metal.multimodal.gemma4 import Gemma4VisionSidecar
 from vllm_metal.quant.awq_loader import AWQQuantLoader
+from vllm_metal.safetensors_offload import find_expert_stacks
 from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPAssistantLoader
+from vllm_metal.v1.cache_policy import uses_metal_offloading
 from vllm_metal.v1.mlx_lm_paths import (
     mlx_lm_compatible_model_path as _mlx_lm_compatible_model_path,
 )
 from vllm_metal.v1.mm import EncoderCache
-from vllm_metal.v1.model_adapter import ModelAdapter
+from vllm_metal.v1.model_adapter import MLX_VLM_TEXT_ONLY_MODEL_TYPES, ModelAdapter
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
 )
@@ -48,6 +52,7 @@ from vllm_metal.v1.pooling.backends.encoder.factory import (
     supports_encoder_pooling_backend,
 )
 from vllm_metal.v1.pooling.contract import LoadedEncoderBackend
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantLoader
 
 # Engine-core subprocesses don't always re-invoke `vllm_metal._register()`,
 # so the compat patches applied there may be missing here. Reapply on import
@@ -59,22 +64,6 @@ if TYPE_CHECKING:
     from vllm_metal.v1.model_runner import MetalModelRunner
 
 logger = init_logger(__name__)
-
-
-def load_stt_model(model_name: str, dtype: torch.dtype) -> Any:
-    """Load an STT model in the serving ``dtype``.
-
-    Returns the loaded STT model. The caller (``STTModelRunner``) builds the
-    per-model runtime adapter and wires it onto the runner.
-    """
-    start_time = time.time()
-
-    from vllm_metal.stt.loader import load_model as stt_load_model
-
-    logger.info("Loading STT model: %s", model_name)
-    model = stt_load_model(model_name, TORCH_TO_MLX_DTYPE[dtype])
-    logger.info("STT model loaded in %.2fs: %s", time.time() - start_time, model_name)
-    return model
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +200,17 @@ class ModelLifecycle:
         ):
             loaded_model = self._load_generation(request)
 
+        # The uni executor loads the weights before constructing its disk tiers.
+        # A Hub GGUF selector has resolved to the exact file used by the loader.
+        config = self._runner.vllm_config
+        if uses_metal_offloading(config):
+            assert config.kv_transfer_config is not None
+            extra = config.kv_transfer_config.kv_connector_extra_config
+            for tier in extra.get("secondary_tiers") or ():
+                tier["gguf_weights_path"] = (
+                    request.gguf_source.weights_path if request.gguf_source else None
+                )
+
         self._install_generation_model(loaded_model, request)
 
         # Runtime extensions may depend on dimensions derived from model_args.
@@ -245,9 +245,11 @@ class ModelLifecycle:
     def resolve_model_dims(self) -> None:
         """Resolve loaded model args into runner attention/cache dimensions."""
         args = self._runner.model_args
-        default_head_dim = self._install_runner_attention_dims(args)
+        num_loops = find_num_loops(self._runner.model)
+        default_head_dim = self._install_runner_attention_dims(args, num_loops)
         self._install_yoco_cache_mapping(args)
         self._install_per_layer_attention_metadata(args, default_head_dim)
+        self._reject_unsupported_looped_configs(num_loops)
         self._reject_pipeline_parallel_with_per_layer_metadata()
         self._install_hybrid_state_plan(args)
 
@@ -267,7 +269,9 @@ class ModelLifecycle:
                 "Metal encoder pooling does not support LoRA yet."
             )
 
-        return load_encoder_pooling_backend(runner.model_config)
+        return load_encoder_pooling_backend(
+            runner.model_config, HubCache.from_config(runner.vllm_config)
+        )
 
     def _load_generation(
         self,
@@ -383,49 +387,106 @@ class ModelLifecycle:
             )
         is_gguf = gguf_source is not None
         revision = model_config.revision
+        hub = HubCache.from_config(self._runner.vllm_config)
         awq_loader = (
             None
             if is_gguf or use_mlx_vlm
-            else AWQQuantLoader.for_model(model_name, revision=revision)
+            else AWQQuantLoader.for_model(
+                model_name,
+                revision=revision,
+                token=hub.token,
+                cache_dir=hub.cache_dir,
+            )
         )
 
-        expert_cache_bytes = get_config().moe_expert_cache_bytes
-        if expert_cache_bytes and (is_gguf or use_mlx_vlm or awq_loader is not None):
+        expert_cache_bytes = moe_expert_cache_bytes(
+            self._runner.vllm_config.additional_config
+        )
+        if expert_cache_bytes and (use_mlx_vlm or awq_loader is not None):
             raise NotImplementedError(
-                "MoE expert offloading supports mlx-lm text checkpoints only, "
-                "not GGUF, AWQ, or multimodal models."
+                "MoE expert offloading supports mlx-lm text models and their GGUF "
+                "files only, not AWQ models or models that load through MLX-VLM."
             )
 
+        # Load lazily and keep the language model, so the encoders' weights are
+        # never read.
+        vlm_text_only = (
+            not is_vlm
+            and getattr(model_config.hf_config, "model_type", None)
+            in MLX_VLM_TEXT_ONLY_MODEL_TYPES
+        )
         if is_gguf:
             load_label = "GGUF model"
             model = self._load_gguf_text_model(
                 gguf_source,
                 target_dtype,
+                expert_cache_bytes,
+                use_mlx_vlm=use_mlx_vlm,
             )
+            if vlm_text_only:
+                model = model.language_model
 
         elif use_mlx_vlm:
             load_label = "MLX-VLM model"
-            model_path = mlx_vlm_model_path(model_name, revision=revision)
-            model = mlx_vlm_load_model(model_path, lazy=lazy_weights)
+            model_path = hub.snapshot(
+                model_name,
+                revision=revision,
+                # Match the asset types accepted by mlx_vlm.utils.get_model_path.
+                allow_patterns=[
+                    "*.json",
+                    "*.jsonl",
+                    "*.safetensors",
+                    "*.py",
+                    "*.model",
+                    "*.tiktoken",
+                    "*.txt",
+                    "*.jinja",
+                ],
+            )
+            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or vlm_text_only)
+            if vlm_text_only:
+                model = model.language_model
+                if not lazy_weights:
+                    # Bound checkpoint conversion work per Metal command buffer.
+                    for layer in model.model.layers:
+                        mx.eval(layer.parameters())
+                    mx.eval(model.parameters())
             ensure_lfm2_vl_torch_outputs(
                 getattr(model_config.hf_config, "model_type", None)
             )
 
         elif awq_loader is not None:
             load_label = "AWQ model"
-            model = self._load_awq_text_model(model_name, awq_loader, revision=revision)
+            model = self._load_awq_text_model(
+                model_name,
+                awq_loader,
+                revision=revision,
+                token=hub.token,
+                cache_dir=hub.cache_dir,
+            )
 
         else:
             load_label = "MLX-LM model"
             model = self._load_mlx_lm_text_model(
                 model_name,
                 lazy=lazy_weights or bool(expert_cache_bytes),
+                token=hub.token,
+                cache_dir=hub.cache_dir,
                 revision=revision,
             )
             if expert_cache_bytes:
-                self._runner._expert_store = ExpertStore.install(
-                    model, model_name, revision, expert_cache_bytes
+                model_dir = self._resolved_model_path
+                assert model_dir is not None  # set by _load_mlx_lm_text_model
+                store = offload_experts(
+                    model, find_expert_stacks(model, model_dir), expert_cache_bytes
                 )
+                try:
+                    # Loaded lazily so the experts were never read; load the rest.
+                    mx.eval(model.parameters())
+                except BaseException:
+                    store.close()
+                    raise
+                self._runner._expert_store = store
 
         loaded_from = (
             gguf_source.weights_path if gguf_source is not None else model_name
@@ -442,6 +503,9 @@ class ModelLifecycle:
         self,
         source: GGUFLoadSource,
         target_dtype: Any,
+        expert_cache_bytes: int,
+        *,
+        use_mlx_vlm: bool,
     ) -> Any:
         """Load a GGUF checkpoint through the optional GGUF owner."""
         from vllm_metal.gguf.loader import GGUFModelLoader
@@ -450,8 +514,13 @@ class ModelLifecycle:
             source.weights_path,
             config_dir=source.config_dir,
             target_dtype=target_dtype,
+            expert_cache_bytes=expert_cache_bytes,
+            use_mlx_vlm=use_mlx_vlm,
         )
-        return loader.load()
+        model = loader.load()
+        if loader.expert_store is not None:
+            self._runner._expert_store = loader.expert_store
+        return model
 
     def _load_awq_text_model(
         self,
@@ -459,9 +528,16 @@ class ModelLifecycle:
         awq_loader: AWQQuantLoader,
         *,
         revision: str | None = None,
+        token: str | bool | None = None,
+        cache_dir: str | None = None,
     ) -> Any:
         with _mlx_lm_compatible_model_path(model_name) as compatible_model_name:
-            return awq_loader.load(str(compatible_model_name), revision=revision)
+            return awq_loader.load(
+                str(compatible_model_name),
+                revision=revision,
+                token=token,
+                cache_dir=cache_dir,
+            )
 
     def _load_mlx_lm_text_model(
         self,
@@ -469,8 +545,12 @@ class ModelLifecycle:
         *,
         lazy: bool = False,
         revision: str | None = None,
+        token: str | bool | None = None,
+        cache_dir: str | None = None,
     ) -> Any:
-        model_path = resolve_mlx_lm_model_path(model_name, revision=revision)
+        model_path = resolve_mlx_lm_model_path(
+            model_name, revision=revision, token=token, cache_dir=cache_dir
+        )
         # Pooling backends read checkpoint files next to the weights
         # (d3's readout), so remember the directory the loader actually used:
         # re-resolving it from the config string needs the Hub and rejects any
@@ -506,12 +586,37 @@ class ModelLifecycle:
 
         # Dimension resolution reads model_args immediately after this phase.
         runner.model_args = loaded_model.model_args
+        if runner.model_args.get("model_type") == "inkling2_loop_text":
+            from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
+
+            config = runner.vllm_config
+            spec = config.speculative_config
+            if (
+                (
+                    spec is not None
+                    and getattr(spec, "method", None) not in ("dflash", "dspark")
+                )
+                or config.lora_config is not None
+                or config.parallel_config.pipeline_parallel_size != 1
+                or config.kv_transfer_config is not None
+                or get_config().turboquant
+            ):
+                raise NotImplementedError(
+                    "Inkling Mini currently requires single-GPU text generation "
+                    "without LoRA, KV transfer, TurboQuant, or unsupported "
+                    "speculative methods (only dflash and dspark are supported)."
+                )
+            runner.inkling2_plan = Inkling2Plan.from_config(runner.model.config)
+            runner.model_args["vocab_size"] = runner.model.config.unpadded_vocab_size
         runner._vocab_size = int(loaded_model.model_args["vocab_size"])
         logger.debug("Model args: %s", loaded_model.model_args)
 
-    def _install_runner_attention_dims(self, args: dict[str, Any]) -> int | None:
+    def _install_runner_attention_dims(
+        self, args: dict[str, Any], num_loops: int = 1
+    ) -> int | None:
         """Install runner-wide attention dims and return the default head_dim."""
-        num_layers = args.get("num_hidden_layers") or args.get("n_layers")
+        base_num_layers = args.get("num_hidden_layers") or args.get("n_layers")
+        num_layers = int(base_num_layers) * num_loops if base_num_layers else None
         num_attention_heads = args.get("num_attention_heads")
         num_kv_heads = (
             args.get("num_key_value_heads")
@@ -536,11 +641,7 @@ class ModelLifecycle:
 
         runner = self._runner
         runner.num_layers = int(num_layers)
-        runner.num_attention_heads = (
-            int(num_attention_heads) if num_attention_heads is not None else None
-        )
         runner.num_kv_heads = int(num_kv_heads)
-        runner.hidden_size = int(hidden_size) if hidden_size is not None else None
         runner.head_dim = int(head_dim)
 
         if runner.is_mla:
@@ -549,6 +650,27 @@ class ModelLifecycle:
                 args.get("qk_rope_head_dim", MLA_DEFAULT_QK_ROPE_HEAD_DIM)
             )
         return int(default_head_dim) if default_head_dim is not None else None
+
+    def _reject_unsupported_looped_configs(self, num_loops: int) -> None:
+        if num_loops <= 1:
+            return
+        runner = self._runner
+        if runner.pp is not None and runner.pp.size > 1:
+            raise NotImplementedError(
+                "Pipeline parallelism does not support weight-tied looped models "
+                f"(num_loops={num_loops})."
+            )
+        if (
+            runner._yoco_cache_mapping is not None
+            or runner.is_hybrid
+            or runner.is_mla
+            or runner.kv_heads_per_layer is not None
+            or runner.head_dim_per_layer is not None
+        ):
+            raise NotImplementedError(
+                "Weight-tied looped models (num_loops > 1) are supported only "
+                "for uniform SDPA attention."
+            )
 
     def _install_yoco_cache_mapping(self, args: dict[str, Any]) -> None:
         """Install YOCO layer-to-cache mapping when the model uses shared KV."""
@@ -617,8 +739,9 @@ class ModelLifecycle:
                 self._runner.num_layers,
                 model_cls.get_mamba_state_dtype_from_config(self._runner.vllm_config),
             )
-            if plan.family.label == "gdn":
-                conv, ssm = plan.state_dtypes
+            gdn_state = plan.state_kind(GDN_STATE_KIND)
+            if gdn_state is not None:
+                conv, ssm = gdn_state.state_dtypes
                 if ssm != torch.float32 and not (model_config.dtype == conv == ssm):
                     raise ValueError(
                         "GDN requires matching model/cache dtypes or "
@@ -651,6 +774,7 @@ class ModelLifecycle:
         gemma4_mtp_assistant = Gemma4MTPAssistantLoader().load_if_needed(
             speculative_config=runner.vllm_config.speculative_config,
             target_model_args=model_args,
+            hub=HubCache.from_config(runner.vllm_config, draft=True),
         )
         runner.kv_cache_dtype = request.target_dtype
         runner._gemma4_mtp_assistant = gemma4_mtp_assistant

@@ -16,6 +16,8 @@ from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_Q4,
     get_config,
 )
+from vllm_metal.feature_support import Mode, active_modes, refuse_unserved
+from vllm_metal.hub import HubCache
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -45,6 +47,25 @@ _METAL_DENSE_KV_CACHE_DTYPES: dict[str, torch.dtype] = {
 _METAL_DENSE_KV_CACHE_DTYPE_NAMES: dict[torch.dtype, str] = {
     dtype: name for name, dtype in _METAL_DENSE_KV_CACHE_DTYPES.items()
 }
+_STT_MODEL_TYPES: frozenset[str] = frozenset({"whisper", "qwen3_asr"})
+
+
+def _is_stt_model_config(model_config: Any) -> bool:
+    """Return True when *model_config* is a Whisper or Qwen3-ASR checkpoint."""
+    hf_config = getattr(model_config, "hf_config", None)
+    model_type = getattr(hf_config, "model_type", None)
+    return isinstance(model_type, str) and model_type.lower() in _STT_MODEL_TYPES
+
+
+def _is_quantized_stt_model(model_config: Any) -> bool:
+    """Return True for quantized / MLX-format STT checkpoints unsupported on MPS."""
+    if getattr(model_config, "quantization", None) is not None:
+        return True
+    hf_config = getattr(model_config, "hf_config", None)
+    return (
+        getattr(hf_config, "quantization", None) is not None
+        or getattr(hf_config, "quantization_config", None) is not None
+    )
 
 
 def _pick_mb_buffer_default(
@@ -73,9 +94,8 @@ def _apply_vision_sidecar_scheduler_policy(vllm_config: Any, model_config: Any) 
     # Same gate as upstream (vllm/platforms/cuda.py): only a prefix-LM
     # multimodal model needs its image block kept whole. vLLM derives the flag
     # for Gemma 4 from ``text_config.use_bidirectional_attention == "vision"``.
-    if (
-        getattr(model_config, "is_mm_prefix_lm", False)
-        and getattr(vllm_config.cache_config, "mamba_cache_mode", None) != "align"
+    if getattr(model_config, "is_mm_prefix_lm", False) and not (
+        model_config.is_hybrid and vllm_config.cache_config.enable_prefix_caching
     ):
         scheduler_config.disable_chunked_mm_input = True
         logger.info(
@@ -114,7 +134,6 @@ class MetalPlatform(Platform):
     _serves_diffusion: ClassVar[bool] = False
     # Its served canvas_length, recorded by _check_diffusion_config.
     _diffusion_canvas_length: ClassVar[int | None] = None
-    _serves_omni: ClassVar[bool] = False
     _mps_speculative: ClassVar[bool] = False
 
     # --- Ray distributed executor support (Phase 1) ---
@@ -354,6 +373,11 @@ class MetalPlatform(Platform):
                 "prompt_logprob_token_ids is not supported on Metal.",
                 parameter="prompt_logprob_token_ids",
             )
+        if params.logprobs == -1 and cls._serves_diffusion:
+            raise VLLMValidationError(
+                "logprobs=-1 is not supported for diffusion models on Metal.",
+                parameter="logprobs",
+            )
 
         unsupported_controls = [
             name
@@ -370,18 +394,7 @@ class MetalPlatform(Platform):
                 name
                 for name, enabled in (
                     ("temperature", params.temperature != 0 and cls._mps_speculative),
-                    ("presence_penalty", params.presence_penalty != 0),
-                    ("frequency_penalty", params.frequency_penalty != 0),
-                    (
-                        "repetition_penalty",
-                        params.repetition_penalty != 1 and not cls._serves_omni,
-                    ),
-                    ("allowed_token_ids", bool(params.allowed_token_ids)),
                     ("bad_words", bool(params.bad_words)),
-                    # Both controls need an MPS override for MRv2's logit-bias kernel.
-                    # https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/gpu/sample/logit_bias.py#L225-L246
-                    ("logit_bias", bool(params.logit_bias)),
-                    ("min_tokens", params.min_tokens > 0),
                 )
                 if enabled
             ]
@@ -400,11 +413,6 @@ class MetalPlatform(Platform):
         # Upstream's diffusion sampler applies top_k/top_p to the canvas; the
         # Metal one does not, so refuse them rather than ignore them.
         if cls._serves_diffusion:
-            if params.logprobs == -1:
-                raise VLLMValidationError(
-                    "logprobs=-1 is not supported for diffusion models on Metal.",
-                    parameter="logprobs",
-                )
             for name, enabled in (
                 ("prompt_logprobs", params.prompt_logprobs is not None),
                 ("top_k", params.top_k > 0),
@@ -541,14 +549,7 @@ class MetalPlatform(Platform):
         """
         envs.validate_environment()
 
-        import vllm.envs as vllm_envs
-
         backend = envs.VLLM_METAL_BACKEND
-        if backend == "mlx" and vllm_envs.VLLM_USE_V2_MODEL_RUNNER is False:
-            raise ValueError(
-                "MLX Model Runner V1 has been removed. Unset "
-                "VLLM_USE_V2_MODEL_RUNNER or set VLLM_USE_V2_MODEL_RUNNER=1."
-            )
 
         from vllm_metal.compat import ensure_vllm_bytelevel_tokenizer_patch
 
@@ -567,6 +568,38 @@ class MetalPlatform(Platform):
         parallel_config = vllm_config.parallel_config
         model_config = vllm_config.model_config
 
+        if model_config is not None and _is_stt_model_config(model_config):
+            if _is_quantized_stt_model(model_config):
+                raise NotImplementedError(
+                    "Quantized or MLX-format STT checkpoints are not supported. "
+                    "Serve an unquantized HuggingFace FP16/BF16 checkpoint "
+                    "(e.g. openai/whisper-small or Qwen/Qwen3-ASR-0.6B) on "
+                    "PyTorch-MPS instead."
+                )
+            if backend != "mps":
+                raise NotImplementedError(
+                    "Speech-to-text requires PyTorch-MPS. Set VLLM_METAL_BACKEND=mps."
+                )
+
+        # vLLM fills an unset block size with its own default before this hook;
+        # Metal's drafters and the MPS backend read it before
+        # update_block_size_for_backend runs, so set Metal's size now. The engine
+        # reruns this hook after sizing the KV cache, and that size must stay.
+        cache_config = vllm_config.cache_config
+        if (
+            not cache_config.user_specified_block_size
+            and cache_config.num_gpu_blocks is None
+        ):
+            from vllm_metal.attention.synthetic_backend import MetalBackend
+
+            # With prefix caching on, vLLM fills an unset mamba_block_size with it too.
+            if (
+                cache_config.enable_prefix_caching
+                and cache_config.mamba_block_size == cache_config.block_size
+            ):
+                cache_config.mamba_block_size = MetalBackend.PREFERRED_BLOCK_SIZE
+            cache_config.block_size = MetalBackend.PREFERRED_BLOCK_SIZE
+
         if parallel_config.prefill_context_parallel_size > 1:
             raise NotImplementedError(
                 "Prefill context parallelism (prefill_context_parallel_size > 1) "
@@ -574,12 +607,41 @@ class MetalPlatform(Platform):
             )
         unsupported = [
             name
-            for name in ("enable_trace_replay", "return_sampling_mask")
+            for name in (
+                "enable_trace_replay",
+                "return_sampling_mask",
+                # MLX ignores the embeds; MPS hits MRv2's Triton overlay kernel.
+                "enable_prompt_embeds",
+            )
             if getattr(model_config, name, False)
         ]
+        if backend == "mlx" and getattr(model_config, "masked_token_ids", None):
+            unsupported.append("masked_token_ids")
         if unsupported:
             raise NotImplementedError(
                 f"Metal does not support {', '.join(unsupported)}."
+            )
+        # Without a checkpoint quantization config, --quantization asks for
+        # online quantization, which the MLX loaders never apply.
+        quantization = getattr(model_config, "quantization", None)
+        if (
+            backend == "mlx"
+            and quantization not in (None, "gguf")
+            and not model_config.is_quantized
+        ):
+            raise NotImplementedError(
+                f"Metal MLX does not support online quantization "
+                f"(--quantization {quantization}). Remove --quantization, or "
+                "serve a pre-quantized MLX (for example `mlx_lm.convert -q`), "
+                "AWQ or GGUF checkpoint."
+            )
+        if (
+            backend == "mlx"
+            and vllm_config.scheduler_config.async_scheduling
+            and vllm_config.scheduler_config.async_scheduling_depth > 2
+        ):
+            raise NotImplementedError(
+                "Metal MLX does not support async_scheduling_depth > 2."
             )
         if vllm_config.watermark_config is not None:
             raise NotImplementedError("watermark_config is not supported on Metal.")
@@ -600,35 +662,57 @@ class MetalPlatform(Platform):
                     f"{DSPARK_DRAFT_QUANTIZATION_KEY} requires method='dspark'"
                 )
 
-        # Apply TurboQuant config from --additional-config
-        # Example: --additional-config '{"turboquant": true, "k_quant": "q4_0"}'
-        if isinstance(add, dict) and add.get("turboquant"):
-            config.turboquant = True
-            config.k_quant = add.get("k_quant", "q8_0")
-            config.v_quant = add.get("v_quant", "q3_0")
-            config._validate_turboquant()
+        turboquant = config.apply_turboquant(add)
+        if turboquant:
             logger.info(
                 f"TurboQuant enabled via --additional-config: "
                 f"k_quant={config.k_quant}, v_quant={config.v_quant}"
             )
 
-        config.apply_moe_expert_offload(add)
-
         logger.debug("Metal config: %s", config)
 
-        if model_config is not None and model_config.enable_sleep_mode:
-            cls._check_sleep_mode_config(vllm_config, backend)
-        if config.moe_expert_cache_bytes:
-            cls._check_moe_expert_offload_config(vllm_config, backend)
+        speculative_config = vllm_config.speculative_config
+        # vLLM moves a plugin's method name to custom_method and sets method to
+        # its base, if any (vllm#63205).
+        if (
+            backend == "mlx"
+            and speculative_config is not None
+            and speculative_config.custom_method is not None
+        ):
+            raise NotImplementedError(
+                "vllm-metal does not support custom speculative method "
+                f"{speculative_config.custom_method!r}: the MLX backend runs only "
+                "its own drafters, never a plugin's speculator. Use a built-in "
+                "method such as ngram or draft_model."
+            )
+
+        serves_diffusion = model_config is not None and getattr(
+            model_config, "is_diffusion", False
+        )
+        # Refuse features on paths that do not serve them before any worker or
+        # Ray setup.
+        modes = active_modes(
+            vllm_config,
+            backend=backend,
+            turboquant=turboquant,
+            serves_diffusion=serves_diffusion,
+        )
+        refuse_unserved(modes)
+        if Mode.SLEEP in modes:
+            cls._check_sleep_mode_config(vllm_config)
+        if Mode.MOE_OFFLOAD in modes:
+            cls._check_moe_expert_offload_config(vllm_config)
 
         # Set worker class for Metal
         # vLLM-Omni builds diffusion-stage configs before attaching a model.
         if backend == "mps" and model_config is not None:
             from vllm_metal.pytorch_backend.worker import configure_mps
 
-            cls._serves_omni = getattr(model_config, "model_stage", None) is not None
             cls._mps_speculative = vllm_config.speculative_config is not None
-            configure_mps(vllm_config, omni=cls._serves_omni)
+            configure_mps(
+                vllm_config,
+                omni=getattr(model_config, "model_stage", None) is not None,
+            )
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = (
                 "vllm_metal.pytorch_backend.worker.MPSWorker"
@@ -720,20 +804,6 @@ class MetalPlatform(Platform):
                     "--additional-config '{\"turboquant\": true}'."
                 )
 
-        speculative_config = vllm_config.speculative_config
-        # Upstream skips verify_equal_vocab_size_if_draft_model() when this is set,
-        # so a draft model with a different vocabulary reaches the proposer, which
-        # verifies draft ids against the target vocabulary with no mapping.
-        if (
-            speculative_config is not None
-            and speculative_config.use_heterogeneous_vocab
-        ):
-            raise NotImplementedError(
-                "vllm-metal does not support speculative decoding with a "
-                "heterogeneous draft vocabulary (use_heterogeneous_vocab). Use a "
-                "draft model that shares the target vocabulary."
-            )
-
         # Upstream's scheduler pads a newly admitted decode request to the uniform
         # speculative width, then still clips it to long_prefill_token_threshold,
         # leaving num_speculative_tokens placeholder drafts against fewer scheduled
@@ -768,10 +838,8 @@ class MetalPlatform(Platform):
                 "scheduling; disabled async_scheduling."
             )
 
-        cls._serves_diffusion = model_config is not None and getattr(
-            model_config, "is_diffusion", False
-        )
-        if cls._serves_diffusion:
+        cls._serves_diffusion = serves_diffusion
+        if serves_diffusion:
             cls._check_diffusion_config(vllm_config)
 
         if model_config is not None and model_config.is_hybrid:
@@ -800,25 +868,12 @@ class MetalPlatform(Platform):
                         f"{spec_method!r} with the {state_family.label!r} "
                         "state family."
                     )
-                if not envs.VLLM_METAL_GDN_LAZY_KERNELS:
-                    # Hybrid GDN verification runs multi-token spans through
-                    # the variable-length lazy scan kernels; the eager path
-                    # only implements single-row decode.
-                    raise NotImplementedError(
-                        "ngram speculative decoding on hybrid GDN targets "
-                        "requires the lazy GDN kernels "
-                        "(VLLM_METAL_GDN_LAZY_KERNELS=0 disables them)."
-                    )
             if cache_config.enable_prefix_caching:
-                if (
-                    cache_config.mamba_cache_mode
-                    not in state_family.supported_cache_modes
-                ):
+                if not state_family.supports_prefix_caching:
                     cls._disable_hybrid_prefix_caching(
                         vllm_config,
-                        f"the {state_family.label!r} state family supports "
-                        f"mamba_cache_mode {state_family.supported_cache_modes}, "
-                        f"not {cache_config.mamba_cache_mode!r}",
+                        f"the {state_family.label!r} state family does not "
+                        "support prefix caching",
                     )
                 # ngram+GDN is the one hybrid speculative configuration that
                 # keeps align-mode prefix caching: verification stages GDN
@@ -912,31 +967,6 @@ class MetalPlatform(Platform):
                     "balancer; --data-parallel-external-lb / --data-parallel-hybrid-lb "
                     "are not supported."
                 )
-            # DP+PP (each replica its own PP group) needs the mx.distributed ring
-            # bootstrap scoped per-replica and per-replica ring ports; never
-            # validated. (DP+TP is already rejected by the tensor-parallel guard.)
-            if parallel_config.pipeline_parallel_size > 1:
-                raise NotImplementedError(
-                    "Metal does not support combining data parallelism with "
-                    "pipeline parallelism yet; use --data-parallel-size or "
-                    "--pipeline-parallel-size > 1, not both."
-                )
-            # DP + speculative decoding / LoRA were never validated under data
-            # parallelism (each replica is an independent dense engine); mirror the
-            # pipeline-parallel rejections below rather than run an untested path.
-            # (DP + multimodal and DP + STT are rejected later, after the model
-            # config is normalized / the STT model is detected.)
-            if vllm_config.speculative_config is not None:
-                raise NotImplementedError(
-                    "Metal does not support data parallelism with speculative "
-                    "decoding; remove --speculative-config or use "
-                    "--data-parallel-size 1."
-                )
-            if vllm_config.lora_config is not None:
-                raise NotImplementedError(
-                    "Metal does not support data parallelism with LoRA; remove "
-                    "--enable-lora or use --data-parallel-size 1."
-                )
             # NB: the Ray job-level hook is registered only AFTER the remaining DP
             # rejections (multimodal, STT) further below, so an unsupported DP
             # config fails fast before any ray.init side effect.
@@ -957,42 +987,13 @@ class MetalPlatform(Platform):
             parallel_config.pipeline_parallel_size > 1
             and scheduler_config.async_scheduling
         ):
-            # V2 auto-enables async before this hook; an explicit True is
+            # vLLM auto-enables async before this hook; an explicit True is
             # indistinguishable by now, so both must be overridden.
             logger.warning(
                 "Pipeline parallelism on Metal requires synchronous scheduling; "
-                "disabling async scheduling for Model Runner V2."
+                "disabled async_scheduling."
             )
             scheduler_config.async_scheduling = False
-
-        # Speculative decoding is not implemented under pipeline parallelism:
-        # the PP forward path produces no target hidden states and draft
-        # proposal runs only on the sampling (last) stage; no method has been
-        # validated. Reject loudly rather than run an untested combination.
-        if (
-            parallel_config.pipeline_parallel_size > 1
-            and vllm_config.speculative_config is not None
-        ):
-            raise NotImplementedError(
-                "Pipeline parallelism on Metal does not support speculative "
-                "decoding; remove --speculative-config or run with "
-                "pipeline_parallel_size=1."
-            )
-
-        # LoRA is not supported under pipeline parallelism: non-last stages
-        # rebuild RequestState from the scheduler broadcast without lora_id
-        # (see MetalModelRunner._update_pp_stage_states), so per-step LoRA
-        # decode routing would silently run their layer slices without the
-        # adapter while the last stage applies it. The LoRA runtime is also
-        # wired to the full model before the stage slice. Reject loudly.
-        if (
-            parallel_config.pipeline_parallel_size > 1
-            and vllm_config.lora_config is not None
-        ):
-            raise NotImplementedError(
-                "Pipeline parallelism on Metal does not support LoRA; "
-                "remove --enable-lora or run with pipeline_parallel_size=1."
-            )
 
         if scheduler_config.enable_chunked_prefill:
             # The paged path uses a unified varlen Metal kernel that
@@ -1004,21 +1005,7 @@ class MetalPlatform(Platform):
                 scheduler_config.max_num_batched_tokens,
             )
 
-        # STT model detection. Lazy imports to avoid circular import: platform.py
-        # is loaded during vllm.config init, and stt.detection imports from
-        # vllm.config.
-        from vllm_metal.stt.detection import is_stt_model
-        from vllm_metal.stt.policy import apply_stt_scheduler_policy
-        from vllm_metal.utils import get_model_download_path
-
-        resolved_model = (
-            get_model_download_path(model_config.model, revision=model_config.revision)
-            if model_config is not None
-            else None
-        )
-        serves_stt_model = resolved_model is not None and is_stt_model(
-            resolved_model, revision=model_config.revision
-        )
+        hub = HubCache.from_config(vllm_config)
 
         # Let the adapter apply any model-specific normalisations (e.g. clearing
         # ``multimodal_config`` for model types served on the text-only
@@ -1026,16 +1013,16 @@ class MetalPlatform(Platform):
         if model_config is not None:
             from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
+            adapter = DefaultModelAdapter(hub)
             if backend == "mlx":
-                # The STT runner owns the audio input of STT checkpoints.
-                if not serves_stt_model:
-                    DefaultModelAdapter().normalize_model_config(
-                        model_config,
-                        speculative_config=vllm_config.speculative_config,
-                    )
+                adapter.normalize_model_config(
+                    model_config,
+                    speculative_config=vllm_config.speculative_config,
+                )
             elif (
                 config.multimodal_mode == "text-only"
                 and model_config.multimodal_config is not None
+                and not _is_stt_model_config(model_config)
             ):
                 model_config.multimodal_config.language_model_only = True
 
@@ -1052,7 +1039,7 @@ class MetalPlatform(Platform):
                 # MLX vision towers take the processor's normalized pixels;
                 # vLLM's device-side normalization only runs in its own models.
                 model_config.multimodal_config.mm_device_do_normalize = False
-                mode = DefaultModelAdapter().multimodal_backbone_mode(
+                mode = adapter.multimodal_backbone_mode(
                     model_config, speculative_config=vllm_config.speculative_config
                 )
                 if mode == "text_sidecar":
@@ -1071,32 +1058,8 @@ class MetalPlatform(Platform):
                     "(the multimodal tensor-IPC path is DP=1 only)."
                 )
 
-        if serves_stt_model:
-            # STT checkpoints use a dedicated STTModelRunner with no pipeline-
-            # split path. Reject PP here, with the other config-time PP guards,
-            # before any worker spawns.
-            if parallel_config.pipeline_parallel_size > 1:
-                raise NotImplementedError(
-                    "Pipeline parallelism (pipeline_parallel_size > 1) is not "
-                    "supported for speech-to-text models."
-                )
-            if parallel_config.data_parallel_size > 1:
-                raise NotImplementedError(
-                    "Data parallelism (data_parallel_size > 1) is not "
-                    "supported for speech-to-text models."
-                )
-            cache_config = vllm_config.cache_config
-            was_async_scheduling = bool(scheduler_config.async_scheduling)
-            was_prefix_caching = bool(cache_config.enable_prefix_caching)
-            apply_stt_scheduler_policy(model_config, scheduler_config, cache_config)
-            if was_async_scheduling and not scheduler_config.async_scheduling:
-                logger.info("STT: disabled async_scheduling")
-            if was_prefix_caching and not cache_config.enable_prefix_caching:
-                logger.info("STT: disabled prefix caching (no KV cache to reuse)")
-            logger.info("STT model detected")
-
         # The text AWQ and GGUF loaders materialize the full checkpoint before
-        # stage slicing. Multimodal and STT models take different loader paths.
+        # stage slicing. Multimodal models take different loader paths.
         if (
             parallel_config.pipeline_parallel_size > 1
             and model_config is not None
@@ -1139,25 +1102,13 @@ class MetalPlatform(Platform):
         )
 
     @classmethod
-    def _check_moe_expert_offload_config(
-        cls, vllm_config: "VllmConfig", backend: str
-    ) -> None:
-        """Expert offloading streams weights into mlx-lm's SwitchGLU layers of
-        one in-process generation model. Features that reshape those layers or
-        split the model are not covered, and the PyTorch MPS runner loads no
-        mlx-lm model.
+    def _check_moe_expert_offload_config(cls, vllm_config: "VllmConfig") -> None:
+        """Expert offloading streams weights into mlx-lm's SwitchGLU and
+        SwitchMLP layers of one in-process generation model. Features that
+        reshape those layers are not covered.
         """
-        if backend != "mlx":
-            raise NotImplementedError(
-                "MoE expert offloading is supported on the MLX backend only "
-                f"(VLLM_METAL_BACKEND={backend!r})."
-            )
         unsupported = None
-        if vllm_config.model_config.runner_type != "generate":
-            unsupported = f"runner type {vllm_config.model_config.runner_type!r}"
-        elif vllm_config.parallel_config.pipeline_parallel_size > 1:
-            unsupported = "pipeline parallelism"
-        elif vllm_config.lora_config is not None:
+        if vllm_config.lora_config is not None:
             unsupported = "LoRA"
         elif vllm_config.speculative_config is not None:
             unsupported = "speculative decoding"
@@ -1167,16 +1118,11 @@ class MetalPlatform(Platform):
             )
 
     @classmethod
-    def _check_sleep_mode_config(cls, vllm_config: "VllmConfig", backend: str) -> None:
+    def _check_sleep_mode_config(cls, vllm_config: "VllmConfig") -> None:
         """Sleep mode re-creates the MLX runner's shared KV storage in place.
         Only drafters verified to keep no KV or only views of that storage are
-        allowed, and the PyTorch MPS runner has no such storage.
+        allowed.
         """
-        if backend != "mlx":
-            raise NotImplementedError(
-                "Sleep mode is supported on the MLX backend only "
-                f"(VLLM_METAL_BACKEND={backend!r})."
-            )
         speculative_config = vllm_config.speculative_config
         if speculative_config is not None and speculative_config.method not in (
             "ngram",
@@ -1213,10 +1159,6 @@ class MetalPlatform(Platform):
                 "canvas_length, e.g. --diffusion-config '{\"canvas_length\": 32}'."
             )
         cls._diffusion_canvas_length = diffusion_config.canvas_length
-        if vllm_config.speculative_config is not None:
-            raise NotImplementedError(
-                "Speculative decoding is not supported with diffusion models."
-            )
         # The scheduler clips every denoising step to the threshold, so a
         # lower one would denoise a shorter canvas than configured.
         threshold = vllm_config.scheduler_config.long_prefill_token_threshold
@@ -1227,17 +1169,11 @@ class MetalPlatform(Platform):
                 f"canvas_length ({diffusion_config.canvas_length}); raise it "
                 "or leave it unset."
             )
-        if vllm_config.parallel_config.pipeline_parallel_size > 1:
-            raise NotImplementedError(
-                "Pipeline parallelism is not supported with diffusion models on Metal."
-            )
-        if vllm_config.lora_config is not None:
-            raise NotImplementedError(
-                "LoRA is not supported with diffusion models on Metal."
-            )
         # The decoder's bidirectional canvas needs the mm_prefix kernel or the
         # recompute, and neither reads a TurboQuant cache: the first denoising
-        # step would fail the engine step.
+        # step would fail the engine step. The feature table refuses an engine
+        # that asks for TurboQuant; this reads the process-wide setting, which
+        # an earlier engine may have left on.
         if get_config().turboquant:
             raise NotImplementedError(
                 "TurboQuant KV cache is not supported with diffusion models on "
@@ -1277,10 +1213,9 @@ class MetalPlatform(Platform):
         """Downgrade default-on prefix caching for a hybrid model.
 
         vLLM 0.28.0 enables prefix caching by default for hybrid models
-        (vllm#50991) and resolves ``mamba_cache_mode``/``mamba_block_size``
-        for the APC-on case before this platform hook runs. For hybrid
-        combinations Metal cannot serve, restore the APC-off resolution
-        (``mamba_cache_mode='none'``, ``mamba_block_size=max_model_len``)
+        (vllm#50991) and resolves ``mamba_block_size`` for the APC-on case
+        before this platform hook runs. For hybrid combinations Metal cannot
+        serve, restore the APC-off resolution (``mamba_block_size=max_model_len``)
         the way upstream's ``MambaModelConfig.verify_and_update_config``
         else-branch would have, instead of failing a default launch.
         """
@@ -1301,7 +1236,6 @@ class MetalPlatform(Platform):
             reason,
         )
         cache_config.enable_prefix_caching = False
-        cache_config.mamba_cache_mode = "none"
         # Restore upstream's APC-off resolution; validate_mamba_block_size
         # (a pydantic after-validator, so it runs after this hook) rejects
         # any other value once prefix caching is off.
@@ -1343,7 +1277,7 @@ class MetalPlatform(Platform):
             return
         desired = _pick_mb_buffer_default(
             total_memory_bytes=psutil.virtual_memory().total,
-            memory_fraction=vllm_config.cache_config.gpu_memory_utilization,
+            memory_fraction=vllm_config.cache_config.resolved_gpu_memory_utilization,
             max_num_batched_tokens=(
                 vllm_config.scheduler_config.max_num_batched_tokens
             ),
@@ -1411,12 +1345,11 @@ class MetalPlatform(Platform):
             )
 
         # Delegate the rest to upstream. With our ``_find_non_ssm_backends``
-        # returning ``[MetalBackend]`` (which advertises ``MultipleOf(16)``),
-        # vLLM's Phase 1 picks a kernel-aligned default of 16 for non-hybrid
-        # models (matching the kernel sweet spot), and Phase 2
-        # (``_align_hybrid_block_size``) handles hybrid alignment. The kernel
-        # layer (``pick_kernel_block_size``) validates the final
-        # ``block_size`` at request time.
+        # returning ``[MetalBackend]`` (which advertises ``MultipleOf(16)`` and
+        # prefers 16), vLLM's Phase 1 picks 16 for non-hybrid models (the kernel
+        # sweet spot), and Phase 2 (``_align_hybrid_block_size``) handles hybrid
+        # alignment. The kernel layer (``pick_kernel_block_size``) validates the
+        # final ``block_size`` at request time.
         cache_config = vllm_config.cache_config
         user_block_size = (
             cache_config.block_size if cache_config.user_specified_block_size else None
@@ -1512,7 +1445,7 @@ class MetalPlatform(Platform):
         # size, or the hybrid KV coordinator's divisibility asserts fail at
         # startup (mirrors upstream's own re-sync in
         # Platform.update_block_size_for_backend).
-        if cache_config.mamba_cache_mode == "align":
+        if cache_config.enable_prefix_caching:
             cache_config.mamba_block_size = cache_config.block_size
 
         # Pad mamba page size to exactly match the packed attention page.

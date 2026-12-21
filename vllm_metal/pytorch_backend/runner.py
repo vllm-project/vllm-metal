@@ -59,7 +59,7 @@ class MPSModelRunner(GPUModelRunner):
         num_tokens = min(self.max_num_tokens, max_num_reqs * self.max_model_len)
         builder = get_kv_cache_config_builder(self.vllm_config)
         groups = get_kv_cache_groups_from_builder(
-            builder, self.vllm_config, self.get_kv_cache_spec()
+            builder, self.vllm_config, self.get_kv_cache_layer_configs()
         )
         # Dummy block tables point every request at block 0.
         config = builder.get_kv_cache_config_from_groups(
@@ -87,5 +87,17 @@ class MPSModelRunner(GPUModelRunner):
             self._dummy_run(min(16, self.max_num_tokens))
         torch.mps.synchronize()
 
+    def probe_forward(self):
+        try:
+            with set_current_vllm_config(self.vllm_config):
+                self._dummy_run(
+                    self.decode_query_len, uniform_decode=True, num_active_loras=0
+                )
+        finally:
+            self.kv_connector.set_disabled(False)
+
     def get_cache_block_size_bytes(self):
-        return sum(spec.page_size_bytes for spec in self.get_kv_cache_spec().values())
+        return sum(
+            layer.spec.page_size_bytes
+            for layer in self.get_kv_cache_layer_configs().values()
+        )

@@ -12,6 +12,7 @@ import torch
 from vllm.pooling_params import PoolingParams
 from vllm.tasks import PoolingTask
 
+from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.tensor_bridge import (
     TORCH_TO_MLX_DTYPE,
     mlx_to_torch,
@@ -126,9 +127,10 @@ def supports_bge_m3_encoder(model_config: Any) -> bool:
 
 def load_bge_m3_backend(
     model_config: Any,
+    hub: HubCache = DEFAULT_HUB_CACHE,
 ) -> LoadedEncoderBackend:
-    loaded_backbone = load_xlm_roberta_backend(model_config)
-    model_path = encoder_model_path(model_config)
+    loaded_backbone = load_xlm_roberta_backend(model_config, hub)
+    model_path = encoder_model_path(model_config, hub)
     config = PoolingConfigView(model_config)
     sparse_linear = load_sparse_linear(
         model_path,

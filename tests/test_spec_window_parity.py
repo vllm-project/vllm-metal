@@ -174,7 +174,7 @@ def _expanded_and_windowed(
 def test_windowed_matches_expanded(
     dtype: mx.Dtype, num_q_heads: int, num_kv_heads: int, ctx: int, window: int
 ) -> None:
-    """Windowed dispatch is bitwise identical to the per-token expanded path
+    """Windowed GQA dispatch is bitwise identical to the GQA expanded path
     (correctness vs the reference is covered by test_windowed_matches_reference)."""
     expanded, windowed, _ = _expanded_and_windowed(
         num_q_heads, num_kv_heads, dtype, ctx, [window], sliding_window=-1, seed=0
@@ -236,7 +236,7 @@ def test_windowed_matches_reference(
 @pytest.mark.parametrize("head_size", [64, 80, 96, 112, 192, 256])
 def test_windowed_matches_expanded_head_sizes(head_size: int) -> None:
     """Bitwise parity for every head size the dispatch gate admits (<= 256),
-    including the non-multiple-of-32 sizes only the per-token kernel serves."""
+    including non-multiple-of-32 head sizes."""
     expanded, windowed, _ = _expanded_and_windowed(
         16, 8, mx.float16, 512, [6], sliding_window=-1, seed=5, head_size=head_size
     )
@@ -253,11 +253,8 @@ def test_windowed_matches_expanded_block_sizes(block_size: int) -> None:
 
 
 def test_windowed_matches_expanded_large_window() -> None:
-    """Windows past the old 8-row cap still take window mode (sub-window count
-    is unbounded) and stay bitwise identical.  16 is the widest structurally
-    pinned window: the draft proposer's merged ingest caps at
-    ``_DECODE_INGEST_MAX_TOKENS`` (verify windows follow the unbounded
-    ``num_speculative_tokens``)."""
+    """Windows past the old 8-row cap still take GQA window mode and stay
+    bitwise identical."""
     for window in (12, 16):
         expanded, windowed, _ = _expanded_and_windowed(
             16, 8, mx.float16, 2048, [window], sliding_window=-1, seed=7
@@ -266,12 +263,7 @@ def test_windowed_matches_expanded_large_window() -> None:
 
 
 def test_windowed_matches_expanded_zero_context_window() -> None:
-    """A merged window over an empty prefix stays bitwise identical.
-
-    The verify path never makes this shape, but the draft proposer's
-    merged ingest does: the first ingest of a short prompt starts at
-    offset 0, and it recurs on every resume once release-and-resume
-    (#551) drops the draft's committed length."""
+    """A merged window over an empty prefix stays bitwise identical."""
     for window in (2, 4, 16):
         expanded, windowed, _ = _expanded_and_windowed(
             16, 8, mx.float16, 0, [window], sliding_window=-1, seed=9
@@ -280,28 +272,36 @@ def test_windowed_matches_expanded_zero_context_window() -> None:
 
 
 def test_windowed_single_partition_family() -> None:
-    """Force the single-pass (_ps0) family on every machine: total KV fits one
-    partition, so the split gate disengages regardless of GPU core count."""
-    ctx, window = 200, 6
-    assert ctx + window <= get_ops().PARTITION_SIZE
-    expanded, windowed, _ = _expanded_and_windowed(
-        16, 8, mx.float16, ctx, [window], sliding_window=-1, seed=8
-    )
-    assert mx.array_equal(expanded, windowed)
+    """Force the single-pass direct-output family on every machine: total KV
+    fits one 128-token partition."""
+    ops = get_ops()
+    prev = ops._set_paged_dispatch_diagnostics(True)
+    try:
+        ctx, window = 100, 6
+        expanded, windowed, _ = _expanded_and_windowed(
+            16, 8, mx.float16, ctx, [window], sliding_window=-1, seed=8
+        )
+        assert ops.last_paged_dispatch() == "gqa_window"
+        assert ops.last_gqa_num_partitions() == 1
+        assert mx.array_equal(expanded, windowed)
+    finally:
+        ops._set_paged_dispatch_diagnostics(prev)
 
 
 def test_windowed_forced_split_family() -> None:
-    """Force the partitioned (_ps512) family on every machine: 8 q-heads keep
-    the split-equivalent gate grid under any realistic min_decode_grid (>= 56
-    on the smallest Apple GPU; see test_split_kv_decode), and the context
-    spans several partitions."""
+    """Force the partitioned split-KV family on every machine."""
     ops = get_ops()
-    num_q_heads, window = 8, 6
-    assert num_q_heads * window < ops.min_decode_grid()
-    expanded, windowed, _ = _expanded_and_windowed(
-        num_q_heads, 8, mx.float16, 2048, [window], sliding_window=-1, seed=9
-    )
-    assert mx.array_equal(expanded, windowed)
+    prev = ops._set_paged_dispatch_diagnostics(True)
+    try:
+        num_q_heads, window = 8, 6
+        expanded, windowed, _ = _expanded_and_windowed(
+            num_q_heads, 8, mx.float16, 2048, [window], sliding_window=-1, seed=9
+        )
+        assert ops.last_paged_dispatch() == "gqa_window"
+        assert ops.last_gqa_num_partitions() > 1
+        assert mx.array_equal(expanded, windowed)
+    finally:
+        ops._set_paged_dispatch_diagnostics(prev)
 
 
 @pytest.mark.parametrize(
@@ -343,6 +343,7 @@ def test_windowed_forced_split_family() -> None:
             6,
             r"must start at 0 and end at the query row count \(6\), got 0 segment",
         ),
+        ([0], 6, 1, r"nonempty query needs at least one segment"),
         (
             [0, 0, 6],
             6,
@@ -369,6 +370,7 @@ def test_windowed_forced_split_family() -> None:
         "cu-end-mismatch",
         "cu-start-nonzero",
         "cu-no-segments",
+        "cu-no-segments-without-window",
         "empty-segment",
         "hint-zero",
         "hint-negative",
@@ -575,7 +577,7 @@ def test_windowed_matches_expanded_turboquant(quant: str, window: int) -> None:
     blocks = list(range(nblocks))
 
     def run_tq(tables, seq_lens, cu, wq):
-        out = get_ops().paged_attention_primitive(
+        out = get_ops().turboquant_paged_attention_primitive(
             query,
             kc,
             vc,
@@ -588,12 +590,11 @@ def test_windowed_matches_expanded_turboquant(quant: str, window: int) -> None:
             BLOCK_SIZE,
             total_len,
             -1,
-            key_scale_cache=ks,
-            value_scale_cache=vs,
-            key_zero_cache=kz,
-            v_centroids=get_v_centroids(V_BITS),
-            use_turboquant=True,
-            quant_type=quant,
+            ks,
+            vs,
+            kz,
+            get_v_centroids(V_BITS),
+            quant,
             v_bits=V_BITS,
             window_seqlen_q=wq,
         )

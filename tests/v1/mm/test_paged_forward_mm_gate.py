@@ -40,7 +40,7 @@ class TestStartPagedForwardMmFailFast:
             _paged_attention_runtime=SDPAPagedAttentionRuntime(
                 block_size=16, dtype=mx.float32
             ),
-            _paged_block_size=16,
+            block_size=16,
         )
         runner._multimodal_adapter = adapter
         runner._spec_decode_controller = MagicMock()

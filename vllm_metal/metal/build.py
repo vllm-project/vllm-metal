@@ -13,8 +13,9 @@ import tempfile
 from pathlib import Path
 
 from vllm_metal.metal.constants import (
+    GQA_MAX_SIMDGROUPS,
+    GQA_WINDOW_ROWS,
     PA_WINDOW_MAX_HEAD_SIZE,
-    PA_WINDOW_ROWS,
     PARTITION_SIZE,
 )
 
@@ -23,9 +24,12 @@ logger = logging.getLogger(__name__)
 _THIS_DIR = Path(__file__).resolve().parent
 _SRC = _THIS_DIR / "mlx_bindings.cpp"
 _PAGED_ATTENTION = _THIS_DIR / "paged_attention.cpp"
+_TURBOQUANT = _THIS_DIR / "turboquant.cpp"
 _GDN = _THIS_DIR / "gdn.cpp"
 _SAMPLING = _THIS_DIR / "sampling.cpp"
 _MLA = _THIS_DIR / "mla.cpp"
+_KV_RESIDENCY = _THIS_DIR / "kv_residency.cpp"
+_INKLING = _THIS_DIR / "inkling.cpp"
 _INTERNAL = _THIS_DIR / "ops_internal.h"
 _MLX_PATCH = _THIS_DIR / "mlx_patch.cpp"
 _KERNELS = _THIS_DIR / "paged_attention_kernels.h"
@@ -56,6 +60,7 @@ _MLX_VERSION = _THIS_DIR / "_paged_ops.mlx-version"
 # Required precompiled shader libraries bundled in every wheel.
 METALLIB_NAMES = (
     "paged_attention_v2_kern",
+    "turboquant_kern",
     "gdn_kern",
     "paged_mla_kern",
     "rope_kern",
@@ -145,11 +150,13 @@ def _metallib_source(name: str) -> str:
         _build_normalization_source,
         _build_rope_source,
         _build_sampling_source,
+        _build_turboquant_source,
         _build_v2_paged_attention_source,
     )
 
     builders = {
         "paged_attention_v2_kern": _build_v2_paged_attention_source,
+        "turboquant_kern": _build_turboquant_source,
         "gdn_kern": _build_gdn_source,
         "paged_mla_kern": _build_mla_paged_attention_source,
         NAX_METALLIB_NAME: _build_nax_source,
@@ -279,9 +286,12 @@ def _build_extension(sources: dict[str, str], build_dir: Path) -> None:
         sources=[
             str(_SRC),
             str(_PAGED_ATTENTION),
+            str(_TURBOQUANT),
             str(_GDN),
             str(_SAMPLING),
             str(_MLA),
+            str(_KV_RESIDENCY),
+            str(_INKLING),
             str(_MLX_PATCH),
             str(_DEVICE_SRC),
         ],
@@ -290,8 +300,9 @@ def _build_extension(sources: dict[str, str], build_dir: Path) -> None:
             ("_METAL_", None),
             ("ACCELERATE_NEW_LAPACK", None),
             ("VLLM_METAL_PARTITION_SIZE", str(PARTITION_SIZE)),
-            ("VLLM_METAL_PA_WINDOW_ROWS", str(PA_WINDOW_ROWS)),
+            ("VLLM_METAL_GQA_WINDOW_ROWS", str(GQA_WINDOW_ROWS)),
             ("VLLM_METAL_PA_WINDOW_MAX_HEAD", str(PA_WINDOW_MAX_HEAD_SIZE)),
+            ("VLLM_METAL_GQA_MAX_SIMDGROUPS", str(GQA_MAX_SIMDGROUPS)),
         ],
         extra_compile_args={"cxx": ["-O2", "-fvisibility=default"]},
         extra_link_args=[
@@ -364,8 +375,11 @@ def build_metallibs() -> list[Path]:
         with tempfile.TemporaryDirectory(prefix="vllm-metal-mlx-build-") as tmp:
             _build_extension(pending_sources, Path(tmp))
     else:
+        # CMake caches the interpreter's include dir, so keep one tree per Python ABI.
+        python_abi = _EXT_SUFFIX.removeprefix(".")
         _build_extension(
-            pending_sources, _THIS_DIR / "build" / toolchain / config / expected_hash
+            pending_sources,
+            _THIS_DIR / "build" / toolchain / config / expected_hash / python_abi,
         )
     _HASH.write_text(expected_hash)
     _MLX_VERSION.write_text(_package_version("mlx") + "\n")
@@ -392,9 +406,12 @@ def _input_hash() -> str:
     for p in (
         _SRC,
         _PAGED_ATTENTION,
+        _TURBOQUANT,
         _GDN,
         _SAMPLING,
         _MLA,
+        _KV_RESIDENCY,
+        _INKLING,
         _INTERNAL,
         _MLX_PATCH,
         _KERNELS,
@@ -545,8 +562,9 @@ def build_mps() -> Path:
             "-O3",
             f"-mmacosx-version-min={MIN_MACOS_VERSION}",
             f"-DVLLM_METAL_PARTITION_SIZE={PARTITION_SIZE}",
-            f"-DVLLM_METAL_PA_WINDOW_ROWS={PA_WINDOW_ROWS}",
+            f"-DVLLM_METAL_GQA_WINDOW_ROWS={GQA_WINDOW_ROWS}",
             f"-DVLLM_METAL_PA_WINDOW_MAX_HEAD={PA_WINDOW_MAX_HEAD_SIZE}",
+            f"-DVLLM_METAL_GQA_MAX_SIMDGROUPS={GQA_MAX_SIMDGROUPS}",
         ],
         extra_link_args=[
             f"-mmacosx-version-min={MIN_MACOS_VERSION}",

@@ -16,7 +16,7 @@ from vllm_metal.attention.impls.sdpa_wrapper import (
     SDPAPagedAttentionWrapper,
     patch_sdpa_attention,
 )
-from vllm_metal.v1.gemma4_mtp import (
+from vllm_metal.v1.spec_decode.gemma4_mtp import (
     Gemma4MTPAssistantMetadata,
     Gemma4MTPAssistantRuntime,
     Gemma4MTPDraftSeed,
@@ -77,7 +77,7 @@ def _target_cache(num_layers: int) -> MetalPagedKVCache:
     return make_kv_cache(
         num_layers=num_layers,
         num_kv_heads=1,
-        head_dim=4,
+        head_dim=64,
         num_blocks=1,
         block_size=_BLOCK_SIZE,
         dtype=mx.float16,
@@ -156,7 +156,7 @@ def test_kv_sharing_binding_rejects_missing_target_cache_slot() -> None:
 
 
 def test_runtime_keeps_cached_assistant_model_unpatched() -> None:
-    from vllm_metal.spec_decode.gemma4.model import (
+    from vllm_metal.v1.spec_decode.gemma4.model import (
         Gemma4MTPAssistantModel,
         Gemma4MTPAssistantModelArgs,
     )
@@ -210,8 +210,7 @@ def test_runtime_keeps_cached_assistant_model_unpatched() -> None:
         block_size=_BLOCK_SIZE,
     )
 
-    assert runtime.kv_sharing_plan is None
-    assert wired.kv_sharing_plan is not None
+    assert runtime.kv_sharing is None
     assert wired.kv_sharing is not None
     assert wired.kv_sharing.target_kv_cache is cache
     assert wired.forward_ready is True
@@ -343,7 +342,7 @@ def test_runtime_proposes_drafts_with_runner_local_kv_context() -> None:
         num_speculative_tokens=1,
     )
 
-    assert drafts == [[101], [102]]
+    assert drafts.tolist() == [[101], [102]]
     assert captured["input_ids"] == [[7, 8]]
     assert captured["hidden_states"] == [[[1.0, 0.0, 0.0, 0.0], [3.0, 0.0, 0.0, 0.0]]]
     assert captured["embeddings"] == [[[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]]]
@@ -410,7 +409,7 @@ def test_runtime_drafts_k_tokens_by_recurrence() -> None:
         num_speculative_tokens=3,
     )
 
-    assert drafts == [[200, 201, 202], [300, 301, 302]]
+    assert drafts.tolist() == [[200, 201, 202], [300, 301, 302]]
     assert embedded == [[7, 8], [200, 300], [201, 301]]
     assert hidden_inputs == [
         [[[1.0, 0.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0]]],
@@ -421,7 +420,7 @@ def test_runtime_drafts_k_tokens_by_recurrence() -> None:
 
 
 def test_runtime_runs_tiny_assistant_forward_over_target_kv() -> None:
-    from vllm_metal.spec_decode.gemma4.model import (
+    from vllm_metal.v1.spec_decode.gemma4.model import (
         Gemma4MTPAssistantModel,
         Gemma4MTPAssistantModelArgs,
     )
@@ -504,9 +503,10 @@ def test_runtime_runs_tiny_assistant_forward_over_target_kv() -> None:
 
     # K=2 closes the recurrence through the real post_projection feedback and
     # the real argmax dtype, which K=1 never exercises.
-    assert len(drafts) == 1
-    assert [0 <= token_id < 8 for token_id in drafts[0]] == [True, True]
-    assert seen_ids == [[1], [drafts[0][0]]]
+    assert drafts.shape == (1, 2)
+    first, second = drafts.tolist()[0]
+    assert 0 <= first < 8 and 0 <= second < 8
+    assert seen_ids == [[1], [first]]
 
 
 def test_reused_wrapper_rebinds_cache_through_owner_method() -> None:
@@ -539,7 +539,7 @@ def test_cache_policy_installs_gemma4_mtp_kv_sharing() -> None:
     backend = make_sdpa_runtime(
         num_layers=3,
         num_kv_heads=1,
-        head_dim=4,
+        head_dim=64,
         num_blocks=1,
         block_size=_BLOCK_SIZE,
         dtype=mx.float16,

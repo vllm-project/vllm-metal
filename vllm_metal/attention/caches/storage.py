@@ -4,18 +4,16 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from types import SimpleNamespace
-from typing import Any
 
 import mlx.core as mx
 import torch
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
-    UniformTypeKVCacheSpecs,
-    create_kv_cache_views,
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
@@ -25,33 +23,48 @@ from vllm_metal.tensor_bridge import (
 )
 
 _INT32_MAX = 2**31 - 1
+logger = init_logger(__name__)
 
 
-def gather_cache_rows(cache: mx.array, ids: mx.array, block_stride: int) -> mx.array:
-    """Read rows from ``(blocks, rows_per_block, ...)``; stride is in elements."""
+def gather_cache_coords(
+    cache: mx.array,
+    block_ids: mx.array,
+    row_ids: mx.array,
+    block_stride: int,
+) -> mx.array:
+    """Read ``cache[block_ids, row_ids]``; ``block_stride`` is in elements."""
     # MLX selects offset width from logical size, which misses wide pool strides
-    # (#1081). Slice before flattening so each gather's offsets fit in 32 bits.
+    # (#1081). Slice before indexing so each gather's offsets fit in 32 bits.
     blocks_per_take = max(_INT32_MAX // block_stride, 1)
-    row_shape = cache.shape[2:]
     if cache.shape[0] <= blocks_per_take:
-        return cache.reshape(-1, *row_shape)[ids]
+        # Index both page axes directly: flattening padded pages materializes
+        # the entire pool even when a convolution needs only three rows.
+        return cache[block_ids, row_ids]
 
+    row_shape = cache.shape[2:]
     rows = None
     for first in range(0, cache.shape[0], blocks_per_take):
-        part = cache[first : first + blocks_per_take].reshape(-1, *row_shape)
-        local = ids - first * cache.shape[1]
+        part = cache[first : first + blocks_per_take]
+        local = block_ids - first
         inside = (local >= 0) & (local < part.shape[0])
-        taken = mx.take(part, mx.where(inside, local, 0), axis=0)
-        mask = inside.reshape(-1, *([1] * len(row_shape)))
+        taken = part[mx.where(inside, local, 0), row_ids]
+        mask = inside.reshape(*inside.shape, *([1] * len(row_shape)))
         rows = taken if rows is None else mx.where(mask, taken, rows)
     assert rows is not None
     return rows
 
 
+def gather_cache_rows(cache: mx.array, ids: mx.array, block_stride: int) -> mx.array:
+    """Read rows from ``(blocks, rows_per_block, ...)``; stride is in elements."""
+    rows_per_block = cache.shape[1]
+    return gather_cache_coords(
+        cache, ids // rows_per_block, ids % rows_per_block, block_stride
+    )
+
+
 def allocate_kv_cache_lazily(
     config: KVCacheConfig,
     layout: KVCacheLayout,
-    specs: Mapping[str, Any],
 ) -> dict[str, torch.Tensor]:
     """Allocate the KV backing store without committing its pages.
 
@@ -68,34 +81,21 @@ def allocate_kv_cache_lazily(
     precision would decode stale bytes as NaN/Inf). Uniform-precision attention
     caches skip per-block zeroing upstream, and their kernels mask every slot
     past the sequence length, so unwritten memory never reaches an output. Keep
-    vLLM's allocation verbatim in that case.
+    vLLM's zero-filled allocation verbatim in that case.
 
-    The layer views are built by vLLM's own :func:`create_kv_cache_views`, so
-    the layout (sizes, strides, offsets, dtype) is identical either way;
-    ``tests/attention/test_lazy_kv_allocation.py`` pins that equality.
+    Otherwise vLLM's ``allocate`` callback replaces the filled backing buffer
+    with an uninitialized one, so the allocation and its layer views stay
+    entirely upstream; ``tests/attention/test_lazy_kv_allocation.py`` pins that
+    layout.
     """
     if config.needs_kv_cache_zeroing:
         return allocate_kv_cache(config, torch.device("cpu"), layout)
-
-    sizes = {tensor.size for tensor in config.kv_cache_tensors}
-    if len(sizes) != 1:
-        raise ValueError("KV cache tensors must share one backing allocation.")
-    backing = torch.empty(sizes.pop(), dtype=torch.int8, device="cpu")
-    caches: dict[str, torch.Tensor] = {}
-    for tensor in config.kv_cache_tensors:
-        spec = specs[tensor.layers[0]]
-        if not spec.has_layer_views:
-            caches.update((name, backing) for name in tensor.layers)
-            continue
-        views = create_kv_cache_views(
-            backing,
-            spec,
-            config.num_blocks_of(tensor),
-            layout,
-            tensor,
-        )
-        caches.update(zip(tensor.layers, views, strict=True))
-    return caches
+    return allocate_kv_cache(
+        config,
+        torch.device("cpu"),
+        layout,
+        allocate=lambda size: torch.empty(size, dtype=torch.int8, device="cpu"),
+    )
 
 
 class CacheViews(Sequence[mx.array]):
@@ -146,13 +146,9 @@ class KVCacheStorage:
     def __init__(self, config: KVCacheConfig):
         self.config = config
         self.specs = {
-            name: (
-                group.kv_cache_spec.kv_cache_specs[name]
-                if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-                else group.kv_cache_spec
-            )
+            name: spec
             for group in config.kv_cache_groups
-            for name in group.layer_names
+            for name, spec in group.kv_cache_specs.items()
         }
         self._bind()
 
@@ -161,12 +157,11 @@ class KVCacheStorage:
         self.tensors = allocate_kv_cache_lazily(
             config,
             KVCacheLayout[config.kv_cache_layout],
-            self.specs,
         )
         first = next(iter(self.tensors.values()))
-        backing = first.untyped_storage()
-        raw = torch.empty(0, dtype=torch.uint8).set_(backing)
-        self.nbytes = backing.nbytes()
+        self._backing = first.untyped_storage()
+        self._raw = torch.empty(0, dtype=torch.uint8).set_(self._backing)
+        self.nbytes = self._backing.nbytes()
         # Metal advertises LBNHC: each distinct layer address starts a compact
         # region. Import views of those regions from vLLM's one allocation, so
         # the full cache need not fit in a single Metal buffer.
@@ -177,11 +172,7 @@ class KVCacheStorage:
                 for i in range(len(tensor.layers))
             }
         )
-        ends = [*self.region_offsets[1:], self.nbytes]
-        self.buffers = [
-            torch_to_mlx(raw[start:end].view(config.num_blocks, -1))
-            for start, end in zip(self.region_offsets, ends, strict=True)
-        ]
+        self._wrap_buffers()
         # CoW/zeroing cover physical bytes exactly once. Layer-outer layouts
         # place a logical block in disjoint regions of this one allocation.
         regions = {}
@@ -190,25 +181,59 @@ class KVCacheStorage:
                 offset = tensor.offset + i * tensor.layer_stride
                 size = self.specs[name].page_size_bytes
                 regions[(offset, tensor.block_stride, size)] = torch.as_strided(
-                    raw, (config.num_blocks, size), (tensor.block_stride, 1), offset
+                    self._raw,
+                    (config.num_blocks, size),
+                    (tensor.block_stride, 1),
+                    offset,
                 )
         self.pages = CacheViews(self, list(regions.values()))
+
+    def _wrap_buffers(self) -> None:
+        from vllm_metal.metal import get_ops
+
+        ends = [*self.region_offsets[1:], self.nbytes]
+        buffers = [
+            torch_to_mlx(self._raw[start:end].view(self.config.num_blocks, -1))
+            for start, end in zip(self.region_offsets, ends, strict=True)
+        ]
+        self._residency = get_ops().KVCacheResidency(buffers)
+        self.buffers = buffers
+        if self._residency.active:
+            logger.info(
+                "Keeping %d KV cache regions (%.2f GiB) resident from first use",
+                len(buffers),
+                self.nbytes / 2**30,
+            )
+        else:
+            logger.warning(
+                "Metal residency sets are unavailable; macOS may page out the "
+                "%.2f GiB KV cache under memory pressure",
+                self.nbytes / 2**30,
+            )
 
     @property
     def released(self) -> bool:
         return not self.buffers
 
     def release(self) -> None:
-        """Free the backing memory. Its contents are discarded."""
-        self.tensors = {}
+        """Free the backing memory in place. Its contents are discarded.
+
+        The tensors keep their identity, so views registered elsewhere (the KV
+        offload connector's) see the memory ``reallocate`` brings back. No MLX
+        array built from ``buffers`` may outlive this call: the pages go back
+        to the OS even while such an array still points at them.
+        """
         self.buffers = []
+        mx.synchronize()
+        self._residency = None
+        self._backing.resize_(0)
 
     def reallocate(self) -> None:
-        """Re-create the backing memory with the layout vLLM scheduled against."""
-        nbytes, region_offsets = self.nbytes, self.region_offsets
-        self._bind()
-        if (self.nbytes, self.region_offsets) != (nbytes, region_offsets):
-            raise RuntimeError("Reallocated KV cache changed its layout")
+        """Bring the backing memory back with the layout vLLM scheduled against."""
+        self._backing.resize_(self.nbytes)
+        if self.config.needs_kv_cache_zeroing:
+            self._raw.zero_()
+        self._wrap_buffers()
 
     def depend(self, arrays: Sequence[mx.array]) -> None:
         if arrays:
@@ -224,6 +249,7 @@ class KVCacheStorage:
             binding = SimpleNamespace(
                 get_state_shape=lambda spec=spec: spec.shapes,
                 get_state_dtype=lambda spec=spec: spec.dtypes,
+                state_alignment=spec.state_alignment,
             )
             MambaBase.bind_kv_cache(binding, self.tensors[name])
             states.append(binding.kv_cache)

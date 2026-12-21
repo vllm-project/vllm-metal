@@ -22,14 +22,19 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
 )
-from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+from vllm.distributed.parallel_state import (
+    checkpoint_prepare_distributed_state,
+    checkpoint_restore_distributed_state,
+    get_pp_group,
+    get_tp_group,
+)
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.tasks import SupportedTask
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     DraftTokenIds,
@@ -42,7 +47,11 @@ from vllm_metal.config import get_config
 from vllm_metal.distributed import PipelineGroup
 from vllm_metal.platform import MetalPlatform
 from vllm_metal.utils import set_wired_limit
-from vllm_metal.v1.cache_policy import WorkerCachePlanner, uses_metal_offloading
+from vllm_metal.v1.cache_policy import (
+    ResidencySetSizePlan,
+    WorkerCachePlanner,
+    uses_metal_offloading,
+)
 
 if TYPE_CHECKING:
     from vllm_metal.profiler.wrapper import MetalProfilerWrapper
@@ -81,11 +90,10 @@ class MetalWorker(WorkerBase):
     using MLX as the primary compute backend.
     """
 
-    # Override model_runner type from base class. Typed as MetalModelRunner
-    # because its worker-facing method set is a superset of STTModelRunner's;
-    # STT models are assigned an STTModelRunner at runtime (see init_device).
     model_runner: MetalModelRunner  # type: ignore[assignment]
     _kv_cache_released = False
+    # Set by the cache planner for paged attention.
+    rss_plan: ResidencySetSizePlan | None = None
 
     def __init__(
         self,
@@ -105,16 +113,8 @@ class MetalWorker(WorkerBase):
         )
         self.metal_config = get_config()
 
-        # Apply TurboQuant config from --additional-config (needed because worker
-        # runs in a separate process and doesn't inherit the config singleton
-        # state set in MetalPlatform.check_and_update_config).
-        add = vllm_config.additional_config
-        if isinstance(add, dict) and add.get("turboquant"):
-            self.metal_config.turboquant = True
-            self.metal_config.k_quant = add.get("k_quant", "q8_0")
-            self.metal_config.v_quant = add.get("v_quant", "q3_0")
-            self.metal_config._validate_turboquant()
-        self.metal_config.apply_moe_expert_offload(add)
+        # Spawned workers do not inherit the platform process's config singleton.
+        self.metal_config.apply_turboquant(vllm_config.additional_config)
 
         # Disable custom all reduce (not supported on Metal)
         self.parallel_config.disable_custom_all_reduce = True
@@ -161,8 +161,6 @@ class MetalWorker(WorkerBase):
         # single-stage path creates no group and is byte-for-byte unchanged.
         pp_size = self.parallel_config.pipeline_parallel_size
         if pp_size > 1:
-            # PP+STT is rejected at config time (platform.check_and_update_config,
-            # with the other PP guards), so only generation models reach here.
             # Discover every stage's node IP over the gloo control plane (already
             # initialized above) so the MLX ring spans real hosts — the same path
             # works single- or multi-node. peer_ips[r] is the IP of global rank r;
@@ -184,31 +182,12 @@ class MetalWorker(WorkerBase):
         # Set random seed
         set_random_seed(self.model_config.seed)
 
-        # STT checkpoints run a one-shot transcribe that shares none of the
-        # generation runner's machinery, so they use a dedicated runner. Detect
-        # here using the same predicate as the generation load path and pick the
-        # runner before construction. Imports are local to avoid circular imports.
-        from vllm_metal.stt.detection import is_stt_model
-        from vllm_metal.utils import get_model_download_path
+        from vllm_metal.v1.model_runner import MetalModelRunner
 
-        revision = self.model_config.revision
-        if is_stt_model(
-            get_model_download_path(self.model_config.model, revision=revision),
-            revision=revision,
-        ):
-            from vllm_metal.v1.stt_model_runner import STTModelRunner
-
-            self.model_runner = STTModelRunner(
-                vllm_config=self.vllm_config,
-                device=self.device,
-            )
-        else:
-            from vllm_metal.v1.model_runner import MetalModelRunner
-
-            self.model_runner = MetalModelRunner(vllm_config=self.vllm_config)
-            # Hand the pipeline group to the runner so its forward path can pipe
-            # activations stage-to-stage. None on the default single-stage path.
-            self.model_runner.pp = self.pp
+        self.model_runner = MetalModelRunner(vllm_config=self.vllm_config)
+        # Hand the pipeline group to the runner so its forward path can pipe
+        # activations stage-to-stage. None on the default single-stage path.
+        self.model_runner.pp = self.pp
 
     def load_model(self) -> None:
         """Load the model onto the Metal device."""
@@ -222,25 +201,18 @@ class MetalWorker(WorkerBase):
         Returns:
             Available memory in bytes
         """
-        return WorkerCachePlanner(self).determine_available_memory()
+        planner = WorkerCachePlanner(self)
+        available = planner.determine_available_memory()
+        self.rss_plan = planner.rss_plan
+        return available
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        """Get KV cache specification.
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """Get each KV cache layer's layout and allocation policy.
 
         Returns:
-            Dictionary mapping layer names to KV cache specs
+            Dictionary mapping layer names to KV cache layer configs
         """
-        return self.model_runner.get_kv_cache_spec()
-
-    def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
-        """Initialize the KV cache.
-
-        Args:
-            num_gpu_blocks: Number of GPU cache blocks
-            num_cpu_blocks: Number of CPU cache blocks (unused on Metal)
-        """
-        self.cache_config.num_gpu_blocks = num_gpu_blocks
-        self.cache_config.num_cpu_blocks = num_cpu_blocks
+        return self.model_runner.get_kv_cache_layer_configs()
 
     def get_supported_kv_cache_layouts(self) -> list[str]:
         """Report Metal's own page order instead of the CPU backend's LBHNC."""
@@ -249,6 +221,25 @@ class MetalWorker(WorkerBase):
     def synchronize_device(self) -> None:
         """Wait for in-flight MLX work; Metal is outside ``torch.accelerator``."""
         mx.synchronize()
+
+    def probe_forward(self) -> str | None:
+        try:
+            self.model_runner.probe_forward()
+            self.synchronize_device()
+        except Exception as exc:
+            # Return failures so all workers' RPC replies are consumed.
+            logger.exception("Forward probe failed")
+            return repr(exc)
+        return None
+
+    def next_kv_transfer_poll_time(self) -> float | None:
+        if not has_kv_transfer_group():
+            return None
+        return self.model_runner._kv_connector().next_poll_time()
+
+    def poll_kv_transfers(self) -> None:
+        if has_kv_transfer_group():
+            self.model_runner._kv_connector().poll()
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Initialize from KV cache configuration.
@@ -261,6 +252,20 @@ class MetalWorker(WorkerBase):
         if kv_cache_config.kv_cache_layout is not None:
             record_kv_cache_layout(self.cache_config, kv_cache_config.kv_cache_layout)
 
+        if self.rss_plan is not None and kv_cache_config.kv_cache_tensors:
+            # Valid because size is same for all items in kv_cache_tensors
+            kv_cache_size = kv_cache_config.kv_cache_tensors[0].size
+            rs_size = self.rss_plan.calc_mlx_rs_size(kv_cache_size)
+            # Lowering the limit drops arbitrary buffers from MLX's set; free the
+            # buffer cache first so only live memory stays in it.
+            mx.synchronize()
+            mx.clear_cache()
+            mx.set_wired_limit(rs_size)
+            logger.info(
+                "Set MLX wired limit to %.2fGB beside the KV cache residency set",
+                rs_size / 1e9,
+            )
+
         if not uses_metal_offloading(self.vllm_config):
             self.model_runner.initialize_kv_cache(kv_cache_config)
             return
@@ -271,7 +276,7 @@ class MetalWorker(WorkerBase):
         self.model_runner.initialize_kv_cache(kv_cache_config)
         if not hasattr(self.model_runner, "register_kv_connector_caches"):
             raise NotImplementedError(
-                "KV offloading is not supported for STT models on Metal."
+                "KV offloading is not supported for this runner on Metal."
             )
         # initialize_kv_cache allocates the KVCacheStorage, so the connector
         # can only be handed it now.
@@ -393,8 +398,11 @@ class MetalWorker(WorkerBase):
         level 1 keeps them in place instead of copying them to the CPU.
         """
         if level != 1:
+            # vLLM pauses the scheduler before it calls the worker, and a
+            # refused sleep leaves it paused until wake_up().
             raise NotImplementedError(
-                f"Metal supports sleep level 1 only, got {level}."
+                f"Metal supports sleep level 1 only, got {level}. The engine "
+                "is paused; call wake_up() (POST /wake_up) to resume it."
             )
         self.discard(("kv_cache",))
 
@@ -404,6 +412,12 @@ class MetalWorker(WorkerBase):
         if self._kv_cache_released and (tags is None or "kv_cache" in tags):
             self.model_runner.restore_kv_cache_memory()
             self._kv_cache_released = False
+
+    def checkpoint_prepare(self) -> None:
+        checkpoint_prepare_distributed_state()
+
+    def checkpoint_restore(self) -> None:
+        checkpoint_restore_distributed_state()
 
     def discard(self, tags: tuple[str, ...]) -> None:
         if set(tags) != {"kv_cache"}:
@@ -492,6 +506,9 @@ class MetalWorker(WorkerBase):
             self._metal_profiler = None
 
         if hasattr(self, "model_runner") and self.model_runner is not None:
+            expert_store = getattr(self.model_runner, "_expert_store", None)
+            if expert_store is not None:
+                expert_store.close()
             del self.model_runner
             self.model_runner = None
 

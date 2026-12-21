@@ -16,12 +16,17 @@ from vllm.v1.core.sched.output import NewRequestData
 import vllm_metal.v1.model_runner as mr
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
+from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
+from vllm_metal.attention.runtime.families.shortconv import SHORTCONV_STATE_KIND
 from vllm_metal.attention.runtime.hybrid_plan import (
     ATTENTION_LAYER,
     STATE_LAYER,
+    ConvStateGeometry,
     HybridLayerPlan,
     HybridRuntimePlan,
     RecurrentStateGeometry,
+    StateFamilySpec,
+    StateKindPlan,
 )
 from vllm_metal.v1.cache_policy import ModelCachePolicy
 from vllm_metal.v1.decode_pipeline import DecodePipeline
@@ -62,52 +67,81 @@ def initialize_hybrid_runtime(
     *,
     block_size=4,
     num_kv_heads=1,
-    head_dim=4,
-    mamba_cache_mode="none",
+    head_dim=64,
+    prefix_caching=False,
     mla=False,
+    qsa_pages=False,
 ):
-    """Build the test runtime from vLLM's real grouping and placement functions."""
+    """Build the test runtime from vLLM's real grouping and placement functions.
+
+    ``qsa_pages`` gives the attention layers the pages the cache policy emits
+    for the plan's QSA indexer past its dense bound.
+    """
     from dataclasses import replace
 
     from vllm.v1.core.kv_cache_planning import (
         get_kv_cache_config_from_groups,
         get_kv_cache_groups,
     )
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MLAAttentionSpec
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheLayerConfig,
+        MambaSpec,
+        ManagerConfig,
+        MLAAttentionSpec,
+    )
 
+    from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec
     from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 
     plan = runtime._hybrid_plan
-    attention_cls = MLAAttentionSpec if mla else FullAttentionSpec
-    attention = attention_cls(
-        block_size=block_size,
-        num_kv_heads=num_kv_heads,
-        head_size=head_dim,
-        dtype=MLX_TO_TORCH_DTYPE[runtime._dtype],
-    )
-    state = plan.state_cache_spec(
-        mamba_block_size=block_size if mamba_cache_mode == "align" else 4096,
-        page_size_padded=None,
-        mamba_cache_mode=mamba_cache_mode,
-    )
-    page = max(attention.page_size_bytes, state.page_size_bytes)
+    common = {
+        "block_size": block_size,
+        "num_kv_heads": num_kv_heads,
+        "head_size": head_dim,
+        "dtype": MLX_TO_TORCH_DTYPE[runtime._dtype],
+    }
+    if qsa_pages:
+        attention = QSAAttentionSpec(
+            **common,
+            compress_ratio=plan.qsa_indexer.compress_ratio,
+            index_head_dim=plan.qsa_indexer.head_dim,
+        )
+    else:
+        attention = (MLAAttentionSpec if mla else AttentionSpec)(**common)
+    states = [
+        kind.state_cache_spec(
+            mamba_block_size=block_size if prefix_caching else 4096,
+            page_size_padded=None,
+        )
+        for kind in plan.state_kinds
+    ]
+    page = max(spec.page_size_bytes for spec in (attention, *states))
     page = (page + 15) // 16 * 16
-    attention, state = (
-        replace(attention, page_size_padded=page),
-        replace(state, page_size_padded=page),
-    )
+    attention = replace(attention, page_size_padded=page)
     specs = {f"layers.{i}.self_attn": attention for i in plan.layers.attention_indices}
-    specs.update(
-        {
-            f"layers.{i}.{plan.family.layer_name}": state
-            for i in plan.layers.state_indices
-        }
-    )
+    for kind, state in zip(plan.state_kinds, states, strict=True):
+        state = replace(state, page_size_padded=page)
+        specs.update(dict.fromkeys(kind.layer_names, state))
     config = _grouping_config(block_size, num_blocks)
-    groups = get_kv_cache_groups(config, specs)
-    cache = get_kv_cache_config_from_groups(
-        config, groups, num_blocks * page * len(specs)
-    )
+    layers = {
+        name: KVCacheLayerConfig(
+            ManagerConfig(
+                MambaManager,
+                MambaManager.Params(enable_prefix_caching=prefix_caching),
+            )
+            if isinstance(spec, MambaSpec)
+            else ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+            spec,
+        )
+        for name, spec in specs.items()
+    }
+    groups = get_kv_cache_groups(config, layers)
+    cache = get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
     cache.kv_cache_layout = "LBNHC"
     runtime.initialize_from_config(cache)
     return cache
@@ -133,13 +167,10 @@ def initialize_mla_runtime(
         cache_config=make_cache_config(block_size=block_size),
         model=SimpleNamespace(layers=[]),
     )
-    specs = runner.get_kv_cache_spec()
-    page = next(iter(specs.values())).page_size_bytes
+    specs = runner.get_kv_cache_layer_configs()
     config = _grouping_config(block_size, num_blocks)
     groups = get_kv_cache_groups(config, specs)
-    cache = get_kv_cache_config_from_groups(
-        config, groups, num_blocks * page * len(specs)
-    )
+    cache = get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
     cache.kv_cache_layout = "LBNHC"
     runner.initialize_kv_cache(cache)
     return runner.paged_attention_runtime
@@ -149,6 +180,7 @@ def _grouping_config(block_size: int, num_blocks: int) -> SimpleNamespace:
     """The engine config fields vLLM's KV grouping and placement read."""
     return SimpleNamespace(
         speculative_config=None,
+        num_reprefillable_tokens=0,
         attention_config=AttentionConfig(),
         cache_config=make_cache_config(
             block_size=block_size, num_gpu_blocks_override=num_blocks
@@ -169,6 +201,7 @@ def make_stub_runner(
     *,
     model_args: dict[str, Any] | None = None,
     is_hybrid: bool = False,
+    block_size: int | None = None,
     **attrs: Any,
 ) -> mr.MetalModelRunner:
     """Create a ``MetalModelRunner`` stub without running ``__init__``.
@@ -184,15 +217,20 @@ def make_stub_runner(
 
     defaults: dict[str, Any] = {
         "vllm_config": SimpleNamespace(
+            additional_config={},
             speculative_config=None,
+            num_reprefillable_tokens=0,
             lora_config=None,
-            load_config=SimpleNamespace(download_dir=None, ignore_patterns=[]),
+            kv_transfer_config=None,
+            load_config=SimpleNamespace(
+                download_dir=None, ignore_patterns=[], load_format="auto"
+            ),
             # The value MetalPlatform resolves for the in-process executor.
             parallel_config=SimpleNamespace(distributed_executor_backend="uni"),
         ),
         "cache_config": make_cache_config(
             mamba_block_size=2048,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
             mamba_cache_dtype="auto",
             mamba_ssm_cache_dtype="float32",
         ),
@@ -215,7 +253,7 @@ def make_stub_runner(
         "encoder_cache": None,
         "_paged_attention_runtime": None,
         "hybrid_runtime_plan": None,
-        "_paged_block_size": 0,
+        "inkling2_plan": None,
         "_paged_scheduler_group_indices": (),
         "_paged_group_block_sizes": (),
         "_paged_state_group_indices": (),
@@ -255,9 +293,9 @@ def make_stub_runner(
     if "vllm_config" not in attrs:
         runner.vllm_config.model_config = runner.model_config
         runner.vllm_config.cache_config = runner.cache_config
-    if "_paged_block_size" in attrs and "_paged_group_block_sizes" not in attrs:
+    if block_size is not None and "_paged_group_block_sizes" not in attrs:
         runner._paged_scheduler_group_indices = (0,)
-        runner._paged_group_block_sizes = (attrs["_paged_block_size"],)
+        runner._paged_group_block_sizes = (block_size,)
     runner_type = getattr(runner.model_config, "runner_type", None)
     if "_is_pooling" not in attrs:
         runner._is_pooling = runner_type == "pooling"
@@ -337,6 +375,7 @@ def make_gemma4_mixed_attention_runner(
     )
     vllm_config = SimpleNamespace(
         speculative_config=None,
+        num_reprefillable_tokens=0,
         num_prefill_lookahead_tokens=0,
         attention_config=AttentionConfig(),
         device_config=DeviceConfig(device="cpu"),
@@ -400,9 +439,10 @@ NEMOTRON_H_TINY_ARGS: dict[str, Any] = {
 }
 
 
-# Production family policy, resolved through the family table from the
-# smallest valid hybrid layout so tests cannot drift from what production installs.
-_GDN_FAMILY_SPEC = build_hybrid_runtime_plan(
+# Production family policy and state kind, resolved through the family table from
+# the smallest valid hybrid layout so tests cannot drift from what production
+# installs.
+_GDN_PLAN = build_hybrid_runtime_plan(
     {
         "model_type": "qwen3_5",
         "full_attention_interval": 2,
@@ -414,7 +454,9 @@ _GDN_FAMILY_SPEC = build_hybrid_runtime_plan(
     },
     2,
     (torch.float16, torch.float32),
-).family
+)
+_GDN_FAMILY_SPEC = _GDN_PLAN.family
+(_GDN_STATE,) = _GDN_PLAN.state_kinds
 
 
 def make_bailing_hybrid_plan(
@@ -453,19 +495,28 @@ def make_gdn_hybrid_plan(
 ) -> HybridRuntimePlan:
     """Build a GDN hybrid plan with explicit topology and geometry."""
     attention = frozenset(attention_indices)
-    layer_roles = tuple(
-        ATTENTION_LAYER if i in attention else STATE_LAYER for i in range(num_layers)
+    layer_plan = HybridLayerPlan(
+        layer_roles=tuple(
+            ATTENTION_LAYER if i in attention else STATE_LAYER
+            for i in range(num_layers)
+        )
     )
     return HybridRuntimePlan(
-        layers=HybridLayerPlan(layer_roles=layer_roles),
+        layers=layer_plan,
         family=_GDN_FAMILY_SPEC,
-        state_dtypes=state_dtypes,
-        geometry=RecurrentStateGeometry(
-            conv_kernel_dim=conv_kernel_dim,
-            conv_dim=conv_dim,
-            num_v_heads=num_v_heads,
-            value_head_dim=value_head_dim,
-            key_head_dim=key_head_dim,
+        state_kinds=(
+            StateKindPlan(
+                spec=_GDN_STATE.spec,
+                layer_indices=layer_plan.state_indices,
+                geometry=RecurrentStateGeometry(
+                    conv_kernel_dim=conv_kernel_dim,
+                    conv_dim=conv_dim,
+                    num_v_heads=num_v_heads,
+                    value_head_dim=value_head_dim,
+                    key_head_dim=key_head_dim,
+                ),
+                state_dtypes=state_dtypes,
+            ),
         ),
     )
 
@@ -480,6 +531,34 @@ def make_nemotron_hybrid_plan(
         {**NEMOTRON_H_TINY_ARGS, "hybrid_override_pattern": pattern},
         len(pattern),
         state_dtypes,
+    )
+
+
+def make_gdn_shortconv_hybrid_plan() -> HybridRuntimePlan:
+    """Build a plan with GDN state on layer 0 and ShortConv state on layer 1."""
+    return HybridRuntimePlan(
+        layers=HybridLayerPlan(layer_roles=(STATE_LAYER, STATE_LAYER, ATTENTION_LAYER)),
+        family=StateFamilySpec(label="gdn+conv", supports_prefix_caching=False),
+        state_kinds=(
+            StateKindPlan(
+                spec=GDN_STATE_KIND,
+                layer_indices=(0,),
+                geometry=RecurrentStateGeometry(
+                    conv_kernel_dim=2,
+                    conv_dim=4,
+                    num_v_heads=1,
+                    value_head_dim=4,
+                    key_head_dim=32,
+                ),
+                state_dtypes=(torch.float32, torch.float32),
+            ),
+            StateKindPlan(
+                spec=SHORTCONV_STATE_KIND,
+                layer_indices=(1,),
+                geometry=ConvStateGeometry(conv_kernel_dim=2, conv_dim=4),
+                state_dtypes=(torch.float32,),
+            ),
+        ),
     )
 
 
@@ -544,10 +623,14 @@ def make_kv_cache(
     """
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        KVCacheGroupSpec,
-        SlidingWindowSpec,
+        AttentionSpec,
+        KVCacheGroup,
+        ManagerConfig,
     )
 
     from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
@@ -578,20 +661,29 @@ def make_kv_cache(
                 k_quant=k_quant,
                 v_quant=v_quant or "q3_0",
             )
-        elif window > 0:
-            spec = SlidingWindowSpec(**common, dtype=torch_dtype, sliding_window=window)
         else:
-            spec = FullAttentionSpec(**common, dtype=torch_dtype)
-        groups.append(KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec))
+            spec = AttentionSpec(**common, dtype=torch_dtype)
+        manager = (
+            ManagerConfig(
+                SlidingWindowManager, SlidingWindowManager.Params(sliding_window=window)
+            )
+            if window > 0 and not turboquant
+            else ManagerConfig(FullAttentionManager, FullAttentionManager.Params())
+        )
+        groups.append(
+            KVCacheGroup(
+                kv_cache_specs=dict.fromkeys(names, spec),
+                manager_config=manager,
+                block_size=spec.block_size,
+            )
+        )
 
     vllm_config = VllmConfig()
     record_kv_cache_layout(vllm_config.cache_config, KV_CACHE_LAYOUT)
-    # Groups share tensors slot by slot, so the largest group sets the count.
-    tensors_per_block = max(len(names) for names in names_by_shape.values())
     config = get_kv_cache_config_from_groups(
         vllm_config,
         groups,
-        groups[0].kv_cache_spec.page_size_bytes * num_blocks * tensors_per_block,
+        num_blocks=num_blocks,
     )
     config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
     assert config.num_blocks == num_blocks, (config.num_blocks, num_blocks)

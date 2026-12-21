@@ -103,11 +103,10 @@ def test_a_bad_value_names_the_variable_and_the_value(
         # Boolean switches: "1" on, anything else off (documented contract).
         ("VLLM_METAL_DECODE_PIPELINE", "1", True),
         ("VLLM_METAL_DECODE_PIPELINE", "0", False),
+        ("VLLM_METAL_GGUF_FAST_QMV", "1", True),
+        ("VLLM_METAL_GGUF_FAST_QMV", "0", False),
         ("VLLM_METAL_MLA_KERNEL", "1", True),
         ("VLLM_METAL_NATIVE_SAMPLING", "0", False),
-        ("VLLM_METAL_NAX_GQA_PREFILL", "1", True),
-        ("VLLM_METAL_NAX_GQA_PREFILL", "0", False),
-        ("VLLM_METAL_NAX_GQA_PREFILL", "yes", False),
         ("VLLM_METAL_BUILD_FROM_SOURCE", "yes", False),
     ],
 )
@@ -122,13 +121,12 @@ def test_a_good_value_parses(
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
-        ("VLLM_METAL_GDN_LAZY_KERNELS", True),
+        ("VLLM_METAL_GGUF_FAST_QMV", True),
         ("VLLM_METAL_DECODE_PIPELINE", True),
         ("VLLM_METAL_COMPILED_MLP", False),
         ("VLLM_METAL_NATIVE_SAMPLING", True),
         ("VLLM_METAL_MLA_KERNEL", False),
         ("VLLM_METAL_DISABLE_NAX", False),
-        ("VLLM_METAL_NAX_GQA_PREFILL", True),
         ("VLLM_METAL_SPEC_VERIFY_WINDOW", False),
         ("VLLM_METAL_BUILD_FROM_SOURCE", False),
     ],

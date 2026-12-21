@@ -14,6 +14,11 @@ from vllm_metal.v1.worker import MetalWorker, init_worker_distributed_environmen
 
 # PyTorch's MPS allocator rounds large heaps up to this size (kRoundLarge).
 _MPS_HEAP_ALIGNMENT = 2 << 20
+_MPS_PROFILE_LOW_WATERMARK_RATIO = 0.01
+_MPS_WATERMARK_ENVS = (
+    "PYTORCH_MPS_LOW_WATERMARK_RATIO",
+    "PYTORCH_MPS_HIGH_WATERMARK_RATIO",
+)
 # It also rounds a buffer over 1 MiB up to a multiple of 1/32 of the largest
 # power of two not above it, unless the result would reach maxBufferLength or
 # cross a heap tier (10 or 512 MiB; rounding down there costs at most 6 MiB).
@@ -33,14 +38,7 @@ def _round_down_for_mps_allocator(size, max_buffer_length):
 
 
 def configure_mps(config, *, omni=False):
-    from vllm import envs as vllm_envs
     from vllm.config.compilation import CompilationMode, CUDAGraphMode
-
-    from vllm_metal import envs
-
-    if envs.VLLM_METAL_BACKEND == "mps":
-        if vllm_envs.VLLM_USE_V2_MODEL_RUNNER is not True:
-            raise ValueError("Experimental MPS requires VLLM_USE_V2_MODEL_RUNNER=1")
 
     if omni:
         from vllm.config import DeviceConfig
@@ -51,7 +49,6 @@ def configure_mps(config, *, omni=False):
     state_layers = set(getattr(model.hf_text_config, "layer_types", None) or ())
     if (
         model.get_head_size() not in MPSAttentionBackend.get_supported_head_sizes()
-        or model.is_encoder_decoder
         or model.is_diffusion
         # MPS attention is causal only; prefix LMs attend bidirectionally
         # over image tokens.
@@ -78,8 +75,8 @@ def configure_mps(config, *, omni=False):
     ):
         raise NotImplementedError(
             "Experimental MPS requires an unquantized dense autoregressive "
-            "causal decoder with a supported attention head size, optional "
-            "ShortConv or Gated DeltaNet state, fp16/bf16, "
+            "decoder or encoder-decoder model with a supported attention head "
+            "size, optional ShortConv or Gated DeltaNet state, fp16/bf16, "
             "one GPU, and no LoRA/KV transfer."
         )
     spec = config.speculative_config
@@ -88,13 +85,11 @@ def configure_mps(config, *, omni=False):
         or spec.draft_sample_method != "greedy"
         or spec.rejection_sample_method != "standard"
         or spec.enable_adaptive_verification
-        or spec.parallel_drafting
         or model.has_inner_state
+        or model.is_encoder_decoder
         or config.watermark_config is not None
     ):
         raise NotImplementedError("MPS speculation currently supports greedy EAGLE3")
-    if config.cache_config.block_size is None:
-        config.cache_config.block_size = 16
     block_size = config.cache_config.block_size
     # The engine core resets a hybrid model's block size to its smallest
     # group's, which is max_model_len for mamba groups.
@@ -121,13 +116,16 @@ class MPSWorker(MetalWorker):
         if not torch.backends.mps.is_available():
             raise RuntimeError("The experimental backend requires PyTorch MPS")
         configure_mps(self.vllm_config, omni=self.is_omni)
-        # Below its low watermark (1.4x the recommended working set by default),
-        # PyTorch packs 10-512 MiB buffers into 1 GiB heaps and keeps them cached.
-        # Past it, heaps match the request and free ones are reclaimed. Loading
-        # the weights crosses 1% of the working set, so the profiled step sizes
-        # its heaps the way serving does. PyTorch reads the variable when this
-        # process's allocator starts.
-        os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.01")
+        # Set this before the worker's allocator starts. Automatic sizing uses
+        # request-sized heaps for profiling and serving: otherwise 1 GiB heap
+        # rounding can make the profile reject requests that would fit.
+        if not any(env in os.environ for env in _MPS_WATERMARK_ENVS):
+            low_watermark = (
+                _MPS_PROFILE_LOW_WATERMARK_RATIO
+                if self.cache_config.kv_cache_memory_bytes is None
+                else self.cache_config.resolved_gpu_memory_utilization
+            )
+            os.environ[_MPS_WATERMARK_ENVS[0]] = str(low_watermark)
         self.device = torch.device("mps:0")
         init_worker_distributed_environment(
             self.vllm_config,
@@ -161,7 +159,7 @@ class MPSWorker(MetalWorker):
         # Like the MLX backend, budget against the GPU working set, not RAM.
         budget = int(
             torch.mps.recommended_max_memory()
-            * self.cache_config.gpu_memory_utilization
+            * self.cache_config.resolved_gpu_memory_utilization
         )
         available = budget - torch.mps.driver_allocated_memory() - step
         if available <= 0:

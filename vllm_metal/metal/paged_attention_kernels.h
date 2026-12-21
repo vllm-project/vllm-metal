@@ -11,12 +11,31 @@
 // eligibility and pipeline-cache keys remain in each framework's launcher.
 namespace vllm_metal::kernels {
 
+#ifndef VLLM_METAL_GQA_MAX_SIMDGROUPS
+#define VLLM_METAL_GQA_MAX_SIMDGROUPS 8
+#endif
+// Every GQA-family kernel declares 32 * kGqaMaxSimdgroups threads as its
+// threadgroup bound; see GQA_MAX_SIMDGROUPS in constants.py.
+inline constexpr int kGqaMaxSimdgroups = VLLM_METAL_GQA_MAX_SIMDGROUPS;
+
+// Query heads per threadgroup for a group of `group` heads: the largest
+// divisor of the group within the bound, so its threadgroups split it evenly.
+inline constexpr int gqa_group_part(int group) {
+  for (int heads = std::min(group, kGqaMaxSimdgroups); heads > 1; --heads) {
+    if (group % heads == 0) return heads;
+  }
+  return 1;
+}
+
 // Tiled kernel: Flash-Attention-style with simdgroup 8×8 MMA.
 // One TileConfig per supported HEAD_SIZE. NUM_THREADS = NUM_SG * 32.
 struct TileConfig {
   int BQ;
   int TILE_KV;
   int NUM_THREADS;
+  // Simdgroups per 8-row group; > 1 splits the O columns between them
+  // (see D_SPLIT in pagedattention_tiled.metal).
+  int D_SPLIT = 1;
 };
 
 // ─ How to add a new HEAD_SIZE ────────────────────────────────────────────
@@ -35,246 +54,132 @@ struct TileConfig {
 // NUM_THREADS = NUM_SG * 32 (one Apple simdgroup = 32 lanes).
 //
 // HEAD_SIZE -> (BQ, TILE_KV, NUM_THREADS, NUM_SG, smem):
-//   64, 96, 128 -> (32, 32, 128, 4, 24-26 KB)
-//   256         -> (16, 16,  64, 2,   25.3 KB)
-//   512         -> ( 8,  8,  32, 1,   24.9 KB)  // no in-threadgroup SG parallelism
-// 80, 112 excluded by HD_TILES % NUM_SG(4) == 0.
+//   64, 80, 96, 112, 128 -> (32, 32, 128, 4, 13.8-26.1 KB)
+//   192, 256             -> (16, 16,  64, 2, 19.2-25.3 KB)
+//   512                  -> ( 8,  8, 128, 4,   25.9 KB)  // D_SPLIT=4
 // ─────────────────────────────────────────────────────────────────────────
 inline std::optional<TileConfig> select_tile_config(int head_size) {
   switch (head_size) {
-    case 64: case 96: case 128:
+    case 64: case 80: case 96: case 112: case 128:
       return TileConfig{32, 32, 128};
-    case 256:
+    case 192: case 256:
       return TileConfig{16, 16, 64};
     case 512:
-      return TileConfig{8, 8, 32};
+      return TileConfig{8, 8, 128, 4};
     default:
       return std::nullopt;
   }
 }
 
-inline constexpr int kNaxBQ = 64;
-inline constexpr int kNaxThreads = 128;
+#ifndef VLLM_METAL_GQA_WINDOW_ROWS
+#define VLLM_METAL_GQA_WINDOW_ROWS 2
+#endif
+inline constexpr int kGqaWindowRows = VLLM_METAL_GQA_WINDOW_ROWS;
 
-struct NaxConfig {
-  int BQ;
-  int HEADS_PER_TG;
-  int NUM_THREADS;
-};
-
-inline constexpr NaxConfig kNaxBaseline{kNaxBQ, 1, kNaxThreads};
-
-// A shared source-work score for compiled grouped layouts. Complete SG work
-// supplies a capacity budget; whole Q tails and isolated KV edges are separate.
-// Coefficients are conservative empirical weights, not predicted milliseconds.
-// Calibration terms, measured counterexamples and hardware scope are recorded
-// in docs/gqa-prefill.md; keep kernel and serving evidence separate.
-// In particular, idle cores cannot amplify the baseline tail-work credit.
-struct NaxPrefillWork {
-  double issued, active, guarded, guarded_q, kv_edge, fast;
-  double stream, tail_stream;
-  int64_t groups, full_blocks;
-};
-inline NaxPrefillWork nax_prefill_work(int q, int prefix, int heads, int kv_heads, int bq, bool split) {
-  const int64_t full = q / bq, tail = q % bq;
-  const int64_t prefix_tiles = (int64_t(prefix) + 31) / 32;
-  const int64_t visits = bq == 64
-      ? full * prefix_tiles + full * (full + 1)
-      : full * prefix_tiles + full * full / 4
-        + (prefix % 32 == 0 || prefix % 32 > 16) * ((full + 1) / 2);
-  const int64_t end = tail ? (int64_t(prefix) + q + 31) / 32 : 0;
-  const int64_t full_end = ((int64_t(prefix) + q) / 32) * 32;
-  // C++ integer division truncates toward zero. Clamp before division so
-  // this matches the nonnegative source-loop count even below one KV tile.
-  const int64_t edge_blocks = full - std::min(full,
-      std::max(int64_t(0), full_end - prefix) / bq);
-  const int64_t fast_visits = split ? visits - edge_blocks : 0;
-  const int slices = bq / 16;
-  const int64_t q_blocks = full + (tail != 0);
-  NaxPrefillWork work;
-  work.issued = double(heads) * slices * (visits + end);
-  work.active = double(heads) * (slices * visits + ((tail + 15) / 16) * end);
-  work.fast = double(heads) * slices * fast_visits;
-  work.guarded = work.issued - work.fast;
-  work.guarded_q = double(heads) * slices * end;
-  work.kv_edge = double(heads) * slices * edge_blocks;
-  work.stream = double(visits + end) / q_blocks;
-  work.tail_stream = double(end);
-  work.groups = (bq == 64 ? heads : kv_heads) * q_blocks;
-  work.full_blocks = full;
-  return work;
+// GQA groups (num_heads > num_kv_heads) share KV lines across sibling warps in
+// L1 and benefit from single-instruction wide per-lane vector loads when
+// head_size divides evenly across 32 lanes. Pure MHA (num_heads == num_kv_heads)
+// has zero cross-head KV reuse and non-multiples of 32 (80, 112) cannot form
+// full 32-lane slices, so both use 64-byte unit-stride coalesced scalar loads.
+inline constexpr bool gqa_use_unit_stride(
+    int num_heads, int num_kv_heads, int head_size) {
+  return num_heads == num_kv_heads || (head_size % 32) != 0;
 }
 
-struct NaxGqaScore {
-  bool eligible;
-  bool admit;
-  double value;
-  int heads_per_tg;
-};
-
-inline double nax_gqa_split_score(
-    const NaxPrefillWork& baseline, const NaxPrefillWork& grouped,
-    int heads_per_group, double head_growth, double padding_savings,
-    double critical_savings) {
-  constexpr double kPaddingBenefit = 13;
-  constexpr double kCriticalPathBenefit = 8;
-  constexpr double kFullTileBenefit = 2.5;
-  constexpr double kGuardedQueryBenefit = 15;
-  constexpr double kStreamCost = 10;
-  constexpr double kExtraStateCost = 3.5;
-  constexpr double kGuardedQueryCost = 16;
-
-  const double extra_heads = std::max(0., head_growth);
-  const double benefit = kPaddingBenefit * padding_savings
-      + kCriticalPathBenefit * critical_savings + kFullTileBenefit * grouped.fast
-      + kGuardedQueryBenefit * (baseline.guarded_q - grouped.guarded_q);
-  const double cost = (kStreamCost / heads_per_group
-      + kExtraStateCost * extra_heads * extra_heads) * grouped.issued
-      + kGuardedQueryCost * grouped.guarded_q;
-  return (benefit - cost) / baseline.issued;
+inline std::string gqa_decode_name(
+    const std::string& dtype, int head_size, int block_size) {
+  return "paged_attention_gqa_decode_" + dtype +
+      "_hs" + std::to_string(head_size) +
+      "_bs" + std::to_string(block_size);
 }
 
-inline double nax_gqa_guarded_score(
-    const NaxPrefillWork& baseline, const NaxPrefillWork& grouped,
-    int heads, int gpu_cores, double head_growth,
-    double critical_savings, double memory_work_fraction) {
-  constexpr double kPartialQueryBenefit = 4;
-  constexpr double kCriticalPathBenefit = .875;
-  constexpr double kReuseBenefit = 3.5;
-  constexpr double kGuardedTileBenefit = 4;
-  constexpr double kGridCost = 10.5;
-  constexpr double kExtraGridCost = 32;
-  constexpr double kStreamCost = 3;
-  constexpr double kExtraStreamCost = 3.5;
-  constexpr double kCoreCost = 11.5;
-  constexpr double kKvEdgeCost = 2;
-  constexpr double kExtraStateCost = .75;
-  constexpr double kGuardedQueryCost = 5;
-
-  const double extra_heads = std::max(0., head_growth);
-  const double partial_savings = (baseline.guarded_q - grouped.guarded_q)
-      * std::min(1., double(gpu_cores)
-          / std::max(int64_t(1), heads * baseline.full_blocks));
-  const double reuse = head_growth
-      * std::min(1., double(gpu_cores) / baseline.groups) * grouped.issued;
-  const double lost_grid_work = std::max(int64_t(0),
-      std::min(int64_t(gpu_cores), baseline.groups)
-      - std::min(int64_t(gpu_cores), grouped.groups)) * grouped.stream;
-  const double benefit = kPartialQueryBenefit * partial_savings
-      + kCriticalPathBenefit * critical_savings + kReuseBenefit * reuse
-      + kGuardedTileBenefit * (baseline.guarded - baseline.guarded_q);
-  double cost = (kGridCost + kExtraGridCost * extra_heads * extra_heads
-      * std::min(1., std::max(0., double(baseline.groups) / gpu_cores - 1)))
-      * lost_grid_work;
-  cost += (kStreamCost + kExtraStreamCost * extra_heads
-      * (1 - memory_work_fraction)) * grouped.issued
-      + kCoreCost * gpu_cores + kKvEdgeCost * grouped.kv_edge;
-  cost += kExtraStateCost * extra_heads * extra_heads * grouped.issued
-      * std::min(1., double(grouped.groups) / gpu_cores)
-      + kGuardedQueryCost * grouped.guarded_q;
-  return (benefit - cost) / baseline.issued;
+inline std::string gqa_window_name(
+    const std::string& dtype, int head_size, int block_size) {
+  return "paged_attention_gqa_window_" + dtype +
+      "_hs" + std::to_string(head_size) +
+      "_bs" + std::to_string(block_size);
 }
 
-inline NaxGqaScore nax_gqa_work_score(
-    int q, int prefix, int heads, int kv_heads, int page,
-    int cores, bool upstream_split) {
-  constexpr int kGroupedQueryTile = 16;
-  constexpr int kSupportedRatio = 6;
-  constexpr int kSupportedPageSize = 16;
-  constexpr int kNarrowHeadLimit = 4;
-  constexpr int kGuardedWideCores = 10;
-  constexpr int kGuardedWideGroupsPerCore = 18;
-  constexpr double kGuardedWideWorkPerCore = 16384;
-  constexpr int kWideGroupsPerCore = 48;
-  constexpr double kSaturatedWorkPerCore = 65536;
-  constexpr int kDenseGroupsPerCore = 32;
-  constexpr double kDenseFullFraction = .95;
-  constexpr double kAdmissionMargin = .5;
-  constexpr double kTailReserveWeight = 8;
+inline size_t gqa_kv_splits_threadgroup_bytes(
+    int sub_group, int kv_splits, int head_size) {
+  if (kv_splits <= 1) return 0;
+  const size_t raw = static_cast<size_t>(sub_group) *
+      static_cast<size_t>(kv_splits) *
+      static_cast<size_t>(2 + head_size) * sizeof(float);
+  return (raw + 15) & ~size_t(15);
+}
 
-  if (q <= 1 || prefix < 0 || heads <= 0 || kv_heads <= 0 ||
-      heads % kv_heads || cores <= 0) return {false, false, 0, 0};
-  const int ratio = heads / kv_heads;
-  if (ratio != kSupportedRatio || page != kSupportedPageSize)
-    return {false, false, 0, 0};
-  const auto baseline = nax_prefill_work(
-      q, prefix, heads, kv_heads, kNaxBQ, upstream_split);
-  const auto full_group = nax_prefill_work(
-      q, prefix, heads, kv_heads, kGroupedQueryTile, true);
-  const double full_work = full_group.fast;
-  const bool measured_stride = (kv_heads & (kv_heads - 1)) == 0;
-  // The wider guarded layout regressed on larger GPUs; keep its 10-core gate.
-  const bool guarded_wide = measured_stride &&
-      cores == kGuardedWideCores && !upstream_split &&
-      int64_t(heads) * (q / kGroupedQueryTile) >=
-          int64_t(kGuardedWideGroupsPerCore) * cores &&
-      full_work >= kGuardedWideWorkPerCore * cores;
-  double memory_work_fraction =
-      std::min(1., full_work / (kSaturatedWorkPerCore * cores));
-  if (guarded_wide) memory_work_fraction = 1.;
-  const int head_limit =
-      int64_t(heads) * (q / kGroupedQueryTile) >=
-          int64_t(kWideGroupsPerCore) * cores ||
-      full_work >= kSaturatedWorkPerCore * cores || guarded_wide
-          ? kSupportedRatio : kNarrowHeadLimit;
-  const bool dense_full = measured_stride && upstream_split &&
-      int64_t(kv_heads) * (q / kGroupedQueryTile) >=
-          int64_t(kDenseGroupsPerCore) * cores &&
-      full_group.fast >= kDenseFullFraction * full_group.issued;
-  const double tail_depth =
-      q % kGroupedQueryTile ? (int64_t(prefix) + q + 31) / 32 : 0;
-  const double threshold = kAdmissionMargin
-      + kTailReserveWeight * cores * (ratio / 2) * tail_depth / baseline.issued;
-  NaxGqaScore best{true, false, -1e300, 0};
-  for (const int heads_per_group : {ratio / 2, ratio}) {
-    if (heads_per_group > head_limit ||
-        (heads_per_group > kNarrowHeadLimit &&
-         int64_t(heads / heads_per_group) * (q / kGroupedQueryTile) < cores))
-      continue;
-    const auto grouped = nax_prefill_work(
-        q, prefix, heads, heads / heads_per_group, kGroupedQueryTile, true);
-    const double head_growth = double(heads_per_group) / kNarrowHeadLimit - 1;
-    const double padding_savings =
-        baseline.issued - baseline.active - grouped.issued + grouped.active;
-    const double critical_savings = std::min(int64_t(cores), int64_t(heads))
-        * ((q % kNaxBQ + kGroupedQueryTile - 1) / kGroupedQueryTile)
-        * baseline.tail_stream
-        - std::min(int64_t(cores), baseline.groups)
-        * heads_per_group * grouped.tail_stream;
-    const double value = upstream_split
-        ? nax_gqa_split_score(baseline, grouped, heads_per_group, head_growth,
-                             padding_savings, critical_savings)
-        : nax_gqa_guarded_score(baseline, grouped, heads, cores, head_growth,
-                               critical_savings, memory_work_fraction);
-    if (dense_full && heads_per_group == kSupportedRatio)
-      return {true, true, value, heads_per_group};
-    if (value > best.value)
-      best = {true, value > threshold, value, heads_per_group};
+inline int select_gqa_sub_group(
+    int num_heads, int num_kv_heads, int kv_splits, int head_size,
+    size_t max_shmem = 16640) {
+  const int full_group = num_heads / num_kv_heads;
+  if (kv_splits > 1) {
+    for (int sg = kGqaMaxSimdgroups / kv_splits; sg >= 1; --sg) {
+      if (num_heads % sg != 0) continue;
+      if (full_group >= 4 && (sg > full_group || full_group % sg != 0)) continue;
+      if (full_group < 4 && (sg < full_group ? full_group % sg != 0
+                                             : (sg > 4 || sg % full_group != 0))) {
+        continue;
+      }
+      if (gqa_kv_splits_threadgroup_bytes(sg, kv_splits, head_size) > max_shmem) {
+        continue;
+      }
+      return sg;
+    }
+    return 0;
   }
-  return best;
+  if (full_group >= 4) {
+    return gqa_group_part(full_group);
+  }
+  return full_group;
 }
 
-inline NaxConfig select_nax_config(
+inline int select_gqa_kv_splits(
     int num_heads, int num_kv_heads, int head_size, int block_size,
-    int query_tokens, int num_seqs, int max_seq_len, int q_block_offset,
-    bool grouped_enabled, bool bf16, bool unmasked, bool upstream_split,
-    int gpu_cores) {
-  // BQ64 mixed suffix offsets cannot address the BQ16 grouped shader.
-  if (!grouped_enabled || !bf16 || !unmasked || head_size != 256 ||
-      num_seqs != 1 || q_block_offset != 0 || query_tokens <= 1 ||
-      max_seq_len < query_tokens) return kNaxBaseline;
-  const auto choice = nax_gqa_work_score(
-      query_tokens, max_seq_len - query_tokens, num_heads, num_kv_heads,
-      block_size, gpu_cores, upstream_split);
-  return choice.admit
-      ? NaxConfig{16, choice.heads_per_tg, 32 * choice.heads_per_tg}
-      : kNaxBaseline;
+    int requests, int64_t visible_bound, int gpu_cores) {
+  if (visible_bound > 384 ||
+      num_kv_heads <= 0 || num_heads <= 0 || requests <= 0) {
+    return 1;
+  }
+  const int cores = std::max(gpu_cores, 14);
+  if (int64_t(requests) * num_heads >= 12LL * cores) return 1;
+  // Keep multi-request batches <= 8.5 KB shmem so 3+ threadgroups co-reside per core.
+  const size_t max_shmem = requests > 2 ? 8448 : 16640;
+  const int64_t num_pages = (visible_bound + block_size - 1) / block_size;
+  // Keep sibling heads in one threadgroup, where they share each KV load,
+  // while that still gives every core a threadgroup. Otherwise, or when only
+  // one head fits and there is nothing to share, split the KV span as far as
+  // the threadgroup allows.
+  int most_splits = 1;
+  for (int splits : {2, 4, 8}) {
+    if (splits > num_pages) continue;
+    const int sub_group = select_gqa_sub_group(
+        num_heads, num_kv_heads, splits, head_size, max_shmem);
+    if (sub_group == 0) continue;
+    most_splits = splits;
+    if (sub_group > 1 && int64_t(requests) * (num_heads / sub_group) >= cores) {
+      return splits;
+    }
+  }
+  return most_splits;
 }
 
-inline constexpr NaxConfig nax_config_for_pipeline(
-    NaxConfig cfg, size_t max_threads) {
-  return cfg.HEADS_PER_TG > 1 && static_cast<size_t>(cfg.NUM_THREADS) > max_threads
-      ? kNaxBaseline : cfg;
+// A KV split walks its tokens serially, like a two-pass partition. Merge in
+// one pass only while each split walks at most one 128-token partition.
+inline bool gqa_kv_splits_cover(int kv_splits, int64_t visible_bound) {
+  return visible_bound <= int64_t(kv_splits) * 128;
+}
+
+inline constexpr int kNaxBQ = 64;        // (token, head) pairs per TG
+inline constexpr int kNaxThreads = 128;  // 4 simdgroups x 32 lanes
+
+inline constexpr int nax_value_slices(int head_size) {
+  return head_size == 512 ? 2 : 1;
+}
+
+// Match first_q_block in utils.metal for both the grid and the decode prefix.
+inline int64_t nax_pair_blocks(int tokens, int group_size, int num_seqs) {
+  return int64_t(tokens) * group_size / kNaxBQ + num_seqs;
 }
 
 inline std::string tiled_name(
@@ -284,7 +189,8 @@ inline std::string tiled_name(
       "_bs" + std::to_string(block_size) +
       "_bq" + std::to_string(cfg.BQ) +
       "_tk" + std::to_string(cfg.TILE_KV) +
-      "_nt" + std::to_string(cfg.NUM_THREADS);
+      "_nt" + std::to_string(cfg.NUM_THREADS) +
+      "_ds" + std::to_string(cfg.D_SPLIT);
 }
 
 inline size_t tiled_shared_bytes(
@@ -296,70 +202,22 @@ inline size_t tiled_shared_bytes(
   // smem_pad/ld MUST match SMEM_PAD/LD in pagedattention_tiled.metal.
   const int smem_pad = 16 / t_size;
   const int ld       = head_size + smem_pad;
-  return static_cast<size_t>(
-      (cfg.BQ + 2 * cfg.TILE_KV) * ld * t_size);  // Q + K + V, padded
-}
-
-inline std::string nax_name(
-    const std::string& dtype, int head_size, int block_size,
-    NaxConfig cfg = kNaxBaseline) {
-  std::string name = "paged_attention_nax_" + dtype +
-      "_hs" + std::to_string(head_size) +
-      "_bs" + std::to_string(block_size);
-  if (cfg.HEADS_PER_TG > 1)
-    name += cfg.HEADS_PER_TG == 6 ? "_gqa6_full" : "_gqa6_sub_full";
-  return name;
-}
-
-// Engage the split while the base decode grid (num_q_heads * num_seqs) stays
-// below ~8 threadgroups per GPU core.  On a 14-core M1 Pro that is 112.  At 8K
-// context with the fixed 512-token (16-way) split, this regime measured:
-// conc=1 -33%, conc=2 -6.7%, conc=4 -5.3%, fading to ~-1.6% (noise) by conc=8 —
-// so the split stays on through ~conc 6 and disengages beyond, where it stops
-// paying.  Scales with core count.
-// (An adaptive runtime split count was tried and reverted: this kernel is
-// memory-bound, so it likes oversubscription — fewer splits hurt, and ~512-token
-// partitions are the sweet spot, so a fixed size + a wider gate is simpler and
-// just as fast.)
-inline constexpr int kDecodeGroupsPerCore = 8;
-
-inline bool should_split_decode(
-    int heads, int query_tokens, int partitions, int gpu_cores) {
-  return heads * query_tokens < gpu_cores * kDecodeGroupsPerCore
-      && partitions >= 2;
-}
-
-inline size_t paged_threadgroup_bytes(
-    int head_size, int block_size, int element_bytes,
-    bool window, int window_rows) {
-  constexpr int NUM_THREADS = 256;
-  constexpr int NUM_SIMD_LANES = 32;
-  constexpr int NUM_WARPS      = NUM_THREADS / NUM_SIMD_LANES;
-  // Window mode widens the per-warp score slices to one BLOCK_SIZE slice
-  // per row and stages the sub-window's query rows after them; the layout
-  // must mirror the kernel's shared_mem carve exactly.
-  const int rows_per_tg = window ? window_rows : 1;
-  int warp_scores_bytes = NUM_WARPS * rows_per_tg * block_size
-                          * static_cast<int>(sizeof(float));
-  int q_window_bytes = window
-      ? window_rows * head_size * element_bytes
-      : 0;
-  int merge_bytes = (2 * NUM_WARPS + NUM_WARPS * head_size)
-                    * static_cast<int>(sizeof(float));
   size_t shmem = static_cast<size_t>(
-      std::max(warp_scores_bytes + q_window_bytes, merge_bytes));
-  shmem = (shmem + 15) & ~size_t(15);
+      (cfg.BQ + 2 * cfg.TILE_KV) * ld * t_size);  // Q + K + V, padded
+  if (cfg.D_SPLIT > 1) {
+    // Partial-S exchange: [BQ/8 row groups][D_SPLIT][TILE_KV/8] fp32 8×8
+    // fragments (mirrors S_xchg in pagedattention_tiled.metal).
+    shmem += static_cast<size_t>(
+        (cfg.BQ / 8) * cfg.D_SPLIT * (cfg.TILE_KV / 8) * 64 * sizeof(float));
+  }
   return shmem;
 }
 
-inline std::string paged_name(
-    const std::string& dtype, const std::string& k_cache_dtype,
-    const std::string& v_cache_dtype, int head_size, int block_size,
-    int partition_size) {
-  return "paged_attention_" + dtype + "_cache_" + k_cache_dtype + "_" + v_cache_dtype +
+inline std::string nax_name(
+    const std::string& dtype, int head_size, int block_size) {
+  return "paged_attention_nax_" + dtype +
       "_hs" + std::to_string(head_size) +
-      "_bs" + std::to_string(block_size) +
-      "_nt256_nsl32_ps" + std::to_string(partition_size);
+      "_bs" + std::to_string(block_size);
 }
 
 inline std::string reshape_and_cache_name(

@@ -43,6 +43,16 @@ number of decode rows in an actual scheduler step. Synthetic prompts help
 control workload size; use representative prompts as well when content affects
 the work, particularly speculative acceptance or MoE routing.
 
+With `--ignore-eos` and one output length, concurrent closed-loop requests
+that start together finish on the same decode step, and their replacements
+then arrive and prefill together, which inflates target-only TTFT.
+Speculative decoding staggers requests because accepted lengths differ, so the
+two arms run under different arrival patterns. For concurrent comparisons, vary
+the output length with the same seed in each arm, for example
+`--random-range-ratio '{"input": 0, "output": 0.5}'` with the random dataset,
+or per-prompt `output_tokens` with `--dataset-name custom --custom-output-len -1`.
+Otherwise state the fixed length next to any TTFT result.
+
 Setting `VLLM_ENABLE_V1_MULTIPROCESSING=0` changes the engine process topology
 and can change CPU/GPU overlap and throughput. `LLM(...)` does not itself imply
 that this setting is off. Offline measurements remain useful when labeled with
@@ -92,21 +102,12 @@ length range; requested lengths alone may not describe the executed workload.
 Disable prefix caching for uncached comparisons, as above, or deliberately
 control the cached prefixes in both arms.
 
-For a [GQA decode](gqa-decode.md) comparison, start one server with
-`VLLM_METAL_DISABLE_GQA_DECODE=0` and a separate server with
-`VLLM_METAL_DISABLE_GQA_DECODE=1`, keeping all other settings identical. Run
-them sequentially and stop the previous server and its workers before starting
-the next arm. Zero allows normal selection; it does not force GQA or a specific
-partition, and both arms can legitimately use the same fallback.
-
-Verify the executed path in the worker that runs attention. For GQA, follow
-the [dispatch diagnostic procedure](gqa-decode.md#validation): opt in while
-evaluation is idle, evaluate the operation, then read the recorded family and
-partition. A selector query is not execution evidence. The getters record the
-last process-wide dispatch, not a per-request or per-layer trace; under
-concurrency, use a separate controlled route check or a suitably scoped trace.
-Keep diagnostics consistent between arms and perform expensive
-[GPU captures](profiling.md) separately from throughput measurements.
+To verify the route in an idle worker, get `ops` from `vllm_metal.metal.get_ops()`
+and save the previous setting returned by `ops._set_paged_dispatch_diagnostics(True)`.
+Evaluate one attention call. For pure decode, `ops.last_paged_dispatch()` reports
+`gqa_decode` when the producer ran. For a mixed batch, `ops.last_gqa_num_requests()`
+counts the decode rows that used GQA. Restore the previous setting after the check.
+Run these diagnostics and [GPU captures](profiling.md) separately from timing.
 
 Numerical attention tests, actual dispatch and serving speed are separate
 evidence. Natural generations can diverge even with greedy sampling; for

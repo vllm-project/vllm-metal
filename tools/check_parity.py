@@ -53,17 +53,23 @@ def mlx_generate(
     from vllm_metal.compat import (
         _patch_mlx_lm_minicpm4_model_type,
         _patch_transformers_exaone4_config,
+        _register_qwen4_moe_config,
     )
 
     _patch_transformers_exaone4_config()
     _patch_mlx_lm_minicpm4_model_type()
+    _register_qwen4_moe_config()
     # Mirror the server, which passes the setting to the tokenizer only.
     if reference_backend == "mlx-vlm":
         from mlx_vlm.generate.ar import generate_step
         from mlx_vlm.utils import load_model
         from transformers import AutoTokenizer
 
-        model = load_model(Path(model_path))
+        model = load_model(Path(model_path), lazy=True)
+        lm = getattr(model, "language_model", model)
+        for layer in getattr(getattr(lm, "model", lm), "layers", ()):
+            mx.eval(layer.parameters())
+        mx.eval(model.parameters())
         tokenizer = AutoTokenizer.from_pretrained(
             model_path, trust_remote_code=trust_remote_code
         )
@@ -143,7 +149,7 @@ def serving(
     model: str,
     max_model_len: int,
     max_num_seqs: int,
-    gpu_memory_utilization: float,
+    gpu_memory_utilization: float | None,
     log_path: Path,
     env: dict,
     additional_config: str | None = None,
@@ -173,8 +179,6 @@ def serving(
                 str(max_model_len),
                 "--max-num-seqs",
                 str(max_num_seqs),
-                "--gpu-memory-utilization",
-                str(gpu_memory_utilization),
                 (
                     "--enable-prefix-caching"
                     if prefix_caching
@@ -183,6 +187,11 @@ def serving(
                 "--generation-config",
                 "vllm",
             ]
+            + (
+                ["--gpu-memory-utilization", str(gpu_memory_utilization)]
+                if gpu_memory_utilization is not None
+                else []
+            )
             + (["--trust-remote-code"] if trust_remote_code else [])
             + (["--additional-config", additional_config] if additional_config else [])
             + (
@@ -284,9 +293,9 @@ def check_parity(
     reference = json.loads(reference_path.read_text())
     max_model_len = max(len(row["input_ids"]) for row in reference) + max_tokens
     # vllm-metal reads a GGUF model's config from --tokenizer.
-    tokenizer_args = (
-        ["--tokenizer", reference_model] if reference_model != model else None
-    )
+    server_args = ["--tokenizer", reference_model] if reference_model != model else []
+    if top_k is not None:
+        server_args.extend(["--max-logprobs", str(top_k)])
     passed = True
     print("Starting vLLM server...", flush=True)
     with serving(
@@ -299,7 +308,7 @@ def check_parity(
         additional_config,
         trust_remote_code,
         speculative_config=speculative_config,
-        extra_args=tokenizer_args,
+        extra_args=server_args,
     ) as base_url:
         for size in batch_sizes:
             print(f"Prompts/request: {size}", flush=True)
@@ -498,7 +507,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--additional-config",
-        help="JSON passed to vllm serve --additional-config (serving side only)",
+        help="JSON object passed to the server or both --method engines",
     )
     parser.add_argument("--generate-reference", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -513,8 +522,8 @@ def main() -> None:
     ):
         parser.error("--speculative-config must be a JSON object")
     if args.method is not None:
-        if args.reference_backend != "mlx-lm":
-            parser.error("--method requires the mlx-lm reference backend")
+        if args.audit_continuations and args.reference_backend != "mlx-lm":
+            parser.error("--audit-continuations requires the mlx-lm reference backend")
         if args.speculative_config is not None:
             parser.error("--method cannot be combined with --speculative-config")
         if os.environ.get("VLLM_METAL_BACKEND", "mlx") != "mlx":

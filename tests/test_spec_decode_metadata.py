@@ -11,11 +11,11 @@ import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
 )
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 
 
 def _state(token_ids: list[int], block_ids: list[int]) -> SimpleNamespace:
@@ -43,7 +43,6 @@ def _scheduler_output(
     *,
     scheduled_spec_decode_tokens: dict[str, list[int]],
     num_scheduled_tokens: dict[str, int] | None = None,
-    num_invalid_spec_tokens: dict[str, int] | None = None,
 ) -> SchedulerOutput:
     num_scheduled = num_scheduled_tokens or {
         req_id: len(tokens) + 1
@@ -56,10 +55,8 @@ def _scheduler_output(
         total_num_scheduled_tokens=sum(num_scheduled.values()),
         scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
         scheduled_encoder_inputs={},
-        num_common_prefix_blocks=[],
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
-        num_invalid_spec_tokens=num_invalid_spec_tokens,
     )
 
 
@@ -99,8 +96,6 @@ class TestPagedDecodeSegment:
         assert segment.req_id == "r0"
         assert segment.input_token_ids == (9,)
         assert segment.draft_token_ids == ()
-        assert segment.draft_verification_rows == ()
-        assert segment.bonus_row == 0
 
         with pytest.raises(FrozenInstanceError):
             segment.start_row = 1  # type: ignore[misc]
@@ -123,8 +118,6 @@ class TestBuildPagedDecodeSegments:
         assert segment.draft_token_ids == ()
         assert segment.cache_start_pos == 7
         assert segment.block_ids == ((41, 42),)
-        assert segment.draft_verification_rows == ()
-        assert segment.bonus_row == 0
 
     def test_single_row_decode_uses_len_minus_one_fallback(self) -> None:
         segments = SpeculativeDecodeController().build_decode_segments(
@@ -147,8 +140,6 @@ class TestBuildPagedDecodeSegments:
         assert segment.num_query_tokens == 3
         assert segment.draft_token_ids == (23, 24)
         assert segment.start_row == 0
-        assert segment.draft_verification_rows == (0, 1)
-        assert segment.bonus_row == 2
 
     def test_mixed_batch_uses_cumulative_start_rows(self) -> None:
         segments = SpeculativeDecodeController().build_decode_segments(
@@ -166,10 +157,11 @@ class TestBuildPagedDecodeSegments:
 
         assert [segment.start_row for segment in segments] == [0, 1, 4]
         assert [segment.num_query_tokens for segment in segments] == [1, 3, 2]
-        assert segments[1].draft_verification_rows == (1, 2)
-        assert segments[1].bonus_row == 3
-        assert segments[2].draft_verification_rows == (4,)
-        assert segments[2].bonus_row == 5
+        assert [segment.draft_token_ids for segment in segments] == [
+            (),
+            (21, 22),
+            (31,),
+        ]
 
     def test_rejects_handoff_for_request_outside_decode_set(self) -> None:
         with pytest.raises(ValueError, match="outside the current decode set"):
@@ -329,33 +321,10 @@ class TestSpecDecodePolicy:
                 speculative_config=SimpleNamespace(method="ngram"),
             )
 
-    def test_hybrid_rejects_scheduler_invalid_spec_tokens(self) -> None:
-        with pytest.raises(NotImplementedError, match="scheduler-invalid"):
-            SpeculativeDecodeController().validate_supported(
-                _scheduler_output(
-                    scheduled_spec_decode_tokens={"r0": [-1]},
-                    num_invalid_spec_tokens={"r0": 1},
-                ),
-                [("r0", _request_state())],
-                is_hybrid=True,
-                speculative_config=SimpleNamespace(method="ngram"),
-            )
-
     def test_rejects_invalid_draft_token_sentinel(self) -> None:
         with pytest.raises(NotImplementedError, match="invalid draft-token"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [7, -1]}),
-                [("r0", _request_state())],
-                is_hybrid=False,
-            )
-
-    def test_rejects_scheduler_invalid_spec_tokens(self) -> None:
-        with pytest.raises(NotImplementedError, match="scheduler-invalid"):
-            SpeculativeDecodeController().validate_supported(
-                _scheduler_output(
-                    scheduled_spec_decode_tokens={"r0": [-1]},
-                    num_invalid_spec_tokens={"r0": 1},
-                ),
                 [("r0", _request_state())],
                 is_hybrid=False,
             )
@@ -573,16 +542,14 @@ class TestSchedulerPaddedDrafts:
         assert active == {}
 
     @pytest.mark.parametrize(
-        ("spec_tokens", "num_scheduled", "invalid_counts"),
+        ("spec_tokens", "num_scheduled"),
         [
-            ([7, 8], None, None),
-            ([-1, -1], None, {"r0": 2}),
-            ([-2, -2], None, None),
-            ([-1, -1], {"r0": 5}, None),
+            ([7, 8], None),
+            ([-2, -2], None),
+            ([-1, -1], {"r0": 5}),
         ],
         ids=[
             "real_drafts",
-            "grammar_rejected",
             "foreign_sentinel",
             "mismatched_accounting",
         ],
@@ -591,12 +558,10 @@ class TestSchedulerPaddedDrafts:
         self,
         spec_tokens: list[int],
         num_scheduled: dict[str, int] | None,
-        invalid_counts: dict[str, int] | None,
     ) -> None:
         scheduler_output = _scheduler_output(
             scheduled_spec_decode_tokens={"r0": spec_tokens},
             num_scheduled_tokens=num_scheduled,
-            num_invalid_spec_tokens=invalid_counts,
         )
 
         active = SpeculativeDecodeController.active_spec_decode_tokens(scheduler_output)
@@ -631,4 +596,14 @@ class TestSchedulerPaddedDrafts:
         assert segments[0].num_query_tokens == 1
         assert segments[0].input_token_ids == (9,)
         assert segments[0].draft_token_ids == ()
-        assert segments[0].bonus_row == 0
+        assert segments[0].start_row == 0
+
+
+def test_plain_scheduler_output_without_invalid_token_metadata():
+    """vLLM rc0 removed invalid-token counts, including for plain generation."""
+    output = _scheduler_output(
+        num_scheduled_tokens={"r0": 1}, scheduled_spec_decode_tokens={}
+    )
+    controller = SpeculativeDecodeController()
+    assert controller.active_spec_decode_tokens(output) == {}
+    controller.validate_supported(output, [], is_hybrid=False)

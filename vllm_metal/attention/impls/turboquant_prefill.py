@@ -15,7 +15,6 @@ from vllm_metal.attention.caches.turboquant import (
     prefill_bytes_per_token,
 )
 from vllm_metal.attention.context import PagedAttentionContext
-from vllm_metal.attention.nax_split import NaxTileWork, nax_tile_work
 from vllm_metal.metal.constants import KERNEL_BLOCK_SIZES
 
 if TYPE_CHECKING:
@@ -171,8 +170,6 @@ class _AttentionBatch:
     seq_lens: mx.array
     cu_seqlens_q: mx.array
     max_seq_len: int
-    # KV-tile counts for the NAX pipeline choice (dequantized prefill only).
-    nax_work: NaxTileWork | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -334,7 +331,6 @@ def _turboquant_prefill_plan(
                 meta.seq_lens,
                 meta.cu_seqlens_q,
                 meta.max_seq_len,
-                nax_tile_work(cu_seqlens, ctx.context_lens),
             )
         indices = [q for i in ids for q in range(cu_seqlens[i], cu_seqlens[i + 1])]
         query_order.extend(indices)
@@ -348,7 +344,6 @@ def _turboquant_prefill_plan(
             mx.array(kv_lens, dtype=mx.int32),
             mx.array(cu, dtype=mx.int32),
             max(kv_lens),
-            nax_tile_work(cu, kv_lens),
         )
 
     tables = mx.array([row + [0] * (table_width - len(row)) for row in rows], mx.int32)

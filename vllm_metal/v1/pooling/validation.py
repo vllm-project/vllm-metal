@@ -161,7 +161,7 @@ def validate_pooling_request(
             f"for model={config.label}."
         )
     pooling_backend.validate_params(pooling_params)
-    if new_req.mm_features:
+    if new_req.mm_features and not pooling_backend.capabilities.supports_multimodal:
         raise NotImplementedError(
             "Multimodal pooling inputs are not supported on Metal yet."
         )

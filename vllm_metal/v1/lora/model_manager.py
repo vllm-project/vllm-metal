@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -15,10 +16,15 @@ from vllm.lora.utils import is_in_target_modules
 from vllm.utils.cache import LRUCache
 
 from .layers import (
+    SWITCH_GLU_PROJECTIONS,
+    MLXEmbeddingWithLoRA,
     MLXLinearWithLoRA,
     MLXQuantizedLinearWithLoRA,
+    MLXSwitchGLUWithLoRA,
+    MLXSwitchLinearWithLoRA,
     can_wrap,
     can_wrap_qlora,
+    can_wrap_switch_glu,
 )
 from .peft_loader import LoadedLoRA, LoRALayerWeightsMLX
 from .punica_wrapper import EncoderPunicaWrapperMLX, PunicaWrapperMLX
@@ -28,9 +34,21 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_WrappedModule = MLXLinearWithLoRA | MLXQuantizedLinearWithLoRA
+_WrappedModule = (
+    MLXLinearWithLoRA
+    | MLXQuantizedLinearWithLoRA
+    | MLXEmbeddingWithLoRA
+    | MLXSwitchLinearWithLoRA
+)
 _PreparedLoRAWeights = tuple[mx.array, mx.array, int]
 _PreparedModuleUpdate = tuple[_WrappedModule, _PreparedLoRAWeights | None]
+_EMBEDDING_MODULES = frozenset({"embed_tokens", "lm_head"})
+# PEFT names one module per expert, ``<block>.experts.{e}.<proj>``; mlx_lm
+# stacks them into ``<block>.switch_mlp.<proj>``. Mixtral checkpoints call the
+# projections w1/w2/w3, which mlx_lm's sanitize maps the same way.
+_EXPERT_MODULE = re.compile(r"(?P<block>.+)\.experts\.(?P<expert>\d+)\.(?P<proj>[^.]+)")
+_EXPERT_PROJECTION_ALIASES = {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"}
+_ExpertWeights = dict[tuple[str, str], dict[int, LoRALayerWeightsMLX]]
 
 
 class _PreparedAdapterUpdate(NamedTuple):
@@ -55,18 +73,18 @@ class MLXLoRAModelManager:
         self,
         model: nn.Module,
         lora_config: LoRAConfig,
-        max_num_seqs: int,
-        max_num_batched_tokens: int,
         dtype: mx.Dtype,
         encoder: EncoderLoRATarget | None = None,
     ):
         self.model, self.lora_config = model, lora_config
         self.encoder = encoder
-        self.max_num_seqs, self.max_num_batched_tokens = (
-            max_num_seqs,
-            max_num_batched_tokens,
-        )
         self.dtype = dtype
+        self._disabled_embedding_modules = (
+            _EMBEDDING_MODULES
+            if lora_config.target_modules is None
+            and not lora_config.enable_embedding_modules
+            else frozenset()
+        )
 
         if (
             self.lora_config.max_cpu_loras is not None
@@ -85,9 +103,7 @@ class MLXLoRAModelManager:
         self.lora_index_to_id: list[int | None] = [None] * self.lora_slots
 
         self.modules: dict[str, _WrappedModule] = {}
-        self.punica_wrapper = PunicaWrapperMLX(
-            max_num_batched_tokens, max_num_seqs, self.lora_slots
-        )
+        self.punica_wrapper = PunicaWrapperMLX(max_loras=self.lora_slots)
         self.encoder_punica_wrapper = EncoderPunicaWrapperMLX()
         self._last_mapping: LoRAMapping | None = None
         self._wrap_target_modules()
@@ -112,13 +128,19 @@ class MLXLoRAModelManager:
             )
         wrapped: list[_WrappedModule] = []
         for root, prefix, punica_wrapper in roots:
-            repls = self._wrappable_modules(root, prefix)
+            repls = self._wrappable_modules(root, prefix, punica_wrapper)
             for name, w in repls:
-                w.set_mapping(punica_wrapper)
                 self.modules[prefix + name] = w
                 wrapped.append(w)
             if repls:
                 root.update_modules(tree_unflatten(repls))
+        switch_glus = self._wrappable_switch_glus()
+        for name, glu in switch_glus:
+            for proj_name, proj in glu.lora.items():
+                self.modules[f"{name}.{proj_name}"] = proj
+                wrapped.append(proj)
+        if switch_glus:
+            self.model.update_modules(tree_unflatten(switch_glus))
         if not wrapped:
             raise RuntimeError(
                 "MLXLoRAModelManager found no LoRA target modules to wrap. "
@@ -126,41 +148,76 @@ class MLXLoRAModelManager:
                 "or the selected leaves may not expose a supported linear "
                 "contract for LoRA/QLoRA wrapping."
             )
-        num_plain = sum(1 for w in wrapped if isinstance(w, MLXLinearWithLoRA))
+        # The slot buffers start as lazy zeros. Allocate them now, while the
+        # model loads, so that KV cache sizing counts them as model memory;
+        # otherwise the first activation allocates them out of the KV budget.
+        self._materialize_slots()
+        mx.synchronize()
         logger.info(
             "MLXLoRAModelManager wrapped %d modules (%d plain, %d quantized, "
-            "%d in the multimodal encoder).",
+            "%d embedding, %d MoE expert projections, %d in the multimodal "
+            "encoder).",
             len(wrapped),
-            num_plain,
-            len(wrapped) - num_plain,
+            sum(1 for w in wrapped if isinstance(w, MLXLinearWithLoRA)),
+            sum(1 for w in wrapped if isinstance(w, MLXQuantizedLinearWithLoRA)),
+            sum(1 for w in wrapped if isinstance(w, MLXEmbeddingWithLoRA)),
+            sum(1 for w in wrapped if isinstance(w, MLXSwitchLinearWithLoRA)),
             sum(1 for name in self.modules if self._is_encoder_module(name)),
         )
 
     def _wrappable_modules(
-        self, root: nn.Module, prefix: str
+        self,
+        root: nn.Module,
+        prefix: str,
+        punica_wrapper: PunicaWrapperMLX | EncoderPunicaWrapperMLX,
     ) -> list[tuple[str, _WrappedModule]]:
         targets = self.lora_config.target_modules
+        slots = (self.lora_slots, self.lora_config.max_lora_rank, self.dtype)
         repls: list[tuple[str, _WrappedModule]] = []
         for name, m in root.named_modules():
+            if name.rsplit(".", 1)[-1] in self._disabled_embedding_modules:
+                continue
             if not is_in_target_modules(prefix + name, targets):
                 continue
+            wrapper: _WrappedModule
             if can_wrap(m):
-                wrapper_cls: type[_WrappedModule] = MLXLinearWithLoRA
+                wrapper = MLXLinearWithLoRA(m, *slots)
+                wrapper.set_mapping(punica_wrapper)
             elif can_wrap_qlora(m):
-                wrapper_cls = MLXQuantizedLinearWithLoRA
+                wrapper = MLXQuantizedLinearWithLoRA(m, *slots)
+                wrapper.set_mapping(punica_wrapper)
+            elif (
+                root is self.model
+                and name.rsplit(".", 1)[-1] == "embed_tokens"
+                and isinstance(m, (nn.Embedding, nn.QuantizedEmbedding))
+            ):
+                wrapper = MLXEmbeddingWithLoRA(m, *slots, self.punica_wrapper)
             else:
                 continue
-            repls.append(
-                (
-                    name,
-                    wrapper_cls(
-                        m,
-                        self.lora_slots,
-                        self.lora_config.max_lora_rank,
-                        self.dtype,
-                    ),
+            repls.append((name, wrapper))
+        return repls
+
+    def _wrappable_switch_glus(self) -> list[tuple[str, MLXSwitchGLUWithLoRA]]:
+        targets = self.lora_config.target_modules
+        repls: list[tuple[str, MLXSwitchGLUWithLoRA]] = []
+        for name, m in self.model.named_modules():
+            if name.rsplit(".", 1)[-1] != "switch_mlp" or not can_wrap_switch_glu(m):
+                continue
+            lora = {
+                p: MLXSwitchLinearWithLoRA(
+                    getattr(m, p),
+                    self.lora_slots,
+                    self.lora_config.max_lora_rank,
+                    self.dtype,
                 )
-            )
+                for p in SWITCH_GLU_PROJECTIONS
+                if is_in_target_modules(f"{name}.{p}", targets)
+            }
+            if lora:
+                glu = MLXSwitchGLUWithLoRA(
+                    m, lora, self.punica_wrapper, self.lora_slots
+                )
+                repls.append((name, glu))
         return repls
 
     def _is_encoder_module(self, name: str) -> bool:
@@ -184,13 +241,16 @@ class MLXLoRAModelManager:
             )
         self.encoder_punica_wrapper.set_slot(slot)
 
-    def add_adapter(self, adapter: LoadedLoRA) -> bool:
+    def add_adapter(
+        self, adapter: LoadedLoRA, *, require_activation_slot: bool = False
+    ) -> bool:
         if adapter.lora_id in self._registered:
             self._registered.touch(adapter.lora_id)
             return False
 
-        # Validate before eviction so a malformed new adapter cannot destroy a
-        # working cache entry.
+        # Check capacity and weights before evicting a cached adapter.
+        if require_activation_slot:
+            self._next_activation_slot()
         self._prepare_adapter_update(adapter, 0)
 
         if len(self._registered) >= self.capacity:
@@ -198,6 +258,18 @@ class MLXLoRAModelManager:
             self.deactivate_adapter(evicted_id)
         self._registered[adapter.lora_id] = adapter
         return True
+
+    def warn_disabled_embedding_modules(self, adapter: LoadedLoRA) -> None:
+        disabled = self._disabled_embedding_modules.intersection(
+            name.rsplit(".", 1)[-1] for name in adapter.weights
+        )
+        if disabled:
+            logger.warning(
+                "Ignoring weights for disabled embedding modules in LoRA adapter "
+                "ID %d: %s. Enable them with --enable-lora-embedding-modules.",
+                adapter.lora_id,
+                ", ".join(sorted(disabled)),
+            )
 
     def replace_adapter(self, adapter: LoadedLoRA) -> None:
         lora_id = adapter.lora_id
@@ -351,12 +423,37 @@ class MLXLoRAModelManager:
     ) -> _PreparedAdapterUpdate:
         updates: list[_PreparedModuleUpdate] = []
         loaded = 0
+        consumed: set[str] = set()
+        expert_index: _ExpertWeights | None = None
         for name, module in self.modules.items():
+            if isinstance(module, MLXSwitchLinearWithLoRA):
+                if expert_index is None:
+                    expert_index = _index_expert_weights(adapter)
+                experts = _lookup_expert_weights(
+                    adapter, expert_index, name, module.num_experts
+                )
+                if experts is None:
+                    updates.append((module, None))
+                    continue
+                loaded += 1
+                consumed.update(w.module_name for w in experts if w is not None)
+                lora_a, lora_b = _stack_expert_weights(experts, module)
+                updates.append(
+                    (
+                        module,
+                        (
+                            *module.prepare_lora_weights(slot, lora_a, lora_b),
+                            int(lora_a.shape[1]),
+                        ),
+                    )
+                )
+                continue
             weights = _lookup_weights_for_module(adapter, name)
             if weights is None:
                 updates.append((module, None))
                 continue
             loaded += 1
+            consumed.add(weights.module_name)
             lora_a, lora_b = module.prepare_lora_weights(
                 slot,
                 weights.lora_a,
@@ -367,6 +464,29 @@ class MLXLoRAModelManager:
                     module,
                     (lora_a, lora_b, int(weights.lora_a.shape[0])),
                 )
+            )
+        # Upstream applies LoRA to embedding modules and to MoE experts (the
+        # ".experts" names its check_unexpected_modules accepts). Refuse ones
+        # no wrapper consumed rather than serve the adapter without them; Metal
+        # applies expert LoRA only to per-expert modules of SwitchGLU experts.
+        # Modules excluded by the deployment target_modules are dropped, as
+        # upstream does.
+        unsupported = {
+            name
+            for name in adapter.weights.keys() - consumed
+            if (name.rsplit(".", 1)[-1] in _EMBEDDING_MODULES or ".experts" in name)
+            and is_in_target_modules(name, self.lora_config.target_modules)
+            and name.rsplit(".", 1)[-1] not in self._disabled_embedding_modules
+        }
+        if unsupported:
+            # An MoE adapter has one module per expert per layer.
+            patterns = sorted(
+                {re.sub(r"(?<=\.)\d+(?=\.)", "*", n) for n in unsupported}
+            )
+            raise ValueError(
+                f"LoRA adapter {adapter.lora_id} contains weights for "
+                f"{patterns} that this model cannot apply on Metal. "
+                "Use an adapter trained for supported target modules."
             )
         if loaded == 0:
             raise ValueError(
@@ -439,3 +559,76 @@ def _lookup_weights_for_module(
             "one candidate matches."
         )
     return None
+
+
+def _index_expert_weights(adapter: LoadedLoRA) -> _ExpertWeights:
+    """Group the adapter's per-expert modules by ``(block, projection)``."""
+    index: _ExpertWeights = {}
+    for name, weights in adapter.weights.items():
+        if (m := _EXPERT_MODULE.fullmatch(name)) is not None:
+            index.setdefault((m["block"], m["proj"]), {})[int(m["expert"])] = weights
+    return index
+
+
+def _lookup_expert_weights(
+    adapter: LoadedLoRA,
+    index: _ExpertWeights,
+    module_name: str,
+    num_experts: int,
+) -> list[LoRALayerWeightsMLX | None] | None:
+    """Per-expert weights for a wrapped ``<block>.switch_mlp.<proj>``.
+
+    Matches the block like ``_lookup_weights_for_module``: directly, then by a
+    unique trailing suffix.
+    """
+    block, proj = module_name.rsplit(".switch_mlp.", 1)
+    names = (proj, _EXPERT_PROJECTION_ALIASES.get(proj))
+    experts = next((index[k] for n in names if (k := (block, n)) in index), None)
+    if experts is None:
+        matches = [
+            key
+            for key in index
+            if key[1] in names
+            and (key[0].endswith("." + block) or block.endswith("." + key[0]))
+        ]
+        if len(matches) > 1:
+            raise ValueError(
+                f"LoRA adapter {adapter.lora_id} has ambiguous expert matches for "
+                f"wrapped module {module_name!r}: {sorted(matches)}."
+            )
+        if not matches:
+            return None
+        experts = index[matches[0]]
+    if max(experts) >= num_experts:
+        raise ValueError(
+            f"LoRA adapter {adapter.lora_id} has weights for expert {max(experts)} "
+            f"of {module_name!r}, which has {num_experts} experts."
+        )
+    return [experts.get(e) for e in range(num_experts)]
+
+
+def _stack_expert_weights(
+    experts: list[LoRALayerWeightsMLX | None], module: MLXSwitchLinearWithLoRA
+) -> tuple[mx.array, mx.array]:
+    """Stack A ``(E, rank, in)`` and scaled B ``(E, out, rank)``; absent experts are 0."""
+    rank = max(w.rank for w in experts if w is not None)
+    dtype = module.lora_a_stacked.dtype
+    a_parts: list[mx.array] = []
+    b_parts: list[mx.array] = []
+    for w in experts:
+        if w is None:
+            a_parts.append(mx.zeros((rank, module.input_size), dtype))
+            b_parts.append(mx.zeros((module.output_size, rank), dtype))
+            continue
+        if tuple(w.lora_a.shape) != (w.rank, module.input_size) or tuple(
+            w.lora_b.shape
+        ) != (module.output_size, w.rank):
+            raise ValueError(
+                f"MoE expert LoRA weight shape mismatch for {w.module_name!r}: "
+                f"A={tuple(w.lora_a.shape)}, B={tuple(w.lora_b.shape)}; expected "
+                f"A=(rank, {module.input_size}), B=({module.output_size}, rank)"
+            )
+        pad = rank - w.rank
+        a_parts.append(mx.pad(w.lora_a.astype(dtype), [(0, pad), (0, 0)]))
+        b_parts.append(mx.pad((w.lora_b * w.scaling).astype(dtype), [(0, 0), (0, pad)]))
+    return mx.stack(a_parts), mx.stack(b_parts)

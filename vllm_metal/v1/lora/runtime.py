@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -55,30 +56,28 @@ class MetalLoRARuntime:
         self._manager: MetalWorkerLoRAManager | None = None
         self._encoder_enabled = False
         self._requests_by_id: dict[int, LoRARequest] = {}
+        self._step_uses_adapter = False
 
     @property
     def enabled(self) -> bool:
         return self._manager is not None
+
+    @property
+    def step_uses_adapter(self) -> bool:
+        """Whether the step last prepared routes any row through an adapter."""
+        return self._step_uses_adapter
 
     def setup(
         self,
         *,
         model: nn.Module,
         lora_config: LoRAConfig | None,
-        is_stt: bool,
         speculative_decode_enabled: bool,
-        max_num_seqs: int,
-        max_num_batched_tokens: int,
         max_position_embeddings: int | None,
         encoder: EncoderLoRATarget | None = None,
         weights_mapper: WeightsMapper | None = None,
     ) -> None:
         if lora_config is None:
-            return
-        if is_stt:
-            logger.warning(
-                "LoRA is not supported for STT models; ignoring --enable-lora"
-            )
             return
         if speculative_decode_enabled:
             raise NotImplementedError(
@@ -91,8 +90,6 @@ class MetalLoRARuntime:
         self._manager = MetalWorkerLoRAManager(
             model=model,
             lora_config=lora_config,
-            max_num_seqs=max_num_seqs,
-            max_num_batched_tokens=max_num_batched_tokens,
             dtype=TORCH_TO_MLX_DTYPE[lora_config.lora_dtype],
             max_position_embeddings=max_position_embeddings,
             encoder=encoder,
@@ -103,6 +100,14 @@ class MetalLoRARuntime:
     @property
     def encoder_enabled(self) -> bool:
         return self._manager is not None and self._encoder_enabled
+
+    @contextmanager
+    def dummy_mapping(self) -> Iterator[None]:
+        if self._manager is None:
+            yield
+        else:
+            with self._manager.dummy_mapping():
+                yield
 
     @contextmanager
     def encoder_adapter(self, lora_request: LoRARequest | None) -> Iterator[None]:
@@ -126,6 +131,11 @@ class MetalLoRARuntime:
             return False
         added = self._manager.add_adapter(lora_request)
         if added:
+            if lora_request.load_inplace:
+                # load_inplace is a one-shot reload. Cache a copy without it so
+                # prepare_step() does not reload from disk on every step.
+                lora_request = copy.copy(lora_request)
+                lora_request.load_inplace = False
             self._requests_by_id[lora_request.lora_int_id] = lora_request
         return added
 
@@ -168,3 +178,4 @@ class MetalLoRARuntime:
             active_requests.add(lora_request)
         mapping = builder.build() if not builder.is_empty() else None
         self._manager.set_active_adapters(active_requests, mapping)
+        self._step_uses_adapter = bool(active_requests)
