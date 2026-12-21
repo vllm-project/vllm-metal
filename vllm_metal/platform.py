@@ -15,6 +15,7 @@ from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_KEY,
     DSPARK_DRAFT_QUANTIZATION_Q4,
     get_config,
+    set_config,
 )
 from vllm_metal.feature_support import Mode, active_modes, refuse_unserved
 from vllm_metal.hub import HubCache
@@ -569,7 +570,6 @@ class MetalPlatform(Platform):
                 "MetalModelRunner does not return routed experts."
             )
 
-        config = get_config()
         parallel_config = vllm_config.parallel_config
         model_config = vllm_config.model_config
 
@@ -667,7 +667,7 @@ class MetalPlatform(Platform):
                     f"{DSPARK_DRAFT_QUANTIZATION_KEY} requires method='dspark'"
                 )
 
-        turboquant = config.with_turboquant(add).turboquant
+        config = get_config().with_turboquant(add)
 
         speculative_config = vllm_config.speculative_config
         # vLLM moves a plugin's method name to custom_method and sets method to
@@ -692,7 +692,7 @@ class MetalPlatform(Platform):
         modes = active_modes(
             vllm_config,
             backend=backend,
-            turboquant=turboquant,
+            turboquant=config.turboquant,
             serves_diffusion=serves_diffusion,
         )
         refuse_unserved(modes)
@@ -838,7 +838,7 @@ class MetalPlatform(Platform):
 
         cls._serves_diffusion = serves_diffusion
         if serves_diffusion:
-            cls._check_diffusion_config(vllm_config, turboquant=turboquant)
+            cls._check_diffusion_config(vllm_config)
 
         if model_config is not None and model_config.is_hybrid:
             cache_config = vllm_config.cache_config
@@ -1091,9 +1091,8 @@ class MetalPlatform(Platform):
         # above; spawned engine workers inherit the environment).
         cls._default_mb_per_buffer(vllm_config)
 
-        # Commit TurboQuant onto the process-wide config only after every
-        # fail-fast check passes, so a refused engine cannot leak it.
-        if config.apply_turboquant(add):
+        set_config(config)
+        if config.turboquant:
             logger.info(
                 f"TurboQuant enabled via --additional-config: "
                 f"k_quant={config.k_quant}, v_quant={config.v_quant}"
@@ -1144,9 +1143,7 @@ class MetalPlatform(Platform):
             )
 
     @classmethod
-    def _check_diffusion_config(
-        cls, vllm_config: "VllmConfig", *, turboquant: bool | None = None
-    ) -> None:
+    def _check_diffusion_config(cls, vllm_config: "VllmConfig") -> None:
         """Constrain a block-diffusion LM to what ``DiffusionGemmaRuntime`` serves.
 
         The canvas travels as draft tokens (``num_speculative_tokens ==
@@ -1178,15 +1175,6 @@ class MetalPlatform(Platform):
                 f"--long-prefill-token-threshold ({threshold}) below the "
                 f"canvas_length ({diffusion_config.canvas_length}); raise it "
                 "or leave it unset."
-            )
-        # The decoder's bidirectional canvas needs the mm_prefix kernel or the
-        # recompute, and neither reads a TurboQuant cache: the first denoising
-        # step would fail the engine step. Direct callers omit ``turboquant``
-        # and fall back to the process-wide setting.
-        if get_config().turboquant if turboquant is None else turboquant:
-            raise NotImplementedError(
-                "TurboQuant KV cache is not supported with diffusion models on "
-                'Metal; drop "turboquant" from --additional-config.'
             )
         # The diffusion runtime is text-only. Zero modality limits turn an
         # image/video request into a per-request validation error instead of an

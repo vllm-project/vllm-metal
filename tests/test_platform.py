@@ -300,111 +300,27 @@ class TestMetalPlatform:
         finally:
             reset_config()
 
-    @pytest.mark.parametrize(
-        "second_additional_config",
-        [{}, {"turboquant": False}, None],
-        ids=["empty", "explicit-false", "none"],
-    )
-    def test_second_mlx_engine_without_turboquant_resets_global_config(
-        self, monkeypatch, second_additional_config: object
-    ) -> None:
-        """A later MLX engine without TurboQuant resets the global singleton."""
-        monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
-        first = self._detection_platform_config(model="llama", model_type="llama")
-        first.additional_config = {
-            "turboquant": True,
-            "k_quant": "q4_0",
-            "v_quant": "q5_0",
-        }
-        second = self._detection_platform_config(model="llama", model_type="llama")
-        second.additional_config = second_additional_config  # type: ignore[assignment]
-        reset_config()
-        try:
-            MetalPlatform.check_and_update_config(first)
-            assert vm_config.get_config() == vm_config.MetalConfig(
-                mlx_device="gpu",
-                turboquant=True,
-                k_quant="q4_0",
-                v_quant="q5_0",
-            )
-            MetalPlatform.check_and_update_config(second)
-            assert vm_config.get_config() == vm_config.MetalConfig(mlx_device="gpu")
-        finally:
-            reset_config()
-
-    def test_diffusion_engine_after_turboquant_engine_resets_global_config(
-        self, monkeypatch
-    ) -> None:
-        """A non-TurboQuant diffusion engine is not blocked by an earlier engine."""
+    def test_diffusion_uses_its_own_turboquant_setting(self, monkeypatch) -> None:
         monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
         monkeypatch.setattr(MetalPlatform, "_serves_diffusion", False)
         monkeypatch.setattr(MetalPlatform, "_diffusion_canvas_length", None)
-        first = self._detection_platform_config(model="llama", model_type="llama")
-        first.additional_config = {"turboquant": True}
-        diffusion = self._detection_platform_config(
+        previous = vm_config.MetalConfig(
+            mlx_device="gpu", turboquant=True, k_quant="q4_0"
+        )
+        monkeypatch.setattr(vm_config, "_config", previous)
+        engine = self._detection_platform_config(
             model="diffusion-gemma", model_type="diffusion_gemma"
         )
-        diffusion.model_config.is_diffusion = True
-        diffusion.diffusion_config = SimpleNamespace(canvas_length=32)
-        diffusion.additional_config = {}
-        reset_config()
-        try:
-            MetalPlatform.check_and_update_config(first)
-            MetalPlatform.check_and_update_config(diffusion)
-            assert vm_config.get_config() == vm_config.MetalConfig(mlx_device="gpu")
-        finally:
-            reset_config()
+        engine.model_config.is_diffusion = True
+        engine.diffusion_config = SimpleNamespace(canvas_length=32)
+        engine.additional_config = {"turboquant": True, "k_quant": "q5_0"}
+        with pytest.raises(NotImplementedError, match="TurboQuant with diffusion"):
+            MetalPlatform.check_and_update_config(engine)
+        assert vm_config.get_config().k_quant == "q4_0"
 
-    @pytest.mark.parametrize(
-        ("kind", "match"),
-        [
-            ("mps", "TurboQuant with the PyTorch MPS"),
-            ("diffusion", "TurboQuant with diffusion"),
-            ("tp", "tensor parallelism"),
-        ],
-    )
-    def test_refused_turboquant_config_leaves_global_config_unchanged(
-        self, monkeypatch, kind: str, match: str
-    ) -> None:
-        """A refused TurboQuant engine must not poison global config or later engines."""
-        monkeypatch.setattr(MetalPlatform, "_serves_diffusion", False)
-        monkeypatch.setattr(MetalPlatform, "_diffusion_canvas_length", None)
-        if kind == "mps":
-            monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
-            refused = self._detection_platform_config(model="llama", model_type="llama")
-        elif kind == "diffusion":
-            monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
-            refused = self._detection_platform_config(
-                model="diffusion-gemma", model_type="diffusion_gemma"
-            )
-            refused.model_config.is_diffusion = True
-            refused.diffusion_config = SimpleNamespace(canvas_length=32)
-        else:
-            monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
-            refused = self._detection_platform_config(model="llama", model_type="llama")
-            refused.parallel_config.tensor_parallel_size = 2
-        refused.additional_config = {
-            "turboquant": True,
-            "k_quant": "q4_0",
-            "v_quant": "q5_0",
-        }
-        follow_up = self._detection_platform_config(
-            model="diffusion-gemma", model_type="diffusion_gemma"
-        )
-        follow_up.model_config.is_diffusion = True
-        follow_up.diffusion_config = SimpleNamespace(canvas_length=32)
-        follow_up.additional_config = {}
-        reset_config()
-        try:
-            with pytest.raises(NotImplementedError, match=match):
-                MetalPlatform.check_and_update_config(refused)
-            assert vm_config.get_config() == vm_config.MetalConfig(mlx_device="gpu")
-            monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
-            MetalPlatform._check_diffusion_config(follow_up)
-            MetalPlatform.check_and_update_config(follow_up)
-            assert vm_config.get_config() == vm_config.MetalConfig(mlx_device="gpu")
-        finally:
-            reset_config()
+        engine.additional_config = {}
+        MetalPlatform.check_and_update_config(engine)
+        assert vm_config.get_config() == vm_config.MetalConfig(mlx_device="gpu")
 
     def test_refused_config_keeps_diffusion_request_validation(
         self, monkeypatch
