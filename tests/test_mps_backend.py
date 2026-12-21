@@ -16,6 +16,8 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.sample import sampler, states
 from vllm.v1.worker.gpu.states import RequestState
 
+from tests.mps_worker import MPSWorker
+from tests.test_native_sampling import _check_mps_sampler_against_upstream
 from vllm_metal.pytorch_backend.bindings import install, register_kernel_overrides
 from vllm_metal.pytorch_backend.input_ops import post_update
 from vllm_metal.pytorch_backend.sampling import apply_top_k_top_p
@@ -29,6 +31,16 @@ pytestmark = pytest.mark.skipif(
 def state():
     install()
     return RequestState(4, 64, 16, 0, 64, torch.device("mps"))
+
+
+@pytest.fixture(scope="module")
+def mps_worker():
+    """Share one fresh MPS worker across the integration checks in this module."""
+    worker = MPSWorker()
+    try:
+        yield worker
+    finally:
+        worker.close()
 
 
 @pytest.mark.parametrize("num_groups", [1, 2])
@@ -577,10 +589,8 @@ def test_mps_logprobs(num_logprobs):
     )
 
 
-def test_prompt_logprobs_match_cpu_reference(run_in_spawn_process, monkeypatch):
-    monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
-    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "0")
-    run_in_spawn_process(_check_prompt_logprobs)
+def test_prompt_logprobs_match_cpu_reference(mps_worker):
+    mps_worker.run(_check_prompt_logprobs)
 
 
 def _check_prompt_logprobs():
@@ -699,13 +709,9 @@ def test_vision_encoder_attention_runs_on_mps():
 
 
 @pytest.mark.parametrize("logprobs", [None, 5])
-def test_chunked_verification_matches_full_batch(
-    run_in_spawn_process, monkeypatch, logprobs
-):
-    """Verify fixed logits in a fresh worker, before other kernels are loaded."""
-    monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
-    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "0")
-    run_in_spawn_process(_check_chunked_verification, logprobs)
+def test_chunked_verification_matches_full_batch(mps_worker, logprobs):
+    """Verify fixed logits in a fresh worker."""
+    mps_worker.run(_check_chunked_verification, logprobs)
 
 
 def _check_chunked_verification(logprobs):
@@ -800,8 +806,8 @@ def _check_chunked_verification(logprobs):
         assert chunked_scores.cu_num_generated_tokens == scores.cu_num_generated_tokens
 
 
-def test_eagle3_draft_decode_inputs_run_on_mps(run_in_spawn_process):
-    run_in_spawn_process(_check_eagle3_draft_decode_inputs)
+def test_eagle3_draft_decode_inputs_run_on_mps(mps_worker):
+    mps_worker.run(_check_eagle3_draft_decode_inputs)
 
 
 def _check_eagle3_draft_decode_inputs():
@@ -1068,11 +1074,9 @@ def test_gdn_state_carries_across_chunked_prefill_and_decode(pooled):
     )
 
 
-def test_seeded_sampling_preserves_distribution_and_batch_isolation(
-    run_in_spawn_process,
-):
+def test_seeded_sampling_preserves_distribution_and_batch_isolation(mps_worker):
     # vLLM registers overrides at worker startup, before optional libraries load.
-    run_in_spawn_process(_check_seeded_sampling)
+    mps_worker.run(_check_seeded_sampling)
 
 
 def _check_seeded_sampling():
@@ -1110,8 +1114,8 @@ def _check_seeded_sampling():
     assert greedy.eq(1024).all()
 
 
-def test_mrv2_sampling_filters_preserve_request_mapping(run_in_spawn_process):
-    run_in_spawn_process(_check_mrv2_sampling_filters)
+def test_mrv2_sampling_filters_preserve_request_mapping(mps_worker):
+    mps_worker.run(_check_mrv2_sampling_filters)
 
 
 def _check_mrv2_sampling_filters():
@@ -1187,11 +1191,14 @@ def _check_mrv2_sampling_filters():
 )
 @pytest.mark.parametrize("sampling_module", ["sampler", "states"])
 def test_mps_sampling_filter_matches_upstream_on_padded_rows_without_sort(
-    run_in_spawn_process, filters, sampling_module
+    mps_worker, filters, sampling_module
 ):
-    run_in_spawn_process(
-        _check_mps_sampling_filter_on_padded_rows, filters, sampling_module
-    )
+    mps_worker.run(_check_mps_sampling_filter_on_padded_rows, filters, sampling_module)
+
+
+def test_mps_sampler_matches_upstream_with_padding(mps_worker):
+    """Padded MPS rows preserve upstream draws and token-ID ties."""
+    mps_worker.run(_check_mps_sampler_against_upstream)
 
 
 def _check_mps_sampling_filter_on_padded_rows(filters, sampling_module):
