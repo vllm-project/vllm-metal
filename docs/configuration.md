@@ -73,6 +73,14 @@ The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler conf
 The MLX backend supports `--async-scheduling-depth 2` (the default); larger
 depths are rejected. `--masked-token-ids` is not supported on MLX.
 
+## Scoring a prompt suffix
+
+On MLX, use `SamplingParams(prompt_logprobs=0, prompt_logprob_start=19)`
+to score the actual prompt tokens from index 20 onward. Row 19 predicts
+token 20, so the first 20 entries of `prompt_logprobs` are `None`.
+Set `skip_reading_prefix_cache=False` to allow reuse of cached prefix
+blocks before the first scored row when prefix caching is enabled.
+
 ## Full-vocabulary output logprobs
 
 For MLX text generation, set `--max-logprobs -1` to allow full-vocabulary
