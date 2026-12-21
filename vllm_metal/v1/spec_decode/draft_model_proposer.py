@@ -762,7 +762,7 @@ class DraftModelProposer(NoOwnKVProposer):
             ]
             # When the draft fits the window kernel, keep each plan's ingest as
             # ONE merged segment so K/V block loads are shared across its rows;
-            # wider heads fall back to the bitwise-identical expanded layout.
+            # wider heads fall back to the expanded per-token layout.
             prepare_unified(
                 decode_specs,
                 [],

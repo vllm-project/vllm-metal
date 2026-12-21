@@ -664,7 +664,8 @@ def _whole_batch_decode_routing_kwargs(
     ):
         # Multi-request verification window batch: expand each request's causal
         # KV span into per-query-row lengths so skewed windows pack compact
-        # Split-KV scratch without changing partition boundaries.
+        # Split-KV scratch. The lengths can also pick a smaller partition, so
+        # outputs match the expanded layout within tolerance, not bit for bit.
         if ctx.gqa_length_plan is None:
             cu = ctx.cu_seqlens
             row_lens = [
