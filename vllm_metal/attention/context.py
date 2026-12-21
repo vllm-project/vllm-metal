@@ -251,14 +251,12 @@ def prepare_grouped(
         block_sizes: tokens per KV cache block, ordered by scheduler group.
         merge_verify_windows: keep a multi-token decode request as ONE
             cu_seqlens segment (the window-mode layout).  Defaults to
-            False — the expanded per-token layout — because window mode
-            is opt-in runtime policy (the runner passes its
-            merge_verify_windows property); a caller must ask for the
-            merged shape explicitly.  Keep False for models the window
-            path does not serve: MLA native decode and the GDN layers of
-            hybrids admit only one-row decode segments, and heads past
-            PA_WINDOW_MAX_HEAD_SIZE would leave the decode kernel for
-            the tiled one.
+            False — the expanded per-token layout — so callers that
+            verify structural eligibility (the model runner and draft
+            proposer) ask for the merged shape explicitly.  Keep False
+            for models the window path does not serve: TurboQuant
+            compressed caches, MLA native decode, non-GDN hybrids, and
+            heads past PA_WINDOW_MAX_HEAD_SIZE.
         tq_prefill_workspace_bytes: allowance already reserved by the worker
             before KV allocation. Defaults to zero, disabling materialization.
         all_rows_consumed: the caller reads (prompt logprobs) or routes (LoRA)

@@ -17,13 +17,12 @@ from tests.scheduler_helpers import track_preemptions_and_resumptions
 
 def _serve_scheduled(
     baseline_path,
-    verify_window,
     method,
     pressure=False,
     draft_topk=None,
     draft_quantization=None,
 ):
-    _spawn_env(verify_window)
+    _spawn_env()
     from vllm import SamplingParams
 
     max_width = DRAFT_WIDTHS[method]
@@ -193,21 +192,18 @@ def _serve_scheduled(
         ("dspark", 64, "q4"),
     ],
 )
-@pytest.mark.parametrize("verify_window", [False, True])
 def test_block_draft_scheduler_width_transitions(
     tmp_path,
     run_in_spawn_process,
-    verify_window,
     method,
     draft_topk,
     draft_quantization,
 ):
     baseline = tmp_path / "target.json"
-    run_in_spawn_process(_serve, "target", baseline, verify_window, label="target")
+    run_in_spawn_process(_serve, "target", baseline, label="target")
     run_in_spawn_process(
         _serve_scheduled,
         baseline,
-        verify_window,
         method,
         False,
         draft_topk,
@@ -217,7 +213,6 @@ def test_block_draft_scheduler_width_transitions(
     run_in_spawn_process(
         _serve_scheduled,
         baseline,
-        verify_window,
         method,
         True,
         draft_topk,

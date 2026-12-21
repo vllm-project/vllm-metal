@@ -234,6 +234,7 @@ class _Attention(nn.Module):
                 meta.block_size,
                 meta.max_seq_len,
                 runtime.plan.windows[visit],
+                window_seqlen_q=ctx.verify_window_q,
                 **_whole_batch_decode_routing_kwargs(ctx, length, ops),
                 sinks=attn.sink_proj(x)[0].astype(mx.float32),
                 relative_bias=_relative_bias(r, attn.rel_proj.astype(x.dtype)).astype(

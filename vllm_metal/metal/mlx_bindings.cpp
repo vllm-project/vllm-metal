@@ -460,7 +460,7 @@ NB_MODULE(_paged_ops, m) {
         "dtype: entry d is added after score scaling/softcap at distance d. "
         "Older keys receive zero bias; causal and window masks still apply. "
         "2-D sinks and relative_bias run on the tiled prefill and GQA decode "
-        "kernels and are rejected with float32 queries.  "
+        "and verification-window kernels and are rejected with float32 queries.  "
         "mm_prefix_ranges is an optional (query rows, 2) int32 array of "
         "inclusive absolute image-block bounds per query row, (-1, -1) "
         "elsewhere (Gemma 4 vision): the tiled prefill kernel unmasks the "
@@ -470,10 +470,10 @@ NB_MODULE(_paged_ops, m) {
         "max_decode_context_len must bound the decode rows' seq_lens: a "
         "mixed batch that splits its decode prefix sizes that prefix's "
         "split-KV work by it rather than by max_seq_len.  "
-        "gqa_length_plan is per-request KV lengths for ordinary decode rows, "
-        "built once per forward with gqa_decode_length_plan; its immutable "
-        "offsets are shared by the nodes. Without it, partitions and scratch "
-        "are sized from max_seq_len.");
+        "gqa_length_plan is per-row KV lengths for ordinary decode or "
+        "verification-window rows, built once per forward with "
+        "gqa_decode_length_plan; its immutable offsets are shared by the "
+        "nodes. Without it, partitions and scratch are sized from max_seq_len.");
 
   m.def(
       "last_paged_dispatch",
