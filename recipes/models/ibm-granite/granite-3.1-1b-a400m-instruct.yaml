@@ -45,7 +45,7 @@ variants:
     vram_minimum_gb: 4
     description: The same weights on the experimental PyTorch MPS backend.
     supported_hardware: [apple_16gb, apple_32gb]
-    extra_args: [--dtype, bfloat16, --no-enable-prefix-caching]
+    extra_args: [--dtype, bfloat16]
     extra_env:
       VLLM_METAL_BACKEND: mps
       PYTORCH_ENABLE_MPS_FALLBACK: "0"
@@ -62,7 +62,7 @@ notes:
       - Both variants were run on an M5 Pro with 24 GB of unified memory at
         `--max-model-len 4096`.
       - MLX is the faster backend for this model. PyTorch MPS runs the experts
-        in PyTorch operations and was run with prefix caching off.
+        in PyTorch operations.
 
 guide: |
   ## Overview
