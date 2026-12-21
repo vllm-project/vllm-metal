@@ -5,7 +5,7 @@ Pure functions: logits in, token IDs out.  No model runner state accessed.
 """
 
 import hashlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import ClassVar, Literal
 
@@ -163,19 +163,6 @@ class SamplingBatch:
     def output_lengths(self) -> list[int]:
         return [len(token_ids) for token_ids in self.output_token_id_lists]
 
-    def generators_are_seeded(self) -> bool:
-        """Whether every torch generator belongs to a seeded row.
-
-        Seeded rows get their generator from :func:`create_request_generator`;
-        on the native path the seed-derived MLX key replaces it. Any other
-        generator is an explicit caller RNG that only torch can honor.
-        """
-        return all(
-            0 <= i < len(self.sampling_params_list)
-            and self.sampling_params_list[i].seed is not None
-            for i in self.generators
-        )
-
     def can_use_native_greedy(self) -> bool:
         """Return whether MLX argmax matches the requested sampling behavior."""
         return self.params_allow_native_greedy(
@@ -215,6 +202,8 @@ class SamplingBatch:
     def params_allow_native_random(
         sampling_params_list: Sequence[SamplingParams],
         output_lengths: Sequence[int] | None = None,
+        *,
+        generator_rows: Iterable[int] = (),
     ) -> bool:
         """Whether the native MLX sampler supports *sampling_params_list*.
 
@@ -226,7 +215,11 @@ class SamplingBatch:
         Sync and deferred seeded keys use the row's output length before
         sampling (see :func:`native_sampling_key`).
         """
-        if not sampling_params_list:
+        if not sampling_params_list or any(
+            not 0 <= i < len(sampling_params_list)
+            or sampling_params_list[i].seed is None
+            for i in generator_rows
+        ):
             return False
         return not SamplingBatch._min_tokens_pending(
             sampling_params_list, output_lengths
@@ -788,13 +781,10 @@ def sample_from_logits(
             return _SamplingResult([int(tokens.item())])
         return _SamplingResult(tokens.tolist())  # type: ignore[arg-type]
 
-    if (
-        next_native_rng_key is not None
-        and not batch.needs_logprobs
-        and batch.generators_are_seeded()
-        and SamplingBatch.params_allow_native_random(
-            batch.sampling_params_list, batch.output_lengths
-        )
+    if next_native_rng_key is not None and SamplingBatch.params_allow_native_random(
+        batch.sampling_params_list,
+        batch.output_lengths,
+        generator_rows=batch.generators,
     ):
         tokens = SamplingBatch.native_sample_tokens(
             logits_2d,

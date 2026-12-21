@@ -4946,6 +4946,33 @@ class TestRequestAdmission:
         assert streams[0] == streams[1]
         assert len(set(streams[0])) > 1
 
+    def test_pipeline_preserves_explicit_torch_generator_fallback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        runner, _ = self._seeded_chunked_prefill(monkeypatch, deferred=True)
+        runner._sampler = Sampler()
+        state = runner._request_states["r"]
+        state.sampling_params = SamplingParams(temperature=0.8)
+        generator = torch.Generator().manual_seed(42)
+        state.generator = generator
+        initial_rng_state = generator.get_state()
+
+        runner.execute_model(
+            self._scheduler_output(
+                None,
+                1,
+                cached_reqs=self._cached_reqs(
+                    state.token_ids, len(state.token_ids) - 1
+                ),
+            )
+        )
+        output = runner.sample_tokens(None)
+
+        assert isinstance(output, ModelRunnerOutput)
+        assert len(output.sampled_token_ids[0]) == 1
+        assert not torch.equal(generator.get_state(), initial_rng_state)
+        assert runner._native_sampling_step == 0
+
     def test_seeded_deferred_decode_matches_sync_after_preemption(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -1788,6 +1788,7 @@ class MetalModelRunner:
         decode_req_ids: list[str] = []
         decode_params: list[SamplingParams] = []
         decode_output_lengths: list[int] = []
+        decode_generator_rows: list[int] = []
         for req_id in cached_reqs.req_ids:
             state = self._request_states.get(req_id)
             if state is None:
@@ -1800,6 +1801,8 @@ class MetalModelRunner:
                 has_mm_decode = True
             decode_req_ids.append(req_id)
             if state.sampling_params is not None:
+                if state.generator is not None:
+                    decode_generator_rows.append(len(decode_params))
                 decode_params.append(state.sampling_params)
                 decode_output_lengths.append(len(state.token_ids) - state.prompt_len)
 
@@ -1844,7 +1847,9 @@ class MetalModelRunner:
                 self._native_sampling_enabled
                 and not states_missing
                 and SamplingBatch.params_allow_native_random(
-                    decode_params, decode_output_lengths
+                    decode_params,
+                    decode_output_lengths,
+                    generator_rows=decode_generator_rows,
                 )
             ),
         )
