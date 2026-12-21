@@ -140,7 +140,7 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   const int64_t out_offset = paged_attention_reduce_offset(
       q_token_idx, head_idx, num_heads, 1, HEAD_SIZE);
   const int64_t stats_offset = use_compact_scratch
-      ? paged_attention_compact_offset(seq_idx, head_idx, num_heads, partition_offsets)
+      ? paged_attention_compact_offset(q_token_idx, head_idx, num_heads, partition_offsets)
       : paged_attention_reduce_offset(
           q_token_idx, head_idx, num_heads, max_num_partitions, 1);
   const int64_t partial_offset = stats_offset * HEAD_SIZE;
@@ -959,6 +959,8 @@ void paged_attention_gqa_window(
     const constant int &q_stride [[buffer(15)]],
     const constant int &kv_block_stride [[buffer(16)]],
     const constant int &kv_head_stride [[buffer(17)]],
+    const device int64_t *partition_offsets
+    [[buffer(18), function_constant(use_compact_scratch)]],
     const constant int &sliding_window [[buffer(19)]],
     const constant int &partition_size
     [[buffer(20), function_constant(use_partitioning)]],
@@ -1260,8 +1262,11 @@ void paged_attention_gqa_window(
       } else if (row_t0[r] < row_tend[r]) {
         const float inv_l = 1.f / (l[r] + kPagedAttentionSoftmaxEpsilon);
         const int64_t pidx =
-            (static_cast<int64_t>(q_row) * num_heads + head_idx) *
-                max_num_partitions +
+            (use_compact_scratch
+                 ? paged_attention_compact_offset(
+                       q_row, head_idx, num_heads, partition_offsets)
+                 : (static_cast<int64_t>(q_row) * num_heads + head_idx) *
+                       max_num_partitions) +
             partition_idx;
         if (lane == 0) {
           max_logits[pidx] = m[r];
@@ -1406,6 +1411,8 @@ instantiate_gqa_decode(half);
       const constant int &q_stride [[buffer(15)]],                            \
       const constant int &kv_block_stride [[buffer(16)]],                     \
       const constant int &kv_head_stride [[buffer(17)]],                      \
+      const device int64_t *partition_offsets                                 \
+      [[buffer(18), function_constant(use_compact_scratch)]],                 \
       const constant int &sliding_window [[buffer(19)]],                      \
       const constant int &partition_size                                      \
       [[buffer(20), function_constant(use_partitioning)]],                    \

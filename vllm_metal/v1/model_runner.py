@@ -545,12 +545,13 @@ class MetalModelRunner:
     def merge_verify_windows(self) -> bool:
         """Whether spec-verify windows stay one cu_seqlens segment.
 
-        Non-hybrid models opt into window mode with
-        VLLM_METAL_SPEC_VERIFY_WINDOW; unsupported shapes keep the expanded
-        per-token layout. Hybrid GDN speculation requires one segment per
-        request for state rollback, so an unsupported window layout must
-        fail instead. The head bound uses the resolved per-layer maximum,
-        since every layer shares the same verify layout.
+        Eligible uncompressed attention models merge verification windows by
+        default; unsupported shapes (TurboQuant compressed caches, MLA, or
+        head sizes above 256) keep the expanded per-token layout. Hybrid GDN
+        speculation requires one segment per request for state rollback, so an
+        unsupported window layout must fail instead. The head bound uses the
+        resolved per-layer maximum, since every layer shares the same verify
+        layout.
         """
         mismatch = self._verify_window_mismatch()
         if (
@@ -572,11 +573,8 @@ class MetalModelRunner:
             # the GDN state scan needs one segment per request (the expanded
             # layout splits a verify window into per-row segments, so request
             # boundaries — and with them the per-request state slots — are
-            # unrecoverable from cu_seqlens). The forced window mode is a
-            # GDN-family capability: the other hybrid state families have no
-            # span staging, and the head bound below applies to the forced
-            # mode just as it does to the opt-in one. The opt-in stays for
-            # non-hybrid models.
+            # unrecoverable from cu_seqlens). Other hybrid state families have
+            # no span staging.
             family = (
                 self.hybrid_runtime_plan.family.label
                 if self.hybrid_runtime_plan is not None
@@ -587,24 +585,13 @@ class MetalModelRunner:
                     "window mode does not support non-GDN hybrid state "
                     f"families (this target is {family!r})"
                 )
-            head_dims = self.head_dim_per_layer
-            max_head_dim = (
-                max(head_dims) if head_dims else self.model_config.get_head_size()
-            )
-            if max_head_dim > PA_WINDOW_MAX_HEAD_SIZE:
-                return (
-                    f"head size {max_head_dim} exceeds the window mode's "
-                    f"{PA_WINDOW_MAX_HEAD_SIZE}"
-                )
-            return None
-        if not envs.VLLM_METAL_SPEC_VERIFY_WINDOW:
-            return "VLLM_METAL_SPEC_VERIFY_WINDOW is off"
-        if self.inkling2_plan is not None:
-            return "window mode does not support Inkling 2 GQA score terms"
-        if self.is_mla:
-            return "window mode does not support MLA models"
-        if self.is_hybrid:
-            return "window mode does not support hybrid models"
+        else:
+            if get_config().turboquant:
+                return "window mode does not support TurboQuant KV caches"
+            if self.is_mla:
+                return "window mode does not support MLA models"
+            if self.is_hybrid:
+                return "window mode does not support hybrid models"
         head_dims = self.head_dim_per_layer
         max_head_dim = (
             max(head_dims) if head_dims else self.model_config.get_head_size()

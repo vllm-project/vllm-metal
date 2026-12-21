@@ -168,13 +168,9 @@ class DraftModelProposer(NoOwnKVProposer):
         self._model_adapter = model_adapter
         self._selective_logits_supported = selective_logits_supported
         self._allow_deferred_zero_k_ingest = allow_deferred_zero_k_ingest
-        # Structural half of the ingest window gate (see `build`); the
-        # operator half (VLLM_METAL_SPEC_VERIFY_WINDOW) is read per call
-        # like the runner's `merge_verify_windows` property.  The same
-        # env governs the target's verify layout and this ingest layout;
-        # each side still applies its own structural gate, so an
-        # ineligible target does not block an eligible draft (or vice
-        # versa).
+        # Structural ingest window gate (see `build`): eligible draft models
+        # (head_dim <= PA_WINDOW_MAX_HEAD_SIZE) merge committed-token ingest
+        # independently of the target's verify layout.
         self._merge_ingest_windows = merge_ingest_windows
         # Resolve once during drafter construction so invalid values fail before serving.
         self._ingest_chunk = envs.VLLM_METAL_SPEC_INGEST_CHUNK
@@ -328,13 +324,7 @@ class DraftModelProposer(NoOwnKVProposer):
         )
 
     def _ingest_window_mismatch(self) -> str | None:
-        """Why committed-token ingest stays expanded, or ``None`` when it merges.
-
-        The same switch as the target's verify windows, read per call; the
-        structural half is the head bound resolved in ``build``.
-        """
-        if not envs.VLLM_METAL_SPEC_VERIFY_WINDOW:
-            return "VLLM_METAL_SPEC_VERIFY_WINDOW is off"
+        """Why committed-token ingest stays expanded, or ``None`` when it merges."""
         if not self._merge_ingest_windows:
             return _INGEST_HEAD_MISMATCH
         return None
@@ -769,12 +759,9 @@ class DraftModelProposer(NoOwnKVProposer):
                 (plan.block_ids, plan.draft_seq_len, len(plan.ingest_tokens))
                 for plan in plans
             ]
-            # Same opt-in as the target's verify path (#534): when the
-            # operator sets VLLM_METAL_SPEC_VERIFY_WINDOW and the draft
-            # fits the window kernel, keep each plan's ingest as ONE
-            # merged segment so K/V block loads are shared across its
-            # rows; otherwise the expanded per-token layout below is
-            # bit-for-bit the pre-window behavior.
+            # When the draft fits the window kernel, keep each plan's ingest as
+            # ONE merged segment so K/V block loads are shared across its rows;
+            # wider heads fall back to the bitwise-identical expanded layout.
             prepare_unified(
                 decode_specs,
                 [],

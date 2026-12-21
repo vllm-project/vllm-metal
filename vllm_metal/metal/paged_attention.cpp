@@ -641,7 +641,7 @@ static void plan_gqa_decode_or_window(
       m.sliding_window, m.force_gqa, m.forced_gqa_partition_size,
       /*strict_planner_query=*/false,
       /*allow_kv_splits=*/known_one_token_per_seq,
-      /*allow_compact=*/known_one_token_per_seq);
+      /*allow_compact=*/known_one_token_per_seq || is_window);
   if (!admission.supported) {
     throw std::invalid_argument(
         "paged attention requires num_heads divisible by num_kv_heads, "
@@ -660,8 +660,8 @@ static void plan_gqa_decode_or_window(
   plan.gqa_varlen_q = !known_one_token_per_seq;
   plan.partition = admission.partitions > 1;
   plan.gqa_window = m.sliding_window >= 0 ? m.sliding_window : -1;
-  plan.compact = !is_window && admission.offsets != nullptr;
-  plan.offsets = is_window ? nullptr : std::move(admission.offsets);
+  plan.compact = admission.offsets != nullptr;
+  plan.offsets = std::move(admission.offsets);
 }
 
 template <typename PrepareDecode, typename PrepareEncoder,
@@ -744,7 +744,7 @@ static PagedAttentionPlan select_paged_attention_route(
         "mm_prefix ranges and block_anchored_window need the tiled prefill "
         "kernel, but this batch was routed to the per-token kernel");
   }
-  if (gqa_score_terms && has_prefill) {
+  if (gqa_score_terms && has_prefill && !window_batch) {
     throw std::invalid_argument(
         "2-D sinks and relative_bias prefill need the tiled prefill kernel, "
         "but this batch was routed to the per-token kernel");
@@ -795,62 +795,82 @@ array make_paged_attention_temp(
   return a;
 }
 
-static void dispatch_paged_attention_gqa_decode(
+static void dispatch_paged_attention_gqa(
     const PagedAttentionArrays& arrays, const PagedAttentionMetadata& metadata,
     const PagedAttentionPlan& plan, const PagedAttentionEncoding& encoding,
     MTL::ComputePipelineState* gqa_rkernel) {
   auto& enc = *encoding.encoder;
+  const bool is_window = plan.route == PagedAttentionRoute::GqaWindow;
   const int gqa_num_partitions = static_cast<int>(plan.gqa_partitions);
   record_paged_dispatch(
-      PagedDispatch::GqaDecode, plan.gqa_partition_size, plan.num_seqs,
-      gqa_num_partitions);
+      is_window ? PagedDispatch::GqaWindow : PagedDispatch::GqaDecode,
+      plan.gqa_partition_size, plan.num_seqs, gqa_num_partitions);
   const bool use_partitioning = plan.partition;
-  const int kv_splits = use_partitioning ? 1 : plan.gqa_kv_splits;
+  const int kv_splits = (is_window || use_partitioning) ? 1 : plan.gqa_kv_splits;
   const bool producer_sinks = !use_partitioning && metadata.use_sinks;
   const bool producer_query_sinks = producer_sinks && metadata.query_sinks;
   const bool use_softcap = metadata.softcap > 0.f;
-  const bool use_varlen_q = plan.gqa_varlen_q;
+  const bool use_varlen_q = !is_window && plan.gqa_varlen_q;
   const bool unit_stride = kernels::gqa_use_unit_stride(
       metadata.num_heads, metadata.num_kv_heads, metadata.head_size);
   const int bias_extent = arrays.relative_bias
       ? static_cast<int>(arrays.relative_bias->shape(2))
       : 0;
-  std::string name = gqa_decode_kernel_name(
-      encoding.dt, metadata.head_size, metadata.block_size);
+  std::string name = is_window
+      ? kernels::gqa_window_name(
+            encoding.dt, metadata.head_size, metadata.block_size)
+      : gqa_decode_kernel_name(
+            encoding.dt, metadata.head_size, metadata.block_size);
   std::string hash = name
       + (use_partitioning ? "_p1" : "_p0")
-      + "_ks" + std::to_string(kv_splits)
+      + (is_window ? "" : ("_ks" + std::to_string(kv_splits)))
       + (plan.compact ? "_compact1" : "_compact0")
       + std::string("_sk") + (producer_sinks ? "1" : "0")
       + "_qs" + (producer_query_sinks ? "1" : "0")
       + "_sc" + (use_softcap ? "1" : "0")
-      + "_vq" + (use_varlen_q ? "1" : "0")
+      + (is_window ? "" : (std::string("_vq") + (use_varlen_q ? "1" : "0")))
       + "_us" + (unit_stride ? "1" : "0")
       + "_rb" + std::to_string(bias_extent);
-  const size_t max_shmem = plan.total_q_tokens > 2 ? 8448 : 16640;
+  const size_t max_shmem =
+      (!is_window && plan.total_q_tokens > 2) ? 8448 : 16640;
   const int sub_group = kernels::select_gqa_sub_group(
       metadata.num_heads, metadata.num_kv_heads, kv_splits,
       metadata.head_size, max_shmem);
   const int num_head_groups = (metadata.num_heads + sub_group - 1) / sub_group;
   const int num_threads = 32 * sub_group * kv_splits;
-  auto* gkernel = encoding.device->get_kernel(
-      name, encoding.library, hash,
-      {{&use_partitioning,     MTL::DataType::DataTypeBool, NS::UInteger(10)},
-       {&kv_splits,            MTL::DataType::DataTypeInt,  NS::UInteger(15)},
-       {&producer_sinks,       MTL::DataType::DataTypeBool, NS::UInteger(40)},
-       {&plan.compact,         MTL::DataType::DataTypeBool, NS::UInteger(130)},
-       {&bias_extent,          MTL::DataType::DataTypeInt,  NS::UInteger(140)},
-       {&producer_query_sinks, MTL::DataType::DataTypeBool, NS::UInteger(141)},
-       {&use_softcap,          MTL::DataType::DataTypeBool, NS::UInteger(160)},
-       {&use_varlen_q,         MTL::DataType::DataTypeBool, NS::UInteger(170)},
-       {&unit_stride,          MTL::DataType::DataTypeBool, NS::UInteger(180)}});
+  auto* gkernel = is_window
+      ? encoding.device->get_kernel(
+            name, encoding.library, hash,
+            {{&use_partitioning,     MTL::DataType::DataTypeBool, NS::UInteger(10)},
+             {&producer_sinks,       MTL::DataType::DataTypeBool, NS::UInteger(40)},
+             {&plan.compact,         MTL::DataType::DataTypeBool, NS::UInteger(130)},
+             {&bias_extent,          MTL::DataType::DataTypeInt,  NS::UInteger(140)},
+             {&producer_query_sinks, MTL::DataType::DataTypeBool, NS::UInteger(141)},
+             {&use_softcap,          MTL::DataType::DataTypeBool, NS::UInteger(160)},
+             {&unit_stride,          MTL::DataType::DataTypeBool, NS::UInteger(180)}})
+      : encoding.device->get_kernel(
+            name, encoding.library, hash,
+            {{&use_partitioning,     MTL::DataType::DataTypeBool, NS::UInteger(10)},
+             {&kv_splits,            MTL::DataType::DataTypeInt,  NS::UInteger(15)},
+             {&producer_sinks,       MTL::DataType::DataTypeBool, NS::UInteger(40)},
+             {&plan.compact,         MTL::DataType::DataTypeBool, NS::UInteger(130)},
+             {&bias_extent,          MTL::DataType::DataTypeInt,  NS::UInteger(140)},
+             {&producer_query_sinks, MTL::DataType::DataTypeBool, NS::UInteger(141)},
+             {&use_softcap,          MTL::DataType::DataTypeBool, NS::UInteger(160)},
+             {&use_varlen_q,         MTL::DataType::DataTypeBool, NS::UInteger(170)},
+             {&unit_stride,          MTL::DataType::DataTypeBool, NS::UInteger(180)}});
   check_threadgroup_size(gkernel, num_threads, name);
 
   const int32_t window = plan.gqa_window;
-  int32_t g_nheads = static_cast<int32_t>(metadata.num_heads);
-  int32_t g_nkv = static_cast<int32_t>(metadata.num_kv_heads);
-  int32_t g_max_blocks = static_cast<int32_t>(arrays.block_tables.shape(1));
-  int32_t g_num_seqs = static_cast<int32_t>(plan.num_seqs);
+  const int32_t g_nheads = static_cast<int32_t>(metadata.num_heads);
+  const int32_t g_nkv = static_cast<int32_t>(metadata.num_kv_heads);
+  const int32_t g_max_blocks = static_cast<int32_t>(arrays.block_tables.shape(1));
+  const bool bind_segments = is_window || use_varlen_q;
+  const int32_t segment_meta =
+      static_cast<int32_t>(is_window ? plan.sub_windows : plan.num_seqs);
+  const int grid_z =
+      is_window ? (plan.num_seqs * plan.sub_windows) : plan.total_q_tokens;
+
   if (!use_partitioning) {
     enc.set_compute_pipeline_state(gkernel);
     if (kv_splits > 1) {
@@ -873,14 +893,13 @@ static void dispatch_paged_attention_gqa_decode(
     bind_paged_attn_strides(enc, arrays.query, arrays.key_cache, metadata.block_size);
     enc.set_bytes(window, 19);
     if (producer_sinks) enc.set_input_array(*arrays.sinks, 21);
-    if (use_varlen_q) {
+    if (bind_segments) {
       enc.set_input_array(arrays.cu_seqlens_q, 22);
-      enc.set_bytes(g_num_seqs, 23);
+      enc.set_bytes(segment_meta, 23);
     }
     if (bias_extent > 0) enc.set_input_array(*arrays.relative_bias, 30);
     enc.dispatch_threadgroups(
-        MTL::Size::Make(1, num_head_groups,
-                        plan.total_q_tokens),
+        MTL::Size::Make(1, num_head_groups, grid_z),
         MTL::Size::Make(num_threads, 1, 1));
     return;
   }
@@ -917,17 +936,15 @@ static void dispatch_paged_attention_gqa_decode(
   bind_paged_attn_strides(enc, arrays.query, arrays.key_cache, metadata.block_size);
   if (plan.compact) enc.set_input_array(*g_offsets, 18);
   enc.set_bytes(window, 19);
-  int32_t g_psize = static_cast<int32_t>(plan.gqa_partition_size);
+  const int32_t g_psize = static_cast<int32_t>(plan.gqa_partition_size);
   enc.set_bytes(g_psize, 20);
-  if (use_varlen_q) {
+  if (bind_segments) {
     enc.set_input_array(arrays.cu_seqlens_q, 22);
-    enc.set_bytes(g_num_seqs, 23);
+    enc.set_bytes(segment_meta, 23);
   }
   if (bias_extent > 0) enc.set_input_array(*arrays.relative_bias, 30);
   enc.dispatch_threadgroups(
-      MTL::Size::Make(gqa_num_partitions,
-                      num_head_groups,
-                      plan.total_q_tokens),
+      MTL::Size::Make(gqa_num_partitions, num_head_groups, grid_z),
       MTL::Size::Make(num_threads, 1, 1));
 
   dispatch_paged_attention_v2_reduce(
@@ -937,123 +954,6 @@ static void dispatch_paged_attention_gqa_decode(
       gqa_num_partitions, encoding.dt, metadata.use_sinks, arrays.sinks,
       plan.gqa_partition_size, gqa_rkernel,
       plan.compact ? &*g_offsets : nullptr, window);
-  return;
-}
-
-static void dispatch_paged_attention_gqa_window(
-    const PagedAttentionArrays& arrays, const PagedAttentionMetadata& metadata,
-    const PagedAttentionPlan& plan, const PagedAttentionEncoding& encoding,
-    MTL::ComputePipelineState* gqa_rkernel) {
-  auto& enc = *encoding.encoder;
-  const int gqa_num_partitions = static_cast<int>(plan.gqa_partitions);
-  record_paged_dispatch(
-      PagedDispatch::GqaWindow, plan.gqa_partition_size, plan.num_seqs,
-      gqa_num_partitions);
-  const bool use_partitioning = plan.partition;
-  const bool producer_sinks = !use_partitioning && metadata.use_sinks;
-  const bool producer_query_sinks = producer_sinks && metadata.query_sinks;
-  const bool use_softcap = metadata.softcap > 0.f;
-  const bool unit_stride = kernels::gqa_use_unit_stride(
-      metadata.num_heads, metadata.num_kv_heads, metadata.head_size);
-  const int bias_extent = arrays.relative_bias
-      ? static_cast<int>(arrays.relative_bias->shape(2))
-      : 0;
-  std::string name = kernels::gqa_window_name(
-      encoding.dt, metadata.head_size, metadata.block_size);
-  std::string hash = name
-      + (use_partitioning ? "_p1" : "_p0")
-      + std::string("_sk") + (producer_sinks ? "1" : "0")
-      + "_qs" + (producer_query_sinks ? "1" : "0")
-      + "_sc" + (use_softcap ? "1" : "0")
-      + "_us" + (unit_stride ? "1" : "0")
-      + "_rb" + std::to_string(bias_extent);
-  const int sub_group = kernels::select_gqa_sub_group(
-      metadata.num_heads, metadata.num_kv_heads, /*kv_splits=*/1,
-      metadata.head_size);
-  const int num_head_groups = (metadata.num_heads + sub_group - 1) / sub_group;
-  const int num_threads = 32 * sub_group;
-  auto* gkernel = encoding.device->get_kernel(
-      name, encoding.library, hash,
-      {{&use_partitioning,     MTL::DataType::DataTypeBool, NS::UInteger(10)},
-       {&producer_sinks,       MTL::DataType::DataTypeBool, NS::UInteger(40)},
-       {&bias_extent,          MTL::DataType::DataTypeInt,  NS::UInteger(140)},
-       {&producer_query_sinks, MTL::DataType::DataTypeBool, NS::UInteger(141)},
-       {&use_softcap,          MTL::DataType::DataTypeBool, NS::UInteger(160)},
-       {&unit_stride,          MTL::DataType::DataTypeBool, NS::UInteger(180)}});
-  check_threadgroup_size(gkernel, num_threads, name);
-
-  const int32_t window = plan.gqa_window;
-  const int32_t g_nheads = static_cast<int32_t>(metadata.num_heads);
-  const int32_t g_nkv = static_cast<int32_t>(metadata.num_kv_heads);
-  const int32_t g_max_blocks = static_cast<int32_t>(arrays.block_tables.shape(1));
-  const int32_t g_sub_windows = static_cast<int32_t>(plan.sub_windows);
-  const int grid_z = plan.num_seqs * plan.sub_windows;
-
-  if (!use_partitioning) {
-    enc.set_compute_pipeline_state(gkernel);
-    enc.set_output_array(arrays.out, 2);
-    enc.set_input_array(arrays.query, 3);
-    enc.set_input_array(arrays.key_cache, 4);
-    enc.set_input_array(arrays.value_cache, 5);
-    enc.set_bytes(g_nheads, 6);
-    enc.set_bytes(g_nkv, 8);
-    enc.set_bytes(metadata.scale, 9);
-    if (use_softcap) enc.set_bytes(metadata.softcap, 10);
-    enc.set_input_array(arrays.block_tables, 11);
-    enc.set_input_array(arrays.seq_lens, 12);
-    enc.set_bytes(g_max_blocks, 13);
-    bind_paged_attn_strides(enc, arrays.query, arrays.key_cache, metadata.block_size);
-    enc.set_bytes(window, 19);
-    if (producer_sinks) enc.set_input_array(*arrays.sinks, 21);
-    enc.set_input_array(arrays.cu_seqlens_q, 22);
-    enc.set_bytes(g_sub_windows, 23);
-    if (bias_extent > 0) enc.set_input_array(*arrays.relative_bias, 30);
-    enc.dispatch_threadgroups(
-        MTL::Size::Make(1, num_head_groups, grid_z),
-        MTL::Size::Make(num_threads, 1, 1));
-    return;
-  }
-
-  Shape stats_shape{plan.total_q_tokens, metadata.num_heads, gqa_num_partitions};
-  Shape output_shape = stats_shape;
-  output_shape.push_back(metadata.head_size);
-  array g_tmp_out = make_paged_attention_temp(enc, output_shape, arrays.query.dtype());
-  array g_exp_sums = make_paged_attention_temp(enc, stats_shape, float32);
-  array g_max_logits = make_paged_attention_temp(enc, stats_shape, float32);
-
-  enc.set_compute_pipeline_state(gkernel);
-  enc.set_output_array(g_exp_sums, 0);
-  enc.set_output_array(g_max_logits, 1);
-  enc.set_output_array(g_tmp_out, 2);
-  enc.set_input_array(arrays.query, 3);
-  enc.set_input_array(arrays.key_cache, 4);
-  enc.set_input_array(arrays.value_cache, 5);
-  enc.set_bytes(g_nheads, 6);
-  enc.set_bytes(g_nkv, 8);
-  enc.set_bytes(metadata.scale, 9);
-  if (use_softcap) enc.set_bytes(metadata.softcap, 10);
-  enc.set_input_array(arrays.block_tables, 11);
-  enc.set_input_array(arrays.seq_lens, 12);
-  enc.set_bytes(g_max_blocks, 13);
-  bind_paged_attn_strides(enc, arrays.query, arrays.key_cache, metadata.block_size);
-  enc.set_bytes(window, 19);
-  const int32_t g_psize = static_cast<int32_t>(plan.gqa_partition_size);
-  enc.set_bytes(g_psize, 20);
-  enc.set_input_array(arrays.cu_seqlens_q, 22);
-  enc.set_bytes(g_sub_windows, 23);
-  if (bias_extent > 0) enc.set_input_array(*arrays.relative_bias, 30);
-  enc.dispatch_threadgroups(
-      MTL::Size::Make(gqa_num_partitions,
-                      num_head_groups,
-                      grid_z),
-      MTL::Size::Make(num_threads, 1, 1));
-
-  dispatch_paged_attention_v2_reduce(
-      *encoding.device, enc, arrays.out, g_exp_sums, g_max_logits, g_tmp_out,
-      arrays.seq_lens, arrays.cu_seqlens_q, plan.num_seqs, plan.total_q_tokens,
-      metadata.num_heads, metadata.head_size,
-      gqa_num_partitions, encoding.dt, metadata.use_sinks, arrays.sinks,
-      plan.gqa_partition_size, gqa_rkernel, nullptr, window);
 }
 
 static void dispatch_paged_attention_mixed(
@@ -1155,8 +1055,8 @@ static PreparedPagedAttention plan_paged_attention(
         plan.compact, plan.gqa_window > 0, metadata.query_sinks);
     if (!metadata.force_gqa) {
       const bool has_plan =
-          plan.route == PagedAttentionRoute::GqaDecode &&
-          !plan.gqa_varlen_q &&
+          ((plan.route == PagedAttentionRoute::GqaDecode && !plan.gqa_varlen_q) ||
+           plan.route == PagedAttentionRoute::GqaWindow) &&
           metadata.gqa_length_plan.num_requests > 0 &&
           metadata.gqa_length_plan.lengths != nullptr &&
           metadata.gqa_length_plan.num_requests == plan.total_q_tokens;
@@ -1242,10 +1142,8 @@ static void encode_paged_attention(const PreparedPagedAttention& prepared) {
           arrays.relative_bias, metadata.block_anchored_window);
       return;
     case PagedAttentionRoute::GqaDecode:
-      dispatch_paged_attention_gqa_decode(arrays, metadata, plan, encoding, gqa_rkernel);
-      return;
     case PagedAttentionRoute::GqaWindow:
-      dispatch_paged_attention_gqa_window(arrays, metadata, plan, encoding, gqa_rkernel);
+      dispatch_paged_attention_gqa(arrays, metadata, plan, encoding, gqa_rkernel);
       return;
   }
 }
@@ -1494,7 +1392,7 @@ void validate_window_seqlen_q(
 void validate_gqa_length_plan(
     const GqaDecodeLengthPlan& plan, const array& query, const array& seq_lens,
     const array& cu_seqlens_q, int max_seq_len, int num_decode_requests,
-    int num_decode_tokens, int max_decode_context_len) {
+    int num_decode_tokens, int max_decode_context_len, int window_seqlen_q) {
   const bool shaped = query.ndim() == 3 && seq_lens.ndim() == 1 &&
       cu_seqlens_q.ndim() == 1 && plan.num_requests > 0 &&
       plan.max_length <= max_seq_len &&
@@ -1502,18 +1400,21 @@ void validate_gqa_length_plan(
   const bool whole_decode = shaped &&
       plan.num_requests == query.shape(0) &&
       plan.num_requests == seq_lens.shape(0);
+  const bool whole_window = shaped && window_seqlen_q > 1 &&
+      query.shape(0) > seq_lens.shape(0) &&
+      plan.num_requests == query.shape(0);
   // Or the leading ordinary decode rows of a mixed batch.
-  const bool decode_prefix = shaped &&
+  const bool decode_prefix = shaped && window_seqlen_q == 1 &&
       plan.num_requests == num_decode_requests &&
       num_decode_tokens == num_decode_requests &&
       num_decode_requests < seq_lens.shape(0) &&
       plan.max_length <= max_decode_context_len;
-  if (!whole_decode && !decode_prefix) {
+  if (!whole_decode && !whole_window && !decode_prefix) {
     throw std::invalid_argument(
         "gqa_length_plan requires one positive length per "
-        "decode row (every row of a decode batch, or the leading ordinary "
-        "decode rows of a mixed batch), bounded by max_seq_len and "
-        "max_decode_context_len");
+        "decode row (every row of a decode or verification-window batch, or "
+        "the leading ordinary decode rows of a mixed batch), bounded by "
+        "max_seq_len and max_decode_context_len");
   }
 }
 
@@ -1551,7 +1452,8 @@ array paged_attention_primitive_fn(
   if (gqa_length_plan) {
     validate_gqa_length_plan(
         lengths, query, seq_lens, cu_seqlens_q, max_seq_len,
-        num_decode_requests, num_decode_tokens, max_decode_context_len);
+        num_decode_requests, num_decode_tokens, max_decode_context_len,
+        window_seqlen_q);
   }
   if (sinks != nullptr) {
     const int total_q = static_cast<int>(query.shape(0));
@@ -1596,6 +1498,7 @@ array paged_attention_primitive_fn(
           "relative_bias dtype must match query dtype");
     }
   }
+  validate_window_seqlen_q(query, cu_seqlens_q, window_seqlen_q);
   const bool query_sinks = sinks != nullptr && sinks->ndim() == 2;
   if (relative_bias != nullptr || query_sinks) {
     const int num_segments = static_cast<int>(cu_seqlens_q.shape(0)) - 1;
@@ -1603,17 +1506,18 @@ array paged_attention_primitive_fn(
     const int num_q_heads = static_cast<int>(query.shape(1));
     const int head_size_q = static_cast<int>(query.shape(2));
     const bool has_prefill_q = total_q > num_segments;
+    const bool window_batch_q =
+        has_prefill_q && window_seqlen_q > 1 && head_size_q <= kWindowMaxHeadSize;
     const bool dtype_supported =
         (query.dtype() == float16 || query.dtype() == bfloat16) &&
         query.dtype() == key_cache.dtype() &&
         query.dtype() == value_cache.dtype();
-    if (!dtype_supported || window_seqlen_q > 1 || sliding_window == 0) {
+    if (!dtype_supported || sliding_window == 0) {
       throw std::invalid_argument(
           "2-D sinks and relative_bias require float16 or bfloat16 queries "
-          "matching the KV cache dtype, window_seqlen_q == 1, and a non-zero "
-          "sliding_window");
+          "matching the KV cache dtype and a non-zero sliding_window");
     }
-    if (has_prefill_q) {
+    if (has_prefill_q && !window_batch_q) {
       if (!kernels::select_tile_config(head_size_q)) {
         throw std::invalid_argument(
             "2-D sinks and relative_bias prefill require a tiled-kernel head "
@@ -1676,7 +1580,6 @@ array paged_attention_primitive_fn(
         "paged_attention_primitive requires matching cache dtypes; "
         "use turboquant_paged_attention_primitive for quantized caches");
   }
-  validate_window_seqlen_q(query, cu_seqlens_q, window_seqlen_q);
 
   auto prim = std::make_shared<PagedAttentionPrimitive>(
       default_stream(Device::gpu),

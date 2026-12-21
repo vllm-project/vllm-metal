@@ -874,7 +874,9 @@ class TestSDPAForward:
             sdpa_forward(inner, x, ctx, cache, layer_idx=0)
         assert spy.calls[-1].num_decode_requests == 1
 
-    @pytest.mark.parametrize("kind", ["decode", "mixed", "expanded_verify"])
+    @pytest.mark.parametrize(
+        "kind", ["decode", "mixed", "merged_verify", "expanded_verify"]
+    )
     def test_gqa_batch_metadata_is_only_forwarded_for_ordinary_decode(
         self, kind
     ) -> None:
@@ -885,12 +887,14 @@ class TestSDPAForward:
             prefill = [([[2]], 1, 0)]
         else:
             decode, prefill = [([[0]], 1, 2), ([[1]], 3, 2)], []
-        prepare_grouped(decode, prefill, (8,))
+        prepare_grouped(
+            decode, prefill, (8,), merge_verify_windows=(kind == "merged_verify")
+        )
         ctx = get_context()
         assert ctx is not None and ctx.num_decode_requests == 2
         if kind == "mixed":
             assert ctx.num_decode_tokens == 2 and len(ctx.context_lens) == 3
-        elif kind == "expanded_verify":
+        elif kind in ("merged_verify", "expanded_verify"):
             assert ctx.num_decode_tokens == 4
         spy = _PagedRoutingOpsSpy()
         inner = _make_inner()
@@ -906,9 +910,12 @@ class TestSDPAForward:
         total = len(ctx.slot_mapping)
         x = mx.ones((1, total, _HIDDEN), mx.float16)
         zeros = mx.zeros((1, total, _N_HEADS * _HEAD_DIM), mx.float16)
-        # Ordinary decode rows: the whole decode batch, or the leading decode
-        # rows of a mixed batch.
-        eligible = kind in ("decode", "mixed")
+        expected_plan = (
+            (2, 4)
+            if kind in ("decode", "mixed")
+            else ((2, 3, 4, 5) if kind == "merged_verify" else None)
+        )
+        eligible = expected_plan is not None
         with (
             patch.object(sdpa_mod, "get_ops", return_value=spy),
             patch.object(sdpa_mod, "truncate_padded_output", return_value=zeros),
@@ -916,7 +923,7 @@ class TestSDPAForward:
             for _layer in range(3):
                 sdpa_forward(inner, x, ctx, cache, layer_idx=0)
             plan = spy.calls[-1].gqa_length_plan
-            assert plan == ((2, 4) if eligible else None)
+            assert plan == expected_plan
             assert len(spy.length_plans) == int(eligible)
             if eligible and kind == "decode":
                 # A new forward has new lengths and must not reuse the old plan.

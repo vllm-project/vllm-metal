@@ -655,6 +655,26 @@ def _whole_batch_decode_routing_kwargs(
                 ctx.context_lens[:num_decode]
             )
         kwargs["gqa_length_plan"] = ctx.gqa_length_plan
+    elif (
+        ctx.verify_window_q > 1
+        and num_decode > 1
+        and num_decode == len(ctx.context_lens)
+        and num_query_rows == ctx.num_decode_tokens
+        and ctx.cu_seqlens is not None
+        and len(ctx.cu_seqlens) == num_decode + 1
+    ):
+        # Multi-request verification window batch: expand each request's causal
+        # KV span into per-query-row lengths so skewed windows pack compact
+        # Split-KV scratch without changing partition boundaries.
+        if ctx.gqa_length_plan is None:
+            cu = ctx.cu_seqlens
+            row_lens = [
+                seq_len - (cu[i + 1] - cu[i]) + r + 1
+                for i, seq_len in enumerate(ctx.context_lens)
+                for r in range(cu[i + 1] - cu[i])
+            ]
+            ctx.gqa_length_plan = ops.gqa_decode_length_plan(row_lens)
+        kwargs["gqa_length_plan"] = ctx.gqa_length_plan
     return kwargs
 
 

@@ -132,7 +132,8 @@ void validate_window_seqlen_q(
 void validate_gqa_length_plan(
     const GqaDecodeLengthPlan& plan, const array& query, const array& seq_lens,
     const array& cu_seqlens_q, int max_seq_len, int num_decode_requests,
-    int num_decode_tokens, int max_decode_context_len);
+    int num_decode_tokens, int max_decode_context_len,
+    int window_seqlen_q = 1);
 bool gqa_scratch_fits(
     int requests, int heads, int64_t partitions, int head_size, size_t item_size,
     const std::vector<int64_t>* offsets = nullptr);

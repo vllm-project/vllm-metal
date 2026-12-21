@@ -127,7 +127,6 @@ def test_a_good_value_parses(
         ("VLLM_METAL_NATIVE_SAMPLING", True),
         ("VLLM_METAL_MLA_KERNEL", False),
         ("VLLM_METAL_DISABLE_NAX", False),
-        ("VLLM_METAL_SPEC_VERIFY_WINDOW", False),
         ("VLLM_METAL_BUILD_FROM_SOURCE", False),
     ],
 )
