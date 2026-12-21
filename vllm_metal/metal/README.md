@@ -24,10 +24,11 @@ example, MLX sends multimodal prefix ranges to tiled prefill.
 
 ### How a query maps to the grid
 
-Let `G = query_heads / kv_heads`. Each threadgroup handles one KV head (x)
-and one tile of `BQ` rows (y), where `BQ = 32` for head sizes 256 and 512
-and `64` otherwise. Each row is a `(token, local head)` pair. If `G` does not divide
-`BQ`, the heads of one token can span two tiles.
+Let `G = query_heads / kv_heads` and `W = ceil(head_size / 128)`. Each
+threadgroup handles one KV head (x) and one tile of `BQ = 64 / W` rows (y)
+(`64` for head sizes up to 128, `32` for 256, `16` for 512). Each row is a
+`(token, local head)` pair. If `G` does not divide `BQ`, the heads of one token
+can span two tiles.
 
 The host's `nax_pair_blocks` and the shader's `first_q_block` in
 [utils.metal](kernels_v2/utils.metal) use the same formula. Sequence `i`
@@ -45,11 +46,12 @@ Q or KV.
 - Within a partial query tile, inactive rows read a valid query and skip
   the store. Only the final incomplete KV tile needs guarded loads.
   Causal and sliding-window masks still apply.
-- For head sizes 256 and 512, pairs of SIMD groups share 16 rows
-  (`BQ = 32`), split the 32 keys during QK, exchange FP32 scores in 4 KiB
-  of threadgroup memory, and each accumulate half the output columns. QK
-  runs once, and the groups write disjoint columns, so no reduction is
-  needed.
+- Each SIMD group caps its output accumulator at 128 columns (`<= 64` FP32
+  registers per thread). Head size 256 teams two SIMD groups per 16 rows
+  (`BQ = 32`, splitting the 32 keys), and head size 512 teams all four SIMD
+  groups per 16 rows (`BQ = 16`, splitting two 16-key halves across two
+  256-dim halves). Each team exchanges FP32 scores in 4 KiB of threadgroup
+  memory, computes QK once, and writes disjoint 128-column output slices.
 
 ## Finding a shader
 

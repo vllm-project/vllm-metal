@@ -170,12 +170,17 @@ inline bool gqa_kv_splits_cover(int kv_splits, int64_t visible_bound) {
   return visible_bound <= int64_t(kv_splits) * 128;
 }
 
-inline constexpr int kNaxBQ = 64;        // default (token, head) pairs per TG
-inline constexpr int kNaxThreads = 128;  // 4 simdgroups x 32 lanes
+inline constexpr int kNaxBQ = 64;             // default (token, head) pairs per TG
+inline constexpr int kNaxMaxValueCols = 128;  // <= 64 FP32 accumulator regs/lane
+inline constexpr int kNaxThreads = 128;       // 4 simdgroups x 32 lanes
 
-// Match SPLIT_KEYS in pagedattention_nax.metal.
+// Match TEAM_WARPS and BQ in pagedattention_nax.metal.
+inline constexpr int nax_team_warps(int head_size) {
+  return (head_size + kNaxMaxValueCols - 1) / kNaxMaxValueCols;
+}
+
 inline constexpr int nax_bq(int head_size) {
-  return head_size >= 256 ? kNaxBQ / 2 : kNaxBQ;
+  return kNaxBQ / nax_team_warps(head_size);
 }
 
 // Match first_q_block in utils.metal for both the grid and the decode prefix.
