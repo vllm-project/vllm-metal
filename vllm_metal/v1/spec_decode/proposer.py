@@ -14,7 +14,7 @@ polymorphic here.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Protocol
 
@@ -112,6 +112,25 @@ class PendingDraftTokens:
         self._limits = limits
         self._on_ready = on_ready
 
+    @property
+    def is_resolved(self) -> bool:
+        """Whether host token IDs have already been materialized."""
+        return "draft_token_ids" in self.__dict__
+
+    def row_limit(self, row: int) -> int:
+        """Maximum draft count valid for ``row``."""
+        if self._limits is not None:
+            return self._limits[row]
+        return int(self._tokens.shape[1]) if self._tokens.ndim >= 2 else 0
+
+    def placeholder_token_ids(self) -> list[list[int]]:
+        """Width-accurate zero placeholders for deferred scheduler handoff."""
+        return [[0] * self.row_limit(row) for row in range(len(self.req_ids))]
+
+    def token_slice(self, row: int, count: int) -> mx.array:
+        """Lazy device slice of ``count`` proposed tokens for ``row``."""
+        return self._tokens[row, :count].astype(mx.int32)
+
     @cached_property
     def draft_token_ids(self) -> list[list[int]]:
         """Keep the same editable rows if a probe reads them before hand-off."""
@@ -121,6 +140,144 @@ class PendingDraftTokens:
         if self._limits is None:
             return rows
         return [row[:limit] for row, limit in zip(rows, self._limits, strict=True)]
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredStepDrafts:
+    """Deferred proposals scheduled in one target verification step."""
+
+    entries: Mapping[str, tuple[PendingDraftTokens, int]]
+
+    def assemble_input_ids(
+        self,
+        all_token_ids: Sequence[int],
+        decode_segments: Sequence[PagedDecodeSegment],
+    ) -> mx.array:
+        """Splice lazy device draft slices into the step's packed input row."""
+        positions: list[int] = []
+        slices: list[mx.array] = []
+        cursor = 0
+        for segment in decode_segments:
+            n_draft = len(segment.draft_token_ids)
+            entry = self.entries.get(segment.req_id)
+            if n_draft and entry is not None:
+                pending, row = entry
+                positions.extend(range(cursor + 1, cursor + 1 + n_draft))
+                slices.append(pending.token_slice(row, n_draft))
+            cursor += segment.num_query_tokens
+        base = mx.array(all_token_ids, dtype=mx.int32)
+        if not slices:
+            return base[None, :]
+        draft_ids = slices[0] if len(slices) == 1 else mx.concatenate(slices, axis=0)
+        updated = mx.put_along_axis(
+            base, mx.array(positions, dtype=mx.int32), draft_ids, axis=0
+        )
+        return updated[None, :]
+
+    def resolve_segments(
+        self,
+        decode_segments: Sequence[PagedDecodeSegment],
+        scheduled_spec_tokens: dict[str, list[int]],
+    ) -> tuple[PagedDecodeSegment, ...]:
+        """Materialize host draft token IDs right before greedy verification."""
+        resolved: list[PagedDecodeSegment] = []
+        for segment in decode_segments:
+            n_draft = len(segment.draft_token_ids)
+            entry = self.entries.get(segment.req_id)
+            if not n_draft or entry is None:
+                resolved.append(segment)
+                continue
+            pending, row = entry
+            draft_ids = tuple(int(t) for t in pending.draft_token_ids[row][:n_draft])
+            if segment.req_id in scheduled_spec_tokens:
+                scheduled_spec_tokens[segment.req_id][:] = draft_ids
+            resolved.append(
+                replace(
+                    segment,
+                    input_token_ids=(segment.input_token_ids[0], *draft_ids),
+                    draft_token_ids=draft_ids,
+                )
+            )
+        return tuple(resolved)
+
+
+class DeferredDraftTracker:
+    """Track unmaterialized GPU draft proposals across the scheduler handoff.
+
+    When ``take_draft_token_ids`` defers a :class:`PendingDraftTokens`, the
+    scheduler receives width-accurate zero placeholders without waiting for the
+    GPU draft forward. The next step that schedules those requests splices the
+    device draft slices directly into ``input_ids`` so target graph build and
+    Metal command encoding overlap the in-flight draft forward; host token IDs
+    and any ``on_ready`` callback resolve before greedy verification.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[PendingDraftTokens, int]] = {}
+
+    @property
+    def has_pending(self) -> bool:
+        return bool(self._entries)
+
+    def defer(self, pending: PendingDraftTokens) -> DraftTokenIds:
+        for row, req_id in enumerate(pending.req_ids):
+            prior = self._entries.pop(req_id, None)
+            if prior is not None:
+                _ = prior[0].draft_token_ids
+            self._entries[req_id] = (pending, row)
+        return DraftTokenIds(
+            req_ids=pending.req_ids,
+            draft_token_ids=pending.placeholder_token_ids(),
+        )
+
+    def discard(self, req_ids: set[str]) -> None:
+        for req_id in req_ids:
+            self._entries.pop(req_id, None)
+
+    def flush(self) -> None:
+        seen: set[int] = set()
+        for pending, _ in self._entries.values():
+            if id(pending) not in seen:
+                seen.add(id(pending))
+                _ = pending.draft_token_ids
+        self._entries.clear()
+
+    def consume_step(
+        self,
+        decode_reqs: Sequence[tuple[str, object]],
+        active_spec_tokens: dict[str, tuple[int, ...]],
+        scheduled_spec_tokens: dict[str, list[int]],
+        *,
+        allow_lazy_input: bool,
+    ) -> DeferredStepDrafts | None:
+        if not self._entries:
+            return None
+        step_entries: dict[str, tuple[PendingDraftTokens, int]] = {}
+        for req_id, _ in decode_reqs:
+            entry = self._entries.pop(req_id, None)
+            if entry is None:
+                continue
+            pending, row = entry
+            scheduled = active_spec_tokens.get(req_id, ())
+            if not scheduled:
+                _ = pending.draft_token_ids
+                continue
+            limit = pending.row_limit(row)
+            if len(scheduled) > limit:
+                raise ValueError(
+                    f"Scheduled {len(scheduled)} draft tokens for {req_id!r}, "
+                    f"exceeding deferred proposal budget {limit}"
+                )
+            if allow_lazy_input:
+                step_entries[req_id] = (pending, row)
+            else:
+                resolved = tuple(
+                    int(t) for t in pending.draft_token_ids[row][: len(scheduled)]
+                )
+                active_spec_tokens[req_id] = resolved
+                if req_id in scheduled_spec_tokens:
+                    scheduled_spec_tokens[req_id][:] = resolved
+        return DeferredStepDrafts(step_entries) if step_entries else None
 
 
 class MetalProposer(Protocol):
