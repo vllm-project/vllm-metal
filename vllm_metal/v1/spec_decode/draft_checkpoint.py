@@ -382,12 +382,12 @@ class _ScaledDraftQuantizedLinear(nn.QuantizedLinear):
         self.freeze()
 
     def __call__(self, x: mx.array) -> mx.array:
-        # Rescaled unnormalized logits can exceed FP16's 65504 ceiling before
-        # output_scale is applied; BF16 provides FP32 exponent range at 16-bit
-        # quantized_matmul speed.
-        matmul_x = x.astype(mx.bfloat16) if x.dtype == mx.float16 else x
+        # Scale inputs into BF16 before quantized_matmul so logits stay at true
+        # magnitude under both eager and mx.compile (avoiding FP16 intermediate
+        # overflow and input underflow while keeping 16-bit matmul speed).
+        scaled_x = (x.astype(mx.float32) * self.output_scale).astype(mx.bfloat16)
         out = mx.quantized_matmul(
-            matmul_x,
+            scaled_x,
             self.weight,
             scales=self.scales,
             biases=self.get("biases"),
@@ -395,8 +395,7 @@ class _ScaledDraftQuantizedLinear(nn.QuantizedLinear):
             group_size=self.group_size,
             bits=self.bits,
             mode=self.mode,
-        )
-        out = (out.astype(mx.float32) * self.output_scale).astype(x.dtype)
+        ).astype(x.dtype)
         if "bias" in self:
             out = out + self.bias
         return out

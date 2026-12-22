@@ -490,36 +490,44 @@ def test_draft_lm_head_quantization_preserves_target_logits(tmp_path: Path, quan
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_quantize_draft_lm_head_nvfp4_small_weights(dtype):
-    """Per-tensor NVFP4 rescaling avoids E4M3 underflow and FP16 intermediate overflow."""
+    """Per-tensor NVFP4 rescaling avoids E4M3 underflow and FP16 overflow (eager & compiled)."""
     from vllm_metal.v1.spec_decode.draft_checkpoint import quantize_draft_lm_head
 
     mx.random.seed(0)
-    for hidden, std in ((256, 0.001), (2560, 0.0005)):
-        lin = nn.Linear(hidden, 512, bias=False)
-        lin.weight = (mx.random.normal((512, hidden)) * std).astype(dtype)
+    for hidden, vocab, std in (
+        (256, 512, 0.001),
+        (2560, 512, 0.0005),
+        (2560, 4096, 0.005),
+    ):
+        lin = nn.Linear(hidden, vocab, bias=False)
+        lin.weight = (mx.random.normal((vocab, hidden)) * std).astype(dtype)
         mx.eval(lin.weight)
 
         q_lin = quantize_draft_lm_head(lin, "nvfp4", name="DFlash2")
-        # Align inputs to weight rows so true top logits reach ~30 (which would
-        # overflow an unscaled FP16 matmul before applying output_scale).
+        # Align inputs to weight rows so true top logits reach ~30 (which
+        # overflows FP16 under mx.compile unless inputs are scaled before matmul).
         rows = lin.weight[:16].astype(mx.float32)
         row_norms_sq = mx.sum(rows * rows, axis=-1, keepdims=True)
         x = (rows * (30.0 / row_norms_sq)).astype(dtype)
         ref = x.astype(mx.float32) @ lin.weight.astype(mx.float32).T
-        out = q_lin(x).astype(mx.float32)
-        mx.eval(ref, out)
+        compiled = mx.compile(lambda inp, m=q_lin: m(inp))
 
-        assert bool(mx.all(mx.isfinite(out)))
-        rel_err = float(mx.linalg.norm(out - ref) / mx.linalg.norm(ref))
-        argmax_match = float(
-            mx.mean(mx.argmax(out, axis=-1) == mx.argmax(ref, axis=-1))
-        )
-        assert rel_err < 0.15
-        assert argmax_match == 1.0
+        for forward in (q_lin, compiled):
+            out = forward(x).astype(mx.float32)
+            mx.eval(ref, out)
+            assert bool(mx.all(mx.isfinite(out)))
+            rel_err = float(mx.linalg.norm(out - ref) / mx.linalg.norm(ref))
+            argmax_match = float(
+                mx.mean(mx.argmax(out, axis=-1) == mx.argmax(ref, axis=-1))
+            )
+            assert rel_err < 0.15
+            assert argmax_match == 1.0
 
     zeros = nn.Linear(256, 512, bias=False)
     zeros.weight = mx.zeros((512, 256), dtype=dtype)
     q_zero = quantize_draft_lm_head(zeros, "nvfp4", name="DFlash2")
-    z_out = q_zero(mx.random.normal((2, 7, 256)).astype(dtype))
+    z_out = mx.compile(lambda inp: q_zero(inp))(
+        mx.random.normal((2, 7, 256)).astype(dtype)
+    )
     mx.eval(z_out)
     assert bool(mx.all(z_out == 0))
