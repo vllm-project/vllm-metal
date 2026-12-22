@@ -47,6 +47,11 @@ def run_engine(args):
     )
     if spec is not None and args.dspark_draft_topk is not None:
         spec["dspark_draft_topk"] = args.dspark_draft_topk
+    additional_config = args.additional_config.copy()
+    if spec is not None and args.dspark_draft_quantization is not None:
+        additional_config[DSPARK_DRAFT_QUANTIZATION_KEY] = (
+            args.dspark_draft_quantization
+        )
     llm = LLM(
         model=args.target,
         max_model_len=1024,
@@ -62,11 +67,7 @@ def run_engine(args):
         enable_prefix_caching=False,
         async_scheduling=False,
         speculative_config=spec,
-        additional_config=(
-            {DSPARK_DRAFT_QUANTIZATION_KEY: args.dspark_draft_quantization}
-            if spec is not None and args.dspark_draft_quantization is not None
-            else {}
-        ),
+        additional_config=additional_config,
     )
     runner = llm.llm_engine.model_executor.driver_worker.model_runner
     sample = runner._sample_paged_batch
@@ -187,6 +188,17 @@ def run_engine(args):
 
 
 def validate_args(args, parser):
+    if args.additional_config is None:
+        args.additional_config = {}
+    else:
+        try:
+            args.additional_config = json.loads(args.additional_config)
+        except json.JSONDecodeError as exc:
+            parser.error(f"Invalid --additional-config: {exc}")
+        if not isinstance(args.additional_config, dict):
+            parser.error("--additional-config must be a JSON object")
+        if DSPARK_DRAFT_QUANTIZATION_KEY in args.additional_config:
+            parser.error("Use --dspark-draft-quantization for the draft worker")
     if args.dspark_draft_quantization is not None and args.method != "dspark":
         parser.error("--dspark-draft-quantization requires --method dspark")
     if args.dspark_draft_topk is not None and (
@@ -288,10 +300,10 @@ def run(args) -> bool:
                 "top_k": args.top_k,
                 "batch_sizes": args.batch_size,
                 "draft_schedule": args.draft_schedule,
+                "additional_config": args.additional_config,
                 "audit_continuations": args.audit_continuations,
                 "environment": {
-                    name: os.environ.get(name)
-                    for name in ("MLX_ENABLE_TF32", "VLLM_METAL_SPEC_VERIFY_WINDOW")
+                    name: os.environ.get(name) for name in ("MLX_ENABLE_TF32",)
                 },
                 "versions": {
                     name: importlib.metadata.version(name)

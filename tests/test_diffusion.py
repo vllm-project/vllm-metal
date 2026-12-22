@@ -364,7 +364,7 @@ def _stub_runner():
         vllm_config=config,
         model_config=config.model_config,
         _paged_attention_runtime=_StubRuntime(),
-        _paged_block_size=16,
+        block_size=16,
         model=None,
     )
 
@@ -983,15 +983,6 @@ class TestPlatformDiffusionConfig:
         with pytest.raises(VLLMValidationError, match=parameter) as exc_info:
             MetalPlatform.validate_request(None, SamplingParams(**params))
         assert exc_info.value.parameter == parameter
-
-    def test_rejects_turboquant(self, monkeypatch) -> None:
-        import vllm_metal.platform as platform_mod
-
-        monkeypatch.setattr(
-            platform_mod, "get_config", lambda: SimpleNamespace(turboquant=True)
-        )
-        with pytest.raises(NotImplementedError, match="TurboQuant"):
-            MetalPlatform._check_diffusion_config(_vllm_config())
 
     def test_rejects_long_prefill_threshold_below_the_canvas(self) -> None:
         MetalPlatform._check_diffusion_config(

@@ -35,14 +35,13 @@ from tests.stub_runner import (
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import clear_context, get_context
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
-from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.distributed.pipeline import PipelineGroup
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.spec_decode import PagedDecodeSegment
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
-from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer
+from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer, PendingDraftTokens
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 
@@ -225,6 +224,7 @@ class TestV1MetalModelRunnerGenerate:
                 supports_multimodal_inputs=False,
                 seed=0,
                 is_diffusion=False,
+                masked_token_ids=None,
             ),
             cache_config=SimpleNamespace(),
             scheduler_config=SimpleNamespace(async_scheduling=False),
@@ -276,6 +276,13 @@ class TestV1MetalModelRunnerGenerate:
         runner = mr.MetalModelRunner(runner_config)
 
         assert runner._sampler.logprobs_mode == logprobs_mode
+
+    def test_init_reads_masked_token_ids(self, monkeypatch, runner_config) -> None:
+        monkeypatch.setattr(mr, "entry_points", lambda **_: (), raising=False)
+        runner_config.model_config.masked_token_ids = [3]
+        runner = mr.MetalModelRunner(runner_config)
+
+        assert runner._masked_token_ids.tolist() == [3]
 
     @pytest.mark.parametrize("enabled", [False, True])
     def test_native_rng_retains_only_an_integer_counter(
@@ -414,6 +421,30 @@ class TestV1MetalModelRunnerSampleTokens:
         assert out is draft_token_ids
         assert runner._draft_token_ids is None
 
+    def test_take_pending_draft_notifies_proposer_at_handoff(self) -> None:
+        runner = self._make_runner()
+        record_writes = Mock()
+        runner._draft_token_ids = PendingDraftTokens(
+            ["req"], mx.array([[1, 2]]), on_ready=record_writes
+        )
+        record_writes.assert_not_called()
+
+        assert runner.take_draft_token_ids() == DraftTokenIds(["req"], [[1, 2]])
+        record_writes.assert_called_once_with([[1, 2]])
+
+    def test_take_pending_draft_preserves_row_budgets_and_edits(self) -> None:
+        runner = self._make_runner()
+        tokens = mx.array([[1, 2], [3, 4]])
+        pending = PendingDraftTokens(["short", "long"], tokens, limits=[1, 2])
+        runner._draft_token_ids = pending
+        # A rejection probe can replace a proposal before the scheduler takes it.
+        pending.draft_token_ids[0][0] = 5
+
+        assert runner.take_draft_token_ids() == DraftTokenIds(
+            ["short", "long"], [[5], [3, 4]]
+        )
+        assert runner.take_draft_token_ids() is None
+
     def test_returns_none_when_no_pending_output(self) -> None:
         runner = self._make_runner()
         out = runner.sample_tokens(grammar_output=None)
@@ -423,14 +454,14 @@ class TestV1MetalModelRunnerSampleTokens:
 
 class TestPagedBlockIds:
     def test_copies_only_runtime_scheduler_groups(self) -> None:
-        runner = make_stub_runner(_paged_block_size=4)
+        runner = make_stub_runner(block_size=4)
 
         block_ids = runner._copy_paged_block_ids(([1, 2], [9]))
 
         assert block_ids == [[1, 2]]
 
     def test_rejects_missing_runtime_scheduler_group(self) -> None:
-        runner = make_stub_runner(_paged_block_size=4)
+        runner = make_stub_runner(block_size=4)
         runner._paged_scheduler_group_indices = (1,)
 
         with pytest.raises(ValueError, match="required cache groups"):
@@ -441,7 +472,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
     def _make_runner(self) -> mr.MetalModelRunner:
         return make_stub_runner(
             model_args={"vocab_size": 16},
-            _paged_block_size=4,
+            block_size=4,
         )
 
     def _make_state(
@@ -555,14 +586,11 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         )
 
     def test_start_paged_forward_includes_scheduled_drafts(self, monkeypatch) -> None:
-        # Opt into window mode so the captured kwarg pins the full
-        # flag -> merge_verify_windows -> prepare_grouped chain.
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
+        # The captured kwarg pins the merge_verify_windows -> prepare_grouped chain.
         runner = self._make_runner()
         runner.vllm_config = self._make_gemma4_mtp_config()
         runner._drafter = Gemma4MTPProposer(runner)
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_request_seq_lens["r0"] = 1
 
         captured: dict[str, object] = {}
@@ -629,7 +657,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner.vllm_config = self._make_gemma4_mtp_config()
         runner._drafter = Gemma4MTPProposer(runner)
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_request_seq_lens["r0"] = 1
 
         captured: dict[str, object] = {}
@@ -677,7 +704,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
     ) -> None:
         runner = self._make_runner()
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_request_seq_lens["r0"] = 1
 
         captured: dict[str, object] = {}
@@ -732,7 +758,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner = self._make_runner()
         runner._paged_attention_runtime = runtime
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_group_block_sizes = (4,)
         runner._paged_request_seq_lens["r0"] = 1
         monkeypatch.setattr(
@@ -779,7 +804,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             _paged_attention_runtime=backend,
         )
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_group_block_sizes = (4,)
         runner._paged_scheduler_group_indices = (0,)
         scheduler_output = self._make_scheduler_output({"p0": 1, "p1": 1}, {})
@@ -825,7 +849,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner.vllm_config = self._make_gemma4_mtp_config()
         runner._drafter = Gemma4MTPProposer(runner)
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_request_seq_lens["r0"] = 1
 
         captured: dict[str, object] = {}
@@ -882,7 +905,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner.vllm_config = self._make_gemma4_mtp_config()
         runner._drafter = Gemma4MTPProposer(runner)
         runner.num_layers = 0
-        runner._paged_block_size = 4
 
         captured: dict[str, object] = {}
 
@@ -947,7 +969,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner.vllm_config = self._make_gemma4_mtp_config()
         runner._drafter = Gemma4MTPProposer(runner)
         runner.num_layers = 0
-        runner._paged_block_size = 4
 
         captured: dict[str, object] = {}
 
@@ -1056,7 +1077,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                     [[seed.token_id for seed in seeds]], dtype=mx.int32
                 )
                 captured["embeddings"] = embed_target_tokens(input_ids).tolist()
-                return [[42, 43, 44]]
+                return mx.array([[42, 43, 44]])
 
         class Adapter:
             def target_input_embeddings(self, model, input_ids):
@@ -1094,6 +1115,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         )
 
         output = runner.sample_tokens(grammar_output=None)
+        assert isinstance(runner._draft_token_ids, PendingDraftTokens)
         draft_token_ids = runner.take_draft_token_ids()
 
         assert output is not None
@@ -1192,7 +1214,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                     mx.array([[seed.token_id for seed in seeds]], dtype=mx.int32)
                 )
                 captured["seeds"] = seeds
-                return [[43]]
+                return mx.array([[43]])
 
         class Adapter:
             def target_input_embeddings(self, model, input_ids):
@@ -1251,7 +1273,10 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         )
         assert draft_token_ids == DraftTokenIds(["p0"], [[43]])
 
-    def test_rejects_first_mismatched_draft_and_stops_before_bonus(self) -> None:
+    @pytest.mark.parametrize("masked", [False, True])
+    def test_rejects_first_mismatched_draft_and_stops_before_bonus(
+        self, masked: bool
+    ) -> None:
         runner = self._make_runner()
         req_state = self._make_state([1, 6])
         decode_reqs = [("r0", req_state)]
@@ -1268,11 +1293,16 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             {"r0": 3},
             {"r0": [7, 8]},
         )
+        logits = self._make_logits([7, 5, 9])
+        if masked:
+            # The target agrees with draft 8 until the mask bans it.
+            logits[0, 1, 8] = 20.0
+            runner._masked_token_ids = mx.array([8])
         self._install_paged_state(
             runner,
             decode_reqs,
             (segment,),
-            self._make_logits([7, 5, 9]),
+            logits,
             scheduler_output,
         )
 
@@ -1985,7 +2015,7 @@ class TestV1MetalModelRunnerGDNSubmit:
             _paged_attention_runtime=runtime,
             _is_pooling=True,
             _pooling_backend=PoolingForwardBackendStub(pooling_hidden_states),
-            _paged_block_size=4,
+            block_size=4,
             num_layers=0,
         )
         monkeypatch.setattr(mr.mx, "async_eval", lambda *args: submitted.append(args))
@@ -2025,7 +2055,7 @@ class TestV1MetalModelRunnerGDNSubmit:
             _paged_attention_runtime=self.make_runtime_with_side_effects(),
             _is_pooling=True,
             _pooling_backend=backend,
-            _paged_block_size=4,
+            block_size=4,
             num_layers=0,
         )
         runner.model_config.hf_config = SimpleNamespace(is_causal=is_causal)
@@ -2066,7 +2096,7 @@ class TestV1MetalModelRunnerGDNSubmit:
         runtime = self.make_runtime_with_side_effects()
         runner = make_stub_runner(
             _paged_attention_runtime=runtime,
-            _paged_block_size=4,
+            block_size=4,
             num_layers=0,
         )
         runner.pp = SimpleNamespace(size=2, is_last=False)
@@ -2251,7 +2281,6 @@ class TestV1MetalModelRunnerGDNLifecycle:
         runtime = HybridRuntimeStub(cache)
         runner = make_stub_runner(_paged_attention_runtime=runtime)
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._paged_group_block_sizes = (4,)
         runner._paged_scheduler_group_indices = (0,)
         runner._paged_request_seq_lens["decode-0"] = 1
@@ -2369,19 +2398,6 @@ class TestRunnerMlaProperties:
     def _make_runner(self, args: dict) -> mr.MetalModelRunner:
         return make_stub_runner(model_args=args)
 
-    def test_mla_latent_dim_does_not_require_resolve_model_dims(self) -> None:
-        runner = self._make_runner(
-            {
-                "num_hidden_layers": 4,
-                "num_attention_heads": 8,
-                "hidden_size": 512,
-                "kv_lora_rank": 512,
-                "qk_rope_head_dim": 64,
-            }
-        )
-
-        assert runner.mla_latent_dim == 576
-
     def test_is_mla_true_when_kv_lora_rank_present(self) -> None:
         runner = self._make_runner({"kv_lora_rank": 512})
         assert runner.is_mla is True
@@ -2464,7 +2480,7 @@ class TestStartPagedForwardSelectiveLogits:
     def _make_runner(self, **attrs) -> mr.MetalModelRunner:
         return make_stub_runner(
             model_args={"vocab_size": 16},
-            _paged_block_size=4,
+            block_size=4,
             num_layers=0,
             **{"_selective_logits_supported": True, **attrs},
         )
@@ -2695,27 +2711,26 @@ class TestStartPagedForwardSelectiveLogits:
 class TestMergeVerifyWindows:
     """merge_verify_windows derivation: the runtime decision behind which
     models keep spec-verify windows merged (window mode) vs expanded.
-    Non-hybrid models opt in; their model-class exclusions still apply."""
+    Eligible uncompressed attention models merge verification windows by
+    default; model-class and cache-layout exclusions keep the expanded
+    per-token layout."""
 
-    def test_false_by_default_without_opt_in(self) -> None:
-        assert make_stub_runner().merge_verify_windows is False
-
-    def test_true_for_plain_attention_when_opted_in(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
+    def test_true_by_default_for_plain_attention(self) -> None:
         assert make_stub_runner().merge_verify_windows is True
 
-    def test_false_for_mla_even_when_opted_in(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
+    def test_false_for_turboquant(self, monkeypatch) -> None:
+        monkeypatch.setattr(mr.get_config(), "turboquant", True)
+        assert make_stub_runner().merge_verify_windows is False
+
+    def test_false_for_mla(self) -> None:
         runner = make_stub_runner(model_args={"kv_lora_rank": 512})
         assert runner.merge_verify_windows is False
 
-    def test_false_for_hybrid_even_when_opted_in(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
+    def test_false_for_hybrid_without_spec(self) -> None:
         runner = make_stub_runner(is_hybrid=True)
         assert runner.merge_verify_windows is False
 
-    def test_false_past_window_head_bound_even_when_opted_in(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
+    def test_false_past_window_head_bound(self) -> None:
         runner = make_stub_runner(
             model_config=SimpleNamespace(
                 runner_type="generate", get_head_size=lambda: 512, is_hybrid=False
@@ -2740,23 +2755,21 @@ class TestVerifyLayoutLog:
         return [call.args[0] % call.args[1:] for call in info.call_args_list]
 
     def test_window_layout(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
-
         lines = self._warm_up(monkeypatch, make_stub_runner())
 
         assert "Metal: spec-decode verify uses the window layout" in lines
 
     @pytest.mark.parametrize(
-        ("window_env", "runner_kwargs", "reason"),
+        ("turboquant", "runner_kwargs", "reason"),
         [
-            ("0", {}, "VLLM_METAL_SPEC_VERIFY_WINDOW is off"),
+            (True, {}, "window mode does not support TurboQuant KV caches"),
             (
-                "1",
+                False,
                 {"model_args": {"kv_lora_rank": 512}},
                 "window mode does not support MLA models",
             ),
             (
-                "1",
+                False,
                 {
                     "model_config": SimpleNamespace(
                         runner_type="generate",
@@ -2767,12 +2780,12 @@ class TestVerifyLayoutLog:
                 "head size 512 exceeds the window mode's 256",
             ),
         ],
-        ids=["off", "mla", "head-size"],
+        ids=["turboquant", "mla", "head-size"],
     )
     def test_expanded_layout_names_the_reason(
-        self, monkeypatch, window_env, runner_kwargs, reason
+        self, monkeypatch, turboquant, runner_kwargs, reason
     ) -> None:
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", window_env)
+        monkeypatch.setattr(mr.get_config(), "turboquant", turboquant)
 
         lines = self._warm_up(monkeypatch, make_stub_runner(**runner_kwargs))
 
@@ -2782,9 +2795,6 @@ class TestVerifyLayoutLog:
         )
 
     def test_hybrid_spec_forces_window_layout(self, monkeypatch) -> None:
-        # Hybrid verification needs per-request segments, so the window
-        # layout is forced regardless of the opt-in env.
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "0")
         runner = make_stub_runner(
             is_hybrid=True,
             hybrid_runtime_plan=make_gdn_hybrid_plan(
@@ -2803,7 +2813,6 @@ class TestVerifyLayoutLog:
     def test_non_gdn_hybrid_spec_rejects_before_warm_up(self, monkeypatch) -> None:
         # The forced window layout is a GDN-family capability: other hybrid
         # state families have no span staging to recover per-request slots.
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "0")
         runner = make_stub_runner(
             is_hybrid=True,
             hybrid_runtime_plan=make_nemotron_hybrid_plan("M*"),
@@ -2816,18 +2825,16 @@ class TestVerifyLayoutLog:
         runner._dummy_forward_outputs.assert_not_called()
         runner._paged_attention_runtime.warm_up.assert_not_called()
 
-    @pytest.mark.parametrize("window_env", ["0", "1"])
     @pytest.mark.parametrize(
         ("config_head_size", "head_dims"),
         [(512, []), (128, [128, 512])],
         ids=["config-head-size", "per-layer-head-size"],
     )
     def test_hybrid_spec_rejects_unsupported_head_before_warm_up(
-        self, monkeypatch, window_env, config_head_size, head_dims
+        self, monkeypatch, config_head_size, head_dims
     ) -> None:
         # Expanded rows lose the per-request state mapping; the head bound
         # must reject the configuration before any warm-up forward runs.
-        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", window_env)
         runner = make_stub_runner(
             model_config=SimpleNamespace(
                 runner_type="generate",
@@ -3527,42 +3534,6 @@ class TestPipelineGateSpecDecodeDerivation:
         assert decision.eligible is True
         assert decision.reason == "eligible"
 
-    @pytest.mark.parametrize(
-        ("hybrid_plan", "expected_eligible", "expected_reason"),
-        [
-            (
-                make_gdn_hybrid_plan(
-                    2,
-                    [1],
-                    conv_kernel_dim=4,
-                    conv_dim=64,
-                    num_v_heads=1,
-                    value_head_dim=64,
-                    key_head_dim=64,
-                ),
-                False,
-                "hybrid model without lazy GDN kernels",
-            ),
-            (make_nemotron_hybrid_plan("M*"), True, "eligible"),
-        ],
-    )
-    def test_gdn_lazy_kernel_flag_only_blocks_gdn(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        hybrid_plan: HybridRuntimePlan,
-        expected_eligible: bool,
-        expected_reason: str,
-    ) -> None:
-        monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "0")
-        runner = self._runner(drafter=None)
-        runner.model_config.is_hybrid = True
-        runner.hybrid_runtime_plan = hybrid_plan
-
-        decision = runner._evaluate_pipeline_gate(self._scheduler_output({}))
-
-        assert decision.eligible is expected_eligible
-        assert decision.reason == expected_reason
-
     @pytest.mark.parametrize("backend", ["mp", "ray", "external_launcher", None])
     def test_non_uniproc_executor_backend_disables_pipeline(self, backend) -> None:
         # Arrange — the pipeline's pending state assumes the in-process
@@ -3920,9 +3891,10 @@ class TestDeferredDecodeSampleThreading:
         assert state.generated_tokens == 2
         assert runner._paged_request_seq_lens["r0"] == 2
 
-    def test_resolve_backfills_the_submitted_token(self) -> None:
+    @pytest.mark.parametrize(("masked", "expected"), [(None, 1), (mx.array([1]), 0)])
+    def test_resolve_backfills_the_submitted_token(self, masked, expected) -> None:
         # Arrange
-        runner = make_stub_runner()
+        runner = make_stub_runner(_masked_token_ids=masked)
         state = self._decode_state("r0")
         runner._paged_request_seq_lens = {"r0": 1}
         runner._execute_model_state = self._paged_state(runner, [("r0", state)])
@@ -3935,8 +3907,8 @@ class TestDeferredDecodeSampleThreading:
         result = output.get_output()
 
         # Assert
-        assert state.token_ids[-1] == 1  # argmax of the logits row
-        assert result.sampled_token_ids == [[1]]
+        assert state.token_ids[-1] == expected  # argmax of the logits row
+        assert result.sampled_token_ids == [[expected]]
 
     def test_assembled_pending_tokens_reach_the_forward_input(
         self, monkeypatch
@@ -3947,7 +3919,6 @@ class TestDeferredDecodeSampleThreading:
         # Arrange
         runner = make_stub_runner(model=SimpleNamespace())
         runner.num_layers = 0
-        runner._paged_block_size = 4
         state = self._decode_state("r0")
         runner._paged_request_seq_lens = {"r0": 1}
         runner._execute_model_state = self._paged_state(runner, [("r0", state)])
@@ -4295,7 +4266,6 @@ class TestIntermediateBodyOnlyForward:
 
         runner = make_stub_runner(model=SimpleNamespace(model=body))
         runner.num_layers = 0
-        runner._paged_block_size = 4
 
         def unexpected_target_forward(*args, **kwargs):
             raise AssertionError("intermediate-only step must not run lm_head")
@@ -4341,7 +4311,6 @@ class TestIntermediateBodyOnlyForward:
 
         runner = make_stub_runner(model=SimpleNamespace(model=body))
         runner.num_layers = 0
-        runner._paged_block_size = 4
         prefill_reqs = [self._intermediate_prefill_request()]
         decode_reqs: list[tuple[str, mr.RequestState]] = []
         scheduled = {"r0": 2}
@@ -4414,7 +4383,6 @@ class TestIntermediateBodyOnlyForward:
         captured: dict[str, object] = {}
         runner = make_stub_runner(model=SimpleNamespace())
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._intermediate_forward_supported = False
 
         def fake_target_forward(
@@ -4485,7 +4453,6 @@ class TestIntermediateBodyOnlyForward:
 
         runner = make_stub_runner(model=SimpleNamespace(model=body))
         runner.num_layers = 0
-        runner._paged_block_size = 4
         runner._drafter = SimpleNamespace(
             needs_target_hidden_states=lambda decode_segments, has_final_prefill: True
         )
@@ -4694,6 +4661,39 @@ def test_intermediate_prefill_keeps_rng_and_drafter_bookkeeping(has_final_prefil
         assert result.sample_logprobs[1].logprob_token_ids[0, 0] == 7
         assert runner._request_states["final"].token_ids == [3, 4, 7]
         assert ctx.prefill_token_ids[1] == 7
+
+
+def test_masked_token_ids_mask_sampling_but_not_prompt_logprobs():
+    runner = make_stub_runner(
+        model_args={"vocab_size": 8}, _masked_token_ids=mx.array([7])
+    )
+    params = SamplingParams(temperature=0, prompt_logprobs=0)
+    prefill = mr.PrefillRequest("p", [1, 7], params, [[0]], None, 2, 0, [1, 7])
+    admit_prefill_request(runner, prefill)
+    batch = mr._ExecutionBatch()
+    batch.paged_prefill_entries = [
+        mr._PendingPrefillEntry(batch.add_output("p", []), prefill, "final")
+    ]
+    runner._execute_model_state = mr._PagedForwardState(
+        batch=batch,
+        prefill_reqs=[prefill],
+        decode_reqs=[],
+        scheduler_output=SimpleNamespace(
+            num_spec_tokens_to_schedule=0, finished_req_ids=set()
+        ),
+        logits=mx.broadcast_to(mx.arange(8.0), (1, 2, 8)),
+        target_hidden_states=None,
+        cu_seqlens=[0, 2],
+        logits_cu_seqlens=[0, 2],
+        decode_segments=(),
+        num_decode_tokens=0,
+        mm_prefill_deltas={},
+    )
+
+    result, _ = runner._sample_paged_batch()
+
+    assert result.sampled_tokens == [[6]]
+    assert result.prompt_logprobs_dict["p"].logprobs[0, 0] > -1.0
 
 
 class TestStateBlockIdLifecycle:
@@ -5096,7 +5096,7 @@ class TestRequestAdmission:
         runner = make_stub_runner(
             model_args={"vocab_size": 8},
             _paged_attention_runtime=ForwardOutputRuntimeStub([]),
-            _paged_block_size=16,
+            block_size=16,
             _intermediate_forward_supported=False,
             _sampler=Sampler(),
             num_layers=0,
@@ -5153,7 +5153,7 @@ class TestRequestAdmission:
         runner = make_stub_runner(
             model_args={"vocab_size": 8},
             _paged_attention_runtime=ForwardOutputRuntimeStub([]),
-            _paged_block_size=16,
+            block_size=16,
             _sampler=Sampler(),
             num_layers=0,
         )
@@ -5193,7 +5193,7 @@ class TestRequestAdmission:
         runner = make_stub_runner(
             pp=SimpleNamespace(size=2, is_last=False),
             _paged_attention_runtime=ForwardOutputRuntimeStub([]),
-            _paged_block_size=16,
+            block_size=16,
         )
         forward = Mock()
         monkeypatch.setattr(runner, "_start_paged_forward", forward)
@@ -5232,9 +5232,7 @@ def test_paged_step_maps_each_state_kind_to_its_own_block(monkeypatch) -> None:
     gdn, conv = runtime.state_caches
     runner = make_stub_runner(tokenizer=object(), is_hybrid=True)
     runner.num_layers = len(plan.layers.layer_roles)
-    runner.install_paged_attention_runtime(
-        runtime, block_size=runtime.kv_group_block_sizes()[0]
-    )
+    runner.install_paged_attention_runtime(runtime)
     gdn_block, conv_block = 3, 5
     runner._state_block_ids_by_req["p0"] = [[gdn_block], [conv_block]]
     prefill = mr.PrefillRequest(

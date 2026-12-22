@@ -482,7 +482,7 @@ def bench_paged_attention(
             scale=scale,
             num_kv_heads=num_kv_heads,
         ):
-            out = ops.paged_attention_primitive(
+            out = ops.turboquant_paged_attention_primitive(
                 q,
                 cache_tq.key_caches[0],
                 cache_tq.value_caches[0],
@@ -495,12 +495,11 @@ def bench_paged_attention(
                 BLOCK_SIZE,
                 ctx,
                 -1,
-                key_scale_cache=cache_tq.key_scale_caches[0],
-                value_scale_cache=cache_tq.value_scale_caches[0],
-                key_zero_cache=cache_tq.key_zero_caches[0],
-                v_centroids=v_centroids,
-                use_turboquant=True,
-                quant_type=K_QUANT,
+                cache_tq.key_scale_caches[0],
+                cache_tq.value_scale_caches[0],
+                cache_tq.key_zero_caches[0],
+                v_centroids,
+                K_QUANT,
                 v_bits=V_BITS,
             )
             mx.eval(out)
@@ -528,7 +527,6 @@ def bench_paged_attention(
                 BLOCK_SIZE,
                 ctx,
                 -1,
-                use_turboquant=False,
             )
             mx.eval(out)
 

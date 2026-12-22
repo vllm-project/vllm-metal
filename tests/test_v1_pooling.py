@@ -13,12 +13,15 @@ import pytest
 import torch
 from torch.nn.functional import normalize
 from transformers import RobertaConfig as TorchRobertaConfig
+from transformers import RobertaForMaskedLM as TorchRobertaForMaskedLM
 from transformers import RobertaModel as TorchRobertaModel
 from transformers import XLMRobertaConfig as TorchXLMRobertaConfig
+from transformers import XLMRobertaForMaskedLM as TorchXLMRobertaForMaskedLM
 from transformers import XLMRobertaModel as TorchXLMRobertaModel
 
 pytest.importorskip("vllm", reason="vllm not installed")
 
+from vllm.config import ModelConfig  # noqa: E402
 from vllm.multimodal.inputs import (  # noqa: E402
     MultiModalFieldConfig,
     MultiModalKwargsItem,
@@ -29,6 +32,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig  # noqa: E402
 
 from tests.stub_runner import make_stub_runner  # noqa: E402
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime  # noqa: E402
+from vllm_metal.compat import register_model_compat  # noqa: E402
 from vllm_metal.multimodal import MultiModalFeatureSpec, PlaceholderRange  # noqa: E402
 from vllm_metal.tensor_bridge import mlx_to_torch  # noqa: E402
 from vllm_metal.v1 import model_runner as mr  # noqa: E402
@@ -284,7 +288,6 @@ def _tiny_encoder_config(model_type="xlm-roberta"):
         layer_norm_eps=1e-5,
         pad_token_id=1,
         hidden_act="gelu",
-        position_embedding_type="absolute",
     )
 
 
@@ -327,7 +330,7 @@ def _make_runner(
         _paged_attention_runtime=(
             SDPAPagedAttentionRuntime(block_size=4, dtype=mx.float32) if paged else None
         ),
-        _paged_block_size=4,
+        block_size=4,
         num_layers=1,
     )
 
@@ -1239,6 +1242,36 @@ class TestMetalPoolingCapabilities:
 
         with pytest.raises(NotImplementedError, match="quantization"):
             load_xlm_roberta_backend(model_config)
+
+    @pytest.mark.parametrize(
+        "model_cls", [TorchRobertaForMaskedLM, TorchXLMRobertaForMaskedLM]
+    )
+    def test_masked_lm_checkpoint_embeds_like_hf(self, tmp_path, model_cls) -> None:
+        register_model_compat()
+        torch.manual_seed(0)
+        config = _tiny_encoder_config(model_cls.config_class.model_type)
+        reference = model_cls(config).eval()
+        reference.save_pretrained(tmp_path)
+        (tmp_path / "tokenizer_config.json").write_text('{"model_max_length": 14}')
+
+        model_config = ModelConfig(
+            model=str(tmp_path), runner="pooling", dtype="float32"
+        )
+        backend = load_encoder_pooling_backend(model_config).pooling_backend
+
+        # RoBERTa reserves two of the config's 16 positions.
+        assert model_config.max_model_len == 14
+        token_ids = [0, *range(4, 16), 2]
+        request = _new_req("req-0", token_ids, pooling_params=_pooling_params("embed"))
+        outputs = backend.pool_scheduler_output(
+            _scheduler_output(new_reqs=[request]), model_config
+        )
+        with torch.no_grad():
+            hidden = reference.roberta(torch.tensor([token_ids])).last_hidden_state
+        expected = normalize(hidden[0, 0], dim=0)
+        torch.testing.assert_close(
+            outputs[0].pooler_output, expected, atol=1e-5, rtol=1e-5
+        )
 
     def test_encoder_torch_weight_loader_accepts_bfloat16(self, tmp_path) -> None:
         weight_path = tmp_path / "pytorch_model.bin"

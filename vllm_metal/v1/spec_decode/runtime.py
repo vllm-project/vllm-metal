@@ -64,14 +64,6 @@ class PagedDecodeSegment:
                 "num_query_tokens must include one bonus row after draft tokens"
             )
 
-    @property
-    def draft_verification_rows(self) -> tuple[int, ...]:
-        return tuple(range(self.start_row, self.start_row + len(self.draft_token_ids)))
-
-    @property
-    def bonus_row(self) -> int:
-        return self.start_row + len(self.draft_token_ids)
-
 
 class SpeculativeDecodeController:
     """Owns Metal's current target-side speculative decode contract."""

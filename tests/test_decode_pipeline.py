@@ -31,7 +31,6 @@ _CAPABLE_KWARGS = {
     "paged_runtime_active": True,
     "is_pooling": False,
     "pp_active": False,
-    "hybrid_without_lazy_gdn": False,
     "spec_decode_configured": False,
     "uniproc_executor": True,
 }
@@ -180,11 +179,6 @@ class TestGate:
             ("paged_runtime_active", False, "paged runtime not initialized"),
             ("is_pooling", True, "pooling model"),
             ("pp_active", True, "pipeline parallelism"),
-            (
-                "hybrid_without_lazy_gdn",
-                True,
-                "hybrid model without lazy GDN kernels",
-            ),
             ("spec_decode_configured", True, "speculative decode"),
             ("uniproc_executor", False, "non-uniproc executor"),
         ],

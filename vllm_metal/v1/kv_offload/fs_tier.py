@@ -17,6 +17,7 @@ import shutil
 import stat
 import time
 from collections.abc import Iterable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
@@ -99,10 +100,20 @@ def layout_signature() -> str:
     return f"tq-{cfg.k_quant}-{cfg.v_quant}"
 
 
-def _weights_namespace(gguf_weights_path: str | None) -> str:
-    """Separate weights that upstream's mapper sees as the same companion model."""
+def _weights_namespace(
+    gguf_weights_path: str | None, checkpoint_dir: str | None
+) -> str:
+    """Separate weights that upstream's mapper sees as the same model."""
     if gguf_weights_path is None:
-        return "native"
+        assert checkpoint_dir is not None  # set by ModelLifecycle.load
+        shards = []
+        for shard in Path(checkpoint_dir).glob("*.safetensors"):
+            path = os.path.realpath(shard, strict=True)
+            st = os.stat(path)
+            # No st_dev: macOS can renumber the same disk after a reboot.
+            shards.append((path, st.st_ino, st.st_size, st.st_ctime_ns))
+        identity = json.dumps(sorted(shards)).encode()
+        return "native-" + hashlib.sha256(identity).hexdigest()
     path = os.path.realpath(gguf_weights_path, strict=True)
     st = os.stat(path)
     identity = json.dumps(
@@ -123,15 +134,18 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     def __init__(
         self,
         offloading_spec,
-        primary_kv_view: memoryview,
         tier_type: str,
         root_dir: str,
         max_size_gib: float | None = None,
         *,
         gguf_weights_path: str | None = None,
+        checkpoint_dir: str | None = None,
         hybrid_layout: str = "",
         **kwargs,
     ) -> None:
+        # kwargs carries the primary tier: primary_kv_view on vLLM 0.35,
+        # parent_ctx on 0.36.
+        # TODO: take parent_ctx by name when the pinned vLLM is 0.36.
         # The factory passes the class name; report "fs" like the CUDA path.
         tier_type = "fs"
         store_dir = prepare_root_dir(root_dir)
@@ -148,9 +162,10 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             )
         super().__init__(
             offloading_spec,
-            primary_kv_view,
-            tier_type,
-            os.path.join(layout_dir, _weights_namespace(gguf_weights_path)),
+            tier_type=tier_type,
+            root_dir=os.path.join(
+                layout_dir, _weights_namespace(gguf_weights_path, checkpoint_dir)
+            ),
             **kwargs,
         )
         # Scheduler-thread bookkeeping. Paths of in-flight jobs pin their files.
@@ -398,7 +413,14 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         super().submit_store(job_metadata)
 
     def submit_load(self, job_metadata: TransferJob) -> None:
+        # vLLM 0.36 claims a promotion's chunks on the load thread, so its keys
+        # are known only then. Pin every requested key until the job finishes;
+        # a key the claim drops only gets an LRU touch.
+        # TODO: read requested_keys directly when the pinned vLLM is 0.36.
+        keys = getattr(job_metadata, "requested_keys", None)
+        if keys is None:
+            keys = job_metadata.keys
         self._load_job_paths[job_metadata.job_id] = [
-            self.file_mapper.get_file_name(key) for key in job_metadata.keys
+            self.file_mapper.get_file_name(key) for key in keys
         ]
         super().submit_load(job_metadata)

@@ -88,6 +88,7 @@ class _FakeSDPA(nn.Module):
 class _FakeGDN(nn.Module):
     num_k_heads = 1
     num_v_heads = 1
+    head_k_dim = 32
 
     def __init__(self) -> None:
         super().__init__()

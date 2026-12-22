@@ -398,7 +398,7 @@ class ModelAdapter(Protocol):
         """Return per-layer sliding window sizes, or None for no enforcement."""
 
 
-# Models/configs that vLLM flags as multimodal but must be loaded via mlx_lm.
+# Models/configs that vLLM flags as multimodal but auto mode serves text-only.
 # gemma4: mlx_vlm forward path produces garbled output vs mlx_lm.
 # muse_glimmer: no multimodal adapter, so image requests must stop at the frontend.
 # Qwen3.5/Qwen3.6 wrappers expose a multimodal config. FP8 stays on mlx_lm
@@ -420,6 +420,11 @@ _MISTRAL3_TEXT_BACKBONE_TEXT_TYPES: frozenset[str] = frozenset(
 _TEXT_BACKBONE_OVERRIDE_MODEL_TYPES: frozenset[str] = _GEMMA4_MODEL_TYPES | {
     "muse_glimmer"
 }
+# Multimodal families that mlx-vlm builds even when served text-only, so one
+# library serves each model. The text-only path keeps the language model.
+MLX_VLM_TEXT_ONLY_MODEL_TYPES: frozenset[str] = frozenset(
+    {"inkling2_loop", "muse_glimmer"}
+)
 # mlx-vlm's qwen3_5_moe shares qwen3_5's multimodal adapter contract.
 _QWEN3_VL_MODEL_TYPES: frozenset[str] = frozenset(
     {"qwen3_5", "qwen3_5_moe", "qwen3_vl"}
@@ -473,9 +478,11 @@ class DefaultModelAdapter(ModelAdapter):
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
     ) -> Literal["mlx-lm", "mlx-vlm"]:
-        if is_multimodal or getattr(hf_config, "model_type", None) in (
-            "lfm3",
-            "inkling2_loop",
+        model_type = getattr(hf_config, "model_type", None)
+        if (
+            is_multimodal
+            or model_type == "lfm3"
+            or model_type in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         ):
             return "mlx-vlm"
         return "mlx-lm"
@@ -486,13 +493,16 @@ class DefaultModelAdapter(ModelAdapter):
         return get_config().multimodal_mode
 
     def _matches_auto_text_backbone_override(self, hf_config: Any) -> bool:
-        """Return True for known multimodal checkpoints that need mlx_lm.
+        """Return True for known multimodal checkpoints served text-only.
 
         Gemma4: mlx_vlm forward currently produces garbled output; remove this
         override once mlx_vlm Gemma4 parity is fixed upstream.
 
-        Mistral 3 and Muse Glimmer: no multimodal adapter yet. They serve text
-        on mlx_lm, the backbone ``tools/check_parity.py`` uses as its reference.
+        Mistral 3: no multimodal adapter yet. It serves text on mlx_lm, the
+        backbone ``tools/check_parity.py`` uses as its reference.
+
+        Muse Glimmer: no multimodal adapter yet. It serves the language model
+        of mlx-vlm's composite (``MLX_VLM_TEXT_ONLY_MODEL_TYPES``).
 
         Qwen3.5/Qwen3.6 conditional-generation wrappers: these configs are
         marked multimodal even when served text-only, and the FP8 family fails
@@ -1059,8 +1069,8 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
     def _apply_target_logit_postprocessing(
         self, model: Any, logits: mx.array
     ) -> mx.array:
-        # Muse Glimmer scales its logits before the softcap, and mlx-lm keeps
-        # both values on ``args``.
+        # Muse Glimmer scales its logits before the softcap, and its text model
+        # keeps both values on ``args``.
         args = getattr(model, "args", None)
         multiplier = getattr(args, "output_multiplier", None)
         if multiplier is not None:

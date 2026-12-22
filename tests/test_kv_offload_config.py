@@ -99,10 +99,6 @@ def _offline_platform(monkeypatch: pytest.MonkeyPatch):
         "vllm_metal.utils.get_model_download_path",
         lambda model, *, revision: model,
     )
-    monkeypatch.setattr(
-        "vllm_metal.stt.detection.is_stt_model",
-        lambda _model, *, revision, hub: False,
-    )
     # Below the MLX_MAX_MB_PER_BUFFER threshold, so the hook leaves the
     # environment alone on any host.
     monkeypatch.setattr(
@@ -199,22 +195,6 @@ def test_offloading_requires_uni_executor() -> None:
     vllm_config = _base_config(kv_offloading_size=1.0)
     vllm_config.parallel_config.distributed_executor_backend = "mp"
     with pytest.raises(NotImplementedError, match="single-process executor"):
-        MetalPlatform.check_and_update_config(vllm_config)
-
-
-def test_offloading_refuses_data_parallelism() -> None:
-    """Each DP engine would cap the same disk root and evict the others' files."""
-    vllm_config = _base_config(kv_offloading_size=1.0)
-    # The dense DP over Ray shape Metal otherwise admits.
-    vllm_config.model_config.is_moe = False
-    vars(vllm_config.parallel_config).update(
-        data_parallel_size=2,
-        data_parallel_backend="ray",
-        data_parallel_size_local=1,
-        data_parallel_external_lb=False,
-        data_parallel_hybrid_lb=False,
-    )
-    with pytest.raises(NotImplementedError, match="data parallelism"):
         MetalPlatform.check_and_update_config(vllm_config)
 
 

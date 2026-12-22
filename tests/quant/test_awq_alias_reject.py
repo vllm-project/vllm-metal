@@ -163,11 +163,3 @@ def test_reject_paths(raw, needle):
         normalize_quant_config(raw)
     # Error message names the offending field/value.
     assert needle in str(excinfo.value)
-
-
-def test_reject_path_mentions_field_value():
-    """Reject errors must name the offending value, not just the field."""
-    with pytest.raises(UnsupportedQuantizationConfigError) as excinfo:
-        normalize_quant_config({"quant_method": "awq", "bits": 8, "group_size": 128})
-    msg = str(excinfo.value)
-    assert "bits" in msg and "8" in msg
