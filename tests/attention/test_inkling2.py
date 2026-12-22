@@ -395,3 +395,116 @@ def test_inkling_short_conv_matches_native_bit_for_bit():
     np.testing.assert_array_equal(
         np.array(actual.astype(mx.float32)), np.array(expected[0].astype(mx.float32))
     )
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+@pytest.mark.parametrize("seq_len", [1, 4, 37])
+def test_compiled_message_controller_matches_native(dtype, seq_len):
+    """Compiled MessageController matches mlx-vlm bit-for-bit."""
+    from types import SimpleNamespace
+
+    from mlx_vlm.models.inkling2.language import MessageController
+
+    from vllm_metal.attention.runtime.inkling2 import _CompiledMessageController
+
+    mx.random.seed(0)
+    cfg = SimpleNamespace(
+        hidden_size=128, rms_norm_eps=1e-6, loop_config=SimpleNamespace(gate_rank=16)
+    )
+    native = MessageController(cfg)
+    native.down_weight = (mx.random.normal((16, 256)) * 0.05).astype(dtype)
+    native.forget_weight = (mx.random.normal((128, 16)) * 0.05).astype(mx.float32)
+    native.gain_weight = (mx.random.normal((128, 16)) * 0.05).astype(mx.float32)
+    compiled = _CompiledMessageController(native)
+
+    x = mx.random.normal((1, seq_len, 128)).astype(dtype)
+    msg = mx.random.normal((1, seq_len, 128)).astype(dtype)
+    expected = native(x, msg)
+    actual = compiled(x, msg)
+    mx.eval(expected, actual)
+    np.testing.assert_array_equal(
+        np.array(actual.astype(mx.float32)), np.array(expected.astype(mx.float32))
+    )
+
+
+def test_compiled_message_controller_reuses_different_weights():
+    """Shared compiled controller function stays isolated across distinct weight sets."""
+    from types import SimpleNamespace
+
+    from mlx_vlm.models.inkling2.language import MessageController
+
+    from vllm_metal.attention.runtime.inkling2 import _CompiledMessageController
+
+    mx.random.seed(1)
+    cfg = SimpleNamespace(
+        hidden_size=64, rms_norm_eps=1e-6, loop_config=SimpleNamespace(gate_rank=8)
+    )
+    natives = []
+    for _ in range(2):
+        ctrl = MessageController(cfg)
+        ctrl.down_weight = (mx.random.normal((8, 128)) * 0.1).astype(mx.bfloat16)
+        ctrl.forget_weight = (mx.random.normal((64, 8)) * 0.1).astype(mx.float32)
+        ctrl.gain_weight = (mx.random.normal((64, 8)) * 0.1).astype(mx.float32)
+        natives.append(ctrl)
+    compiled = [_CompiledMessageController(c) for c in natives]
+    assert compiled[0]._fn is compiled[1]._fn
+
+    x = mx.random.normal((1, 4, 64)).astype(mx.bfloat16)
+    msg = mx.random.normal((1, 4, 64)).astype(mx.bfloat16)
+    out0 = compiled[0](x, msg)
+    out1 = compiled[1](x, msg)
+    ref0 = natives[0](x, msg)
+    ref1 = natives[1](x, msg)
+    mx.eval(out0, out1, ref0, ref1)
+    np.testing.assert_array_equal(
+        np.array(out0.astype(mx.float32)), np.array(ref0.astype(mx.float32))
+    )
+    np.testing.assert_array_equal(
+        np.array(out1.astype(mx.float32)), np.array(ref1.astype(mx.float32))
+    )
+    assert not np.array_equal(
+        np.array(out0.astype(mx.float32)), np.array(out1.astype(mx.float32))
+    )
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_compiled_gated_output_matches_eager(dtype):
+    """Compiled gate sigmoid matches eager FP32 product bit-for-bit."""
+    from vllm_metal.attention.runtime.inkling2 import _gated_output
+
+    mx.random.seed(2)
+    out = mx.random.normal((1, 17, 128)).astype(dtype)
+    gate = mx.random.normal((1, 17, 128)).astype(dtype)
+    expected = (out.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(
+        dtype
+    )
+    actual = _gated_output(out, gate)
+    mx.eval(expected, actual)
+    np.testing.assert_array_equal(
+        np.array(actual.astype(mx.float32)), np.array(expected.astype(mx.float32))
+    )
+
+
+def test_conv_plan_reuses_spans_across_groups(models):
+    """Convolution spans and cu_seqlens are built once per forward and shared across groups."""
+    _reference, _paged, runtime = models
+    conv_groups = sorted(set(runtime._conv_groups))
+    assert len(conv_groups) >= 2
+
+    sizes = runtime.kv_group_block_sizes()
+    tables = _tables_for_request(sizes, 1, 3)
+
+    prepare_grouped([], [(tables, 3, 0)], sizes)
+    try:
+        cu0, _, _ = runtime.conv_plan_for_group(conv_groups[0])
+        cu1, _, _ = runtime.conv_plan_for_group(conv_groups[1])
+        assert cu0 is cu1
+    finally:
+        clear_context()
+
+    prepare_grouped([], [(tables, 3, 0)], sizes)
+    try:
+        cu_next, _, _ = runtime.conv_plan_for_group(conv_groups[0])
+        assert cu_next is not cu0
+    finally:
+        clear_context()
