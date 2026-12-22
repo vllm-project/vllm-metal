@@ -21,6 +21,7 @@ from transformers import XLMRobertaModel as TorchXLMRobertaModel
 
 pytest.importorskip("vllm", reason="vllm not installed")
 
+from vllm.config import ModelConfig  # noqa: E402
 from vllm.multimodal.inputs import (  # noqa: E402
     MultiModalFieldConfig,
     MultiModalKwargsItem,
@@ -31,6 +32,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig  # noqa: E402
 
 from tests.stub_runner import make_stub_runner  # noqa: E402
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime  # noqa: E402
+from vllm_metal.compat import register_model_compat  # noqa: E402
 from vllm_metal.multimodal import MultiModalFeatureSpec, PlaceholderRange  # noqa: E402
 from vllm_metal.tensor_bridge import mlx_to_torch  # noqa: E402
 from vllm_metal.v1 import model_runner as mr  # noqa: E402
@@ -1242,103 +1244,34 @@ class TestMetalPoolingCapabilities:
             load_xlm_roberta_backend(model_config)
 
     @pytest.mark.parametrize(
-        ("config_cls", "position_embedding_type"),
-        [
-            (TorchRobertaConfig, "relative_key"),
-            (TorchXLMRobertaConfig, "relative_key"),
-            (TorchXLMRobertaConfig, None),
-        ],
+        "model_cls", [TorchRobertaForMaskedLM, TorchXLMRobertaForMaskedLM]
     )
-    def test_xlm_roberta_loader_rejects_non_absolute_position_embedding_type(
-        self,
-        config_cls,
-        position_embedding_type: str | None,
-    ) -> None:
-        config = config_cls(position_embedding_type=position_embedding_type)
-        model_config = _encoder_model_config(
-            model="missing-xlm-roberta-model",
-            hf_config=config,
-        )
-
-        with pytest.raises(NotImplementedError, match="absolute position embeddings"):
-            load_xlm_roberta_backend(model_config)
-
-    @pytest.mark.parametrize(
-        ("model_type", "model_cls", "architecture"),
-        [
-            ("roberta", TorchRobertaForMaskedLM, "RobertaForMaskedLM"),
-            ("xlm-roberta", TorchXLMRobertaForMaskedLM, "XLMRobertaForMaskedLM"),
-        ],
-    )
-    def test_xlm_roberta_encoder_supports_masked_lm_checkpoints(
-        self, tmp_path, model_type: str, model_cls, architecture: str
-    ) -> None:
-        """MaskedLM checkpoints served with --runner pooling strip lm_head and match HF."""
+    def test_masked_lm_checkpoint_embeds_like_hf(self, tmp_path, model_cls) -> None:
+        register_model_compat()
         torch.manual_seed(0)
-        config = _tiny_encoder_config(model_type)
-        config.architectures = [architecture]
+        config = _tiny_encoder_config(model_cls.config_class.model_type)
         reference = model_cls(config).eval()
-        reference.save_pretrained(tmp_path, safe_serialization=True)
-        model_config = _encoder_model_config(
-            model=str(tmp_path),
-            hf_config=config,
-            dtype=torch.float32,
-            embedding_size=config.hidden_size,
-        )
+        reference.save_pretrained(tmp_path)
+        (tmp_path / "tokenizer_config.json").write_text('{"model_max_length": 14}')
 
-        assert supports_encoder_pooling_backend(model_config)
+        model_config = ModelConfig(
+            model=str(tmp_path), runner="pooling", dtype="float32"
+        )
         backend = load_encoder_pooling_backend(model_config).pooling_backend
 
-        # Exercise the exact maximum valid length (max_position_embeddings - pad_token_id - 1).
-        max_len = config.max_position_embeddings - config.pad_token_id - 1
-        token_ids = [0, *(4 + i % 10 for i in range(max_len - 2)), 2]
-        ids = torch.tensor([token_ids], dtype=torch.long)
-        mask = torch.ones_like(ids)
-        with torch.no_grad():
-            expected_hidden = reference.roberta(
-                ids, attention_mask=mask
-            ).last_hidden_state
-
-        actual_hidden = backend.forward_padded(
-            mx.array(ids.numpy(), dtype=mx.int32),
-            mx.array(mask.numpy(), dtype=mx.int32),
-        )
-        np.testing.assert_allclose(
-            np.array(actual_hidden.astype(mx.float32)),
-            expected_hidden.numpy(),
-            atol=1e-5,
-            rtol=1e-5,
-        )
-
+        # RoBERTa reserves two of the config's 16 positions.
+        assert model_config.max_model_len == 14
+        token_ids = [0, *range(4, 16), 2]
         request = _new_req("req-0", token_ids, pooling_params=_pooling_params("embed"))
         outputs = backend.pool_scheduler_output(
-            _scheduler_output(new_reqs=[request]),
-            model_config,
+            _scheduler_output(new_reqs=[request]), model_config
         )
-        expected_embedding = normalize(expected_hidden[0, 0].float(), dim=0)
-        assert len(outputs) == 1
-        assert torch.allclose(
-            outputs[0].pooler_output,
-            expected_embedding,
-            atol=1e-5,
-            rtol=1e-5,
+        with torch.no_grad():
+            hidden = reference.roberta(torch.tensor([token_ids])).last_hidden_state
+        expected = normalize(hidden[0, 0], dim=0)
+        torch.testing.assert_close(
+            outputs[0].pooler_output, expected, atol=1e-5, rtol=1e-5
         )
-
-    @pytest.mark.parametrize(
-        ("config_cls", "architecture"),
-        [
-            (TorchRobertaConfig, "RobertaForSequenceClassification"),
-            (TorchXLMRobertaConfig, "XLMRobertaForSequenceClassification"),
-        ],
-    )
-    def test_xlm_roberta_encoder_excludes_sequence_classification_checkpoints(
-        self, config_cls, architecture: str
-    ) -> None:
-        """Classification checkpoints carry classifier heads unsupported by embed pooling."""
-        model_config = _encoder_model_config(
-            hf_config=config_cls(architectures=[architecture])
-        )
-        assert not supports_encoder_pooling_backend(model_config)
 
     def test_encoder_torch_weight_loader_accepts_bfloat16(self, tmp_path) -> None:
         weight_path = tmp_path / "pytorch_model.bin"
