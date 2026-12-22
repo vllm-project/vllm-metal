@@ -15,7 +15,6 @@ from mlx_lm.utils import load_model as mlx_lm_load_model
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
 from vllm.logger import init_logger
 
-from vllm_metal import envs
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.patching import find_num_loops
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
@@ -40,7 +39,7 @@ from vllm_metal.v1.mlx_lm_paths import (
     mlx_lm_compatible_model_path as _mlx_lm_compatible_model_path,
 )
 from vllm_metal.v1.mm import EncoderCache
-from vllm_metal.v1.model_adapter import ModelAdapter
+from vllm_metal.v1.model_adapter import MLX_VLM_TEXT_ONLY_MODEL_TYPES, ModelAdapter
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
 )
@@ -175,7 +174,7 @@ class ModelLifecycle:
     ) -> None:
         self._runner = runner
         self._model_adapter = model_adapter
-        # Set by ``_load_mlx_lm_text_model``; ``None`` for GGUF/AWQ/VLM loads.
+        # The checkpoint directory the loader read; ``None`` for GGUF loads.
         self._resolved_model_path: Path | None = None
 
     def load(self) -> None:
@@ -207,10 +206,12 @@ class ModelLifecycle:
         if uses_metal_offloading(config):
             assert config.kv_transfer_config is not None
             extra = config.kv_transfer_config.kv_connector_extra_config
+            checkpoint_dir = self._resolved_model_path
             for tier in extra.get("secondary_tiers") or ():
                 tier["gguf_weights_path"] = (
                     request.gguf_source.weights_path if request.gguf_source else None
                 )
+                tier["checkpoint_dir"] = str(checkpoint_dir) if checkpoint_dir else None
 
         self._install_generation_model(loaded_model, request)
 
@@ -409,9 +410,12 @@ class ModelLifecycle:
                 "files only, not AWQ models or models that load through MLX-VLM."
             )
 
-        inkling_text = (
+        # Load lazily and keep the language model, so the encoders' weights are
+        # never read.
+        vlm_text_only = (
             not is_vlm
-            and getattr(model_config.hf_config, "model_type", None) == "inkling2_loop"
+            and getattr(model_config.hf_config, "model_type", None)
+            in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
         if is_gguf:
             load_label = "GGUF model"
@@ -421,7 +425,7 @@ class ModelLifecycle:
                 expert_cache_bytes,
                 use_mlx_vlm=use_mlx_vlm,
             )
-            if inkling_text:
+            if vlm_text_only:
                 model = model.language_model
 
         elif use_mlx_vlm:
@@ -441,8 +445,9 @@ class ModelLifecycle:
                     "*.jinja",
                 ],
             )
-            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or inkling_text)
-            if inkling_text:
+            self._resolved_model_path = model_path
+            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or vlm_text_only)
+            if vlm_text_only:
                 model = model.language_model
                 if not lazy_weights:
                     # Bound checkpoint conversion work per Metal command buffer.
@@ -529,7 +534,11 @@ class ModelLifecycle:
         token: str | bool | None = None,
         cache_dir: str | None = None,
     ) -> Any:
-        with _mlx_lm_compatible_model_path(model_name) as compatible_model_name:
+        model_path = resolve_mlx_lm_model_path(
+            model_name, revision=revision, token=token, cache_dir=cache_dir
+        )
+        self._resolved_model_path = model_path
+        with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
             return awq_loader.load(
                 str(compatible_model_name),
                 revision=revision,
@@ -587,13 +596,6 @@ class ModelLifecycle:
         if runner.model_args.get("model_type") == "inkling2_loop_text":
             from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
 
-            if envs.VLLM_METAL_DISABLE_GQA_DECODE:
-                # Per-token paged attention has no distance bias or per-query
-                # sinks, so there is no kernel for the switch to fall back to.
-                raise NotImplementedError(
-                    "Inkling Mini decodes only on the GQA decode kernel; unset "
-                    "VLLM_METAL_DISABLE_GQA_DECODE to serve it."
-                )
             config = runner.vllm_config
             spec = config.speculative_config
             if (

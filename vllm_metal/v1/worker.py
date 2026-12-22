@@ -43,7 +43,7 @@ from vllm.v1.outputs import (
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
-from vllm_metal.config import get_config
+from vllm_metal.config import get_config, set_config
 from vllm_metal.distributed import PipelineGroup
 from vllm_metal.platform import MetalPlatform
 from vllm_metal.utils import set_wired_limit
@@ -111,10 +111,9 @@ class MetalWorker(WorkerBase):
             distributed_init_method=distributed_init_method,
             is_driver_worker=is_driver_worker,
         )
-        self.metal_config = get_config()
-
         # Spawned workers do not inherit the platform process's config singleton.
-        self.metal_config.apply_turboquant(vllm_config.additional_config)
+        self.metal_config = get_config().with_turboquant(vllm_config.additional_config)
+        set_config(self.metal_config)
 
         # Disable custom all reduce (not supported on Metal)
         self.parallel_config.disable_custom_all_reduce = True

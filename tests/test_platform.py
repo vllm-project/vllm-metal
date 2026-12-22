@@ -296,8 +296,31 @@ class TestMetalPlatform:
             MetalPlatform.check_and_update_config(first)
             monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
             MetalPlatform.check_and_update_config(second)
+            assert vm_config.get_config().turboquant is False
         finally:
             reset_config()
+
+    def test_diffusion_uses_its_own_turboquant_setting(self, monkeypatch) -> None:
+        monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
+        monkeypatch.setattr(MetalPlatform, "_serves_diffusion", False)
+        monkeypatch.setattr(MetalPlatform, "_diffusion_canvas_length", None)
+        previous = vm_config.MetalConfig(
+            mlx_device="gpu", turboquant=True, k_quant="q4_0"
+        )
+        monkeypatch.setattr(vm_config, "_config", previous)
+        engine = self._detection_platform_config(
+            model="diffusion-gemma", model_type="diffusion_gemma"
+        )
+        engine.model_config.is_diffusion = True
+        engine.diffusion_config = SimpleNamespace(canvas_length=32)
+        engine.additional_config = {"turboquant": True, "k_quant": "q5_0"}
+        with pytest.raises(NotImplementedError, match="TurboQuant with diffusion"):
+            MetalPlatform.check_and_update_config(engine)
+        assert vm_config.get_config().k_quant == "q4_0"
+
+        engine.additional_config = {}
+        MetalPlatform.check_and_update_config(engine)
+        assert vm_config.get_config() == vm_config.MetalConfig(mlx_device="gpu")
 
     def test_refused_config_keeps_diffusion_request_validation(
         self, monkeypatch
@@ -470,29 +493,8 @@ class TestMetalPlatform:
             )
         assert exc_info.value.parameter == "prompt_logprob_token_ids"
 
-    @pytest.mark.parametrize("diffusion", [False, True])
-    def test_validate_request_rejects_prompt_logprob_start_on_mlx(
-        self, monkeypatch: pytest.MonkeyPatch, diffusion: bool
-    ) -> None:
-        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
-        monkeypatch.setattr(MetalPlatform, "_serves_diffusion", diffusion)
-        params = SamplingParams(
-            temperature=0, prompt_logprobs=1, prompt_logprob_start=2
-        )
-
-        with pytest.raises(
-            VLLMValidationError,
-            match=re.escape(
-                "prompt_logprob_start is not supported on the MLX backend."
-            ),
-        ) as exc_info:
-            MetalPlatform.validate_request({}, params)
-        assert exc_info.value.parameter == "prompt_logprob_start"
-
-    @pytest.mark.parametrize(
-        ("backend", "start"), [("mlx", 0), ("mps", 2)], ids=["mlx-first-row", "mps"]
-    )
-    def test_validate_request_allows_prompt_logprob_start_zero_on_mlx_and_any_on_mps(
+    @pytest.mark.parametrize(("backend", "start"), [("mlx", 0), ("mlx", 2), ("mps", 2)])
+    def test_validate_request_allows_prompt_logprob_start(
         self, monkeypatch: pytest.MonkeyPatch, backend: str, start: int
     ) -> None:
         monkeypatch.setenv("VLLM_METAL_BACKEND", backend)

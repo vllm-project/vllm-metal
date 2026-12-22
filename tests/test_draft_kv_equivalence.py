@@ -58,9 +58,8 @@ def _draft_kv_cache_config(num_blocks: int) -> KVCacheConfig:
 @pytest.mark.parametrize("prompt_len", [15, 31])
 @pytest.mark.parametrize("windowed", [False, True])
 def test_draft_kv_matches_native_after_rejection_and_recompute(
-    family, prompt_len, windowed, monkeypatch
+    family, prompt_len, windowed
 ):
-    monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1" if windowed else "0")
     mx.random.seed(7)
     args = family.ModelArgs.from_dict(
         {

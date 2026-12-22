@@ -12,6 +12,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
 )
 
+from vllm_metal.metal.constants import KERNEL_HEAD_SIZES
 from vllm_metal.pytorch_backend.mps_ops import get_mps_ops
 
 
@@ -36,7 +37,7 @@ class MPSAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_supported_head_sizes():
-        return [64, 96, 128, 256, 512]
+        return list(KERNEL_HEAD_SIZES)
 
     @classmethod
     def supports_sliding_window(cls):

@@ -201,15 +201,16 @@ class _PagedQwen4Steps:
         )
         set_context(ctx)
         try:
-            logits = self._paged_lm.lm_head(
-                self._paged_lm.model(
-                    mx.array([[token for segment in segments for token in segment]]),
-                    cache=[
-                        OffsetCache(max(offsets))
-                        for _ in range(len(self._paged_lm.model.layers))
-                    ],
-                )
-            )
+            logits = self._paged_lm(
+                mx.array([[token for segment in segments for token in segment]]),
+                cache=[
+                    OffsetCache(max(offsets))
+                    for _ in range(len(self._paged_lm.model.layers))
+                ],
+                # A TextConfig-only model has no vision config for mlx-vlm's
+                # M-RoPE position lookup.
+                position_ids=mx.array([[pos for _, pos in positions]]),
+            ).logits
             outputs = [logits]
             self._runtime.extend_forward_eval_outputs(outputs)
             mx.eval(*outputs)
@@ -416,7 +417,7 @@ class TestPLEPagedWrapper:
             num_kv_heads=args.num_key_value_heads,
             head_dim=args.head_dim,
         )
-        patched = runtime.patch_model(paged_lm.model)
+        patched = runtime.patch_model(paged_lm)
         num_kv_groups = len(runtime.kv_scheduler_group_indices())
         num_state_groups = len(runtime.state_scheduler_group_indices())
         requests = ("a", "b", "c")
@@ -446,6 +447,8 @@ class TestPLEPagedWrapper:
             (("b", "c"), (ids[23:24], ids[24:30]), 1),
             (("b", "c"), (ids[30:31], ids[31:32]), 2),
             (("b", "c"), (ids[32:33], ids[33:34]), 2),
+            # A lone decode is the one-token step mlx-vlm's own decode takes over.
+            (("c",), (ids[34:35],), 1),
         ]
         steps = _PagedQwen4Steps(
             reference_lm,

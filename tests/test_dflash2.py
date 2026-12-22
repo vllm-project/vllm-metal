@@ -320,3 +320,81 @@ def test_draft_block_fits_the_lookahead_vllm_reserves(
     )
     reserved = DFlash2SpeculatorConfig(fake_spec).num_lookahead_tokens
     assert head.block_width(5) == reserved
+
+
+def test_draft_projects_through_a_gguf_target_head(tmp_path: Path):
+    """A bias-free GGUF head keeps its blocks outside MLX's parameters; mlx-vlm
+    still binds it as the draft's head, not the tied embeddings."""
+    from tests.test_gguf_wrappers import _RecordingTensor
+    from vllm_metal.gguf.wrappers import GGUFLinear
+
+    target_raw, target = _tiny_inkling2_target()
+    target.lm_head = GGUFLinear(_RecordingTensor(out_features=96, in_features=128))
+    draft = _save_dflash2_checkpoint(tmp_path, _tiny_native_dflash2_raw(), target_raw)
+
+    dflash2_spec(draft, target_model=target)
+
+    assert draft.lm_head is target.lm_head
+
+
+def test_modelopt_nvfp4_draft_loads_and_drafts(tmp_path: Path):
+    """Meta's NVFP4 assistant packs its linears as ModelOpt W4A16 NVFP4 beside a
+    one-file index; each linear scales its output by its tensor scale. A NaN
+    block scale is refused although the packed bytes are integers."""
+    from safetensors.torch import save_file as save_torch
+
+    target_raw, target = _tiny_inkling2_target()
+    raw = {
+        **_tiny_native_dflash2_raw(),
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "W4A16_NVFP4",
+            "group_size": 16,
+        },
+    }
+    draft = DFlash2DraftModel(
+        parse_dflash2_config(raw, target_config=target_raw).config
+    )
+    tensors, dequantized = {}, {}
+    for name, module in draft.named_modules():
+        if isinstance(module, nn.Linear) and not name.startswith("candidate_selector"):
+            q, scales = mx.quantize(
+                module.weight / 0.5, group_size=16, bits=4, mode="nvfp4"
+            )
+            dequantized[name] = (
+                mx.dequantize(q, scales, group_size=16, bits=4, mode="nvfp4") * 0.5
+            )
+            tensors[f"{name}.weight"] = torch.from_numpy(np.array(q).view(np.uint8))
+            tensors[f"{name}.weight_scale"] = torch.from_numpy(np.array(scales)).view(
+                torch.float8_e4m3fn
+            )
+            tensors[f"{name}.weight_scale_2"] = torch.tensor(0.5)
+    for name, value in tree_flatten(draft.parameters()):
+        if name.removesuffix(".weight") not in dequantized:
+            key = name.removesuffix(".weight") if "codebook.weight" in name else name
+            tensors[key] = torch.from_numpy(np.array(value.astype(mx.float16)))
+    (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+    save_torch(tensors, str(tmp_path / "model.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(tensors, "model.safetensors")})
+    )
+
+    draft = load_dflash2(tmp_path, target_config=target_raw)
+
+    x = mx.random.normal((3, 4 * 128)).astype(mx.float16)
+    np.testing.assert_allclose(
+        np.array(draft.fc(x)), np.array(x @ dequantized["fc"].T), atol=2e-2, rtol=2e-2
+    )
+    _assert_paged_matches_mlx_vlm(
+        dflash2_spec(draft, target_model=target),
+        draft,
+        target_raw,
+        lengths=(7, 5),
+        widths=(5,),
+        sample_from_anchor=False,
+    )
+
+    tensors["fc.weight_scale"].view(torch.uint8)[0, 0] = 0x7F  # E4M3 NaN
+    save_torch(tensors, str(tmp_path / "model.safetensors"))
+    with pytest.raises(ValueError, match="non-finite"):
+        load_dflash2(tmp_path, target_config=target_raw)
