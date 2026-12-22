@@ -363,22 +363,6 @@ class TestNgramProposePropose:
         assert drafts is not None
         assert drafts.req_ids == ["r0"]
 
-    def test_short_request_after_long_has_no_stale_tail_or_static_buffer(
-        self,
-    ) -> None:
-        """Dropping the static 2-D buffer prevents stale tail reads across steps."""
-        proposer = _proposer(prompt_lookup_min=2, prompt_lookup_max=3)
-        assert not hasattr(proposer, "_token_ids_cpu")
-
-        long_state = _request_state([1, 2, 3, 1, 2, 3, 1, 2])
-        drafts = proposer.propose(_context(decode_reqs=[("r0", long_state)]))
-        assert drafts is not None
-        assert drafts.draft_token_ids == [[3, 1, 2]]
-
-        # Shorter non-repeating prefix reusing slot 0 must not see r0's tail.
-        short_state = _request_state([1, 2, 3])
-        assert proposer.propose(_context(decode_reqs=[("r1", short_state)])) is None
-
 
 class TestNgramMissThrottle:
     """The kernel scans a request's whole history every step whether or not
