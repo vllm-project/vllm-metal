@@ -16,7 +16,7 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
 Release wheels include both native launchers and the shared Metal shaders;
 no compiler is needed. Source checkouts use the [development setup](CONTRIBUTING.md#development-setup).
 Use unquantized FP16/BF16 checkpoints, dense E4M3 FP8 checkpoints (`fp8`,
-`modelopt`, or FP8 `compressed-tensors`), or online FP8 quantization
+`modelopt`, or W8A8 FP8 `compressed-tensors`), or online FP8 quantization
 (`--quantization fp8_per_tensor`, `fp8_per_channel`, or `fp8_per_block`).
 FP8 linear layers run weight-only (W8A16) by dequantizing E4M3 weights to the
 activation dtype on MPS; this halves linear weight memory, while decode is

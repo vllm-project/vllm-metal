@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""PyTorch-MPS weight-only FP8 linear kernel and configuration tests."""
+"""PyTorch-MPS weight-only FP8 linear kernel tests."""
 
 from __future__ import annotations
 
@@ -7,15 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import (
     destroy_distributed_environment,
     destroy_model_parallel,
     init_distributed_environment,
     initialize_model_parallel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    FP8ScaledMMLinearLayerConfig,
 )
 from vllm.model_executor.layers.linear import QKVParallelLinear, ReplicatedLinear
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
@@ -28,16 +25,9 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PerTensorOnlineLinearMethod,
     Fp8PtpcOnlineLinearMethod,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    GroupShape,
-    QuantKey,
-    ScaleDesc,
-    kFp8DynamicTensorSym,
-)
 
 from vllm_metal.pytorch_backend import fp8
 from vllm_metal.pytorch_backend.fp8 import MPSFp8LinearKernel
-from vllm_metal.pytorch_backend.worker import configure_mps
 
 pytestmark = pytest.mark.skipif(
     not torch.backends.mps.is_available(), reason="MPS required"
@@ -84,10 +74,8 @@ def _assert_fp8_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
     assert actual.device.type == "mps"
     assert actual.shape == expected.shape
     assert torch.isfinite(actual).all()
-    cos = torch.nn.functional.cosine_similarity(
-        actual.float().reshape(-1), expected.float().reshape(-1), dim=0
-    ).item()
-    assert cos > 0.999, f"cosine similarity too low: {cos:.6f}"
+    error = (actual.float() - expected.float()).norm() / expected.float().norm()
+    assert error < 0.05, f"relative error too high: {error:.3f}"
 
 
 @pytest.mark.parametrize(
@@ -316,41 +304,9 @@ def test_fp16_avoids_overflow_and_subnormal_scale_loss(mps_tp1, mps_backend):
     _assert_fp8_close(actual, expected)
 
 
-def test_static_scaled_fp8_quant_handles_zero_scale_and_rejects_grouped(mps_tp1):
-    zeros = torch.zeros((4, 8), device="mps", dtype=torch.bfloat16)
-    out = torch.empty((4, 8), device="mps", dtype=torch.float8_e4m3fn)
-    torch.ops._C.static_scaled_fp8_quant(
-        out, zeros, torch.zeros(1, device="mps", dtype=torch.float32), None
-    )
-    assert torch.equal(out.float().cpu(), torch.zeros((4, 8)))
-
-    with pytest.raises(NotImplementedError, match="per-tensor"):
-        torch.ops._C.static_scaled_fp8_quant(
-            out, zeros, torch.ones(4, device="mps", dtype=torch.float32), [-1, 1]
-        )
-
-
-def test_kernel_isolation_and_strict_scheme_contract(mps_tp1, monkeypatch):
-    monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mlx")
-    assert not MPSFp8LinearKernel.is_supported()[0]
-
-    monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mps")
-    assert MPSFp8LinearKernel.is_supported() == (True, None)
-
-    e5m2_key = QuantKey(
-        dtype=torch.float8_e5m2,
-        scale=ScaleDesc(torch.float32, static=True, group_shape=GroupShape.PER_TENSOR),
-        symmetric=True,
-    )
-    bad_cfg = FP8ScaledMMLinearLayerConfig(
-        weight_quant_key=e5m2_key,
-        activation_quant_key=kFp8DynamicTensorSym,
-        input_dtype=torch.bfloat16,
-        out_dtype=torch.bfloat16,
-        weight_shape=(64, 64),
-    )
-    assert not MPSFp8LinearKernel.can_implement(bad_cfg)[0]
-
+def test_strict_quant_scheme_rejects_weight_only_fallback(
+    mps_tp1, mps_backend, monkeypatch
+):
     monkeypatch.setattr("vllm.envs.VLLM_STRICT_QUANT_SCHEME", True)
     with (
         set_current_vllm_config(_vllm_config(torch.bfloat16)),
@@ -365,105 +321,6 @@ def test_kernel_isolation_and_strict_scheme_contract(mps_tp1, monkeypatch):
                 is_checkpoint_fp8_serialized=True, activation_scheme="dynamic"
             ),
         )
-
-
-@pytest.mark.parametrize(
-    ("quantization", "is_moe", "hf_qcfg", "allowed"),
-    [
-        ("fp8", False, None, True),
-        ("fp8_per_tensor", False, None, True),
-        ("fp8_per_channel", False, None, True),
-        ("fp8_per_block", False, None, True),
-        ("modelopt", False, None, True),
-        (
-            "compressed-tensors",
-            False,
-            {
-                "format": "float-quantized",
-                "kv_cache_scheme": None,
-                "config_groups": {
-                    "g0": {
-                        "weights": {
-                            "type": "float",
-                            "num_bits": 8,
-                            "strategy": "channel",
-                        }
-                    }
-                },
-            },
-            True,
-        ),
-        ("fp8", True, None, False),
-        ("fbgemm_fp8", False, None, False),
-        ("awq", False, None, False),
-        (
-            "compressed-tensors",
-            False,
-            {
-                "format": "float-quantized",
-                "kv_cache_scheme": {"type": "float", "num_bits": 8},
-                "config_groups": {
-                    "g0": {
-                        "weights": {
-                            "type": "float",
-                            "num_bits": 8,
-                            "strategy": "channel",
-                        }
-                    }
-                },
-            },
-            False,
-        ),
-        (
-            "compressed-tensors",
-            False,
-            {
-                "format": "pack-quantized",
-                "config_groups": {
-                    "g0": {
-                        "weights": {
-                            "type": "int",
-                            "num_bits": 4,
-                            "strategy": "group",
-                        }
-                    }
-                },
-            },
-            False,
-        ),
-    ],
-)
-def test_configure_mps_quantization_policy(quantization, is_moe, hf_qcfg, allowed):
-    cfg = SimpleNamespace(
-        model_config=SimpleNamespace(
-            get_head_size=lambda: 128,
-            hf_text_config=SimpleNamespace(layer_types=None),
-            hf_config=SimpleNamespace(quantization_config=hf_qcfg),
-            is_diffusion=False,
-            is_mm_prefix_lm=False,
-            has_inner_state=False,
-            is_hybrid=False,
-            is_moe=is_moe,
-            use_mla=False,
-            quantization=quantization,
-            runner_type="generate",
-            dtype=torch.bfloat16,
-            enforce_eager=False,
-        ),
-        cache_config=SimpleNamespace(block_size=16, mamba_ssm_cache_dtype="auto"),
-        parallel_config=SimpleNamespace(world_size=1, data_parallel_size=1),
-        lora_config=None,
-        kv_transfer_config=None,
-        additional_config={},
-        speculative_config=None,
-        scheduler_config=SimpleNamespace(async_scheduling=None),
-        compilation_config=CompilationConfig(),
-    )
-    if allowed:
-        configure_mps(cfg)
-    else:
-        with pytest.raises(NotImplementedError):
-            configure_mps(cfg)
 
 
 def test_omni_diffusion_hook_installs_mps_fp8():

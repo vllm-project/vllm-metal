@@ -16,24 +16,13 @@ from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     process_fp8_weight_block_strategy,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    GroupShape,
-    QuantKey,
-)
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms.interface import PlatformEnum
 
 import vllm_metal.envs as envs
 
-# Cap the FP32 temporary buffer during per-tensor online quantization (~64 MiB).
-_QUANT_CHUNK_ELEMS = 16 * 1024 * 1024
-_PER_CHANNEL_GROUP_SHAPES = (GroupShape.PER_CHANNEL, GroupShape.PER_TOKEN)
-
 _installed = False
-
-
-def _is_2d_block(group_shape: GroupShape) -> bool:
-    return group_shape.row > 0 and group_shape.col > 0
 
 
 def _dequantize_block_weight(
@@ -77,23 +66,7 @@ class MPSFp8LinearKernel(FP8ScaledMMLinearKernel):
 
     @classmethod
     def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
-        w_key = c.weight_quant_key
-        if w_key.dtype != torch.float8_e4m3fn:
-            return False, f"MPS FP8 only supports float8_e4m3fn, got {w_key.dtype}."
-        if not w_key.symmetric:
-            return False, "MPS FP8 requires symmetric weight quantization."
-        if w_key.scale.dtype != torch.float32:
-            return (
-                False,
-                f"MPS FP8 requires float32 scales, got {w_key.scale.dtype}.",
-            )
-        gs = w_key.scale.group_shape
-        if (
-            gs != GroupShape.PER_TENSOR
-            and gs not in _PER_CHANNEL_GROUP_SHAPES
-            and not _is_2d_block(gs)
-        ):
-            return False, f"Unsupported MPS FP8 weight group shape: {gs}."
+        del c
         return True, None
 
     def __init__(
@@ -102,7 +75,7 @@ class MPSFp8LinearKernel(FP8ScaledMMLinearKernel):
         super().__init__(c, layer_param_names)
         gs = c.weight_quant_key.scale.group_shape
         self.block_shape: tuple[int, int] | None = (
-            (gs.row, gs.col) if _is_2d_block(gs) else None
+            (gs.row, gs.col) if gs.row > 0 and gs.col > 0 else None
         )
 
     @staticmethod
@@ -186,12 +159,7 @@ def _static_scaled_fp8_quant(
     inv_scale = torch.where(
         scale_f32 > 0, scale_f32.reciprocal(), torch.zeros_like(scale_f32)
     )
-    chunk_rows = max(1, _QUANT_CHUNK_ELEMS // max(inp.shape[-1], 1))
-    for start in range(0, inp.shape[0], chunk_rows):
-        rows = slice(start, start + chunk_rows)
-        out[rows].copy_(
-            (inp[rows].float() * inv_scale).clamp_(-finfo.max, finfo.max).to(out.dtype)
-        )
+    out.copy_((inp.float() * inv_scale).clamp_(-finfo.max, finfo.max).to(out.dtype))
 
 
 def install() -> None:
