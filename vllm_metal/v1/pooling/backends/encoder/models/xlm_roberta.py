@@ -47,12 +47,11 @@ def load_xlm_roberta_backend(
         raise NotImplementedError(
             "Metal XLM-R encoder pooling does not support quantization yet."
         )
-    position_embedding_type = getattr(hf_config, "position_embedding_type", "absolute")
-    if position_embedding_type is not None and position_embedding_type != "absolute":
+    if hf_config.position_embedding_type != "absolute":
         raise NotImplementedError(
             "Metal XLM-R encoder pooling supports only absolute position embeddings."
         )
-    if getattr(hf_config, "hidden_act", "gelu") != "gelu":
+    if hf_config.hidden_act != "gelu":
         raise NotImplementedError(
             "Metal XLM-R encoder pooling supports only GELU activation."
         )

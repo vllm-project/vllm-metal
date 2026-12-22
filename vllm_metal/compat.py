@@ -131,6 +131,7 @@ def apply_compat_patches() -> None:
     _patch_mlx_lm_minicpm4_model_type()
     _patch_mlx_lm_qwen35_text_model_type()
     _patch_transformers_exaone4_config()
+    _patch_transformers_roberta_position_embedding_type()
 
 
 def _patch_torch_mps_empty_host_cache() -> None:
@@ -224,6 +225,50 @@ def _patch_transformers_exaone4_config() -> None:
     config_cls.__post_init__ = _patched_post_init
     config_cls._vllm_metal_exaone4_patched = True
     logger.debug("Installed Exaone4 config compatibility patch")
+
+
+def _patch_transformers_roberta_position_embedding_type() -> None:
+    """Restore default ``position_embedding_type="absolute"`` on RoBERTa configs.
+
+    Transformers 5.x dropped ``position_embedding_type`` from ``RobertaConfig``
+    and ``XLMRobertaConfig``. Checkpoints that omit it from ``config.json``
+    (such as ``FacebookAI/roberta-base``) need the ``"absolute"`` default
+    before vLLM's ``ModelConfig.get_and_verify_max_len`` runs, so vLLM consults
+    ``tokenizer_config.json`` (e.g. ``model_max_length=512`` instead of
+    ``max_position_embeddings=514``) and downstream loaders see the attribute.
+    Explicit values (e.g. ``"relative_key"``, ``"rotary"``) are preserved.
+    """
+    try:
+        from transformers.models.roberta.configuration_roberta import RobertaConfig
+        from transformers.models.xlm_roberta.configuration_xlm_roberta import (
+            XLMRobertaConfig,
+        )
+    except ImportError as exc:
+        logger.debug("Skipping RoBERTa config compatibility patch: %s", exc)
+        return
+
+    config_classes: tuple[Any, ...] = (RobertaConfig, XLMRobertaConfig)
+    for config_cls in config_classes:
+        if config_cls.__dict__.get("_vllm_metal_roberta_pos_emb_patched", False):
+            continue
+
+        original_post_init = config_cls.__post_init__
+
+        def _make_post_init(orig: Callable[..., Any]) -> Callable[..., Any]:
+            def _patched_post_init(self: Any, **kwargs: Any) -> Any:
+                result = orig(self, **kwargs)
+                if not hasattr(self, "position_embedding_type"):
+                    self.position_embedding_type = "absolute"
+                return result
+
+            return _patched_post_init
+
+        config_cls.__post_init__ = _make_post_init(original_post_init)
+        config_cls._vllm_metal_roberta_pos_emb_patched = True
+        logger.debug(
+            "Installed %s position_embedding_type compatibility patch",
+            config_cls.__name__,
+        )
 
 
 def _metal_ray_local_gpu_ids(
