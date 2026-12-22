@@ -45,6 +45,17 @@ of the requested revision, or from its cached files when the cache has no
 listing. Cache the matching GGUF file and companion config/tokenizer first;
 missing, ambiguous, or shard-only matches also fail before model load.
 
+## BF16 for Q4_K projections
+
+Set `VLLM_METAL_GGUF_Q4_K_BF16=1` before starting the MLX generation server
+to round dense Q4_K scales, offsets and inputs to BF16. This includes a
+tied output projection. Embedding lookups and expert gathers keep their
+original precision. The default uses FP32 coefficients.
+
+BF16 can speed up generation and change the output. Each affected matrix
+keeps an additional BF16 copy of its scales and offsets. The disk KV cache
+uses a separate directory when this option is enabled.
+
 ## Current scope
 
 - Supported model families: Qwen2, Qwen3, Qwen3 MoE (`qwen3moe`), Llama,

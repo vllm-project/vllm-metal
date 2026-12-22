@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     VLLM_METAL_MM_PREFIX_PATH: str | None = None
     VLLM_METAL_MODELSCOPE_CACHE: str | None = None
     VLLM_METAL_GGUF_FAST_QMV: bool = True
+    VLLM_METAL_GGUF_Q4_K_BF16: bool = False
     VLLM_METAL_DECODE_PIPELINE: bool = True
     VLLM_METAL_COMPILED_MLP: bool = False
     VLLM_METAL_NATIVE_SAMPLING: bool = True
@@ -156,6 +157,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Temporary kill switch for GGUF Q2_K/Q3_K/Q6_K SIMD kernels (default on,
     # read on tensor load); set to "0" to restore the previous per-row kernels.
     "VLLM_METAL_GGUF_FAST_QMV": _bool("VLLM_METAL_GGUF_FAST_QMV", True),
+    # Round dense Q4_K products to BF16. This can change generated tokens.
+    "VLLM_METAL_GGUF_Q4_K_BF16": _bool("VLLM_METAL_GGUF_Q4_K_BF16", False),
     # One-step-ahead decode pipelining (default on). Eligible pure-decode
     # native samples (including seeded requests) defer the sync one step so the
     # next graph build and submit overlap the in-flight GPU forward.

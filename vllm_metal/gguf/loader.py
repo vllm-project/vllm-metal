@@ -34,7 +34,7 @@ from vllm_metal.gguf.decode import (
     decode_quant_tensor,
 )
 from vllm_metal.gguf.layout import GGUFColumnPermutedTensor
-from vllm_metal.gguf.mlx_native import AFFINE_GGUF_TYPES
+from vllm_metal.gguf.mlx_native import AFFINE_GGUF_TYPES, GGUFMLXQuantizedTensor
 from vllm_metal.gguf.offload import GGUFExpertStack, GGUFMoEInfo
 from vllm_metal.gguf.raw_block import RAW_KERNEL_GGUF_TYPES
 from vllm_metal.gguf.source import GGUFLoadSource
@@ -508,6 +508,17 @@ class GGUFModelLoader:
                     module_path, current, qt, name, is_moe=is_moe
                 )
                 qt = qt.permute_rows(permute) if permute is not None else qt
+                if (
+                    isinstance(qt, GGUFMLXQuantizedTensor)
+                    and qt.qweight_type == gguf.GGMLQuantizationType.Q4_K
+                    and (
+                        isinstance(current, nn.Linear)
+                        or (tied and isinstance(current, nn.Embedding))
+                    )
+                ):
+                    # Pin the precision at load time and include the rounded
+                    # coefficients in model memory before sizing the KV cache.
+                    mx.eval(qt.matmul_coefficients)
                 quant[module_path] = (
                     GGUFColumnPermutedTensor(qt, columns) if columns is not None else qt
                 )

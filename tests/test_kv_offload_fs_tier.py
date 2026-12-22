@@ -228,7 +228,7 @@ def test_blocks_round_trip_through_disk(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("checkpoint", ["gguf", "safetensors"])
 def test_restart_restores_only_the_loaded_weights(
-    tmp_path: Path, checkpoint: str
+    tmp_path: Path, checkpoint: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def weights_file(name: str) -> Path:
         if checkpoint == "gguf":
@@ -259,6 +259,9 @@ def test_restart_restores_only_the_loaded_weights(
         restart(weights, LookupResult.MISS)
     for weights in (alias, q8):
         restart(weights, LookupResult.HIT)
+    with monkeypatch.context() as patch:
+        patch.setenv("VLLM_METAL_GGUF_Q4_K_BF16", "1")
+        restart(alias, LookupResult.MISS if checkpoint == "gguf" else LookupResult.HIT)
     q8.replace(q4)
     restart(alias, LookupResult.MISS)
     before = q4.stat()
