@@ -264,6 +264,7 @@ def make_stub_runner(
         "_paged_request_seq_lens": {},
         "_intermediate_forward_supported": True,
         "_draft_token_ids": None,
+        "_deferred_drafts": mr.DeferredDraftTracker(),
         "_execute_model_state": None,
         "_sample_failure": None,
         "_diffusion": None,

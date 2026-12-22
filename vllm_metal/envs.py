@@ -157,9 +157,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # read on tensor load); set to "0" to restore the previous per-row kernels.
     "VLLM_METAL_GGUF_FAST_QMV": _bool("VLLM_METAL_GGUF_FAST_QMV", True),
     # One-step-ahead decode pipelining (default on). Eligible pure-decode
-    # native samples (including seeded requests) defer the sync one step so the
-    # next graph build and submit overlap the in-flight GPU forward.
-    # Set to "0" to force synchronous sampling.
+    # native samples (including seeded requests) and GPU speculative draft
+    # handoffs defer their host sync one step so the next graph build and
+    # submit overlap the in-flight GPU forward.
+    # Set to "0" to force synchronous sampling and draft handoff.
     "VLLM_METAL_DECODE_PIPELINE": _bool("VLLM_METAL_DECODE_PIPELINE", True),
     # Compiled stateless-MLP dispatch (opt-in): decode-shaped MLP/MoE
     # block calls run through an mx.compile trace, fusing the per-layer

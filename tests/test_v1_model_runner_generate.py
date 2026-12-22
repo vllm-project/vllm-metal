@@ -1409,6 +1409,132 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert runner._sampler.forward.call_count == int(not native_sampling)
         assert runner._native_sampling_step == int(native_sampling)
 
+    def test_deferred_draft_handoff_splices_device_tokens_and_verifies(
+        self, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("VLLM_METAL_DECODE_PIPELINE", "1")
+        runner = self._make_runner()
+        runner._paged_attention_runtime = Mock(
+            needs_step_context=Mock(return_value=False)
+        )
+        runner._paged_group_block_sizes = (4,)
+        runner.num_layers = 0
+        req_state = self._make_state([1, 6])
+        req_state.block_ids = [[0]]
+        runner._request_states["r0"] = req_state
+        runner._paged_request_seq_lens["r0"] = 1
+
+        record_writes = Mock()
+        pending = PendingDraftTokens(
+            ["r0"], mx.array([[5, 7, 13]]), limits=[2], on_ready=record_writes
+        )
+        runner._draft_token_ids = pending
+
+        handoff = runner.take_draft_token_ids()
+        assert handoff == DraftTokenIds(["r0"], [[0, 0]])
+        assert not pending.is_resolved
+        record_writes.assert_not_called()
+
+        captured: dict[str, mx.array] = {}
+
+        def fake_target_forward(
+            input_ids, *, cache, collect_hidden_states, logits_indices=None
+        ):
+            del cache, collect_hidden_states, logits_indices
+            assert not pending.is_resolved
+            captured["input_ids"] = input_ids
+            return mr.TargetModelForwardOutput(logits=self._make_logits([5, 9, 11]))
+
+        monkeypatch.setattr(mr, "prepare_grouped", lambda *args, **kwargs: None)
+        monkeypatch.setattr(runner, "_target_forward", fake_target_forward)
+
+        batch = mr._ExecutionBatch()
+        batch.paged_decode_reqs = [("r0", req_state)]
+        scheduler_output = self._make_scheduler_output({"r0": 3}, {"r0": [0, 0]})
+        runner._start_paged_forward(batch, [], [("r0", req_state)], scheduler_output)
+        paged_state = runner._execute_model_state
+        assert paged_state is not None
+        output = runner.sample_tokens(grammar_output=None)
+
+        assert captured["input_ids"].tolist() == [[6, 5, 7]]
+        record_writes.assert_called_once_with([[5, 7, 13]])
+        assert paged_state.decode_segments[0].draft_token_ids == (5, 7)
+        assert scheduler_output.scheduled_spec_decode_tokens["r0"] == [5, 7]
+        assert output is not None
+        assert output.sampled_token_ids == [[5, 9]]
+
+    @pytest.mark.parametrize("gate", ["pipeline_off", "structured_output", "resolved"])
+    def test_deferred_draft_handoff_falls_back_synchronously_when_gated(
+        self, monkeypatch, gate: str
+    ) -> None:
+        monkeypatch.setenv(
+            "VLLM_METAL_DECODE_PIPELINE", "0" if gate == "pipeline_off" else "1"
+        )
+        runner = self._make_runner()
+        runner._paged_attention_runtime = Mock()
+        req_state = self._make_state([1, 6])
+        if gate == "structured_output":
+            req_state.sampling_params = SimpleNamespace(structured_outputs=object())
+        runner._request_states["r0"] = req_state
+
+        pending = PendingDraftTokens(["r0"], mx.array([[5, 7]]))
+        if gate == "resolved":
+            pending.draft_token_ids[0][0] = 8
+        runner._draft_token_ids = pending
+
+        expected = [[8, 7]] if gate == "resolved" else [[5, 7]]
+        assert runner.take_draft_token_ids() == DraftTokenIds(["r0"], expected)
+        assert not runner._deferred_drafts.has_pending
+
+    def test_deferred_draft_survives_unscheduled_step_and_clears_on_eviction(
+        self, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("VLLM_METAL_DECODE_PIPELINE", "1")
+        runner = self._make_runner()
+        runner._paged_attention_runtime = Mock(
+            needs_step_context=Mock(return_value=False)
+        )
+        runner._paged_group_block_sizes = (4,)
+        runner.num_layers = 0
+        for req_id, tok in (("r0", 3), ("r1", 6)):
+            state = self._make_state([1, tok])
+            state.block_ids = [[0]]
+            runner._request_states[req_id] = state
+            runner._paged_request_seq_lens[req_id] = 1
+
+        runner._draft_token_ids = PendingDraftTokens(
+            ["r0", "r1"], mx.array([[11, 12], [4, 8]])
+        )
+        assert runner.take_draft_token_ids() == DraftTokenIds(
+            ["r0", "r1"], [[0, 0], [0, 0]]
+        )
+
+        # Intermediate step evicts r0 while r1 sits unscheduled.
+        runner._reconcile_request_lifecycle({"r0"}, materialize_runtime_state=False)
+
+        captured: dict[str, mx.array] = {}
+        monkeypatch.setattr(mr, "prepare_grouped", lambda *args, **kwargs: None)
+        monkeypatch.setattr(
+            runner,
+            "_target_forward",
+            lambda input_ids, **kwargs: (
+                captured.setdefault("input_ids", input_ids),
+                mr.TargetModelForwardOutput(logits=self._make_logits([4, 8, 10])),
+            )[1],
+        )
+
+        r1_state = runner._request_states["r1"]
+        batch = mr._ExecutionBatch()
+        batch.paged_decode_reqs = [("r1", r1_state)]
+        scheduler_output = self._make_scheduler_output({"r1": 3}, {"r1": [0, 0]})
+        runner._start_paged_forward(batch, [], [("r1", r1_state)], scheduler_output)
+        output = runner.sample_tokens(grammar_output=None)
+
+        assert not runner._deferred_drafts.has_pending
+        assert captured["input_ids"].tolist() == [[6, 4, 8]]
+        assert output is not None
+        assert output.sampled_token_ids == [[4, 8, 10]]
+
     def test_prompt_logprobs_decode_stays_native(self, monkeypatch) -> None:
         monkeypatch.setenv("VLLM_METAL_DECODE_PIPELINE", "1")
         runner = self._make_runner()
