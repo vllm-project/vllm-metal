@@ -34,6 +34,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 
+from vllm_metal import envs
 from vllm_metal.config import get_config
 
 if TYPE_CHECKING:
@@ -119,7 +120,9 @@ def _weights_namespace(
     identity = json.dumps(
         [path, st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns]
     ).encode()
-    return "gguf-" + hashlib.sha256(identity).hexdigest()
+    # The same weights can produce different KV values at reduced precision.
+    prefix = "gguf-q4k-bf16-" if envs.VLLM_METAL_GGUF_Q4_K_BF16 else "gguf-"
+    return prefix + hashlib.sha256(identity).hexdigest()
 
 
 class MetalFileSystemTierManager(FileSystemTierManager):

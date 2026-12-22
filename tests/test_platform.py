@@ -812,6 +812,7 @@ class TestMetalPlatform:
             ({"sleep", "mps"}, "sleep mode with the PyTorch MPS"),
             ({"moe_offload", "pp"}, "MoE expert offloading with pipeline"),
             ({"turboquant", "diffusion"}, "TurboQuant with diffusion"),
+            ({"q4_k_bf16", "pooling"}, "BF16 Q4_K projections with pooling"),
         ],
         ids=lambda value: "+".join(sorted(value)) if isinstance(value, set) else None,
     )
@@ -838,6 +839,9 @@ class TestMetalPlatform:
                 else None
             ),
         )
+        if "q4_k_bf16" in modes:
+            monkeypatch.setenv("VLLM_METAL_GGUF_Q4_K_BF16", "1")
+            vllm_config.model_config.quantization = "gguf"
         if "turboquant" in modes:
             vllm_config.additional_config = {"turboquant": True}
         if "moe_offload" in modes:

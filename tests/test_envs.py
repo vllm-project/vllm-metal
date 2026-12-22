@@ -122,6 +122,7 @@ def test_a_good_value_parses(
     ("name", "expected"),
     [
         ("VLLM_METAL_GGUF_FAST_QMV", True),
+        ("VLLM_METAL_GGUF_Q4_K_BF16", False),
         ("VLLM_METAL_DECODE_PIPELINE", True),
         ("VLLM_METAL_COMPILED_MLP", False),
         ("VLLM_METAL_NATIVE_SAMPLING", True),

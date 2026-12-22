@@ -1273,6 +1273,54 @@ def test_rejects_missing_config(tmp_path):
         ).load()
 
 
+def test_bf16_q4_k_rounds_only_dense_products_at_load_time(tmp_path, monkeypatch):
+    path, config = _build_dense_fixture(
+        tmp_path,
+        "qwen3",
+        config_overrides=_KQUANT_CONFIG,
+        has_qk_norm=True,
+        quant_type=QT.Q4_K,
+        quant_overrides={"blk.0.ffn_down.weight": QT.Q5_K},
+    )
+
+    def load():
+        return (
+            GGUFModelLoader(path, config_dir=config, target_dtype=mx.float32)
+            .load()
+            .model
+        )
+
+    monkeypatch.delenv("VLLM_METAL_GGUF_Q4_K_BF16", raising=False)
+    default = load()
+    with monkeypatch.context() as patch:
+        patch.setenv("VLLM_METAL_GGUF_Q4_K_BF16", "1")
+        rounded = load()
+
+    x = mx.arange(256, dtype=mx.float32)[None, :] / 17
+    orig, fast = default.layers[0].mlp, rounded.layers[0].mlp
+    qt = orig.up_proj.tensor
+    expected = mx.quantized_matmul(
+        x.astype(mx.bfloat16),
+        qt.qweight,
+        scales=qt.scales.astype(mx.bfloat16),
+        biases=qt.biases.astype(mx.bfloat16),
+        group_size=qt.group_size,
+        bits=4,
+        transpose=True,
+    )
+    actual = fast.up_proj(x)
+    assert actual.dtype == x.dtype
+    assert mx.array_equal(actual, expected.astype(x.dtype)).item()
+    assert not mx.array_equal(actual, orig.up_proj(x)).item()
+    assert mx.array_equal(fast.down_proj(x), orig.down_proj(x)).item()
+
+    # A tied table doubles as an output projection. Only that use rounds.
+    ids = mx.array([0, 3])
+    emb, tied = default.embed_tokens, rounded.embed_tokens
+    assert mx.array_equal(emb(ids), tied(ids)).item()
+    assert not mx.array_equal(emb.as_linear(x), tied.as_linear(x)).item()
+
+
 def test_direct_loader_keeps_quantized_wrappers(tmp_path):
     gguf_path, cfg_dir = _build_dense_fixture(tmp_path, "qwen3", has_qk_norm=True)
     loader = GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32)

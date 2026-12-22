@@ -16,6 +16,7 @@ from collections.abc import Collection
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from vllm_metal import envs
 from vllm_metal.config import moe_expert_cache_bytes
 
 if TYPE_CHECKING:
@@ -29,6 +30,7 @@ class Mode(Enum):
     SPEC_DECODE = "speculative decoding"
     SLEEP = "sleep mode"
     MOE_OFFLOAD = "MoE expert offloading"
+    GGUF_Q4_K_BF16 = "BF16 Q4_K projections"
     TURBOQUANT = "TurboQuant"
     KV_OFFLOAD = "KV offloading"
     # Both a feature of the generate runner and a path for the features above.
@@ -71,6 +73,7 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
     # parallelism serves dense models only, and the diffusion model loads
     # through MLX-VLM.
     Mode.MOE_OFFLOAD: frozenset(),
+    Mode.GGUF_Q4_K_BF16: frozenset(),
     # The diffusion decoder's bidirectional canvas needs the mm_prefix kernel
     # or the recompute, and neither reads a TurboQuant cache.
     Mode.TURBOQUANT: frozenset(
@@ -107,6 +110,11 @@ def active_modes(
         Mode.SPEC_DECODE: vllm_config.speculative_config is not None,
         Mode.SLEEP: model_config is not None and model_config.enable_sleep_mode,
         Mode.MOE_OFFLOAD: bool(moe_expert_cache_bytes(vllm_config.additional_config)),
+        Mode.GGUF_Q4_K_BF16: (
+            envs.VLLM_METAL_GGUF_Q4_K_BF16
+            and model_config is not None
+            and model_config.quantization == "gguf"
+        ),
         Mode.TURBOQUANT: turboquant,
         Mode.KV_OFFLOAD: kv_offloading_requested(vllm_config),
         Mode.PIPELINE_PARALLEL: parallel_config.pipeline_parallel_size > 1,

@@ -27,11 +27,14 @@ with a sign bit, so the signed value is ``2m-15`` for a 4-bit code ``m``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 
 import mlx.core as mx
 import numpy as np
 from gguf import GGML_QUANT_SIZES, GGMLQuantizationType
 from gguf.quants import IQ3_S, IQ4_NL
+
+from vllm_metal import envs
 
 # qtypes that repack into MLX's affine representation, with their bit widths.
 _BITS: dict[GGMLQuantizationType, int] = {
@@ -502,6 +505,16 @@ class GGUFMLXQuantizedTensor:
     def packed_shape(self) -> tuple[int, ...]:
         return tuple(self.qweight.shape)
 
+    @cached_property
+    def matmul_coefficients(self) -> tuple[mx.array, mx.array]:
+        """Only dense products may round. Lookups and gathers use the originals."""
+        if (
+            self.qweight_type == GGMLQuantizationType.Q4_K
+            and envs.VLLM_METAL_GGUF_Q4_K_BF16
+        ):
+            return self.scales.astype(mx.bfloat16), self.biases.astype(mx.bfloat16)
+        return self.scales, self.biases
+
     def matmul(self, x: mx.array) -> mx.array:
         """Compute ``x @ dequantize(self).T`` without materializing the weight.
 
@@ -510,11 +523,12 @@ class GGUFMLXQuantizedTensor:
         same dtype as ``x`` (``mx.quantized_matmul`` may promote ``x`` against
         the stored scales to float32, so it is cast back).
         """
+        scales, biases = self.matmul_coefficients
         out = mx.quantized_matmul(
-            x,
+            x.astype(mx.bfloat16) if scales.dtype == mx.bfloat16 else x,
             self.qweight,
-            scales=self.scales,
-            biases=self.biases,
+            scales=scales,
+            biases=biases,
             transpose=True,
             group_size=_GROUP_SIZE,
             bits=self.bits,
