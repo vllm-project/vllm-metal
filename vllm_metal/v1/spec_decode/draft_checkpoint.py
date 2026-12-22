@@ -360,7 +360,7 @@ DRAFT_LM_HEAD_QUANT_PARAMS: Mapping[str, tuple[int, int, str]] = {
 }
 # NVFP4 stores per-group scales in E4M3 (min normal 2^-6). Rescaling weights so
 # amax maps to 6 * 16 keeps E4M3 group scales in full normal precision (1024x
-# range) while avoiding fp16 matmul overflow before the per-tensor scale undo.
+# range) before undoing the per-tensor scale on the logits.
 _NVFP4_TARGET_AMAX = 6.0 * 16.0
 
 
@@ -382,8 +382,12 @@ class _ScaledDraftQuantizedLinear(nn.QuantizedLinear):
         self.freeze()
 
     def __call__(self, x: mx.array) -> mx.array:
+        # Rescaled unnormalized logits can exceed FP16's 65504 ceiling before
+        # output_scale is applied; BF16 provides FP32 exponent range at 16-bit
+        # quantized_matmul speed.
+        matmul_x = x.astype(mx.bfloat16) if x.dtype == mx.float16 else x
         out = mx.quantized_matmul(
-            x,
+            matmul_x,
             self.weight,
             scales=self.scales,
             biases=self.get("biases"),
