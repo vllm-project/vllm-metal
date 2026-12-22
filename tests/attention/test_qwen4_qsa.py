@@ -503,7 +503,11 @@ class TestQSASparseAttention:
     def _launch(self, dtype: mx.Dtype):
         mx.random.seed(3)
         kv_cache = _bind_kv_pages(
-            {mx.bfloat16: torch.bfloat16, mx.float32: torch.float32}[dtype],
+            {
+                mx.bfloat16: torch.bfloat16,
+                mx.float16: torch.float16,
+                mx.float32: torch.float32,
+            }[dtype],
             block_size=BLOCK_SIZE,
             num_blocks=9,
         )
@@ -546,27 +550,22 @@ class TestQSASparseAttention:
             query_ends,
             scale=256**-0.5,
             group_size=4,
-            num_decode_tokens=4,
         )
         return out, contexts, queries, selected, query_ends, row_requests
 
     @pytest.mark.parametrize(
-        ("decode_tokens", "q_heads", "dim", "dtype", "groups_per_row"),
+        ("q_heads", "dim", "dtype", "groups_per_row"),
         [
-            (0, 16, 64, mx.bfloat16, 8),  # prefill
-            (1, 16, 64, mx.bfloat16, 8),  # mixed
-            (3, 16, 64, mx.bfloat16, 16),  # pure decode
-            (None, 16, 64, mx.bfloat16, 16),  # no scheduling metadata
-            (0, 6, 64, mx.bfloat16, 6),  # odd GQA ratio
-            (0, 16, 64, mx.float16, 16),
-            (1, 16, 256, mx.bfloat16, 8),
-            (0, 16, 512, mx.bfloat16, 16),
+            (16, 64, mx.bfloat16, 8),
+            (6, 64, mx.bfloat16, 6),  # odd GQA ratio
+            (16, 128, mx.float16, 8),
+            (16, 256, mx.bfloat16, 8),
+            (16, 512, mx.bfloat16, 16),
         ],
     )
     def test_head_pairing(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        decode_tokens: int | None,
         q_heads: int,
         dim: int,
         dtype: mx.Dtype,
@@ -585,13 +584,12 @@ class TestQSASparseAttention:
             q,
             k,
             v,
-            mx.zeros((1, 1), mx.int32),
-            mx.zeros((3,), mx.int32),
+            mx.zeros((3, 1), mx.int32),
+            mx.arange(3, dtype=mx.int32),
             mx.broadcast_to(mx.arange(5), (3, 5)),
             mx.arange(21, 24, dtype=mx.int32),
             scale=dim**-0.5,
             group_size=4,
-            num_decode_tokens=decode_tokens,
         )
         assert launch.call_args.kwargs["grid"][1] == 3 * groups_per_row
         if dim >= 256:
@@ -623,10 +621,9 @@ class TestQSASparseAttention:
 
         assert mx.array_equal(out, mx.concatenate(expected))
 
-    def test_f32_rows_match_float64_attention(self) -> None:
-        out, contexts, queries, selected, query_ends, row_requests = self._launch(
-            mx.float32
-        )
+    @pytest.mark.parametrize("dtype", [mx.float16, mx.float32])
+    def test_rows_match_float64_attention(self, dtype: mx.Dtype) -> None:
+        out, contexts, queries, selected, query_ends, row_requests = self._launch(dtype)
         expected = []
         for row, (request, end, groups) in enumerate(
             zip(
@@ -648,7 +645,12 @@ class TestQSASparseAttention:
                 np.einsum("hgt,thd->hgd", weights, values[tokens]).reshape(16, 256)
             )
 
-        np.testing.assert_allclose(np.array(out), np.stack(expected), atol=2e-5)
+        ref = np.stack(expected)
+        if dtype == mx.float16:
+            ref = ref.astype(np.float16)
+        np.testing.assert_allclose(
+            np.array(out), ref, atol=2e-5, rtol=1e-3 if dtype == mx.float16 else 1e-7
+        )
 
 
 class TestQSAPagedRuntime:
