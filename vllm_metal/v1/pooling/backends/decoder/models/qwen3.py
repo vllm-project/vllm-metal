@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -93,50 +93,62 @@ class Qwen3RerankerPooler:
         hidden_states: mx.array,
         span: DecoderPoolingSpan,
     ) -> torch.Tensor:
-        token_index = span.start_row + span.num_tokens - 1
-        return self._pool_token(hidden_states, token_index, span.pooling_params)
+        return self.pool_batch(hidden_states, (span,))[0]
 
-    def _pool_token(
+    def pool_batch(
         self,
         hidden_states: mx.array,
-        token_index: int,
-        pooling_params: PoolingParams,
-    ) -> torch.Tensor:
+        spans: Sequence[DecoderPoolingSpan],
+    ) -> list[torch.Tensor]:
+        if not spans:
+            return []
         if hidden_states.ndim != 3 or hidden_states.shape[0] != 1:
             raise ValueError(
                 "Metal classify pooling expected hidden states with shape "
                 f"[1, tokens, hidden], got {hidden_states.shape} for model="
                 f"{self.config.label}."
             )
-        if token_index < 0 or token_index >= hidden_states.shape[1]:
-            raise ValueError(
-                f"Metal classify pooling token index {token_index} is outside hidden "
-                f"state shape {hidden_states.shape} for model={self.config.label}."
-            )
+        token_indices: list[int] = []
+        for span in spans:
+            token_index = span.start_row + span.num_tokens - 1
+            if token_index < 0 or token_index >= hidden_states.shape[1]:
+                raise ValueError(
+                    f"Metal classify pooling token index {token_index} is outside "
+                    f"hidden state shape {hidden_states.shape} for model="
+                    f"{self.config.label}."
+                )
+            token_indices.append(token_index)
 
         assert self.classifier_head is not None
-
-        vector = hidden_states[0, token_index, :].astype(mx.float32)
-        vocab_logits = mx.squeeze(
-            self.classifier_head.logits(vector).astype(mx.float32)
+        vectors = hidden_states[0, mx.array(token_indices, dtype=mx.int32), :].astype(
+            mx.float32
         )
-        if vocab_logits.ndim != 1:
+        vocab_logits = self.classifier_head.logits(vectors).astype(mx.float32)
+        if vocab_logits.ndim == 3 and vocab_logits.shape[0] == 1:
+            vocab_logits = vocab_logits[0]
+        if vocab_logits.ndim != 2 or vocab_logits.shape[0] != len(spans):
             raise ValueError(
                 "Metal classify pooling expected classifier logits with shape "
-                f"[vocab], got {vocab_logits.shape} for model={self.config.label}."
+                f"[{len(spans)}, vocab], got {vocab_logits.shape} for model="
+                f"{self.config.label}."
             )
 
-        token_logits = vocab_logits[self.classifier_head.token_ids]
-        score = token_logits[1] - token_logits[0]
+        token_logits = vocab_logits[:, self.classifier_head.token_ids]
+        scores = token_logits[:, 1] - token_logits[:, 0]
         if self.config.pooler_config.logit_mean is not None:
-            score = score - float(self.config.pooler_config.logit_mean)
+            scores = scores - float(self.config.pooler_config.logit_mean)
         if self.config.pooler_config.logit_sigma is not None:
-            score = score / float(self.config.pooler_config.logit_sigma)
-        if self._classifier_use_activation(pooling_params):
-            score = mx.sigmoid(score)
+            scores = scores / float(self.config.pooler_config.logit_sigma)
 
-        tensor = mlx_to_torch(score.reshape((1,)), device="cpu")
-        return tensor.detach().clone()
+        outputs: list[torch.Tensor] = []
+        for i, span in enumerate(spans):
+            score = scores[i]
+            if self._classifier_use_activation(span.pooling_params):
+                score = mx.sigmoid(score)
+            outputs.append(
+                mlx_to_torch(score.reshape((1,)), device="cpu").detach().clone()
+            )
+        return outputs
 
     def _word_embeddings_tied(self) -> bool | None:
         for source in (

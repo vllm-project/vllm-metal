@@ -1955,6 +1955,19 @@ class MetalModelRunner:
                 cu_seqlens,
                 num_decode_segments,
             )
+            if self._lora.enabled:
+                # Re-route LoRA to one row per complete span so a LoRA-wrapped
+                # pooling head (e.g. untied Qwen3 reranker lm_head) matches the
+                # batched last-token projection rather than all packed tokens.
+                self._lora.prepare_step(
+                    (entry.prefill.lora_id, 1)
+                    for entry, span in zip(
+                        batch.paged_prefill_entries,
+                        pooling_batch.spans,
+                        strict=True,
+                    )
+                    if span.is_complete
+                )
             pooler_outputs = decoder_pooling_backend.pool_packed(
                 pooling_hidden_states,
                 pooling_batch,
