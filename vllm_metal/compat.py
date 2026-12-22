@@ -26,6 +26,9 @@ _HEADLESS_LOAD_SCOPE: ContextVar[bool] = ContextVar(
 _QWEN35_FP8_BLOCK_SIZE = 128
 _QWEN3_BACKBONE_ROOTS = frozenset({"embed_tokens", "layers", "norm", "lm_head"})
 _EXAONE4_LAYER_TYPE = {"L": "sliding_attention", "G": "full_attention"}
+_METAL_DSPARK_LM_HEAD_QUANT_ARCHS = frozenset(
+    {"Qwen3DSparkModel", "Inkling2DSparkModel"}
+)
 
 
 def register_model_compat() -> None:
@@ -111,6 +114,50 @@ def register_model_compat() -> None:
         "Lfm3AudioForConditionalGeneration",
         "vllm_metal.patches.lfm3_audio_registry:Lfm3AudioForConditionalGeneration",
     )
+
+    # SCAFFOLDING: remove once upstream DFlashSpeculatorConfig declares
+    # draft_lm_head_quantization and DSparkSpeculatorConfig allows Metal's
+    # Qwen3/Inkling2 DSpark architectures.
+    _patch_speculative_draft_lm_head_quantization()
+
+
+def _patch_speculative_draft_lm_head_quantization() -> None:
+    """Allow Metal MLX block drafters to pass upstream draft_lm_head_quantization validation."""
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.eagle.config import (
+        check_draft_lm_head_quantization,
+    )
+
+    if "draft_lm_head_quantization" not in DFlashSpeculatorConfig.supported_options:
+        DFlashSpeculatorConfig.supported_options = (
+            DFlashSpeculatorConfig.supported_options | {"draft_lm_head_quantization"}
+        )
+
+    if getattr(DSparkSpeculatorConfig, "_vllm_metal_lm_head_quant_patched", False):
+        return
+
+    original_apply_options = DSparkSpeculatorConfig.apply_options.__func__
+
+    def _apply_options(cls: Any, spec: Any) -> None:
+        draft = spec.draft_model_config
+        quant = spec.draft_lm_head_quantization
+        if (
+            quant is not None
+            and draft is not None
+            and (_METAL_DSPARK_LM_HEAD_QUANT_ARCHS & set(draft.architectures))
+        ):
+            spec.draft_lm_head_quantization = None
+            try:
+                original_apply_options(cls, spec)
+            finally:
+                spec.draft_lm_head_quantization = quant
+            check_draft_lm_head_quantization(spec)
+            return
+        original_apply_options(cls, spec)
+
+    DSparkSpeculatorConfig.apply_options = classmethod(_apply_options)  # type: ignore[assignment]
+    DSparkSpeculatorConfig._vllm_metal_lm_head_quant_patched = True  # type: ignore[attr-defined]
 
 
 def _register_qwen4_moe_config() -> None:

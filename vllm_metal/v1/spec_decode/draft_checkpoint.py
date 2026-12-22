@@ -351,3 +351,69 @@ def _evaluate_finite(model: nn.Module, model_name: str) -> None:
     ]
     if not all(bool(mx.all(mx.isfinite(t))) for t in floats + packed):
         raise ValueError(f"{model_name} checkpoint contains non-finite weights")
+
+
+# Quantization schemes for draft_lm_head_quantization: (group_size, bits, mode).
+DRAFT_LM_HEAD_QUANT_PARAMS: Mapping[str, tuple[int, int, str]] = {
+    "nvfp4": (16, 4, "nvfp4"),
+    "fp8": (32, 8, "mxfp8"),
+}
+
+
+def quantize_draft_lm_head(
+    source: Any,
+    quantization: str,
+    *,
+    name: str = "Draft",
+) -> nn.QuantizedLinear:
+    """Build a private quantized copy of an unquantized floating-point lm_head.
+
+    The target's own head is left untouched so verification keeps full precision.
+    Accepts ``nn.Linear``, ``nn.Embedding``, or a bound ``embed_tokens.as_linear``.
+    """
+    params = DRAFT_LM_HEAD_QUANT_PARAMS.get(quantization)
+    if params is None:
+        supported = ", ".join(sorted(DRAFT_LM_HEAD_QUANT_PARAMS))
+        raise ValueError(
+            f"Unsupported draft_lm_head_quantization {quantization!r}; "
+            f"supported values: {supported}"
+        )
+    group_size, bits, mode = params
+
+    module: Any = source
+    if (
+        callable(source)
+        and getattr(source, "__name__", None) == "as_linear"
+        and isinstance(getattr(source, "__self__", None), nn.Embedding)
+    ):
+        module = source.__self__
+
+    if type(module) is nn.Linear:
+        weight = module.weight
+        linear = module
+    elif type(module) is nn.Embedding:
+        weight = module.weight
+        linear = nn.Linear(weight.shape[1], weight.shape[0], bias=False)
+        linear.weight = weight
+    else:
+        raise NotImplementedError(
+            f"{name} draft_lm_head_quantization={quantization!r} requires an "
+            f"unquantized floating-point lm_head, got {type(module).__name__}"
+        )
+
+    if weight.ndim != 2 or not mx.issubdtype(weight.dtype, mx.floating):
+        raise ValueError(
+            f"{name} draft_lm_head_quantization={quantization!r} requires a 2-D "
+            f"floating-point weight, got shape={weight.shape}, dtype={weight.dtype}"
+        )
+    if weight.shape[1] % group_size != 0:
+        raise ValueError(
+            f"{name} draft_lm_head_quantization={quantization!r} requires hidden size "
+            f"divisible by {group_size}, got {weight.shape[1]}"
+        )
+
+    quantized = nn.QuantizedLinear.from_linear(
+        linear, group_size=group_size, bits=bits, mode=mode
+    )
+    mx.eval(quantized.parameters())
+    return quantized

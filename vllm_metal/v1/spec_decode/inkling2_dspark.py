@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ from mlx_vlm.speculative.drafters.inkling2_dspark.split import Inkling2DSparkSpl
 from vllm_metal.patches.aux_hidden_states import NativeBackboneCapture
 from vllm_metal.v1.spec_decode.draft_checkpoint import (
     load_draft_weights,
+    quantize_draft_lm_head,
     validate_anchor_metadata,
 )
 
@@ -189,8 +190,14 @@ class RNNMarkovProposalHead:
     needs_anchor_features = True
     tokens_kwargs: Mapping[str, Any] = {"return_logits": False}
 
-    def __init__(self, model: Inkling2DSparkModel) -> None:
+    def __init__(
+        self,
+        model: Inkling2DSparkModel,
+        *,
+        lm_head: Callable[[mx.array], mx.array] | None = None,
+    ) -> None:
         self.model = model
+        self._lm_head = lm_head
 
     def block_width(self, num_draft_tokens: int) -> int:
         del num_draft_tokens
@@ -237,7 +244,8 @@ class RNNMarkovProposalHead:
             else x_raw.astype(mx.float32) + residual.astype(mx.float32)
         )
         x = model.norm(summed).astype(x_raw.dtype)[:, 1 : num_draft_tokens + 1]
-        base = target.lm_head(x).astype(x.dtype)
+        project = self._lm_head if self._lm_head is not None else target.lm_head
+        base = project(x).astype(x.dtype)
         anchor_taps = [f[:, -1, :] if f.ndim == 3 else f for f in anchor_features]
         f_rnn = mix_dflare_features(
             model.fuse_weight, anchor_taps, -1, model.markov_head.dflare_norm
@@ -270,7 +278,12 @@ class RNNMarkovProposalHead:
         return output[0] if isinstance(output, tuple) else output
 
 
-def inkling2_dspark_spec(model: Inkling2DSparkModel, *, target_model: nn.Module) -> Any:
+def inkling2_dspark_spec(
+    model: Inkling2DSparkModel,
+    *,
+    target_model: nn.Module,
+    draft_lm_head_quantization: str | None = None,
+) -> Any:
     """Build a :class:`BlockDraftSpec` for mlx-vlm's Inkling 2 DSpark model."""
     from vllm_metal.v1.spec_decode.block_draft_paged import (
         BlockDraftGeometry,
@@ -278,6 +291,14 @@ def inkling2_dspark_spec(model: Inkling2DSparkModel, *, target_model: nn.Module)
     )
 
     model.bind(target_model)
+    draft_lm_head: Callable[[mx.array], mx.array] | None = None
+    if draft_lm_head_quantization is not None:
+        target = model._target
+        if target is None:
+            raise RuntimeError("Bind target model before Inkling 2 DSpark drafting")
+        draft_lm_head = quantize_draft_lm_head(
+            target.lm_head, draft_lm_head_quantization, name="DSpark"
+        )
     cfg = model.config
     windows = tuple(
         cfg.sliding_window_size if i in cfg.local_layer_ids else None
@@ -301,7 +322,7 @@ def inkling2_dspark_spec(model: Inkling2DSparkModel, *, target_model: nn.Module)
         ),
         mixer=DFlareMixer(model),
         layers=Inkling2BlockLayers(model),
-        head=RNNMarkovProposalHead(model),
+        head=RNNMarkovProposalHead(model, lm_head=draft_lm_head),
         capture_factory=lambda target: NativeBackboneCapture(
             target, tuple(cfg.target_layer_ids)
         ),

@@ -398,3 +398,86 @@ def test_modelopt_nvfp4_draft_loads_and_drafts(tmp_path: Path):
     save_torch(tensors, str(tmp_path / "model.safetensors"))
     with pytest.raises(ValueError, match="non-finite"):
         load_dflash2(tmp_path, target_config=target_raw)
+
+
+@pytest.mark.parametrize(
+    ("quant", "expected_group", "expected_bits", "expected_mode"),
+    [("nvfp4", 16, 4, "nvfp4"), ("fp8", 32, 8, "mxfp8")],
+)
+def test_quantize_draft_lm_head_linear_and_tied_embedding(
+    quant: str, expected_group: int, expected_bits: int, expected_mode: str
+):
+    from vllm_metal.v1.spec_decode.draft_checkpoint import quantize_draft_lm_head
+
+    mx.random.seed(0)
+    lin = nn.Linear(64, 128, bias=False)
+    lin.weight = (mx.random.normal((128, 64)) * 0.1).astype(mx.bfloat16)
+    mx.eval(lin.weight)
+    orig = np.array(lin.weight.astype(mx.float32))
+
+    q_lin = quantize_draft_lm_head(lin, quant, name="DFlash2")
+    assert isinstance(q_lin, nn.QuantizedLinear)
+    assert (q_lin.group_size, q_lin.bits, q_lin.mode) == (
+        expected_group,
+        expected_bits,
+        expected_mode,
+    )
+    # Target head weight remains untouched.
+    np.testing.assert_array_equal(np.array(lin.weight.astype(mx.float32)), orig)
+
+    emb = nn.Embedding(128, 64)
+    emb.weight = lin.weight
+    q_tied = quantize_draft_lm_head(emb.as_linear, quant, name="DFlash")
+    assert isinstance(q_tied, nn.QuantizedLinear)
+    assert (q_tied.group_size, q_tied.bits, q_tied.mode) == (
+        expected_group,
+        expected_bits,
+        expected_mode,
+    )
+
+    x = mx.random.normal((2, 4, 64)).astype(mx.bfloat16)
+    np.testing.assert_allclose(
+        np.array(q_lin(x).astype(mx.float32)),
+        np.array(q_tied(x).astype(mx.float32)),
+        atol=0.0,
+        rtol=0.0,
+    )
+
+
+def test_quantize_draft_lm_head_validation():
+    from vllm_metal.v1.spec_decode.draft_checkpoint import quantize_draft_lm_head
+
+    lin = nn.Linear(64, 128, bias=False)
+    lin.weight = mx.zeros((128, 64), dtype=mx.bfloat16)
+    q_existing = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=4)
+
+    with pytest.raises(ValueError, match="Unsupported draft_lm_head_quantization"):
+        quantize_draft_lm_head(lin, "int2")
+    with pytest.raises(NotImplementedError, match="unquantized floating-point lm_head"):
+        quantize_draft_lm_head(q_existing, "nvfp4")
+
+    odd = nn.Linear(24, 64, bias=False)
+    odd.weight = mx.zeros((64, 24), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="divisible by 32"):
+        quantize_draft_lm_head(odd, "fp8")
+
+
+@pytest.mark.parametrize("quant", ["nvfp4", "fp8"])
+def test_dflash2_spec_quantized_draft_lm_head_keeps_target_dense(
+    tmp_path: Path, quant: str
+):
+    target_raw, target = _tiny_inkling2_target()
+    draft = _save_dflash2_checkpoint(
+        tmp_path, _tiny_speculators_dflash2_raw(), target_raw
+    )
+
+    spec = dflash2_spec(draft, target_model=target, draft_lm_head_quantization=quant)
+    assert isinstance(draft.lm_head, nn.QuantizedLinear)
+    assert type(target.lm_head) is nn.Linear
+
+    state = mx.random.normal((2, 5, spec.geometry.hidden_size)).astype(mx.bfloat16)
+    anchors = mx.array([1, 2], dtype=mx.int32)
+    tokens = spec.head.decode(state, anchors, num_draft_tokens=5)
+    mx.eval(tokens)
+    assert tokens.shape == (2, 5)
+    assert tokens.dtype == mx.int32

@@ -1466,3 +1466,98 @@ class TestD3WeightLayoutTransform:
         weights = {"model.embed_tokens.weight": "W-embed", "lm_head.weight": "W-head"}
 
         assert compat._d3_weight_layout(None, weights) == weights
+
+
+class TestSpeculativeDraftLmHeadQuantizationCompat:
+    """Upstream SpeculativeConfig validation for Metal DFlash/DSpark lm_head quant."""
+
+    @staticmethod
+    def _fake_dspark_spec(
+        arch: str,
+        quant: str,
+        *,
+        dtype: str = "bfloat16",
+        head_dtype: str = "bfloat16",
+        dspark_draft_topk: int | None = None,
+    ) -> SimpleNamespace:
+        hf_config = SimpleNamespace(vocab_size=1024, dspark_draft_topk=None)
+        draft = SimpleNamespace(
+            architectures=[arch],
+            hf_config=hf_config,
+            dtype=dtype,
+            head_dtype=head_dtype,
+        )
+        return SimpleNamespace(
+            draft_model_config=draft,
+            target_model_config=SimpleNamespace(
+                architectures=["Qwen3ForCausalLM"],
+                hf_config=SimpleNamespace(model_type="qwen3"),
+            ),
+            draft_lm_head_quantization=quant,
+            dspark_draft_topk=dspark_draft_topk,
+            quantization=None,
+            kv_cache_dtype=None,
+            num_speculative_tokens=7,
+        )
+
+    def test_register_model_compat_enables_dflash_option(self) -> None:
+        from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+
+        compat.register_model_compat()
+        compat.register_model_compat()
+        assert "draft_lm_head_quantization" in DFlashSpeculatorConfig.supported_options
+
+    @pytest.mark.parametrize("arch", ["Qwen3DSparkModel", "Inkling2DSparkModel"])
+    @pytest.mark.parametrize("quant", ["fp8", "nvfp4"])
+    def test_metal_dspark_archs_pass_apply_options(self, arch: str, quant: str) -> None:
+        from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+        from vllm_metal.patches.inkling2_registry import (
+            MetalInkling2DSparkSpeculatorConfig,
+        )
+
+        compat.register_model_compat()
+        spec = self._fake_dspark_spec(arch, quant)
+        config_cls = (
+            MetalInkling2DSparkSpeculatorConfig
+            if arch == "Inkling2DSparkModel"
+            else DSparkSpeculatorConfig
+        )
+
+        config_cls.apply_options(spec)
+
+        assert spec.draft_lm_head_quantization == quant
+        if arch == "Inkling2DSparkModel":
+            assert spec.kv_cache_dtype == "auto"
+
+    @pytest.mark.parametrize("quant", ["fp8", "nvfp4"])
+    def test_unsupported_dspark_arch_still_rejected(self, quant: str) -> None:
+        from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+        compat.register_model_compat()
+        spec = self._fake_dspark_spec("UnsupportedDSparkModel", quant)
+
+        with pytest.raises(ValueError, match="draft_lm_head_quantization"):
+            DSparkSpeculatorConfig.apply_options(spec)
+
+    @pytest.mark.parametrize("arch", ["Qwen3DSparkModel", "Inkling2DSparkModel"])
+    def test_mismatched_head_dtype_still_rejected(self, arch: str) -> None:
+        from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+        compat.register_model_compat()
+        spec = self._fake_dspark_spec(
+            arch, "fp8", dtype="bfloat16", head_dtype="float32"
+        )
+
+        with pytest.raises(ValueError, match="head_dtype"):
+            DSparkSpeculatorConfig.apply_options(spec)
+
+    def test_dspark_other_validations_still_run_and_restore_field(self) -> None:
+        from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+        compat.register_model_compat()
+        spec = self._fake_dspark_spec("Qwen3DSparkModel", "nvfp4", dspark_draft_topk=0)
+
+        with pytest.raises(ValueError, match="dspark_draft_topk"):
+            DSparkSpeculatorConfig.apply_options(spec)
+        assert spec.draft_lm_head_quantization == "nvfp4"
