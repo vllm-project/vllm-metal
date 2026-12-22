@@ -689,6 +689,17 @@ class MetalPlatform(Platform):
             serves_diffusion=serves_diffusion,
         )
         refuse_unserved(modes)
+        if (
+            Mode.TURBOQUANT in modes
+            and Mode.POOLING in modes
+            and model_config is not None
+            and not getattr(getattr(model_config, "hf_config", None), "is_causal", True)
+        ):
+            raise NotImplementedError(
+                "TurboQuant is not supported for non-causal pooling models "
+                "(bidirectional attention requires an unquantized KV cache). "
+                "Drop `turboquant` from --additional-config."
+            )
         if Mode.SLEEP in modes:
             cls._check_sleep_mode_config(vllm_config)
         if Mode.MOE_OFFLOAD in modes:

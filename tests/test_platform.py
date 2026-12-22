@@ -358,6 +358,33 @@ class TestMetalPlatform:
 
         assert vm_config.get_config() == vm_config.MetalConfig(mlx_device="gpu")
 
+    def test_startup_rejects_turboquant_for_noncausal_pooling_model(
+        self, monkeypatch
+    ) -> None:
+        previous = vm_config.MetalConfig(mlx_device="gpu")
+        monkeypatch.setattr(vm_config, "_config", previous)
+
+        noncausal = self._detection_platform_config(
+            model="d3-model", model_type="qwen3_5_text"
+        )
+        noncausal.model_config.runner_type = "pooling"
+        noncausal.model_config.hf_config.is_causal = False
+        noncausal.additional_config = {"turboquant": True}
+
+        with pytest.raises(NotImplementedError, match="non-causal pooling"):
+            MetalPlatform.check_and_update_config(noncausal)
+        assert vm_config.get_config() == previous
+
+        causal = self._detection_platform_config(
+            model="qwen3-embed", model_type="qwen3"
+        )
+        causal.model_config.runner_type = "pooling"
+        causal.model_config.hf_config.is_causal = True
+        causal.additional_config = {"turboquant": True}
+
+        MetalPlatform.check_and_update_config(causal)
+        assert vm_config.get_config().turboquant is True
+
     def test_device_name(self) -> None:
         """Test device name retrieval."""
         name = MetalPlatform.get_device_name()
