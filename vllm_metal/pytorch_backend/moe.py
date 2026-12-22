@@ -111,8 +111,8 @@ class MPSExperts(mk.FusedMoEExpertsModular):
         tokens = order // topk
         experts = expert_ids[order]
         # bincount would make MPS wait for the GPU on every layer.
-        ends = torch.arange(w1.shape[0], device=expert_ids.device).unsqueeze(1)
-        offs = (expert_ids <= ends).sum(1, dtype=torch.int32)
+        ends = torch.arange(w1.shape[0], device=experts.device, dtype=experts.dtype)
+        offs = torch.searchsorted(experts, ends, right=True, out_int32=True)
         b1, b2 = self.w1_bias, self.w2_bias
         y = grouped_mm(hidden_states[tokens], w1.transpose(1, 2), offs=offs)
         if b1 is not None:
