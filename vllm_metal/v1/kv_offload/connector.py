@@ -25,6 +25,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
+    KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -37,9 +39,14 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _distinct_specs(group: KVCacheGroup) -> tuple[KVCacheSpec, ...]:
+    """The group's distinct specs; vLLM 0.36 drops ``KVCacheGroup.distinct_specs``."""
+    return tuple(dict.fromkeys(group.kv_cache_specs.values()))
+
+
 def validate_metal_support(kv_cache_config: KVCacheConfig) -> None:
     groups = kv_cache_config.kv_cache_groups
-    specs = [spec for group in groups for spec in group.distinct_specs]
+    specs = [spec for group in groups for spec in _distinct_specs(group)]
     if any(
         name.startswith("draft_layers.")
         for group in groups
@@ -66,13 +73,13 @@ def validate_metal_support(kv_cache_config: KVCacheConfig) -> None:
         and all(
             (
                 group.manager_cls is FullAttentionManager
-                and all(type(spec) is AttentionSpec for spec in group.distinct_specs)
+                and all(type(spec) is AttentionSpec for spec in _distinct_specs(group))
             )
             or (
                 group.manager_cls is MambaManager
                 and isinstance(group.manager_config.params, MambaManager.Params)
                 and group.manager_config.params.enable_prefix_caching
-                and all(isinstance(spec, MambaSpec) for spec in group.distinct_specs)
+                and all(isinstance(spec, MambaSpec) for spec in _distinct_specs(group))
             )
             for group in groups
         )
@@ -81,7 +88,7 @@ def validate_metal_support(kv_cache_config: KVCacheConfig) -> None:
     else:
         got = ", ".join(
             f"{group.manager_cls.__name__} with "
-            f"{[type(spec).__name__ for spec in group.distinct_specs]}"
+            f"{[type(spec).__name__ for spec in _distinct_specs(group)]}"
             for group in groups
         )
         if len(groups) != 1:
@@ -112,7 +119,7 @@ class MetalOffloadingConnector(OffloadingConnector):
             recurrent = tuple(
                 spec
                 for group in kv_cache_config.kv_cache_groups
-                for spec in group.distinct_specs
+                for spec in _distinct_specs(group)
                 if isinstance(spec, MambaSpec)
             )
             if recurrent:

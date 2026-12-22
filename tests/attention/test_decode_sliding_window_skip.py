@@ -97,10 +97,13 @@ def _kernel(
 
 def _reference(query, key_cache, value_cache, table_row, *, q_lo, seq_len, window):
     q = np.array(query.astype(mx.float32))
-    kc = np.array(key_cache.astype(mx.float32))
-    vc = np.array(value_cache.astype(mx.float32))
-    k = np.stack([kc[table_row[p // BLOCK], p % BLOCK] for p in range(seq_len)])
-    v = np.stack([vc[table_row[p // BLOCK], p % BLOCK] for p in range(seq_len)])
+    blocks = mx.array(table_row, dtype=mx.int32)
+    k = np.array(key_cache[blocks].astype(mx.float32)).reshape(
+        -1, key_cache.shape[2], key_cache.shape[3]
+    )[:seq_len]
+    v = np.array(value_cache[blocks].astype(mx.float32)).reshape(
+        -1, value_cache.shape[2], value_cache.shape[3]
+    )[:seq_len]
     n_rep = q.shape[1] // k.shape[1]
     k = np.repeat(k, n_rep, axis=1)
     v = np.repeat(v, n_rep, axis=1)
