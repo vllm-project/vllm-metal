@@ -1815,7 +1815,6 @@ class MetalModelRunner:
         """Collect value-independent step facts and gate the decode pipeline."""
         cached_reqs = scheduler_output.scheduled_cached_reqs
         has_prefill_phase = False
-        has_mm_decode = False
         states_missing = False
         decode_req_ids: list[str] = []
         decode_params: list[SamplingParams] = []
@@ -1828,15 +1827,11 @@ class MetalModelRunner:
             if state.generated_tokens == 0:
                 has_prefill_phase = True
                 continue
-            if state.mrope_position_delta is not None:
-                has_mm_decode = True
             decode_req_ids.append(req_id)
             if state.sampling_params is not None:
                 decode_params.append(state.sampling_params)
                 decode_output_lengths.append(len(state.token_ids) - state.prompt_len)
 
-        adapter = self._multimodal_adapter
-        mm_forward_forced = self._mm_forward_forced(adapter)
         capabilities = RunnerCapabilities(
             pipeline_enabled=envs.VLLM_METAL_DECODE_PIPELINE,
             use_async_scheduling=self.use_async_scheduling,
@@ -1862,7 +1857,6 @@ class MetalModelRunner:
                 self._spec_decode_controller.active_spec_decode_tokens(scheduler_output)
             ),
             has_structured_output=scheduler_output.has_structured_output_requests,
-            has_mm_decode=has_mm_decode or mm_forward_forced,
             decode_req_ids=tuple(decode_req_ids),
         )
         sampling = SamplingShape(
