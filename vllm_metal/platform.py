@@ -48,11 +48,13 @@ _METAL_DENSE_KV_CACHE_DTYPES: dict[str, torch.dtype] = {
 _METAL_DENSE_KV_CACHE_DTYPE_NAMES: dict[torch.dtype, str] = {
     dtype: name for name, dtype in _METAL_DENSE_KV_CACHE_DTYPES.items()
 }
-_STT_MODEL_TYPES: frozenset[str] = frozenset({"whisper", "qwen3_asr"})
+_STT_MODEL_TYPES: frozenset[str] = frozenset(
+    {"whisper", "qwen3_asr", "voxtral", "voxtral_realtime"}
+)
 
 
 def _is_stt_model_config(model_config: Any) -> bool:
-    """Return True when *model_config* is a Whisper or Qwen3-ASR checkpoint."""
+    """Return True when *model_config* is a supported speech-to-text checkpoint."""
     hf_config = getattr(model_config, "hf_config", None)
     model_type = getattr(hf_config, "model_type", None)
     return isinstance(model_type, str) and model_type.lower() in _STT_MODEL_TYPES
@@ -1244,10 +1246,19 @@ class MetalPlatform(Platform):
 
         Since MLX models don't populate static_forward_context, the default
         Platform._find_non_ssm_backends (which walks attention layers via
-        get_layers_from_vllm_config) returns nothing. We override to return
-        the synthetic MetalBackend, which advertises Metal's MultipleOf(16)
-        kernel alignment to the framework's hybrid-block-size math.
+        get_layers_from_vllm_config) returns nothing. On non-hybrid PyTorch MPS
+        models, walk the constructed layers so block-pooled encoders (such as
+        VoxtralRealtime's 4x-pooled Whisper encoder) negotiate block_size=8.
         """
+        if (
+            vllm_config is not None
+            and envs.VLLM_METAL_BACKEND == "mps"
+            and not getattr(vllm_config.model_config, "is_hybrid", False)
+            and getattr(vllm_config, "compilation_config", None) is not None
+        ):
+            if backends := super()._find_non_ssm_backends(vllm_config):
+                return backends
+
         from vllm_metal.attention.synthetic_backend import MetalBackend
 
         return [MetalBackend]

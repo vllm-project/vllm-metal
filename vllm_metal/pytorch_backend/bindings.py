@@ -76,6 +76,70 @@ def _install_speculative_ops():
     )
 
 
+def _install_whisper_block_pooling():
+    from functools import cache
+
+    from vllm.model_executor.models import whisper_causal
+    from vllm.v1.attention.backend import subclass_attention_backend_with_overrides
+
+    from vllm_metal.pytorch_backend.attention import MPSAttentionBackend
+
+    original = whisper_causal.create_whisper_attention_backend_with_block_pooling
+
+    @cache
+    def create_pooled_backend(underlying_attn_backend, block_pool_size):
+        if not issubclass(underlying_attn_backend, MPSAttentionBackend):
+            return original(underlying_attn_backend, block_pool_size)
+        pooled_sizes = [
+            size // block_pool_size
+            for size in underlying_attn_backend.get_supported_kernel_block_sizes()
+            if isinstance(size, int)
+            and size % block_pool_size == 0
+            and size >= block_pool_size
+        ]
+        if not pooled_sizes:
+            raise NotImplementedError(
+                f"MPS attention does not support block_pool_size={block_pool_size}"
+            )
+        # SCAFFOLDING(vllm 0.35): upstream's allowlist omits out-of-tree backends
+        # and does not scale fixed kernel block sizes into pooled token units.
+        try:
+            backend = original(underlying_attn_backend, block_pool_size)
+        except NotImplementedError:
+            saved = whisper_causal.CPUAttentionBackend
+            whisper_causal.CPUAttentionBackend = MPSAttentionBackend
+            try:
+                backend = original(underlying_attn_backend, block_pool_size)
+            finally:
+                whisper_causal.CPUAttentionBackend = saved
+        preferred = max(pooled_sizes)
+        return subclass_attention_backend_with_overrides(
+            name_prefix="",
+            attention_backend_cls=backend,
+            overrides={
+                "get_supported_kernel_block_sizes": staticmethod(
+                    lambda kv_cache_spec=None: list(pooled_sizes)
+                ),
+                "supports_block_size": classmethod(
+                    lambda cls, block_size: (
+                        block_size is None or block_size in pooled_sizes
+                    )
+                ),
+                "get_preferred_block_size": classmethod(
+                    lambda cls, default_block_size: (
+                        default_block_size
+                        if default_block_size in pooled_sizes
+                        else preferred
+                    )
+                ),
+            },
+        )
+
+    whisper_causal.create_whisper_attention_backend_with_block_pooling = (
+        create_pooled_backend
+    )
+
+
 def install_omni():
     from vllm_metal.pytorch_backend.models.qwen3_code_predictor import (
         install as install_predictor,
@@ -141,6 +205,7 @@ def install():
 
     _install_input_ops()
     _install_speculative_ops()
+    _install_whisper_block_pooling()
     sampler.gumbel_sample = sampling.gumbel_sample
     sampler.apply_top_k_top_p = sampling.apply_top_k_top_p
     states.apply_top_k_top_p = sampling.apply_top_k_top_p

@@ -339,3 +339,126 @@ def test_mps_cross_attention_through_upstream_builder():
 
     step([1, 4], [7, 4], k_new.to("mps"), v_new.to("mps"))
     step([1, 1], [8, 5], None, None)
+
+
+def test_mps_block_pooling_attention_through_upstream_builder():
+    """Upstream's WhisperCausalAttentionWithBlockPoolingBuilder drives MPS.
+
+    A 4x-pooled causal encoder negotiates block_size=8 (32 physical states per
+    block), skips PAD slots (-1), and matches FP32 causal sliding-window
+    attention across mixed prefill/decode and uniform 1-token (4-frame) decode.
+    """
+    from itertools import accumulate
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models import whisper_causal
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+
+    from vllm_metal.pytorch_backend.attention import MPSAttentionBackend
+    from vllm_metal.pytorch_backend.bindings import install
+
+    install()
+    torch.manual_seed(37)
+    dtype = torch.bfloat16
+    pool, block_size, window = 4, 8, 20
+    phys_block = block_size * pool
+    num_heads, head_size = 8, 64
+    table = [[1, 2], [3, 4]]
+
+    backend = whisper_causal.create_whisper_attention_backend_with_block_pooling(
+        MPSAttentionBackend, pool
+    )
+    assert backend.get_supported_kernel_block_sizes() == [2, 4, 8]
+    assert not backend.supports_block_size(16)
+    assert backend.supports_block_size(8)
+
+    vllm_cfg = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16)
+    )
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_heads,
+        head_size=head_size,
+        dtype=dtype,
+        kv_quant_mode=get_kv_quant_mode("auto"),
+    )
+    builder = backend.get_builder_cls()(spec, [], vllm_cfg, torch.device("mps"))
+    impl = backend.get_impl_cls()(
+        num_heads, head_size, head_size**-0.5, sliding_window=window
+    )
+    layer = SimpleNamespace(kv_sharing_target_layer_name=None)
+
+    cache = torch.randn(5, phys_block, num_heads, 2 * head_size, dtype=dtype) * 0.25
+    gpu_cache = cache.to("mps")
+
+    def step(starts, counts, prefilling, pad_tokens=0):
+        cu = [0, *accumulate(counts)]
+        seq_lens = [s + c for s, c in zip(starts, counts, strict=True)]
+        slots = [
+            blocks[p // block_size] * block_size + p % block_size
+            for blocks, s, c in zip(table, starts, counts, strict=True)
+            for p in range(s, s + c)
+        ] + [-1] * pad_tokens
+        common = CommonAttentionMetadata(
+            query_start_loc=torch.tensor(cu, dtype=torch.int32, device="mps"),
+            query_start_loc_cpu=torch.tensor(cu, dtype=torch.int32),
+            num_reqs=len(counts),
+            num_actual_tokens=cu[-1],
+            max_query_len=max(counts),
+            seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device="mps"),
+            seq_lens_cpu_upper_bound=torch.tensor(seq_lens, dtype=torch.int32),
+            max_seq_len=max(seq_lens),
+            block_table_tensor=torch.tensor(table, dtype=torch.int32, device="mps"),
+            slot_mapping=torch.tensor(slots, dtype=torch.int64, device="mps"),
+            is_prefilling=torch.tensor(prefilling),
+        )
+        metadata = builder.build(0, common, False)
+        assert metadata.window_seqlen_q == (
+            max(counts) * pool if not any(prefilling) else 1
+        )
+        live_frames = cu[-1] * pool
+        total_frames = (cu[-1] + pad_tokens) * pool
+        q = torch.randn(live_frames, num_heads, head_size, dtype=dtype) * 0.25
+        k = torch.randn(total_frames, num_heads, head_size, dtype=dtype) * 0.25
+        v = torch.randn(total_frames, num_heads, head_size, dtype=dtype) * 0.25
+        out = torch.empty_like(q, device="mps")
+        impl.forward(
+            layer,
+            q.to("mps"),
+            k.to("mps"),
+            v.to("mps"),
+            gpu_cache.transpose(1, 2),
+            metadata,
+            out,
+        )
+
+        refs = []
+        offset = 0
+        for blocks, s, c in zip(table, starts, counts, strict=True):
+            f_start, f_count = s * pool, c * pool
+            for j in range(f_count):
+                p = f_start + j
+                blk, pos = blocks[p // phys_block], p % phys_block
+                cache[blk, pos, :, :head_size] = k[offset + j]
+                cache[blk, pos, :, head_size:] = v[offset + j]
+            f_end = f_start + f_count
+            history = cache[blocks].flatten(0, 1)[:f_end]
+            q_pos = torch.arange(f_start, f_end)[:, None]
+            k_pos = torch.arange(f_end)[None, :]
+            mask = (k_pos <= q_pos) & (k_pos >= q_pos + 1 - window)
+            q_ref = q[offset : offset + f_count].transpose(0, 1).float()
+            k_ref = history[..., :head_size].transpose(0, 1).float()
+            v_ref = history[..., head_size:].transpose(0, 1).float()
+            scores = (q_ref @ k_ref.transpose(-1, -2)) * head_size**-0.5
+            probs = scores.masked_fill(~mask, -torch.inf).softmax(-1)
+            refs.append((probs @ v_ref).transpose(0, 1))
+            offset += f_count
+
+        torch.testing.assert_close(
+            out.cpu().float(), torch.cat(refs), atol=0.003, rtol=0.03
+        )
+        torch.testing.assert_close(gpu_cache.cpu(), cache, atol=0, rtol=0)
+
+    step([5, 0], [1, 4], [False, True])
+    step([6, 4], [1, 1], [False, False], pad_tokens=1)
