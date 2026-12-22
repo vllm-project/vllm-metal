@@ -331,3 +331,74 @@ def test_builder_loads_checkpoint_with_requested_quantization(
     assert isinstance(proposer.spec.head.model.lm_head, nn.QuantizedLinear) == (
         quantization == "q4"
     )
+
+
+@pytest.mark.parametrize(
+    ("quant", "expected_params"),
+    [("nvfp4", (16, 4, "nvfp4")), ("fp8", (32, 8, "mxfp8"))],
+)
+@pytest.mark.parametrize("draft_topk", [None, 8])
+def test_dspark_quantized_lm_head_decode(
+    tmp_path, monkeypatch, quant, expected_params, draft_topk
+):
+    model = make_model(mx.bfloat16)
+    _write_checkpoint(tmp_path, model)
+    spec = SimpleNamespace(
+        method="dspark",
+        draft_model_config=SimpleNamespace(
+            model="draft",
+            hf_config=SimpleNamespace(vocab_size=64),
+            quantization=None,
+            max_model_len=32,
+        ),
+        enable_adaptive_verification=False,
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+        dspark_draft_topk=draft_topk,
+        draft_lm_head_quantization=quant,
+        quantization=None,
+        kv_cache_dtype=None,
+        num_speculative_tokens=7,
+    )
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            speculative_config=spec,
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+            additional_config={},
+        ),
+        model_config=SimpleNamespace(
+            model="target",
+            hf_config=SimpleNamespace(
+                to_dict=lambda: _target_config(model.config.backbone)
+            ),
+        ),
+        kv_cache_dtype=mx.bfloat16,
+        _spec_decode_controller=SpeculativeDecodeController(),
+    )
+    monkeypatch.setattr(
+        BlockDraftProposer, "_checkpoint_path", lambda *a, **kw: tmp_path
+    )
+
+    proposer = BlockDraftProposer.build(runner)
+    built = proposer.spec.head.model
+    assert isinstance(built.lm_head, nn.QuantizedLinear)
+    assert (
+        built.lm_head.group_size,
+        built.lm_head.bits,
+        built.lm_head.mode,
+    ) == expected_params
+    assert all(
+        type(m) is nn.Linear
+        for path, m in built.named_modules()
+        if path.startswith("backbone.layers.") and isinstance(m, nn.Linear)
+    )
+
+    hidden = mx.random.normal((2, 7, 64)).astype(mx.bfloat16)
+    anchors = mx.array([1, 3], dtype=mx.int32)
+    compiled = mx.compile(
+        lambda h, a: proposer.spec.head.decode(h, a, num_draft_tokens=7)
+    )
+    tokens = compiled(hidden, anchors)[0]
+    mx.eval(tokens)
+    assert tokens.shape == (2, 7)
+    assert bool(mx.all((tokens >= 0) & (tokens < 64)))

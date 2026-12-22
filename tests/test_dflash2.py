@@ -463,13 +463,15 @@ def test_quantize_draft_lm_head_validation():
 
 
 @pytest.mark.parametrize("quant", ["nvfp4", "fp8"])
-def test_dflash2_spec_quantized_draft_lm_head_keeps_target_dense(
-    tmp_path: Path, quant: str
-):
+def test_draft_lm_head_quantization_preserves_target_logits(tmp_path: Path, quant: str):
     target_raw, target = _tiny_inkling2_target()
     draft = _save_dflash2_checkpoint(
         tmp_path, _tiny_speculators_dflash2_raw(), target_raw
     )
+    x = mx.random.normal((2, 4, target_raw["text_config"]["hidden_size"])).astype(
+        mx.bfloat16
+    )
+    logits_before = np.array(target.lm_head(x).astype(mx.float32))
 
     spec = dflash2_spec(draft, target_model=target, draft_lm_head_quantization=quant)
     assert isinstance(draft.lm_head, nn.QuantizedLinear)
@@ -481,3 +483,6 @@ def test_dflash2_spec_quantized_draft_lm_head_keeps_target_dense(
     mx.eval(tokens)
     assert tokens.shape == (2, 5)
     assert tokens.dtype == mx.int32
+    np.testing.assert_array_equal(
+        np.array(target.lm_head(x).astype(mx.float32)), logits_before
+    )

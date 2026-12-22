@@ -115,9 +115,10 @@ def register_model_compat() -> None:
         "vllm_metal.patches.lfm3_audio_registry:Lfm3AudioForConditionalGeneration",
     )
 
-    # SCAFFOLDING: remove once upstream DFlashSpeculatorConfig declares
-    # draft_lm_head_quantization and DSparkSpeculatorConfig allows Metal's
-    # Qwen3/Inkling2 DSpark architectures.
+    # SCAFFOLDING: remove once upstream vLLM adds "draft_lm_head_quantization"
+    # to DFlashSpeculatorConfig.supported_options and allows Metal's DSpark
+    # architectures (or platform-delegated validation) in
+    # DSparkSpeculatorConfig.apply_options.
     _patch_speculative_draft_lm_head_quantization()
 
 
