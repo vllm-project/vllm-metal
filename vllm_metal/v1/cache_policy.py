@@ -57,7 +57,10 @@ from vllm_metal.config import (
 )
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
-from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
+from vllm_metal.v1.kv_offload.config import (
+    AUTO_POOL_KEY,
+    kv_offloading_requested,
+)
 from vllm_metal.v1.model_adapter import ModelAdapter
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPTargetMetadata
 
@@ -527,7 +530,6 @@ class ModelCachePolicy:
             # Mixed attention windows need grouped allocation even when all
             # layers have the same head geometry (for example, OLMo 3).
             sliding_windows is not None
-            and self._runner._yoco_cache_mapping is None
             and not self._runner.is_mla
             and not self._use_turboquant(get_config())
             and self._runner.vllm_config.speculative_config is None
@@ -536,6 +538,11 @@ class ModelCachePolicy:
             and vllm_config.cache_config.num_gpu_blocks_override is None
             and any(window >= 0 for window in sliding_windows)
             and any(window < 0 for window in sliding_windows)
+            # Offloading refuses window groups; shared-KV models stay dense for it.
+            and (
+                self._runner._yoco_cache_mapping is None
+                or not kv_offloading_requested(vllm_config)
+            )
         )
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:

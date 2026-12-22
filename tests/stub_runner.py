@@ -376,6 +376,7 @@ def make_gemma4_mixed_attention_runner(
     max_in_flight_tokens: int = 16,
     disable_hybrid_manager: bool = False,
     num_gpu_blocks_override: int | None = None,
+    num_kv_shared_layers: int = 0,
 ) -> mr.MetalModelRunner:
     """Create a Gemma4 mixed sliding/full attention runner stub."""
     layer_types = [
@@ -387,6 +388,8 @@ def make_gemma4_mixed_attention_runner(
         "num_global_key_value_heads": full_kv_heads,
         "sliding_window": 1024,
         "layer_types": layer_types,
+        "num_hidden_layers": num_layers,
+        "num_kv_shared_layers": num_kv_shared_layers,
     }
     adapter = DefaultModelAdapter()
     per_layer = adapter.build_per_layer_kv_shapes(
@@ -433,7 +436,7 @@ def make_gemma4_mixed_attention_runner(
     return make_stub_runner(
         model_args=model_args,
         num_layers=num_layers,
-        num_kv_cache_layers=num_layers,
+        num_kv_cache_layers=num_layers - num_kv_shared_layers,
         num_kv_heads=sliding_kv_heads,
         head_dim=512,
         kv_cache_dtype=mx.bfloat16,
@@ -447,6 +450,7 @@ def make_gemma4_mixed_attention_runner(
         kv_heads_per_layer=kv_heads_per_layer,
         head_dim_per_layer=head_dim_per_layer,
         sliding_window_per_layer=sliding_windows,
+        _yoco_cache_mapping=adapter.build_yoco_cache_mapping(model_args),
     )
 
 

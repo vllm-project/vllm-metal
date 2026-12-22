@@ -49,6 +49,7 @@ from vllm_metal.attention.runtime.sdpa import (
 from vllm_metal.config import MetalConfig
 from vllm_metal.metal import get_ops
 from vllm_metal.v1.cache_policy import WorkerCachePlanner
+from vllm_metal.v1.kv_offload.connector import validate_metal_support
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
 
@@ -214,6 +215,97 @@ def test_uniform_olmo3_window_groups_release_old_blocks(monkeypatch) -> None:
             assert resident == 32
     manager.free(request)
     assert manager.block_pool.get_num_free_blocks() == free_before
+
+
+def _plan_gemma4_yoco(monkeypatch, *, kv_connector: str | None = None):
+    """Plan a 30-layer mixed-window YOCO model whose last 12 layers share KV."""
+    monkeypatch.setattr(
+        "vllm_metal.v1.cache_policy.get_config", lambda: MetalConfig(mlx_device="gpu")
+    )
+    runner = make_gemma4_mixed_attention_runner(
+        num_layers=30,
+        sliding_kv_heads=1,
+        full_kv_heads=1,
+        max_model_len=4096,
+        original_max_model_len=4096,
+        num_kv_shared_layers=12,
+    )
+    if kv_connector is not None:
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(
+            kv_connector=kv_connector
+        )
+    specs = runner.get_kv_cache_layer_configs()
+    budget = runner.get_cache_block_size_bytes() * 512
+    config = plan_kv_cache(
+        runner.vllm_config,
+        [specs],
+        [budget],
+        get_global_kv_cache_groups(runner.vllm_config, [specs]),
+    )[1][0]
+    config.kv_cache_layout = runner.cache_config.kv_cache_layout
+    return runner, specs, config
+
+
+def test_yoco_owner_layers_use_window_groups(monkeypatch) -> None:
+    """Only cache owners are grouped; sharers resolve to an owner of their type."""
+    runner, specs, config = _plan_gemma4_yoco(monkeypatch)
+    owners, mapping = runner._yoco_cache_mapping
+    layer_types = runner.model_args["layer_types"]
+
+    assert list(specs) == [f"layers.{index}.self_attn" for index in range(owners)]
+    for index, layer in enumerate(specs.values()):
+        sliding = layer_types[index] == "sliding_attention"
+        assert layer.manager_cls is (
+            SlidingWindowManager if sliding else FullAttentionManager
+        )
+
+    runner.initialize_kv_cache(config)
+    cache = runner.paged_attention_runtime.kv_cache
+    assert len(cache.key_caches) == owners
+    for layer_idx, cache_idx in mapping.items():
+        group = config.kv_cache_groups[cache.group_index_for_layer(cache_idx)]
+        sliding = layer_types[layer_idx] == "sliding_attention"
+        assert (group.manager_cls is SlidingWindowManager) is sliding
+        assert cache.sliding_window_per_layer[cache_idx] == (1024 if sliding else -1)
+
+
+def test_yoco_window_groups_release_old_blocks(monkeypatch) -> None:
+    _, _, config = _plan_gemma4_yoco(monkeypatch)
+    manager = KVCacheManager(
+        config,
+        max_model_len=4096,
+        scheduler_block_size=32,
+        hash_block_size=16,
+        max_in_flight_tokens=16,
+        enable_caching=False,
+    )
+    free_before = manager.block_pool.get_num_free_blocks()
+    request = Request("yoco", list(range(4096)), SamplingParams(max_tokens=1), None)
+    for _ in range(128):
+        assert manager.allocate_slots(request, 32) is not None
+        request.num_computed_tokens += 32
+    for group, blocks in zip(
+        config.kv_cache_groups,
+        manager.get_blocks(request.request_id).blocks,
+        strict=True,
+    ):
+        resident = sum(not block.is_null for block in blocks) * group.block_size
+        if group.manager_cls is SlidingWindowManager:
+            # The window plus one scheduling step, rounded out to whole blocks.
+            assert 1024 <= resident <= 1024 + 32 + 16
+        else:
+            assert resident == 4096
+    manager.free(request)
+    assert manager.block_pool.get_num_free_blocks() == free_before
+
+
+def test_yoco_stays_dense_for_kv_offloading(monkeypatch) -> None:
+    """The offloading connector refuses window groups."""
+    _, _, config = _plan_gemma4_yoco(monkeypatch, kv_connector="OffloadingConnector")
+
+    (group,) = config.kv_cache_groups
+    assert group.manager_cls is FullAttentionManager
+    validate_metal_support(config)
 
 
 def config_from_vllm_groups(
