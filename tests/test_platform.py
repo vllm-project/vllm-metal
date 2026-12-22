@@ -8,6 +8,7 @@ import platform
 import re
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -1394,6 +1395,29 @@ class TestMetalPlatform:
         refuse_unserved({Mode.LORA, Mode.POOLING})
         with pytest.raises(NotImplementedError, match="LoRA with pipeline parallelism"):
             refuse_unserved({Mode.LORA, Mode.POOLING, Mode.PIPELINE_PARALLEL})
+
+    def test_dummy_weights_are_refused_for_mlx_pooling(self) -> None:
+        config = self._detection_platform_config(model="llama", model_type="llama")
+        config.model_config.runner_type = "pooling"
+        config.load_config.load_format = "dummy"
+
+        with pytest.raises(NotImplementedError, match="dummy with pooling models"):
+            MetalPlatform.check_and_update_config(config)
+
+    def test_dummy_weights_refuse_multimodal_before_checkpoint_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = self._detection_platform_config(model="gemma4", model_type="gemma4")
+        config.model_config.is_multimodal_model = True
+        config.load_config.load_format = "dummy"
+        probe = Mock(side_effect=AssertionError("multimodal probe must not run"))
+        monkeypatch.setattr(
+            "vllm_metal.v1.model_adapter.DefaultModelAdapter.normalize_model_config",
+            probe,
+        )
+
+        with pytest.raises(NotImplementedError, match="unquantized dense MLX-LM"):
+            MetalPlatform.check_and_update_config(config)
 
     def test_register_dp_hook_is_idempotent(
         self, monkeypatch: pytest.MonkeyPatch

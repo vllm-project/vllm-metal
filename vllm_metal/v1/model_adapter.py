@@ -398,6 +398,25 @@ class ModelAdapter(Protocol):
         """Return per-layer sliding window sizes, or None for no enforcement."""
 
 
+def validate_dummy_model_config(
+    model_config: ModelConfig, adapter: ModelAdapter
+) -> None:
+    """Validate dummy loading before any checkpoint or multimodal probes."""
+    if (
+        model_config.is_multimodal_model
+        or model_config.is_moe
+        or model_config.quantization is not None
+        or adapter.generation_model_provider(
+            model_config.hf_config, is_multimodal=False
+        )
+        != "mlx-lm"
+    ):
+        raise NotImplementedError(
+            "Metal MLX --load-format dummy supports only unquantized "
+            "dense MLX-LM text models."
+        )
+
+
 # Models/configs that vLLM flags as multimodal but auto mode serves text-only.
 # gemma4: mlx_vlm forward path produces garbled output vs mlx_lm.
 # muse_glimmer: no multimodal adapter, so image requests must stop at the frontend.

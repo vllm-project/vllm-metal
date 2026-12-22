@@ -691,6 +691,13 @@ class MetalPlatform(Platform):
             serves_diffusion=serves_diffusion,
         )
         refuse_unserved(modes)
+        if Mode.DUMMY_WEIGHTS in modes:
+            for feature in (Mode.SPEC_DECODE, Mode.KV_OFFLOAD):
+                if feature in modes:
+                    raise NotImplementedError(
+                        f"Metal does not support {Mode.DUMMY_WEIGHTS.value} "
+                        f"with {feature.value}."
+                    )
         if Mode.SLEEP in modes:
             cls._check_sleep_mode_config(vllm_config)
         if Mode.MOE_OFFLOAD in modes:
@@ -1004,10 +1011,15 @@ class MetalPlatform(Platform):
         # ``multimodal_config`` for model types served on the text-only
         # backbone — see ``DefaultModelAdapter.normalize_model_config``).
         if model_config is not None:
-            from vllm_metal.v1.model_adapter import DefaultModelAdapter
+            from vllm_metal.v1.model_adapter import (
+                DefaultModelAdapter,
+                validate_dummy_model_config,
+            )
 
             adapter = DefaultModelAdapter(hub)
             if backend == "mlx":
+                if Mode.DUMMY_WEIGHTS in modes:
+                    validate_dummy_model_config(model_config, adapter)
                 adapter.normalize_model_config(
                     model_config,
                     speculative_config=vllm_config.speculative_config,

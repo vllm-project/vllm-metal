@@ -44,8 +44,13 @@ def test_benchmark_versions_allow_missing_distributions(monkeypatch):
     }
 
 
-@pytest.mark.parametrize("revision", [None, "release-tag", "a" * 40])
-def test_modelscope_download_preserves_revision(monkeypatch, revision):
+@pytest.mark.parametrize(
+    ("revision", "allow_patterns"),
+    [(None, None), ("release-tag", None), ("a" * 40, ["config.json"])],
+)
+def test_modelscope_download_preserves_revision_and_filters(
+    monkeypatch, revision, allow_patterns
+):
     monkeypatch.setattr("vllm.envs.VLLM_USE_MODELSCOPE", True)
     monkeypatch.setenv("VLLM_METAL_MODELSCOPE_CACHE", "/model-cache")
     download = Mock(return_value="/model-cache/snapshot")
@@ -56,10 +61,14 @@ def test_modelscope_download_preserves_revision(monkeypatch, revision):
     )
 
     assert (
-        get_model_download_path("org/model", revision=revision)
+        get_model_download_path(
+            "org/model", revision=revision, allow_patterns=allow_patterns
+        )
         == "/model-cache/snapshot"
     )
     kwargs = {"revision": revision} if revision is not None else {}
+    if allow_patterns is not None:
+        kwargs["allow_patterns"] = allow_patterns
     download.assert_called_once_with("org/model", cache_dir="/model-cache", **kwargs)
 
 

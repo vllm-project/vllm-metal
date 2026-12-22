@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import sys
+from fnmatch import fnmatch
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -57,6 +58,7 @@ def _runner_model_config(**overrides: object) -> object:
         "hf_config": None,
         "multimodal_config": None,
         "is_multimodal_model": False,
+        "is_moe": False,
         "trust_remote_code": False,
         "dtype": torch.float16,
         "quantization": None,
@@ -229,6 +231,65 @@ def _make_lifecycle(
 
 
 class TestModelLifecycle:
+    @pytest.mark.parametrize("remote", [False, True], ids=["local", "hub-cache"])
+    def test_dummy_load_ignores_existing_checkpoint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote: bool
+    ) -> None:
+        config = {
+            "model_type": "llama",
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": 32,
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        (tmp_path / "model.safetensors").write_bytes(b"must never be opened")
+
+        def snapshot_download(*, allow_patterns, **kwargs):
+            assert kwargs["repo_id"] == "test/tiny-llama"
+            assert kwargs["revision"] == "test-revision"
+            assert any(fnmatch("config.json", pattern) for pattern in allow_patterns)
+            assert not any(
+                fnmatch("model.safetensors", pattern) for pattern in allow_patterns
+            )
+            return str(tmp_path)
+
+        monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+        lifecycle, runner = _make_lifecycle(
+            model_config=_runner_model_config(
+                model="test/tiny-llama" if remote else str(tmp_path),
+                revision="test-revision",
+                dtype=torch.bfloat16,
+            )
+        )
+        runner.vllm_config.model_config = runner.model_config
+        runner.vllm_config.load_config.load_format = "dummy"
+
+        lifecycle.load()
+
+        weight = runner.model.model.embed_tokens.weight
+        assert weight.shape == (32, 32)
+        assert weight.dtype == mx.bfloat16
+        assert mx.any(weight != 0).item()
+
+    def test_dummy_load_rejects_mlx_quantization_in_raw_config(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "llama", "quantization": {"bits": 4}})
+        )
+        lifecycle, runner = _make_lifecycle(
+            model_config=_runner_model_config(model=str(tmp_path))
+        )
+        runner.vllm_config.model_config = runner.model_config
+        runner.vllm_config.load_config.load_format = "dummy"
+
+        with pytest.raises(NotImplementedError, match="quantized checkpoints"):
+            lifecycle.load()
+
     def test_cache_dimensions_come_from_nested_language_config(self):
         lifecycle, _ = _make_lifecycle()
         model = SimpleNamespace(

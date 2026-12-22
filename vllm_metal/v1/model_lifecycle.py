@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
+import shutil
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 import torch
+from mlx_lm.utils import load_config as mlx_lm_load_config
 from mlx_lm.utils import load_model as mlx_lm_load_model
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
 from vllm.logger import init_logger
@@ -39,7 +42,11 @@ from vllm_metal.v1.mlx_lm_paths import (
     mlx_lm_compatible_model_path as _mlx_lm_compatible_model_path,
 )
 from vllm_metal.v1.mm import EncoderCache
-from vllm_metal.v1.model_adapter import MLX_VLM_TEXT_ONLY_MODEL_TYPES, ModelAdapter
+from vllm_metal.v1.model_adapter import (
+    MLX_VLM_TEXT_ONLY_MODEL_TYPES,
+    ModelAdapter,
+    validate_dummy_model_config,
+)
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
 )
@@ -77,6 +84,7 @@ class GenerationLoadRequest:
     target_dtype: Any
     gguf_source: GGUFLoadSource | None
     lazy_weights: bool
+    dummy_weights: bool = False
     backbone_mode: str = "native"
     sidecar_checkpoint: Path | None = None
     """Directory the vision sidecar loads from; set for ``text_sidecar`` only."""
@@ -91,6 +99,19 @@ class GenerationLoadRequest:
         # vLLM model_config shape varies across backends.
         hf_config = getattr(model_config, "hf_config", None)
         is_vlm = bool(getattr(model_config, "is_multimodal_model", False))
+        if runner.vllm_config.load_config.load_format == "dummy":
+            validate_dummy_model_config(model_config, model_adapter)
+            return cls(
+                model_name=model_config.model,
+                model_config=model_config,
+                hf_config=hf_config,
+                is_vlm=False,
+                target_dtype=TORCH_TO_MLX_DTYPE[model_config.dtype],
+                gguf_source=None,
+                lazy_weights=False,
+                dummy_weights=True,
+            )
+
         backbone_mode = model_adapter.multimodal_backbone_mode(
             model_config,
             speculative_config=runner.vllm_config.speculative_config,
@@ -281,14 +302,17 @@ class ModelLifecycle:
     ) -> LoadedGenerationModel:
         if request.backbone_mode == "text_sidecar" and request.is_vlm:
             return self._load_text_sidecar(request)
-        model = self._load_generation_model(
-            request.model_name,
-            request.is_vlm,
-            model_config=request.model_config,
-            target_dtype=request.target_dtype,
-            gguf_source=request.gguf_source,
-            lazy_weights=request.lazy_weights,
-        )
+        if request.dummy_weights:
+            model = self._load_dummy_text_model(request)
+        else:
+            model = self._load_generation_model(
+                request.model_name,
+                request.is_vlm,
+                model_config=request.model_config,
+                target_dtype=request.target_dtype,
+                gguf_source=request.gguf_source,
+                lazy_weights=request.lazy_weights,
+            )
         return LoadedGenerationModel(
             model=model,
             model_args=self._extract_model_args(model, request.is_vlm),
@@ -545,6 +569,46 @@ class ModelLifecycle:
                 token=token,
                 cache_dir=cache_dir,
             )
+
+    def _load_dummy_text_model(self, request: GenerationLoadRequest) -> Any:
+        revision = request.model_config.revision
+        config_files = ["config.json", "generation_config.json"]
+        quant_config_file = "hf_quant_config.json"
+        allow_patterns = [*config_files, quant_config_file]
+        model_name = get_model_download_path(
+            request.model_name, revision=revision, allow_patterns=allow_patterns
+        )
+        source = HubCache.from_config(self._runner.vllm_config).snapshot(
+            model_name, revision=revision, allow_patterns=allow_patterns
+        )
+        config = mlx_lm_load_config(source)
+        text_config = config.get("text_config") or {}
+        if (
+            any(
+                config.get(key) is not None or text_config.get(key) is not None
+                for key in ("quantization", "quantization_config")
+            )
+            or config.get("quantize_activations")
+            or (source / quant_config_file).is_file()
+        ):
+            raise NotImplementedError(
+                "Metal MLX --load-format dummy does not support quantized checkpoints."
+            )
+
+        # A filtered snapshot can still contain shards from a prior download.
+        # Give MLX-LM a directory that contains only model configuration.
+        with TemporaryDirectory(prefix="vllm-metal-dummy-") as tmpdir:
+            path = Path(tmpdir)
+            shutil.copyfile(source / "config.json", path / "config.json")
+            generation_config = source / "generation_config.json"
+            if generation_config.is_file():
+                shutil.copyfile(generation_config, path / generation_config.name)
+            model, _ = mlx_lm_load_model(path, strict=False, lazy=True)
+
+        model.set_dtype(request.target_dtype)
+        mx.eval(model.parameters())
+        logger.info("Initialized dummy MLX-LM weights for %s", request.model_name)
+        return model
 
     def _load_mlx_lm_text_model(
         self,
