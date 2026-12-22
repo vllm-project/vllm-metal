@@ -69,6 +69,13 @@ def register_model_compat() -> None:
         "vllm_metal.patches.inkling2_registry:Inkling2DSparkModel",
     )
 
+    # SCAFFOLDING: remove once vLLM registers XLMRobertaForMaskedLM. Unregistered,
+    # it runs as a decoder and the engine fails to start.
+    ModelRegistry.register_model(
+        "XLMRobertaForMaskedLM",
+        "vllm.model_executor.models.roberta:RobertaEmbeddingModel",
+    )
+
     # SCAFFOLDING: remove once the pinned Transformers registers nanbeige.
     # Without it, Nanbeige 4.2 checkpoints load only with --trust-remote-code.
     if "nanbeige" not in CONFIG_MAPPING:
