@@ -29,6 +29,8 @@ NUM_BLOCKS = 12
 ATTENTION_INDICES = (1, 4)
 STATE_INDICES = (0, 2, 3, 5)
 
+pytestmark = pytest.mark.usefixtures("inspect_vllm_models_in_process")
+
 
 @pytest.fixture(params=["lfm2", "lfm2_moe"])
 def lfm_model(request):
