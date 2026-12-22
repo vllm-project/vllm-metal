@@ -100,10 +100,7 @@ def _paging_counters() -> PagingCounters:
 
 
 def get_model_download_path(
-    model_repo_name: str,
-    *,
-    revision: str | None = None,
-    allow_patterns: list[str] | None = None,
+    model_repo_name: str, *, revision: str | None = None
 ) -> str:
     """
     Get the path to the model, downloading from ModelScope if configured, otherwise will pass the model_repo_name.
@@ -114,7 +111,6 @@ def get_model_download_path(
     Args:
         model_repo_name: Model repo name from HuggingFace or ModelScope
         revision: Requested ModelScope revision; HuggingFace loaders receive it separately.
-        allow_patterns: Limit a ModelScope download to these file patterns.
 
     Returns:
         Local folder path (string) of repo snapshot
@@ -145,7 +141,6 @@ def get_model_download_path(
                 model_repo_name,
                 cache_dir=model_cache_dir,
                 **({"revision": revision} if revision is not None else {}),
-                **({"allow_patterns": allow_patterns} if allow_patterns else {}),
             )
             logger.info(f"Model downloaded to {model_path}")
             return str(model_path)

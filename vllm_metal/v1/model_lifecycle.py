@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import shutil
+import json
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 import torch
-from mlx_lm.utils import load_config as mlx_lm_load_config
 from mlx_lm.utils import load_model as mlx_lm_load_model
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
 from vllm.logger import init_logger
@@ -571,38 +570,24 @@ class ModelLifecycle:
             )
 
     def _load_dummy_text_model(self, request: GenerationLoadRequest) -> Any:
-        revision = request.model_config.revision
-        config_files = ["config.json", "generation_config.json"]
-        quant_config_file = "hf_quant_config.json"
-        allow_patterns = [*config_files, quant_config_file]
-        model_name = get_model_download_path(
-            request.model_name, revision=revision, allow_patterns=allow_patterns
-        )
-        source = HubCache.from_config(self._runner.vllm_config).snapshot(
-            model_name, revision=revision, allow_patterns=allow_patterns
-        )
-        config = mlx_lm_load_config(source)
-        text_config = config.get("text_config") or {}
-        if (
-            any(
-                config.get(key) is not None or text_config.get(key) is not None
-                for key in ("quantization", "quantization_config")
-            )
-            or config.get("quantize_activations")
-            or (source / quant_config_file).is_file()
-        ):
-            raise NotImplementedError(
-                "Metal MLX --load-format dummy does not support quantized checkpoints."
-            )
+        config = request.hf_config.to_dict()
+        # The pinned MLX-LM Llama, Qwen2 and Gemma loaders still consume
+        # the legacy RoPE fields that Transformers 5 folds into a dict.
+        rope = config.get("rope_parameters") or {}
+        full_rope = rope.get("full_attention") or rope
+        if "rope_theta" in full_rope:
+            config.setdefault("rope_theta", full_rope["rope_theta"])
+        if full_rope.get("rope_type") not in (None, "default"):
+            config.setdefault("rope_scaling", full_rope)
+        sliding_rope = rope.get("sliding_attention") or {}
+        if "rope_theta" in sliding_rope:
+            config.setdefault("rope_local_base_freq", sliding_rope["rope_theta"])
 
-        # A filtered snapshot can still contain shards from a prior download.
-        # Give MLX-LM a directory that contains only model configuration.
+        # Share vLLM's resolved architecture and keep MLX-LM away from any
+        # shards already present in the model directory or Hub cache.
         with TemporaryDirectory(prefix="vllm-metal-dummy-") as tmpdir:
             path = Path(tmpdir)
-            shutil.copyfile(source / "config.json", path / "config.json")
-            generation_config = source / "generation_config.json"
-            if generation_config.is_file():
-                shutil.copyfile(generation_config, path / generation_config.name)
+            (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
             model, _ = mlx_lm_load_model(path, strict=False, lazy=True)
 
         model.set_dtype(request.target_dtype)

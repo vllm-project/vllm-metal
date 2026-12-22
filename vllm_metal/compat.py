@@ -29,7 +29,7 @@ _EXAONE4_LAYER_TYPE = {"L": "sliding_attention", "G": "full_attention"}
 
 
 def register_model_compat() -> None:
-    """Register Metal's LFM3 overrides and missing HF config metadata.
+    """Register Metal's compatibility patches before model config resolution.
 
     MLX executes the model, while vLLM still queries registered model classes
     and HF configs for hybrid capabilities, state-cache metadata and multimodal
@@ -45,6 +45,8 @@ def register_model_compat() -> None:
 
     if not isinstance(current_platform, MetalPlatform):
         return
+
+    _patch_dummy_model_dtype_probe()
 
     from transformers import AutoConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
@@ -115,6 +117,42 @@ def _register_qwen4_moe_config() -> None:
 
     if "qwen4_moe" not in CONFIG_MAPPING:
         AutoConfig.register("qwen4_moe", Qwen4MoeConfig)
+
+
+def _patch_dummy_model_dtype_probe() -> None:
+    """Skip vLLM's checkpoint dtype probe while configuring an MLX dummy model."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.transformers_utils import model_arch_config_convertor
+
+    original_create = EngineArgs.create_model_config
+    if getattr(original_create, "_metal_dummy_dtype_probe", False):
+        return
+    original_metadata = model_arch_config_convertor.get_safetensors_params_metadata
+    skip_metadata = ContextVar("vllm_metal_skip_checkpoint_dtype_probe", default=False)
+
+    @wraps(original_create)
+    def create_model_config(self: EngineArgs):
+        # A callable hf_overrides may construct another EngineArgs config.
+        token = skip_metadata.set(
+            self.load_format.lower() == "dummy"
+            and os.environ.get("VLLM_METAL_BACKEND", "mlx") == "mlx"
+        )
+        try:
+            return original_create(self)
+        finally:
+            skip_metadata.reset(token)
+
+    @wraps(original_metadata)
+    def get_safetensors_params_metadata(model: str, *, revision: str | None = None):
+        if skip_metadata.get():
+            return {}
+        return original_metadata(model, revision=revision)
+
+    create_model_config._metal_dummy_dtype_probe = True  # type: ignore[attr-defined]
+    model_arch_config_convertor.get_safetensors_params_metadata = (
+        get_safetensors_params_metadata
+    )
+    EngineArgs.create_model_config = create_model_config
 
 
 def apply_compat_patches() -> None:

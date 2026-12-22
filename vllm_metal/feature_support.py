@@ -25,13 +25,13 @@ if TYPE_CHECKING:
 class Mode(Enum):
     """A feature or a path. The value is its name in refusal messages."""
 
+    DUMMY_WEIGHTS = "--load-format dummy"
     LORA = "LoRA"
     SPEC_DECODE = "speculative decoding"
     SLEEP = "sleep mode"
     MOE_OFFLOAD = "MoE expert offloading"
     TURBOQUANT = "TurboQuant"
     KV_OFFLOAD = "KV offloading"
-    DUMMY_WEIGHTS = "--load-format dummy"
     # Both a feature of the generate runner and a path for the features above.
     PIPELINE_PARALLEL = "pipeline parallelism"
     DATA_PARALLEL = "data parallelism"
@@ -49,6 +49,7 @@ _PATHS = (
 )
 
 SERVED_ON: dict[Mode, frozenset[Mode]] = {
+    Mode.DUMMY_WEIGHTS: frozenset(),
     # Non-last pipeline stages rebuild request state without lora_id, so their
     # layers would run without the adapter. Diffusion and MPS runners have no
     # LoRA interface.
@@ -81,7 +82,6 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
     # cap the same disk root and evict the others' files. The connector takes
     # one full-attention KV group; diffusion models add a sliding-window one.
     Mode.KV_OFFLOAD: frozenset(),
-    Mode.DUMMY_WEIGHTS: frozenset(),
     # Stages slice the generate runner's layers; no other runner has a split
     # path. Under data parallelism each replica would need its own ring
     # bootstrap and ports.
@@ -105,16 +105,16 @@ def active_modes(
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
     is_on = {
+        # The PyTorch MPS runner uses vLLM's own loader selection.
+        Mode.DUMMY_WEIGHTS: (
+            backend == "mlx" and vllm_config.load_config.load_format == "dummy"
+        ),
         Mode.LORA: vllm_config.lora_config is not None,
         Mode.SPEC_DECODE: vllm_config.speculative_config is not None,
         Mode.SLEEP: model_config is not None and model_config.enable_sleep_mode,
         Mode.MOE_OFFLOAD: bool(moe_expert_cache_bytes(vllm_config.additional_config)),
         Mode.TURBOQUANT: turboquant,
         Mode.KV_OFFLOAD: kv_offloading_requested(vllm_config),
-        # The PyTorch MPS runner uses vLLM's own loader selection.
-        Mode.DUMMY_WEIGHTS: (
-            backend == "mlx" and vllm_config.load_config.load_format == "dummy"
-        ),
         Mode.PIPELINE_PARALLEL: parallel_config.pipeline_parallel_size > 1,
         Mode.DATA_PARALLEL: parallel_config.data_parallel_size > 1,
         Mode.DIFFUSION: serves_diffusion,

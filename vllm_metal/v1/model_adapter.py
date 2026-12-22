@@ -415,6 +415,16 @@ def validate_dummy_model_config(
             "Metal MLX --load-format dummy supports only unquantized "
             "dense MLX-LM text models."
         )
+    config = model_config.hf_config
+    if any(
+        getattr(cfg, "quantization", None) is not None
+        or getattr(cfg, "quantization_config", None) is not None
+        or getattr(cfg, "quantize_activations", False)
+        for cfg in (config, config.get_text_config())
+    ):
+        raise NotImplementedError(
+            "Metal MLX --load-format dummy does not support quantized checkpoints."
+        )
 
 
 # Models/configs that vLLM flags as multimodal but auto mode serves text-only.
