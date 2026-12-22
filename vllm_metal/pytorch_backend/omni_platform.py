@@ -119,6 +119,13 @@ class MPSOmniPlatform(OmniPlatform, MetalPlatform):
         torch.mps.synchronize()
 
     @classmethod
+    def init_diffusion_worker_vllm_config(cls, vllm_config):
+        from vllm_metal.pytorch_backend import nvfp4
+
+        del vllm_config
+        nvfp4.install()
+
+    @classmethod
     def get_diffusion_attn_backend_cls(
         cls, selected_backend, head_size, allow_trtllm_default=False
     ):

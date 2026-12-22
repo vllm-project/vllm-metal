@@ -19,6 +19,7 @@ _MPS_WATERMARK_ENVS = (
     "PYTORCH_MPS_LOW_WATERMARK_RATIO",
     "PYTORCH_MPS_HIGH_WATERMARK_RATIO",
 )
+_SUPPORTED_MPS_QUANTIZATIONS = frozenset({"modelopt_fp4", "compressed-tensors"})
 
 
 def configure_mps(config, *, omni=False):
@@ -47,7 +48,13 @@ def configure_mps(config, *, omni=False):
             and config.cache_config.mamba_ssm_cache_dtype not in ("auto", "float32")
         )
         or model.use_mla
-        or model.quantization is not None
+        or (
+            model.quantization is not None
+            and (
+                getattr(model, "is_moe", False)
+                or model.quantization not in _SUPPORTED_MPS_QUANTIZATIONS
+            )
+        )
         or (model.runner_type != "generate" and not omni)
         or model.dtype not in (torch.float16, torch.bfloat16)
         or config.parallel_config.world_size != 1
@@ -57,7 +64,7 @@ def configure_mps(config, *, omni=False):
         or config.additional_config.get("turboquant", False)
     ):
         raise NotImplementedError(
-            "Experimental MPS requires an unquantized autoregressive "
+            "Experimental MPS requires an unquantized or dense NVFP4 autoregressive "
             "decoder or encoder-decoder model with a supported attention head "
             "size, optional ShortConv or Gated DeltaNet state, fp16/bf16, "
             "one GPU, and no LoRA/KV transfer."

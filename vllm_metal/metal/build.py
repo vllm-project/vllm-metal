@@ -65,6 +65,7 @@ METALLIB_NAMES = (
     "paged_mla_kern",
     "rope_kern",
     "normalization_kern",
+    "nvfp4_kern",
     "sampling_kern",
 )
 
@@ -148,6 +149,7 @@ def _metallib_source(name: str) -> str:
         _build_mla_paged_attention_source,
         _build_nax_source,
         _build_normalization_source,
+        _build_nvfp4_source,
         _build_rope_source,
         _build_sampling_source,
         _build_turboquant_source,
@@ -162,6 +164,7 @@ def _metallib_source(name: str) -> str:
         NAX_METALLIB_NAME: _build_nax_source,
         "rope_kern": _build_rope_source,
         "normalization_kern": _build_normalization_source,
+        "nvfp4_kern": _build_nvfp4_source,
         "sampling_kern": _build_sampling_source,
     }
     return builders[name]()

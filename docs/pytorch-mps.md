@@ -15,7 +15,12 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
 
 Release wheels include both native launchers and the shared Metal shaders;
 no compiler is needed. Source checkouts use the [development setup](CONTRIBUTING.md#development-setup).
-Use unquantized FP16/BF16 checkpoints.
+Use unquantized FP16/BF16 checkpoints or dense weight-only NVFP4 checkpoints
+(`modelopt_fp4` `NVFP4` and `compressed-tensors` `nvfp4-pack-quantized`).
+NVFP4 weights are dequantized to FP16/BF16 on the GPU via the bundled
+`nvfp4_kern.metallib` shader before `F.linear` (W4A16 execution;
+`VLLM_STRICT_QUANT_SCHEME=1` rejects it, and quantized MoE models are not
+supported).
 MoE models with SiLU experts and softmax top-k routing run their experts in
 PyTorch operations; decode is slower than on MLX.
 Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,

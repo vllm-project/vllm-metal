@@ -11,8 +11,11 @@ After the [development setup](CONTRIBUTING.md#development-setup), install:
 VLLM_OMNI_TARGET_DEVICE=cpu uv pip install -e '.[omni]'
 ```
 
-Run the commands below from the repository root. Quantized models and
-distributed serving are not supported.
+Run the commands below from the repository root. Dense weight-only NVFP4
+checkpoints (`modelopt_fp4` `NVFP4` and `compressed-tensors`
+`nvfp4-pack-quantized`) are supported through the bundled `nvfp4_kern.metallib`
+shader; other quantized models, quantized MoE models, and distributed serving
+are not supported.
 
 ## Qwen3-TTS
 
