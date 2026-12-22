@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import ctypes
+import mmap
+import sys
 from bisect import bisect_right
 from collections.abc import Sequence
 from types import SimpleNamespace
@@ -62,40 +65,60 @@ def gather_cache_rows(cache: mx.array, ids: mx.array, block_stride: int) -> mx.a
     )
 
 
+# Darwin <sys/mman.h>. Python's mmap module does not expose MADV_ZERO.
+_MADV_ZERO = 11
+_madvise = None
+if sys.platform == "darwin":
+    _madvise = ctypes.CDLL(None).madvise
+    _madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    _madvise.restype = ctypes.c_int
+
+
+def _zero_kv_backing(raw: torch.Tensor) -> None:
+    """Zero a flat CPU byte buffer before MLX imports it."""
+    if (
+        raw.device.type != "cpu"
+        or raw.ndim != 1
+        or raw.element_size() != 1
+        or not raw.is_contiguous()
+    ):
+        raw.zero_()
+        return
+
+    # MADV_ZERO clears recycled pages without faulting in untouched ones.
+    # Only advise whole pages owned by this buffer, never its neighbours.
+    address = raw.data_ptr()
+    first = -address % mmap.PAGESIZE
+    end = raw.numel() - (address + raw.numel()) % mmap.PAGESIZE
+    if (
+        _madvise is None
+        or end <= first
+        or _madvise(address + first, end - first, _MADV_ZERO) != 0
+    ):
+        raw.zero_()
+        return
+    raw[:first].zero_()
+    raw[end:].zero_()
+
+
 def allocate_kv_cache_lazily(
     config: KVCacheConfig,
     layout: KVCacheLayout,
 ) -> dict[str, torch.Tensor]:
-    """Allocate the KV backing store without committing its pages.
+    """Keep vLLM's layout without touching the entire pool at startup.
 
-    ``vllm.v1.worker.utils.allocate_kv_cache`` fills the whole backing buffer
-    with zeros (``torch.zeros``). Metal runs on unified memory, so that memset
-    writes every page of a multi-GB pool and the entire pool becomes resident
-    from the first step — even though a serving run only ever touches the
-    blocks it actually allocates (a 16 GB Mac serving a 0.6B model pays ~5 GB
-    of RSS for a pool that is ~90% unused).
-
-    The zero fill is only load-bearing where vLLM says it is:
-    ``KVCacheConfig.needs_kv_cache_zeroing`` marks Mamba state (read before it
-    is written) and mixed-precision caches (a block reinterpreted under another
-    precision would decode stale bytes as NaN/Inf). Uniform-precision attention
-    caches skip per-block zeroing upstream, and their kernels mask every slot
-    past the sequence length, so unwritten memory never reaches an output. Keep
-    vLLM's zero-filled allocation verbatim in that case.
-
-    Otherwise vLLM's ``allocate`` callback replaces the filled backing buffer
-    with an uninitialized one, so the allocation and its layer views stay
-    entirely upstream; ``tests/attention/test_lazy_kv_allocation.py`` pins that
-    layout.
+    Uniform attention masks unwritten slots. Mamba reads state before writing
+    it, and mixed-precision caches can reinterpret stale bytes as NaN or Inf.
+    Both still need a zero-filled backing, including on wake.
     """
-    if config.needs_kv_cache_zeroing:
-        return allocate_kv_cache(config, torch.device("cpu"), layout)
-    return allocate_kv_cache(
-        config,
-        torch.device("cpu"),
-        layout,
-        allocate=lambda size: torch.empty(size, dtype=torch.int8, device="cpu"),
-    )
+
+    def allocate(size: int) -> torch.Tensor:
+        raw = torch.empty(size, dtype=torch.int8, device="cpu")
+        if config.needs_kv_cache_zeroing:
+            _zero_kv_backing(raw)
+        return raw
+
+    return allocate_kv_cache(config, torch.device("cpu"), layout, allocate=allocate)
 
 
 class CacheViews(Sequence[mx.array]):
@@ -232,7 +255,7 @@ class KVCacheStorage:
         """Bring the backing memory back with the layout vLLM scheduled against."""
         self._backing.resize_(self.nbytes)
         if self.config.needs_kv_cache_zeroing:
-            self._raw.zero_()
+            _zero_kv_backing(self._raw)
         self._wrap_buffers()
 
     def depend(self, arrays: Sequence[mx.array]) -> None:

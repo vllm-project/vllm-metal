@@ -1,24 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Uninitialized KV backing: layout parity with vLLM, and slot masking.
+"""Lazy KV backing must preserve vLLM's layout and initial state.
 
-``KVCacheStorage`` allocates its backing store uninitialized whenever
-vLLM says the pool does not have to be zeroed (uniform-precision attention
-caches; ``KVCacheConfig.needs_kv_cache_zeroing`` is False). On unified memory
-zero-filling a multi-GB pool commits every page, so a serving run that touches
-a fraction of its blocks pays RSS for all of them.
-
-Two properties have to hold for that to be safe, and both are pinned here:
-
-- the allocation must be byte-for-byte the layout
-  ``vllm.v1.worker.utils.allocate_kv_cache`` produces, or block indexing drifts;
-- the attention kernels must never let a slot past the sequence length reach an
-  output, so an unwritten slot may hold anything at all (including NaN, which a
-  stale or recycled page happily contains).
+Uniform attention masks unwritten slots, even if they contain NaN.
+Caches with ``needs_kv_cache_zeroing`` must read as zero at startup and
+on wake, including when the allocator recycles dirty memory.
 
 Deterministic, no model load.
 """
 
 from __future__ import annotations
+
+import mmap
 
 import mlx.core as mx
 import pytest
@@ -118,7 +110,7 @@ def _hybrid_config(num_blocks: int = 4) -> KVCacheConfig:
 
 
 def test_attention_only_config_is_allocated_uninitialized():
-    """The lazy path applies exactly where vLLM says zeroing is not needed."""
+    """Uniform attention can use uninitialized storage."""
     config = _attention_config()
     assert not config.needs_kv_cache_zeroing
     storage = KVCacheStorage(config)
@@ -128,14 +120,8 @@ def test_attention_only_config_is_allocated_uninitialized():
     )
 
 
-def test_uniform_caches_skip_vllms_zero_filling_allocator(monkeypatch):
-    """A revert of the lazy path must fail here, not merely cost memory.
-
-    The layout assertions below hold for both allocations, so they cannot tell
-    the two apart. This pins the contract itself: a uniform-precision cache
-    delegates to vLLM's allocator with an uninitialized ``allocate`` callback,
-    while a Mamba cache keeps vLLM's zero-filling default.
-    """
+def test_caches_skip_vllms_zero_filling_allocator(monkeypatch):
+    """Both layouts must avoid the eager torch.zeros allocation."""
     allocators: list[object] = []
     original = storage_module.allocate_kv_cache
 
@@ -151,7 +137,58 @@ def test_uniform_caches_skip_vllms_zero_filling_allocator(monkeypatch):
 
     KVCacheStorage(_hybrid_config())
     assert len(allocators) == 2
-    assert allocators[1] is None
+    assert allocators[1] is not None
+
+
+def test_hybrid_leaves_full_pages_to_darwin_on_startup_and_wake(monkeypatch):
+    """Both bindings should zero whole pages without eagerly faulting them in."""
+    advised = []
+
+    def accept(address, size, advice):
+        assert advice == storage_module._MADV_ZERO
+        advised.append((address, size))
+        return 0
+
+    def check_span(storage):
+        # The buffer can move on wake. Check both ends against this binding.
+        start = storage.tensors["s0"].untyped_storage().data_ptr()
+        ((address, size),) = advised
+        assert address % mmap.PAGESIZE == size % mmap.PAGESIZE == 0
+        assert 0 <= address - start < mmap.PAGESIZE
+        assert 0 <= start + storage.nbytes - (address + size) < mmap.PAGESIZE
+        advised.clear()
+
+    monkeypatch.setattr(storage_module, "_madvise", accept)
+    KVCacheStorage(_attention_config(num_blocks=64))
+    assert not advised
+
+    storage = KVCacheStorage(_hybrid_config(num_blocks=64))
+    check_span(storage)
+    storage.release()
+    storage.reallocate()
+    check_span(storage)
+
+
+@pytest.mark.parametrize("size", [37, 4 * mmap.PAGESIZE])
+@pytest.mark.parametrize("mode", ["native", "unavailable", "rejected"])
+def test_zero_recycled_bytes_preserves_neighbours(monkeypatch, size, mode):
+    """Partial pages may also hold data belonging to another allocation."""
+    if mode == "unavailable":
+        monkeypatch.setattr(storage_module, "_madvise", None)
+    elif mode == "rejected":
+        monkeypatch.setattr(storage_module, "_madvise", lambda *_: -1)
+    raw = torch.full((size + 2,), 7, dtype=torch.int8)
+    storage_module._zero_kv_backing(raw[1:-1])
+    assert raw[0] == raw[-1] == 7
+    assert not raw[1:-1].any()
+
+
+def test_no_eager_fill_after_successful_advice(monkeypatch):
+    """Leave advised bytes dirty so a redundant memset would be visible."""
+    raw = torch.full((4 * mmap.PAGESIZE,), 7, dtype=torch.int8)
+    monkeypatch.setattr(storage_module, "_madvise", lambda *_: 0)
+    storage_module._zero_kv_backing(raw)
+    assert raw[mmap.PAGESIZE] == 7
 
 
 def test_uninitialized_backing_matches_upstream_layout():
@@ -176,9 +213,9 @@ def test_uninitialized_backing_matches_upstream_layout():
         assert actual.storage_offset() - base == expected.storage_offset() - base
 
 
-def test_mamba_config_keeps_vllms_zero_filled_allocation():
+def test_mamba_config_starts_with_zero_state():
     """State is read before it is written, so that path still gets zeros."""
-    config = _hybrid_config()
+    config = _hybrid_config(num_blocks=64)
     assert config.needs_kv_cache_zeroing
     storage = KVCacheStorage(config)
     assert not storage.tensors["s0"].any()
