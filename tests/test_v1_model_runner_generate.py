@@ -224,6 +224,7 @@ class TestV1MetalModelRunnerGenerate:
                 supports_multimodal_inputs=False,
                 seed=0,
                 is_diffusion=False,
+                masked_token_ids=None,
             ),
             cache_config=SimpleNamespace(),
             scheduler_config=SimpleNamespace(async_scheduling=False),
@@ -275,6 +276,13 @@ class TestV1MetalModelRunnerGenerate:
         runner = mr.MetalModelRunner(runner_config)
 
         assert runner._sampler.logprobs_mode == logprobs_mode
+
+    def test_init_reads_masked_token_ids(self, monkeypatch, runner_config) -> None:
+        monkeypatch.setattr(mr, "entry_points", lambda **_: (), raising=False)
+        runner_config.model_config.masked_token_ids = [3]
+        runner = mr.MetalModelRunner(runner_config)
+
+        assert runner._masked_token_ids.tolist() == [3]
 
     @pytest.mark.parametrize("enabled", [False, True])
     def test_native_rng_retains_only_an_integer_counter(
@@ -1265,7 +1273,10 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         )
         assert draft_token_ids == DraftTokenIds(["p0"], [[43]])
 
-    def test_rejects_first_mismatched_draft_and_stops_before_bonus(self) -> None:
+    @pytest.mark.parametrize("masked", [False, True])
+    def test_rejects_first_mismatched_draft_and_stops_before_bonus(
+        self, masked: bool
+    ) -> None:
         runner = self._make_runner()
         req_state = self._make_state([1, 6])
         decode_reqs = [("r0", req_state)]
@@ -1282,11 +1293,16 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             {"r0": 3},
             {"r0": [7, 8]},
         )
+        logits = self._make_logits([7, 5, 9])
+        if masked:
+            # The target agrees with draft 8 until the mask bans it.
+            logits[0, 1, 8] = 20.0
+            runner._masked_token_ids = mx.array([8])
         self._install_paged_state(
             runner,
             decode_reqs,
             (segment,),
-            self._make_logits([7, 5, 9]),
+            logits,
             scheduler_output,
         )
 
@@ -3875,9 +3891,10 @@ class TestDeferredDecodeSampleThreading:
         assert state.generated_tokens == 2
         assert runner._paged_request_seq_lens["r0"] == 2
 
-    def test_resolve_backfills_the_submitted_token(self) -> None:
+    @pytest.mark.parametrize(("masked", "expected"), [(None, 1), (mx.array([1]), 0)])
+    def test_resolve_backfills_the_submitted_token(self, masked, expected) -> None:
         # Arrange
-        runner = make_stub_runner()
+        runner = make_stub_runner(_masked_token_ids=masked)
         state = self._decode_state("r0")
         runner._paged_request_seq_lens = {"r0": 1}
         runner._execute_model_state = self._paged_state(runner, [("r0", state)])
@@ -3890,8 +3907,8 @@ class TestDeferredDecodeSampleThreading:
         result = output.get_output()
 
         # Assert
-        assert state.token_ids[-1] == 1  # argmax of the logits row
-        assert result.sampled_token_ids == [[1]]
+        assert state.token_ids[-1] == expected  # argmax of the logits row
+        assert result.sampled_token_ids == [[expected]]
 
     def test_assembled_pending_tokens_reach_the_forward_input(
         self, monkeypatch
@@ -4644,6 +4661,39 @@ def test_intermediate_prefill_keeps_rng_and_drafter_bookkeeping(has_final_prefil
         assert result.sample_logprobs[1].logprob_token_ids[0, 0] == 7
         assert runner._request_states["final"].token_ids == [3, 4, 7]
         assert ctx.prefill_token_ids[1] == 7
+
+
+def test_masked_token_ids_mask_sampling_but_not_prompt_logprobs():
+    runner = make_stub_runner(
+        model_args={"vocab_size": 8}, _masked_token_ids=mx.array([7])
+    )
+    params = SamplingParams(temperature=0, prompt_logprobs=0)
+    prefill = mr.PrefillRequest("p", [1, 7], params, [[0]], None, 2, 0, [1, 7])
+    admit_prefill_request(runner, prefill)
+    batch = mr._ExecutionBatch()
+    batch.paged_prefill_entries = [
+        mr._PendingPrefillEntry(batch.add_output("p", []), prefill, "final")
+    ]
+    runner._execute_model_state = mr._PagedForwardState(
+        batch=batch,
+        prefill_reqs=[prefill],
+        decode_reqs=[],
+        scheduler_output=SimpleNamespace(
+            num_spec_tokens_to_schedule=0, finished_req_ids=set()
+        ),
+        logits=mx.broadcast_to(mx.arange(8.0), (1, 2, 8)),
+        target_hidden_states=None,
+        cu_seqlens=[0, 2],
+        logits_cu_seqlens=[0, 2],
+        decode_segments=(),
+        num_decode_tokens=0,
+        mm_prefill_deltas={},
+    )
+
+    result, _ = runner._sample_paged_batch()
+
+    assert result.sampled_tokens == [[6]]
+    assert result.prompt_logprobs_dict["p"].logprobs[0, 0] > -1.0
 
 
 class TestStateBlockIdLifecycle:
