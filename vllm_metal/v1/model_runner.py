@@ -11,6 +11,7 @@ Key contracts:
 - Outputs align with scheduler expectations for paged prefill and decode.
 """
 
+import inspect
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
@@ -135,6 +136,7 @@ from vllm_metal.v1.spec_decode.gemma4_mtp import (
 from vllm_metal.v1.spec_decode.proposer import (
     Gemma4MTPProposer,
     MetalProposer,
+    PendingDraftTokens,
     ProposeContext,
 )
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
@@ -159,6 +161,34 @@ def _lora_id_from_request_data(new_req: NewRequestData) -> int | None:
     if new_req.lora_request is None:
         return None
     return int(new_req.lora_request.lora_int_id)
+
+
+def _build_kv_connector_driver(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig | None, kv_caches: Any
+) -> ActiveKVConnector:
+    """MRv2's connector driver on vLLM 0.35 and 0.36.
+
+    0.36 also takes the KV cache config and an output copy stream. Only KV
+    checksums read them, and vLLM refuses KV checksums off CUDA, ROCm and XPU.
+    """
+    # TODO: remove the 0.35 branch when the pinned vLLM is 0.36.
+    if "kv_cache_config" not in inspect.signature(ActiveKVConnector).parameters:
+        return ActiveKVConnector(vllm_config, kv_caches)
+    return ActiveKVConnector(vllm_config, kv_cache_config, kv_caches, None)  # type: ignore[call-arg]
+
+
+def _handle_kv_connector_preemptions(
+    connector: KVConnector, scheduler_output: SchedulerOutput
+) -> None:
+    """Drain the transfers that read pages this step may reuse.
+
+    vLLM 0.36 moves this out of the driver's pre_forward and no_forward, which
+    still do it on 0.35, where the driver has no handle_preemptions.
+    """
+    # TODO: call it directly when the pinned vLLM is 0.36.
+    handle_preemptions = getattr(connector, "handle_preemptions", None)
+    if handle_preemptions is not None:
+        handle_preemptions(scheduler_output)
 
 
 @dataclass
@@ -391,6 +421,8 @@ class MetalModelRunner:
 
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        masked = self.model_config.masked_token_ids
+        self._masked_token_ids = mx.array(masked, dtype=mx.int32) if masked else None
         self.cache_config = vllm_config.cache_config
         self.scheduler_config = vllm_config.scheduler_config
         self.use_async_scheduling = bool(self.scheduler_config.async_scheduling)
@@ -443,7 +475,7 @@ class MetalModelRunner:
         # It takes the configured logprobs mode, as vLLM's GPU runner does.
         self._sampler = Sampler(logprobs_mode=self.model_config.logprobs_mode)
 
-        self._draft_token_ids: DraftTokenIds | None = None
+        self._draft_token_ids: DraftTokenIds | PendingDraftTokens | None = None
         # KV connector driver, built by register_kv_connector_caches.
         self._kv_connector_driver: KVConnector | None = None
         # KV connector step, open across the execute_model / sample_tokens
@@ -544,12 +576,13 @@ class MetalModelRunner:
     def merge_verify_windows(self) -> bool:
         """Whether spec-verify windows stay one cu_seqlens segment.
 
-        Non-hybrid models opt into window mode with
-        VLLM_METAL_SPEC_VERIFY_WINDOW; unsupported shapes keep the expanded
-        per-token layout. Hybrid GDN speculation requires one segment per
-        request for state rollback, so an unsupported window layout must
-        fail instead. The head bound uses the resolved per-layer maximum,
-        since every layer shares the same verify layout.
+        Eligible uncompressed attention models merge verification windows by
+        default; unsupported shapes (TurboQuant compressed caches, MLA, or
+        head sizes above 256) keep the expanded per-token layout. Hybrid GDN
+        speculation requires one segment per request for state rollback, so an
+        unsupported window layout must fail instead. The head bound uses the
+        resolved per-layer maximum, since every layer shares the same verify
+        layout.
         """
         mismatch = self._verify_window_mismatch()
         if (
@@ -571,11 +604,8 @@ class MetalModelRunner:
             # the GDN state scan needs one segment per request (the expanded
             # layout splits a verify window into per-row segments, so request
             # boundaries — and with them the per-request state slots — are
-            # unrecoverable from cu_seqlens). The forced window mode is a
-            # GDN-family capability: the other hybrid state families have no
-            # span staging, and the head bound below applies to the forced
-            # mode just as it does to the opt-in one. The opt-in stays for
-            # non-hybrid models.
+            # unrecoverable from cu_seqlens). Other hybrid state families have
+            # no span staging.
             family = (
                 self.hybrid_runtime_plan.family.label
                 if self.hybrid_runtime_plan is not None
@@ -586,24 +616,13 @@ class MetalModelRunner:
                     "window mode does not support non-GDN hybrid state "
                     f"families (this target is {family!r})"
                 )
-            head_dims = self.head_dim_per_layer
-            max_head_dim = (
-                max(head_dims) if head_dims else self.model_config.get_head_size()
-            )
-            if max_head_dim > PA_WINDOW_MAX_HEAD_SIZE:
-                return (
-                    f"head size {max_head_dim} exceeds the window mode's "
-                    f"{PA_WINDOW_MAX_HEAD_SIZE}"
-                )
-            return None
-        if not envs.VLLM_METAL_SPEC_VERIFY_WINDOW:
-            return "VLLM_METAL_SPEC_VERIFY_WINDOW is off"
-        if self.inkling2_plan is not None:
-            return "window mode does not support Inkling 2 GQA score terms"
-        if self.is_mla:
-            return "window mode does not support MLA models"
-        if self.is_hybrid:
-            return "window mode does not support hybrid models"
+        else:
+            if get_config().turboquant:
+                return "window mode does not support TurboQuant KV caches"
+            if self.is_mla:
+                return "window mode does not support MLA models"
+            if self.is_hybrid:
+                return "window mode does not support hybrid models"
         head_dims = self.head_dim_per_layer
         max_head_dim = (
             max(head_dims) if head_dims else self.model_config.get_head_size()
@@ -974,6 +993,11 @@ class MetalModelRunner:
         """Return and clear draft tokens generated by the last sampled step."""
         draft_token_ids = self._draft_token_ids
         self._draft_token_ids = None
+        if isinstance(draft_token_ids, PendingDraftTokens):
+            return DraftTokenIds(
+                req_ids=draft_token_ids.req_ids,
+                draft_token_ids=draft_token_ids.draft_token_ids,
+            )
         return draft_token_ids
 
     @property
@@ -1028,9 +1052,8 @@ class MetalModelRunner:
             )
         # MRv2's driver registers the caches it is given. The Metal connector
         # takes KVCacheStorage where upstream annotates a torch tensor dict.
-        self._kv_connector_driver = ActiveKVConnector(
-            self.vllm_config,
-            storage,  # type: ignore[arg-type]
+        self._kv_connector_driver = _build_kv_connector_driver(
+            self.vllm_config, storage.config, storage
         )
 
     def _kv_connector(self) -> KVConnector:
@@ -1051,7 +1074,9 @@ class MetalModelRunner:
         forward, so sync loads land before attention reads.
         """
         self._close_leaked_kv_connector_step()
-        self._kv_connector().pre_forward(scheduler_output)
+        connector = self._kv_connector()
+        _handle_kv_connector_preemptions(connector, scheduler_output)
+        connector.pre_forward(scheduler_output)
         self._kv_step_finished_req_ids = scheduler_output.finished_req_ids
 
     def _close_leaked_kv_connector_step(self) -> None:
@@ -1876,6 +1901,17 @@ class MetalModelRunner:
         self._native_sampling_step += 1
         return key
 
+    def _mask_sampling_logits(self, logits: mx.array) -> mx.array:
+        """Set the ``--masked-token-ids`` columns to -inf in a new array.
+
+        Assigning in place would also change the rows prompt logprobs read.
+        """
+        if self._masked_token_ids is None:
+            return logits
+        banned = mx.zeros((logits.shape[-1],), dtype=mx.bool_)
+        banned[self._masked_token_ids] = True
+        return mx.where(banned, -float("inf"), logits)
+
     def _sample_paged_batch(
         self,
         grammar_output: GrammarOutput | None = None,
@@ -1964,6 +2000,8 @@ class MetalModelRunner:
         # is a redundant per-step sync.
         if target_hidden_states is not None:
             mx.eval(logits, target_hidden_states)
+
+        logits = self._mask_sampling_logits(logits)
 
         # ---- apply structured output bitmask if present ----
         if grammar_output is not None:
@@ -2114,7 +2152,7 @@ class MetalModelRunner:
         self._gather_prefill_prompt_logprobs(
             batch,
             prefill_reqs,
-            logits,
+            paged_state.logits,  # unmasked, as upstream scores them
             logits_cu_seqlens,
             num_decode_segments,
         )
@@ -2813,7 +2851,9 @@ class MetalModelRunner:
             and len(state.token_ids) == state.prompt_len
         ):
             self._prompt_logprobs_tracker.register(
-                req_id, sampling_params.prompt_logprobs
+                req_id,
+                sampling_params.prompt_logprobs,
+                scoring_start_pos=sampling_params.prompt_logprob_start or 0,
             )
         return state
 
@@ -3178,9 +3218,10 @@ class MetalModelRunner:
                 runtime = self._paged_attention_runtime
                 if runtime is not None:
                     runtime.materialize_pending_state()
-                # Handles preemptions, as pre_forward does on other steps.
                 self._close_leaked_kv_connector_step()
-                return self._kv_connector().no_forward(scheduler_output)
+                connector = self._kv_connector()
+                _handle_kv_connector_preemptions(connector, scheduler_output)
+                return connector.no_forward(scheduler_output)
             # Handles preemptions before opening the step.
             self._kv_connector_start_step(scheduler_output)
 
@@ -3328,7 +3369,7 @@ class MetalModelRunner:
         self._draft_token_ids = None
 
         tokens = SamplingBatch.native_sample_tokens(
-            logits[0, : len(decode_reqs), :],
+            self._mask_sampling_logits(logits[0, : len(decode_reqs), :]),
             [state.sampling_params for _, state in decode_reqs],
             next_native_rng_key=(
                 self._next_native_sample_key if self._native_sampling_enabled else None

@@ -40,8 +40,8 @@ def _first_window_decisions(case):
     )
 
 
-def _serve(pair, verify_window, caching, path):
-    _spawn_env(verify_window)
+def _serve(pair, caching, path):
+    _spawn_env()
     from vllm import SamplingParams
 
     target, revision, draft, draft_revision = CHECKPOINTS[pair]
@@ -248,7 +248,6 @@ def _serve(pair, verify_window, caching, path):
                 {
                     "checkpoints": CHECKPOINTS[pair],
                     "prefix_caching": caching,
-                    "verify_window": verify_window,
                     "speculative_config": spec,
                     "versions": {
                         name: version(name) for name in ("vllm", "mlx", "mlx-lm")
@@ -262,16 +261,12 @@ def _serve(pair, verify_window, caching, path):
 
 @pytest.mark.slow
 @pytest.mark.parametrize("pair", CHECKPOINTS)
-@pytest.mark.parametrize("verify_window", [False, True])
-def test_block_draft_prefix_caching(
-    tmp_path, run_in_spawn_process, pair, verify_window
-):
+def test_block_draft_prefix_caching(tmp_path, run_in_spawn_process, pair):
     cold, warm = tmp_path / "disabled.json", tmp_path / "enabled.json"
     for enabled, path in ((False, cold), (True, warm)):
         run_in_spawn_process(
             _serve,
             pair,
-            verify_window,
             enabled,
             path,
             timeout=600,

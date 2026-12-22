@@ -9,9 +9,8 @@ and keeps no KV cache: the matching is the pure-Python + Numba KMP kernel in
 :mod:`vllm_metal.v1.spec_decode.ngram_matcher`, which this class wraps.
 
 The wrapper's only job is to translate the per-step :class:`ProposeContext` into
-the runtime draft count and array arguments that the matcher's stateless
-``propose`` expects (``num_speculative_tokens``, ``num_tokens_no_spec``,
-``token_ids_cpu``) and hand the result back as
+the runtime draft count and per-request token histories that the matcher's
+stateless ``propose`` expects and hand the result back as
 :class:`DraftTokenIds`. The committed history lives in
 ``state.token_ids`` (already updated with this step's accepted/sampled tokens by
 the time the runner builds the context).
@@ -36,7 +35,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import numpy as np
 from vllm.logger import init_logger
 from vllm.v1.outputs import DraftTokenIds
 
@@ -58,7 +56,7 @@ logger = init_logger(__name__)
 
 # The match kernel scans a request's whole committed history every decode
 # step whether or not it finds anything -- an O(history length) Numba scan
-# plus a full-history copy into token_ids_cpu, paid regardless of outcome.
+# plus an int32 array conversion, paid regardless of outcome.
 # A request whose content has no exploitable repetition (free-form prose,
 # for instance) pays that tax every step for nothing. After this many
 # consecutive misses, stop attempting a request for _COOLDOWN_STEPS steps
@@ -106,24 +104,12 @@ class NgramProposer(NoOwnKVProposer):
         assert spec.prompt_lookup_min is not None
         self._prompt_lookup_min = spec.prompt_lookup_min
 
-        # Pre-allocate the int32 token-id buffer once. The matcher only reads
-        # ``token_ids_cpu[i, :num_tokens_no_spec[i]]`` per row, so the buffer
-        # just needs to be large enough to hold the longest any request's
-        # committed history can ever be, across every simultaneously-scheduled
-        # request. Reusing it removes a per-step ``np.zeros`` allocation.
-        max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-        max_model_len = vllm_config.model_config.max_model_len
-        self._token_ids_cpu = np.zeros((max_num_seqs, max_model_len), dtype=np.int32)
         logger.info(
             "N-gram speculative decoding enabled "
-            "(prompt_lookup=[%d, %d], num_speculative_tokens=%d, "
-            "token_ids_cpu=(%d, %d) (%.2f MiB))",
+            "(prompt_lookup=[%d, %d], num_speculative_tokens=%d)",
             spec.prompt_lookup_min,
             spec.prompt_lookup_max,
             spec.num_speculative_tokens,
-            max_num_seqs,
-            max_model_len,
-            self._token_ids_cpu.nbytes / (1024 * 1024),
         )
 
     # -- construction --------------------------------------------------------
@@ -187,22 +173,9 @@ class NgramProposer(NoOwnKVProposer):
         if not drafting:
             return None
 
-        # The match reads only token_ids_cpu[i, :num_tokens_no_spec[i]]. We
-        # forward exactly the requests we have decided may draft, so
-        # num_tokens_no_spec is the committed history length.
-        num_requests = len(drafting)
-        num_tokens_no_spec = np.array(
-            [len(state.token_ids) for _, state in drafting], dtype=np.int32
-        )
-        token_ids_cpu = self._token_ids_cpu[:num_requests]
-        token_ids_cpu[:, :] = 0
-        for i, (_, state) in enumerate(drafting):
-            token_ids_cpu[i, : len(state.token_ids)] = state.token_ids
-
         drafts = self._ngram.propose(
             ctx.num_speculative_tokens,
-            num_tokens_no_spec,
-            token_ids_cpu,
+            [state.token_ids for _, state in drafting],
         )
 
         req_ids: list[str] = []

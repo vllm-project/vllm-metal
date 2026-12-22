@@ -24,7 +24,6 @@ def _primitive(
     maximum,
     host_lengths,
     *,
-    gqa_disabled=False,
     max_decode_context_len=None,
 ):
     """Build an ordinary decode node without evaluating its lazy output."""
@@ -49,7 +48,6 @@ def _primitive(
         max_decode_context_len=(
             maximum if max_decode_context_len is None else max_decode_context_len
         ),
-        gqa_disabled=gqa_disabled,
         **routing,
     )
     return out
@@ -140,19 +138,6 @@ def _assert_close(out: mx.array, ref: mx.array, dtype: mx.Dtype) -> None:
 
 def _dispatch_family() -> str:
     return get_ops().last_paged_dispatch()
-
-
-def _fallback_reason() -> str:
-    return get_ops().last_paged_fallback_reason()
-
-
-def _assert_fallback(reason: str | None = None) -> None:
-    # Existing occupancy routing chooses ps0 or ps512 depending on the GPU.
-    assert _dispatch_family() in {"per_token_ps0", "per_token_ps512"}
-    actual_reason = _fallback_reason()
-    assert actual_reason != ""
-    if reason is not None:
-        assert actual_reason == reason
 
 
 def _grouped_paged_reference(
@@ -278,7 +263,6 @@ def _run_primitive(
     num_decode_requests: int = -1,
     num_decode_tokens: int = 0,
     max_decode_context_len: int = 0,
-    gqa_disabled: bool = False,
     num_query_heads: int = NUM_QUERY_HEADS,
     num_kv_heads: int = NUM_KV_HEADS,
     head_size: int = HEAD_SIZE,
@@ -392,6 +376,7 @@ def _run_primitive(
             sliding_window=sliding_window,
             sinks=sinks,
             relative_bias=relative_bias,
+            softcap=softcap,
         )
     elif turboquant:
         out = get_ops().turboquant_paged_attention_primitive(
@@ -433,7 +418,6 @@ def _run_primitive(
             num_decode_requests=num_decode_requests,
             num_decode_tokens=num_decode_tokens,
             max_decode_context_len=max_decode_context_len,
-            gqa_disabled=gqa_disabled,
             gqa_length_plan=length_plan,
             sinks=sinks,
             relative_bias=relative_bias,

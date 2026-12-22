@@ -92,10 +92,9 @@ def materialized_lengths(monkeypatch):
     return lengths
 
 
-@pytest.fixture(params=[False, True], ids=["native-default", "tiled"])
+@pytest.fixture(params=["force_tiled_prefill", "nax_prefill"], ids=["tiled", "nax"])
 def prefill_backend(request):
-    if request.param:
-        request.getfixturevalue("force_tiled_prefill")
+    request.getfixturevalue(request.param)
 
 
 def assert_parity(case):
@@ -157,7 +156,6 @@ def test_prefill_quantization_formats(
     args, kwargs = recorded_ops[0]
     assert not _is_tq_call(kwargs)
     assert kwargs["window_seqlen_q"] == case.ctx.verify_window_q == 1
-    assert kwargs["nax_split_hint"] == 0  # Two full Q blocks retain the original loop.
     assert args[1].dtype == dtype
     assert args[1].shape == (17, 16, 2, 128)
 
@@ -181,7 +179,6 @@ def test_prefill_strided_translated_pages(
     assert_parity(case)
     args, kwargs = recorded_ops[0]
     assert not _is_tq_call(kwargs)
-    assert kwargs["nax_split_hint"] == 1
     kb = args[9]
     # Only ceil(valid KV / kernel block) pages, even if the scheduler page
     # contains many unused sub-blocks and the input table has spare capacity.
@@ -228,15 +225,6 @@ def test_lone_decode_fallback_routes_to_turboquant_primitive(recorded_ops):
     assert not _is_tq_call(prefill[1])
     assert _is_tq_call(fallback[1])
     assert fallback[0][7].tolist() == [4097]
-
-
-def test_nax_hint_describes_only_the_dequantized_prefill(recorded_ops):
-    """The compressed short request must not suppress the full prefill blocks."""
-    case = build_case(qlens=(256, 63), context_lens=(257, 2111))
-    assert_parity(case)
-    prefill = [kw for _, kw in recorded_ops if not _is_tq_call(kw)]
-    assert len(prefill) == 1
-    assert prefill[0]["nax_split_hint"] == 1
 
 
 @pytest.mark.parametrize("qlen", [1, 2, 32, 127, 128])

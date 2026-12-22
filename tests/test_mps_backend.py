@@ -16,6 +16,8 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.sample import sampler, states
 from vllm.v1.worker.gpu.states import RequestState
 
+from tests.mps_worker import MPSWorker
+from tests.test_native_sampling import _check_mps_sampler_against_upstream
 from vllm_metal.pytorch_backend.bindings import install, register_kernel_overrides
 from vllm_metal.pytorch_backend.input_ops import post_update
 from vllm_metal.pytorch_backend.sampling import apply_top_k_top_p
@@ -29,6 +31,16 @@ pytestmark = pytest.mark.skipif(
 def state():
     install()
     return RequestState(4, 64, 16, 0, 64, torch.device("mps"))
+
+
+@pytest.fixture(scope="module")
+def mps_worker():
+    """Share one fresh MPS worker across the integration checks in this module."""
+    worker = MPSWorker()
+    try:
+        yield worker
+    finally:
+        worker.close()
 
 
 @pytest.mark.parametrize("num_groups", [1, 2])
@@ -555,32 +567,65 @@ def test_shortconv_checkpoint_survives_resume(hybrid_state):
     assert torch.equal(cache[2], checkpoint)
 
 
+@pytest.mark.parametrize("logits_mode", [False, True])
 @pytest.mark.parametrize("num_logprobs", [0, 2])
-def test_mps_logprobs(num_logprobs):
-    from vllm_metal.pytorch_backend.runtime import compute_topk_scores
+def test_mps_logprobs(mps_worker, num_logprobs, logits_mode):
+    mps_worker.run(_check_logprobs, num_logprobs, logits_mode)
 
-    logits = torch.tensor([[3.0, 3.0, 1.0, -2.0], [1.0, 5.0, 2.0, 0.0]], device="mps")
+
+def _check_logprobs(num_logprobs, logits_mode):
     # Include the selected token even outside top-k, with correct tie ranks.
+    logits = torch.tensor([[3.0, 3.0, 1.0, -2.0], [1.0, 5.0, 2.0, 0.0]])
+    _assert_logprobs_match_fp64(logits, [2, 1], num_logprobs, logits_mode)
+
+
+def test_chunked_logprobs_match_fp64_reference(mps_worker):
+    mps_worker.run(_check_chunked_logprobs)
+
+
+def _check_chunked_logprobs():
+    from vllm_metal.pytorch_backend.sampling import _MAX_LOGPROB_CHUNK_ELEMENTS
+
+    # bf16 rows as wide as Qwen3.5's vocabulary check the fp32 normalizer, and
+    # they fill one scoring chunk and part of a second.
+    vocab_size = 248320
+    num_rows = _MAX_LOGPROB_CHUNK_ELEMENTS // vocab_size + 7
+    torch.manual_seed(0)
+    logits = (torch.randn(num_rows, vocab_size) * 4).bfloat16()
+    _assert_logprobs_match_fp64(logits, logits.argmin(-1).tolist(), num_logprobs=2)
+
+
+def _assert_logprobs_match_fp64(logits, sampled, num_logprobs, logits_mode=False):
+    from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+
+    from vllm_metal.platform import MetalPlatform
+
+    MetalPlatform.register_triton_kernel_overrides()
+    install()
     actual = compute_topk_scores(
-        logits, num_logprobs, torch.tensor([2, 1], device="mps")
+        logits.to("mps"),
+        num_logprobs,
+        torch.tensor(sampled, device="mps"),
+        logits_mode=logits_mode,
     )
-    expected = logits.cpu().log_softmax(-1)
+    # CPU fp32 log_softmax drifts by 1e-4 at a 248k vocabulary; fp64 does not.
+    expected = logits.double() if logits_mode else logits.double().log_softmax(-1)
+    expected = expected.float()
+    selected = logits.gather(-1, torch.tensor(sampled)[:, None])
     assert actual.logprobs.device.type == "mps"
-    assert actual.logprob_token_ids[:, 0].tolist() == [2, 1]
-    assert actual.selected_token_ranks.tolist() == [3, 1]
+    assert actual.logprob_token_ids[:, 0].tolist() == sampled
+    ranks = (logits >= selected).sum(-1)
+    assert actual.selected_token_ranks.tolist() == ranks.tolist()
     torch.testing.assert_close(
-        actual.logprobs.cpu(),
-        expected.gather(-1, actual.logprob_token_ids.cpu().long()),
+        actual.logprobs.cpu(), expected.gather(-1, actual.logprob_token_ids.cpu())
     )
     torch.testing.assert_close(
         actual.logprobs[:, 1:].cpu(), expected.topk(num_logprobs, -1).values
     )
 
 
-def test_prompt_logprobs_match_cpu_reference(run_in_spawn_process, monkeypatch):
-    monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
-    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "0")
-    run_in_spawn_process(_check_prompt_logprobs)
+def test_prompt_logprobs_match_cpu_reference(mps_worker):
+    mps_worker.run(_check_prompt_logprobs)
 
 
 def _check_prompt_logprobs():
@@ -699,13 +744,9 @@ def test_vision_encoder_attention_runs_on_mps():
 
 
 @pytest.mark.parametrize("logprobs", [None, 5])
-def test_chunked_verification_matches_full_batch(
-    run_in_spawn_process, monkeypatch, logprobs
-):
-    """Verify fixed logits in a fresh worker, before other kernels are loaded."""
-    monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
-    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "0")
-    run_in_spawn_process(_check_chunked_verification, logprobs)
+def test_chunked_verification_matches_full_batch(mps_worker, logprobs):
+    """Verify fixed logits in a fresh worker."""
+    mps_worker.run(_check_chunked_verification, logprobs)
 
 
 def _check_chunked_verification(logprobs):
@@ -786,9 +827,7 @@ def _check_chunked_verification(logprobs):
         chunked_scores = chunked.logprobs_tensors
         assert scores is not None and chunked_scores is not None
         kept = torch.tensor([0, 1, 2, 3, 4, 5, 8], device="mps")
-        torch.testing.assert_close(
-            scores.logprob_token_ids[kept, 0], winners[kept].int()
-        )
+        torch.testing.assert_close(scores.logprob_token_ids[kept, 0], winners[kept])
         expected = logits.log_softmax(-1).gather(1, winners[:, None])[:, 0]
         torch.testing.assert_close(scores.logprobs[kept, 0], expected[kept])
         assert scores.cu_num_generated_tokens == cu_np.tolist()
@@ -800,8 +839,8 @@ def _check_chunked_verification(logprobs):
         assert chunked_scores.cu_num_generated_tokens == scores.cu_num_generated_tokens
 
 
-def test_eagle3_draft_decode_inputs_run_on_mps(run_in_spawn_process):
-    run_in_spawn_process(_check_eagle3_draft_decode_inputs)
+def test_eagle3_draft_decode_inputs_run_on_mps(mps_worker):
+    mps_worker.run(_check_eagle3_draft_decode_inputs)
 
 
 def _check_eagle3_draft_decode_inputs():
@@ -1068,11 +1107,9 @@ def test_gdn_state_carries_across_chunked_prefill_and_decode(pooled):
     )
 
 
-def test_seeded_sampling_preserves_distribution_and_batch_isolation(
-    run_in_spawn_process,
-):
+def test_seeded_sampling_preserves_distribution_and_batch_isolation(mps_worker):
     # vLLM registers overrides at worker startup, before optional libraries load.
-    run_in_spawn_process(_check_seeded_sampling)
+    mps_worker.run(_check_seeded_sampling)
 
 
 def _check_seeded_sampling():
@@ -1110,8 +1147,8 @@ def _check_seeded_sampling():
     assert greedy.eq(1024).all()
 
 
-def test_mrv2_sampling_filters_preserve_request_mapping(run_in_spawn_process):
-    run_in_spawn_process(_check_mrv2_sampling_filters)
+def test_mrv2_sampling_filters_preserve_request_mapping(mps_worker):
+    mps_worker.run(_check_mrv2_sampling_filters)
 
 
 def _check_mrv2_sampling_filters():
@@ -1187,11 +1224,14 @@ def _check_mrv2_sampling_filters():
 )
 @pytest.mark.parametrize("sampling_module", ["sampler", "states"])
 def test_mps_sampling_filter_matches_upstream_on_padded_rows_without_sort(
-    run_in_spawn_process, filters, sampling_module
+    mps_worker, filters, sampling_module
 ):
-    run_in_spawn_process(
-        _check_mps_sampling_filter_on_padded_rows, filters, sampling_module
-    )
+    mps_worker.run(_check_mps_sampling_filter_on_padded_rows, filters, sampling_module)
+
+
+def test_mps_sampler_matches_upstream_with_padding(mps_worker):
+    """Padded MPS rows preserve upstream draws and token-ID ties."""
+    mps_worker.run(_check_mps_sampler_against_upstream)
 
 
 def _check_mps_sampling_filter_on_padded_rows(filters, sampling_module):
@@ -1490,3 +1530,46 @@ def test_mrope_decode_positions_follow_token_order(mapping):
     )
     expected = [20 + [3, 7][mapping[0]], 10 + [3, 7][mapping[1]]]
     assert state.get_positions(2).tolist() == [expected] * 3
+
+
+@pytest.mark.parametrize("num_tokens", [1, 33], ids=["decode", "prefill"])
+def test_moe_experts_match_per_token_reference(num_tokens):
+    """Routing and the per-expert GEMMs equal running each token's experts."""
+    from torch.nn.functional import silu
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+    )
+
+    from vllm_metal.pytorch_backend.moe import MPSExperts, topk_softmax
+
+    torch.manual_seed(0)
+    num_experts, topk, hidden, intermediate = 6, 4, 16, 8
+    w1 = torch.randn(num_experts, 2 * intermediate, hidden)
+    w2 = torch.randn(num_experts, hidden, intermediate)
+    x = torch.randn(num_tokens, hidden)
+    logits = torch.randn(num_tokens, num_experts)
+    weights = torch.empty(num_tokens, topk)
+    ids = torch.empty(num_tokens, topk, dtype=torch.int32)
+    topk_softmax(weights, ids, None, logits, renormalize=True)
+
+    expected = torch.zeros(num_tokens, hidden)
+    for token, top in enumerate(logits.topk(topk).indices):
+        for expert, weight in zip(top, logits[token, top].softmax(-1), strict=True):
+            gate, up = (w1[expert] @ x[token]).chunk(2)
+            expected[token] += weight * (w2[expert] @ (silu(gate) * up))
+
+    experts = MPSExperts.__new__(MPSExperts)
+    experts.quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
+    out = torch.empty(num_tokens, hidden, device="mps")
+    args = [t.to("mps") for t in (x, w1, w2, weights, ids)]
+    rest = (MoEActivation.SILU, num_experts, *[None] * 6, False)
+    experts.apply(out, *args, *rest)
+    torch.testing.assert_close(out.cpu(), expected, rtol=1e-4, atol=1e-4)
+
+    # BF16 sums depend on their order, so a token's rows need a fixed one.
+    args[:3] = [t.to(torch.bfloat16) for t in args[:3]]
+    repeats = [out.to(torch.bfloat16).clone() for _ in range(8)]
+    for repeat in repeats:
+        experts.apply(repeat, *args, *rest)
+    assert all(torch.equal(repeat, repeats[0]) for repeat in repeats)

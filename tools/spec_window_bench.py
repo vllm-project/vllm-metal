@@ -98,7 +98,7 @@ def main() -> None:
     ops = get_ops()
     print(
         f"device: {mx.device_info()['device_name']}  "
-        f"min_decode_grid: {ops.min_decode_grid()}"
+        f"gpu_cores: {ops.detected_gpu_core_count()}"
     )
     print(f"dtype: {DTYPE}  layers/rep: {LAYERS_PER_REP}  reps: {TIMED_REPS}")
     print()
