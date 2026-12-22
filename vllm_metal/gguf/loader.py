@@ -34,7 +34,7 @@ from vllm_metal.gguf.decode import (
     decode_quant_tensor,
 )
 from vllm_metal.gguf.layout import GGUFColumnPermutedTensor
-from vllm_metal.gguf.mlx_native import AFFINE_GGUF_TYPES
+from vllm_metal.gguf.mlx_native import AFFINE_GGUF_TYPES, GGUFMLXQuantizedTensor
 from vllm_metal.gguf.offload import GGUFExpertStack, GGUFMoEInfo
 from vllm_metal.gguf.raw_block import RAW_KERNEL_GGUF_TYPES
 from vllm_metal.gguf.source import GGUFLoadSource
@@ -582,6 +582,9 @@ class GGUFModelLoader:
                     )
                 wrapper = GGUFLinear(qt, bias=bias)
             elif isinstance(current, _SWITCH_LINEAR_TYPES):
+                if isinstance(qt, GGUFMLXQuantizedTensor):
+                    # Count resident FP32 copies before sizing the KV cache.
+                    mx.eval(qt.gather_coefficients(self._target_dtype))
                 wrapper = GGUFSwitchLinear(qt, current.num_experts)
             else:
                 raise GGUFLoadError(

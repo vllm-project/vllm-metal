@@ -84,6 +84,10 @@ missing, ambiguous, or shard-only matches also fail before model load.
   Q3_K_S/M/L, Q4_K and Q4_K_S/M/L, Q5_K_S/M/L, Q6_K, Q6_K_L, IQ4_NL, IQ4_XS,
   IQ3_S, IQ3_M, IQ3_XS, IQ3_XXS, IQ2_M, IQ2_S, IQ2_XS, IQ2_XXS, and the plain
   types.
+- With BF16 or FP32 activations, resident MoE experts with FP16 scales and
+  offsets also keep an FP32 copy of both tables. This costs eight extra
+  bytes per 32 weights and counts toward model memory before KV allocation.
+  Offloaded experts do not keep this copy between calls.
 - IQ4_NL and IQ4_XS weights need about twice their file size in memory, so
   a mostly-IQ4 file uses more than the same model's Q4_K_M. IQ3_S weights
   also need more memory than their file size, so an IQ3_M file uses about as
