@@ -387,10 +387,10 @@ def test_dspark_quantized_lm_head_decode(
         built.lm_head.bits,
         built.lm_head.mode,
     ) == expected_params
-    assert all(
-        type(m) is nn.Linear
+    assert not any(
+        isinstance(m, nn.QuantizedLinear)
         for path, m in built.named_modules()
-        if path.startswith("backbone.layers.") and isinstance(m, nn.Linear)
+        if path.startswith("backbone.layers.")
     )
 
     hidden = mx.random.normal((2, 7, 64)).astype(mx.bfloat16)

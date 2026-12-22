@@ -486,3 +486,33 @@ def test_draft_lm_head_quantization_preserves_target_logits(tmp_path: Path, quan
     np.testing.assert_array_equal(
         np.array(target.lm_head(x).astype(mx.float32)), logits_before
     )
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_quantize_draft_lm_head_nvfp4_small_weights(dtype):
+    """Per-tensor NVFP4 rescaling prevents E4M3 group-scale underflow on small heads."""
+    from vllm_metal.v1.spec_decode.draft_checkpoint import quantize_draft_lm_head
+
+    mx.random.seed(0)
+    lin = nn.Linear(256, 512, bias=False)
+    lin.weight = (mx.random.normal((512, 256)) * 0.001).astype(dtype)
+    mx.eval(lin.weight)
+
+    q_lin = quantize_draft_lm_head(lin, "nvfp4", name="DFlash2")
+    x = mx.random.normal((2, 7, 256)).astype(dtype)
+    ref = lin(x).astype(mx.float32)
+    out = q_lin(x).astype(mx.float32)
+    mx.eval(ref, out)
+
+    assert bool(mx.all(mx.isfinite(out)))
+    rel_err = float(mx.linalg.norm(out - ref) / mx.linalg.norm(ref))
+    argmax_match = float(mx.mean(mx.argmax(out, axis=-1) == mx.argmax(ref, axis=-1)))
+    assert rel_err < 0.15
+    assert argmax_match >= 0.8
+
+    zeros = nn.Linear(256, 512, bias=False)
+    zeros.weight = mx.zeros((512, 256), dtype=dtype)
+    q_zero = quantize_draft_lm_head(zeros, "nvfp4", name="DFlash2")
+    z_out = q_zero(x)
+    mx.eval(z_out)
+    assert bool(mx.all(z_out == 0))

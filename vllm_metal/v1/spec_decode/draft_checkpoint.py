@@ -358,6 +358,44 @@ DRAFT_LM_HEAD_QUANT_PARAMS: Mapping[str, tuple[int, int, str]] = {
     "nvfp4": (16, 4, "nvfp4"),
     "fp8": (32, 8, "mxfp8"),
 }
+# NVFP4 stores per-group scales in E4M3 (min normal 2^-6). Rescaling weights so
+# amax maps to 6 * 16 keeps E4M3 group scales in full normal precision (1024x
+# range) while avoiding fp16 matmul overflow before the per-tensor scale undo.
+_NVFP4_TARGET_AMAX = 6.0 * 16.0
+
+
+class _ScaledDraftQuantizedLinear(nn.QuantizedLinear):
+    """QuantizedLinear with a per-tensor output scale for NVFP4 dynamic range."""
+
+    def __init__(self, base: nn.QuantizedLinear, output_scale: mx.array) -> None:
+        nn.Module.__init__(self)
+        self.group_size = base.group_size
+        self.bits = base.bits
+        self.mode = base.mode
+        self.weight = base.weight
+        self.scales = base.scales
+        if "biases" in base:
+            self.biases = base.biases
+        if "bias" in base:
+            self.bias = base.bias
+        self.output_scale = output_scale
+        self.freeze()
+
+    def __call__(self, x: mx.array) -> mx.array:
+        out = mx.quantized_matmul(
+            x,
+            self.weight,
+            scales=self.scales,
+            biases=self.get("biases"),
+            transpose=True,
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+        )
+        out = (out.astype(mx.float32) * self.output_scale).astype(x.dtype)
+        if "bias" in self:
+            out = out + self.bias
+        return out
 
 
 def quantize_draft_lm_head(
@@ -412,8 +450,21 @@ def quantize_draft_lm_head(
             f"divisible by {group_size}, got {weight.shape[1]}"
         )
 
-    quantized = nn.QuantizedLinear.from_linear(
-        linear, group_size=group_size, bits=bits, mode=mode
-    )
+    if mode == "nvfp4":
+        amax = float(mx.max(mx.abs(weight.astype(mx.float32))).item())
+        scale_val = amax / _NVFP4_TARGET_AMAX if amax > 0.0 else 1.0
+        output_scale = mx.array(scale_val, dtype=mx.float32)
+        scaled = nn.Linear(weight.shape[1], weight.shape[0], bias=False)
+        scaled.weight = (weight.astype(mx.float32) / output_scale).astype(weight.dtype)
+        if "bias" in linear:
+            scaled.bias = linear.bias
+        base = nn.QuantizedLinear.from_linear(
+            scaled, group_size=group_size, bits=bits, mode=mode
+        )
+        quantized: nn.QuantizedLinear = _ScaledDraftQuantizedLinear(base, output_scale)
+    else:
+        quantized = nn.QuantizedLinear.from_linear(
+            linear, group_size=group_size, bits=bits, mode=mode
+        )
     mx.eval(quantized.parameters())
     return quantized
