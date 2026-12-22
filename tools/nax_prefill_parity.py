@@ -362,6 +362,10 @@ def _build_case(case: Case):
 def _run(ops, case: Case, built, *, enabled: bool) -> tuple[mx.array, str]:
     key_cache, value_cache, query, block_tables, seq_lens, cu_seqlens, sinks = built
     ops.set_nax_enabled(enabled)
+    lengths = seq_lens.tolist()
+    nax_batch = None
+    if enabled and len(lengths) > 1:
+        nax_batch = ops.NaxBatch(cu_seqlens.tolist(), lengths)
     out = ops.paged_attention_primitive(
         query,
         key_cache,
@@ -373,9 +377,10 @@ def _run(ops, case: Case, built, *, enabled: bool) -> tuple[mx.array, str]:
         seq_lens,
         cu_seqlens,
         case.block_size,
-        max(int(x) for x in seq_lens.tolist()),
+        max(lengths),
         case.sliding_window,
         sinks=sinks,
+        nax_batch=nax_batch,
     )
     mx.eval(out)
     return out.astype(mx.float32), ops.last_paged_dispatch()

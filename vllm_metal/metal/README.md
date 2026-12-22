@@ -30,12 +30,12 @@ threadgroup handles one KV head (x) and one tile of `BQ = 64 / W` rows (y)
 `(token, local head)` pair. If `G` does not divide `BQ`, the heads of one token
 can span two tiles.
 
-The host's `nax_pair_blocks` and the shader's `first_q_block` in
-[utils.metal](kernels_v2/utils.metal) use the same formula. Sequence `i`
-starts at block `floor(cu_seqlens_q[i] * G / BQ) + i`. The extra block per
-sequence keeps partial tiles disjoint. The final boundary gives the grid
-height. The shader uses `find_seq_idx<BQ>` to map each block back to its
-sequence.
+For single-pass launches, the host's `nax_pair_blocks` and the shader's
+`first_q_block` in [utils.metal](kernels_v2/utils.metal) use the same formula.
+Sequence `i` starts at block `floor(cu_seqlens_q[i] * G / BQ) + i`.
+The extra block per sequence keeps partial tiles disjoint. The final
+boundary gives the grid height. The shader uses `find_seq_idx<BQ>` to map
+each block back to its sequence.
 
 When estimating parallelism, count only active tiles. When a sequence's
 pairs are an exact multiple of `BQ`, its trailing block exits before loading
@@ -52,6 +52,19 @@ Q or KV.
   groups per 16 rows (`BQ = 16`, splitting two 16-key halves across two
   256-dim halves). Each team exchanges FP32 scores in 4 KiB of threadgroup
   memory, computes QK once, and writes disjoint 128-column output slices.
+
+### Adaptive KV splitting
+
+MLX and MPS use `plan_nax_prefill` to choose a common KV chunk size from
+host length bounds. Each request gets its own partition count. The planner
+budgets four threadgroups per GPU core for split work, counting
+`ceil(query_tokens * G / BQ) * kv_heads` active threadgroups per partition.
+Single-pass requests write directly and consume none of this budget.
+
+The shader divides each query tile's visible KV range across its partitions.
+Only split requests write FP32 partials. The reducer rescales them to a
+shared softmax maximum before normalizing. With an unknown GPU core count
+or missing multi-request length metadata, the batch runs in one pass.
 
 ## Finding a shader
 

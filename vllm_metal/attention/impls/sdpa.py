@@ -158,6 +158,7 @@ class _KernelMetadata:
         default_factory=dict
     )
     tq_prefill_workspace_bytes: int = 0
+    nax_batch: Any = None
 
 
 def _kernel_metadata(
@@ -1108,6 +1109,14 @@ def sdpa_forward(
         paged_kwargs: dict[str, Any] = _whole_batch_decode_routing_kwargs(
             ctx, q_3d.shape[0], ops
         )
+        if (
+            1 < len(ctx.context_lens) < q_3d.shape[0]
+            and ctx.verify_window_q == 1
+            and ops.nax_ready()
+        ):
+            if meta.nax_batch is None:
+                meta.nax_batch = ops.NaxBatch(ctx.cu_seqlens, ctx.context_lens)
+            paged_kwargs["nax_batch"] = meta.nax_batch
         out = ops.paged_attention_primitive(
             q_3d,
             kernel_k_cache,
