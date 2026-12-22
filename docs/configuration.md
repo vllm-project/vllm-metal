@@ -73,10 +73,8 @@ The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler conf
 ## Scheduling and sampling
 
 The MLX backend supports `--async-scheduling-depth 2` (the default); larger
-depths are rejected. `--masked-token-ids` keeps the listed token ids from being
-sampled in any request on MLX text generation, as on CUDA; prompt logprobs still
-score them. Pipeline parallelism, diffusion models and speech-to-text models
-reject it.
+depths are rejected. `--masked-token-ids` is not supported with pipeline
+parallelism, diffusion models or pooling models.
 
 ## Full-vocabulary output logprobs
 

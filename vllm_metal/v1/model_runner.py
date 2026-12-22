@@ -1883,10 +1883,9 @@ class MetalModelRunner:
         return key
 
     def _mask_sampling_logits(self, logits: mx.array) -> mx.array:
-        """Return ``logits`` with the ``--masked-token-ids`` columns at -inf.
+        """Set the ``--masked-token-ids`` columns to -inf in a new array.
 
-        Builds a new array: item assignment would also change every other
-        reference to ``logits``, including the rows prompt logprobs read.
+        Assigning in place would also change the rows prompt logprobs read.
         """
         if self._masked_token_ids is None:
             return logits
@@ -1983,8 +1982,6 @@ class MetalModelRunner:
         if target_hidden_states is not None:
             mx.eval(logits, target_hidden_states)
 
-        # Prompt logprobs score the unmasked rows, as upstream does.
-        prompt_logits = logits
         logits = self._mask_sampling_logits(logits)
 
         # ---- apply structured output bitmask if present ----
@@ -2136,7 +2133,7 @@ class MetalModelRunner:
         self._gather_prefill_prompt_logprobs(
             batch,
             prefill_reqs,
-            prompt_logits,
+            paged_state.logits,  # unmasked, as upstream scores them
             logits_cu_seqlens,
             num_decode_segments,
         )

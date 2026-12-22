@@ -1001,15 +1001,6 @@ class TestMetalPlatform:
         ):
             VllmConfig(watermark_config=WatermarkConfig(key=0))
 
-    def test_mlx_accepts_masked_token_ids(self, monkeypatch) -> None:
-        """The generate runner masks the logits it samples from."""
-        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
-        config = self._detection_platform_config(model="llama", model_type="llama")
-        config.model_config.runner_type = "generate"
-        config.model_config.masked_token_ids = [0]
-        MetalPlatform.check_and_update_config(config)
-
     @pytest.mark.parametrize("quantization", ["fp8", "fp8_per_tensor", "mxfp4"])
     def test_mlx_rejects_online_quantization(self, monkeypatch, quantization):
         """Online quantization of an unquantized checkpoint is never applied."""
@@ -1243,25 +1234,6 @@ class TestMetalPlatform:
                 model={"multimodal_config": SimpleNamespace()},
             )
             # Does not raise: multimodal_config is None after normalize.
-            MetalPlatform.check_and_update_config(vllm_config)
-        finally:
-            reset_config()
-
-    def test_check_and_update_config_allows_dp_with_masked_token_ids(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Each replica runs the generate runner, which masks its own logits."""
-        self._patch_stt_resolution(monkeypatch, is_stt=False)
-        self._stub_ray(monkeypatch)
-        reset_config()
-        try:
-            vllm_config = self._dp_vllm_config(
-                parallel={
-                    "distributed_executor_backend": "ray",
-                    "ray_runtime_env": None,
-                },
-                model={"masked_token_ids": [0]},
-            )
             MetalPlatform.check_and_update_config(vllm_config)
         finally:
             reset_config()

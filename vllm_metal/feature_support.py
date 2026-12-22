@@ -83,10 +83,8 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
     # cap the same disk root and evict the others' files. The connector takes
     # one full-attention KV group; diffusion models add a sliding-window one.
     Mode.KV_OFFLOAD: frozenset(),
-    # The generate runner masks its sampling logits, and each data-parallel
-    # replica runs its own. MPS runs vLLM's own model runner, which applies the
-    # mask. The STT and diffusion samplers do not, and pipeline parallelism is
-    # untested with it.
+    # The diffusion sampler does not apply the mask, and pipeline parallelism
+    # is untested with it.
     Mode.MASKED_TOKEN_IDS: frozenset({Mode.MPS, Mode.DATA_PARALLEL}),
     # Stages slice the generate runner's layers; no other runner has a split
     # path. Under data parallelism each replica would need its own ring
