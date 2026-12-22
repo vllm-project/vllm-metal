@@ -224,6 +224,7 @@ class TestMetalPlatform:
         config = object.__new__(VllmConfig)
         config.model_config = model_config  # type: ignore[assignment]
         config.load_config = LoadConfig()
+        config.offload_config = OffloadConfig()
         config.cache_config = cache
         config.parallel_config = parallel
         config.scheduler_config = scheduler
