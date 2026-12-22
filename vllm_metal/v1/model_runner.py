@@ -171,6 +171,7 @@ def _build_kv_connector_driver(
     0.36 also takes the KV cache config and an output copy stream. Only KV
     checksums read them, and vLLM refuses KV checksums off CUDA, ROCm and XPU.
     """
+    # TODO: remove the 0.35 branch when the pinned vLLM is 0.36.
     if "kv_cache_config" not in inspect.signature(ActiveKVConnector).parameters:
         return ActiveKVConnector(vllm_config, kv_caches)
     return ActiveKVConnector(vllm_config, kv_cache_config, kv_caches, None)  # type: ignore[call-arg]
@@ -184,6 +185,7 @@ def _handle_kv_connector_preemptions(
     vLLM 0.36 moves this out of the driver's pre_forward and no_forward, which
     still do it on 0.35, where the driver has no handle_preemptions.
     """
+    # TODO: call it directly when the pinned vLLM is 0.36.
     handle_preemptions = getattr(connector, "handle_preemptions", None)
     if handle_preemptions is not None:
         handle_preemptions(scheduler_output)

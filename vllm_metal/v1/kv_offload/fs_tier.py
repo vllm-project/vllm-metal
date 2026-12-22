@@ -145,6 +145,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     ) -> None:
         # kwargs carries the primary tier: primary_kv_view on vLLM 0.35,
         # parent_ctx on 0.36.
+        # TODO: take parent_ctx by name when the pinned vLLM is 0.36.
         # The factory passes the class name; report "fs" like the CUDA path.
         tier_type = "fs"
         store_dir = prepare_root_dir(root_dir)
@@ -415,6 +416,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         # vLLM 0.36 claims a promotion's chunks on the load thread, so its keys
         # are known only then. Pin every requested key until the job finishes;
         # a key the claim drops only gets an LRU touch.
+        # TODO: read requested_keys directly when the pinned vLLM is 0.36.
         keys = getattr(job_metadata, "requested_keys", None)
         if keys is None:
             keys = job_metadata.keys
