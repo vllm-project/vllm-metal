@@ -1422,6 +1422,41 @@ def test_loads_llama_cpp_qtype_mixes(tmp_path, body_type, embd_type):
     _assert_forward_vocab_shape(model)
 
 
+def test_q4_k_shares_only_bit_identical_scale_and_offset_groups(tmp_path):
+    path, config = _build_dense_fixture(
+        tmp_path,
+        "qwen3",
+        config_overrides=_KQUANT_CONFIG,
+        has_qk_norm=True,
+        quant_type=QT.Q4_K,
+    )
+    tensors = {t.name: t.data for t in gguf.GGUFReader(path, "r+").tensors}
+    # Each half of the block has its own repeated scale and minimum.
+    for name in ("up", "gate", "down"):
+        data = tensors[f"blk.0.ffn_{name}.weight"]
+        data[:, 4:8] = 3
+        data[:, 8:12] = 5
+        data[:, 12:16] = 0x72
+    # A single differing scale or minimum rules out the entire matrix.
+    tensors["blk.0.ffn_gate.weight"][-1, 7] ^= 1
+    tensors["blk.0.ffn_down.weight"][-1, 11] ^= 1
+
+    model = GGUFModelLoader(path, config_dir=config, target_dtype=mx.bfloat16).load()
+    mlp = model.model.layers[0].mlp
+    assert mlp.gate_proj.tensor.group_size == mlp.down_proj.tensor.group_size == 32
+    qt = mlp.up_proj.tensor
+    assert qt.group_size == 128
+    assert qt.scales.shape == qt.biases.shape == (256, 2)
+    raw = tensors["blk.0.ffn_up.weight"]
+    expected = gguf.quants.dequantize(raw, QT.Q4_K)
+    np.testing.assert_array_equal(
+        np.array(qt.embedding(mx.arange(256), mx.float32)), expected
+    )
+    x = mx.ones((1, 256), dtype=mx.bfloat16)
+    original = _file_quant_tensor(path, "blk.0.ffn_up.weight")
+    assert mx.array_equal(mlp.up_proj(x), original.matmul(x)).item()
+
+
 def test_loads_untied_q6_k_output_head(tmp_path):
     # Untied llama.cpp K-quant exports store the output head in Q6_K.
     gguf_path, cfg_dir = _build_dense_fixture(
