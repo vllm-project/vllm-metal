@@ -227,7 +227,6 @@ def prepare_grouped(
     ],
     prefill_requests: Sequence[tuple[Sequence[Sequence[int]], int, int]],
     block_sizes: Sequence[int],
-    merge_verify_windows: bool = False,
     *,
     tq_prefill_workspace_bytes: int = 0,
     all_rows_consumed: bool = False,
@@ -249,14 +248,6 @@ def prepare_grouped(
             prefill.  ``start_pos`` is the position of the first token in this
             chunk (0 for a fresh prefill, >0 for continuation chunks).
         block_sizes: tokens per KV cache block, ordered by scheduler group.
-        merge_verify_windows: keep a multi-token decode request as ONE
-            cu_seqlens segment (the window-mode layout).  Defaults to
-            False — the expanded per-token layout — so callers that
-            verify structural eligibility (the model runner and draft
-            proposer) ask for the merged shape explicitly.  Keep False
-            for models the window path does not serve: TurboQuant
-            compressed caches, MLA native decode, non-GDN hybrids, and
-            heads past PA_WINDOW_MAX_HEAD_SIZE.
         tq_prefill_workspace_bytes: allowance already reserved by the worker
             before KV allocation. Defaults to zero, disabling materialization.
         all_rows_consumed: the caller reads (prompt logprobs) or routes (LoRA)
@@ -274,9 +265,8 @@ def prepare_grouped(
     num_decode_tokens = 0
     max_decode_context_len = 0
 
-    # Decode requests first.  Multi-token decode requests are speculative
-    # verification windows.  The default expanded layout keeps one segment
-    # per row; the window-mode layout keeps one segment per request.
+    # Decode requests first. Multi-token decode requests are speculative
+    # verification windows, kept as one segment per request.
     for decode_request in decode_requests:
         if len(decode_request) == 2:
             block_ids_by_group, seq_len = decode_request
@@ -297,21 +287,8 @@ def prepare_grouped(
                 group_slot_mappings[group_index].append(
                     block_idx * block_size + (pos % block_size)
                 )
-            if num_tokens > 1 and not merge_verify_windows:
-                group_block_tables[group_index].extend(
-                    block_table for _ in range(num_tokens)
-                )
-            else:
-                group_block_tables[group_index].append(block_table)
+            group_block_tables[group_index].append(block_table)
 
-        if num_tokens > 1 and not merge_verify_windows:
-            # Expanded layout: one single-token segment per window row,
-            # byte-for-byte the pre-window-mode metadata.
-            for pos in range(seq_len, seq_len + num_tokens):
-                cu_seqlens.append(cu_seqlens[-1] + 1)
-                context_lens.append(pos + 1)  # including this decode token
-                offsets.append(pos)  # RoPE position
-            continue
         cu_seqlens.append(cu_seqlens[-1] + num_tokens)
         context_lens.append(seq_len + num_tokens)  # including window tokens
         offsets.append(seq_len)  # RoPE position of the first window token
@@ -372,7 +349,6 @@ def prepare_unified(
     prefill_requests: list[tuple[list[int], int, int]],
     block_size: int,
     *,
-    merge_verify_windows: bool = False,
     tq_prefill_workspace_bytes: int = 0,
 ) -> None:
     """Prepare one legacy KV-cache group through :func:`prepare_grouped`."""
@@ -395,6 +371,5 @@ def prepare_unified(
         grouped_decode,
         grouped_prefill,
         (block_size,),
-        merge_verify_windows=merge_verify_windows,
         tq_prefill_workspace_bytes=tq_prefill_workspace_bytes,
     )

@@ -837,20 +837,34 @@ class TestSinglePassRouting:
         )
 
     def test_multi_token_query_rejects(self, monkeypatch) -> None:
-        """Decode-only kernel — any request with >1 query token must
-        fall back to MLX (varlen prefill is a follow-up)."""
+        """Plain prefill (verify_window_q == 1) with >1 query token falls back
+        to MLX SDPA, while pure verification windows (verify_window_q > 1) are
+        admitted to the kernel."""
         monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
         wrapper = _make_kernel_dims_wrapper()
         prefill_ctx = SimpleNamespace(
             context_lens=[16],
             cu_seqlens=[0, 4],  # 4 query tokens for seq 0
             block_tables=[[0]],
+            verify_window_q=1,
         )
         assert (
             wrapper._can_use_kernel(
                 wrapper._inner, wrapper._mla_latent_cache, prefill_ctx
             )
             is False
+        )
+        verify_ctx = SimpleNamespace(
+            context_lens=[16],
+            cu_seqlens=[0, 4],
+            block_tables=[[0]],
+            verify_window_q=4,
+        )
+        assert (
+            wrapper._can_use_kernel(
+                wrapper._inner, wrapper._mla_latent_cache, verify_ctx
+            )
+            is True
         )
 
     @pytest.mark.parametrize(

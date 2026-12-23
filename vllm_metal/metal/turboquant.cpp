@@ -201,7 +201,7 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
   TurboQuantPagedAttentionPrimitive(
       Stream stream, int num_kv_heads, float scale, float softcap,
       int block_size, int max_seq_len, int sliding_window,
-      int k_bits, int v_bits,
+      int k_bits, int v_bits, int window_seqlen_q,
       const GqaDecodeLengthPlan& gqa_length_plan,
       int forced_partition_size)
       : UnaryPrimitive(stream),
@@ -213,6 +213,7 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
         sliding_window_(sliding_window),
         k_bits_(k_bits),
         v_bits_(v_bits),
+        window_seqlen_q_(window_seqlen_q),
         gqa_length_plan_(gqa_length_plan),
         forced_partition_size_(forced_partition_size) {}
 
@@ -254,8 +255,10 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
     const std::string k_cache_dt = dtype_to_metal(key_cache.dtype());
 
     const bool single_token_decode = total_q_tokens == num_seqs;
-    const bool has_plan = single_token_decode &&
-        gqa_length_plan_.num_requests == num_seqs &&
+    const bool decode_or_window =
+        single_token_decode || (total_q_tokens > num_seqs && window_seqlen_q_ > 1);
+    const bool has_plan = decode_or_window &&
+        gqa_length_plan_.num_requests == total_q_tokens &&
         gqa_length_plan_.lengths != nullptr;
     int64_t visible_bound = has_plan
         ? std::max<int64_t>(max_seq_len_, gqa_length_plan_.max_length)
@@ -269,7 +272,7 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
     if (cores <= 0) cores = gpu_core_count();
     if (forced_partition_size_ > 0) {
       psize = forced_partition_size_;
-    } else if (!single_token_decode && cores > 0 &&
+    } else if (!decode_or_window && cores > 0 &&
                int64_t(total_q_tokens) * num_heads >=
                    kGqaSimdGroupsPerCore * cores &&
                visible_bound > kGqaPartitionSize) {
@@ -516,6 +519,7 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
            rhs->max_seq_len_ == max_seq_len_ &&
            rhs->sliding_window_ == sliding_window_ &&
            rhs->k_bits_ == k_bits_ && rhs->v_bits_ == v_bits_ &&
+           rhs->window_seqlen_q_ == window_seqlen_q_ &&
            rhs->gqa_length_plan_ == gqa_length_plan_ &&
            rhs->forced_partition_size_ == forced_partition_size_;
   }
@@ -529,6 +533,7 @@ class TurboQuantPagedAttentionPrimitive : public UnaryPrimitive {
   int sliding_window_;
   int k_bits_;
   int v_bits_;
+  int window_seqlen_q_;
   GqaDecodeLengthPlan gqa_length_plan_;
   int forced_partition_size_;
 };
@@ -652,14 +657,15 @@ array turboquant_paged_attention_primitive_fn(
   if (gqa_length_plan) {
     validate_gqa_length_plan(
         lengths, query, seq_lens, cu_seqlens_q, max_seq_len,
-        num_decode_requests, num_decode_tokens, max_decode_context_len);
+        num_decode_requests, num_decode_tokens, max_decode_context_len,
+        window_seqlen_q);
   }
 
   const int k_bits = get_tq_bits(quant_type);
   auto prim = std::make_shared<TurboQuantPagedAttentionPrimitive>(
       default_stream(Device::gpu), num_kv_heads, scale, softcap,
       block_size, max_seq_len, sliding_window, k_bits, v_bits,
-      lengths, forced_partition_size);
+      window_seqlen_q, lengths, forced_partition_size);
   std::vector<array> inputs = {
       query, key_cache, value_cache, block_tables, seq_lens, cu_seqlens_q,
       key_scale_cache, value_scale_cache, key_zero_cache, v_centroids};

@@ -56,10 +56,7 @@ def _draft_kv_cache_config(num_blocks: int) -> KVCacheConfig:
 
 @pytest.mark.parametrize("family", [llama, qwen3], ids=["llama", "qwen3"])
 @pytest.mark.parametrize("prompt_len", [15, 31])
-@pytest.mark.parametrize("windowed", [False, True])
-def test_draft_kv_matches_native_after_rejection_and_recompute(
-    family, prompt_len, windowed
-):
+def test_draft_kv_matches_native_after_rejection_and_recompute(family, prompt_len):
     mx.random.seed(7)
     args = family.ModelArgs.from_dict(
         {
@@ -87,7 +84,6 @@ def test_draft_kv_matches_native_after_rejection_and_recompute(
         num_layers=2,
         controller=SpeculativeDecodeController(),
         extract_logits=lambda logits: logits,
-        merge_ingest_windows=windowed,
         allow_deferred_zero_k_ingest=True,
     )
     proposer._dims = DraftDims(num_layers=2, num_kv_heads=1, head_dim=64)

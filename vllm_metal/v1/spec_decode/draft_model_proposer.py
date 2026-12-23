@@ -69,7 +69,6 @@ from vllm_metal.attention.context import (
 )
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
-from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
 from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
 from vllm_metal.v1.spec_decode.proposer import (
@@ -97,11 +96,6 @@ if TYPE_CHECKING:
     from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 logger = init_logger(__name__)
-
-# The ingest's head-bound reason, built once: it is read on every propose.
-_INGEST_HEAD_MISMATCH = (
-    f"the draft head size exceeds the window mode's {PA_WINDOW_MAX_HEAD_SIZE}"
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +143,6 @@ class DraftModelProposer(NoOwnKVProposer):
         min_speculative_tokens: int = 1,
         model_adapter: ModelAdapter | None = None,
         selective_logits_supported: bool = False,
-        merge_ingest_windows: bool = False,
         allow_deferred_zero_k_ingest: bool = False,
     ) -> None:
         self._model = model
@@ -168,10 +161,6 @@ class DraftModelProposer(NoOwnKVProposer):
         self._model_adapter = model_adapter
         self._selective_logits_supported = selective_logits_supported
         self._allow_deferred_zero_k_ingest = allow_deferred_zero_k_ingest
-        # Structural ingest window gate (see `build`): eligible draft models
-        # (head_dim <= PA_WINDOW_MAX_HEAD_SIZE) merge committed-token ingest
-        # independently of the target's verify layout.
-        self._merge_ingest_windows = merge_ingest_windows
         # Resolve once during drafter construction so invalid values fail before serving.
         self._ingest_chunk = envs.VLLM_METAL_SPEC_INGEST_CHUNK
         # Stateless RoPE/mask shims for the draft forward (one per layer). The
@@ -240,14 +229,6 @@ class DraftModelProposer(NoOwnKVProposer):
             extract_logits=model_adapter.extract_logits,
             model_adapter=model_adapter,
             selective_logits_supported=selective_logits_supported,
-            # Mirror of the runner's `merge_verify_windows` structural
-            # conditions, reduced to what can arise here: this proposer
-            # patches drafts through `SDPAPagedAttentionRuntime`, so the
-            # runner's MLA-native-decode and GDN-pure-decode arms are
-            # vacuous; draft layers get a plain `AttentionSpec`, so the
-            # TurboQuant arm is too; and `_load_draft_model` resolves one
-            # uniform head_dim.  Only the decode kernel's head bound remains.
-            merge_ingest_windows=dims.head_dim <= PA_WINDOW_MAX_HEAD_SIZE,
             allow_deferred_zero_k_ingest=allow_deferred_zero_k_ingest,
         )
         proposer._dims = dims
@@ -261,17 +242,6 @@ class DraftModelProposer(NoOwnKVProposer):
             dims.head_dim,
             selective_logits_supported,
         )
-        mismatch = proposer._ingest_window_mismatch()
-        if mismatch is None:
-            logger.info(
-                "Metal: draft-model committed-token ingest uses the window layout"
-            )
-        else:
-            logger.info(
-                "Metal: draft-model committed-token ingest uses the expanded "
-                "per-token layout (%s)",
-                mismatch,
-            )
         return proposer
 
     def bind_paged_cache(
@@ -323,12 +293,6 @@ class DraftModelProposer(NoOwnKVProposer):
             self._scheduler_group_index,
             self._selective_logits_supported,
         )
-
-    def _ingest_window_mismatch(self) -> str | None:
-        """Why committed-token ingest stays expanded, or ``None`` when it merges."""
-        if not self._merge_ingest_windows:
-            return _INGEST_HEAD_MISMATCH
-        return None
 
     def get_stats(self) -> dict[str, int]:
         """Snapshot cumulative request fallbacks and the effective draft limits."""
@@ -760,14 +724,13 @@ class DraftModelProposer(NoOwnKVProposer):
                 (plan.block_ids, plan.draft_seq_len, len(plan.ingest_tokens))
                 for plan in plans
             ]
-            # When the draft fits the window kernel, keep each plan's ingest as
-            # ONE merged segment so K/V block loads are shared across its rows;
-            # wider heads fall back to the expanded per-token layout.
+            # Keep each plan's ingest as ONE merged segment so K/V block loads
+            # are shared across its rows (2-row GqaWindow up to head_dim 256,
+            # 1-row varlen GqaDecode at 512).
             prepare_unified(
                 decode_specs,
                 [],
                 self._block_size,
-                merge_verify_windows=self._ingest_window_mismatch() is None,
             )
             try:
                 last = self._project_ingest_rows(

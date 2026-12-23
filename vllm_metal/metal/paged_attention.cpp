@@ -22,10 +22,10 @@ void record_paged_dispatch(
   g_last_gqa_requests.store(gqa_requests, std::memory_order_relaxed);
 }
 
-// Largest head size window mode serves: per-thread register state scales
+// Largest head size 2-row window mode serves: per-thread register state scales
 // with kGqaWindowRows * ceil(head_size / 32), and 512 collapses occupancy.
-// Single-sourced from constants.py; prepare_unified keeps wider-head models
-// on the expanded per-token layout, and the binding rejects wider hints.
+// Single-sourced from constants.py; wider-head verification windows route
+// their merged segments to 1-row varlen GQA decode instead.
 #ifndef VLLM_METAL_PA_WINDOW_MAX_HEAD
 #define VLLM_METAL_PA_WINDOW_MAX_HEAD 256
 #endif
@@ -626,9 +626,11 @@ static void plan_gqa_decode_or_window(
     throw std::invalid_argument(
         "paged attention requires float16, bfloat16, or float32 queries");
   }
-  const bool is_window = m.window_seqlen_q > 1;
+  const bool is_verify_window = m.window_seqlen_q > 1;
+  const bool is_gqa_window =
+      is_verify_window && m.head_size <= kWindowMaxHeadSize;
   const bool known_one_token_per_seq =
-      !is_window && !has_prefill &&
+      !is_verify_window && !has_prefill &&
       (num_seqs == 1 || m.decode_only_rows > 0 ||
        (m.num_decode_requests == num_seqs && m.num_decode_tokens == num_seqs));
 
@@ -639,22 +641,22 @@ static void plan_gqa_decode_or_window(
       m.sliding_window, m.force_gqa, m.forced_gqa_partition_size,
       /*strict_planner_query=*/false,
       /*allow_kv_splits=*/known_one_token_per_seq,
-      /*allow_compact=*/known_one_token_per_seq || is_window);
+      /*allow_compact=*/known_one_token_per_seq || is_verify_window);
   if (!admission.supported) {
     throw std::invalid_argument(
         "paged attention requires num_heads divisible by num_kv_heads, "
         "a supported head_size, and block_size in {8, 16, 32}");
   }
 
-  plan.route = is_window
+  plan.route = is_gqa_window
       ? PagedAttentionRoute::GqaWindow
       : PagedAttentionRoute::GqaDecode;
-  plan.sub_windows = is_window
+  plan.sub_windows = is_gqa_window
       ? (m.window_seqlen_q + kernels::kGqaWindowRows - 1) / kernels::kGqaWindowRows
       : 1;
   plan.gqa_partition_size = admission.partition_size;
   plan.gqa_partitions = admission.partitions;
-  plan.gqa_kv_splits = is_window ? 1 : admission.kv_splits;
+  plan.gqa_kv_splits = is_gqa_window ? 1 : admission.kv_splits;
   plan.gqa_varlen_q = !known_one_token_per_seq;
   plan.partition = admission.partitions > 1;
   plan.gqa_window = m.sliding_window >= 0 ? m.sliding_window : -1;
@@ -685,15 +687,12 @@ static PagedAttentionPlan select_paged_attention_route(
                && m.query_dtype == m.key_dtype;
 
   // Spec-decode verification windows: a multi-token batch whose segments
-  // are all verification windows runs paged_attention_gqa_window
+  // are all verification windows stays off the 2D prefill kernels (BQ-row
+  // MMA tiles underfill on K+1 windows and have no KV-length parallelism).
+  // Heads <= kWindowMaxHeadSize run paged_attention_gqa_window
   // (kGqaWindowRows-row sub-windows sharing KV across both query rows and GQA
-  // heads), keeping split-KV eligibility. The 2D prefill kernels are unsuitable
-  // here: BQ-row MMA tiles underfill on K+1 windows and have no KV-length
-  // parallelism. head_size <= kWindowMaxHeadSize holds for every constructed
-  // primitive (the binding rejects wider hints), so a verify batch here always
-  // takes GqaWindow, never the tiled fallback.
-  const bool window_batch =
-      has_prefill && m.window_seqlen_q > 1 && m.head_size <= kWindowMaxHeadSize;
+  // heads); wider heads (512) run 1-row varlen paged_attention_gqa_decode.
+  const bool window_batch = has_prefill && m.window_seqlen_q > 1;
 
   const bool gqa_score_terms = m.use_relative_bias || m.query_sinks;
   const bool use_nax = has_prefill && !window_batch
@@ -1045,7 +1044,8 @@ static PreparedPagedAttention plan_paged_attention(
         plan.compact, plan.gqa_window > 0, metadata.query_sinks);
     if (!metadata.force_gqa) {
       const bool has_plan =
-          ((plan.route == PagedAttentionRoute::GqaDecode && !plan.gqa_varlen_q) ||
+          ((plan.route == PagedAttentionRoute::GqaDecode &&
+            (!plan.gqa_varlen_q || metadata.window_seqlen_q > 1)) ||
            plan.route == PagedAttentionRoute::GqaWindow) &&
           metadata.gqa_length_plan.num_requests > 0 &&
           metadata.gqa_length_plan.lengths != nullptr &&
@@ -1333,15 +1333,6 @@ void validate_window_seqlen_q(
         "; a non-positive hint would silently select non-window routing");
   }
   if (window_seqlen_q > 1) {
-    const int head_size_q = static_cast<int>(query.shape(2));
-    if (head_size_q > kWindowMaxHeadSize) {
-      throw std::invalid_argument(
-          "window_seqlen_q=" + std::to_string(window_seqlen_q) +
-          " requires head_size <= " + std::to_string(kWindowMaxHeadSize) +
-          ", got " + std::to_string(head_size_q) +
-          "; wider heads must keep the expanded per-token verify layout "
-          "(window-mode register state scales with rows * head_size)");
-    }
     array cu = cu_seqlens_q;
     cu.eval();
     if (cu.dtype() != int32) {

@@ -35,8 +35,8 @@ GQA_MAX_SIMDGROUPS = 8
 # shader never drift.
 GQA_WINDOW_ROWS = 2
 
-# Largest head size GQA window mode serves. Per-thread register state in window
-# mode scales with GQA_WINDOW_ROWS * ceil(head_size / 32) accumulator floats, so
-# 512 keeps the expanded 1-row-per-segment verify layout (prepare_unified), and
-# the C++ binding rejects wider window hints (-DVLLM_METAL_PA_WINDOW_MAX_HEAD).
+# Largest head size GQA 2-row window mode serves. Per-thread register state in
+# window mode scales with GQA_WINDOW_ROWS * ceil(head_size / 32) accumulator
+# floats, so 512 routes merged verification segments to 1-row varlen GQA decode
+# (-DVLLM_METAL_PA_WINDOW_MAX_HEAD).
 PA_WINDOW_MAX_HEAD_SIZE = 256

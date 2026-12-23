@@ -275,13 +275,10 @@ class TestPrepare:
         assert ctx.cu_seqlens == [0, 1]
 
     def test_prepare_unified_spec_decode_keeps_window_whole(self):
-        # Speculative verification appends draft rows after the last token.
-        # With the merged layout requested, the window stays ONE multi-token
-        # segment (cu_seqlens aligned with decode requests); per-row
-        # causality is the kernel's varlen job.
-        prepare_unified(
-            [([5, 6, 7], 7, 3)], [], block_size=4, merge_verify_windows=True
-        )
+        # Speculative verification appends draft rows after the last token as
+        # ONE multi-token segment per request; per-row causality is handled in
+        # the kernel via cu_seqlens.
+        prepare_unified([([5, 6, 7], 7, 3)], [], block_size=4)
         ctx = get_context()
 
         assert ctx is not None
@@ -295,52 +292,15 @@ class TestPrepare:
         assert ctx.num_decode_tokens == 3
         assert ctx.max_decode_context_len == 10
 
-    def test_prepare_unified_defaults_to_expanded_layout(self):
-        # Window mode is opt-in runtime policy: a caller that does not pass
-        # merge_verify_windows gets the expanded per-token layout, never the
-        # experimental merged shape.
-        prepare_unified([([5, 6, 7], 7, 3)], [], block_size=4)
-        ctx = get_context()
-
-        assert ctx is not None
-        assert ctx.cu_seqlens == [0, 1, 2, 3]
-        assert ctx.context_lens == [8, 9, 10]
-        assert ctx.verify_window_q == 1
-        assert ctx.num_decode_tokens == 3
-        assert ctx.max_decode_context_len == 10
-
-    def test_prepare_unified_expands_window_when_merge_disabled(self):
-        # merge_verify_windows=False restores the expanded per-token layout
-        # for models the window path does not serve (MLA native decode,
-        # hybrid GDN layers, heads past PA_WINDOW_MAX_HEAD_SIZE): one
-        # single-token segment per window row, byte-for-byte the
-        # pre-window-mode metadata.
-        prepare_unified(
-            [([5, 6, 7], 7, 3)], [], block_size=4, merge_verify_windows=False
-        )
-        ctx = get_context()
-
-        assert ctx is not None
-        assert ctx.slot_mapping == [27, 28, 29]
-        assert ctx.block_tables == [[5, 6, 7], [5, 6, 7], [5, 6, 7]]
-        assert ctx.context_lens == [8, 9, 10]
-        assert ctx.offsets == [7, 8, 9]
-        assert ctx.cu_seqlens == [0, 1, 2, 3]
-        assert ctx.verify_window_q == 1
-        assert ctx.num_decode_requests == 1
-        assert ctx.num_decode_tokens == 3
-        assert ctx.max_decode_context_len == 10
-
     def test_prepare_unified_mixed_window_and_prefill_stays_off_window_mode(self):
         # A verify window sharing the batch with a prefill chunk keeps its
-        # merged segment but the batch reports verify_window_q=1, so the
-        # dispatch routes it down a prefill kernel (tiled, or NAX on M5)
-        # exactly like the non-speculative case, never window mode.
+        # merged segment, and the batch reports verify_window_q=1 so dispatch
+        # routes it down a prefill kernel (tiled, or NAX on M5) rather than
+        # window mode.
         prepare_unified(
             [([5, 6, 7], 7, 3)],
             [([10, 11], 5, 0)],
             block_size=4,
-            merge_verify_windows=True,
         )
         ctx = get_context()
 
@@ -397,16 +357,18 @@ class TestPrepareGrouped:
         assert ctx.slot_mapping == ctx.kv_groups[0].slot_mapping
         assert ctx.block_tables == ctx.kv_groups[0].block_tables
 
-    def test_repeats_decode_table_for_each_verification_token(self):
+    def test_keeps_one_decode_table_for_verification_window(self):
         prepare_grouped([([[3], [8, 9]], 17, 2)], [], (32, 16))
 
         ctx = get_context()
 
         assert ctx is not None
         assert ctx.kv_groups is not None
-        assert ctx.context_lens == [18, 19]
-        assert ctx.kv_groups[0].block_tables == [[3], [3]]
-        assert ctx.kv_groups[1].block_tables == [[8, 9], [8, 9]]
+        assert ctx.context_lens == [19]
+        assert ctx.cu_seqlens == [0, 2]
+        assert ctx.verify_window_q == 2
+        assert ctx.kv_groups[0].block_tables == [[3]]
+        assert ctx.kv_groups[1].block_tables == [[8, 9]]
 
 
 class TestPackedRoPE:

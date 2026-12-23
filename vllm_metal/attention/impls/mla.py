@@ -318,6 +318,8 @@ class MLAPagedAttentionWrapper(nn.Module):
         ``Ship one kernel, prove it wins'')."""
         if self._kernel_mismatch(inner, latent_cache) is not None:
             return False
+        if getattr(ctx, "verify_window_q", 1) > 1:
+            return True
         cu = ctx.cu_seqlens
         for i in range(len(ctx.context_lens)):
             if cu[i + 1] - cu[i] != 1:
