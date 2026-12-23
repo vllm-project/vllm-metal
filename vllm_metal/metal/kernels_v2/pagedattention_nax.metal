@@ -11,7 +11,7 @@
 // query pairs across 4 simdgroups (BQ=64 by default, 16 pairs per simdgroup),
 // sharing every 32-token KV tile in L1 for any GQA ratio (G >= 1), varlen
 // multi-sequence batches, mixed decode+prefill offsets, sliding windows,
-// softcap, and sinks. Invalid tail pairs are clamped to a valid row in the
+// softcap, sinks, and distance bias. Invalid tail pairs read a valid row in the
 // prologue (and masked out at store), so both full and partial Q blocks run
 // the unguarded inner loop on every complete KV tile. Each simdgroup caps its
 // output accumulator at 128 columns (64 FP32 registers/lane, VD<=8): head size
@@ -30,6 +30,9 @@
 using namespace metal;
 
 constant bool nax_use_sinks [[function_constant(40)]];
+constant int nax_bias_extent [[function_constant(140)]];
+constant bool nax_query_sinks [[function_constant(141)]];
+constant bool nax_use_bias = nax_bias_extent > 0;
 
 template <typename T>
 using nax_frag8 = metal::vec<T, 8>;
@@ -144,6 +147,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, bool GUARDED,
 METAL_FUNC void nax_kv_tile(
     const int tile_start,
     const thread metal::array<const device T *, 2> &q_row,
+    const thread metal::array<const device T *, 2> &bias_row,
     const uchar2 tok_rel,
     const int min_q_abs_tg,
     device const T *k_cache,
@@ -289,9 +293,9 @@ METAL_FUNC void nax_kv_tile(
     }
   }
 
-  // Scale + softcap + mask. Fast path when the whole tile is strictly
-  // causal-past for every row this SG owns and needs no other masking.
-  const bool tile_no_mask = (tile_start + TILE_KV - 1) <= min_q_abs_sg
+  // The newest key must be outside even the earliest query's bias band.
+  const bool tile_no_mask =
+      (tile_start + TILE_KV - 1) <= min_q_abs_sg - nax_bias_extent
       && softcapping <= 0.0f
       && sliding_window < 0
       && (!GUARDED || (tile_start + TILE_KV) <= seq_len);
@@ -305,6 +309,7 @@ METAL_FUNC void nax_kv_tile(
 #pragma clang loop unroll(full)
     for (short i = 0; i < 2; i++) {
       const int row_q_abs = min_q_abs_tg + int(i == 0 ? tok_rel.x : tok_rel.y);
+      const int row_distance = row_q_abs - tile_start - fn;
 #pragma clang loop unroll(full)
       for (short j = 0; j < 4; j++) {
 #pragma clang loop unroll(full)
@@ -315,6 +320,10 @@ METAL_FUNC void nax_kv_tile(
             const float s_orig = s / M_LOG2E_F;
             s = softcapping * precise::tanh(s_orig / softcapping)
                 * M_LOG2E_F;
+          }
+          const int distance = row_distance - f * 16 - j;
+          if (nax_use_bias && uint(distance) < uint(nax_bias_extent)) {
+            s += float(bias_row[i][distance]) * M_LOG2E_F;
           }
           bool masked = kv_pos > row_q_abs;
           if (GUARDED) masked = masked || (kv_pos >= seq_len);
@@ -430,6 +439,8 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     device const int *cu_seqlens_q [[buffer(19)]],
     const constant int &num_seqs [[buffer(20)]],
     const constant int &sliding_window [[buffer(21)]],
+    device const T *relative_bias
+    [[buffer(28), function_constant(nax_use_bias)]],
     const constant int &q_block_offset [[buffer(30)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     uint sg_idx [[simdgroup_index_in_threadgroup]])
@@ -489,6 +500,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
   const int min_q_abs_tg = context_len + min_tok_tg;
 
   metal::array<const device T *, 2> q_row;
+  metal::array<const device T *, 2> bias_row;
   uchar2 tok_rel;
   float max_score[2];
   float sum_score[2];
@@ -503,8 +515,13 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     else tok_rel.y = uchar(tok - min_tok_tg);
     q_row[i] = q + long(q_seq_start + tok) * q_stride
              + head_idx * HEAD_SIZE + fn;
+    const long row_head =
+        long(q_seq_start + tok) * num_kv_heads * group_size + head_idx;
+    if (nax_use_bias) {
+      bias_row[i] = relative_bias + row_head * nax_bias_extent;
+    }
     if (nax_use_sinks) {
-      max_score[i] = M_LOG2E_F * sinks[head_idx];
+      max_score[i] = M_LOG2E_F * sinks[nax_query_sinks ? row_head : head_idx];
       sum_score[i] = 1.0f;
     } else {
       max_score[i] = NAX_FINITE_MIN;
@@ -535,14 +552,14 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
 
   for (int kb = kb_start; kb < kb_full_end; kb++) {
     nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, false, VALUE_SIZE, TEAM_SIMDGROUPS>(
-        kb * TILE_KV, q_row, tok_rel, min_q_abs_tg, k_cache, v_cache,
+        kb * TILE_KV, q_row, bias_row, tok_rel, min_q_abs_tg, k_cache, v_cache,
         block_tables, bt_row, kv_block_stride, kv_token_stride, kv_head_idx,
         kv_head_stride, seq_len, fm, fn, min_q_abs_sg, scale_log2, softcapping,
         sliding_window, Otile, max_score, sum_score, exchange, team_base, v_slice);
   }
   for (int kb = kb_full_end; kb < kb_end; kb++) {
     nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, true, VALUE_SIZE, TEAM_SIMDGROUPS>(
-        kb * TILE_KV, q_row, tok_rel, min_q_abs_tg, k_cache, v_cache,
+        kb * TILE_KV, q_row, bias_row, tok_rel, min_q_abs_tg, k_cache, v_cache,
         block_tables, bt_row, kv_block_stride, kv_token_stride, kv_head_idx,
         kv_head_stride, seq_len, fm, fn, min_q_abs_sg, scale_log2, softcapping,
         sliding_window, Otile, max_score, sum_score, exchange, team_base, v_slice);
@@ -592,6 +609,8 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
       device const int *cu_seqlens_q [[buffer(19)]],                         \
       const constant int &num_seqs [[buffer(20)]],                           \
       const constant int &sliding_window [[buffer(21)]],                     \
+      device const type *relative_bias                                       \
+      [[buffer(28), function_constant(nax_use_bias)]],                        \
       const constant int &q_block_offset [[buffer(30)]],                     \
       uint3 tgp [[threadgroup_position_in_grid]],                            \
       uint sg_idx [[simdgroup_index_in_threadgroup]]);

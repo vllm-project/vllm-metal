@@ -22,6 +22,14 @@ and 512, and kernel page sizes 8, 16 and 32. Before profiling MLX, check
 `nax_eligible` and `select_paged_attention_route` in the launcher. For
 example, MLX sends multimodal prefix ranges to tiled prefill.
 
+MLX NAX prefill accepts per-head or per-query sinks and a bounded
+`relative_bias[row, head, distance]`. Rows index the packed batch, including
+any leading decode rows. Distance counts tokens back from the query within
+its sequence. Bias is added after scaling, with zero bias beyond the
+supplied extent. Each sink contributes once to the softmax denominator.
+Prefills that combine attention softcap with per-query sinks or relative
+bias use tiled attention.
+
 ### How a query maps to the grid
 
 Let `G = query_heads / kv_heads` and `W = ceil(head_size / 128)`. Each
