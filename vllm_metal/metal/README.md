@@ -25,13 +25,10 @@ example, MLX sends multimodal prefix ranges to tiled prefill.
 MLX NAX prefill accepts per-head or per-query sinks and a bounded
 `relative_bias[row, head, distance]`. Rows index the packed batch, including
 any leading decode rows. Distance counts tokens back from the query within
-its sequence. Bias is added after scaling and softcap, with zero bias beyond
-the supplied extent. Each sink contributes once to the softmax denominator.
-With softcap and either per-query sinks or distance bias, small prefills
-stay on tiled attention. The launcher estimates work per GPU core from
-the prefill rows, head count and head size, discounting the masked part of
-a causal tile. It excludes leading decode rows and keeps the tiled path
-if the core count is unknown.
+its sequence. Bias is added after scaling, with zero bias beyond the
+supplied extent. Each sink contributes once to the softmax denominator.
+Prefills that combine attention softcap with per-query sinks or relative
+bias use tiled attention.
 
 ### How a query maps to the grid
 

@@ -706,20 +706,10 @@ static PagedAttentionPlan select_paged_attention_route(
       has_prefill && m.window_seqlen_q > 1 && m.head_size <= kWindowMaxHeadSize;
 
   const bool gqa_score_terms = m.use_relative_bias || m.query_sinks;
-  bool use_nax = has_prefill && !window_batch
+  const bool use_nax = has_prefill && !window_batch
       && dtype_ok && !m.use_mm_prefix && !m.block_anchored_window
+      && !(gqa_score_terms && m.softcap > 0.f)
       && nax_eligible(m.query_dtype, m.head_size, m.block_size, m.nax_ready, m.nax_enabled);
-  if (use_nax && gqa_score_terms && m.softcap > 0.f) {
-    // Softcap makes small NAX grids slower than tiled. Estimate useful work
-    // from the prefill suffix, discounting the causal triangle on cold prompts.
-    constexpr int kMinElementsPerCore = 12 * 1024;
-    const int cores = get_detected_gpu_cores();
-    const int rows = total_q_tokens - m.num_decode_tokens;
-    const double fill = rows < m.max_seq_len
-        ? 1.0 - 0.5 * rows / m.max_seq_len : 0.5;
-    use_nax = cores > 0 && fill * rows * m.num_heads * m.head_size >=
-        kMinElementsPerCore * cores;
-  }
   const auto tile_config = (has_prefill || m.block_anchored_window) && !window_batch
       && dtype_ok
       ? kernels::select_tile_config(m.head_size) : std::nullopt;

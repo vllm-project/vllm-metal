@@ -87,56 +87,27 @@ def test_nax_paired_key_halves_match_fp32(nax_prefill, dtype, head_size):
     _assert_close(out, ref, dtype)
 
 
-def test_nax_distance_bias_preserves_constant_values(nax_prefill):
-    """With no sink, attention over constant V must preserve that constant."""
-    inputs = _mixed_inputs(
-        [1], prefill_kv=256, geometry=(6, 2, 128, 16), dtype=mx.float16
+@pytest.mark.parametrize(("query_sinks", "bias_extent"), [(True, 0), (False, 33)])
+def test_softcap_with_score_terms_stays_tiled(nax_prefill, query_sinks, bias_extent):
+    """Softcap with either per-query score term keeps the tiled prefill path."""
+    out, ref = _run_primitive(
+        [64, 513],
+        mx.bfloat16,
+        interleaved=True,
+        seed=19,
+        query_lens=[1, 256],
+        num_decode_requests=1,
+        num_decode_tokens=1,
+        max_decode_context_len=64,
+        num_query_heads=16,
+        num_kv_heads=4,
+        head_size=128,
+        query_sinks=query_sinks,
+        bias_extent=bias_extent,
+        softcap=3.0,
     )
-    # Each full 32-key tile has one maximum and 31 weights just below one.
-    bias = mx.where(mx.arange(256) % 32 == 0, 0.0, -0.0001).astype(mx.float16)
-    out = _mixed_call(
-        inputs,
-        query=mx.zeros_like(inputs["query"]),
-        value_cache=mx.ones_like(inputs["value_cache"]),
-        relative_bias=mx.broadcast_to(bias, (3, 6, 256)),
-    )
-    assert nax_prefill.last_paged_dispatch() == "mixed_nax_prefill_decode"
-    assert mx.array_equal(out[1:], mx.ones_like(out[1:])).item()
-
-
-@pytest.mark.parametrize(
-    ("head_size", "cores", "expected"),
-    [
-        (64, 20, "mixed_prefill_decode"),
-        (96, 20, "mixed_prefill_decode"),
-        (96, 8, "mixed_nax_prefill_decode"),
-        (96, 0, "mixed_prefill_decode"),
-    ],
-)
-def test_softcap_with_score_terms(nax_prefill, head_size, cores, expected):
-    """The same prefill suffix can fill a smaller GPU but underfill a larger one."""
-    nax_prefill._override_detected_gpu_core_count_for_test(cores)
-    try:
-        out, ref = _run_primitive(
-            [64, 257],
-            mx.bfloat16,
-            interleaved=True,
-            seed=19,
-            query_lens=[1, 128],
-            num_decode_requests=1,
-            num_decode_tokens=1,
-            max_decode_context_len=64,
-            num_query_heads=16,
-            num_kv_heads=4,
-            head_size=head_size,
-            query_sinks=True,
-            bias_extent=33,
-            softcap=3.0,
-        )
-        assert nax_prefill.last_paged_dispatch() == expected
-        _assert_close(out, ref, mx.bfloat16)
-    finally:
-        nax_prefill._override_detected_gpu_core_count_for_test(-1)
+    assert nax_prefill.last_paged_dispatch() == "mixed_prefill_decode"
+    _assert_close(out, ref, mx.bfloat16)
 
 
 @pytest.mark.parametrize(

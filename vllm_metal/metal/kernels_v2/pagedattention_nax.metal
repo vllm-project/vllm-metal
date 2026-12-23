@@ -138,16 +138,6 @@ METAL_FUNC void nax_row_reduce(const thread nax_frag8<float>& f,
   }
 }
 
-// Relaxed MPP truncates the float input of P x V to 10 fraction bits.
-// Round to nearest, ties to even, before using P in both the sum and PV.
-METAL_FUNC float nax_round_probability(float p) {
-  constexpr uint drop = 23 - 10;
-  constexpr uint mask = (1u << drop) - 1u;
-  const uint bits = as_type<uint>(p);
-  const uint bias = (mask >> 1) + ((bits >> drop) & 1u);
-  return as_type<float>((bits + bias) & ~mask);
-}
-
 // One 32-token KV tile of the online-softmax loop. GUARDED=false is called for
 // every tile whose 32 KV tokens are all < seq_len (for both full and partial Q
 // blocks, since invalid Q rows are clamped in the prologue). GUARDED=true
@@ -369,14 +359,6 @@ METAL_FUNC void nax_kv_tile(
           (s0 == NAX_FINITE_MIN) ? 0.0f : fast::exp2(s0 - new_max[i]);
       S1[i * 4 + j] =
           (s1 == NAX_FINITE_MIN) ? 0.0f : fast::exp2(s1 - new_max[i]);
-    }
-  }
-
-  if (nax_query_sinks || nax_use_bias) {
-#pragma clang loop unroll(full)
-    for (short e = 0; e < 8; e++) {
-      S0[e] = nax_round_probability(S0[e]);
-      S1[e] = nax_round_probability(S1[e]);
     }
   }
 
