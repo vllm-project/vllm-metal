@@ -7,6 +7,7 @@ result back through ``storage.pages``, the same idiom the worker and
 ``KVCacheStorage.copy_blocks`` use (see vllm_metal/attention/caches/storage.py).
 """
 
+import inspect
 import mmap
 import uuid
 
@@ -31,6 +32,8 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+from vllm.v1.kv_offload.tiering import manager as tiering_manager
+from vllm.v1.kv_offload.tiering.base import TransferJob
 
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.attention.caches.storage import KVCacheStorage
@@ -215,3 +218,24 @@ def device_ptrs(
 ) -> DevicePointers:
     """The pointers upstream's connector worker submits for these blocks."""
     return resolve_device_pointers(gpu_spec(block_ids, block_index), worker.kv_caches)
+
+
+def make_tier_job(job_id, keys, chunk, ctx, promotion=False) -> TransferJob:
+    """vLLM 0.36+ allocates promotion chunks on the tier's load thread."""
+    ids = np.full(len(keys), chunk, dtype=np.int64)
+    if not inspect.isabstract(TransferJob):
+        return TransferJob(
+            job_id=job_id,
+            keys=keys,
+            chunk_ids=ids,
+            req_context=ctx,
+            is_promotion=promotion,
+        )
+    return tiering_manager.TieringTransferJob(
+        job_id,
+        ctx,
+        keys,
+        promotion,
+        chunk_ids=None if promotion else ids,
+        alloc_fn=(lambda requested, ctx: (list(requested), ids)) if promotion else None,
+    )
