@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
 
+    from vllm_metal.v1.model_runner import RequestState
     from vllm_metal.v1.spec_decode import (
         PagedDecodeSegment,
         SpeculativeDecodeController,
@@ -172,14 +173,9 @@ class NgramProposer(NoOwnKVProposer):
         req_ids: list[str] = []
         draft_token_ids: list[list[int]] = []
         for (req_id, state), draft in zip(drafting, drafts, strict=True):
-            cap = ctx.draft_caps.get(req_id) if ctx.draft_caps is not None else None
-            max_tokens = state.sampling_params.max_tokens
-            if max_tokens is not None:
-                # Verification also emits a correction or bonus token (#1078).
-                remaining = max(0, max_tokens - state.generated_tokens - 1)
-                cap = remaining if cap is None else min(cap, remaining)
-            if cap is not None and len(draft) > cap:
-                draft = draft[:cap]
+            limit = self._draft_limit(ctx, req_id, state)
+            if limit is not None and len(draft) > limit:
+                draft = draft[:limit]
                 if not draft:
                     # Trimmed by a positional or length cap, not by missing
                     # history: not miss evidence for the cooldown.
@@ -195,13 +191,24 @@ class NgramProposer(NoOwnKVProposer):
             # accepted.
             self._pending[req_id] = (len(state.token_ids), tuple(draft))
             req_ids.append(req_id)
-            # The matcher already yields Python ints via ndarray.tolist().
-            draft_token_ids.append(list(draft))
+            draft_token_ids.append(draft)
 
         if not req_ids:
             return None
 
         return DraftTokenIds(req_ids=req_ids, draft_token_ids=draft_token_ids)
+
+    @staticmethod
+    def _draft_limit(
+        ctx: ProposeContext, req_id: str, state: RequestState
+    ) -> int | None:
+        cap = ctx.draft_caps.get(req_id) if ctx.draft_caps is not None else None
+        max_tokens = state.sampling_params.max_tokens
+        if max_tokens is None:
+            return cap
+        # Verification also emits a correction or bonus token (#1078).
+        remaining = max(0, max_tokens - state.generated_tokens - 1)
+        return remaining if cap is None else min(cap, remaining)
 
     # -- miss-streak throttling ----------------------------------------------
 
@@ -251,15 +258,10 @@ class NgramProposer(NoOwnKVProposer):
             if state is None:
                 continue
             position, proposed = self._pending.pop(req_id)
-            actual = state.token_ids[position : position + len(proposed)]
-            accepted = 0
-            # actual may be shorter than proposed if the engine hasn't
-            # committed that many new tokens yet -- strict=False by design.
-            for proposed_id, actual_id in zip(proposed, actual, strict=False):
-                if proposed_id != actual_id:
-                    break
-                accepted += 1
-            if accepted > 0:
+            if (
+                position < len(state.token_ids)
+                and state.token_ids[position] == proposed[0]
+            ):
                 self._miss_streak.pop(req_id, None)
             else:
                 self._record_miss(req_id)
