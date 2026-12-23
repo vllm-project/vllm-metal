@@ -12,15 +12,13 @@ layout.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import replace
 
 import torch
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
-    KVCacheSpec,
-    KVCacheTensor,
     create_kv_cache_views,
 )
 from vllm.v1.worker.utils import layer_kernel_block_size, layer_spec_for_tensor
@@ -45,140 +43,38 @@ def device_max_buffer_bytes() -> int:
     return max_buffer_bytes(_load_mps_module().max_buffer_length())
 
 
-@dataclass(frozen=True)
-class LayerPlacement:
-    """Where one layer's cache view lives in the split backing."""
-
-    name: str
-    tensor: KVCacheTensor
-    spec: KVCacheSpec
-    kernel_block_size: int | None
-    start: int
-    end: int
-    chunk: int
-    offset: int
-
-
-@dataclass(frozen=True)
-class KVBackingPlan:
-    """Virtual layer regions and the buffers that hold them."""
-
-    chunks: tuple[tuple[int, int], ...]
-    layers: dict[str, LayerPlacement]
-
-    @property
-    def nbytes(self) -> int:
-        return sum(end - start for start, end in self.chunks)
-
-
-def plan_kv_cache_backing(
-    kv_cache_config: KVCacheConfig,
-    layout: KVCacheLayout,
-    *,
-    chunk_limit: int,
-    kernel_block_sizes: list[int] | None = None,
-) -> KVBackingPlan:
-    """Map every layer region to a chunk no larger than ``chunk_limit``.
-
-    Regions are virtual byte intervals. Regions from different cache groups
-    that name the same bytes (the layer-compact overlay) share one chunk
-    placement; disjoint regions are packed into chunks in virtual order.
-    """
-    if layout != _SUPPORTED_LAYOUT:
-        raise NotImplementedError(
-            f"The split MPS KV cache requires {_SUPPORTED_LAYOUT.name}, "
-            f"got {layout.name}."
-        )
-    if chunk_limit <= 0:
-        raise ValueError(
-            "No MPS KV cache allocation fits below this device's maxBufferLength"
-        )
-
-    regions = []
-    names_by_interval: dict[tuple[int, int], list[str]] = {}
-    for tensor in kv_cache_config.kv_cache_tensors:
-        if tensor.host_resident:
-            raise NotImplementedError(
-                "Host-resident KV cache tensors are unsupported by the MPS backend."
-            )
-        group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
-        if not spec.has_layer_views:
-            raise NotImplementedError(
-                f"MPS KV cache layer {tensor.layers[0]!r} has no per-layer view."
-            )
-        region_bytes = kv_cache_config.num_blocks_of(tensor) * tensor.block_stride
-        if tensor.layer_stride != region_bytes:
+def _pack_layers(
+    config: KVCacheConfig, chunk_limit: int
+) -> tuple[list[int], dict[int, tuple[int, int]]]:
+    """Return buffer sizes and map each virtual layer start to (buffer, offset)."""
+    # LBNHC gives each layer a contiguous region. Cache groups overlay
+    # identical regions, so pack each interval only once.
+    regions = set()
+    for tensor in config.kv_cache_tensors:
+        stride = tensor.layer_stride
+        if stride > chunk_limit:
             raise ValueError(
-                f"MPS KV cache tensor for {tensor.layers[0]!r} is not layer-compact: "
-                f"layer stride {tensor.layer_stride} != {region_bytes} bytes"
+                f"MPS KV cache region for layer {tensor.layers[0]!r} needs "
+                f"{stride} bytes, which does not fit in one Metal buffer "
+                f"({chunk_limit} bytes on this device). Reduce the KV cache size."
             )
-        kernel_block_size = layer_kernel_block_size(group_id, kernel_block_sizes)
-        for layer_index, name in enumerate(tensor.layers):
-            start = tensor.offset + layer_index * tensor.layer_stride
-            end = start + region_bytes
-            regions.append((name, tensor, spec, kernel_block_size, start, end))
-            names_by_interval.setdefault((start, end), []).append(name)
+        for i in range(len(tensor.layers)):
+            start = tensor.offset + i * stride
+            regions.add((start, start + stride))
 
-    # Overlaid regions must match byte for byte; anything else has no
-    # single layout that the per-layer views can share.
-    ordered = sorted(names_by_interval)
-    previous_end = None
-    for start, end in ordered:
-        if end <= start:
-            raise ValueError(f"MPS KV cache region [{start}, {end}) is empty")
-        if previous_end is not None and start < previous_end:
-            raise ValueError(
-                "MPS KV cache layer regions overlap partially; the split "
-                "allocator needs regions that are disjoint or identical."
-            )
-        if end - start > chunk_limit:
-            names = names_by_interval[(start, end)]
-            shared = f" (shared by {len(names)} layers)" if len(names) > 1 else ""
-            raise ValueError(
-                f"MPS KV cache region for layer {names[0]!r}{shared} needs "
-                f"{end - start} bytes, which does not fit in one Metal buffer "
-                f"({chunk_limit} bytes on this device). Reduce the KV cache "
-                "size or the maximum sequence length."
-            )
+    sizes: list[int] = []
+    placements = {}
+    chunk_start = previous_end = 0
+    for start, end in sorted(regions):
+        if start < previous_end:
+            raise ValueError("MPS KV cache layer regions overlap partially")
+        if not sizes or end - chunk_start > chunk_limit:
+            chunk_start = start
+            sizes.append(0)
+        sizes[-1] = end - chunk_start
+        placements[start] = (len(sizes) - 1, start - chunk_start)
         previous_end = end
-
-    chunks: list[tuple[int, int]] = []
-    chunk_start = chunk_end = None
-    for start, end in ordered:
-        if chunk_start is None:
-            chunk_start, chunk_end = start, end
-        elif end - chunk_start <= chunk_limit:
-            chunk_end = end
-        else:
-            chunks.append((chunk_start, chunk_end))
-            chunk_start, chunk_end = start, end
-    chunks.append((chunk_start, chunk_end))
-
-    placement_by_interval = {}
-    chunk_index = 0
-    for start, end in ordered:
-        while chunks[chunk_index][1] < end:
-            chunk_index += 1
-        chunk, chunk_start = chunks[chunk_index]
-        assert chunk <= start and end <= chunk_start
-        placement_by_interval[(start, end)] = (chunk_index, start - chunk)
-
-    layers = {}
-    for name, tensor, spec, kernel_block_size, start, end in regions:
-        if name in layers:
-            raise ValueError(f"MPS KV cache layer {name!r} is placed twice")
-        chunk, offset = placement_by_interval[(start, end)]
-        layers[name] = LayerPlacement(
-            name=name,
-            tensor=tensor,
-            spec=spec,
-            kernel_block_size=kernel_block_size,
-            start=start,
-            end=end,
-            chunk=chunk,
-            offset=offset,
-        )
-    return KVBackingPlan(tuple(chunks), layers)
+    return sizes, placements
 
 
 def allocate_kv_cache_split(
@@ -196,6 +92,11 @@ def allocate_kv_cache_split(
     """
     if not kv_cache_config.kv_cache_tensors:
         return {}
+    if layout != _SUPPORTED_LAYOUT:
+        raise NotImplementedError(
+            f"The split MPS KV cache requires {_SUPPORTED_LAYOUT.name}, "
+            f"got {layout.name}."
+        )
     if allocate is not None:
         raise NotImplementedError(
             "The split MPS KV cache does not support the upstream ``allocate`` "
@@ -203,41 +104,30 @@ def allocate_kv_cache_split(
         )
     if chunk_limit is None:
         chunk_limit = device_max_buffer_bytes()
-    plan = plan_kv_cache_backing(
-        kv_cache_config,
-        layout,
-        chunk_limit=chunk_limit,
-        kernel_block_sizes=kernel_block_sizes,
-    )
-    buffers = [
-        torch.zeros(end - start, dtype=torch.int8, device=device)
-        for start, end in plan.chunks
-    ]
-    kv_caches: dict[str, torch.Tensor] = {}
-    for name, placement in plan.layers.items():
-        chunk_start, chunk_end = plan.chunks[placement.chunk]
-        (view,) = create_kv_cache_views(
-            buffers[placement.chunk],
-            placement.spec,
-            kv_cache_config.num_blocks_of(placement.tensor),
-            layout,
-            KVCacheTensor(
-                size=chunk_end - chunk_start,
-                layers=[name],
-                layer_stride=placement.tensor.layer_stride,
-                block_stride=placement.tensor.block_stride,
-                offset=placement.offset,
-            ),
-            kernel_block_size=placement.kernel_block_size,
-        )
-        kv_caches[name] = view
+    sizes, placements = _pack_layers(kv_cache_config, chunk_limit)
+    buffers = [torch.zeros(size, dtype=torch.int8, device=device) for size in sizes]
+    kv_caches = {}
+    for tensor in kv_cache_config.kv_cache_tensors:
+        group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+        kernel_block_size = layer_kernel_block_size(group_id, kernel_block_sizes)
+        for i, name in enumerate(tensor.layers):
+            chunk, offset = placements[tensor.offset + i * tensor.layer_stride]
+            (view,) = create_kv_cache_views(
+                buffers[chunk],
+                spec,
+                kv_cache_config.num_blocks_of(tensor),
+                layout,
+                replace(tensor, size=sizes[chunk], layers=[name], offset=offset),
+                kernel_block_size=kernel_block_size,
+            )
+            kv_caches[name] = view
     logger.info(
         "MPS KV cache: %d blocks across %d Metal buffer%s (%.2f GiB total, "
         "largest %.2f GiB)",
         kv_cache_config.num_blocks,
-        len(plan.chunks),
-        "" if len(plan.chunks) == 1 else "s",
-        plan.nbytes / 2**30,
-        max(end - start for start, end in plan.chunks) / 2**30,
+        len(sizes),
+        "" if len(sizes) == 1 else "s",
+        sum(sizes) / 2**30,
+        max(sizes) / 2**30,
     )
     return kv_caches
