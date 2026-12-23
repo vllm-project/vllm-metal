@@ -816,6 +816,7 @@ class TestMetalPlatform:
             ({"sleep", "mps"}, "sleep mode with the PyTorch MPS"),
             ({"moe_offload", "pp"}, "MoE expert offloading with pipeline"),
             ({"turboquant", "diffusion"}, "TurboQuant with diffusion"),
+            ({"masked", "diffusion"}, "masked token ids with diffusion"),
         ],
         ids=lambda value: "+".join(sorted(value)) if isinstance(value, set) else None,
     )
@@ -833,6 +834,7 @@ class TestMetalPlatform:
                 enable_sleep_mode="sleep" in modes,
                 is_diffusion="diffusion" in modes,
                 runner_type="pooling" if "pooling" in modes else "generate",
+                masked_token_ids=[0] if "masked" in modes else None,
             ),
             speculative_config=(
                 SimpleNamespace(
@@ -956,14 +958,6 @@ class TestMetalPlatform:
         config.load_config = LoadConfig(load_format="dummy")
 
         with pytest.raises(NotImplementedError, match="--load-format dummy"):
-            MetalPlatform.check_and_update_config(config)
-
-    def test_mlx_rejects_masked_token_ids(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
-        config = self._platform_config(
-            model_config=SimpleNamespace(masked_token_ids=[0])
-        )
-        with pytest.raises(NotImplementedError, match="masked_token_ids"):
             MetalPlatform.check_and_update_config(config)
 
     @pytest.mark.parametrize("quantization", ["fp8", "fp8_per_tensor", "mxfp4"])

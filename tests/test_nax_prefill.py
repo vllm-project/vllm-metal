@@ -87,6 +87,62 @@ def test_nax_paired_key_halves_match_fp32(nax_prefill, dtype, head_size):
     _assert_close(out, ref, dtype)
 
 
+@pytest.mark.parametrize(("query_sinks", "bias_extent"), [(True, 0), (False, 33)])
+def test_softcap_with_score_terms_stays_tiled(nax_prefill, query_sinks, bias_extent):
+    """Softcap with either per-query score term keeps the tiled prefill path."""
+    out, ref = _run_primitive(
+        [64, 513],
+        mx.bfloat16,
+        interleaved=True,
+        seed=19,
+        query_lens=[1, 256],
+        num_decode_requests=1,
+        num_decode_tokens=1,
+        max_decode_context_len=64,
+        num_query_heads=16,
+        num_kv_heads=4,
+        head_size=128,
+        query_sinks=query_sinks,
+        bias_extent=bias_extent,
+        softcap=3.0,
+    )
+    assert nax_prefill.last_paged_dispatch() == "mixed_prefill_decode"
+    _assert_close(out, ref, mx.bfloat16)
+
+
+@pytest.mark.parametrize(
+    ("head_size", "query_sinks", "extent", "decode"),
+    [
+        (128, True, 0, 0),
+        (128, False, 33, 0),
+        (128, True, 33, 1),
+        (128, True, 7, 1),
+        (256, True, 33, 0),
+        (512, True, 33, 1),
+    ],
+)
+def test_nax_score_terms(nax_prefill, head_size, query_sinks, extent, decode):
+    """Bias uses logical distance, while sinks and bias rows use packed indices."""
+    out, ref = _run_primitive(
+        [129, 95, 130],
+        mx.bfloat16,
+        interleaved=True,
+        seed=17,
+        query_lens=[1, 33, 7],
+        num_decode_requests=decode,
+        num_decode_tokens=decode,
+        max_decode_context_len=129 if decode else 0,
+        num_query_heads=6,
+        num_kv_heads=2,
+        head_size=head_size,
+        query_sinks=query_sinks,
+        bias_extent=extent,
+    )
+    expected = "mixed_nax_prefill_decode" if decode else "nax_prefill"
+    assert nax_prefill.last_paged_dispatch() == expected
+    _assert_close(out, ref, mx.bfloat16)
+
+
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 @pytest.mark.parametrize("head_size", [64, 96, 128, 256, 512])
 @pytest.mark.parametrize("block_size", [8, 16, 32])

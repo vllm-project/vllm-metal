@@ -134,7 +134,6 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     def __init__(
         self,
         offloading_spec,
-        primary_kv_view: memoryview,
         tier_type: str,
         root_dir: str,
         max_size_gib: float | None = None,
@@ -144,6 +143,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         hybrid_layout: str = "",
         **kwargs,
     ) -> None:
+        # kwargs carries the primary tier: primary_kv_view on vLLM 0.35,
+        # parent_ctx on 0.36.
+        # TODO: take parent_ctx by name when the pinned vLLM is 0.36.
         # The factory passes the class name; report "fs" like the CUDA path.
         tier_type = "fs"
         store_dir = prepare_root_dir(root_dir)
@@ -160,9 +162,8 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             )
         super().__init__(
             offloading_spec,
-            primary_kv_view,
-            tier_type,
-            os.path.join(
+            tier_type=tier_type,
+            root_dir=os.path.join(
                 layout_dir, _weights_namespace(gguf_weights_path, checkpoint_dir)
             ),
             **kwargs,
@@ -412,7 +413,14 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         super().submit_store(job_metadata)
 
     def submit_load(self, job_metadata: TransferJob) -> None:
+        # vLLM 0.36 claims a promotion's chunks on the load thread, so its keys
+        # are known only then. Pin every requested key until the job finishes;
+        # a key the claim drops only gets an LRU touch.
+        # TODO: read requested_keys directly when the pinned vLLM is 0.36.
+        keys = getattr(job_metadata, "requested_keys", None)
+        if keys is None:
+            keys = job_metadata.keys
         self._load_job_paths[job_metadata.job_id] = [
-            self.file_mapper.get_file_name(key) for key in job_metadata.keys
+            self.file_mapper.get_file_name(key) for key in keys
         ]
         super().submit_load(job_metadata)
