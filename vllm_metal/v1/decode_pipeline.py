@@ -17,6 +17,8 @@ Invariants the runner must keep (pinned by tests):
 - ``submit()`` defers single-token native greedy or random decode. Only
   greedy decode can share a deferred step with cached text chunks. Finishing
   prompts join the pending rows so they can decode on the next step.
+  When a sample is pending, the mixed gate can admit one new greedy
+  text prompt that fits entirely in the current step.
   No spec/structured-output/pooling/PP/mm work may be in flight.
 - All value-independent bookkeeping (placeholder append, ``generated_tokens``,
   seq-len advance) is done by the runner BEFORE ``submit()``; ``resolve()``
@@ -105,7 +107,13 @@ class SchedulerStepShape:
     def block_reason(self) -> str | None:
         """First step-shape fact that rules the pipeline out, or ``None``."""
         blockers = (
-            (self.has_new_requests, "new requests scheduled"),
+            (
+                self.has_new_requests
+                and not (
+                    self.has_prefill_phase_requests and self.mixed_prefill_eligible
+                ),
+                "new requests scheduled",
+            ),
             (
                 self.has_prefill_phase_requests and not self.mixed_prefill_eligible,
                 "prefill-phase requests",

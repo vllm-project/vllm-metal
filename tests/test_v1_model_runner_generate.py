@@ -33,6 +33,7 @@ from tests.stub_runner import (
     make_state_cache,
     make_stub_runner,
 )
+from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import clear_context, get_context
 from vllm_metal.attention.runtime.families.qwen4 import QWEN4_FAMILY
@@ -4286,6 +4287,68 @@ class TestDeferredDecodeSampleThreading:
             [1],
         ]
 
+    @pytest.mark.parametrize(
+        ("chunk_limit", "turboquant"), [(0, False), (2, False), (2, True)]
+    )
+    def test_mixed_prefill_waits_progressively_and_keeps_sample_order(
+        self, mixed_runner, monkeypatch, chunk_limit, turboquant
+    ):
+        runner = mixed_runner
+        runner.scheduler_config = SimpleNamespace(
+            long_prefill_token_threshold=chunk_limit
+        )
+        runner.vllm_config.cache_config.enable_prefix_caching = False
+        prompt = runner._request_states["p0"]
+        prompt.prompt_len = 34
+        prompt.token_ids = list(range(prompt.prompt_len))
+        runtime = Mock(spec=SDPAPagedAttentionRuntime)
+        runtime.needs_step_context.return_value = False
+        keys = [mx.array(i) for i in range(16)]
+        runtime.kv_cache = Mock(
+            spec=MetalPagedKVCache, turboquant=turboquant, key_caches=keys
+        )
+        runner._paged_attention_runtime = runtime
+        monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **kw: None)
+        logits = mx.eye(4)[mx.array([1, 0, 3])][None, :, :]
+        monkeypatch.setattr(
+            runner,
+            "_target_forward",
+            lambda *a, **k: mr.TargetModelForwardOutput(logits=logits),
+        )
+        waited = []
+        evaluate = mx.eval
+
+        def observe(*arrays):
+            for value in arrays:
+                waited.extend(i for i, key in enumerate(keys) if value is key)
+            return evaluate(*arrays)
+
+        wait = Mock(side_effect=observe)
+        monkeypatch.setattr(mx, "eval", wait)
+        should_drain = bool(chunk_limit) and not turboquant
+        previous = None
+        for offset in range(2, prompt.prompt_len, 2):
+            runner.execute_model(self._mixed_step(offset))
+            final = offset + 2 == prompt.prompt_len
+            if final:
+                # Isolate the wait on the completing sample from the
+                # mandatory resolution of the preceding sample.
+                assert previous.get_output().sampled_token_ids == [[], [1]]
+                previous = None
+                wait.reset_mock()
+            current = runner.sample_tokens(None)
+            assert isinstance(current, mr.MetalAsyncModelRunnerOutput)
+            if previous is not None:
+                assert previous.get_output().sampled_token_ids == [[], [1]]
+            previous = current
+        assert wait.called == should_drain
+        assert previous.get_output().sampled_token_ids == [[3], [1]]
+        if should_drain:
+            assert waited == sorted(waited)
+            assert len(set(waited)) > 1
+        else:
+            assert not waited
+
     def test_mixed_decode_preserves_rows_until_prompt_completion(
         self, mixed_runner, monkeypatch
     ):
@@ -4480,6 +4543,128 @@ class TestDeferredDecodeSampleThreading:
         runner._supports_mm_inputs = False
         runner._multimodal_adapter = Mock(requires_explicit_positions=False)
         assert not runner._evaluate_pipeline_gate(step).eligible
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "fresh",
+            "partial",
+            "replay",
+            "logprobs",
+            "multimodal",
+            "prefix",
+            "vlm",
+            "random",
+            "multiple",
+            "reused",
+            "lora",
+            "already_cached",
+            "resumed",
+        ],
+    )
+    def test_mixed_decode_can_admit_one_complete_plain_prompt(
+        self, mixed_runner, monkeypatch, case
+    ):
+        runner = mixed_runner
+        runner.vllm_config.cache_config.enable_prefix_caching = False
+        monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **kw: None)
+
+        def forward(input_ids, **kwargs):
+            winners = [1, 0, 0] if input_ids.shape[1] == 3 else [2, 0, 3, 0, 0]
+            return mr.TargetModelForwardOutput(
+                logits=mx.eye(4)[mx.array(winners)][None, :, :]
+            )
+
+        monkeypatch.setattr(runner, "_target_forward", forward)
+        step = self._mixed_step(4)
+        fresh = NewRequestData(
+            req_id="fresh",
+            prompt_token_ids=[2, 3],
+            prefill_token_ids=[2, 3],
+            mm_features=[],
+            sampling_params=SamplingParams(temperature=0),
+            pooling_params=None,
+            block_ids=([2],),
+            num_computed_tokens=0,
+            lora_request=None,
+        )
+        step.scheduled_new_reqs = [fresh]
+        step.num_scheduled_tokens["fresh"] = 2
+        step.total_num_scheduled_tokens += 2
+        assert not runner._evaluate_pipeline_gate(step).eligible
+        runner.execute_model(self._mixed_step(2))
+        previous = runner.sample_tokens(None)
+        if case == "partial":
+            step.num_scheduled_tokens["fresh"] = 1
+        elif case == "replay":
+            fresh.num_computed_tokens = 1
+        elif case == "logprobs":
+            fresh.sampling_params = SamplingParams(temperature=0, prompt_logprobs=1)
+        elif case == "multimodal":
+            fresh.prompt_embeds = Mock()
+        elif case == "prefix":
+            runner.vllm_config.cache_config.enable_prefix_caching = True
+        elif case == "vlm":
+            runner._is_vlm = True
+        elif case == "random":
+            fresh.sampling_params = SamplingParams(temperature=0.8)
+        elif case == "multiple":
+            step.scheduled_new_reqs = [fresh, replace(fresh, req_id="fresh2")]
+            step.num_scheduled_tokens["fresh2"] = 2
+        elif case == "reused":
+            runner._awaiting_readmission.add(fresh.req_id)
+        elif case == "lora":
+            fresh.lora_request = Mock()
+        elif case == "already_cached":
+            fresh.req_id = "r0"
+        elif case == "resumed":
+            fresh.prefill_token_ids = [2, 3, 4]
+            step.num_scheduled_tokens["fresh"] = 3
+        if case != "fresh":
+            assert not runner._evaluate_pipeline_gate(step).eligible
+            assert previous.get_output().sampled_token_ids == [[], [1]]
+            return
+        runner.execute_model(step)
+        current = runner.sample_tokens(None)
+        assert isinstance(current, mr.MetalAsyncModelRunnerOutput)
+        assert previous.get_output().sampled_token_ids == [[], [1]]
+        output = current.get_output()
+        assert dict(zip(output.req_ids, output.sampled_token_ids, strict=True)) == {
+            "fresh": [3],
+            "p0": [],
+            "r0": [2],
+        }
+        assert runner._request_states["fresh"].token_ids == [2, 3, 3]
+
+    def test_mixed_gdn_release_drains_before_next_forward(
+        self, mixed_runner, monkeypatch
+    ):
+        runner = mixed_runner
+        runner.hybrid_runtime_plan = make_gdn_hybrid_plan(
+            2,
+            [1],
+            conv_kernel_dim=4,
+            conv_dim=64,
+            num_v_heads=1,
+            value_head_dim=64,
+            key_head_dim=64,
+        )
+        runner.vllm_config.cache_config.enable_prefix_caching = False
+        events = []
+        runtime = runner._paged_attention_runtime
+        monkeypatch.setattr(
+            runtime, "release_requests", lambda ids: events.append(("release", ids))
+        )
+        monkeypatch.setattr(
+            runtime, "materialize_pending_state", lambda: events.append("drain")
+        )
+        monkeypatch.setattr(
+            runner, "_start_paged_forward", lambda *a: events.append("forward")
+        )
+        step = self._mixed_step(2)
+        step.finished_req_ids = {"gone"}
+        runner.execute_model(step)
+        assert events == [("release", {"gone"}), "drain", "forward"]
 
     def test_mixed_gdn_requires_prefix_caching_off(self, mixed_runner):
         runner = mixed_runner

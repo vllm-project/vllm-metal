@@ -151,6 +151,10 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Amortize one outstanding forward over up to 32 chunks. A shorter window
+# leaves more of the wait between adjacent tokens on short overlaps.
+_MIXED_DRAIN_CHUNKS = 32
+
 
 SchedulerMemoryReportingMode: TypeAlias = Literal[
     "paged_attention_layout_budget",
@@ -395,6 +399,7 @@ class _PagedForwardState(NamedTuple):
     # so unsupported models cannot advance seeded RNG on a discarded token).
     intermediate_only: bool = False
     bounded_qsa: bool = False
+    finish_mixed: bool = False
 
 
 class MetalModelRunner:
@@ -1788,7 +1793,8 @@ class MetalModelRunner:
         finally:
             clear_context()
 
-        # Submit to GPU — returns immediately, GPU runs in background.
+        finish_mixed = False
+        # Submit the forward and its cache updates before waiting.
         if has_pooling_work:
             assert pooling_hidden_states is not None
             self._submit_paged_forward_outputs(pooling_hidden_states)
@@ -1810,7 +1816,14 @@ class MetalModelRunner:
             forward_outputs.extend(target_aux_hidden_states)
             if target_hidden_states is not None:
                 forward_outputs.append(target_hidden_states)
+            marker, finish_mixed = self._mixed_prefill_marker(prefill_reqs)
+            if marker is not None:
+                # Capture this layer's write before the runtime makes the
+                # entire cache depend on the final forward outputs.
+                mx.async_eval(marker)
             self._submit_paged_forward_outputs(*forward_outputs)
+            if marker is not None:
+                mx.eval(marker)
 
         # `cu_seqlens` keeps describing the packed hidden states, which the
         # pooler and the Gemma4 MTP proposer index; `logits_layout.cu_seqlens`
@@ -1830,6 +1843,7 @@ class MetalModelRunner:
             num_decode_tokens=num_decode_tokens,
             mm_prefill_deltas=mm_prefill_deltas,
             intermediate_only=intermediate_only,
+            finish_mixed=finish_mixed,
             bounded_qsa=(
                 ctx is not None
                 and ctx.qsa_step_plan is not None
@@ -1854,6 +1868,90 @@ class MetalModelRunner:
             and self._multimodal_adapter is None
         )
 
+    def _mixed_prefill_marker(
+        self, prompts: list[PrefillRequest]
+    ) -> tuple[mx.array | None, bool]:
+        """Select a KV write to wait for, or drain sampling on the final chunk."""
+        if (
+            not prompts
+            or not self._decode_pipeline.step_eligible
+            or self._is_vlm
+            or self.vllm_config.cache_config.enable_prefix_caching
+        ):
+            return None, False
+        from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
+        from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
+
+        runtime = self._paged_attention_runtime
+        if not isinstance(
+            runtime, (SDPAPagedAttentionRuntime, HybridPagedAttentionRuntime)
+        ):
+            return None, False
+        if isinstance(runtime, HybridPagedAttentionRuntime):
+            plan = self.hybrid_runtime_plan
+            if plan is None or plan.family != GDN_FAMILY:
+                return None, False
+        cache = runtime.kv_cache
+        if not isinstance(cache, MetalPagedKVCache) or cache.turboquant:
+            return None, False
+        keys = cache.key_caches
+        # A fresh prompt can finish alongside the ongoing prefill. Only
+        # the latter determines how much work to keep outstanding.
+        cached = [p for p in prompts if p.start_pos]
+        if len(cached) != 1 or len(keys) < 2:
+            return None, False
+        prompt = cached[0]
+        state = self._request_states[prompt.req_id]
+        if len(state.token_ids) != state.prompt_len:
+            return None, False
+        # Use the configured chunk limit so a partial chunk cannot move
+        # the marker backwards. Leave unbounded prefills on their usual path.
+        chunk = self.scheduler_config.long_prefill_token_threshold
+        if chunk <= 0:
+            return None, False
+        left = state.prompt_len - prompt.start_pos - len(prompt.token_ids)
+        if left <= 0:
+            return None, left == 0 and prompt.prompt_len is not None
+        # Allow less overlap as the prompt finishes. Cache layers only
+        # approximate GPU progress because writes can share a backing region.
+        window = _MIXED_DRAIN_CHUNKS * chunk
+        depth = len(keys) * (window - left) // window
+        if depth <= 0:
+            return None, False
+        return keys[depth - 1], False
+
+    def _can_admit_mixed_prompt(self, step: SchedulerOutput) -> bool:
+        """Admit a complete text prompt while a decode sample is pending."""
+        if (
+            len(step.scheduled_new_reqs) != 1
+            or not self._decode_pipeline.has_pending
+            or self._is_vlm
+            or self._is_qwen4_text_path()
+            or self.vllm_config.cache_config.enable_prefix_caching
+        ):
+            return False
+        new = step.scheduled_new_reqs[0]
+        params = new.sampling_params
+        return (
+            new.req_id not in self._request_states
+            and new.req_id not in self._awaiting_readmission
+            and new.req_id not in step.scheduled_cached_reqs.req_ids
+            and new.num_computed_tokens == 0
+            and new.replay_start == 0
+            and not new.mm_features
+            and new.prompt_embeds is None
+            and new.prompt_is_token_ids is None
+            and new.lora_request is None
+            and new.pooling_params is None
+            and bool(new.prompt_token_ids)
+            and new.prompt_len == len(new.prefill_token_ids)
+            and step.num_scheduled_tokens.get(new.req_id) == new.prompt_len
+            and params is not None
+            and params.prompt_logprobs is None
+            and params.structured_outputs is None
+            and SamplingBatch.params_allow_native_greedy([params], [0])
+        )
+
     def _can_defer_mixed_decode(
         self, scheduler_output: SchedulerOutput, decode_ids: list[str]
     ) -> bool:
@@ -1861,8 +1959,11 @@ class MetalModelRunner:
         if (
             not envs.VLLM_METAL_MIXED_DECODE_PIPELINE
             or not decode_ids
-            or scheduler_output.scheduled_new_reqs
             or has_kv_transfer_group()
+            or (
+                scheduler_output.scheduled_new_reqs
+                and not self._can_admit_mixed_prompt(scheduler_output)
+            )
         ):
             return False
         plan = self.hybrid_runtime_plan
@@ -3338,6 +3439,18 @@ class MetalModelRunner:
         self._collect_cached_requests(batch, cached_reqs, scheduler_output)
 
         if self._paged_attention_runtime is not None and batch.has_paged_work():
+            if (
+                evicted_req_ids
+                and self._decode_pipeline.step_eligible
+                and batch.paged_prefill_entries
+                and batch.paged_decode_reqs
+                and self.hybrid_runtime_plan is not None
+                and self.hybrid_runtime_plan.family == GDN_FAMILY
+            ):
+                # Release marks the previous state for a synchronous flush.
+                # Drain it before this forward updates the same arrays, so
+                # returning the preceding sample need not wait for both.
+                self._paged_attention_runtime.materialize_pending_state()
             prefill_pack = self._build_prefill_pack(batch)
             self._lora.prepare_step(
                 self._paged_lora_routing(batch.paged_decode_reqs, prefill_pack)
@@ -3503,10 +3616,10 @@ class MetalModelRunner:
         # Submit now: the token buffer is scheduled right after this step's
         # forward and ahead of the next step's encode, so the deferred
         # resolve is a pure wait on already-queued GPU work.
-        if rows and paged_state.bounded_qsa:
-            # Bounded QSA already synchronizes within the forward. Finish
-            # its short tail here to avoid carrying it into the first pure
-            # decode gap. Keep the same device tokens and backfill order.
+        if rows and (paged_state.bounded_qsa or paged_state.finish_mixed):
+            # Bounded QSA already synchronized within the forward. Other
+            # eligible prefills progressively waited on their KV writes.
+            # Finish the short tail before switching to pure decode.
             mx.eval(tokens)
         else:
             mx.async_eval(tokens)
