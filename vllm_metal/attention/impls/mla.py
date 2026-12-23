@@ -360,14 +360,11 @@ class MLAPagedAttentionWrapper(nn.Module):
         latent_cache: MLAPagedLatentCache,
         ctx: Any,
     ) -> bool:
-        """True when the layer matches the kernel spec and every request is a
-        singleton decode row with cached context (``ctx_len > 1``)."""
-        if self._kernel_mismatch(inner, latent_cache) is not None:
-            return False
-        cu = ctx.cu_seqlens
-        return bool(ctx.context_lens) and all(
-            cu[i + 1] - cu[i] == 1 and ctx_len > 1
-            for i, ctx_len in enumerate(ctx.context_lens)
+        """All queries are singletons, including any freshly scattered prompts."""
+        return (
+            self._kernel_mismatch(inner, latent_cache) is None
+            and bool(ctx.context_lens)
+            and ctx.cu_seqlens[-1] == len(ctx.context_lens)
         )
 
     def _kernel_mismatch(

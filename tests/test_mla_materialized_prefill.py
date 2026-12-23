@@ -847,29 +847,49 @@ def test_mixed_prefill_decode_kernel_matches_sdpa(
     np.testing.assert_allclose(np.array(got2), np.array(ref2), rtol=1e-2, atol=atol)
 
 
-def test_fresh_singleton_stays_off_decode_kernel(
+@pytest.mark.parametrize("past", [(0, 0), (5, 0)], ids=["fresh", "decode-and-fresh"])
+def test_single_query_batch_reads_fresh_slots_in_one_call(
+    monkeypatch: pytest.MonkeyPatch, past: tuple[int, int]
+) -> None:
+    """A fresh one-token prompt must not force per-request cache gathers."""
+    from vllm_metal import metal
+
+    _, cache, wrapper = _make(quantize=True)
+    cache.latent_caches[0] = mx.random.normal(cache.latent_caches[0].shape).astype(
+        mx.float16
+    )
+    x = mx.random.normal((1, 2, _HID)).astype(mx.float16)
+    calls = []
+    kernel = metal.metal_mla_paged_attention
+
+    def record(**kwargs):
+        calls.append(kwargs["q_nope"].shape[0])
+        return kernel(**kwargs)
+
+    def run(enabled: bool) -> mx.array:
+        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", enabled)
+        pac.set_context(_mixed_step_ctx([[3], [1]], [(p, 1) for p in past]))
+        return wrapper(x)
+
+    monkeypatch.setattr(metal, "metal_mla_paged_attention", record)
+    ref = run(False)
+    got = run(True)
+    np.testing.assert_allclose(np.array(got), np.array(ref), atol=2e-2, rtol=1e-2)
+    assert calls == [2]
+
+
+def test_fresh_singletons_reuse_materialized_prefill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fresh singletons (ctx_len == 1) stay off Metal MQA and legacy SDPA batching."""
+    """When another prompt materializes K/V, fresh rows can reuse it."""
     monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
-    inner, _, wrapper = _make(quantize=False, num_blocks=20)
-
-    def fail(*args, **kwargs):
-        pytest.fail("fresh singleton hit decode batch path")
-
-    monkeypatch.setattr("vllm_metal.metal.metal_mla_paged_attention", fail)
-    monkeypatch.setattr(MLAPagedAttentionWrapper, "_absorbed_decode_batch", fail)
-
-    pure_ctx = _mixed_step_ctx([[0]], [(0, 1)])
-    assert not wrapper._can_use_kernel(inner, wrapper._mla_latent_cache, pure_ctx)
-    mixed_ctx = _mixed_step_ctx([[i] for i in range(17)], [(0, 1)] * 16 + [(0, 16)])
-    for ctx in (pure_ctx, mixed_ctx):
-        n_tok = len(ctx.slot_mapping)
-        pac.set_context(ctx)
-        out = wrapper(mx.random.normal((1, n_tok, _HID)).astype(mx.float16))
-        mx.eval(out)
-        assert out.shape == (1, n_tok, _HID)
-        assert ctx.mla_metadata is not None and ctx.mla_metadata.mqa_plan is None
+    _, _, wrapper = _make()
+    ctx = _mixed_step_ctx([[0], [1]], [(0, 1), (0, 16)])
+    pac.set_context(ctx)
+    out = wrapper(mx.random.normal((1, 17, _HID)).astype(mx.float16))
+    mx.eval(out)
+    assert out.shape == (1, 17, _HID)
+    assert ctx.mla_metadata is not None and ctx.mla_metadata.mqa_plan is None
 
 
 def test_quantized_mixed_batch_shared_padded_cache_matches_dense(
