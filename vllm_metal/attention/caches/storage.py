@@ -249,7 +249,7 @@ class KVCacheStorage:
             binding = SimpleNamespace(
                 get_state_shape=lambda spec=spec: spec.shapes,
                 get_state_dtype=lambda spec=spec: spec.dtypes,
-                # vLLM 0.36 drops this field and lays states out from shapes and dtypes.
+                # TODO: call spec.split_states directly when the pinned vLLM is 0.36.
                 state_alignment=getattr(spec, "state_alignment", 1),
             )
             MambaBase.bind_kv_cache(binding, self.tensors[name])
