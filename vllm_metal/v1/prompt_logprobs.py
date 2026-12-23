@@ -207,13 +207,15 @@ class PromptLogprobsTracker:
                 ),
             )
         if window.num_logits > 0:
-            # A request can ask for both, so we score each row once.
-            # prompt_logprobs takes the actual next token and the model's top K.
-            # prompt_logprob_token_ids takes the IDs the caller picked.
+            # A request can ask for either output or both. Score the whole
+            # vocabulary once so both paths can use the same rows.
             scores = compute_prompt_scores(
                 chunk_logits[chunk_offset : chunk_offset + window.num_logits],
                 logprobs_mode,
             )
+
+            # For prompt_logprobs, row p predicts the token at p + 1.
+            # Keep that token's score and rank along with the model's top K.
             if request.accumulator is not None:
                 target = scoring_start_pos + window.first_target
                 targets = prompt_token_ids[target : target + window.num_logits]
@@ -222,6 +224,9 @@ class PromptLogprobsTracker:
                 )
                 request.accumulator.fill(window, chunk)
 
+            # For prompt_logprob_token_ids, look up each ID in the original
+            # score row. The caller can ask for tokens outside the top K
+            # or skip top K altogether.
             if request.requested_token_ids is not None:
                 request.fill_token_id_scores(window, scores)
         if not window.completes:
@@ -243,7 +248,15 @@ def _resolve_num_logprobs(num_logprobs: int, vocab_size: int) -> int:
 def compute_prompt_scores(
     logits_rows: mx.array, logprobs_mode: str = "raw_logprobs"
 ) -> torch.Tensor:
-    """Return one float32 vocabulary row per scored prompt position."""
+    """Return one float32 vocabulary row per scored prompt position.
+
+    A request can ask for the actual next token and top K, specific token
+    IDs, or both. We convert the MLX rows to PyTorch once so both paths
+    can pick their columns from the same CPU tensor.
+
+    In logits mode, return the logits directly. In logprobs mode, apply
+    log-softmax once over the full vocabulary before selecting any columns.
+    """
     mx.eval(logits_rows)
     logits = mlx_to_torch(logits_rows.astype(mx.float32), device="cpu")
     if logprobs_mode in _LOGITS_LOGPROBS_MODES:

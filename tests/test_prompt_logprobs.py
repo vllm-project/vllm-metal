@@ -129,6 +129,20 @@ class TestPromptLogprobsAccumulator:
 
 
 class TestPromptLogprobsTracker:
+    def test_requested_ids_default_to_first_prompt_row(self) -> None:
+        tracker = PromptLogprobsTracker()
+        ids = np.array([[2, 0], [0, 1]], dtype=np.int32)
+        tracker.register("req", num_logprobs=None, requested_token_ids=ids)
+        logits = mx.arange(9, dtype=mx.float32).reshape(3, 3)
+
+        result = tracker.observe_chunk("req", [0, 1, 2], 0, 3, logits, "raw_logits")
+
+        assert result is not None
+        top_k, scores = result
+        assert top_k is None
+        # Rows 0 and 1 predict prompt tokens. Row 2 predicts generation.
+        torch.testing.assert_close(scores, torch.tensor([[2.0, 0.0], [3.0, 4.0]]))
+
     def test_delivers_only_on_the_completing_chunk(self) -> None:
         tracker = PromptLogprobsTracker()
         prompt = [3, 1, 0, 2, 1, 0]
@@ -282,8 +296,14 @@ class TestRunnerWiring:
 
         assert output.prompt_logprobs_dict == {"req-0": tensors}
 
-    @pytest.mark.parametrize("top_k", [None, 1])
-    def test_paged_gather_delivers_on_completing_chunk(self, top_k: int | None) -> None:
+    @pytest.mark.parametrize(
+        ("top_k", "with_ids"),
+        [(1, False), (None, True), (1, True)],
+        ids=["top_k_only", "requested_ids_only", "both"],
+    )
+    def test_paged_gather_delivers_on_completing_chunk(
+        self, top_k: int | None, with_ids: bool
+    ) -> None:
         from vllm.sampling_params import SamplingParams
 
         import vllm_metal.v1.model_runner as mr
@@ -292,11 +312,12 @@ class TestRunnerWiring:
         runner = self._runner()
         prompt = [3, 1, 4, 1, 5, 9]
         vocab = 16
+        ids = np.array([[3, -1], [3, 4]], dtype=np.int32) if with_ids else None
         params = SamplingParams(
             temperature=0,
             prompt_logprobs=top_k,
             prompt_logprob_start=3,
-            prompt_logprob_token_ids=np.array([[3, -1], [3, 4]], dtype=np.int32),
+            prompt_logprob_token_ids=ids,
         )
 
         def _prefill(start: int, end: int, prompt_len: int | None):
@@ -327,12 +348,16 @@ class TestRunnerWiring:
             batch, [_prefill(4, 6, len(prompt))], chunk2, [0, 2], 0
         )
         output = batch.to_model_runner_output()
-        # Requested IDs keep their column order. Padding has zero probability.
         high, low = torch.eye(vocab)[0].log_softmax(-1)[:2]
-        torch.testing.assert_close(
-            output.prompt_token_id_logprobs_dict["req-p"],
-            torch.tensor([[high, -torch.inf], [low, high]]),
-        )
+        if with_ids:
+            # Row 4 ranks ID 4 above ID 3, but we asked for ID 3 first.
+            torch.testing.assert_close(
+                output.prompt_token_id_logprobs_dict["req-p"],
+                torch.tensor([[high, -torch.inf], [low, high]]),
+            )
+        else:
+            assert output.prompt_token_id_logprobs_dict == {}
+
         if top_k is None:
             assert output.prompt_logprobs_dict == {}
         else:
@@ -342,6 +367,9 @@ class TestRunnerWiring:
                 [prompt[4], 3],
                 [prompt[5], 4],
             ]
+            torch.testing.assert_close(
+                tensors.logprobs, torch.tensor([[low, high], [low, high]])
+            )
 
         replay = mr._ExecutionBatch()
         runner._gather_prefill_prompt_logprobs(
