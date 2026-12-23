@@ -1,50 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Weight-only FP8 linear execution on PyTorch-MPS."""
+"""W8A8 E4M3 FP8 linear execution on PyTorch-MPS via ``F.scaled_mm``."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import cast
 
 import torch
-from torch.nn.functional import linear
+from torch.nn.functional import ScalingType, scaled_mm
 from vllm.model_executor.kernels.linear import register_linear_kernel
 from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
     FP8ScaledMMLinearKernel,
     FP8ScaledMMLinearLayerConfig,
 )
-from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-    process_fp8_weight_block_strategy,
-)
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.platforms.interface import PlatformEnum
 
 import vllm_metal.envs as envs
 
+# ModelOpt marks per-channel weights as PER_TOKEN (1, -1); CT and online PTPC
+# use PER_CHANNEL (-1, 1).
+_PER_CHANNEL_SHAPES = (GroupShape.PER_CHANNEL, GroupShape.PER_TOKEN)
 _installed = False
 
 
-def _dequantize_block_weight(
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    block_shape: tuple[int, int],
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    n, k = weight.shape
-    bn, bk = block_shape
-    deq_dtype = dtype if dtype == torch.bfloat16 else torch.float32
-    row_idx = torch.arange(n, device=weight.device) // bn
-    col_idx = torch.arange(k, device=weight.device) // bk
-    expanded_scale = (
-        scale.to(deq_dtype).index_select(0, row_idx).index_select(1, col_idx)
-    )
-    w = weight.to(deq_dtype).mul_(expanded_scale)
-    return w if w.dtype == dtype else w.to(dtype)
+def _scaling_type(c: FP8ScaledMMLinearLayerConfig) -> ScalingType | None:
+    act_gs = c.activation_quant_key.scale.group_shape
+    w_gs = c.weight_quant_key.scale.group_shape
+    if act_gs == GroupShape.PER_TENSOR and w_gs == GroupShape.PER_TENSOR:
+        return ScalingType.TensorWise
+    if act_gs == GroupShape.PER_TOKEN and w_gs in _PER_CHANNEL_SHAPES:
+        return ScalingType.RowWise
+    return None
 
 
 class MPSFp8LinearKernel(FP8ScaledMMLinearKernel):
-    """Weight-only E4M3 FP8 linear kernel for PyTorch-MPS."""
+    """W8A8 E4M3 FP8 linear kernel backed by PyTorch MPS ``F.scaled_mm``."""
 
     @classmethod
     def is_supported(
@@ -58,74 +48,27 @@ class MPSFp8LinearKernel(FP8ScaledMMLinearKernel):
         return True, None
 
     @classmethod
-    def executed_activation_key(
-        cls, activation_quant_key: QuantKey | None
-    ) -> QuantKey | None:
-        del activation_quant_key
-        return None
-
-    @classmethod
     def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
-        del c
+        if _scaling_type(c) is None:
+            return (
+                False,
+                "MPS scaled_mm supports per-tensor or per-token/per-channel W8A8 only.",
+            )
+        n, k = c.weight_shape
+        if n % 16 != 0 or k % 16 != 0:
+            return (
+                False,
+                f"MPS scaled_mm requires N and K divisible by 16, got {(n, k)}.",
+            )
         return True, None
 
     def __init__(
         self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
     ) -> None:
         super().__init__(c, layer_param_names)
-        gs = c.weight_quant_key.scale.group_shape
-        self.block_shape: tuple[int, int] | None = (
-            (gs.row, gs.col) if gs.row > 0 and gs.col > 0 else None
-        )
-
-    @staticmethod
-    def _block_scale_name(layer: torch.nn.Module) -> str:
-        if getattr(layer, "weight_scale_inv", None) is not None:
-            return "weight_scale_inv"
-        return "weight_scale"
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        weight = cast(torch.Tensor, layer.weight)
-        if self.block_shape is not None:
-            scale_name = self._block_scale_name(layer)
-            weight, weight_scale = process_fp8_weight_block_strategy(
-                weight, cast(torch.Tensor, getattr(layer, scale_name))
-            )
-            replace_parameter(layer, "weight", weight.data)
-            replace_parameter(layer, scale_name, weight_scale.data)
-            return
-        # Upstream non-block FP8 loaders transpose weights to (K, N) for
-        # scaled_mm; restore the zero-copy (N, K) view for F.linear.
-        replace_parameter(layer, "weight", weight.data.t())
-        if hasattr(layer, "processed_weight_dims"):
-            del layer.processed_weight_dims
-
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        weight = cast(torch.Tensor, layer.weight)
-        if self.block_shape is not None:
-            scale = cast(torch.Tensor, getattr(layer, self._block_scale_name(layer)))
-            deq_weight = _dequantize_block_weight(
-                weight, scale, self.block_shape, x.dtype
-            )
-            return linear(x, deq_weight, bias)
-        scale = cast(torch.Tensor, layer.weight_scale)
-        if x.dtype == torch.bfloat16:
-            # BF16 shares FP32's exponent range, so scaling the [*, N] output
-            # avoids an [N, K] scale multiply without risking overflow.
-            out = linear(x, weight.to(x.dtype))
-            out = out * scale.reshape(-1).to(out.dtype)
-            if bias is not None:
-                out = out + bias
-            return out
-        # Unscaled FP8 weights reach 448 and can overflow FP16 matmuls;
-        # dequantize in FP32 to avoid overflow and FP16 subnormal loss.
-        deq_weight = (weight.float() * scale.reshape(-1, 1)).to(x.dtype)
-        return linear(x, deq_weight, bias)
+        recipe = _scaling_type(c)
+        assert recipe is not None
+        self.recipe = recipe
 
     def apply_scaled_mm(
         self,
@@ -138,7 +81,23 @@ class MPSFp8LinearKernel(FP8ScaledMMLinearKernel):
         bias: torch.Tensor | None,
         output_shape: list,
     ) -> torch.Tensor:
-        raise NotImplementedError("MPSFp8LinearKernel overrides apply_weights")
+        if self.recipe == ScalingType.RowWise:
+            scale_a = As.reshape(-1, 1)
+            scale_b = Bs.reshape(1, -1)
+        else:
+            scale_a = As.reshape(1)
+            scale_b = Bs.reshape(1)
+        out = scaled_mm(
+            A,
+            B,
+            scale_a=scale_a,
+            scale_recipe_a=self.recipe,
+            scale_b=scale_b,
+            scale_recipe_b=self.recipe,
+            bias=bias,
+            output_dtype=out_dtype,
+        )
+        return out.view(*output_shape)
 
 
 def _static_scaled_fp8_quant(
@@ -170,6 +129,5 @@ def install() -> None:
     import vllm._custom_ops  # noqa: F401
 
     register_linear_kernel(MPSFp8LinearKernel, PlatformEnum.OOT, "fp8")
-    register_linear_kernel(MPSFp8LinearKernel, PlatformEnum.OOT, "fp8_block")
     torch.library.impl("_C::static_scaled_fp8_quant", "MPS")(_static_scaled_fp8_quant)
     _installed = True

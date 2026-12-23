@@ -15,12 +15,11 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
 
 Release wheels include both native launchers and the shared Metal shaders;
 no compiler is needed. Source checkouts use the [development setup](CONTRIBUTING.md#development-setup).
-Use unquantized FP16/BF16 checkpoints, dense E4M3 FP8 checkpoints (`fp8`,
-`modelopt`, or W8A8 FP8 `compressed-tensors`), or online FP8 quantization
-(`--quantization fp8_per_tensor`, `fp8_per_channel`, or `fp8_per_block`).
-FP8 linear layers run weight-only (W8A16) by dequantizing E4M3 weights to the
-activation dtype on MPS; this halves linear weight memory, while decode is
-slower than unquantized BF16. FP8 is not supported on MoE models.
+Use unquantized FP16/BF16 checkpoints, dense E4M3 W8A8 FP8 checkpoints
+(`fp8`, `modelopt`, or per-channel/per-token `compressed-tensors`), or online
+FP8 quantization (`--quantization fp8_per_tensor` or `fp8_per_channel`).
+Supported W8A8 schemes run fused Metal FP8 kernels through PyTorch
+`F.scaled_mm`; blockwise FP8 and quantized MoE models are not supported yet.
 MoE models with SiLU experts and softmax top-k routing run their experts in
 PyTorch operations; decode is slower than on MLX.
 Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,

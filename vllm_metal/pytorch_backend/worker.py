@@ -24,7 +24,6 @@ _SUPPORTED_MPS_QUANTIZATIONS = frozenset(
         "fp8",
         "fp8_per_tensor",
         "fp8_per_channel",
-        "fp8_per_block",
         "modelopt",
         "compressed-tensors",
     }

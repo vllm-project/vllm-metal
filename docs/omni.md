@@ -12,9 +12,10 @@ VLLM_OMNI_TARGET_DEVICE=cpu uv pip install -e '.[omni]'
 ```
 
 Run the commands below from the repository root. Distributed serving is not
-supported. Weight-only E4M3 FP8 quantization (online `--quantization fp8` and
-serialized FP8 checkpoints) is supported on MPS linear layers; other
-quantization formats are not supported.
+supported. W8A8 E4M3 FP8 quantization (online `--quantization fp8` /
+`fp8_per_channel` and per-tensor or per-channel/per-token serialized FP8
+checkpoints) is supported on MPS linear layers; other quantization formats are
+not supported.
 
 ## Qwen3-TTS
 
