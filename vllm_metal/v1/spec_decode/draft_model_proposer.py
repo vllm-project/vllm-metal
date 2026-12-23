@@ -58,8 +58,8 @@ from weakref import WeakValueDictionary
 
 import mlx.core as mx
 from mlx_lm.utils import load_model as mlx_lm_load_model
+from vllm.config import speculative
 from vllm.logger import init_logger
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
 from vllm_metal import envs
 from vllm_metal.attention.context import (
@@ -95,6 +95,11 @@ if TYPE_CHECKING:
     )
     from vllm_metal.v1.spec_decode import SpeculativeDecodeController
     from vllm_metal.v1.spec_decode.proposer import ProposeContext
+
+if hasattr(speculative, "build_dynamic_sd_schedule_lookup"):
+    from vllm.config.speculative import build_dynamic_sd_schedule_lookup
+else:
+    from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
 logger = init_logger(__name__)
 
