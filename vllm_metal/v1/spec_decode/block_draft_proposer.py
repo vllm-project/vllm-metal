@@ -537,14 +537,7 @@ class BlockDraftProposer:
             cache.write_context(committed_features, spans)
             self._valid_ends.update(updates)
 
-        eligible = self.controller.draft_eligible_requests(
-            ctx.decode_reqs,
-            ctx.decode_token_ids,
-            ctx.prefill_reqs,
-            ctx.prefill_token_ids,
-            ctx.prefill_result_modes,
-            ctx.request_states,
-        )
+        eligible = self.controller.draft_eligible_requests(ctx)
         req_ids, anchors, rows, limits, anchor_row_ids = [], [], [], [], []
         if width:
             # The batch runs at its widest limit, so every row must fit that block.

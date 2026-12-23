@@ -152,16 +152,7 @@ class NgramProposer(NoOwnKVProposer):
         if ctx.num_speculative_tokens <= 0:
             return None
 
-        drafting = list(
-            self._controller.draft_eligible_requests(
-                ctx.decode_reqs,
-                ctx.decode_token_ids,
-                ctx.prefill_reqs,
-                ctx.prefill_token_ids,
-                ctx.prefill_result_modes,
-                ctx.request_states,
-            )
-        )
+        drafting = self._controller.draft_eligible_requests(ctx)
         if not drafting:
             return None
 

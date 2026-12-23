@@ -16,6 +16,7 @@ from vllm_metal.v1.spec_decode import (
     SpeculativeDecodeController,
 )
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
 def _state(token_ids: list[int], block_ids: list[int]) -> SimpleNamespace:
@@ -253,14 +254,21 @@ class TestSpecDecodePolicy:
     def test_prefill_eligibility_uses_current_token(self, token_id, eligible) -> None:
         state = _request_state()
         state.sampling_params.update_from_generation_config({}, eos_token_id=2)
-        result = SpeculativeDecodeController().draft_eligible_requests(
+        ctx = ProposeContext(
+            target_hidden_states=None,
             decode_reqs=[],
+            decode_segments=[],
             decode_token_ids=[],
-            prefill_reqs=[SimpleNamespace(req_id="r0")],
+            prefill_reqs=[SimpleNamespace(req_id="r0")],  # type: ignore[list-item]
             prefill_token_ids=[token_id],
             prefill_result_modes=["final"],
-            request_states={"r0": state},
+            request_states={"r0": state},  # type: ignore[dict-item]
+            cu_seqlens=[],
+            num_decode_segments=0,
+            num_speculative_tokens=1,
+            finished_req_ids=set(),
         )
+        result = SpeculativeDecodeController().draft_eligible_requests(ctx)
         assert result == ([("r0", state)] if eligible else [])
 
     def test_empty_scheduled_tokens_are_supported(self) -> None:
