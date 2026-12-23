@@ -1,35 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""N-gram (prompt-lookup) speculative decoding proposer for the Metal paged path.
-
-An :class:`NgramProposer` drafts by matching the longest suffix n-gram of each
-request's committed token history against an earlier occurrence and copying the
-tokens that followed it (vLLM ``method="ngram"``). Unlike
-:class:`vllm_metal.v1.spec_decode.draft_model_proposer.DraftModelProposer` it loads no model
-and keeps no KV cache: the matching is the pure-Python + Numba KMP kernel in
-:mod:`vllm_metal.v1.spec_decode.ngram_matcher`, which this class wraps.
-
-The wrapper's only job is to translate the per-step :class:`ProposeContext` into
-the runtime draft count and per-request token histories that the matcher's
-stateless ``propose`` expects and hand the result back as
-:class:`DraftTokenIds`. The committed history lives in
-``state.token_ids`` (already updated with this step's accepted/sampled tokens by
-the time the runner builds the context).
-
-The one piece of per-request bookkeeping this wrapper does keep: a consecutive-
-miss streak per request, so a request with no exploitable repetition (free-form
-prose, for instance) stops paying the match kernel's per-step scan cost after
-a few misses in a row, with periodic retries in case the content turns
-repetitive later. See ``_record_miss``/``_on_cooldown``.
-
-A lookup match is not itself evidence the request benefits: the target may
-reject every proposed token. ``_resolve_pending`` checks a step's proposal
-against the *next* step's committed history (which already reflects what the
-target actually accepted) to score it as a real hit or a miss, rather than
-trusting the lookup kernel's own optimism.
-
-The verify half is unchanged: drafts are handed back via ``take_draft_token_ids``
-and verified next step by ``SpeculativeDecodeController.verify_greedy``.
-"""
+"""N-gram (prompt-lookup) speculative decoding proposer."""
 
 from __future__ import annotations
 
@@ -55,21 +25,13 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# The match kernel scans a request's whole committed history every decode
-# step whether or not it finds anything -- an O(history length) Numba scan
-# plus an int32 array conversion, paid regardless of outcome.
-# A request whose content has no exploitable repetition (free-form prose,
-# for instance) pays that tax every step for nothing. After this many
-# consecutive misses, stop attempting a request for _COOLDOWN_STEPS steps
-# rather than giving up on it forever -- generation can turn repetitive
-# partway through (e.g. a response that starts as prose and then quotes
-# earlier context), so a permanent cutoff would miss that.
+# Pause lookups after repeated misses so non-repetitive requests skip scans.
 _MAX_CONSECUTIVE_MISSES = 8
 _COOLDOWN_STEPS = 8
 
 
 class NgramProposer(NoOwnKVProposer):
-    """:class:`vllm_metal.v1.spec_decode.proposer.MetalProposer` backed by :class:`NgramMatcher`."""
+    """MetalProposer backed by NgramMatcher with miss-streak throttling."""
 
     def __init__(
         self,
@@ -78,30 +40,12 @@ class NgramProposer(NoOwnKVProposer):
         controller: SpeculativeDecodeController,
     ) -> None:
         self._controller = controller
-        # Per-request consecutive-miss count and, once throttled, remaining
-        # cooldown steps before the next retry. Pruned each step against the
-        # scheduler's own finished-id set, not against absence from
-        # request_states: vLLM can hand a finished id straight back out to a
-        # new request in the same step, and that new request repopulates
-        # request_states under the same id before this wrapper ever sees it.
         self._miss_streak: dict[str, int] = {}
         self._cooldown: dict[str, int] = {}
-        # A lookup match doesn't mean the target accepted any of it. Each
-        # non-empty draft is stashed here (position it starts at, tokens
-        # proposed) and scored against the *next* step's actual committed
-        # history in _resolve_pending, before this step's proposal is
-        # scored as a hit or a miss.
         self._pending: dict[str, tuple[int, tuple[int, ...]]] = {}
-        # The matcher compiles its Numba kernel in the constructor, off the
-        # hot path.
         self._ngram = NgramMatcher(vllm_config)
         spec = vllm_config.speculative_config
         assert spec is not None
-        # Below this many committed tokens, the kernel structurally cannot
-        # match (not enough history to form even the shortest n-gram window)
-        # -- that's not evidence against repetition, just not enough data
-        # yet, so it must not count as a miss. Normalized to a concrete int
-        # by SpeculativeConfig.__post_init__ for method="ngram".
         assert spec.prompt_lookup_min is not None
         self._prompt_lookup_min = spec.prompt_lookup_min
 
@@ -113,8 +57,6 @@ class NgramProposer(NoOwnKVProposer):
             spec.num_speculative_tokens,
         )
 
-    # -- construction --------------------------------------------------------
-
     @classmethod
     def build(
         cls,
@@ -124,42 +66,29 @@ class NgramProposer(NoOwnKVProposer):
     ) -> NgramProposer:
         return cls(vllm_config=vllm_config, controller=controller)
 
-    # -- MetalProposer protocol ---------------------------------------------
-
     def needs_target_hidden_states(
         self,
         decode_segments: Sequence[PagedDecodeSegment],
         *,
         has_final_prefill: bool,
     ) -> bool:
-        # N-gram matches token ids only; it never reads the target's hidden states.
         return False
 
     def release_requests(self, req_ids: set[str]) -> None:
-        # The miss-streak throttle is per-request bookkeeping, not a bounded
-        # resource: a preempted request keeps its counters across resume, and
-        # they are dropped when its id finishes.
+        # Throttle counters survive preemption and clear only when finished.
         del req_ids
 
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
-        # Bookkeeping runs unconditionally, before the num_speculative_tokens
-        # check: a step with drafting disabled still needs finished ids
-        # pruned and pending drafts resolved, or a request id reused in a
-        # disabled step would carry stale throttle state into the next step
-        # where drafting is enabled again.
+        # Run bookkeeping even when drafting is disabled so reused IDs drop stale state.
         self._prune_finished(ctx.finished_req_ids)
         self._resolve_pending(ctx)
 
         if ctx.num_speculative_tokens <= 0:
             return None
 
-        drafting = self._controller.draft_eligible_requests(ctx)
-        if not drafting:
-            return None
-
         drafting = [
             (req_id, state)
-            for req_id, state in drafting
+            for req_id, state in self._controller.draft_eligible_requests(ctx)
             if not self._on_cooldown(req_id)
         ]
         if not drafting:
@@ -177,18 +106,11 @@ class NgramProposer(NoOwnKVProposer):
             if limit is not None and len(draft) > limit:
                 draft = draft[:limit]
                 if not draft:
-                    # Trimmed by a positional or length cap, not by missing
-                    # history: not miss evidence for the cooldown.
                     continue
             if not draft:
-                # A too-short history isn't evidence against repetition --
-                # there just isn't enough of it yet to check.
                 if len(state.token_ids) >= self._prompt_lookup_min:
                     self._record_miss(req_id)
                 continue
-            # Don't score this as a hit yet -- the target hasn't verified it.
-            # _resolve_pending scores it next step against what was actually
-            # accepted.
             self._pending[req_id] = (len(state.token_ids), tuple(draft))
             req_ids.append(req_id)
             draft_token_ids.append(draft)
@@ -210,8 +132,6 @@ class NgramProposer(NoOwnKVProposer):
         remaining = max(0, max_tokens - state.generated_tokens - 1)
         return remaining if cap is None else min(cap, remaining)
 
-    # -- miss-streak throttling ----------------------------------------------
-
     def _on_cooldown(self, req_id: str) -> bool:
         remaining = self._cooldown.get(req_id, 0)
         if remaining <= 0:
@@ -223,28 +143,14 @@ class NgramProposer(NoOwnKVProposer):
         return True
 
     def _record_miss(self, req_id: str) -> None:
-        # Cap rather than clear: once a request has earned a cooldown, a
-        # miss on the very next retry should send it right back into
-        # cooldown, not grant another full _MAX_CONSECUTIVE_MISSES-long
-        # grace period. Only a genuine hit (_resolve_pending finding real
-        # acceptance) fully clears the streak.
+        # Cap rather than reset so a retry miss returns straight to cooldown.
         streak = min(self._miss_streak.get(req_id, 0) + 1, _MAX_CONSECUTIVE_MISSES)
         self._miss_streak[req_id] = streak
         if streak >= _MAX_CONSECUTIVE_MISSES:
             self._cooldown[req_id] = _COOLDOWN_STEPS
 
     def _resolve_pending(self, ctx: ProposeContext) -> None:
-        """Score the previous step's proposals against what was actually
-        accepted, but only for requests whose draft was actually verified
-        this step: present in ``decode_reqs`` *and* the decode_segment for
-        that request carried a non-empty draft. Being in ``decode_reqs``
-        alone isn't enough -- a request can sit there with an empty
-        ``draft_token_ids`` either because no draft was scheduled for it at
-        all (a plain decode row) or because the scheduler padded/dropped a
-        proposed draft on batch admission (see
-        ``SpeculativeDecodeController.active_spec_decode_tokens``). Either
-        way, this step's plain-decode token isn't the verification outcome
-        of the older pending draft, so it must not be scored against it."""
+        """Score pending drafts that were verified this step."""
         if not self._pending:
             return
         verified_req_ids = {
@@ -253,7 +159,7 @@ class NgramProposer(NoOwnKVProposer):
         decode_states = dict(ctx.decode_reqs)
         for req_id in list(self._pending):
             if req_id not in verified_req_ids:
-                continue  # not verified this step; leave pending for later
+                continue
             state = decode_states.get(req_id)
             if state is None:
                 continue
