@@ -467,7 +467,7 @@ NB_MODULE(_paged_ops, m) {
         "relative_bias is an optional [query rows, heads, extent] array in query "
         "dtype: entry d is added after score scaling/softcap at distance d. "
         "Older keys receive zero bias; causal and window masks still apply. "
-        "2-D sinks and relative_bias run on the tiled prefill and GQA decode "
+        "2-D sinks and relative_bias run on NAX or tiled prefill and GQA decode "
         "and verification-window kernels and are rejected with float32 queries.  "
         "mm_prefix_ranges is an optional (query rows, 2) int32 array of "
         "inclusive absolute image-block bounds per query row, (-1, -1) "

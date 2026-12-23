@@ -27,8 +27,6 @@ from vllm_metal.metal import _read_v2_metal_source, get_ops
 logger = init_logger(__name__)
 
 _SPARSE_ATTENTION_SOURCE = _read_v2_metal_source("qsa_sparse_attention.metal")
-# One threadgroup per (row, query head): SIMD_SIZE SIMD groups of SIMD_SIZE
-# lanes, each lane holding head_dim / SIMD_SIZE values.
 _SIMD_SIZE = 32
 QSA_KERNEL_HEAD_SIZES = (64, 96, 128, 192, 256, 512)
 
@@ -59,6 +57,17 @@ def _scale_array(scale: float) -> mx.array:
     return mx.array([scale], dtype=mx.float32)
 
 
+def _pick_heads_per_tg(
+    query_shape: tuple[int, ...], kv_heads: int, num_decode_tokens: int
+) -> int:
+    rows, q_heads, head_dim = query_shape
+    # TODO: Use split-KV to restore decode parallelism when pairing heads.
+    if num_decode_tokens == rows:
+        return 1
+    # Pair only within a KV head and cap the combined head size at 512.
+    return 2 if head_dim <= 256 and q_heads % (2 * kv_heads) == 0 else 1
+
+
 def paged_qsa_attention(
     queries: mx.array,
     k_cache: mx.array,
@@ -70,6 +79,7 @@ def paged_qsa_attention(
     *,
     scale: float,
     group_size: int,
+    num_decode_tokens: int,
 ) -> mx.array:
     """Attend each query row to its selected groups plus its open group.
 
@@ -81,6 +91,11 @@ def paged_qsa_attention(
     """
     rows, q_heads, head_dim = queries.shape
     _, block_size, kv_heads, _ = k_cache.shape
+    heads_per_tg = _pick_heads_per_tg(queries.shape, kv_heads, num_decode_tokens)
+    # Wide accumulators can lower the pipeline's thread limit below 1024.
+    # Use two logical KV stripes per SIMD group to preserve reduction order.
+    simdgroups = 16 if head_dim * heads_per_tg > 256 else 32
+    threads = _SIMD_SIZE * simdgroups
     return _sparse_attention_kernel()(
         inputs=[
             mx.contiguous(queries),
@@ -98,13 +113,15 @@ def paged_qsa_attention(
             ("NUM_Q_HEADS", q_heads),
             ("NUM_KV_HEADS", kv_heads),
             ("GQA_FACTOR", q_heads // kv_heads),
+            ("HEADS_PER_TG", heads_per_tg),
             ("GROUP", group_size),
             ("BLOCK_SIZE", block_size),
             ("TOPK_GROUPS", selected_groups.shape[-1]),
             ("SIMD_SIZE", _SIMD_SIZE),
+            ("NUM_SIMDGROUPS", simdgroups),
         ],
-        grid=(_SIMD_SIZE * _SIMD_SIZE, rows * q_heads, 1),
-        threadgroup=(_SIMD_SIZE * _SIMD_SIZE, 1, 1),
+        grid=(threads, rows * (q_heads // heads_per_tg), 1),
+        threadgroup=(threads, 1, 1),
         output_shapes=[queries.shape],
         output_dtypes=[queries.dtype],
     )[0]
@@ -210,6 +227,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             plan.query_ends,
             scale=inner.scale,
             group_size=self._geometry.compress_ratio,
+            num_decode_tokens=ctx.num_decode_tokens,
         )
         output = output.reshape(1, output.shape[0], -1).astype(queries.dtype)
         return inner.o_proj(output * mx.sigmoid(gate))

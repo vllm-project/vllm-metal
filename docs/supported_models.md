@@ -183,7 +183,7 @@ and refuses image, video and audio input.
 | Qwen3-Next | ✅ | | Hybrid SDPA + GDN linear | 🔵 | `mlx-community/Qwen3-Next-80B-A3B-Instruct-8bit` |
 | LFM2 / LFM2.5 | ✅ | 🔵 | Hybrid SDPA + ShortConv | ✅ | `LiquidAI/LFM2.5-1.2B-Instruct` |
 | LFM3 | 🔵 | | Hybrid full/sliding SDPA + ShortConv | ✅ | `LiquidAI/LFM3-1.7B-MLX-4bit` |
-| Inkling 2 Mini | 🔵 | | Looped relative-position GQA + short convolutions; GQA decode + tiled prefill | ✅ | `thinkingmachines/Inkling-2-Mini` |
+| Inkling 2 Mini | 🔵 | | Looped relative-position GQA + short convolutions, NAX or tiled prefill | ✅ | `thinkingmachines/Inkling-2-Mini` |
 | Qwen4 (35B-A3B) | 🔵 | | Hybrid QSA sparse attention (SDPA at `--max-model-len 2051` or less) + GDN linear (MoE) + per-layer n-gram embedding | ❌ | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` |
 | Nemotron-H (Nemotron 3.5 Lightning) | 🔵 | | Hybrid SDPA + Mamba-2 (MoE) | ❌ | `mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` |
 | Granite 4.0-h-micro | 🔵 | | Hybrid SDPA + Mamba-2 | ❌ | `mlx-community/granite-4.0-h-micro-4bit` |
@@ -230,9 +230,9 @@ Omni and d1 variants require separate integrations.
 
 Inkling 2 Mini supports text generation from the official mixed NVFP4/MXFP8
 checkpoint through MLX-VLM. Each loop visit has separate KV and convolution
-history, including for chunked prefill and prefix reuse. Metal GQA decode and
-tiled prefill read KV pages directly and apply the learned distance bias and
-query-dependent sink. MLX-VLM supplies the model and weight loader. Cache block
+history, including for chunked prefill and prefix reuse. Metal GQA decode, NAX
+prefill, and tiled prefill read KV pages directly and apply the learned distance
+bias and query-dependent sink. MLX-VLM loads the model and weights. Cache block
 sizes 8, 16, and 32 with FP16 or BF16 KV caches are supported. Images,
 speculative decoding (including DSpark), LoRA, pipeline parallelism, KV
 transfer, and TurboQuant are unsupported.
