@@ -476,7 +476,7 @@ class TestMetalPlatform:
             ("mps", False),
         ],
     )
-    def test_validate_request_rejects_prompt_logprob_token_ids(
+    def test_validate_request_prompt_logprob_token_ids(
         self,
         monkeypatch: pytest.MonkeyPatch,
         backend: str,
@@ -485,12 +485,15 @@ class TestMetalPlatform:
         monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
         monkeypatch.setattr(MetalPlatform, "_serves_diffusion", diffusion)
 
+        params = SamplingParams(temperature=0, prompt_logprob_token_ids=[[1]])
+        if backend == "mlx" and not diffusion:
+            MetalPlatform.validate_request({}, params)
+            return
+
         with pytest.raises(
             VLLMValidationError, match="prompt_logprob_token_ids"
         ) as exc_info:
-            MetalPlatform.validate_request(
-                {}, SamplingParams(temperature=0, prompt_logprob_token_ids=[1])
-            )
+            MetalPlatform.validate_request({}, params)
         assert exc_info.value.parameter == "prompt_logprob_token_ids"
 
     @pytest.mark.parametrize(("backend", "start"), [("mlx", 0), ("mlx", 2), ("mps", 2)])

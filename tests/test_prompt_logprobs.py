@@ -12,6 +12,7 @@ from vllm_metal.v1.prompt_logprobs import (
     PromptLogprobsAccumulator,
     PromptLogprobsTracker,
     PromptLogprobsWindow,
+    compute_prompt_scores,
     gather_prompt_logprobs,
     prompt_logprobs_window,
 )
@@ -60,7 +61,9 @@ class TestGatherPromptLogprobs:
             dtype=mx.float16,
         )
 
-        tensors = gather_prompt_logprobs(logits, [1, 0], num_logprobs=2)
+        tensors = gather_prompt_logprobs(
+            compute_prompt_scores(logits), [1, 0], num_logprobs=2
+        )
 
         expected = torch.log_softmax(
             torch.tensor(np.array(logits.astype(mx.float32))), dim=-1
@@ -79,7 +82,9 @@ class TestGatherPromptLogprobs:
     def test_zero_logprobs_keeps_only_the_target_column(self) -> None:
         logits = mx.array([[0.0, 2.0, 1.0]], dtype=mx.float32)
 
-        tensors = gather_prompt_logprobs(logits, [2], num_logprobs=0)
+        tensors = gather_prompt_logprobs(
+            compute_prompt_scores(logits), [2], num_logprobs=0
+        )
 
         assert tensors.logprob_token_ids.shape == (1, 1)
         assert tensors.logprob_token_ids.tolist() == [[2]]
@@ -89,10 +94,9 @@ class TestGatherPromptLogprobs:
         logits = mx.array([[0.0, 1.0, 2.0]], dtype=mx.float32)
 
         tensors = gather_prompt_logprobs(
-            logits,
+            compute_prompt_scores(logits, "raw_logits"),
             [2],
             num_logprobs=1,
-            logprobs_mode="raw_logits",
         )
 
         assert tensors.logprobs[0, 0].item() == pytest.approx(2.0)
@@ -102,9 +106,13 @@ class TestPromptLogprobsAccumulator:
     def test_chunks_fill_disjoint_positions_of_one_tensor_set(self) -> None:
         acc = PromptLogprobsAccumulator(prompt_len=6, num_logprobs=1)
         first = gather_prompt_logprobs(
-            mx.array([[0.0, 1.0], [1.0, 0.0], [0.5, 0.0]]), [1, 0, 1], num_logprobs=1
+            torch.tensor([[0.0, 1.0], [1.0, 0.0], [0.5, 0.0]]).log_softmax(-1),
+            [1, 0, 1],
+            num_logprobs=1,
         )
-        second = gather_prompt_logprobs(mx.array([[2.0, 0.0], [0.0, 2.0]]), [0, 0], 1)
+        second = gather_prompt_logprobs(
+            torch.tensor([[2.0, 0.0], [0.0, 2.0]]).log_softmax(-1), [0, 0], 1
+        )
 
         acc.fill(prompt_logprobs_window(start_pos=0, num_tokens=3, prompt_len=6), first)
         acc.fill(
@@ -140,7 +148,7 @@ class TestPromptLogprobsTracker:
         )
         assert first is None
 
-        final = tracker.observe_chunk(
+        result = tracker.observe_chunk(
             "req-a",
             prompt_token_ids=prompt,
             start_pos=3,
@@ -148,12 +156,16 @@ class TestPromptLogprobsTracker:
             chunk_logits=full_rows[3:6],
             logprobs_mode="raw_logprobs",
         )
-        assert final is not None
+        assert result is not None
+        final, token_scores = result
+        assert final is not None and token_scores is None
         # One row per scored prompt position, column 0 is the prompt token.
         assert final.logprob_token_ids.shape == (len(prompt) - 1, 2)
         assert final.logprob_token_ids[:, 0].tolist() == prompt[1:]
         # Values match a one-shot gather over the same rows.
-        expected = gather_prompt_logprobs(full_rows[:5], prompt[1:], 1)
+        expected = gather_prompt_logprobs(
+            compute_prompt_scores(full_rows[:5]), prompt[1:], 1
+        )
         torch.testing.assert_close(final.logprobs, expected.logprobs)
         assert final.selected_token_ranks.tolist() == (
             expected.selected_token_ranks.tolist()
@@ -180,7 +192,7 @@ class TestPromptLogprobsTracker:
             [[0.0, 1.0, 2.0], [2.0, 0.0, 1.0], [1.0, 2.0, 0.0]], dtype=mx.float32
         )
 
-        tensors = tracker.observe_chunk(
+        result = tracker.observe_chunk(
             "req-b",
             prompt_token_ids=prompt,
             start_pos=0,
@@ -189,13 +201,15 @@ class TestPromptLogprobsTracker:
             logprobs_mode="raw_logprobs",
         )
 
+        assert result is not None
+        tensors, _ = result
         assert tensors is not None
         assert tensors.logprob_token_ids.tolist() == expected_token_ids
 
     def test_one_token_prompt_delivers_empty_tensors(self) -> None:
         tracker = PromptLogprobsTracker()
         tracker.register("req-c", 2)
-        tensors = tracker.observe_chunk(
+        result = tracker.observe_chunk(
             "req-c",
             prompt_token_ids=[5],
             start_pos=0,
@@ -204,6 +218,8 @@ class TestPromptLogprobsTracker:
             logprobs_mode="raw_logprobs",
         )
 
+        assert result is not None
+        tensors, _ = result
         assert tensors is not None
         assert tensors.logprob_token_ids.shape == (0, 3)
 
@@ -225,7 +241,7 @@ class TestPromptLogprobsTracker:
         assert not tracker.wants("req-e")
 
         tracker.register("req-e", 0)
-        tensors = tracker.observe_chunk(
+        result = tracker.observe_chunk(
             "req-e",
             prompt_token_ids=[1, 2],
             start_pos=0,
@@ -234,6 +250,8 @@ class TestPromptLogprobsTracker:
             logprobs_mode="raw_logprobs",
         )
 
+        assert result is not None
+        tensors, _ = result
         assert tensors is not None
         assert tensors.logprob_token_ids.shape == (1, 1)
 
@@ -257,14 +275,15 @@ class TestRunnerWiring:
 
         batch = mr._ExecutionBatch()
         batch.add_output("req-0", [1])
-        tensors = gather_prompt_logprobs(mx.zeros((1, 8)), [3], num_logprobs=1)
+        tensors = gather_prompt_logprobs(torch.zeros((1, 8)), [3], num_logprobs=1)
         batch.prompt_logprobs_dict["req-0"] = tensors
 
         output = batch.to_model_runner_output()
 
         assert output.prompt_logprobs_dict == {"req-0": tensors}
 
-    def test_paged_gather_delivers_on_completing_chunk(self) -> None:
+    @pytest.mark.parametrize("top_k", [None, 1])
+    def test_paged_gather_delivers_on_completing_chunk(self, top_k: int | None) -> None:
         from vllm.sampling_params import SamplingParams
 
         import vllm_metal.v1.model_runner as mr
@@ -274,7 +293,10 @@ class TestRunnerWiring:
         prompt = [3, 1, 4, 1, 5, 9]
         vocab = 16
         params = SamplingParams(
-            temperature=0, prompt_logprobs=1, prompt_logprob_start=3
+            temperature=0,
+            prompt_logprobs=top_k,
+            prompt_logprob_start=3,
+            prompt_logprob_token_ids=np.array([[3, -1], [3, 4]], dtype=np.int32),
         )
 
         def _prefill(start: int, end: int, prompt_len: int | None):
@@ -298,14 +320,28 @@ class TestRunnerWiring:
             batch, [_prefill(2, 4, None)], chunk1, [0, 2], 0
         )
         assert batch.prompt_logprobs_dict == {}
+        assert batch.prompt_token_id_logprobs_dict == {}
 
         chunk2 = logits[None, 4:6]
         runner._gather_prefill_prompt_logprobs(
             batch, [_prefill(4, 6, len(prompt))], chunk2, [0, 2], 0
         )
-        tensors = batch.prompt_logprobs_dict["req-p"]
-        # Rows 3 and 4 score the next prompt tokens. Row 5 predicts generation.
-        assert tensors.logprob_token_ids.tolist() == [[prompt[4], 3], [prompt[5], 4]]
+        output = batch.to_model_runner_output()
+        # Requested IDs keep their column order. Padding has zero probability.
+        high, low = torch.eye(vocab)[0].log_softmax(-1)[:2]
+        torch.testing.assert_close(
+            output.prompt_token_id_logprobs_dict["req-p"],
+            torch.tensor([[high, -torch.inf], [low, high]]),
+        )
+        if top_k is None:
+            assert output.prompt_logprobs_dict == {}
+        else:
+            tensors = output.prompt_logprobs_dict["req-p"]
+            # Rows 3 and 4 score the next prompt tokens. Row 5 predicts generation.
+            assert tensors.logprob_token_ids.tolist() == [
+                [prompt[4], 3],
+                [prompt[5], 4],
+            ]
 
         replay = mr._ExecutionBatch()
         runner._gather_prefill_prompt_logprobs(
@@ -316,6 +352,7 @@ class TestRunnerWiring:
             0,
         )
         assert replay.prompt_logprobs_dict == {}
+        assert replay.prompt_token_id_logprobs_dict == {}
 
     def test_paged_gather_rejects_pruned_segment_rows(self) -> None:
         from vllm.sampling_params import SamplingParams

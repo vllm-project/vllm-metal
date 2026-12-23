@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 import mlx.core as mx
+import numpy as np
 import torch
 from vllm.v1.outputs import LogprobsTensors
 
@@ -70,21 +71,75 @@ class PromptLogprobsAccumulator:
         self.tensors.selected_token_ranks[start:end].copy_(chunk.selected_token_ranks)
 
 
-class PromptLogprobsTracker:
-    """Keep partial scores across preemption and deliver them once per request.
+@dataclass
+class _PromptRequest:
+    # How many top tokens to return alongside the actual one (prompt_logprobs).
+    # 0 keeps just the actual token, -1 keeps the whole vocabulary, and
+    # None skips this output.
+    num_logprobs: int | None
 
-    ``_active`` maps request IDs to (num_logprobs, scoring_start_pos).
-    """
+    # With prompt_logprob_start=3, we use row 3 to score the token at position 4.
+    scoring_start_pos: int
+
+    # If the caller passes [3, 7] as the first row of prompt_logprob_token_ids,
+    # we read vocabulary columns 3 and 7 from the first scored row (row 3 above).
+    requested_token_ids: np.ndarray | None
+
+    # When prompt_logprobs is set, we build RequestOutput.prompt_logprobs
+    # one chunk at a time. For each row we keep the actual next token's
+    # score and rank, plus the top K token IDs and their scores.
+    accumulator: PromptLogprobsAccumulator | None = None
+
+    # With prompt_logprob_token_ids, we fill RequestOutput.prompt_token_id_logprobs
+    # in the same shape and order as requested_token_ids. At [i, j] we store
+    # the score for requested_token_ids[i, j], or -inf for padding (-1).
+    token_id_scores: torch.Tensor | None = None
+
+    def fill_token_id_scores(
+        self, window: PromptLogprobsWindow, scores: torch.Tensor
+    ) -> None:
+        """Gather the requested vocabulary columns for this chunk's rows."""
+        assert self.requested_token_ids is not None
+
+        # Allocate once, when the first scored chunk arrives. Earlier chunks
+        # may fall entirely before scoring_start_pos.
+        if self.token_id_scores is None:
+            if window.start_pos != 0:
+                raise RuntimeError("Missing initial prompt token ID scores")
+            self.token_id_scores = scores.new_empty(self.requested_token_ids.shape)
+        rows = slice(window.start_pos, window.start_pos + window.num_logits)
+        ids = torch.tensor(
+            self.requested_token_ids[rows], dtype=torch.long, device="cpu"
+        )
+        # gather needs a valid column index. Read column 0 for padding (-1),
+        # then replace those scores with -inf.
+        dest = self.token_id_scores[rows]
+        torch.gather(scores, 1, ids.clamp_min(0), out=dest)
+        dest.masked_fill_(ids < 0, -torch.inf)
+
+
+class PromptLogprobsTracker:
+    """Keep partial scores across preemption and deliver them once per request."""
 
     def __init__(self) -> None:
-        self._active: dict[str, tuple[int, int]] = {}
-        self._in_progress: dict[str, PromptLogprobsAccumulator] = {}
+        self._active: dict[str, _PromptRequest] = {}
 
     def register(
-        self, req_id: str, num_logprobs: int, *, scoring_start_pos: int = 0
+        self,
+        req_id: str,
+        num_logprobs: int | None,
+        *,
+        scoring_start_pos: int = 0,
+        requested_token_ids: np.ndarray | None = None,
     ) -> None:
-        """Track top-K scores starting with the token at ``scoring_start_pos + 1``."""
-        self._active[req_id] = (num_logprobs, scoring_start_pos)
+        """Track top-K and/or explicit IDs from prompt row ``scoring_start_pos``.
+
+        Re-registering an active ``req_id`` after preemption during prefill
+        preserves the original scoring settings and all scores collected so far.
+        """
+        self._active.setdefault(
+            req_id, _PromptRequest(num_logprobs, scoring_start_pos, requested_token_ids)
+        )
 
     def wants(self, req_id: str) -> bool:
         """Whether *req_id* still needs prompt logprobs."""
@@ -102,7 +157,7 @@ class PromptLogprobsTracker:
         num_tokens: int,
         chunk_logits: mx.array,
         logprobs_mode: str,
-    ) -> LogprobsTensors | None:
+    ) -> tuple[LogprobsTensors | None, torch.Tensor | None] | None:
         """Score one prefill chunk's logits rows against the prompt.
 
         ``prompt_token_ids`` spans the full prompt. The chunk has ``num_tokens`` rows
@@ -122,7 +177,8 @@ class PromptLogprobsTracker:
                4        | 3 |     7      |       . ... .       | gen    |     -
         ```
         """
-        num_logprobs, scoring_start_pos = self._active[req_id]
+        request = self._active[req_id]
+        scoring_start_pos = request.scoring_start_pos
 
         # Start reading chunk_logits at chunk_offset. With 16 cached tokens
         # and scoring_start_pos=19, skip only rows 16..18 of the full prompt.
@@ -130,8 +186,11 @@ class PromptLogprobsTracker:
         if chunk_offset >= num_tokens:  # The whole chunk precedes scoring.
             return None
 
-        # The window counts from scoring_start_pos. Rows 3..6 score P4..P7.
+        # Both output buffers start at scoring_start_pos. In the example
+        # above, prompt rows 3..6 score P4..P7 and fill buffer rows 0..3.
         window_start = start_pos + chunk_offset - scoring_start_pos
+        # Count the last prompt row when checking whether prefill is done.
+        # The window excludes it from num_logits because it predicts generation.
         window_len = num_tokens - chunk_offset
         scoring_prompt_len = len(prompt_token_ids) - scoring_start_pos
 
@@ -140,52 +199,64 @@ class PromptLogprobsTracker:
             num_tokens=window_len,
             prompt_len=scoring_prompt_len,
         )
-        accumulator = self._in_progress.get(req_id)
-        if accumulator is None:
-            accumulator = PromptLogprobsAccumulator(
+        if request.num_logprobs is not None and request.accumulator is None:
+            request.accumulator = PromptLogprobsAccumulator(
                 prompt_len=scoring_prompt_len,
                 num_logprobs=_resolve_num_logprobs(
-                    num_logprobs, int(chunk_logits.shape[-1])
+                    request.num_logprobs, int(chunk_logits.shape[-1])
                 ),
             )
-            self._in_progress[req_id] = accumulator
         if window.num_logits > 0:
-            target = scoring_start_pos + window.first_target  # Full prompt index.
-            targets = prompt_token_ids[target : target + window.num_logits]
-            chunk = gather_prompt_logprobs(
+            # A request can ask for both, so we score each row once.
+            # prompt_logprobs takes the actual next token and the model's top K.
+            # prompt_logprob_token_ids takes the IDs the caller picked.
+            scores = compute_prompt_scores(
                 chunk_logits[chunk_offset : chunk_offset + window.num_logits],
-                targets,
-                accumulator.num_logprobs,
-                logprobs_mode=logprobs_mode,
+                logprobs_mode,
             )
-            accumulator.fill(window, chunk)
+            if request.accumulator is not None:
+                target = scoring_start_pos + window.first_target
+                targets = prompt_token_ids[target : target + window.num_logits]
+                chunk = gather_prompt_logprobs(
+                    scores, targets, request.accumulator.num_logprobs
+                )
+                request.accumulator.fill(window, chunk)
+
+            if request.requested_token_ids is not None:
+                request.fill_token_id_scores(window, scores)
         if not window.completes:
             return None
-        del self._in_progress[req_id]
-        self._active.pop(req_id, None)
-        return accumulator.tensors
+        del self._active[req_id]
+        top_k = request.accumulator.tensors if request.accumulator is not None else None
+        return top_k, request.token_id_scores
 
     def discard(self, req_ids: set[str] | list[str]) -> None:
         """Drop prompt-logprobs state for finished or aborted requests."""
         for req_id in req_ids:
             self._active.pop(req_id, None)
-            self._in_progress.pop(req_id, None)
 
 
 def _resolve_num_logprobs(num_logprobs: int, vocab_size: int) -> int:
     return vocab_size if num_logprobs == -1 else num_logprobs
 
 
-def gather_prompt_logprobs(
-    logits_rows: mx.array,
-    target_token_ids: list[int],
-    num_logprobs: int,
-    logprobs_mode: str = "raw_logprobs",
-) -> LogprobsTensors:
-    """Score ``target_token_ids`` against ``logits_rows`` (one row per target).
+def compute_prompt_scores(
+    logits_rows: mx.array, logprobs_mode: str = "raw_logprobs"
+) -> torch.Tensor:
+    """Return one float32 vocabulary row per scored prompt position."""
+    mx.eval(logits_rows)
+    logits = mlx_to_torch(logits_rows.astype(mx.float32), device="cpu")
+    if logprobs_mode in _LOGITS_LOGPROBS_MODES:
+        return logits
+    return Sampler.compute_logprobs(logits)
 
-    Uses vLLM's own ``Sampler.compute_logprobs`` / ``gather_logprobs`` so the
-    returned tensors carry the same layout as the sampled-token logprobs:
+
+def gather_prompt_logprobs(
+    scores: torch.Tensor, target_token_ids: list[int], num_logprobs: int
+) -> LogprobsTensors:
+    """Gather the target and top-K candidates from each vocabulary row.
+
+    vLLM's ``Sampler.gather_logprobs`` preserves the sampled-token layout:
     column 0 is the target token, the rest are the top-``num_logprobs``
     alternatives, and ``selected_token_ranks`` holds the target's 1-based rank.
 
@@ -200,17 +271,10 @@ def gather_prompt_logprobs(
     Position 6 |    P7    |  Top 1   |  Top 2   | ... |  Top K
     ```
     """
-    if logits_rows.ndim != 2 or logits_rows.shape[0] != len(target_token_ids):
+    if scores.ndim != 2 or scores.shape[0] != len(target_token_ids):
         raise ValueError(
-            "logits_rows must be (num_targets, vocab); got shape "
-            f"{tuple(logits_rows.shape)} for {len(target_token_ids)} targets"
+            "scores must be (num_targets, vocab); got shape "
+            f"{tuple(scores.shape)} for {len(target_token_ids)} targets"
         )
-    mx.eval(logits_rows)
-    logits = mlx_to_torch(logits_rows.astype(mx.float32), device="cpu")
-    scores = (
-        logits
-        if logprobs_mode in _LOGITS_LOGPROBS_MODES
-        else Sampler.compute_logprobs(logits)
-    )
     targets = torch.tensor(target_token_ids, dtype=torch.int64)
     return Sampler.gather_logprobs(scores, num_logprobs, targets)

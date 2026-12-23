@@ -267,6 +267,7 @@ class _ExecutionBatch:
     # Completed prompt-logprobs tensors, delivered on the step that finishes
     # each requesting prompt (the vLLM v1 ``prompt_logprobs_dict`` contract).
     prompt_logprobs_dict: dict[str, LogprobsTensors] = field(default_factory=dict)
+    prompt_token_id_logprobs_dict: dict[str, torch.Tensor] = field(default_factory=dict)
 
     def add_output(
         self,
@@ -311,6 +312,7 @@ class _ExecutionBatch:
             sampled_token_ids=self.sampled_tokens,
             logprobs=self.merged_logprobs(),
             prompt_logprobs_dict=dict(self.prompt_logprobs_dict),
+            prompt_token_id_logprobs_dict=dict(self.prompt_token_id_logprobs_dict),
             pooler_output=self.pooler_outputs,
         )
 
@@ -2261,10 +2263,7 @@ class MetalModelRunner:
     ) -> None:
         """Score this step's prefill chunks for prompt-logprobs requests.
 
-        Feeds each requesting chunk's logits rows to the tracker; a request's
-        completed tensors land in ``batch.prompt_logprobs_dict`` on the chunk
-        that finishes its prompt, which is the step the engine expects them
-        (``ModelRunnerOutput.prompt_logprobs_dict``).
+        Deliver top-K and explicit-ID scores independently on the last chunk.
         """
         for i, prefill in enumerate(prefill_reqs):
             if not self._prompt_logprobs_tracker.wants(prefill.req_id):
@@ -2291,7 +2290,7 @@ class MetalModelRunner:
                 )
             state = self._request_states[prefill.req_id]
             prompt_token_ids = full_prompt[: state.prompt_len]
-            tensors = self._prompt_logprobs_tracker.observe_chunk(
+            result = self._prompt_logprobs_tracker.observe_chunk(
                 prefill.req_id,
                 prompt_token_ids=prompt_token_ids,
                 start_pos=prefill.start_pos,
@@ -2299,8 +2298,13 @@ class MetalModelRunner:
                 chunk_logits=logits[0, seg_start:seg_end, :],
                 logprobs_mode=self.model_config.logprobs_mode,
             )
+            if result is None:
+                continue
+            tensors, token_id_scores = result
             if tensors is not None:
                 batch.prompt_logprobs_dict[prefill.req_id] = tensors
+            if token_id_scores is not None:
+                batch.prompt_token_id_logprobs_dict[prefill.req_id] = token_id_scores
 
     def _register_new_request_mm_features(
         self, req_id: str, new_req: NewRequestData
@@ -2845,15 +2849,23 @@ class MetalModelRunner:
             self._state_block_ids_by_req[req_id] = self._copy_state_block_ids(
                 new_req.block_ids
             )
-        # Prompt logprobs are still owed only while no output exists.
-        if (
+
+        # A request preempted during prefill still needs prompt scores.
+        # Once generation starts, the runner has already returned prompt
+        # scores to the engine. It must not return them again, even if
+        # KV needs to be recomputed after preemption.
+        has_only_prompt_tokens = len(state.token_ids) == state.prompt_len
+        requested_token_ids = sampling_params.prompt_logprob_token_ids
+        wants_prompt_scores = (
             sampling_params.prompt_logprobs is not None
-            and len(state.token_ids) == state.prompt_len
-        ):
+            or requested_token_ids is not None
+        )
+        if has_only_prompt_tokens and wants_prompt_scores:
             self._prompt_logprobs_tracker.register(
                 req_id,
                 sampling_params.prompt_logprobs,
                 scoring_start_pos=sampling_params.prompt_logprob_start or 0,
+                requested_token_ids=requested_token_ids,
             )
         return state
 
