@@ -53,30 +53,42 @@ class ByteRange:
 
 
 class ExpertStore:
-    """Byte-bounded LRU cache of decoded experts, read from files on a miss."""
+    """Byte-bounded expert caches: one LRU per layer, the rest shared.
 
-    def __init__(self, cache_bytes: int, stack_bytes: int) -> None:
+    A layer keeps what it last read, so a cache below one step still hits.
+    """
+
+    def __init__(self, cache_bytes: int, stack_bytes: int, num_layers: int = 1) -> None:
         self._cache_bytes = cache_bytes
-        # A prefill can need every expert in one layer. Its decoded experts
-        # survive eviction until MLX materializes their stacked projections.
+        self._num_layers = max(1, num_layers)
+        # Prefill can need every expert of a layer; its values outlive eviction.
         self.reserved_bytes = max(cache_bytes, stack_bytes) + stack_bytes
-        self._entries: OrderedDict[Hashable, tuple[Any, int]] = OrderedDict()
+        self._private: dict[int, OrderedDict[Hashable, tuple[Any, int]]] = {}
+        self._private_bytes: dict[int, int] = {}
+        self._shared: OrderedDict[Hashable, tuple[Any, int]] = OrderedDict()
+        self._shared_bytes = 0
+        # Bytes each layer read in its last call: bounds that layer's cache.
+        self._step_bytes: dict[int, int] = {}
         self._handles: dict[Path, int] = {}
         self._pool = ThreadPoolExecutor(max_workers=READ_THREADS)
         self.bytes = 0
         self.hits = 0
         self.misses = 0
 
+    def observe_step(self, layer: int, step_bytes: int) -> None:
+        """Record the bytes ``layer`` reads per call, all projections included."""
+        self._step_bytes[layer] = step_bytes
+
     def fetch(
-        self, stack: OffloadedExpertStack, experts: list[int]
+        self, stack: OffloadedExpertStack, experts: list[int], layer: int = 0
     ) -> Callable[[], list[Any]]:
         """Start reading the ``stack``'s uncached ``experts``.
 
-        The returned function waits for the reads, caches each expert as the
-        ``stack`` decodes it, and returns every expert in order.
+        The returned function waits, caches each expert as ``stack`` decodes
+        it, and returns every expert in order. ``layer`` is its MoE layer.
         """
         keys = [(stack, expert) for expert in experts]
-        values = {key: self._get(key) for key in keys}
+        values = {key: self._get(layer, key) for key in keys}
         ranges = {
             key: stack.byte_ranges_in_file(key[1])
             for key, value in values.items()
@@ -89,8 +101,7 @@ class ExpertStore:
                 value, nbytes = stack.decode(key[1], list(islice(raws, len(pieces))))
                 # Cached only once decoded, so a failed read is retried.
                 values[key] = value
-                self._entries[key] = (value, nbytes)
-                self.bytes += nbytes
+                self._retain(layer, key, value, nbytes)
                 self.misses += 1
             # The returned values outlive their eviction until the layer
             # stacks them.
@@ -100,7 +111,11 @@ class ExpertStore:
         return wait
 
     def clear(self) -> None:
-        self._entries.clear()
+        self._shared.clear()
+        self._shared_bytes = 0
+        self._private.clear()
+        self._private_bytes.clear()
+        self._step_bytes.clear()
         self.bytes = 0
 
     def close(self) -> None:
@@ -111,17 +126,61 @@ class ExpertStore:
         self._handles.clear()
         self.clear()
 
-    def _get(self, key: Hashable) -> Any | None:
-        if key not in self._entries:
+    def _get(self, layer: int, key: Hashable) -> Any | None:
+        private = self._private.get(layer)
+        if private is not None and key in private:
+            self.hits += 1
+            private.move_to_end(key)
+            return private[key][0]
+        if key not in self._shared:
             return None
         self.hits += 1
-        self._entries.move_to_end(key)
-        return self._entries[key][0]
+        value, nbytes = self._shared.pop(key)
+        self._shared_bytes -= nbytes
+        self.bytes -= nbytes
+        # A layer's own recent expert wins a place in its private cache.
+        self._retain(layer, key, value, nbytes)
+        return value
+
+    def _retain(self, layer: int, key: Hashable, value: Any, nbytes: int) -> None:
+        private = self._private.setdefault(layer, OrderedDict())
+        previous = private.get(key)
+        if previous is not None:
+            self._private_bytes[layer] -= previous[1]
+            self.bytes -= previous[1]
+        private[key] = (value, nbytes)
+        self._private_bytes[layer] = self._private_bytes.get(layer, 0) + nbytes
+        self.bytes += nbytes
+        self._spill(layer)
+
+    def _spill(self, layer: int) -> None:
+        """Move the entries beyond a layer's private budget to the shared LRU."""
+        private = self._private[layer]
+        size = self._private_bytes[layer]
+        budget = self._private_budget(layer)
+        while size > budget and private:
+            key, (value, nbytes) = private.popitem(last=False)
+            size -= nbytes
+            self._shared[key] = (value, nbytes)
+            self._shared_bytes += nbytes
+        self._private_bytes[layer] = size
+
+    def _private_budget(self, layer: int) -> int:
+        """Bytes ``layer`` may keep before its entries share a cache."""
+        fair = self._cache_bytes // self._num_layers
+        step_bytes = self._step_bytes.get(layer)
+        if not step_bytes:
+            return fair
+        return min(step_bytes, fair)
 
     def _trim(self) -> None:
         """Evict the least recently used entries down to the budget."""
-        while self.bytes > self._cache_bytes:
-            _, (_, nbytes) = self._entries.popitem(last=False)
+        for layer in list(self._private):
+            self._spill(layer)
+        reserved = sum(self._private_budget(layer) for layer in self._private)
+        while self._shared_bytes > self._cache_bytes - reserved:
+            _, (_, nbytes) = self._shared.popitem(last=False)
+            self._shared_bytes -= nbytes
             self.bytes -= nbytes
 
     def _read_all(self, pieces: list[ByteRange]) -> Iterator[bytes]:
@@ -189,10 +248,10 @@ class OffloadedSwitchLinear(nn.Module):
     def num_experts(self) -> int:
         return self.expert_stack.num_experts
 
-    def load(self, touched: list[int], store: ExpertStore) -> None:
+    def load(self, touched: list[int], store: ExpertStore, layer: int) -> None:
         """Start fetching the ``touched`` experts from ``store``; ``__call__``
         waits for them."""
-        self._pending = store.fetch(self.expert_stack, touched)
+        self._pending = store.fetch(self.expert_stack, touched, layer)
 
     def __call__(
         self, x: mx.array, indices: mx.array, sorted_indices: bool = False
@@ -216,14 +275,20 @@ class OffloadedSwitchLayer:
     """
 
     _store: ExpertStore
+    # Index of this layer in the model's MoE layers, for its private cache.
+    _layer_index: int
 
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
         projections = _offloaded_projections(self)
         # Routing must be known on the host to pick the experts to read.
         touched = np.unique(np.asarray(indices)).tolist()
+        self._store.observe_step(
+            self._layer_index,
+            len(touched) * sum(p.expert_stack.expert_bytes for p in projections),
+        )
         # Every projection starts its reads before any waits on them.
         for projection in projections:
-            projection.load(touched, self._store)
+            projection.load(touched, self._store, self._layer_index)
         compact = mx.zeros((projections[0].num_experts,), dtype=indices.dtype)
         compact[mx.array(touched)] = mx.arange(len(touched), dtype=indices.dtype)
         try:
@@ -304,11 +369,12 @@ def offload_experts(
         )
         for layer in layers.values()
     )
-    store = ExpertStore(cache_bytes, stack_bytes)
-    for layer in layers.values():
+    store = ExpertStore(cache_bytes, stack_bytes, num_layers=len(layers))
+    for index, layer in enumerate(layers.values()):
         # In place: the layer keeps its children, so parameter paths hold.
         layer.__class__ = _OFFLOADED_LAYERS[type(layer)]
         layer._store = store
+        layer._layer_index = index
     files = {piece.path for s in stacks.values() for piece in s.byte_ranges_in_file(0)}
     logger.info(
         "MoE expert offloading: %d layers stream experts from %s with a "

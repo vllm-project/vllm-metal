@@ -31,11 +31,13 @@ one copy of that layer for the stacked projections.
 
 ## Choosing the cache size
 
-The cache holds the most recently used experts across all layers. With a
-single request, each decode step reads `top_k` experts per layer; a cache that
-holds a few steps' worth keeps most reads warm. Prefill and batched decode
-route to many more experts, so each step reads more from disk. Offloading
-targets one to a few concurrent requests on Macs that cannot hold the model.
+The cache keeps each layer's own experts, and shares what those private caches
+leave unused across layers. With a single request, each decode step reads
+`top_k` experts per layer; a layer keeps the experts of its last call, so a
+cache below what one step reads no longer evicts a layer's experts for the layer
+that runs next. Prefill and batched decode route to many more experts, so each
+step reads more from disk. Offloading targets one to a few concurrent requests on
+Macs that cannot hold the model.
 
 Expect lower decode throughput than a resident model, because every MoE layer
 waits for its routing before it reads experts, and misses read from the SSD.
