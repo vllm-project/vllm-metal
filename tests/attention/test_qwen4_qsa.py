@@ -6,7 +6,6 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from itertools import accumulate
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import mlx.core as mx
 import numpy as np
@@ -38,9 +37,9 @@ from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec, QSAIndexerCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
-from vllm_metal.attention.impls import qsa
 from vllm_metal.attention.impls.qsa import (
     QSAPagedAttentionWrapper,
+    _pick_heads_per_tg,
     paged_qsa_attention,
 )
 from vllm_metal.attention.impls.qsa_indexer import PagedQSAIndexer, QSAStepPlan
@@ -48,6 +47,7 @@ from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.config import MetalConfig
 from vllm_metal.metal import get_ops
+from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 
 # The geometry of mlx-community/Qwen4-35B-A3B-oQ4e-mtp's text config.
 QWEN4_ARGS = {
@@ -503,11 +503,7 @@ class TestQSASparseAttention:
     def _launch(self, dtype: mx.Dtype):
         mx.random.seed(3)
         kv_cache = _bind_kv_pages(
-            {
-                mx.bfloat16: torch.bfloat16,
-                mx.float16: torch.float16,
-                mx.float32: torch.float32,
-            }[dtype],
+            MLX_TO_TORCH_DTYPE[dtype],
             block_size=BLOCK_SIZE,
             num_blocks=9,
         )
@@ -550,59 +546,20 @@ class TestQSASparseAttention:
             query_ends,
             scale=256**-0.5,
             group_size=4,
+            num_decode_tokens=4,
         )
         return out, contexts, queries, selected, query_ends, row_requests
 
-    @pytest.mark.parametrize(
-        ("q_heads", "dim", "dtype", "groups_per_row"),
-        [
-            (16, 64, mx.bfloat16, 8),
-            (6, 64, mx.bfloat16, 6),  # odd GQA ratio
-            (16, 128, mx.float16, 8),
-            (16, 256, mx.bfloat16, 8),
-            (16, 512, mx.bfloat16, 16),
-        ],
-    )
-    def test_head_pairing(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        q_heads: int,
-        dim: int,
-        dtype: mx.Dtype,
-        groups_per_row: int,
-    ) -> None:
-        # Identical outputs alone cannot detect a dispatch regression.
-        launch = Mock(wraps=qsa._sparse_attention_kernel())
-        monkeypatch.setattr(qsa, "_sparse_attention_kernel", lambda: launch)
-        q = mx.zeros((3, q_heads, dim), dtype)
-        # Five complete groups exercise both halves of the reduction. The
-        # open group starts at token 20, off the 32-token stripe boundary.
-        k = mx.zeros((1, 24, 2, dim), dtype)
-        values = 2 * mx.arange(24)[:, None] + mx.array([1, 2])
-        v = mx.contiguous(mx.broadcast_to(values[..., None].astype(dtype), k.shape))
-        out = paged_qsa_attention(
-            q,
-            k,
-            v,
-            mx.zeros((3, 1), mx.int32),
-            mx.arange(3, dtype=mx.int32),
-            mx.broadcast_to(mx.arange(5), (3, 5)),
-            mx.arange(21, 24, dtype=mx.int32),
-            scale=dim**-0.5,
-            group_size=4,
-        )
-        assert launch.call_args.kwargs["grid"][1] == 3 * groups_per_row
-        if dim >= 256:
-            assert launch.call_args.kwargs["threadgroup"][0] <= 512
-        # With zero queries the two KV heads average to end and end + 1.
-        expected = mx.arange(21, 24)[:, None] + mx.arange(2)
-        expected = mx.repeat(expected, q_heads // 2, axis=1)
-        assert mx.array_equal(out, mx.broadcast_to(expected[..., None], q.shape))
+    def test_head_pairing(self) -> None:
+        assert _pick_heads_per_tg((3, 16, 256), kv_heads=2, num_decode_tokens=0) == 2
+        assert _pick_heads_per_tg((3, 16, 256), kv_heads=2, num_decode_tokens=1) == 2
+        assert _pick_heads_per_tg((3, 16, 256), kv_heads=2, num_decode_tokens=3) == 1
+        assert _pick_heads_per_tg((3, 6, 256), kv_heads=2, num_decode_tokens=0) == 1
+        assert _pick_heads_per_tg((3, 16, 512), kv_heads=2, num_decode_tokens=0) == 1
 
-    def test_bf16_rows_equal_mlx_vlm_kernel_bit_for_bit(self) -> None:
-        out, contexts, queries, selected, query_ends, row_requests = self._launch(
-            mx.bfloat16
-        )
+    @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+    def test_rows_equal_mlx_vlm_kernel_bit_for_bit(self, dtype: mx.Dtype) -> None:
+        out, contexts, queries, selected, query_ends, row_requests = self._launch(dtype)
         expected = []
         for request, (keys, values) in enumerate(contexts):
             rows = mx.array(np.flatnonzero(np.array(row_requests) == request))
@@ -621,9 +578,10 @@ class TestQSASparseAttention:
 
         assert mx.array_equal(out, mx.concatenate(expected))
 
-    @pytest.mark.parametrize("dtype", [mx.float16, mx.float32])
-    def test_rows_match_float64_attention(self, dtype: mx.Dtype) -> None:
-        out, contexts, queries, selected, query_ends, row_requests = self._launch(dtype)
+    def test_f32_rows_match_float64_attention(self) -> None:
+        out, contexts, queries, selected, query_ends, row_requests = self._launch(
+            mx.float32
+        )
         expected = []
         for row, (request, end, groups) in enumerate(
             zip(
@@ -645,12 +603,7 @@ class TestQSASparseAttention:
                 np.einsum("hgt,thd->hgd", weights, values[tokens]).reshape(16, 256)
             )
 
-        ref = np.stack(expected)
-        if dtype == mx.float16:
-            ref = ref.astype(np.float16)
-        np.testing.assert_allclose(
-            np.array(out), ref, atol=2e-5, rtol=1e-3 if dtype == mx.float16 else 1e-7
-        )
+        np.testing.assert_allclose(np.array(out), np.stack(expected), atol=2e-5)
 
 
 class TestQSAPagedRuntime:

@@ -57,6 +57,17 @@ def _scale_array(scale: float) -> mx.array:
     return mx.array([scale], dtype=mx.float32)
 
 
+def _pick_heads_per_tg(
+    query_shape: tuple[int, ...], kv_heads: int, num_decode_tokens: int
+) -> int:
+    rows, q_heads, head_dim = query_shape
+    # TODO: Use split-KV to restore decode parallelism when pairing heads.
+    if num_decode_tokens == rows:
+        return 1
+    # Pair only within a KV head and cap the combined head size at 512.
+    return 2 if head_dim <= 256 and q_heads % (2 * kv_heads) == 0 else 1
+
+
 def paged_qsa_attention(
     queries: mx.array,
     k_cache: mx.array,
@@ -68,6 +79,7 @@ def paged_qsa_attention(
     *,
     scale: float,
     group_size: int,
+    num_decode_tokens: int,
 ) -> mx.array:
     """Attend each query row to its selected groups plus its open group.
 
@@ -79,9 +91,7 @@ def paged_qsa_attention(
     """
     rows, q_heads, head_dim = queries.shape
     _, block_size, kv_heads, _ = k_cache.shape
-    # Pair adjacent heads only within a KV head. Limit the per-thread
-    # accumulator to the width of the largest single-head specialization.
-    heads_per_tg = 2 if head_dim <= 256 and q_heads % (2 * kv_heads) == 0 else 1
+    heads_per_tg = _pick_heads_per_tg(queries.shape, kv_heads, num_decode_tokens)
     # Wide accumulators can lower the pipeline's thread limit below 1024.
     # Use two logical KV stripes per SIMD group to preserve reduction order.
     simdgroups = 16 if head_dim * heads_per_tg > 256 else 32
@@ -217,6 +227,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             plan.query_ends,
             scale=inner.scale,
             group_size=self._geometry.compress_ratio,
+            num_decode_tokens=ctx.num_decode_tokens,
         )
         output = output.reshape(1, output.shape[0], -1).astype(queries.dtype)
         return inner.o_proj(output * mx.sigmoid(gate))
