@@ -42,29 +42,17 @@ class NgramProposer(NoOwnKVProposer):
         self._controller = controller
         self._miss_streak: dict[str, int] = {}
         self._cooldown: dict[str, int] = {}
-        self._pending: dict[str, tuple[int, tuple[int, ...]]] = {}
         self._ngram = NgramMatcher(vllm_config)
         spec = vllm_config.speculative_config
         assert spec is not None
-        assert spec.prompt_lookup_min is not None
-        self._prompt_lookup_min = spec.prompt_lookup_min
 
         logger.info(
             "N-gram speculative decoding enabled "
             "(prompt_lookup=[%d, %d], num_speculative_tokens=%d)",
-            spec.prompt_lookup_min,
-            spec.prompt_lookup_max,
+            self._ngram.min_n,
+            self._ngram.max_n,
             spec.num_speculative_tokens,
         )
-
-    @classmethod
-    def build(
-        cls,
-        *,
-        vllm_config: VllmConfig,
-        controller: SpeculativeDecodeController,
-    ) -> NgramProposer:
-        return cls(vllm_config=vllm_config, controller=controller)
 
     def needs_target_hidden_states(
         self,
@@ -79,10 +67,7 @@ class NgramProposer(NoOwnKVProposer):
         del req_ids
 
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
-        # Run bookkeeping even when drafting is disabled so reused IDs drop stale state.
-        self._prune_finished(ctx.finished_req_ids)
-        self._resolve_pending(ctx)
-
+        self._update_throttle(ctx)
         if ctx.num_speculative_tokens <= 0:
             return None
 
@@ -102,16 +87,15 @@ class NgramProposer(NoOwnKVProposer):
         req_ids: list[str] = []
         draft_token_ids: list[list[int]] = []
         for (req_id, state), draft in zip(drafting, drafts, strict=True):
-            limit = self._draft_limit(ctx, req_id, state)
-            if limit is not None and len(draft) > limit:
-                draft = draft[:limit]
-                if not draft:
-                    continue
             if not draft:
-                if len(state.token_ids) >= self._prompt_lookup_min:
+                if len(state.token_ids) >= self._ngram.min_n:
                     self._record_miss(req_id)
                 continue
-            self._pending[req_id] = (len(state.token_ids), tuple(draft))
+            limit = self._draft_limit(ctx, req_id, state)
+            if limit == 0:
+                continue
+            if limit is not None and len(draft) > limit:
+                draft = draft[:limit]
             req_ids.append(req_id)
             draft_token_ids.append(draft)
 
@@ -132,6 +116,22 @@ class NgramProposer(NoOwnKVProposer):
         remaining = max(0, max_tokens - state.generated_tokens - 1)
         return remaining if cap is None else min(cap, remaining)
 
+    def _update_throttle(self, ctx: ProposeContext) -> None:
+        for req_id in ctx.finished_req_ids:
+            self._miss_streak.pop(req_id, None)
+            self._cooldown.pop(req_id, None)
+
+        for segment, tokens in zip(
+            ctx.decode_segments, ctx.decode_token_ids, strict=True
+        ):
+            if not segment.draft_token_ids:
+                continue
+            # Verification emits the accepted prefix plus one correction or bonus.
+            if len(tokens) > 1:
+                self._miss_streak.pop(segment.req_id, None)
+            else:
+                self._record_miss(segment.req_id)
+
     def _on_cooldown(self, req_id: str) -> bool:
         remaining = self._cooldown.get(req_id, 0)
         if remaining <= 0:
@@ -148,34 +148,3 @@ class NgramProposer(NoOwnKVProposer):
         self._miss_streak[req_id] = streak
         if streak >= _MAX_CONSECUTIVE_MISSES:
             self._cooldown[req_id] = _COOLDOWN_STEPS
-
-    def _resolve_pending(self, ctx: ProposeContext) -> None:
-        """Score pending drafts that were verified this step."""
-        if not self._pending:
-            return
-        verified_req_ids = {
-            segment.req_id for segment in ctx.decode_segments if segment.draft_token_ids
-        }
-        decode_states = dict(ctx.decode_reqs)
-        for req_id in list(self._pending):
-            if req_id not in verified_req_ids:
-                continue
-            state = decode_states.get(req_id)
-            if state is None:
-                continue
-            position, proposed = self._pending.pop(req_id)
-            if (
-                position < len(state.token_ids)
-                and state.token_ids[position] == proposed[0]
-            ):
-                self._miss_streak.pop(req_id, None)
-            else:
-                self._record_miss(req_id)
-
-    def _prune_finished(self, finished_req_ids: set[str]) -> None:
-        if not finished_req_ids:
-            return
-        for req_id in finished_req_ids:
-            self._miss_streak.pop(req_id, None)
-            self._cooldown.pop(req_id, None)
-            self._pending.pop(req_id, None)
