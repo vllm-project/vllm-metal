@@ -217,6 +217,7 @@ array mla_paged_attention_primitive_fn(
     const array& latent_cache,
     const array& block_tables,
     const array& context_lens,
+    const array& cu_seqlens_q,
     float scale,
     int max_seq_len,
     int64_t total_ctx_tokens = 0,

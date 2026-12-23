@@ -40,7 +40,7 @@ struct MlaSplitPlan {
 // Analytical hardware-agnostic Split-KV planner (zero GPU->CPU readbacks):
 //   - S == 1 writes strided `out` directly (zero scratch, no Stage 2);
 //     S > 1 runs Stage 1 + Stage 2 in the same kv_cache_command_encoder.
-//   - B_eff = clamp(sum(L_i) / max(L_i), 1, num_seqs) discounts short requests
+//   - B_eff = clamp(sum(L_i) / max(L_i), 1, num_tokens) discounts short requests
 //     beside a long straggler.
 //   - Scratch is capped at 128 MiB (cf. vLLM cutlass_mla.py).
 static MlaSplitPlan compute_mla_num_kv_splits(
@@ -51,7 +51,7 @@ static MlaSplitPlan compute_mla_num_kv_splits(
     int max_seq_len,
     int64_t total_ctx_tokens,
     int block_h,
-    int num_seqs,
+    int num_tokens,
     int num_heads,
     int kv_lora_rank,
     int num_kv_splits_override) {
@@ -74,9 +74,9 @@ static MlaSplitPlan compute_mla_num_kv_splits(
 
   const int64_t eff_total_ctx = total_ctx_tokens > 0
       ? total_ctx_tokens
-      : int64_t(num_seqs) * max_seq_len;
+      : int64_t(num_tokens) * max_seq_len;
   const double b_eff = std::clamp(
-      double(eff_total_ctx) / double(max_seq_len), 1.0, double(num_seqs));
+      double(eff_total_ctx) / double(max_seq_len), 1.0, double(num_tokens));
   // Empty SIMD groups in a partial tile skip the matrix multiplies.
   // Count useful heads for the work estimate, but launch whole threadgroups.
   const double head_tiles = std::max(1.0, double(num_heads) / block_h);
@@ -91,7 +91,7 @@ static MlaSplitPlan compute_mla_num_kv_splits(
 
   const int work_splits = std::max(1, max_seq_len / kMlaMinSplitLen);
   const int64_t bytes_per_split =
-      int64_t(num_seqs) * num_heads * (int64_t(kv_lora_rank) * 4 + 4);
+      int64_t(num_tokens) * num_heads * (int64_t(kv_lora_rank) * 4 + 4);
   const int mem_splits = static_cast<int>(
       std::max<int64_t>(1, kMlaMaxScratchBytes / bytes_per_split));
   const int occ_splits = (base_tgs < double(slots))
@@ -145,6 +145,7 @@ static void dispatch_mla_paged_attention(
     const array& latent_cache,
     const array& block_tables,
     const array& context_lens,
+    const array& cu_seqlens_q,
     float scale,
     int max_seq_len,
     int64_t total_ctx_tokens,
@@ -158,14 +159,17 @@ static void dispatch_mla_paged_attention(
       latent_cache, block_size, kMlaRank + kMlaRopeDim);
 
   auto& d = metal::device(s.device);
-  const int num_seqs = static_cast<int>(q_nope.shape(0));
+  const int num_tokens = static_cast<int>(q_nope.shape(0));
+  // Zero skips the request lookup for a batch of single-token queries.
+  const int32_t packed_requests =
+      num_tokens == context_lens.shape(0) ? 0 : context_lens.shape(0);
   const int num_heads = static_cast<int>(q_nope.shape(1));
   const int kv_lora_rank = kMlaRank;
   const int max_num_blocks_per_seq = static_cast<int>(block_tables.shape(1));
 
   const int sgs_per_tg = (kMlaBlockH / 8) * kMlaDSplit;
   const int threads_x = sgs_per_tg * 32;
-  const int per_seq_rb = (num_heads + kMlaBlockH - 1) / kMlaBlockH;
+  const int head_tiles = (num_heads + kMlaBlockH - 1) / kMlaBlockH;
   // Matches K_smem[TILE_KV, LATENT_DIM + 8] (16-bit) + S_xchg[NUM_SG, TK, 32] (float2).
   const size_t shmem_bytes =
       size_t(kMlaTileKV) * (kv_lora_rank + kMlaRopeDim + 8) * 2 +
@@ -179,14 +183,14 @@ static void dispatch_mla_paged_attention(
       max_seq_len,
       total_ctx_tokens,
       kMlaBlockH,
-      num_seqs,
+      num_tokens,
       num_heads,
       kv_lora_rank,
       num_kv_splits_override);
   const bool use_splits = split_plan.num_kv_splits > 1;
   if (use_splits) {
     const int64_t bytes_per_split =
-        int64_t(num_seqs) * num_heads * (int64_t(kv_lora_rank) * 4 + 4);
+        int64_t(num_tokens) * num_heads * (int64_t(kv_lora_rank) * 4 + 4);
     if (split_plan.num_kv_splits > kMlaMaxScratchBytes / bytes_per_split) {
       throw std::runtime_error(
           "MLA kernel: split-KV scratch exceeds 128 MiB cap");
@@ -225,7 +229,7 @@ static void dispatch_mla_paged_attention(
       ? int64_t(kv_lora_rank)
       : int64_t(num_heads) * kv_lora_rank;
   const int64_t stride_o_head = head_major_out
-      ? int64_t(num_seqs) * kv_lora_rank
+      ? int64_t(num_tokens) * kv_lora_rank
       : int64_t(kv_lora_rank);
   const int32_t num_heads_i = static_cast<int32_t>(num_heads);
   const int32_t max_blocks_i = static_cast<int32_t>(max_num_blocks_per_seq);
@@ -242,10 +246,10 @@ static void dispatch_mla_paged_attention(
     enc.set_output_array(out, 0);
   } else {
     mid_out = make_paged_attention_temp(
-        enc, {num_seqs, num_heads, split_plan.num_kv_splits, kv_lora_rank},
+        enc, {num_tokens, num_heads, split_plan.num_kv_splits, kv_lora_rank},
         float32);
     mid_lse = make_paged_attention_temp(
-        enc, {num_seqs, num_heads, split_plan.num_kv_splits}, float32);
+        enc, {num_tokens, num_heads, split_plan.num_kv_splits}, float32);
     enc.set_output_array(*mid_out, 1);
     enc.set_output_array(*mid_lse, 2);
   }
@@ -270,9 +274,11 @@ static void dispatch_mla_paged_attention(
   enc.set_bytes(int64_t(q_pe.strides(1)), 19);
   enc.set_bytes(stride_o_tok, 20);
   enc.set_bytes(stride_o_head, 21);
+  enc.set_input_array(cu_seqlens_q, 22);
+  enc.set_bytes(packed_requests, 23);
 
   enc.dispatch_threadgroups(
-      MTL::Size::Make(per_seq_rb, split_plan.num_kv_splits, num_seqs),
+      MTL::Size::Make(head_tiles, split_plan.num_kv_splits, num_tokens),
       MTL::Size::Make(threads_x, 1, 1));
 
   if (use_splits) {
@@ -287,8 +293,10 @@ static void dispatch_mla_paged_attention(
     enc.set_bytes(split_len_i, 7);
     enc.set_bytes(stride_o_tok, 8);
     enc.set_bytes(stride_o_head, 9);
+    enc.set_input_array(cu_seqlens_q, 10);
+    enc.set_bytes(packed_requests, 11);
     enc.dispatch_threadgroups(
-        MTL::Size::Make(num_heads, num_seqs, 1),
+        MTL::Size::Make(num_heads, num_tokens, 1),
         MTL::Size::Make(128, 1, 1));
   }
 }
@@ -318,7 +326,7 @@ class MlaPagedAttentionPrimitive : public UnaryPrimitive {
     dispatch_mla_paged_attention(
         out,
         inputs[0], inputs[1], inputs[2],
-        inputs[3], inputs[4],
+        inputs[3], inputs[4], inputs[5],
         scale_,
         max_seq_len_,
         total_ctx_tokens_,
@@ -353,6 +361,7 @@ array mla_paged_attention_primitive_fn(
     const array& latent_cache,
     const array& block_tables,
     const array& context_lens,
+    const array& cu_seqlens_q,
     float scale,
     int max_seq_len,
     int64_t total_ctx_tokens,
@@ -368,18 +377,36 @@ array mla_paged_attention_primitive_fn(
     throw std::runtime_error(
         "MLA kernel: max_seq_len and num_kv_splits must be >= 0");
   }
-  const int64_t num_seqs = q_nope.shape(0);
+  const int64_t num_tokens = q_nope.shape(0);
+  const int num_requests = context_lens.shape(0);
   const int64_t num_heads = q_nope.shape(1);
   const int64_t kv_lora_rank = q_nope.shape(2);
   const int64_t qk_rope_head_dim = q_pe.shape(2);
   if (num_heads <= 0 ||
-      q_pe.shape(0) != num_seqs || q_pe.shape(1) != num_heads ||
+      q_pe.shape(0) != num_tokens || q_pe.shape(1) != num_heads ||
       latent_cache.shape(2) != kv_lora_rank + qk_rope_head_dim ||
-      block_tables.shape(0) != num_seqs ||
-      context_lens.shape(0) != num_seqs) {
+      block_tables.shape(0) != num_requests ||
+      num_tokens < num_requests || (num_tokens > 0 && num_requests == 0) ||
+      cu_seqlens_q.ndim() != 1 || cu_seqlens_q.shape(0) != num_requests + 1 ||
+      cu_seqlens_q.dtype() != int32) {
     throw std::runtime_error(
-        "MLA kernel: decode inputs must agree on batch size (q_len == 1), "
-        "heads, block_size, and latent dimensions");
+        "MLA kernel: expected one block table and context length per request, "
+        "int32 cu_seqlens_q, and matching query and latent dimensions");
+  }
+  auto cu = contiguous(cu_seqlens_q);
+  if (num_tokens != num_requests) {
+    // The wrapper builds these offsets from CPU lists once per forward.
+    cu.eval();
+    const auto* starts = cu.data<int32_t>();
+    if (starts[0] != 0 || starts[num_requests] != num_tokens) {
+      throw std::runtime_error(
+          "MLA kernel: cu_seqlens_q must start at zero and span all queries");
+    }
+    for (int i = 0; i < num_requests; ++i) {
+      if (starts[i] >= starts[i + 1]) {
+        throw std::runtime_error("MLA kernel: empty or reversed query segment");
+      }
+    }
   }
   mla_validate_t_dtypes("MLA kernel", {
       {"q_nope", &q_nope},
@@ -409,11 +436,11 @@ array mla_paged_attention_primitive_fn(
 
   Shape out_shape = head_major_out
       ? Shape{static_cast<int>(num_heads),
-              static_cast<int>(num_seqs),
+              static_cast<int>(num_tokens),
               static_cast<int>(kv_lora_rank)}
       : q_nope.shape();
   auto stream = default_stream(Device::gpu);
-  if (num_seqs == 0 || max_seq_len == 0) {
+  if (num_tokens == 0 || max_seq_len == 0) {
     return zeros(std::move(out_shape), q_nope.dtype(), stream);
   }
   if (latent_cache.shape(0) <= 0) {
@@ -436,5 +463,5 @@ array mla_paged_attention_primitive_fn(
       q_nope.dtype(),
       std::move(prim),
       {q_nope, q_pe, latent_cache, contiguous(block_tables),
-       contiguous(ctx_lens)});
+       contiguous(ctx_lens), cu});
 }

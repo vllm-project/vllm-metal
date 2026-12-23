@@ -173,13 +173,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sampling on torch. Speculative drafts still use greedy verification.
     # Set to "0" to sample every non-greedy step with the torch sampler.
     "VLLM_METAL_NATIVE_SAMPLING": _bool("VLLM_METAL_NATIVE_SAMPLING", True),
-    # Experimental MLA Metal decode kernel (RFC #360). Off by default —
-    # the MLA wrapper uses the MLX SDPA path unless this opt-in is set.
-    # Set to "1" to route absorbed-MLA singleton decode rows (pure and
-    # mixed batches) through the head-tiled Metal kernel when the layer
-    # matches the instantiated specialization (kv_lora_rank=512,
-    # qk_rope_head_dim=64, block_size % 8 == 0, fp16/bf16,
-    # non-overlapping strided pages).
+    # Opt in to paged Metal decode for absorbed MLA layers (RFC #360).
     "VLLM_METAL_MLA_KERNEL": _bool("VLLM_METAL_MLA_KERNEL", False),
     # Emergency override for automatic M5 NAX prefill attention.
     "VLLM_METAL_DISABLE_NAX": _bool("VLLM_METAL_DISABLE_NAX", False),

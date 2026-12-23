@@ -57,26 +57,26 @@ inline float mla_frag_row_reduce(float v) {
 
 // ========================================== Stage 1: head-tiled MMA kernel
 //
-// Single-token decode contract: q_len == 1 per sequence.
-//
-// Buffer slots (must match vllm_metal/metal/mla.cpp):
-//   0: out           strided [B, H, KVR] or [H, B, KVR] T (!mla_use_splits)
-//   1: mid_out       contiguous [B, H, S, KVR] fp32       (mla_use_splits)
-//   2: mid_lse       contiguous [B, H, S] fp32 log2-space (mla_use_splits)
-//   3: q_nope        strided [B, H, KVR] T (stride(-1) == 1)
-//   4: q_pe          strided [B, H, PE]  T (stride(-1) == 1)
-//   5: latent_cache  strided [num_blocks, BLOCK_SIZE, KVR + PE] T (stride(-1) == 1)
-//   6: block_tables  [B, max_num_blocks_per_seq] int32/uint32
-//   7: context_lens  [B] int32/uint32
-//   8..12: num_heads, max_blocks, max_seq_len, num_kv_splits, split_len (int32)
-//  13: scale (float)
-//  14..21: stride_page, stride_token, stride_qn_tok, stride_qn_head,
-//          stride_qp_tok, stride_qp_head, stride_o_tok, stride_o_head (int64)
-//
-// Grid: (per_seq_head_blocks, S, num_seqs) — head blocks stay adjacent for L2
-// cache sharing of each KV split, while splits of a sequence stay contiguous
-// along Y to avoid modulo-core aliasing on ragged batches.
+// The grid and split scratch index packed queries. Pages and final lengths
+// belong to requests. Each query can see only its own causal prefix.
+struct MlaRow {
+  int request;
+  uint32_t length;
+};
 
+inline MlaRow mla_row(
+    int token, int num_requests, const device int32_t *cu_seqlens_q,
+    const device uint32_t *context_lens, int max_seq_len) {
+  if (num_requests == 0) {
+    return {token, min(context_lens[token], uint32_t(max_seq_len))};
+  }
+  const int req = find_seq_idx(cu_seqlens_q, token, num_requests);
+  const int after = cu_seqlens_q[req + 1] - 1 - token;
+  const int length = int(min(context_lens[req], uint32_t(max_seq_len)));
+  return {req, uint32_t(max(0, length - after))};
+}
+
+// Grid: (head tile, KV split, query token). Adjacent head tiles share KV.
 template <typename T, int KV_LORA_RANK, int QK_ROPE_HEAD_DIM,
           int BLOCK_H, int TILE_KV, int D_SPLIT>
 [[kernel, max_total_threads_per_threadgroup((BLOCK_H / 8) * D_SPLIT * 32)]]
@@ -103,6 +103,8 @@ void paged_mla_attention(
     const constant int64_t &stride_qp_head [[buffer(19)]],
     const constant int64_t &stride_o_tok [[buffer(20)]],
     const constant int64_t &stride_o_head [[buffer(21)]],
+    device const int32_t *cu_seqlens_q [[buffer(22)]],
+    const constant int32_t &num_requests [[buffer(23)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
@@ -133,9 +135,11 @@ void paged_mla_attention(
 
   const int head_block = int(tgp.x);
   const int split_id = int(tgp.y);
-  const int seq_idx = int(tgp.z);
+  const int token_idx = int(tgp.z);
 
-  const uint32_t ctx_len = min(context_lens[seq_idx], uint32_t(max_seq_len));
+  const MlaRow row =
+      mla_row(token_idx, num_requests, cu_seqlens_q, context_lens, max_seq_len);
+  const uint32_t ctx_len = row.length;
   const uint64_t split_len_u = uint64_t(uint32_t(split_len));
   const uint64_t split_start_u =
       mla_use_splits ? uint64_t(uint32_t(split_id)) * split_len_u : 0ull;
@@ -165,7 +169,7 @@ void paged_mla_attention(
   vec2T Qp[TD_PE > 0 ? TD_PE : 1];
   if (head_valid) {
     const device T *qnp =
-        q_nope + int64_t(seq_idx) * stride_qn_tok + int64_t(head) * stride_qn_head;
+        q_nope + int64_t(token_idx) * stride_qn_tok + int64_t(head) * stride_qn_head;
 #pragma unroll
     for (int d = 0; d < TD_NOPE; ++d) {
       const int col = (d_part * TD_NOPE + d) * 8 + int(fn);
@@ -173,7 +177,7 @@ void paged_mla_attention(
     }
     if constexpr (QK_ROPE_HEAD_DIM > 0) {
       const device T *qpp =
-          q_pe + int64_t(seq_idx) * stride_qp_tok + int64_t(head) * stride_qp_head;
+          q_pe + int64_t(token_idx) * stride_qp_tok + int64_t(head) * stride_qp_head;
 #pragma unroll
       for (int p = 0; p < TD_PE; ++p) {
         const int col = (d_part * TD_PE + p) * 8 + int(fn);
@@ -202,7 +206,7 @@ void paged_mla_attention(
   float sum_score = 0.0f;
 
   const device uint32_t *bt_row =
-      block_tables + int64_t(seq_idx) * max_num_blocks_per_seq;
+      block_tables + int64_t(row.request) * max_num_blocks_per_seq;
 
   for (uint32_t ts = split_start; ts < split_end; ts += uint32_t(TILE_KV)) {
     // Both pages and splits contain whole tiles. Even a non-power-of-two
@@ -388,7 +392,7 @@ void paged_mla_attention(
     const float inv = has ? (1.0f / sum_score) : 0.0f;
     if (!mla_use_splits) {
       device T *dst =
-          out + int64_t(seq_idx) * stride_o_tok + int64_t(head) * stride_o_head;
+          out + int64_t(token_idx) * stride_o_tok + int64_t(head) * stride_o_head;
 #pragma unroll
       for (int d = 0; d < TD_NOPE; ++d) {
         const int col = (d_part * TD_NOPE + d) * 8 + int(fn);
@@ -397,7 +401,7 @@ void paged_mla_attention(
       }
     } else {
       const int64_t slot =
-          (int64_t(seq_idx) * num_heads + head) * num_kv_splits + split_id;
+          (int64_t(token_idx) * num_heads + head) * num_kv_splits + split_id;
       device float *mo = mid_out + slot * KV_LORA_RANK;
 #pragma unroll
       for (int d = 0; d < TD_NOPE; ++d) {
@@ -414,7 +418,7 @@ void paged_mla_attention(
 
 // ========================================== Stage 2: zero-barrier LSE reducer
 //
-// Grid: (num_heads, num_seqs, 1), Threads: 128 (4 simdgroups).
+// Grid: (num_heads, num_tokens, 1), Threads: 128 (4 simdgroups).
 // 0 B threadgroup memory, 0 barriers, coalesced float4 reads from mid_out.
 
 template <typename T, int KV_LORA_RANK>
@@ -430,6 +434,8 @@ void paged_mla_reduce(
     const constant int32_t &split_len [[buffer(7)]],
     const constant int64_t &stride_o_tok [[buffer(8)]],
     const constant int64_t &stride_o_head [[buffer(9)]],
+    device const int32_t *cu_seqlens_q [[buffer(10)]],
+    const constant int32_t &num_requests [[buffer(11)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
@@ -437,9 +443,11 @@ void paged_mla_reduce(
                 "KV_LORA_RANK must be divisible by 4 for float4 reduction");
 
   const int head = int(tgp.x);
-  const int seq_idx = int(tgp.y);
+  const int token_idx = int(tgp.y);
 
-  const uint32_t ctx_len = min(context_lens[seq_idx], uint32_t(max_seq_len));
+  const MlaRow row =
+      mla_row(token_idx, num_requests, cu_seqlens_q, context_lens, max_seq_len);
+  const uint32_t ctx_len = row.length;
   const int num_active =
       (ctx_len > 0u)
           ? min(num_kv_splits, int((ctx_len - 1u) / uint32_t(split_len) + 1u))
@@ -447,7 +455,7 @@ void paged_mla_reduce(
 
   constexpr int kVecCols = KV_LORA_RANK / 4;
   device T *out_base =
-      out + int64_t(seq_idx) * stride_o_tok + int64_t(head) * stride_o_head;
+      out + int64_t(token_idx) * stride_o_tok + int64_t(head) * stride_o_head;
 
   // Zero output for empty sequences in a ragged batch.
   if (num_active == 0) {
@@ -461,7 +469,7 @@ void paged_mla_reduce(
     return;
   }
 
-  const int64_t lse_base = (int64_t(seq_idx) * num_heads + head) * num_kv_splits;
+  const int64_t lse_base = (int64_t(token_idx) * num_heads + head) * num_kv_splits;
 
   // Pass 1: FP32 log2-LSE global max and denominator inside each 32-lane
   // simdgroup.
@@ -532,6 +540,8 @@ void paged_mla_reduce(
       const constant int64_t &stride_qp_head [[buffer(19)]],                   \
       const constant int64_t &stride_o_tok [[buffer(20)]],                     \
       const constant int64_t &stride_o_head [[buffer(21)]],                    \
+      device const int32_t *cu_seqlens_q [[buffer(22)]],                       \
+      const constant int32_t &num_requests [[buffer(23)]],                     \
       uint3 tgp [[threadgroup_position_in_grid]],                              \
       ushort sg [[simdgroup_index_in_threadgroup]],                            \
       ushort lane [[thread_index_in_simdgroup]]);
@@ -549,6 +559,8 @@ void paged_mla_reduce(
       const constant int32_t &split_len [[buffer(7)]],                         \
       const constant int64_t &stride_o_tok [[buffer(8)]],                      \
       const constant int64_t &stride_o_head [[buffer(9)]],                     \
+      device const int32_t *cu_seqlens_q [[buffer(10)]],                       \
+      const constant int32_t &num_requests [[buffer(11)]],                     \
       uint3 tgp [[threadgroup_position_in_grid]],                              \
       ushort tid [[thread_index_in_threadgroup]],                              \
       ushort lane [[thread_index_in_simdgroup]]);

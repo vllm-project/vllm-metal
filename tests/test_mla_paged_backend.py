@@ -854,13 +854,13 @@ class TestMLAKernelRouting:
         )
 
     def test_multi_token_query_rejects(self, monkeypatch) -> None:
-        """Decode-only kernel — any request with >1 query token must
-        fall back to MLX (varlen prefill is a follow-up)."""
+        """A multi-token prefill stays on the prefill path."""
         monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
         wrapper = _make_kernel_dims_wrapper()
         prefill_ctx = SimpleNamespace(
             context_lens=[16],
             cu_seqlens=[0, 4],  # 4 query tokens for seq 0
+            num_decode_tokens=0,
             block_tables=[[0]],
         )
         assert (
@@ -1032,7 +1032,7 @@ class TestMLAPerForwardMetadata:
 
         assert len(calls) == 2
         first, second = calls
-        for key in ("block_tables", "context_lens"):
+        for key in ("block_tables", "context_lens", "cu_seqlens_q"):
             assert second[key] is first[key]
         assert first["max_seq_len"] == 20
         assert first["total_ctx_tokens"] == 25

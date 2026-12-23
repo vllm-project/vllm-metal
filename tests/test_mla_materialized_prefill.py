@@ -791,7 +791,7 @@ def _mixed_step_ctx(
         (False, [(25, 1), (0, 20), (12, 1), (0, 1)], (0, 2), False),
         (True, [(25, 1), (0, 20), (12, 1), (0, 1)], (0, 2), False),
         (False, [(25, 1), (12, 1), (0, 20), (0, 1)], (0, 1), True),
-        (False, [(7, 1), (18, 3), (12, 1), (0, 1)], (0, 2), False),
+        (False, [(7, 1), (18, 3), (12, 1), (0, 1)], (0, 2, 3), False),
     ],
     ids=[
         "dense-materialized",
@@ -807,8 +807,7 @@ def test_mixed_prefill_decode_kernel_matches_sdpa(
     expect_slice: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Mixed prefill/continuation + decode batches match SDPA and route only
-    cached singletons (ctx_len > 1) via one MQA plan shared across layers."""
+    """Mixed steps match SDPA and reuse materialized K/V for fresh prompts."""
     tables = [[0, 1], [2, 3], [4, 5], [6]]
     inner, _, _ = _make(quantize=quantize, num_blocks=1)
     mx.random.seed(11)
@@ -847,6 +846,46 @@ def test_mixed_prefill_decode_kernel_matches_sdpa(
     np.testing.assert_allclose(np.array(got2), np.array(ref2), rtol=1e-2, atol=atol)
 
 
+@pytest.mark.parametrize("prefill", [0, 8])
+def test_verification_uses_one_page_table_per_request(
+    monkeypatch: pytest.MonkeyPatch, prefill: int
+) -> None:
+    """A decode window stays causal even beside a materialized prefill."""
+    from vllm_metal import metal
+
+    _, cache, wrapper = _make(quantize=True)
+    tables, entries = [[4, 1], [4, 3]], [(16, 4), (16, 1)]
+    if prefill:
+        tables.append([2])
+        entries.append((0, prefill))
+    x = mx.random.normal((1, 5 + prefill, _HID)).astype(mx.float16)
+    initial = mx.random.normal(cache.latent_caches[0].shape).astype(mx.float16)
+    calls = []
+    kernel = metal.metal_mla_paged_attention
+
+    def record(**kwargs):
+        calls.append((kwargs["block_tables"].tolist(), kwargs["cu_seqlens_q"].tolist()))
+        return kernel(**kwargs)
+
+    def run(enabled: bool) -> mx.array:
+        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", enabled)
+        cache.latent_caches[0] = mx.array(initial)
+        ctx = _mixed_step_ctx(tables, entries)
+        ctx.num_decode_requests = 2
+        ctx.num_decode_tokens = 5
+        pac.set_context(ctx)
+        return wrapper(x)
+
+    monkeypatch.setattr(metal, "metal_mla_paged_attention", record)
+    ref = run(False)
+    got = run(True)
+    np.testing.assert_allclose(np.array(got), np.array(ref), atol=2e-2, rtol=1e-2)
+    assert calls == [(tables[:2], [0, 4, 5])]
+    np.testing.assert_array_equal(
+        np.array(cache.latent_caches[0][4]), np.array(initial[4])
+    )
+
+
 @pytest.mark.parametrize("past", [(0, 0), (5, 0)], ids=["fresh", "decode-and-fresh"])
 def test_single_query_batch_reads_fresh_slots_in_one_call(
     monkeypatch: pytest.MonkeyPatch, past: tuple[int, int]
@@ -855,9 +894,7 @@ def test_single_query_batch_reads_fresh_slots_in_one_call(
     from vllm_metal import metal
 
     _, cache, wrapper = _make(quantize=True)
-    cache.latent_caches[0] = mx.random.normal(cache.latent_caches[0].shape).astype(
-        mx.float16
-    )
+    initial = mx.random.normal(cache.latent_caches[0].shape).astype(mx.float16)
     x = mx.random.normal((1, 2, _HID)).astype(mx.float16)
     calls = []
     kernel = metal.metal_mla_paged_attention
@@ -868,6 +905,7 @@ def test_single_query_batch_reads_fresh_slots_in_one_call(
 
     def run(enabled: bool) -> mx.array:
         monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", enabled)
+        cache.latent_caches[0] = mx.array(initial)
         pac.set_context(_mixed_step_ctx([[3], [1]], [(p, 1) for p in past]))
         return wrapper(x)
 

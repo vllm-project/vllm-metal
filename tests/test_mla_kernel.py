@@ -224,6 +224,40 @@ def test_ragged_mixed_ctx_batch(ctx_dtype: mx.Dtype, zero_val: int) -> None:
         np.testing.assert_array_equal(np.array(out[0].astype(mx.float32)), 0.0)
 
 
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_packed_verification_reads_only_the_visible_prefix(dtype: mx.Dtype) -> None:
+    """Shared pages, an uneven window crossing a split, and distinct suffixes."""
+    qn, qp, cache, _, _, _ = _make_inputs(
+        num_seqs=5, num_heads=20, ctx_len=67, block_size=16, dtype=dtype
+    )
+    tables = mx.array([[4, 2, 7, 5, 1], [4, 3, 0, 0, 0]], dtype=mx.int32)
+    lens = [64, 65, 66, 67, 19]
+    expanded = tables[mx.array([0, 0, 0, 0, 1])]
+    expected = _expected_output(qn, qp, cache, expanded.tolist(), lens, 0.0625)
+    for splits in (1, 0, 3):
+        kw = {
+            "scale": 0.0625,
+            "max_seq_len": 67,
+            "total_ctx_tokens": sum(lens),
+            "num_kv_splits": splits,
+            "head_major_out": True,
+        }
+        packed = metal_mla_paged_attention(
+            qn,
+            qp,
+            cache,
+            tables,
+            mx.array([67, 19]),
+            cu_seqlens_q=mx.array([0, 4, 5]),
+            **kw,
+        )
+        single = metal_mla_paged_attention(
+            qn, qp, cache, expanded, mx.array(lens), **kw
+        )
+        assert mx.array_equal(packed, single).item()
+        _assert_close(packed.transpose(1, 0, 2), expected, dtype)
+
+
 def test_zero_copy_strided_q_and_head_major_out() -> None:
     """Strided Q views + head_major_out=True match contiguous Q bitwise (S=1 & S=4)."""
     _, _, cache, bt, cl, _ = _make_inputs(
@@ -351,7 +385,7 @@ def test_empty_batch_and_zero_max_seq_len() -> None:
                 q_nope=mx.zeros((4, 4, _KV_LORA_RANK), dtype=mx.float16),
                 q_pe=mx.zeros((4, 4, _QK_ROPE_HEAD_DIM), dtype=mx.float16),
             ),
-            "q_len == 1",
+            "one block table",
         ),
         (
             lambda kw: kw.update(block_tables=kw["block_tables"].astype(mx.int64)),
@@ -379,6 +413,14 @@ def test_empty_batch_and_zero_max_seq_len() -> None:
             lambda kw: kw.update(latent_cache=kw["latent_cache"][:, :12]),
             "whole number of KV tiles",
         ),
+        (
+            lambda kw: kw.update(
+                block_tables=kw["block_tables"][:1],
+                context_lens=kw["context_lens"][:1],
+                cu_seqlens_q=mx.array([0, 3]),
+            ),
+            "span all queries",
+        ),
         (lambda kw: kw.update(max_seq_len=-1), "max_seq_len"),
         (lambda kw: kw.update(max_seq_len=33), "exceeds block_tables capacity"),
         (lambda kw: kw.update(num_kv_splits=-1), "num_kv_splits"),
@@ -394,6 +436,7 @@ def test_empty_batch_and_zero_max_seq_len() -> None:
         "bad-q-stride",
         "overlapping-cache-pages",
         "tile-crosses-page",
+        "bad-window-end",
         "negative-max-seq-len",
         "block-tables-too-narrow",
         "negative-splits",
