@@ -37,7 +37,7 @@ def models():
     mx.random.seed(42)
     config = TextConfig(
         model_type="inkling2_loop_text",
-        hidden_size=128,
+        hidden_size=192,
         num_hidden_layers=4,
         vocab_size=64,
         unpadded_vocab_size=60,
@@ -106,7 +106,14 @@ def _tables_for_request(sizes, base: int, total_len: int):
     ]
 
 
-def run_paged(model, runtime, requests, *, decode_count: int = 0):
+def run_paged(
+    model,
+    runtime,
+    requests,
+    *,
+    decode_count: int = 0,
+    merge_verify_windows: bool = False,
+):
     """Requests are (tokens, absolute offset, physical block base)."""
     decode = []
     prefill = []
@@ -121,7 +128,7 @@ def run_paged(model, runtime, requests, *, decode_count: int = 0):
         else:
             prefill.append((tables, len(ids), offset))
         tokens.extend(ids)
-    prepare_grouped(decode, prefill, sizes)
+    prepare_grouped(decode, prefill, sizes, merge_verify_windows=merge_verify_windows)
     try:
         logits = model(mx.array([tokens])).logits
         outputs = [logits]
@@ -260,8 +267,11 @@ def test_cache_specs_reject_unsupported_block_size_or_dtype():
         )
 
 
-def test_multi_token_speculative_verify_and_partial_acceptance(models):
-    """Expanded verify windows convolve per request and overwrite rejected slots."""
+@pytest.mark.parametrize("merge_verify_windows", [False, True])
+def test_multi_token_speculative_verify_and_partial_acceptance(
+    models, merge_verify_windows
+):
+    """Merged and expanded verify windows convolve per request and overwrite rejected slots."""
     reference, paged, runtime = models
     prefixes = [[1, 2, 3, 4, 5], [8, 9]]
     run_paged(paged, runtime, [(prefixes[0], 0, 1), (prefixes[1], 0, 40)])
@@ -272,6 +282,7 @@ def test_multi_token_speculative_verify_and_partial_acceptance(models):
         runtime,
         [(verify_step_1[0], 5, 1), (verify_step_1[1], 2, 40)],
         decode_count=2,
+        merge_verify_windows=merge_verify_windows,
     )
     expected_1 = [
         reference(mx.array([prefix + window]), cache=reference.make_cache()).logits[
@@ -295,6 +306,7 @@ def test_multi_token_speculative_verify_and_partial_acceptance(models):
             (fresh_prefill, 0, 80),
         ],
         decode_count=2,
+        merge_verify_windows=merge_verify_windows,
     )
     expected_2 = [
         reference(
@@ -308,3 +320,78 @@ def test_multi_token_speculative_verify_and_partial_acceptance(models):
         reference(mx.array([fresh_prefill]), cache=reference.make_cache()).logits,
     ]
     _assert_logits_close(actual_2, mx.concatenate(expected_2, axis=1))
+
+
+def test_inkling_short_conv_matches_native_bit_for_bit():
+    """Static and dynamic convolutions over cached history match mlx-vlm exactly,
+    including rounding to the input dtype before adding an FP32 residual."""
+    import math
+
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.inkling2.language import (
+        DynamicShortConvolution,
+        ShortConvolution,
+    )
+
+    from vllm_metal.metal import get_ops
+
+    mx.random.seed(7)
+    channels, kernel_size = 384, 4  # Span a full channel tile and a partial one.
+    history = mx.random.normal((1, kernel_size - 1, channels)).astype(mx.bfloat16)
+    x = mx.random.normal((1, 2, channels)).astype(mx.bfloat16)
+    cache = mx.zeros((2, 4, 1, channels), dtype=mx.bfloat16)
+    cache[0, : kernel_size - 1, 0] = history[0]
+    paged = {
+        "cu_seqlens": mx.array([0, 2], dtype=mx.int32),
+        "history_slots": mx.array([[0, 1, 2]], dtype=mx.int32),
+        "slot_mapping": mx.array([-1, -1], dtype=mx.int32),
+    }
+
+    def native_cache():
+        c = ArraysCache(1)
+        c[0] = history.astype(mx.float32)
+        return c
+
+    static = ShortConvolution(channels, kernel_size, 0)
+    static.conv.weight = (mx.random.normal(static.conv.weight.shape) * 0.2).astype(
+        mx.bfloat16
+    )
+    residual = mx.random.normal(x.shape)
+    expected = static(
+        x, cache=native_cache(), residual=residual, output_dtype=mx.float32
+    )
+    actual, _ = get_ops().inkling_short_conv(
+        x[0],
+        cache,
+        static.conv.weight,
+        divisor=math.sqrt(kernel_size + 1),
+        residual=residual[0],
+        output_f32=True,
+        **paged,
+    )
+    np.testing.assert_array_equal(np.array(actual), np.array(expected[0]))
+
+    cfg = TextConfig(
+        model_type="inkling2_text", hidden_size=channels, sconv_kernel_size=kernel_size
+    )
+    dynamic = DynamicShortConvolution(cfg, channels, 4, 0)
+    dynamic.static_weight = (
+        mx.random.normal(dynamic.static_weight.shape) * 0.2
+    ).astype(mx.bfloat16)
+    dynamic.weight_proj.weight = (
+        mx.random.normal(dynamic.weight_proj.weight.shape) * 0.2
+    ).astype(mx.bfloat16)
+    dynamic_input = mx.random.normal(x.shape).astype(mx.bfloat16)
+    expected = dynamic(x, dynamic_input, cache=native_cache())
+    actual, _ = get_ops().inkling_short_conv(
+        x[0],
+        cache,
+        dynamic.static_weight,
+        divisor=math.sqrt(2 * kernel_size + 1),
+        dynamic_weight=dynamic.weight_proj(dynamic_input)[0],
+        num_heads=4,
+        **paged,
+    )
+    np.testing.assert_array_equal(
+        np.array(actual.astype(mx.float32)), np.array(expected[0].astype(mx.float32))
+    )

@@ -124,11 +124,12 @@ def _pipelined_decode_step(runner, spy_group, tag: str, *, sync_loads=False):
 @pytest.fixture
 def polling_group(spy_group, monkeypatch):
     from vllm.config import VllmConfig
-    from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
     spy_group.supports_transfer_polling = True
     monkeypatch.setattr(
-        mr.MetalModelRunner, "_kv_connector_driver", ActiveKVConnector(VllmConfig(), {})
+        mr.MetalModelRunner,
+        "_kv_connector_driver",
+        mr._build_kv_connector_driver(VllmConfig(), None, {}),
     )
     return spy_group
 
@@ -391,7 +392,7 @@ def test_register_hands_the_runtime_storage_to_the_connector(
     spy_group, runtime_factory
 ):
     runtime = runtime_factory()
-    storage = object()
+    storage = SimpleNamespace(config=None)
     runtime._storage = storage
     runner = make_stub_runner(model=SimpleNamespace())
     runner._paged_attention_runtime = runtime

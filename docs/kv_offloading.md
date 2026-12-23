@@ -90,8 +90,9 @@ Block files are named by content hash. With the default
 so a restarted server finds the blocks written before. Stores are not shared
 with vLLM on other platforms.
 
-When restarting with a different GGUF quantization, you can keep the same
-tokenizer and disk directory. Each weight file has its own KV blocks.
+When restarting with different weights, such as another GGUF quantization or a
+retrained checkpoint in the same folder, you can keep the same tokenizer and
+disk directory. Each set of weight files has its own KV blocks.
 After upgrading from the old layout, the first request for each prefix
 recomputes its blocks. Old files still count toward the disk cap and can be evicted.
 
@@ -116,9 +117,11 @@ the tier would publish nothing.
   never deleted. The cap is per process, so give each server its own
   `root_dir`. A Time Machine local snapshot can hold deleted block files until
   macOS reclaims the space, which it does when the disk runs low.
-- **Changed weights.** GGUF cache identity uses the resolved file path and
-  filesystem metadata, including the change time. For other checkpoints, use
-  a fresh `root_dir` when replacing weights under the same model name.
+- **Changed weights.** Cache identity uses the resolved path and filesystem
+  metadata of the weight files, including the change time. Copying or
+  downloading the same weights again starts a new set of blocks. LoRA adapters
+  are identified only by name and path, so use a fresh `root_dir` when
+  replacing one in place.
 - **Permissions.** The store directory is created `0700`, which keeps other
   users out of the block files. Prompt content can be recovered from them.
 - **Backups.** Blocks go under a `.noindex` directory so Spotlight skips them.

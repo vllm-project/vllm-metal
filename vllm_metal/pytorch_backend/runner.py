@@ -20,9 +20,11 @@ class MPSKVBlockZeroer:
     def zero_block_ids(self, block_ids):
         if not block_ids or not self.pages:
             return
-        indices = torch.tensor(block_ids, device="mps", dtype=torch.int64)
+        # MPS index_fill_ requires 32-bit offsets across the entire strided view.
+        unique_ids = dict.fromkeys(block_ids)
         for pages in self.pages:
-            pages.index_fill_(0, indices, 0)
+            for block_id in unique_ids:
+                pages[block_id].zero_()
 
 
 class MPSModelRunner(GPUModelRunner):

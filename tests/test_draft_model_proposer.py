@@ -28,7 +28,7 @@ from vllm_metal.hub import HubCache
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController, draft_model_proposer
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftDims, DraftModelProposer
-from vllm_metal.v1.spec_decode.proposer import ProposeContext
+from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 
 BLOCK_SIZE = 16
 SCHEDULER_GROUP_INDEX = 0
@@ -582,7 +582,7 @@ def _draft_two_rounds(
     num_speculative_tokens: int = 3,
     first_round_len: int = PROMPT_LEN,
     first_round_blocks: list[int] | None = None,
-) -> None:
+) -> int:
     """Round 1 drafts from a fresh prompt; round 2 re-proposes after the
     verifier committed ``second_round_tokens`` (drafts + bonus).
 
@@ -598,17 +598,13 @@ def _draft_two_rounds(
         scheduler_block_ids=first_round_blocks,
         token_ids=list(range(first_round_len)),
     )
-    assert (
-        proposer.propose(
-            _context(
-                "r1",
-                state1,
-                {"r1": state1},
-                num_speculative_tokens=num_speculative_tokens,
-            )
+    drafts = proposer.propose(
+        _context(
+            "r1", state1, {"r1": state1}, num_speculative_tokens=num_speculative_tokens
         )
-        is not None
     )
+    assert isinstance(drafts, PendingDraftTokens)
+    assert drafts.draft_token_ids == [[0] * num_speculative_tokens]
     round2_ingest_index = len(model.input_lens)
     state2 = _request_state(
         scheduler_block_ids=second_round_blocks,
@@ -719,13 +715,13 @@ def test_spec_kv_ledger_cleared_on_release() -> None:
     proposer = _proposer(model)
 
     state1 = _request_state(scheduler_block_ids=[0, 1])
-    assert (
-        proposer.propose(
-            _context("r1", state1, {"r1": state1}, num_speculative_tokens=3)
-        )
-        is not None
+    pending = proposer.propose(
+        _context("r1", state1, {"r1": state1}, num_speculative_tokens=3)
     )
+    assert pending is not None
     proposer.release_requests({"r1"})
+    # A late hand-off must not restore the released request's writes.
+    assert pending.draft_token_ids == [[0, 0, 0]]
 
     state2 = _request_state(
         scheduler_block_ids=[0, 1],

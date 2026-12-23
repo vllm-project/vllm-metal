@@ -132,9 +132,9 @@ class TestShouldForceTextBackbone:
         )
         assert DefaultModelAdapter().should_force_text_backbone(hf_config) is True
 
-    def test_unquantized_muse_glimmer_keeps_text_backbone(self) -> None:
-        # No multimodal adapter, so mlx_lm serves the text whatever the
-        # quantization.
+    def test_muse_glimmer_serves_text_on_mlx_vlm(self) -> None:
+        # No multimodal adapter, so auto mode serves text only, from the same
+        # library that builds the model with its vision tower.
         hf_config = SimpleNamespace(
             model_type="muse_glimmer",
             architectures=["MuseGlimmerForConditionalGeneration"],
@@ -142,6 +142,10 @@ class TestShouldForceTextBackbone:
         adapter = DefaultModelAdapter()
         assert adapter.should_force_text_backbone(hf_config) is True
         assert adapter.build_multimodal_adapter(object(), hf_config) is None
+        assert (
+            adapter.generation_model_provider(hf_config, is_multimodal=False)
+            == "mlx-vlm"
+        )
 
     @pytest.mark.parametrize(
         ("text_type", "expected"),

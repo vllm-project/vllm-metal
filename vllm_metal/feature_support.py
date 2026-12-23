@@ -32,11 +32,11 @@ class Mode(Enum):
     MOE_OFFLOAD = "MoE expert offloading"
     TURBOQUANT = "TurboQuant"
     KV_OFFLOAD = "KV offloading"
+    MASKED_TOKEN_IDS = "masked token ids"
     MIXED_DECODE_PIPELINE = "mixed decode pipelining"
     # Both a feature of the generate runner and a path for the features above.
     PIPELINE_PARALLEL = "pipeline parallelism"
     DATA_PARALLEL = "data parallelism"
-    STT = "speech-to-text models"
     DIFFUSION = "diffusion models"
     POOLING = "pooling models"
     MPS = "the PyTorch MPS backend"
@@ -45,7 +45,6 @@ class Mode(Enum):
 _PATHS = (
     Mode.PIPELINE_PARALLEL,
     Mode.DATA_PARALLEL,
-    Mode.STT,
     Mode.DIFFUSION,
     Mode.POOLING,
     Mode.MPS,
@@ -53,15 +52,15 @@ _PATHS = (
 
 SERVED_ON: dict[Mode, frozenset[Mode]] = {
     # Non-last pipeline stages rebuild request state without lora_id, so their
-    # layers would run without the adapter. The STT and diffusion runners have
-    # no LoRA interface.
+    # layers would run without the adapter. Diffusion and MPS runners have no
+    # LoRA interface.
     Mode.LORA: frozenset({Mode.POOLING}),
     # The pipeline forward produces no target hidden states, and drafts would
     # run only on the last stage. Pooling never samples. MPS serves greedy
     # EAGLE3 (see configure_mps).
     Mode.SPEC_DECODE: frozenset({Mode.MPS}),
-    # Sleep re-creates the MLX runner's paged KV storage in place. The STT and
-    # MPS runners have no such storage.
+    # Sleep re-creates the MLX runner's paged KV storage in place. The MPS
+    # runner has no such storage.
     Mode.SLEEP: frozenset(
         {
             Mode.DIFFUSION,
@@ -84,14 +83,16 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
     # cap the same disk root and evict the others' files. The connector takes
     # one full-attention KV group; diffusion models add a sliding-window one.
     Mode.KV_OFFLOAD: frozenset(),
+    # The diffusion sampler does not apply the mask, and pipeline parallelism
+    # is untested with it.
+    Mode.MASKED_TOKEN_IDS: frozenset({Mode.MPS, Mode.DATA_PARALLEL}),
     # The one-step sample queue belongs to the single-process MLX runner.
     Mode.MIXED_DECODE_PIPELINE: frozenset(),
     # Stages slice the generate runner's layers; no other runner has a split
     # path. Under data parallelism each replica would need its own ring
     # bootstrap and ports.
     Mode.PIPELINE_PARALLEL: frozenset(),
-    # Each replica is an independent engine. The STT runner was never
-    # validated under it.
+    # Each replica is an independent engine.
     Mode.DATA_PARALLEL: frozenset({Mode.DIFFUSION, Mode.POOLING}),
 }
 
@@ -103,11 +104,7 @@ def active_modes(
     turboquant: bool,
     serves_diffusion: bool,
 ) -> set[Mode]:
-    """The features and paths a config turns on.
-
-    Speech-to-text is left out: the platform hook detects it from the
-    checkpoint later and adds ``Mode.STT`` itself.
-    """
+    """The features and paths a config turns on."""
     # Imports vLLM modules that are not loadable while the platform loads.
     from vllm_metal.v1.kv_offload.config import kv_offloading_requested
 
@@ -120,6 +117,7 @@ def active_modes(
         Mode.MOE_OFFLOAD: bool(moe_expert_cache_bytes(vllm_config.additional_config)),
         Mode.TURBOQUANT: turboquant,
         Mode.KV_OFFLOAD: kv_offloading_requested(vllm_config),
+        Mode.MASKED_TOKEN_IDS: bool(getattr(model_config, "masked_token_ids", None)),
         Mode.MIXED_DECODE_PIPELINE: (
             envs.VLLM_METAL_DECODE_PIPELINE and envs.VLLM_METAL_MIXED_DECODE_PIPELINE
         ),

@@ -181,22 +181,12 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
   const int kv_token_stride = num_kv_heads * kv_head_stride;
 
   // ─ Varlen: resolve sequence and Q-block position (binary search) ──────
-  int seq_idx;
-  {
-    int lo = 0, hi = num_seqs;
-    while (lo < hi) {
-      int mid = (lo + hi + 1) / 2;
-      if (cu_seqlens_q[mid] / BQ + mid <= q_block_global_idx) lo = mid;
-      else hi = mid - 1;
-    }
-    seq_idx = lo;
-  }
-
+  const int seq_idx =
+      find_seq_idx<BQ>(cu_seqlens_q, q_block_global_idx, num_seqs);
   const int q_seq_start = cu_seqlens_q[seq_idx];
   const int cur_batch_query_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
-  const int q_block_start = q_seq_start / BQ + seq_idx;
-  const int q_block_local = q_block_global_idx - q_block_start;
-  const int q_pos_start = q_block_local * BQ;
+  const int q_block_start = first_q_block<BQ>(q_seq_start, seq_idx);
+  const int q_pos_start = (q_block_global_idx - q_block_start) * BQ;
 
   if (q_pos_start >= cur_batch_query_len) return;
 
@@ -709,8 +699,11 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
 // in vllm_metal/metal/paged_attention_kernels.h.
 #define instantiate_paged_attention_tiled_heads(type, block_size)              \
   instantiate_paged_attention_tiled_inner(type, 64,  block_size, 32, 32, 128, 1); \
+  instantiate_paged_attention_tiled_inner(type, 80,  block_size, 32, 32, 128, 1); \
   instantiate_paged_attention_tiled_inner(type, 96,  block_size, 32, 32, 128, 1); \
+  instantiate_paged_attention_tiled_inner(type, 112, block_size, 32, 32, 128, 1); \
   instantiate_paged_attention_tiled_inner(type, 128, block_size, 32, 32, 128, 1); \
+  instantiate_paged_attention_tiled_inner(type, 192, block_size, 16, 16,  64, 1); \
   instantiate_paged_attention_tiled_inner(type, 256, block_size, 16, 16,  64, 1); \
   instantiate_paged_attention_tiled_inner(type, 512, block_size,  8,  8, 128, 4);
 

@@ -70,8 +70,13 @@ def initialize_hybrid_runtime(
     head_dim=64,
     prefix_caching=False,
     mla=False,
+    qsa_pages=False,
 ):
-    """Build the test runtime from vLLM's real grouping and placement functions."""
+    """Build the test runtime from vLLM's real grouping and placement functions.
+
+    ``qsa_pages`` gives the attention layers the pages the cache policy emits
+    for the plan's QSA indexer past its dense bound.
+    """
     from dataclasses import replace
 
     from vllm.v1.core.kv_cache_planning import (
@@ -90,16 +95,24 @@ def initialize_hybrid_runtime(
         MLAAttentionSpec,
     )
 
+    from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec
     from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 
     plan = runtime._hybrid_plan
-    attention_cls = MLAAttentionSpec if mla else AttentionSpec
-    attention = attention_cls(
-        block_size=block_size,
-        num_kv_heads=num_kv_heads,
-        head_size=head_dim,
-        dtype=MLX_TO_TORCH_DTYPE[runtime._dtype],
-    )
+    common = {
+        "block_size": block_size,
+        "num_kv_heads": num_kv_heads,
+        "head_size": head_dim,
+        "dtype": MLX_TO_TORCH_DTYPE[runtime._dtype],
+    }
+    if qsa_pages:
+        attention = QSAAttentionSpec(
+            **common,
+            compress_ratio=plan.qsa_indexer.compress_ratio,
+            index_head_dim=plan.qsa_indexer.head_dim,
+        )
+    else:
+        attention = (MLAAttentionSpec if mla else AttentionSpec)(**common)
     states = [
         kind.state_cache_spec(
             mamba_block_size=block_size if prefix_caching else 4096,
@@ -251,6 +264,7 @@ def make_stub_runner(
         "_paged_request_seq_lens": {},
         "_intermediate_forward_supported": True,
         "_draft_token_ids": None,
+        "_masked_token_ids": None,
         "_execute_model_state": None,
         "_sample_failure": None,
         "_diffusion": None,

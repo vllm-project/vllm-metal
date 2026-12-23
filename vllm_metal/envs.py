@@ -123,11 +123,8 @@ if TYPE_CHECKING:
     VLLM_METAL_NATIVE_SAMPLING: bool = True
     VLLM_METAL_MLA_KERNEL: bool = False
     VLLM_METAL_DISABLE_NAX: bool = False
-    VLLM_METAL_NAX_GQA_PREFILL: bool = True
-    VLLM_METAL_DISABLE_GQA_DECODE: bool = False
     VLLM_METAL_TQ_PREFILL: str = "auto"
     VLLM_METAL_TQ_PREFILL_MAX_MIB: int | str = "auto"
-    VLLM_METAL_SPEC_VERIFY_WINDOW: bool = False
     VLLM_METAL_SPEC_INGEST_CHUNK: int = 1024
     VLLM_METAL_BUILD_FROM_SOURCE: bool = False
     VLLM_METAL_VISIBLE_DEVICES: str | None = None
@@ -191,14 +188,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_MLA_KERNEL": _bool("VLLM_METAL_MLA_KERNEL", False),
     # Emergency override for automatic M5 NAX prefill attention.
     "VLLM_METAL_DISABLE_NAX": _bool("VLLM_METAL_DISABLE_NAX", False),
-    # Automatic grouped NAX prefill admission; set to "0" for upstream only.
-    # The native module reads this once at load, so restart workers to change it.
-    "VLLM_METAL_NAX_GQA_PREFILL": _bool("VLLM_METAL_NAX_GQA_PREFILL", True),
-    # Emergency override for the GQA-shared flash-decode dispatch gate
-    # (issue #713): force long-context decode back to the established
-    # per-token / split-KV kernels. Mainly a benchmarking/A-B escape
-    # hatch so controlled comparisons can run under the server topology.
-    "VLLM_METAL_DISABLE_GQA_DECODE": _bool("VLLM_METAL_DISABLE_GQA_DECODE", False),
     # TQ materialized prefill: auto enables only when NAX is available;
     # 1 explicitly opts into tiled prefill on older GPUs, 0 disables it.
     "VLLM_METAL_TQ_PREFILL": _choice("VLLM_METAL_TQ_PREFILL", "auto", TQ_PREFILL_MODES),
@@ -208,15 +197,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_TQ_PREFILL_MAX_MIB": _auto_or_nonnegative_int(
         "VLLM_METAL_TQ_PREFILL_MAX_MIB", unit="MiB"
     ),
-    # Spec-decode verification window mode (issue #465). Off by default —
-    # verify windows keep the expanded per-token layout (main behavior)
-    # unless this opt-in is set. Set to "1" to merge K+1 verify windows
-    # into one segment and share each KV block load across the window
-    # rows. Profitability is chip- and shape-dependent: measured wins at
-    # conc >= 4 with 8k+ context (M2 Ultra / M3 Ultra / M4 Pro, up to
-    # +40% e2e at conc 16-32), measured losses single-stream on M4 Pro
-    # and at conc 32 on M2 Max. Outputs are bitwise identical either way.
-    "VLLM_METAL_SPEC_VERIFY_WINDOW": _bool("VLLM_METAL_SPEC_VERIFY_WINDOW", False),
     # Max tokens of cold draft KV ingested per forward (issue #482,
     # direction 3). The first propose of a fresh prefix ingests the whole
     # prompt into the draft model's KV in one tiled prefill forward;

@@ -59,7 +59,6 @@ from weakref import WeakValueDictionary
 import mlx.core as mx
 from mlx_lm.utils import load_model as mlx_lm_load_model
 from vllm.logger import init_logger
-from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
 from vllm_metal import envs
@@ -76,6 +75,7 @@ from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
 from vllm_metal.v1.spec_decode.proposer import (
     _DECODE_INGEST_MAX_TOKENS,
     NoOwnKVProposer,
+    PendingDraftTokens,
     validate_scheduler_blocks,
 )
 
@@ -168,13 +168,9 @@ class DraftModelProposer(NoOwnKVProposer):
         self._model_adapter = model_adapter
         self._selective_logits_supported = selective_logits_supported
         self._allow_deferred_zero_k_ingest = allow_deferred_zero_k_ingest
-        # Structural half of the ingest window gate (see `build`); the
-        # operator half (VLLM_METAL_SPEC_VERIFY_WINDOW) is read per call
-        # like the runner's `merge_verify_windows` property.  The same
-        # env governs the target's verify layout and this ingest layout;
-        # each side still applies its own structural gate, so an
-        # ineligible target does not block an eligible draft (or vice
-        # versa).
+        # Structural ingest window gate (see `build`): eligible draft models
+        # (head_dim <= PA_WINDOW_MAX_HEAD_SIZE) merge committed-token ingest
+        # independently of the target's verify layout.
         self._merge_ingest_windows = merge_ingest_windows
         # Resolve once during drafter construction so invalid values fail before serving.
         self._ingest_chunk = envs.VLLM_METAL_SPEC_INGEST_CHUNK
@@ -248,8 +244,9 @@ class DraftModelProposer(NoOwnKVProposer):
             # conditions, reduced to what can arise here: this proposer
             # patches drafts through `SDPAPagedAttentionRuntime`, so the
             # runner's MLA-native-decode and GDN-pure-decode arms are
-            # vacuous, and `_load_draft_model` resolves one uniform
-            # head_dim.  Only the decode kernel's head bound remains.
+            # vacuous; draft layers get a plain `AttentionSpec`, so the
+            # TurboQuant arm is too; and `_load_draft_model` resolves one
+            # uniform head_dim.  Only the decode kernel's head bound remains.
             merge_ingest_windows=dims.head_dim <= PA_WINDOW_MAX_HEAD_SIZE,
             allow_deferred_zero_k_ingest=allow_deferred_zero_k_ingest,
         )
@@ -328,13 +325,7 @@ class DraftModelProposer(NoOwnKVProposer):
         )
 
     def _ingest_window_mismatch(self) -> str | None:
-        """Why committed-token ingest stays expanded, or ``None`` when it merges.
-
-        The same switch as the target's verify windows, read per call; the
-        structural half is the head bound resolved in ``build``.
-        """
-        if not envs.VLLM_METAL_SPEC_VERIFY_WINDOW:
-            return "VLLM_METAL_SPEC_VERIFY_WINDOW is off"
+        """Why committed-token ingest stays expanded, or ``None`` when it merges."""
         if not self._merge_ingest_windows:
             return _INGEST_HEAD_MISMATCH
         return None
@@ -395,7 +386,7 @@ class DraftModelProposer(NoOwnKVProposer):
             logits = self._extract_logits(self._model(warmup, cache=None))
         mx.eval(logits)
 
-    def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+    def propose(self, ctx: ProposeContext) -> PendingDraftTokens | None:
         num_speculative_tokens = ctx.num_speculative_tokens
         if self._scheduler_group_index is None:
             raise RuntimeError(
@@ -442,6 +433,8 @@ class DraftModelProposer(NoOwnKVProposer):
         draft_cols: list[mx.array] = [mx.take(first_tokens, drafting_indices, axis=0)]
         # Steps 2..K: single-token decode per drafting row.
         for draft_index in range(1, num_speculative_tokens):
+            # Let the GPU run the current step while we build the next one.
+            mx.async_eval(draft_cols[-1])
             draft_cols.append(
                 self._draft_step(
                     drafting_plans,
@@ -452,27 +445,27 @@ class DraftModelProposer(NoOwnKVProposer):
             )
 
         drafts = mx.stack(draft_cols, axis=1)  # [num_drafting, K]
-        mx.eval(drafts)
-        rows: list[list[int]] = drafts.tolist()  # type: ignore[assignment]
-
-        # Record the speculative KV this round's lookahead steps wrote, for
-        # next round's ingest skip (see module docstring). Draft step i fed
-        # row[i-1] at position committed_len + i - 1 for i in 1..K-1, writing
-        # its KV there; the K-th draft's KV is never written (no step feeds
-        # it before verification).
-        for plan, row in zip(drafting_plans, rows, strict=True):
+        # Snapshot the K-1 slots actually written by lookahead. A late read
+        # must never populate a replacement request's ledger.
+        ledgers = []
+        for plan in drafting_plans:
             writes: dict[int, tuple[int, int]] = {}
-            for i in range(num_speculative_tokens - 1):
-                position = plan.committed_len + i
-                writes[position] = (
-                    plan.block_ids[position // self._block_size],
-                    int(row[i]),
-                )
             self._spec_kv_writes[plan.req_id] = writes
+            slots = [
+                (pos, plan.block_ids[pos // self._block_size])
+                for pos in range(
+                    plan.committed_len, plan.committed_len + num_speculative_tokens - 1
+                )
+            ]
+            ledgers.append((writes, slots))
 
-        return DraftTokenIds(
-            req_ids=[plan.req_id for plan in drafting_plans],
-            draft_token_ids=[[int(token) for token in row] for row in rows],
+        def record_writes(rows: list[list[int]]) -> None:
+            for (writes, slots), row in zip(ledgers, rows, strict=True):
+                for (pos, block), token in zip(slots, row[:-1], strict=True):
+                    writes[pos] = (block, token)
+
+        return PendingDraftTokens(
+            [plan.req_id for plan in drafting_plans], drafts, on_ready=record_writes
         )
 
     def release_requests(self, req_ids: set[str]) -> None:
@@ -767,12 +760,9 @@ class DraftModelProposer(NoOwnKVProposer):
                 (plan.block_ids, plan.draft_seq_len, len(plan.ingest_tokens))
                 for plan in plans
             ]
-            # Same opt-in as the target's verify path (#534): when the
-            # operator sets VLLM_METAL_SPEC_VERIFY_WINDOW and the draft
-            # fits the window kernel, keep each plan's ingest as ONE
-            # merged segment so K/V block loads are shared across its
-            # rows; otherwise the expanded per-token layout below is
-            # bit-for-bit the pre-window behavior.
+            # When the draft fits the window kernel, keep each plan's ingest as
+            # ONE merged segment so K/V block loads are shared across its rows;
+            # wider heads fall back to the expanded per-token layout.
             prepare_unified(
                 decode_specs,
                 [],
