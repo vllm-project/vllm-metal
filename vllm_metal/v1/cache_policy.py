@@ -1202,7 +1202,10 @@ class WorkerCachePlanner:
         new_pool = _bounded_pool(pool, cap, min_pool)
         # Fail only where offloading is the cause. A request larger than the
         # whole budget fails without it too, and vLLM's own check reports that.
-        if kv_budget - new_pool < request <= kv_budget:
+        # Explicit --kv-cache-memory-bytes budgets the KV cache alone; the host
+        # pool is additional memory checked by the commit probe.
+        explicit = getattr(vllm_config.cache_config, "kv_cache_memory_bytes", None)
+        if explicit is None and kv_budget - new_pool < request <= kv_budget:
             raise ValueError(_no_room_message(kv_budget, request, min_pool))
         if new_pool != pool:
             logger.info(

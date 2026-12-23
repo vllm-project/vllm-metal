@@ -628,7 +628,9 @@ def test_explicit_budget_survives_probe_when_the_sample_fits(monkeypatch):
 
 
 @pytest.mark.parametrize("free_delta", [0, -1])
-@pytest.mark.parametrize("pool_mode", ["none", "explicit", "automatic"])
+@pytest.mark.parametrize(
+    "pool_mode", ["none", "explicit", "automatic", "automatic_chunk_floor"]
+)
 def test_explicit_budget_probe_accounts_for_host_pool_and_workspace(
     monkeypatch, free_delta, pool_mode
 ):
@@ -637,7 +639,11 @@ def test_explicit_budget_probe_accounts_for_host_pool_and_workspace(
         "none": None,
         "explicit": _offload("MetalOffloadingConnector"),
         "automatic": _auto_pool(4 * _GB),
+        "automatic_chunk_floor": _auto_pool(4 * _GB),
     }[pool_mode]
+    if pool_mode == "automatic_chunk_floor":
+        assert config is not None
+        config.kv_connector_extra_config["blocks_per_chunk"] = 4000
     planner = _planner(config)
     planner._worker.cache_config.kv_cache_memory_bytes = 3 * _GB
     workspace = 256 << 20
@@ -646,7 +652,12 @@ def test_explicit_budget_probe_accounts_for_host_pool_and_workspace(
         "vllm_metal.v1.cache_policy.get_config",
         lambda: MetalConfig(mlx_device="gpu", turboquant=True),
     )
-    pool = {"none": 0, "explicit": 2 * _GB, "automatic": 750_000_000}[pool_mode]
+    pool = {
+        "none": 0,
+        "explicit": 2 * _GB,
+        "automatic": 750_000_000,
+        "automatic_chunk_floor": _chunk_bytes(4000),
+    }[pool_mode]
     _paging_probe(monkeypatch, free=_RESERVE + 3 * _GB + pool + workspace + free_delta)
 
     if free_delta < 0:
@@ -659,3 +670,24 @@ def test_explicit_budget_probe_accounts_for_host_pool_and_workspace(
     if config is not None:
         # Explicit cache sizing must not enter the automatic post-probe re-cap.
         assert config.kv_connector_extra_config["cpu_bytes_to_use"] == pool
+
+
+@pytest.mark.parametrize("initial_pool_chunks", [256, 0])
+def test_explicit_cache_budget_smaller_than_one_host_chunk_preserves_explicit_budget(
+    initial_pool_chunks: int,
+) -> None:
+    """Page alignment can make one 1-block host chunk larger than an explicit
+    multi-block KV budget; budget planning keeps the explicit KV bytes."""
+    from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+
+    align = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    per_block = align // 4
+    explicit = 3 * per_block  # 2 usable GPU blocks after the null block, < align.
+    config = _auto_pool(initial_pool_chunks * align or per_block)
+    extra = config.kv_connector_extra_config
+    planner = _planner(config, max_model_len=32)
+    planner._worker.get_cache_block_size_bytes = MagicMock(return_value=per_block)
+    planner._worker.cache_config.kv_cache_memory_bytes = explicit
+
+    assert planner.determine_available_memory() == explicit
+    assert extra["cpu_bytes_to_use"] == align
