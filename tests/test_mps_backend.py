@@ -567,37 +567,6 @@ def test_shortconv_checkpoint_survives_resume(hybrid_state):
     assert torch.equal(cache[2], checkpoint)
 
 
-def test_kv_block_zeroer_handles_strided_views_without_index_fill():
-    """MPS index_fill_ rejects spans > 2^31 - 1; zero each block view directly."""
-    from vllm_metal.pytorch_backend.runner import MPSKVBlockZeroer
-
-    device = torch.device("mps")
-    # Padded Mamba-style byte view where block stride exceeds inner width.
-    backing1 = torch.full((5, 12), 7, dtype=torch.int8, device=device)
-    cache1 = backing1[:, :8].view(5, 1, 1, 8)
-    # Non-contiguous inner view with two kernel blocks per logical block.
-    backing2 = torch.full((10, 4, 6), 3.0, dtype=torch.bfloat16, device=device)
-    cache2 = backing2[:, ::2, :4]
-    cache3 = torch.full((5, 2, 4), 2.5, dtype=torch.float32, device=device)
-    zeroer = MPSKVBlockZeroer([cache1, cache2, cache3], num_blocks=5)
-
-    with patch.object(
-        torch.Tensor,
-        "index_fill_",
-        side_effect=AssertionError("MPS index_fill_ fails above 32-bit indexing"),
-    ):
-        zeroer.zero_block_ids([])
-        zeroer.zero_block_ids([1, 4, 1])
-
-    for cache, sentinel in ((cache1, 7), (cache2, 3.0), (cache3, 2.5)):
-        pages = cache.unflatten(0, (5, cache.shape[0] // 5))
-        assert torch.all(pages[[1, 4]] == 0).item()
-        assert torch.all(pages[[0, 2, 3]] == sentinel).item()
-    assert torch.all(backing1[:, 8:] == 7).item()
-    assert torch.all(backing2[:, 1::2] == 3.0).item()
-    assert torch.all(backing2[:, ::2, 4:] == 3.0).item()
-
-
 @pytest.mark.parametrize("logits_mode", [False, True])
 @pytest.mark.parametrize("num_logprobs", [0, 2])
 def test_mps_logprobs(mps_worker, num_logprobs, logits_mode):

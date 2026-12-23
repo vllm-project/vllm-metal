@@ -20,10 +20,8 @@ class MPSKVBlockZeroer:
     def zero_block_ids(self, block_ids):
         if not block_ids or not self.pages:
             return
-        # Zero each block view directly: MPS index_fill_ requires 32-bit
-        # tensor indexing (span <= 2^31 - 1) and is slower than per-block
-        # blits on large cache pages.
-        unique_ids = tuple(dict.fromkeys(block_ids))
+        # MPS index_fill_ requires 32-bit offsets across the entire strided view.
+        unique_ids = dict.fromkeys(block_ids)
         for pages in self.pages:
             for block_id in unique_ids:
                 pages[block_id].zero_()
