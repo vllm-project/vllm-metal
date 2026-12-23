@@ -75,7 +75,7 @@ static MlaSplitPlan compute_mla_num_kv_splits(
     size_t max_shmem_bytes,
     int max_seq_len,
     int64_t total_ctx_tokens,
-    int per_seq_head_blocks,
+    int block_h,
     int num_seqs,
     int num_heads,
     int kv_lora_rank,
@@ -102,7 +102,10 @@ static MlaSplitPlan compute_mla_num_kv_splits(
       : int64_t(num_seqs) * max_seq_len;
   const double b_eff = std::clamp(
       double(eff_total_ctx) / double(max_seq_len), 1.0, double(num_seqs));
-  const double base_tgs = b_eff * double(per_seq_head_blocks);
+  // Empty SIMD groups in a partial tile skip the matrix multiplies.
+  // Count useful heads for the work estimate, but launch whole threadgroups.
+  const double head_tiles = std::max(1.0, double(num_heads) / block_h);
+  const double base_tgs = b_eff * head_tiles;
 
   int64_t tgs_per_core = std::max<int64_t>(1, kMlaTargetSgsPerCore / sgs_per_tg);
   if (shmem_bytes > 0 && max_shmem_bytes > 0) {
@@ -200,7 +203,7 @@ static void dispatch_mla_paged_attention(
       static_cast<size_t>(d.mtl_device()->maxThreadgroupMemoryLength()),
       max_seq_len,
       total_ctx_tokens,
-      per_seq_rb,
+      spec.block_h,
       num_seqs,
       num_heads,
       kv_lora_rank,
