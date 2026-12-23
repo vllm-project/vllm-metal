@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 from weakref import ref
@@ -34,6 +35,7 @@ from tests.stub_runner import (
 )
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import clear_context, get_context
+from vllm_metal.attention.runtime.families.qwen4 import QWEN4_FAMILY
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.distributed.pipeline import PipelineGroup
@@ -3011,13 +3013,16 @@ class TestLoadModelPipelineSplitOrdering:
         assert events == ["load", "split", "install", "lora"]
 
 
-class TestSelectiveLogitsLoRAGate:
-    def _load(self, *, lora_enabled: bool) -> mr.MetalModelRunner:
+class TestSelectiveLogitsGate:
+    def _load(
+        self, *, lora_enabled: bool, head_matches: bool = True, **attrs
+    ) -> mr.MetalModelRunner:
         runner = make_stub_runner(
             model_config=SimpleNamespace(runner_type="generate", hf_config=None),
             metal_config=SimpleNamespace(),
             scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=1),
             kv_cache_dtype=None,
+            **attrs,
         )
         runner._model_lifecycle = SimpleNamespace(
             load=lambda: None, install_decode_dispatch=lambda: None
@@ -3027,7 +3032,8 @@ class TestSelectiveLogitsLoRAGate:
         )
         runner._model_adapter = SimpleNamespace(
             supports_intermediate_forward=lambda model: False,
-            supports_selective_logits=lambda model: True,
+            supports_selective_logits=lambda model: head_matches,
+            text_model=lambda model: model,
         )
         runner.load_model()
         return runner
@@ -3039,6 +3045,31 @@ class TestSelectiveLogitsLoRAGate:
 
     def test_selection_still_enabled_without_lora(self) -> None:
         assert self._load(lora_enabled=False)._selective_logits_supported is True
+
+    @pytest.mark.parametrize("head_matches", [True, False])
+    def test_qwen4_selection_requires_mixed_step_and_matching_head(
+        self, monkeypatch, head_matches
+    ):
+        monkeypatch.setenv("VLLM_METAL_DECODE_PIPELINE", "1")
+        monkeypatch.setenv("VLLM_METAL_MIXED_DECODE_PIPELINE", "1")
+        runner = self._load(
+            lora_enabled=False,
+            head_matches=head_matches,
+            _is_vlm=True,
+            _supports_mm_inputs=False,
+            hybrid_runtime_plan=SimpleNamespace(family=QWEN4_FAMILY),
+        )
+        layout = runner._paged_logits_layout
+        assert not runner._selective_logits_supported
+        assert layout([0, 1, 4], num_decode_segments=1).indices is None
+        runner._decode_pipeline.begin_step(mr.PipelineGateDecision(True, ""))
+        assert layout([0, 4], num_decode_segments=0).indices is None
+        selected = layout([0, 1, 4], num_decode_segments=1)
+        if head_matches:
+            assert selected.indices.tolist() == [0, 3]
+            assert selected.cu_seqlens == [0, 1, 2]
+        else:
+            assert selected.indices is None
 
 
 class _StageDummyRecorder:
@@ -4224,6 +4255,37 @@ class TestDeferredDecodeSampleThreading:
             num_layers=0,
         )
 
+    @pytest.mark.parametrize(("offset", "bounded"), [(2, True), (6, False), (6, True)])
+    def test_qsa_waits_only_when_a_bounded_prompt_completes(
+        self, mixed_runner, monkeypatch, offset, bounded
+    ):
+        runner = mixed_runner
+        monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **k: None)
+        chunk = SimpleNamespace(evaluate=bounded)
+        group = SimpleNamespace(chunks=(chunk,))
+        plan = SimpleNamespace(score_batches=(group,))
+        monkeypatch.setattr(
+            mr, "get_context", lambda: SimpleNamespace(qsa_step_plan=plan)
+        )
+        logits = mx.eye(4)[mx.array([1, 0, 3])][None, :, :]
+        monkeypatch.setattr(
+            runner,
+            "_target_forward",
+            lambda *a, **k: mr.TargetModelForwardOutput(logits=logits),
+        )
+        runner.execute_model(self._mixed_step(offset))
+        # No previous submission to drain. Record only the wait before
+        # get_output resolves the device tokens into the host output slots.
+        wait = Mock(wraps=mx.eval)
+        monkeypatch.setattr(mx, "eval", wait)
+        pending = runner.sample_tokens(None)
+        assert isinstance(pending, mr.MetalAsyncModelRunnerOutput)
+        assert wait.called == (bounded and offset == 6)
+        assert pending.get_output().sampled_token_ids == [
+            [3] if offset == 6 else [],
+            [1],
+        ]
+
     def test_mixed_decode_preserves_rows_until_prompt_completion(
         self, mixed_runner, monkeypatch
     ):
@@ -4333,6 +4395,7 @@ class TestDeferredDecodeSampleThreading:
         self, mixed_runner, monkeypatch, selective
     ):
         runner = mixed_runner
+        runner._masked_token_ids = mx.array([0])
         step = self._mixed_step(2)
         # p0 stays intermediate. The readmitted p1 replays two generated IDs.
         runner._request_states["p1"] = mr.RequestState(
@@ -4354,6 +4417,7 @@ class TestDeferredDecodeSampleThreading:
 
         def forward(input_ids, *, logits_indices=None, **kwargs):
             logits = mx.eye(4)[mx.array([1, 0, 2, 0, 3])]
+            logits[:, 0] = 2  # Both emitting rows must mask their top logit.
             if logits_indices is not None:
                 logits = logits[logits_indices]
             return mr.TargetModelForwardOutput(logits=logits[None, :, :])
@@ -4387,6 +4451,35 @@ class TestDeferredDecodeSampleThreading:
         assert not mixed_runner._evaluate_pipeline_gate(
             self._mixed_step(offset)
         ).eligible
+
+    @pytest.mark.parametrize("offset", [2, 6])
+    def test_qwen4_mixed_requires_adapter_free_text(self, mixed_runner, offset):
+        runner = mixed_runner
+        plan = make_gdn_hybrid_plan(
+            2,
+            [1],
+            conv_kernel_dim=4,
+            conv_dim=64,
+            num_v_heads=1,
+            value_head_dim=64,
+            key_head_dim=64,
+        )
+        runner._is_vlm = True
+        runner._supports_mm_inputs = False
+        runner.vllm_config.cache_config.enable_prefix_caching = False
+        step = self._mixed_step(offset)
+        runner.hybrid_runtime_plan = plan
+        assert not runner._evaluate_pipeline_gate(step).eligible
+        runner.hybrid_runtime_plan = replace(plan, family=QWEN4_FAMILY)
+        assert runner._evaluate_pipeline_gate(step).eligible
+        runner.vllm_config.cache_config.enable_prefix_caching = True
+        assert not runner._evaluate_pipeline_gate(step).eligible
+        runner.vllm_config.cache_config.enable_prefix_caching = False
+        runner._supports_mm_inputs = True
+        assert not runner._evaluate_pipeline_gate(step).eligible
+        runner._supports_mm_inputs = False
+        runner._multimodal_adapter = Mock(requires_explicit_positions=False)
+        assert not runner._evaluate_pipeline_gate(step).eligible
 
     def test_mixed_gdn_requires_prefix_caching_off(self, mixed_runner):
         runner = mixed_runner

@@ -64,6 +64,7 @@ from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
 from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.mm_prefix import image_block_path
 from vllm_metal.attention.runtime.families.gdn import GDN_FAMILY, GDN_STATE_KIND
+from vllm_metal.attention.runtime.families.qwen4 import QWEN4_FAMILY
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.protocol import PagedAttentionRuntime
@@ -393,6 +394,7 @@ class _PagedForwardState(NamedTuple):
     # forward was available (skip-sampling is decoupled from skip-projection
     # so unsupported models cannot advance seeded RNG on a discarded token).
     intermediate_only: bool = False
+    bounded_qsa: bool = False
 
 
 class MetalModelRunner:
@@ -403,6 +405,7 @@ class MetalModelRunner:
 
     # Class-level defaults so stub runners built via __new__ are safe on
     # paths that check connector state.
+    _mixed_selective_logits: bool = False
     _kv_connector_driver: KVConnector | None = None
     _kv_step_finished_req_ids: set[str] | None = None
     _expert_store: "ExpertStore | None" = None
@@ -735,14 +738,22 @@ class MetalModelRunner:
         # Probed here because it runs an isolated one-token forward, which is
         # only safe before a paged context is installed. PP takes another
         # forward branch that never requests selection.
-        self._selective_logits_supported = (
+        text_selection = text_path_selective_logits_allowed(
+            self._is_vlm, self._multimodal_adapter
+        )
+        mixed_selection = (
+            envs.VLLM_METAL_MIXED_DECODE_PIPELINE
+            and envs.VLLM_METAL_DECODE_PIPELINE
+            and self._is_qwen4_text_path()
+        )
+        can_select = (
             self.pp is None
-            and text_path_selective_logits_allowed(
-                self._is_vlm, self._multimodal_adapter
-            )
+            and (text_selection or mixed_selection)
             and not self._lora.enabled
             and self._model_adapter.supports_selective_logits(self._forward_model)
         )
+        self._selective_logits_supported = can_select and text_selection
+        self._mixed_selective_logits = can_select and mixed_selection
         if self._is_pooling:
             self._model_lifecycle.install_pooling_backend()
 
@@ -954,7 +965,14 @@ class MetalModelRunner:
         prefill_ends = cu_seqlens[num_decode_segments + 1 :]
         num_decode_rows = decode_bounds[-1]
         num_selected = num_decode_rows + len(prefill_ends)
-        if not self._selective_logits_supported or num_selected == cu_seqlens[-1]:
+        mixed_selection = (
+            self._mixed_selective_logits
+            and num_decode_segments > 0
+            and self._decode_pipeline.step_eligible
+        )
+        if num_selected == cu_seqlens[-1] or not (
+            self._selective_logits_supported or mixed_selection
+        ):
             return _PagedLogitsLayout(None, cu_seqlens)
         return _PagedLogitsLayout(
             mx.array(
@@ -1812,6 +1830,28 @@ class MetalModelRunner:
             num_decode_tokens=num_decode_tokens,
             mm_prefill_deltas=mm_prefill_deltas,
             intermediate_only=intermediate_only,
+            bounded_qsa=(
+                ctx is not None
+                and ctx.qsa_step_plan is not None
+                and self._decode_pipeline.step_eligible
+                and any(pr.prompt_len is not None for pr in prefill_reqs)
+                and any(
+                    chunk.evaluate
+                    for group in ctx.qsa_step_plan.score_batches
+                    for chunk in group.chunks
+                )
+            ),
+        )
+
+    def _is_qwen4_text_path(self) -> bool:
+        # Qwen4 loads through MLX-VLM. Only the adapter-free text path
+        # calls the same language model as the selective-logits probe.
+        plan = self.hybrid_runtime_plan
+        return (
+            plan is not None
+            and plan.family == QWEN4_FAMILY
+            and not self._supports_mm_inputs
+            and self._multimodal_adapter is None
         )
 
     def _can_defer_mixed_decode(
@@ -1822,13 +1862,15 @@ class MetalModelRunner:
             not envs.VLLM_METAL_MIXED_DECODE_PIPELINE
             or not decode_ids
             or scheduler_output.scheduled_new_reqs
-            or self._is_vlm
             or has_kv_transfer_group()
         ):
             return False
         plan = self.hybrid_runtime_plan
+        is_qwen4 = self._is_qwen4_text_path()
+        if self._is_vlm and not is_qwen4:
+            return False
         if plan is not None and (
-            plan.family != GDN_FAMILY
+            (plan.family != GDN_FAMILY and not is_qwen4)
             or plan.state_kind(GDN_STATE_KIND) is None
             or self.vllm_config.cache_config.enable_prefix_caching
         ):
@@ -3461,7 +3503,13 @@ class MetalModelRunner:
         # Submit now: the token buffer is scheduled right after this step's
         # forward and ahead of the next step's encode, so the deferred
         # resolve is a pure wait on already-queued GPU work.
-        mx.async_eval(tokens)
+        if rows and paged_state.bounded_qsa:
+            # Bounded QSA already synchronizes within the forward. Finish
+            # its short tail here to avoid carrying it into the first pure
+            # decode gap. Keep the same device tokens and backfill order.
+            mx.eval(tokens)
+        else:
+            mx.async_eval(tokens)
 
         if paged_state.prefill_reqs:
             # _collect_prefill_chunk already reserved their empty output slots.
