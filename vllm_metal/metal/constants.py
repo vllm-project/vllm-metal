@@ -17,11 +17,6 @@ KERNEL_HEAD_SIZES = (64, 80, 96, 112, 128, 192, 256, 512)
 # TurboQuant's FWHT rotation requires power-of-two head dimensions >= 64.
 TQ_KERNEL_HEAD_SIZES = (64, 128, 256, 512)
 
-# The head-tiled MLA paged decode kernel admits a narrower set than the general
-# paged kernel above: it is instantiated for block sizes 16 and 32 only.
-# Membership test only, so a frozenset (no picker order is needed).
-MLA_KERNEL_BLOCK_SIZES = frozenset({16, 32})
-
 # Simdgroups in one threadgroup of the GQA-family kernels. Each kernel declares
 # 32 * GQA_MAX_SIMDGROUPS threads as its bound, and larger query-head groups
 # run in more threadgroups. M1/M2 cap register-heavy pipelines below 1024

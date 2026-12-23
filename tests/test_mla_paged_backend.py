@@ -835,7 +835,7 @@ class TestMLAKernelRouting:
 
     def test_unsupported_block_size_rejects(self, monkeypatch) -> None:
         monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
-        wrapper = _make_kernel_dims_wrapper(block_size=64)  # not in {16, 32}
+        wrapper = _make_kernel_dims_wrapper(block_size=12)  # a tile would span pages
         assert (
             wrapper._can_use_kernel(
                 wrapper._inner, wrapper._mla_latent_cache, _make_decode_ctx()

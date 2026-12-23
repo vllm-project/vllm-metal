@@ -26,6 +26,7 @@ using namespace metal;
 constant bool mla_use_splits [[function_constant(10)]];
 constant bool mla_direct_out = !mla_use_splits;
 constant bool mla_aligned_vec [[function_constant(11)]];
+constant int mla_block_size [[function_constant(12)]];
 
 // ========================================== Shared helpers
 
@@ -76,7 +77,7 @@ inline float mla_frag_row_reduce(float v) {
 // cache sharing of each KV split, while splits of a sequence stay contiguous
 // along Y to avoid modulo-core aliasing on ragged batches.
 
-template <typename T, int KV_LORA_RANK, int QK_ROPE_HEAD_DIM, int BLOCK_SIZE,
+template <typename T, int KV_LORA_RANK, int QK_ROPE_HEAD_DIM,
           int BLOCK_H, int TILE_KV, int D_SPLIT>
 [[kernel, max_total_threads_per_threadgroup((BLOCK_H / 8) * D_SPLIT * 32)]]
 void paged_mla_attention(
@@ -106,9 +107,6 @@ void paged_mla_attention(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
   static_assert(sizeof(T) == 2, "MLA kernel expects 16-bit T");
-  static_assert(BLOCK_SIZE > 0 && (BLOCK_SIZE & (BLOCK_SIZE - 1)) == 0 &&
-                    BLOCK_SIZE % TILE_KV == 0,
-                "BLOCK_SIZE must be a power of 2 divisible by TILE_KV");
   static_assert(BLOCK_H > 0 && BLOCK_H % 8 == 0 && TILE_KV > 0 && TILE_KV % 8 == 0,
                 "BLOCK_H and TILE_KV must be positive multiples of 8");
   static_assert(D_SPLIT > 0 && KV_LORA_RANK % (D_SPLIT * 8) == 0 &&
@@ -207,10 +205,10 @@ void paged_mla_attention(
       block_tables + int64_t(seq_idx) * max_num_blocks_per_seq;
 
   for (uint32_t ts = split_start; ts < split_end; ts += uint32_t(TILE_KV)) {
-    // Hoisted page lookup: split_len % TILE_KV == 0 and BLOCK_SIZE % TILE_KV
-    // == 0 guarantee every token in [ts, ts + TILE_KV) resides in one page.
-    const uint32_t blk = bt_row[ts / uint32_t(BLOCK_SIZE)];
-    const uint32_t base_inb = ts & uint32_t(BLOCK_SIZE - 1);
+    // Both pages and splits contain whole tiles. Even a non-power-of-two
+    // scheduler page needs just one table lookup for the entire tile.
+    const uint32_t blk = bt_row[ts / uint32_t(mla_block_size)];
+    const uint32_t base_inb = ts % uint32_t(mla_block_size);
     const device T *tile_src = latent_cache + int64_t(blk) * stride_page +
                                int64_t(base_inb) * stride_token;
     // Cooperative K load into K_smem (uniform across all simdgroups).
@@ -506,17 +504,12 @@ void paged_mla_reduce(
 
 // ========================================== Instantiations
 //
-// 4 Stage 1 kernels ({half, bfloat16_t} x {bs16, bs32}, serving all H >= 1)
-// + 2 Stage 2 reducers ({half, bfloat16_t}). Keep bfloat16_t alias to match
-// dtype_to_metal in tests/test_block_size_translation.py.
-
-#define instantiate_mla(type, kv_lora_rank, qk_rope_head_dim, block_size,      \
-                        block_h, tile_kv, d_split)                             \
+#define instantiate_mla(type, kv_lora_rank, qk_rope_head_dim, block_h, tile_kv, d_split) \
   template [[host_name("paged_mla_attention_" #type "_kvr" #kv_lora_rank       \
-                       "_pe" #qk_rope_head_dim "_bs" #block_size "_bh"         \
-                       #block_h "_tk" #tile_kv "_ds" #d_split)]] [[kernel]]    \
-  void paged_mla_attention<type, kv_lora_rank, qk_rope_head_dim, block_size,   \
-                           block_h, tile_kv, d_split>(                         \
+                       "_pe" #qk_rope_head_dim "_bh" #block_h "_tk" #tile_kv  \
+                       "_ds" #d_split)]] [[kernel]]                           \
+  void paged_mla_attention<type, kv_lora_rank, qk_rope_head_dim,              \
+                           block_h, tile_kv, d_split>(                        \
       device type *out [[buffer(0), function_constant(mla_direct_out)]],       \
       device float *mid_out [[buffer(1), function_constant(mla_use_splits)]],  \
       device float *mid_lse [[buffer(2), function_constant(mla_use_splits)]],  \
@@ -560,10 +553,8 @@ void paged_mla_reduce(
       ushort tid [[thread_index_in_threadgroup]],                              \
       ushort lane [[thread_index_in_simdgroup]]);
 
-instantiate_mla(half, 512, 64, 16, 16, 8, 4);
-instantiate_mla(half, 512, 64, 32, 16, 8, 4);
-instantiate_mla(bfloat16_t, 512, 64, 16, 16, 8, 4);
-instantiate_mla(bfloat16_t, 512, 64, 32, 16, 8, 4);
+instantiate_mla(half, 512, 64, 16, 8, 4);
+instantiate_mla(bfloat16_t, 512, 64, 16, 8, 4);
 
 instantiate_mla_reduce(half, 512);
 instantiate_mla_reduce(bfloat16_t, 512);

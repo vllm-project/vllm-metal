@@ -185,14 +185,12 @@ def metal_mla_paged_attention(
     ``num_kv_splits=0`` uses the analytical planner; positive values force a
     fixed split count.
     """
-    block_size = latent_cache.shape[1] if latent_cache.ndim == 3 else 0
     return get_ops().mla_paged_attention_primitive(
         q_nope,
         q_pe,
         latent_cache,
         block_tables,
         context_lens,
-        block_size,
         scale,
         max_seq_len,
         total_ctx_tokens=total_ctx_tokens,

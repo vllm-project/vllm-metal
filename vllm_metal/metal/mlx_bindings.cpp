@@ -498,7 +498,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("q_nope"), nb::arg("q_pe"),
         nb::arg("latent_cache"),
         nb::arg("block_tables"), nb::arg("context_lens"),
-        nb::arg("block_size"), nb::arg("scale"),
+        nb::arg("scale"),
         nb::arg("max_seq_len"),
         nb::arg("total_ctx_tokens") = 0,
         nb::arg("head_major_out") = false,

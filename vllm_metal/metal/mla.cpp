@@ -20,42 +20,17 @@ static void mla_validate_t_dtypes(
   }
 }
 
-// Instantiated MLA specialization space — kept in lockstep with instantiate_mla
-// in kernels_v2/mla.metal and parsed by tests/test_block_size_translation.py:
-//   {kv_lora_rank, qk_rope_head_dim, block_size, block_h, tile_kv, d_split}
-struct MlaKernelSpec {
-  int kv_lora_rank;
-  int qk_rope_head_dim;
-  int block_size;
-  int block_h;
-  int tile_kv;
-  int d_split;
-};
-static constexpr MlaKernelSpec kMlaKernelSpecs[] = {
-    {512, 64, 16, 16, 8, 4},
-    {512, 64, 32, 16, 8, 4},
-};
-
-static constexpr int kMlaTargetSgsPerCore = 16;             // 512 threads/core
-static constexpr int kMlaMinSplitLen = 32;                  // max MLA block_size
-static constexpr int kMlaSplitAlign = 16;                   // min MLA block_size
-static constexpr int64_t kMlaMaxScratchBytes = 128LL << 20; // 128 MiB cap
-
-static const MlaKernelSpec& select_mla_kernel_spec(
-    int kv_lora_rank, int qk_rope_head_dim, int block_size) {
-  for (const auto& spec : kMlaKernelSpecs) {
-    if (spec.kv_lora_rank == kv_lora_rank &&
-        spec.qk_rope_head_dim == qk_rope_head_dim &&
-        spec.block_size == block_size) {
-      return spec;
-    }
-  }
-  throw std::runtime_error(
-      "MLA kernel: no instantiation for kv_lora_rank=" +
-      std::to_string(kv_lora_rank) + " qk_rope_head_dim=" +
-      std::to_string(qk_rope_head_dim) + " block_size=" +
-      std::to_string(block_size));
-}
+// One SIMD-group matrix kernel per dtype. Page size is a Metal function
+// constant so the cache keeps the scheduler's physical page boundaries.
+static constexpr int kMlaRank = 512;
+static constexpr int kMlaRopeDim = 64;
+static constexpr int kMlaBlockH = 16;
+static constexpr int kMlaTileKV = 8;
+static constexpr int kMlaDSplit = 4;
+static constexpr int kMlaTargetSgsPerCore = 16;
+static constexpr int kMlaMinSplitLen = 4 * kMlaTileKV;
+static constexpr int kMlaSplitAlign = 2 * kMlaTileKV;
+static constexpr int64_t kMlaMaxScratchBytes = 128LL << 20;
 
 struct MlaSplitPlan {
   int num_kv_splits;
@@ -170,7 +145,6 @@ static void dispatch_mla_paged_attention(
     const array& latent_cache,
     const array& block_tables,
     const array& context_lens,
-    const MlaKernelSpec& spec,
     float scale,
     int max_seq_len,
     int64_t total_ctx_tokens,
@@ -179,22 +153,23 @@ static void dispatch_mla_paged_attention(
     Stream s) {
   validate_strided_q("q_nope", q_nope);
   validate_strided_q("q_pe", q_pe);
+  const int32_t block_size = latent_cache.shape(1);
   const bool aligned_vec = validate_strided_latent_cache(
-      latent_cache, spec.block_size, spec.kv_lora_rank + spec.qk_rope_head_dim);
+      latent_cache, block_size, kMlaRank + kMlaRopeDim);
 
   auto& d = metal::device(s.device);
   const int num_seqs = static_cast<int>(q_nope.shape(0));
   const int num_heads = static_cast<int>(q_nope.shape(1));
-  const int kv_lora_rank = spec.kv_lora_rank;
+  const int kv_lora_rank = kMlaRank;
   const int max_num_blocks_per_seq = static_cast<int>(block_tables.shape(1));
 
-  const int sgs_per_tg = (spec.block_h / 8) * spec.d_split;
+  const int sgs_per_tg = (kMlaBlockH / 8) * kMlaDSplit;
   const int threads_x = sgs_per_tg * 32;
-  const int per_seq_rb = (num_heads + spec.block_h - 1) / spec.block_h;
+  const int per_seq_rb = (num_heads + kMlaBlockH - 1) / kMlaBlockH;
   // Matches K_smem[TILE_KV, LATENT_DIM + 8] (16-bit) + S_xchg[NUM_SG, TK, 32] (float2).
   const size_t shmem_bytes =
-      size_t(spec.tile_kv) * (kv_lora_rank + spec.qk_rope_head_dim + 8) * 2 +
-      size_t(sgs_per_tg) * (spec.tile_kv / 8) * 32 * 8;
+      size_t(kMlaTileKV) * (kv_lora_rank + kMlaRopeDim + 8) * 2 +
+      size_t(sgs_per_tg) * (kMlaTileKV / 8) * 32 * 8;
 
   const MlaSplitPlan split_plan = compute_mla_num_kv_splits(
       gpu_core_count(),
@@ -203,7 +178,7 @@ static void dispatch_mla_paged_attention(
       static_cast<size_t>(d.mtl_device()->maxThreadgroupMemoryLength()),
       max_seq_len,
       total_ctx_tokens,
-      spec.block_h,
+      kMlaBlockH,
       num_seqs,
       num_heads,
       kv_lora_rank,
@@ -222,20 +197,21 @@ static void dispatch_mla_paged_attention(
   const std::string s1_name =
       "paged_mla_attention_" + dt +
       "_kvr" + std::to_string(kv_lora_rank) +
-      "_pe" + std::to_string(spec.qk_rope_head_dim) +
-      "_bs" + std::to_string(spec.block_size) +
-      "_bh" + std::to_string(spec.block_h) +
-      "_tk" + std::to_string(spec.tile_kv) +
-      "_ds" + std::to_string(spec.d_split);
+      "_pe" + std::to_string(kMlaRopeDim) +
+      "_bh" + std::to_string(kMlaBlockH) +
+      "_tk" + std::to_string(kMlaTileKV) +
+      "_ds" + std::to_string(kMlaDSplit);
   const std::string s1_hash =
-      s1_name + "_sp" + (use_splits ? "1" : "0") +
+      s1_name + "_bs" + std::to_string(block_size) +
+      "_sp" + (use_splits ? "1" : "0") +
       "_av" + (aligned_vec ? "1" : "0");
 
   auto* lib = d.get_library("paged_mla_kern");
   auto* s1_kernel = d.get_kernel(
       s1_name, lib, s1_hash,
       {{&use_splits, MTL::DataType::DataTypeBool, NS::UInteger(10)},
-       {&aligned_vec, MTL::DataType::DataTypeBool, NS::UInteger(11)}});
+       {&aligned_vec, MTL::DataType::DataTypeBool, NS::UInteger(11)},
+       {&block_size, MTL::DataType::DataTypeInt, NS::UInteger(12)}});
   check_threadgroup_size(s1_kernel, threads_x, s1_name);
   MTL::ComputePipelineState* s2_kernel = nullptr;
   if (use_splits) {
@@ -321,14 +297,12 @@ class MlaPagedAttentionPrimitive : public UnaryPrimitive {
  public:
   MlaPagedAttentionPrimitive(
       Stream stream,
-      const MlaKernelSpec* spec,
       float scale,
       int max_seq_len,
       int64_t total_ctx_tokens,
       bool head_major_out,
       int num_kv_splits_override)
       : UnaryPrimitive(stream),
-        spec_(spec),
         scale_(scale),
         max_seq_len_(max_seq_len),
         total_ctx_tokens_(total_ctx_tokens),
@@ -345,7 +319,6 @@ class MlaPagedAttentionPrimitive : public UnaryPrimitive {
         out,
         inputs[0], inputs[1], inputs[2],
         inputs[3], inputs[4],
-        *spec_,
         scale_,
         max_seq_len_,
         total_ctx_tokens_,
@@ -359,7 +332,6 @@ class MlaPagedAttentionPrimitive : public UnaryPrimitive {
   bool is_equivalent(const Primitive& other) const override {
     auto* rhs = dynamic_cast<const MlaPagedAttentionPrimitive*>(&other);
     return rhs &&
-           rhs->spec_ == spec_ &&
            rhs->scale_ == scale_ &&
            rhs->max_seq_len_ == max_seq_len_ &&
            rhs->total_ctx_tokens_ == total_ctx_tokens_ &&
@@ -368,7 +340,6 @@ class MlaPagedAttentionPrimitive : public UnaryPrimitive {
   }
 
  private:
-  const MlaKernelSpec* spec_;
   float scale_;
   int max_seq_len_;
   int64_t total_ctx_tokens_;
@@ -382,7 +353,6 @@ array mla_paged_attention_primitive_fn(
     const array& latent_cache,
     const array& block_tables,
     const array& context_lens,
-    int block_size,
     float scale,
     int max_seq_len,
     int64_t total_ctx_tokens,
@@ -404,7 +374,6 @@ array mla_paged_attention_primitive_fn(
   const int64_t qk_rope_head_dim = q_pe.shape(2);
   if (num_heads <= 0 ||
       q_pe.shape(0) != num_seqs || q_pe.shape(1) != num_heads ||
-      latent_cache.shape(1) != block_size ||
       latent_cache.shape(2) != kv_lora_rank + qk_rope_head_dim ||
       block_tables.shape(0) != num_seqs ||
       context_lens.shape(0) != num_seqs) {
@@ -422,10 +391,15 @@ array mla_paged_attention_primitive_fn(
     throw std::runtime_error(
         "MLA kernel: metadata buffers must be int32/uint32");
   }
-  const auto& spec = select_mla_kernel_spec(
-      static_cast<int>(kv_lora_rank),
-      static_cast<int>(qk_rope_head_dim),
-      block_size);
+  if (kv_lora_rank != kMlaRank || qk_rope_head_dim != kMlaRopeDim) {
+    throw std::runtime_error(
+        "MLA kernel: no instantiation for these latent and RoPE dimensions");
+  }
+  const int block_size = latent_cache.shape(1);
+  if (block_size <= 0 || block_size % kMlaTileKV != 0) {
+    throw std::runtime_error(
+        "MLA kernel: each page must contain a positive whole number of KV tiles");
+  }
   if (max_seq_len >
       static_cast<int64_t>(block_tables.shape(1)) * block_size) {
     throw std::runtime_error(
@@ -452,7 +426,6 @@ array mla_paged_attention_primitive_fn(
       : context_lens;
   auto prim = std::make_shared<MlaPagedAttentionPrimitive>(
       stream,
-      &spec,
       scale,
       max_seq_len,
       total_ctx_tokens,

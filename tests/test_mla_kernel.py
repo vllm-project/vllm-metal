@@ -264,9 +264,10 @@ def test_zero_copy_strided_q_and_head_major_out() -> None:
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-def test_strided_padded_cache_matches_reference(dtype: mx.Dtype) -> None:
+@pytest.mark.parametrize("bs", [8, 16, 48, 1024])
+def test_strided_padded_cache_matches_reference(dtype: mx.Dtype, bs: int) -> None:
     """Misaligned strided cache pages with NaN slack match FP32 reference."""
-    bs, nb = 16, 4
+    nb = 4
     s_tok = _LATENT_DIM + 3  # odd stride exercises scalar misaligned load path
     s_page = (bs + 1) * s_tok
     rng = np.random.default_rng(31)
@@ -282,7 +283,7 @@ def test_strided_padded_cache_matches_reference(dtype: mx.Dtype) -> None:
     )
     q_nope = mx.array(rng.normal(0, 0.25, (2, 20, _KV_LORA_RANK))).astype(dtype)
     q_pe = mx.array(rng.normal(0, 0.25, (2, 20, _QK_ROPE_HEAD_DIM))).astype(dtype)
-    bt_list, ctxs = [[3, 1, 0], [2, 0, 0]], [35, 16]
+    bt_list, ctxs = [[3, 1, 0], [2, 0, 0]], [2 * bs + 3, bs]
     expected = _expected_output(q_nope, q_pe, cache, bt_list, ctxs, 0.06)
     for splits in (1, 4):
         out = metal_mla_paged_attention(
@@ -374,6 +375,10 @@ def test_empty_batch_and_zero_max_seq_len() -> None:
             ),
             "overlaps adjacent blocks",
         ),
+        (
+            lambda kw: kw.update(latent_cache=kw["latent_cache"][:, :12]),
+            "whole number of KV tiles",
+        ),
         (lambda kw: kw.update(max_seq_len=-1), "max_seq_len"),
         (lambda kw: kw.update(max_seq_len=33), "exceeds block_tables capacity"),
         (lambda kw: kw.update(num_kv_splits=-1), "num_kv_splits"),
@@ -388,6 +393,7 @@ def test_empty_batch_and_zero_max_seq_len() -> None:
         "bad-metadata-dtype",
         "bad-q-stride",
         "overlapping-cache-pages",
+        "tile-crosses-page",
         "negative-max-seq-len",
         "block-tables-too-narrow",
         "negative-splits",

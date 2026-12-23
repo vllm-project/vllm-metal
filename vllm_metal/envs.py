@@ -178,7 +178,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Set to "1" to route absorbed-MLA singleton decode rows (pure and
     # mixed batches) through the head-tiled Metal kernel when the layer
     # matches the instantiated specialization (kv_lora_rank=512,
-    # qk_rope_head_dim=64, block_size ∈ {16, 32}, fp16/bf16,
+    # qk_rope_head_dim=64, block_size % 8 == 0, fp16/bf16,
     # non-overlapping strided pages).
     "VLLM_METAL_MLA_KERNEL": _bool("VLLM_METAL_MLA_KERNEL", False),
     # Emergency override for automatic M5 NAX prefill attention.
