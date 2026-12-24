@@ -2611,12 +2611,17 @@ class TestQwen4HybridHook:
 
         assert vllm_config.model_config.max_model_len == resolved
 
-    def test_qwen4_moe_resolves_to_qwen4_exp_with_float32_state(self, tmp_path) -> None:
+    @pytest.mark.parametrize("enable_prefix_caching", [False, True])
+    def test_qwen4_moe_resolves_to_qwen4_exp_with_float32_state(
+        self, tmp_path, enable_prefix_caching
+    ) -> None:
         (tmp_path / "config.json").write_text(json.dumps(_TINY_QWEN4_MOE_CONFIG))
         reset_config()
         try:
             vllm_config = EngineArgs(
-                model=str(tmp_path), skip_tokenizer_init=True
+                model=str(tmp_path),
+                skip_tokenizer_init=True,
+                enable_prefix_caching=enable_prefix_caching,
             ).create_engine_config()
         finally:
             reset_config()
@@ -2625,7 +2630,7 @@ class TestQwen4HybridHook:
         assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
         assert model_config.hf_text_config.model_type == "qwen4_exp_text"
         assert vllm_config.cache_config.mamba_ssm_cache_dtype == "float32"
-        assert vllm_config.cache_config.enable_prefix_caching is False
+        assert vllm_config.cache_config.enable_prefix_caching is enable_prefix_caching
 
 
 class TestKvBudgetBytes:
