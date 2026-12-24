@@ -44,9 +44,9 @@ class _Mamba2Step:
 class Mamba2PagedStateWrapper(nn.Module):
     """Runs an mlx_lm Mamba-2 mixer against per-request rows of the state pools.
 
-    Prefill-containing steps run one request at a time (the SSD path keeps
-    one state per batch row and mlx_lm drops ``lengths`` before
-    ``ssm_update``); decode-only steps run as one batch gathered by slot.
+    Decode rows run as one batch gathered by slot; prefills run one request at a
+    time (the SSD path keeps one state per batch row and mlx_lm's Nemotron-H mixer
+    drops ``lengths`` before ``ssm_update``).
     Without a ``PagedAttentionContext`` the call delegates to the mixer as is.
     """
 
@@ -82,9 +82,19 @@ class Mamba2PagedStateWrapper(nn.Module):
         if ctx is None:
             return self._inner(x, mask=mask, cache=cache)
         step = self._prepare_step(ctx)
-        if step.num_decode_requests == step.num_requests:
-            return self._run_decode(x, step)
-        return self._run_requests(x, step)
+        # Decode rows are packed first, one token each, so they run as one batch.
+        num_decode = step.num_decode_requests
+        outputs = []
+        if num_decode:
+            outputs.append(
+                self._run_decode(x[:, :num_decode], step.slot_ids[:num_decode])
+            )
+        for request_idx in range(num_decode, step.num_requests):
+            start, end = step.cu_seqlens[request_idx : request_idx + 2]
+            outputs.append(
+                self._run_prefill(x[:, start:end], step.slot_ids[request_idx])
+            )
+        return mx.concatenate(outputs, axis=1)
 
     def _prepare_step(self, ctx: PagedAttentionContext) -> _Mamba2Step:
         cu_seqlens = ctx.cu_seqlens
@@ -101,25 +111,18 @@ class Mamba2PagedStateWrapper(nn.Module):
             num_decode_requests=ctx.num_decode_requests,
         )
 
-    def _run_decode(self, x: mx.array, step: _Mamba2Step) -> mx.array:
-        rows = x.reshape(step.num_requests, 1, x.shape[-1])
-        slot_ids = mx.array(step.slot_ids, dtype=mx.int32)
-        cache = self._slot_cache(slot_ids)
-        y = self._inner(rows, mask=None, cache=cache)
+    def _run_decode(self, x: mx.array, slot_ids: list[int]) -> mx.array:
+        cache = self._slot_cache(mx.array(slot_ids, dtype=mx.int32))
+        y = self._inner(x.swapaxes(0, 1), mask=None, cache=cache)
         cache.flush()
-        return y.reshape(1, step.num_requests, -1)
+        return y.swapaxes(0, 1)
 
-    def _run_requests(self, x: mx.array, step: _Mamba2Step) -> mx.array:
-        # Each slice is one unpadded request, so the mixer needs no mask.
-        outputs = []
-        for request_idx, slot in enumerate(step.slot_ids):
-            start = step.cu_seqlens[request_idx]
-            end = step.cu_seqlens[request_idx + 1]
-            slot_ids = mx.array([slot], dtype=mx.int32)
-            cache = self._slot_cache(slot_ids)
-            outputs.append(self._inner(x[:, start:end], mask=None, cache=cache))
-            cache.flush()
-        return mx.concatenate(outputs, axis=1)
+    def _run_prefill(self, x: mx.array, slot_id: int) -> mx.array:
+        # The slice is one unpadded request, so the mixer needs no mask.
+        cache = self._slot_cache(mx.array([slot_id], dtype=mx.int32))
+        y = self._inner(x, mask=None, cache=cache)
+        cache.flush()
+        return y
 
     def _slot_cache(self, slot_ids: mx.array) -> StateSlotArraysCache:
         return StateSlotArraysCache(

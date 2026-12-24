@@ -115,8 +115,20 @@ class TestMamba2PagedStateWrapper:
         assert not np.any(np.array(untouched_conv))
         assert not np.any(np.array(untouched_ssm))
 
+    @pytest.mark.parametrize(
+        ("cu_seqlens", "slots", "expected_calls"),
+        [
+            ([0, 1, 2], [2, 0], [(2, 1, _HIDDEN)]),
+            ([0, 1, 2, 6], [2, 0, 1], [(2, 1, _HIDDEN), (1, 4, _HIDDEN)]),
+        ],
+        ids=["decode_only", "with_prefill"],
+    )
     def test_decode_runs_all_requests_as_one_batch(
-        self, monkeypatch: pytest.MonkeyPatch
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        cu_seqlens: list[int],
+        slots: list[int],
+        expected_calls: list[tuple[int, ...]],
     ) -> None:
         mixer = _make_mixer()
         mixer.set_dtype(mx.bfloat16)
@@ -127,14 +139,12 @@ class TestMamba2PagedStateWrapper:
         _, ref_second_cache = _reference(mixer, second)
         _set_step([0, 5, 12], [2, 0], num_decode=0)
         wrapper(mx.concatenate([first, second], axis=1))
-        step_first, step_second = _tokens(1, mx.bfloat16), _tokens(1, mx.bfloat16)
+        x = _tokens(cu_seqlens[-1], mx.bfloat16)
         # mlx_lm batches decode rows through one call, and MLX's batched GEMM
         # rounds differently from single rows, so the reference is that batch.
         ref_cache = _stacked([ref_first_cache, ref_second_cache])
-        ref_out, ref_cache = _reference(
-            mixer, mx.concatenate([step_first, step_second], axis=0), ref_cache
-        )
-        _set_step([0, 1, 2], [2, 0], num_decode=2)
+        ref_out, ref_cache = _reference(mixer, x[:, :2].swapaxes(0, 1), ref_cache)
+        _set_step(cu_seqlens, slots, num_decode=2)
         calls: list[tuple[int, ...]] = []
         real_call = NemotronHMamba2Mixer.__call__
 
@@ -144,12 +154,11 @@ class TestMamba2PagedStateWrapper:
 
         monkeypatch.setattr(NemotronHMamba2Mixer, "__call__", spy)
 
-        out = wrapper(mx.concatenate([step_first, step_second], axis=1))
+        out = wrapper(x)
         mx.eval(out)
 
-        assert calls == [(2, 1, _HIDDEN)]
-        assert mx.array_equal(out[:, :1], ref_out[:1])
-        assert mx.array_equal(out[:, 1:], ref_out[1:])
+        assert calls == expected_calls
+        assert mx.array_equal(out[:, :2], ref_out.swapaxes(0, 1))
         conv, ssm = _pool_rows(cache, 2)
         assert mx.array_equal(conv, ref_cache[0][0])
         assert mx.array_equal(ssm, ref_cache[1][0])
