@@ -10,6 +10,7 @@
 #     token combining, and thinking-budget hook are omitted (unused on Metal).
 #   * imports regrouped by the repo formatter.
 #   * specific-token gathering also accepts tensor indices from mixed batches.
+#   * trace replay replaces sampled IDs before gathering their scores.
 """A layer that samples the next tokens from the model's outputs."""
 
 from collections.abc import Mapping
@@ -60,6 +61,7 @@ class Sampler(nn.Module):
         f) If `all_random` or temperature >= epsilon (1e-5), return the
            randomly sampled tokens and final logprobs if requested. Else,
            return the greedily sampled tokens and logprobs if requested.
+        g) For replay requests, replace the sampled ID with the next trace ID.
     8. Gather the logprobs of the top `max_num_logprobs` and sampled token
        (if requested). Note that if the sampled token is within the top
        `max_num_logprobs`, the logprob will be eventually merged in
@@ -115,6 +117,11 @@ class Sampler(nn.Module):
         # This conversion is necessary because FlashInfer sampling operations
         # return int32 (while PyTorch argmax and topk return int64).
         sampled = sampled.long()
+
+        # Keep the distribution intact so column 0 and the rank describe
+        # the token we actually emit, even when it falls outside the top K.
+        for row, token_id in sampling_metadata.trace_token_ids.items():
+            sampled[row] = token_id
 
         # Handle logprob_token_ids if specified (more efficient than full vocab)
         # This is used by generative_scoring API to get logprobs for specific tokens

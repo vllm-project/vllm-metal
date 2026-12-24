@@ -284,7 +284,8 @@ class SamplingBatch:
         let those reach here.
         """
         if cls.params_allow_native_greedy(sampling_params_list, output_lengths):
-            return mlx_greedy_tokens(logits_2d)
+            tokens = mlx_greedy_tokens(logits_2d)
+            return _apply_native_trace(tokens, sampling_params_list, output_lengths)
         random_eligible = cls.params_allow_native_random(
             sampling_params_list, output_lengths
         )
@@ -299,12 +300,13 @@ class SamplingBatch:
                 sp.seed is None and sp.temperature >= GREEDY_TEMPERATURE_EPS
                 for sp in sampling_params_list
             )
-            return cls._native_random_tokens(
+            tokens = cls._native_random_tokens(
                 logits_2d,
                 sampling_params_list,
                 next_native_rng_key() if needs_engine_key else None,
                 row_keys=row_keys,
             )
+            return _apply_native_trace(tokens, sampling_params_list, output_lengths)
         key_state = "live" if next_native_rng_key is not None else "absent"
         raise RuntimeError(
             "Deferred sampling requires a native-greedy or native-random "
@@ -712,6 +714,9 @@ class SamplingBatch:
             bad_words_token_ids=self._make_bad_words_token_ids(),
             logitsprocs=self._make_logitsprocs(),
             logprob_token_ids=logprob_token_ids,
+            trace_token_ids=_trace_token_ids(
+                self.sampling_params_list, self.output_lengths
+            ),
         )
 
 
@@ -753,6 +758,31 @@ def native_sampling_key(
     return mx.random.key(int.from_bytes(digest, "little"))
 
 
+def _trace_token_ids(
+    params: Sequence[SamplingParams], output_lengths: Sequence[int]
+) -> dict[int, int]:
+    # A completed prefill emits trace[0]. After preemption, the restored
+    # output history tells us where to resume without a separate cursor.
+    replay = {}
+    for row, (sp, step) in enumerate(zip(params, output_lengths, strict=True)):
+        trace = sp.trace_decode_token_ids
+        if trace is not None and step < len(trace):
+            replay[row] = trace[step]
+    return replay
+
+
+def _apply_native_trace(
+    tokens: mx.array, params: Sequence[SamplingParams], output_lengths: Sequence[int]
+) -> mx.array:
+    # Patch only traced rows on device, before deferred decode reads the tokens.
+    replay = _trace_token_ids(params, output_lengths)
+    if not replay:
+        return tokens
+    # MLX cannot scatter into the random sampler's int64 output on GPU.
+    forced = mx.array([replay.get(row, -1) for row in range(len(params))])
+    return mx.where(forced >= 0, forced.astype(tokens.dtype), tokens)
+
+
 def mlx_greedy_tokens(logits_2d: mx.array) -> mx.array:
     """Lazy native-greedy token ids for pre-sliced 2D logits.
 
@@ -783,6 +813,9 @@ def sample_from_logits(
     """
     if batch.can_use_native_greedy() and not batch.needs_logprobs:
         tokens = mlx_greedy_tokens(logits_2d)
+        tokens = _apply_native_trace(
+            tokens, batch.sampling_params_list, batch.output_lengths
+        )
         mx.eval(tokens)
         if tokens.ndim == 0:
             return _SamplingResult([int(tokens.item())])

@@ -73,6 +73,18 @@ The MLX backend supports `--async-scheduling-depth 2` (the default); larger
 depths are rejected. `--masked-token-ids` is not supported with pipeline
 parallelism, diffusion models or pooling models.
 
+## Replaying a token sequence
+
+On the MLX generate runner, start the engine with `--enable-trace-replay`
+or `LLM(..., enable_trace_replay=True)`. For example,
+`SamplingParams(trace_decode_token_ids=[7, 3, 5], logprobs=1)` emits
+IDs 7, 3 and 5 in order. Each step reports the replayed token's score
+and rank alongside the model's top prediction. Requests without a trace
+sample normally.
+
+Use a single MLX replica without pipeline parallelism or speculative
+decoding. vLLM limits replay to the available context and `max_tokens`.
+
 ## Scoring a prompt suffix
 
 On MLX, use `SamplingParams(prompt_logprobs=0, prompt_logprob_start=19)`

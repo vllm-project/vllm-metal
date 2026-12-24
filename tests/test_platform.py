@@ -904,10 +904,8 @@ class TestMetalPlatform:
         )
 
     @pytest.mark.parametrize("backend", ["mlx", "mps"])
-    @pytest.mark.parametrize(
-        "flag", ["enable_trace_replay", "return_sampling_mask", "enable_prompt_embeds"]
-    )
-    def test_metal_rejects_unsupported_replay(
+    @pytest.mark.parametrize("flag", ["return_sampling_mask", "enable_prompt_embeds"])
+    def test_metal_rejects_unsupported_flags(
         self, monkeypatch: pytest.MonkeyPatch, backend: str, flag: str
     ) -> None:
         monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
@@ -915,6 +913,20 @@ class TestMetalPlatform:
 
         with pytest.raises(NotImplementedError, match=f"Metal does not support {flag}"):
             MetalPlatform.check_and_update_config(config)
+
+    def test_trace_replay_requires_mlx_without_speculation(self, monkeypatch):
+        config = self._detection_platform_config(model="llama", model_type="llama")
+        config.model_config.enable_trace_replay = True
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+        with pytest.raises(NotImplementedError, match="trace replay with .*MPS"):
+            MetalPlatform.check_and_update_config(config)
+
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        config.speculative_config = SimpleNamespace(custom_method=None)
+        with pytest.raises(NotImplementedError, match="trace replay with speculative"):
+            MetalPlatform.check_and_update_config(config)
+        config.speculative_config = None
+        MetalPlatform.check_and_update_config(config)
 
     @pytest.mark.parametrize("backend", ["mlx", "mps"])
     def test_metal_rejects_watermarking(
