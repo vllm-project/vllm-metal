@@ -16,7 +16,7 @@ vllm-metal validates these variables when the engine configuration is created an
 | `VLLM_METAL_MODELSCOPE_CACHE` | None | Specify the absolute path of the local model |
 | `VLLM_METAL_GGUF_FAST_QMV` | `1` | Use the SIMD raw-block kernels for GGUF `Q2_K`, `Q3_K`, and `Q6_K` matmul, MoE gather, and dequantization (prefill, embeddings, and dense MoE). Set to `0` before loading a model to restore the previous per-row kernels (temporary fallback switch). |
 | `VLLM_METAL_DECODE_PIPELINE` | `1` | One-step-ahead decode sampling pipeline: eligible pure-decode greedy or native-random steps (including seeded requests) defer the sampling sync one step so the next step's graph build and submit overlap the in-flight GPU forward. Greedy output is unchanged. Disabled automatically when speculative decoding is configured. Set to `0` to force the fully synchronous per-step sample path. |
-| `VLLM_METAL_MIXED_DECODE_PIPELINE` | `0` | Opt in to pipelining native greedy text decode alongside cached prompt chunks. Requires single-process MLX generation, async scheduling and `VLLM_METAL_DECODE_PIPELINE=1`. Hybrid models require GDN with prefix caching disabled. Qwen4 qualifies only on the adapter-free text path with multimodal inputs disabled. Eligible Qwen4 mixed steps project only decode rows and the last row of each prompt chunk if the output-head probe passes. Completing prompts in the bounded QSA path evaluate samples immediately to limit the gap at the end of prefill. See [mixed decode limits](#mixed-decode-limits) for new requests and latency trade-offs. |
+| `VLLM_METAL_MIXED_DECODE_PIPELINE` | `0` | Opt in to pipelining native greedy text decode alongside cached prompt chunks. Requires single-process MLX generation, async scheduling and `VLLM_METAL_DECODE_PIPELINE=1`. Disable prefix caching. SDPA and GDN require a positive `--long-prefill-token-threshold` and standard paged KV storage without TurboQuant. Qwen4 qualifies only on the adapter-free text path with multimodal inputs disabled. Eligible Qwen4 mixed steps project only decode rows and the last row of each prompt chunk if the output-head probe passes. Completing prompts in the bounded QSA path evaluate samples immediately to limit the gap at the end of prefill. See [mixed decode limits](#mixed-decode-limits) for new requests and latency trade-offs. |
 | `VLLM_METAL_COMPILED_MLP` | `0` | Opt-in compiled stateless-MLP dispatch: decode-shaped MLP/MoE block calls run through an `mx.compile` trace, fusing the per-layer elementwise glue and cutting the per-step op count. Outputs are bitwise identical to the eager dispatch for quantized checkpoints (unquantized fp16 fusion may differ at the ulp level). LoRA serves keep the eager path. Off by default while the dispatch gathers serve mileage; set to `1` to enable. |
 | `VLLM_METAL_NATIVE_SAMPLING` | `1` | Sample non-greedy requests (temperature, top-k, top-p, min-p) with MLX instead of torch, including prefill first tokens, mixed steps, and deferred decode; greedy output is unchanged, and random outputs can differ from torch for the same seed. Unseeded key derivation is stateless, but the runner keeps a global zero-based counter: random rows share a key hashed from the engine seed and counter in a separate domain from seeded requests. Unseeded draws depend on scheduling, sub-batch order, and batch composition, reproducible only for a fixed request schedule. Each native random sub-batch advances the counter once (decode and prefill separately), while greedy-only, seeded-only, and torch-fallback calls do not. Deferred decode advances it at graph construction, not resolution. Unseeded sequences change from the previous split-chain scheme; seeded request keys are unchanged. A seeded request draws from its own MLX key derived from the seed and its output position, so draws are reproducible given identical logits, sampling parameters, seed, and position. End-to-end token reproducibility also requires a compatible execution environment and batching conditions: batch shape can change logits numerics, and native and torch-fallback paths use different random streams. Seeded deferred decode uses the pre-submit generated-token count as its output position. A sub-batch falls back to torch when any request uses penalties, sample logprobs, allowed-token IDs, bad words, or `logit_bias`, or has not yet generated its `min_tokens`, and every sub-batch does when the step has structured output. With speculation configured, plain decode rows and completed prefills can still use native random sampling. Scheduled drafts use greedy verification. The shared Metal draw changes the random stream, so seeded token sequences can change on upgrade. The PyTorch MPS backend rejects `logit_bias` and `min_tokens`. Set to `0` to sample all non-greedy steps with torch. |
 | `VLLM_METAL_MLA_KERNEL` | `0` | Enable the experimental absorbed-MLA single-pass Metal decode kernel ([RFC #360](https://github.com/vllm-project/vllm-metal/issues/360)). Off by default; the MLA wrapper falls back to the MLX SDPA per-request slow path. Set to `1` to route absorbed-MLA decode through the kernel when the workload matches the instantiated specialization (`kv_lora_rank=512`, `qk_rope_head_dim=64`, `block_size ∈ {16, 32}`, fp16/bf16, decode-only). At startup the engine logs whether decode-only batches take the kernel and, if not, why. |
@@ -33,13 +33,21 @@ new prompt fits in the step. This exception excludes Qwen4 and vision-language
 models. Partial or replayed new prompts, prompt logprobs, LoRA, multimodal
 inputs and KV transfer still require synchronous handling.
 
-For a single ongoing SDPA or GDN text prefill with a positive
-`--long-prefill-token-threshold`, the runner gradually waits for more of the
-forward as the prompt finishes. This requires standard paged KV storage with
-prefix caching and TurboQuant off. It reduces the pause at the transition to
-decode. The first token can still arrive earlier than with synchronous sampling,
-but the benefit shrinks on short overlaps. Other token intervals and completion
+For SDPA and GDN, the runner gradually waits for more of the forward as a
+single cached prompt finishes and synchronizes sampling on its final chunk.
+This can reduce the pause at the transition to decode. Short overlaps leave
+less room to improve first-token latency. Other token intervals and completion
 times for new requests can increase.
+
+With `--long-prefill-token-threshold 0` (the vLLM default), prefix caching
+enabled, or TurboQuant enabled, SDPA and GDN mixed steps use synchronous
+sampling even if the flag is set. The same fallback applies to unsupported
+runtimes, fewer than two KV key caches, multiple ongoing prefills, or replay
+of generated tokens. The runner resolves any pending sample before the step.
+Eligible decode-only steps can still use the decode pipeline.
+
+Qwen4 uses its own QSA completion path and does not require a positive
+threshold. Prefix caching still disables mixed pipelining for Qwen4.
 
 ## MLX Command-Buffer Defaults
 

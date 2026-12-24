@@ -35,7 +35,11 @@ from tests.stub_runner import (
 )
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
-from vllm_metal.attention.context import clear_context, get_context
+from vllm_metal.attention.context import (
+    PagedAttentionContext,
+    clear_context,
+    get_context,
+)
 from vllm_metal.attention.runtime.families.qwen4 import QWEN4_FAMILY
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
@@ -4248,19 +4252,52 @@ class TestDeferredDecodeSampleThreading:
             sampling_params=SamplingParams(temperature=0),
             block_ids=[[1]],
         )
+        runtime = Mock(spec=SDPAPagedAttentionRuntime)
+        runtime.needs_step_context.return_value = False
+        runtime.kv_cache = Mock(
+            spec=MetalPagedKVCache,
+            turboquant=False,
+            key_caches=[mx.array(i) for i in range(16)],
+        )
         return make_stub_runner(
             model_args={"vocab_size": 4},
-            _paged_attention_runtime=ForwardOutputRuntimeStub([]),
+            scheduler_config=SimpleNamespace(long_prefill_token_threshold=2),
+            _native_sampling_enabled=True,
+            _paged_attention_runtime=runtime,
             _request_states={"p0": prompt, "r0": decode},
             _paged_request_seq_lens={"p0": 2, "r0": 1},
             num_layers=0,
         )
+
+    @pytest.fixture
+    def mixed_gdn_runner(self, mixed_runner):
+        runner = mixed_runner
+        plan = make_gdn_hybrid_plan(
+            4,
+            [1, 3],
+            conv_kernel_dim=2,
+            conv_dim=4,
+            num_v_heads=1,
+            value_head_dim=4,
+            key_head_dim=32,
+        )
+        runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
+        initialize_hybrid_runtime(runtime, 8, block_size=8)
+        runner.hybrid_runtime_plan = plan
+        runner.install_paged_attention_runtime(runtime)
+        runner._state_block_ids_by_req = {"p0": [[5]], "r0": [[4]]}
+        return runner
 
     @pytest.mark.parametrize(("offset", "bounded"), [(2, True), (6, False), (6, True)])
     def test_qsa_waits_only_when_a_bounded_prompt_completes(
         self, mixed_runner, monkeypatch, offset, bounded
     ):
         runner = mixed_runner
+        runner._supports_mm_inputs = False
+        runner.hybrid_runtime_plan = SimpleNamespace(
+            family=QWEN4_FAMILY, state_kind=lambda kind: object()
+        )
+        runner.scheduler_config.long_prefill_token_threshold = 0
         monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **k: None)
         chunk = SimpleNamespace(evaluate=bounded)
         group = SimpleNamespace(chunks=(chunk,))
@@ -4287,27 +4324,15 @@ class TestDeferredDecodeSampleThreading:
             [1],
         ]
 
-    @pytest.mark.parametrize(
-        ("chunk_limit", "turboquant"), [(0, False), (2, False), (2, True)]
-    )
     def test_mixed_prefill_waits_progressively_and_keeps_sample_order(
-        self, mixed_runner, monkeypatch, chunk_limit, turboquant
+        self, mixed_runner, monkeypatch
     ):
         runner = mixed_runner
-        runner.scheduler_config = SimpleNamespace(
-            long_prefill_token_threshold=chunk_limit
-        )
-        runner.vllm_config.cache_config.enable_prefix_caching = False
         prompt = runner._request_states["p0"]
-        prompt.prompt_len = 34
+        # Start outside the progressive wait window, then enter it.
+        prompt.prompt_len = 72
         prompt.token_ids = list(range(prompt.prompt_len))
-        runtime = Mock(spec=SDPAPagedAttentionRuntime)
-        runtime.needs_step_context.return_value = False
-        keys = [mx.array(i) for i in range(16)]
-        runtime.kv_cache = Mock(
-            spec=MetalPagedKVCache, turboquant=turboquant, key_caches=keys
-        )
-        runner._paged_attention_runtime = runtime
+        keys = runner._paged_attention_runtime.kv_cache.key_caches
         monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **kw: None)
         logits = mx.eye(4)[mx.array([1, 0, 3])][None, :, :]
         monkeypatch.setattr(
@@ -4325,7 +4350,6 @@ class TestDeferredDecodeSampleThreading:
 
         wait = Mock(side_effect=observe)
         monkeypatch.setattr(mx, "eval", wait)
-        should_drain = bool(chunk_limit) and not turboquant
         previous = None
         for offset in range(2, prompt.prompt_len, 2):
             runner.execute_model(self._mixed_step(offset))
@@ -4338,16 +4362,83 @@ class TestDeferredDecodeSampleThreading:
                 wait.reset_mock()
             current = runner.sample_tokens(None)
             assert isinstance(current, mr.MetalAsyncModelRunnerOutput)
+            if offset == 2:
+                assert not waited
             if previous is not None:
                 assert previous.get_output().sampled_token_ids == [[], [1]]
             previous = current
-        assert wait.called == should_drain
+        assert wait.called
         assert previous.get_output().sampled_token_ids == [[3], [1]]
-        if should_drain:
-            assert waited == sorted(waited)
-            assert len(set(waited)) > 1
-        else:
-            assert not waited
+        assert waited == sorted(waited)
+        assert len(set(waited)) > 1
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "default",
+            "prefix",
+            "turboquant",
+            "runtime",
+            "cache",
+            "single_key",
+            "restart",
+            "replay",
+            "two_prefills",
+        ],
+    )
+    def test_mixed_prefill_without_progressive_sync_samples_synchronously(
+        self, mixed_runner, monkeypatch, case
+    ):
+        runner = mixed_runner
+        runtime = runner._paged_attention_runtime
+        step = self._mixed_step(6)
+        prompt = runner._request_states["p0"]
+        if case == "default":
+            runner.scheduler_config.long_prefill_token_threshold = 0
+        elif case == "prefix":
+            runner.vllm_config.cache_config.enable_prefix_caching = True
+        elif case == "turboquant":
+            runtime.kv_cache.turboquant = True
+        elif case == "runtime":
+            runner._paged_attention_runtime = ForwardOutputRuntimeStub([])
+        elif case == "cache":
+            runtime.kv_cache = object()
+        elif case == "single_key":
+            runtime.kv_cache.key_caches = [mx.array(0)]
+        elif case == "restart":
+            step.scheduled_cached_reqs.num_computed_tokens[0] = 0
+            prompt.prompt_len = 2
+            prompt.token_ids = [10, 11]
+        elif case == "replay":
+            prompt.prompt_len = 6
+        elif case == "two_prefills":
+            runner._request_states["p1"] = replace(
+                prompt, token_ids=prompt.token_ids.copy(), block_ids=[[2]]
+            )
+            runner._paged_request_seq_lens["p1"] = 6
+            cached = step.scheduled_cached_reqs
+            cached.req_ids.append("p1")
+            cached.new_block_ids.append(None)
+            cached.num_computed_tokens.append(6)
+            cached.num_output_tokens.append(0)
+            step.num_scheduled_tokens["p1"] = 2
+            step.total_num_scheduled_tokens += 2
+        monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            runner,
+            "_target_forward",
+            lambda *a, **kw: mr.TargetModelForwardOutput(
+                logits=mx.eye(4)[
+                    mx.array([1, 0, 3, 0, 2][: step.total_num_scheduled_tokens])
+                ][None, :, :]
+            ),
+        )
+        runner.execute_model(step)
+        result = runner.sample_tokens(None)
+        assert isinstance(result, ModelRunnerOutput)
+        assert result.sampled_token_ids == (
+            [[3], [2], [1]] if case == "two_prefills" else [[3], [1]]
+        )
 
     def test_mixed_decode_preserves_rows_until_prompt_completion(
         self, mixed_runner, monkeypatch
@@ -4454,12 +4545,12 @@ class TestDeferredDecodeSampleThreading:
         assert "p0" not in runner._paged_request_seq_lens
 
     @pytest.mark.parametrize("selective", [False, True])
-    def test_deferred_prefill_keeps_sparse_slots_and_replayed_history(
+    def test_synchronous_prefill_keeps_sparse_slots_and_replayed_history(
         self, mixed_runner, monkeypatch, selective
     ):
         runner = mixed_runner
         runner._masked_token_ids = mx.array([0])
-        step = self._mixed_step(2)
+        step = self._mixed_step(4)
         # p0 stays intermediate. The readmitted p1 replays two generated IDs.
         runner._request_states["p1"] = mr.RequestState(
             token_ids=[10, 11, 12, 13],
@@ -4472,14 +4563,18 @@ class TestDeferredDecodeSampleThreading:
             req_ids=["p0", "r0", "p1"],
             new_block_ids=[None] * 3,
             new_token_ids=[],
-            num_computed_tokens=[2, 1, 2],
-            num_output_tokens=[0, 1, 2],
+            num_computed_tokens=[4, 2, 2],
+            num_output_tokens=[0, 2, 2],
         )
         step.num_scheduled_tokens["p1"] = 2
         step.total_num_scheduled_tokens = 5
 
         def forward(input_ids, *, logits_indices=None, **kwargs):
-            logits = mx.eye(4)[mx.array([1, 0, 2, 0, 3])]
+            if input_ids.shape[1] == 3:
+                logits = mx.eye(4)[mx.array([2, 0, 0])]
+            else:
+                assert input_ids[0, 0].item() == 2
+                logits = mx.eye(4)[mx.array([1, 0, 2, 0, 3])]
             logits[:, 0] = 2  # Both emitting rows must mask their top logit.
             if logits_indices is not None:
                 logits = logits[logits_indices]
@@ -4488,15 +4583,19 @@ class TestDeferredDecodeSampleThreading:
         monkeypatch.setattr(mr, "prepare_grouped", lambda *args, **kwargs: None)
         monkeypatch.setattr(runner, "_selective_logits_supported", selective)
         monkeypatch.setattr(runner, "_target_forward", forward)
+        # The replay must drain the previous sample before building inputs.
+        runner.execute_model(self._mixed_step(2))
+        previous = runner.sample_tokens(None)
+        assert isinstance(previous, mr.MetalAsyncModelRunnerOutput)
         runner.execute_model(step)
-        pending = runner.sample_tokens(None)
-        assert isinstance(pending, mr.MetalAsyncModelRunnerOutput)
+        assert previous.get_output().sampled_token_ids == [[], [2]]
+        result = runner.sample_tokens(None)
+        assert isinstance(result, ModelRunnerOutput)
         assert runner._request_states["p1"].generated_tokens == 3
-        result = pending.get_output()
         assert result.req_ids == ["p0", "p1", "r0"]
         assert result.sampled_token_ids == [[], [3], [1]]
         assert runner._request_states["p1"].token_ids == [10, 11, 12, 13, 3]
-        assert runner._paged_request_seq_lens == {"p0": 4, "p1": 4, "r0": 2}
+        assert runner._paged_request_seq_lens == {"p0": 6, "p1": 4, "r0": 3}
 
     @pytest.mark.parametrize("offset", [2, 6])
     @pytest.mark.parametrize(
@@ -4636,51 +4735,72 @@ class TestDeferredDecodeSampleThreading:
         }
         assert runner._request_states["fresh"].token_ids == [2, 3, 3]
 
+    @pytest.mark.parametrize("preempt", [False, True])
     def test_mixed_gdn_release_drains_before_next_forward(
-        self, mixed_runner, monkeypatch
+        self, mixed_gdn_runner, monkeypatch, preempt
     ):
-        runner = mixed_runner
-        runner.hybrid_runtime_plan = make_gdn_hybrid_plan(
-            2,
-            [1],
-            conv_kernel_dim=4,
-            conv_dim=64,
-            num_v_heads=1,
-            value_head_dim=64,
-            key_head_dim=64,
-        )
-        runner.vllm_config.cache_config.enable_prefix_caching = False
-        events = []
+        runner = mixed_gdn_runner
         runtime = runner._paged_attention_runtime
-        monkeypatch.setattr(
-            runtime, "release_requests", lambda ids: events.append(("release", ids))
+        cache = runtime.state_caches[0]
+        runner._request_states["gone"] = self._decode_state("gone")
+        runner._state_block_ids_by_req["gone"] = [[3]]
+        # Slot 3 is about to be recycled. Slot 4 still belongs to r0.
+        cache.set_pending_conv_state(
+            0, [3, 4], mx.full((2, 1, 4), 7, dtype=cache.conv_states[0].dtype)
         )
-        monkeypatch.setattr(
-            runtime, "materialize_pending_state", lambda: events.append("drain")
+        cache.set_pending_recurrent_state(
+            0, [3, 4], mx.full((2, 1, 4, 32), 9, dtype=mx.float32)
         )
-        monkeypatch.setattr(
-            runner, "_start_paged_forward", lambda *a: events.append("forward")
-        )
-        step = self._mixed_step(2)
-        step.finished_req_ids = {"gone"}
-        runner.execute_model(step)
-        assert events == [("release", {"gone"}), "drain", "forward"]
 
-    def test_mixed_gdn_requires_prefix_caching_off(self, mixed_runner):
-        runner = mixed_runner
-        runner.hybrid_runtime_plan = make_gdn_hybrid_plan(
-            2,
-            [1],
-            conv_kernel_dim=4,
-            conv_dim=64,
-            num_v_heads=1,
-            value_head_dim=64,
-            key_head_dim=64,
+        def forward(input_ids, **kwargs):
+            if not preempt:
+                # Eligible mixed steps drain before building the next graph.
+                assert not cache.has_pending_conv_state(0)
+                assert not cache.has_pending_recurrent_state(0)
+            return mr.TargetModelForwardOutput(
+                logits=mx.eye(4)[mx.array([1, 0, 3])][None, :, :]
+            )
+
+        monkeypatch.setattr(runner, "_target_forward", forward)
+        step = self._mixed_step(2)
+        if preempt:
+            step.preempted_req_ids = {"gone"}
+        else:
+            step.finished_req_ids = {"gone"}
+        runner.execute_model(step)
+        result = runner.sample_tokens(None)
+        if preempt:
+            assert isinstance(result, ModelRunnerOutput)
+        else:
+            assert isinstance(result, mr.MetalAsyncModelRunnerOutput)
+            result = result.get_output()
+        assert result.sampled_token_ids == [[], [1]]
+        assert not cache.has_pending_conv_state(0)
+        assert not cache.has_pending_recurrent_state(0)
+        for array, value in ((cache.conv_states[0], 7), (cache.recurrent_states[0], 9)):
+            np.testing.assert_array_equal(np.array(array[3]), value)
+
+        runtime.populate_step_context(
+            req_ids=["fresh", "r0"],
+            ctx=PagedAttentionContext(slot_mapping=[]),
+            state_block_ids=[[[3]], [[4]]],
+            step_positions=[(0, 2), (2, 1)],
         )
-        runner.vllm_config.cache_config.enable_prefix_caching = False
+        for array, value in ((cache.conv_states[0], 7), (cache.recurrent_states[0], 9)):
+            np.testing.assert_array_equal(np.array(array[3]), 0)
+            np.testing.assert_array_equal(np.array(array[4]), value)
+
+    @pytest.mark.parametrize("case", ["prefix", "default", "turboquant"])
+    def test_mixed_gdn_requires_progressive_sync(self, mixed_gdn_runner, case):
+        runner = mixed_gdn_runner
         step = self._mixed_step(6)
         assert runner._evaluate_pipeline_gate(step).eligible
-        runner.vllm_config.cache_config.enable_prefix_caching = True
+        if case == "prefix":
+            runner.vllm_config.cache_config.enable_prefix_caching = True
+        elif case == "default":
+            runner.scheduler_config.long_prefill_token_threshold = 0
+        else:
+            runner._paged_attention_runtime.kv_cache.turboquant = True
         assert not runner._evaluate_pipeline_gate(step).eligible
 
     @pytest.mark.parametrize(

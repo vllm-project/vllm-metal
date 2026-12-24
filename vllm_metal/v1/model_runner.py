@@ -1868,6 +1868,23 @@ class MetalModelRunner:
             and self._multimodal_adapter is None
         )
 
+    def _mixed_prefill_keys(self) -> list[mx.array] | None:
+        """KV writes that can bound outstanding work on an SDPA or GDN step."""
+        from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
+        from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
+
+        runtime = self._paged_attention_runtime
+        if isinstance(runtime, HybridPagedAttentionRuntime):
+            plan = self.hybrid_runtime_plan
+            if plan is None or plan.family != GDN_FAMILY:
+                return None
+        elif not isinstance(runtime, SDPAPagedAttentionRuntime):
+            return None
+        cache = runtime.kv_cache
+        if not isinstance(cache, MetalPagedKVCache) or cache.turboquant:
+            return None
+        return cache.key_caches if len(cache.key_caches) >= 2 else None
+
     def _mixed_prefill_marker(
         self, prompts: list[PrefillRequest]
     ) -> tuple[mx.array | None, bool]:
@@ -1875,43 +1892,19 @@ class MetalModelRunner:
         if (
             not prompts
             or not self._decode_pipeline.step_eligible
-            or self._is_vlm
-            or self.vllm_config.cache_config.enable_prefix_caching
+            or self._is_qwen4_text_path()
         ):
             return None, False
-        from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
-        from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
-
-        runtime = self._paged_attention_runtime
-        if not isinstance(
-            runtime, (SDPAPagedAttentionRuntime, HybridPagedAttentionRuntime)
-        ):
-            return None, False
-        if isinstance(runtime, HybridPagedAttentionRuntime):
-            plan = self.hybrid_runtime_plan
-            if plan is None or plan.family != GDN_FAMILY:
-                return None, False
-        cache = runtime.kv_cache
-        if not isinstance(cache, MetalPagedKVCache) or cache.turboquant:
-            return None, False
-        keys = cache.key_caches
-        # A fresh prompt can finish alongside the ongoing prefill. Only
-        # the latter determines how much work to keep outstanding.
-        cached = [p for p in prompts if p.start_pos]
-        if len(cached) != 1 or len(keys) < 2:
-            return None, False
-        prompt = cached[0]
+        # The gate guarantees one continuation. A newly admitted prompt
+        # can also finish in this step, but does not set the wait depth.
+        (prompt,) = (p for p in prompts if p.start_pos)
+        if prompt.prompt_len is not None:
+            return None, True
+        keys = self._mixed_prefill_keys()
+        assert keys is not None
         state = self._request_states[prompt.req_id]
-        if len(state.token_ids) != state.prompt_len:
-            return None, False
-        # Use the configured chunk limit so a partial chunk cannot move
-        # the marker backwards. Leave unbounded prefills on their usual path.
-        chunk = self.scheduler_config.long_prefill_token_threshold
-        if chunk <= 0:
-            return None, False
         left = state.prompt_len - prompt.start_pos - len(prompt.token_ids)
-        if left <= 0:
-            return None, left == 0 and prompt.prompt_len is not None
+        chunk = self.scheduler_config.long_prefill_token_threshold
         # Allow less overlap as the prompt finishes. Cache layers only
         # approximate GPU progress because writes can share a backing region.
         window = _MIXED_DRAIN_CHUNKS * chunk
@@ -1927,7 +1920,6 @@ class MetalModelRunner:
             or not self._decode_pipeline.has_pending
             or self._is_vlm
             or self._is_qwen4_text_path()
-            or self.vllm_config.cache_config.enable_prefix_caching
         ):
             return False
         new = step.scheduled_new_reqs[0]
@@ -1959,6 +1951,7 @@ class MetalModelRunner:
         if (
             not envs.VLLM_METAL_MIXED_DECODE_PIPELINE
             or not decode_ids
+            or self.vllm_config.cache_config.enable_prefix_caching
             or has_kv_transfer_group()
             or (
                 scheduler_output.scheduled_new_reqs
@@ -1973,10 +1966,17 @@ class MetalModelRunner:
         if plan is not None and (
             (plan.family != GDN_FAMILY and not is_qwen4)
             or plan.state_kind(GDN_STATE_KIND) is None
-            or self.vllm_config.cache_config.enable_prefix_caching
         ):
             return False
         cached = scheduler_output.scheduled_cached_reqs
+        # Qwen4 has its own QSA completion path. Progressive synchronization
+        # on SDPA/GDN needs exactly one cached prefill alongside decode.
+        if not is_qwen4 and (
+            len(cached.req_ids) != len(decode_ids) + 1
+            or self.scheduler_config.long_prefill_token_threshold <= 0
+            or self._mixed_prefill_keys() is None
+        ):
+            return False
         for idx, req_id in enumerate(cached.req_ids):
             state = self._request_states[req_id]
             n = scheduler_output.num_scheduled_tokens[req_id]
@@ -1992,6 +1992,11 @@ class MetalModelRunner:
                 return False
             if state.generated_tokens:
                 continue
+            if not is_qwen4 and (
+                cached.num_computed_tokens[idx] == 0
+                or len(state.token_ids) != state.prompt_len
+            ):
+                return False
             # Check the prompt's eventual sample even on intermediate chunks.
             # Switching back to synchronous sampling on its last chunk would
             # hold up the already submitted decode by one whole forward pass.
