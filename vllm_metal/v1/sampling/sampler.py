@@ -61,14 +61,14 @@ class Sampler(nn.Module):
         f) If `all_random` or temperature >= epsilon (1e-5), return the
            randomly sampled tokens and final logprobs if requested. Else,
            return the greedily sampled tokens and logprobs if requested.
-        g) For replay requests, replace the sampled ID with the next trace ID.
-    8. Gather the logprobs of the top `max_num_logprobs` and sampled token
+    8. For replay requests, replace the sampled ID with the next trace ID.
+    9. Gather the logprobs of the top `max_num_logprobs` and sampled token
        (if requested). Note that if the sampled token is within the top
        `max_num_logprobs`, the logprob will be eventually merged in
        `LogprobsProcessor` during output processing. Therefore, the
        final output may contain either `max_num_logprobs + 1` or
        `max_num_logprobs` logprobs.
-    9. Return the final `SamplerOutput`.
+    10. Return the final `SamplerOutput`.
     """
 
     def __init__(

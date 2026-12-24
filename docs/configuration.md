@@ -82,8 +82,13 @@ IDs 7, 3 and 5 in order. Each step reports the replayed token's score
 and rank alongside the model's top prediction. Requests without a trace
 sample normally.
 
-Use a single MLX replica without pipeline parallelism or speculative
-decoding. vLLM limits replay to the available context and `max_tokens`.
+Use a single MLX replica without pipeline parallelism. vLLM limits replay
+to the available context and `max_tokens`.
+
+Disable speculative decoding before enabling trace replay. Metal rejects
+this combination at engine startup, before workers start. Replay forces one
+token per sampler call, but draft verification can accept several tokens
+without calling the sampler for each one.
 
 ## Scoring a prompt suffix
 

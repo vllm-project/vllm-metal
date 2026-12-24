@@ -714,7 +714,7 @@ class SamplingBatch:
             bad_words_token_ids=self._make_bad_words_token_ids(),
             logitsprocs=self._make_logitsprocs(),
             logprob_token_ids=logprob_token_ids,
-            trace_token_ids=_trace_token_ids(
+            trace_token_ids=_get_next_trace_token_ids(
                 self.sampling_params_list, self.output_lengths
             ),
         )
@@ -758,28 +758,39 @@ def native_sampling_key(
     return mx.random.key(int.from_bytes(digest, "little"))
 
 
-def _trace_token_ids(
+def _get_next_trace_token_ids(
     params: Sequence[SamplingParams], output_lengths: Sequence[int]
 ) -> dict[int, int]:
+    """Map batch row indices to the token IDs to force this step.
+
+    Trace replay lets us follow a recorded sequence one token at a time,
+    even when the model would sample a different token.
+
+    For example, if row 1 has trace [7, 8, 9] and has already emitted two
+    tokens, its next token is trace[2]. Returning {1: 9} tells the sampler
+    to emit token ID 9 for row 1 and keep the sampled IDs for all other rows.
+    """
     # A completed prefill emits trace[0]. After preemption, the restored
     # output history tells us where to resume without a separate cursor.
-    replay = {}
-    for row, (sp, step) in enumerate(zip(params, output_lengths, strict=True)):
-        trace = sp.trace_decode_token_ids
-        if trace is not None and step < len(trace):
-            replay[row] = trace[step]
-    return replay
+    forced_token_ids = {}
+    for row, (sampling_params, output_len) in enumerate(
+        zip(params, output_lengths, strict=True)
+    ):
+        trace = sampling_params.trace_decode_token_ids
+        if trace is not None and output_len < len(trace):
+            forced_token_ids[row] = trace[output_len]
+    return forced_token_ids
 
 
 def _apply_native_trace(
     tokens: mx.array, params: Sequence[SamplingParams], output_lengths: Sequence[int]
 ) -> mx.array:
     # Patch only traced rows on device, before deferred decode reads the tokens.
-    replay = _trace_token_ids(params, output_lengths)
-    if not replay:
+    forced_token_ids = _get_next_trace_token_ids(params, output_lengths)
+    if not forced_token_ids:
         return tokens
     # MLX cannot scatter into the random sampler's int64 output on GPU.
-    forced = mx.array([replay.get(row, -1) for row in range(len(params))])
+    forced = mx.array([forced_token_ids.get(row, -1) for row in range(len(params))])
     return mx.where(forced >= 0, forced.astype(tokens.dtype), tokens)
 
 
