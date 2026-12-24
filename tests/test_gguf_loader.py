@@ -40,9 +40,8 @@ from tests.gguf_kquant_fixtures import (
 )
 from vllm_metal.gguf.adapter import GGUFModelAdapter
 from vllm_metal.gguf.loader import GGUFLoadError, GGUFModelLoader
-from vllm_metal.gguf.mlx_native import GGUFMLXQuantizedTensor
+from vllm_metal.gguf.mlx_native import AFFINE_GGUF_TYPES, GGUFMLXQuantizedTensor
 from vllm_metal.gguf.raw_block import (
-    RAW_KERNEL_GGUF_TYPES,
     GGUFRawBlockTensor,
 )
 from vllm_metal.gguf.source import GGUFLoadSource
@@ -220,9 +219,9 @@ def _file_quant_tensor(
     tensor = next(t for t in gguf.GGUFReader(gguf_path).tensors if t.name == name)
     logical = tuple(int(dim) for dim in reversed(tensor.shape))
     data = tensor.data.reshape(-1)
-    if tensor.tensor_type in RAW_KERNEL_GGUF_TYPES:
-        return GGUFRawBlockTensor.from_raw_blocks(data, logical, tensor.tensor_type)
-    return GGUFMLXQuantizedTensor.from_raw_blocks(data, logical, tensor.tensor_type)
+    if tensor.tensor_type in AFFINE_GGUF_TYPES:
+        return GGUFMLXQuantizedTensor.from_raw_blocks(data, logical, tensor.tensor_type)
+    return GGUFRawBlockTensor.from_raw_blocks(data, logical, tensor.tensor_type)
 
 
 def _gguf_module_histogram(model: nn.Module) -> dict[str, int]:
