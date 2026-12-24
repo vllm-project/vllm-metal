@@ -44,6 +44,10 @@ logger = init_logger(__name__)
 # Parallel preads; SSD reads are latency bound.
 READ_THREADS = 8
 
+# A call reading this many times a layer's fair share is a prefill, not a
+# decode step: it may claim the other layers' private caches.
+WIDE_CALL_SHARE = 2
+
 
 @dataclass(frozen=True, slots=True)
 class ByteRange:
@@ -55,7 +59,8 @@ class ByteRange:
 class ExpertStore:
     """Byte-bounded expert caches: one LRU per layer, the rest shared.
 
-    A layer keeps what it last read, so a cache below one step still hits.
+    A layer keeps what it last read, so a cache below one step still hits; a
+    prefill wider than a layer's share reclaims the other layers' caches.
     """
 
     def __init__(self, cache_bytes: int, stack_bytes: int, num_layers: int = 1) -> None:
@@ -69,6 +74,10 @@ class ExpertStore:
         self._shared_bytes = 0
         # Bytes each layer read in its last call: bounds that layer's cache.
         self._step_bytes: dict[int, int] = {}
+        # Order in which layers last kept an entry: a prefill reclaims from the
+        # least recently used ones first.
+        self._used: dict[int, int] = {}
+        self._tick = 0
         self._handles: dict[Path, int] = {}
         self._pool = ThreadPoolExecutor(max_workers=READ_THREADS)
         self.bytes = 0
@@ -105,7 +114,7 @@ class ExpertStore:
                 self.misses += 1
             # The returned values outlive their eviction until the layer
             # stacks them.
-            self._trim()
+            self._trim(layer)
             return [values[key] for key in keys]
 
         return wait
@@ -116,6 +125,8 @@ class ExpertStore:
         self._private.clear()
         self._private_bytes.clear()
         self._step_bytes.clear()
+        self._used.clear()
+        self._tick = 0
         self.bytes = 0
 
     def close(self) -> None:
@@ -151,6 +162,8 @@ class ExpertStore:
         private[key] = (value, nbytes)
         self._private_bytes[layer] = self._private_bytes.get(layer, 0) + nbytes
         self.bytes += nbytes
+        self._used[layer] = self._tick
+        self._tick += 1
         self._spill(layer)
 
     def _spill(self, layer: int) -> None:
@@ -173,15 +186,48 @@ class ExpertStore:
             return fair
         return min(step_bytes, fair)
 
-    def _trim(self) -> None:
-        """Evict the least recently used entries down to the budget."""
+    def _trim(self, active: int | None = None) -> None:
+        """Evict the least recently used entries down to the budget.
+
+        Only the bytes the private caches hold count against the shared pool:
+        a layer whose experts all spilled keeps no reservation. The ``active``
+        layer's call may be a prefill, which reclaims the other layers' private
+        entries for its own experts.
+        """
         for layer in list(self._private):
             self._spill(layer)
-        reserved = sum(self._private_budget(layer) for layer in self._private)
+        if active is not None:
+            self._reclaim(active)
+        reserved = sum(self._private_bytes.values())
         while self._shared_bytes > self._cache_bytes - reserved:
             _, (_, nbytes) = self._shared.popitem(last=False)
             self._shared_bytes -= nbytes
             self.bytes -= nbytes
+
+    def _reclaim(self, active: int) -> None:
+        """Demote other layers' private entries to the shared cache, so a call
+        wider than ``active``'s fair share is served without going over."""
+        fair = self._cache_bytes // self._num_layers
+        demand = self._step_bytes.get(active, 0)
+        if demand <= WIDE_CALL_SHARE * fair:
+            return
+        excess = min(demand, self._cache_bytes) - fair
+        for layer in sorted(
+            (layer for layer in self._private if layer != active),
+            key=lambda layer: self._used.get(layer, 0),
+        ):
+            private = self._private[layer]
+            while excess > 0 and private:
+                key, (value, nbytes) = private.popitem(last=False)
+                self._private_bytes[layer] -= nbytes
+                self._shared[key] = (value, nbytes)
+                # Reclaimed entries go first: the layer that needs the room
+                # keeps its own experts.
+                self._shared.move_to_end(key, last=False)
+                self._shared_bytes += nbytes
+                excess -= nbytes
+            if excess <= 0:
+                return
 
     def _read_all(self, pieces: list[ByteRange]) -> Iterator[bytes]:
         """Start reading ``pieces``; the result yields their bytes in order."""

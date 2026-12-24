@@ -267,6 +267,62 @@ def test_a_thrashing_layer_only_takes_from_the_shared_budget(tmp_path: Path) -> 
     assert store.bytes <= 24
 
 
+def test_a_spilled_private_cache_keeps_no_shared_reservation(tmp_path: Path) -> None:
+    """Experts larger than a layer's share all spill to the shared cache, so the
+    layer must not keep reserving space for its empty private cache."""
+
+    class _BigStack(_LetterStack):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path, sizes={"a": 5, "b": 5, "c": 5, "d": 5})
+
+    path = tmp_path / "big"
+    path.write_bytes(b"abcd")
+    stack = _BigStack(path)
+    store = ExpertStore(cache_bytes=8, stack_bytes=0, num_layers=2)
+    store.observe_step(0, 10)
+    store.fetch(stack, [0, 1], 0)()
+
+    hits, misses = store.hits, store.misses
+    store.fetch(stack, [0, 1], 0)()
+
+    # Room for one 5-byte expert survives: the empty private share is not held.
+    assert (store.hits - hits, store.misses - misses) == (1, 1)
+    assert store.bytes <= 8
+
+
+def test_a_wide_prefill_reclaims_the_other_layers_private_caches(
+    tmp_path: Path,
+) -> None:
+    """A call many times wider than a decode step takes the other layers'
+    private entries, so its own experts are not evicted straight away."""
+
+    class _WideStack(_LetterStack):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.num_experts = 32
+
+    wide_path = tmp_path / "wide"
+    wide_path.write_bytes(b"a" * 32)
+    wide = _WideStack(wide_path)
+    store = ExpertStore(cache_bytes=24, stack_bytes=0, num_layers=4)
+    warm = []
+    for layer in range(3):
+        path = tmp_path / f"warm{layer}"
+        path.write_bytes(b"abcd")
+        warm.append(_LetterStack(path))
+        store.observe_step(layer, 4)
+        store.fetch(warm[layer], [0, 1, 2, 3], layer)()
+
+    store.observe_step(3, 20)
+    store.fetch(wide, list(range(20)), 3)()
+
+    hits, misses = store.hits, store.misses
+    store.fetch(wide, list(range(20)), 3)()
+
+    assert (store.hits - hits, store.misses - misses) == (20, 0)
+    assert store.bytes <= 24
+
+
 def test_private_budget_follows_the_layers_latest_step(tmp_path: Path) -> None:
     """A prefill-sized call must not pin a layer's budget for later decode steps."""
 
