@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import json
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
@@ -64,6 +67,79 @@ if TYPE_CHECKING:
     from vllm_metal.v1.model_runner import MetalModelRunner
 
 logger = init_logger(__name__)
+
+
+def _extract_hf_overrides(model_config: Any) -> dict[str, Any]:
+    """Return dict ``hf_overrides`` from ``model_config``; reject callables."""
+    overrides = getattr(model_config, "hf_overrides", None)
+    if not overrides:
+        return {}
+    if callable(overrides):
+        raise NotImplementedError(
+            "Callable hf_overrides is not supported on the MLX backend; "
+            "pass a dict instead."
+        )
+    if not isinstance(overrides, Mapping):
+        raise TypeError(
+            f"hf_overrides must be a dict or callable, got {type(overrides).__name__}"
+        )
+    return dict(overrides)
+
+
+def _deep_merge_dicts(
+    base: Mapping[str, Any], overrides: Mapping[str, Any]
+) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in overrides.items():
+        existing = merged.get(key)
+        if isinstance(existing, Mapping) and isinstance(value, Mapping):
+            merged[key] = _deep_merge_dicts(existing, value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _merged_mlx_lm_overrides(
+    model_path: Path, hf_overrides: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Deep-merge nested dict overrides against ``config.json`` for ``mlx_lm``."""
+    config_file = model_path / "config.json"
+    base: Mapping[str, Any] = {}
+    if config_file.is_file():
+        base = json.loads(config_file.read_text(encoding="utf-8"))
+    return {
+        key: (
+            _deep_merge_dicts(base[key], value)
+            if isinstance(base.get(key), Mapping) and isinstance(value, Mapping)
+            else value
+        )
+        for key, value in hf_overrides.items()
+    }
+
+
+@contextmanager
+def _config_override_dir(
+    model_path: Path, hf_overrides: Mapping[str, Any]
+) -> Iterator[Path]:
+    """Yield a symlink view whose ``config.json`` merges ``hf_overrides``."""
+    if not hf_overrides:
+        yield model_path
+        return
+    config_file = model_path / "config.json"
+    if not config_file.is_file():
+        yield model_path
+        return
+    merged = _deep_merge_dicts(
+        json.loads(config_file.read_text(encoding="utf-8")), hf_overrides
+    )
+    with TemporaryDirectory(prefix="vllm-metal-hf-overrides-") as tmpdir:
+        view = Path(tmpdir)
+        for entry in model_path.iterdir():
+            if entry.name == "config.json":
+                continue
+            (view / entry.name).symlink_to(entry.resolve())
+        (view / "config.json").write_text(json.dumps(merged), encoding="utf-8")
+        yield view
 
 
 @dataclass(frozen=True, slots=True)
@@ -417,6 +493,7 @@ class ModelLifecycle:
             and getattr(model_config.hf_config, "model_type", None)
             in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
+        hf_overrides = _extract_hf_overrides(model_config)
         if is_gguf:
             load_label = "GGUF model"
             model = self._load_gguf_text_model(
@@ -424,6 +501,7 @@ class ModelLifecycle:
                 target_dtype,
                 expert_cache_bytes,
                 use_mlx_vlm=use_mlx_vlm,
+                hf_overrides=hf_overrides,
             )
             if vlm_text_only:
                 model = model.language_model
@@ -446,14 +524,17 @@ class ModelLifecycle:
                 ],
             )
             self._resolved_model_path = model_path
-            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or vlm_text_only)
-            if vlm_text_only:
-                model = model.language_model
-                if not lazy_weights:
-                    # Bound checkpoint conversion work per Metal command buffer.
-                    for layer in model.model.layers:
-                        mx.eval(layer.parameters())
-                    mx.eval(model.parameters())
+            with _config_override_dir(model_path, hf_overrides) as load_path:
+                model = mlx_vlm_load_model(
+                    load_path, lazy=lazy_weights or vlm_text_only
+                )
+                if vlm_text_only:
+                    model = model.language_model
+                    if not lazy_weights:
+                        # Bound checkpoint conversion work per Metal command buffer.
+                        for layer in model.model.layers:
+                            mx.eval(layer.parameters())
+                        mx.eval(model.parameters())
             ensure_lfm2_vl_torch_outputs(
                 getattr(model_config.hf_config, "model_type", None)
             )
@@ -466,6 +547,7 @@ class ModelLifecycle:
                 revision=revision,
                 token=hub.token,
                 cache_dir=hub.cache_dir,
+                hf_overrides=hf_overrides,
             )
 
         else:
@@ -476,6 +558,7 @@ class ModelLifecycle:
                 token=hub.token,
                 cache_dir=hub.cache_dir,
                 revision=revision,
+                hf_overrides=hf_overrides,
             )
             if expert_cache_bytes:
                 model_dir = self._resolved_model_path
@@ -509,17 +592,20 @@ class ModelLifecycle:
         expert_cache_bytes: int,
         *,
         use_mlx_vlm: bool,
+        hf_overrides: Mapping[str, Any] | None = None,
     ) -> Any:
         """Load a GGUF checkpoint through the optional GGUF owner."""
         from vllm_metal.gguf.loader import GGUFModelLoader
 
-        loader = GGUFModelLoader(
-            source.weights_path,
-            config_dir=source.config_dir,
-            target_dtype=target_dtype,
-            expert_cache_bytes=expert_cache_bytes,
-            use_mlx_vlm=use_mlx_vlm,
-        )
+        loader_kwargs: dict[str, Any] = {
+            "config_dir": source.config_dir,
+            "target_dtype": target_dtype,
+            "expert_cache_bytes": expert_cache_bytes,
+            "use_mlx_vlm": use_mlx_vlm,
+        }
+        if hf_overrides:
+            loader_kwargs["hf_overrides"] = hf_overrides
+        loader = GGUFModelLoader(source.weights_path, **loader_kwargs)
         model = loader.load()
         if loader.expert_store is not None:
             self._runner._expert_store = loader.expert_store
@@ -533,12 +619,24 @@ class ModelLifecycle:
         revision: str | None = None,
         token: str | bool | None = None,
         cache_dir: str | None = None,
+        hf_overrides: Mapping[str, Any] | None = None,
     ) -> Any:
         model_path = resolve_mlx_lm_model_path(
             model_name, revision=revision, token=token, cache_dir=cache_dir
         )
         self._resolved_model_path = model_path
         with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
+            if hf_overrides:
+                merged_overrides = _merged_mlx_lm_overrides(
+                    compatible_model_name, hf_overrides
+                )
+                return awq_loader.load(
+                    str(compatible_model_name),
+                    revision=revision,
+                    token=token,
+                    cache_dir=cache_dir,
+                    model_config=merged_overrides,
+                )
             return awq_loader.load(
                 str(compatible_model_name),
                 revision=revision,
@@ -554,6 +652,7 @@ class ModelLifecycle:
         revision: str | None = None,
         token: str | bool | None = None,
         cache_dir: str | None = None,
+        hf_overrides: Mapping[str, Any] | None = None,
     ) -> Any:
         model_path = resolve_mlx_lm_model_path(
             model_name, revision=revision, token=token, cache_dir=cache_dir
@@ -564,7 +663,15 @@ class ModelLifecycle:
         # snapshot that is missing a file the loader never asked for.
         self._resolved_model_path = model_path
         with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
-            model, _ = mlx_lm_load_model(compatible_model_name, lazy=lazy)
+            if hf_overrides:
+                merged_overrides = _merged_mlx_lm_overrides(
+                    compatible_model_name, hf_overrides
+                )
+                model, _ = mlx_lm_load_model(
+                    compatible_model_name, lazy=lazy, model_config=merged_overrides
+                )
+            else:
+                model, _ = mlx_lm_load_model(compatible_model_name, lazy=lazy)
         return model
 
     def _install_generation_model(

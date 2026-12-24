@@ -2069,3 +2069,176 @@ class TestTextSidecarLifecycle:
 
         with pytest.raises(RuntimeError, match="attention sinks"):
             lifecycle.load()
+
+
+def _write_tiny_qwen3_checkpoint(model_dir: Path) -> None:
+    """Write a minimal real Qwen3 safetensors checkpoint loadable by mlx_lm and vLLM."""
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=128,
+        rms_norm_eps=1e-6,
+        tie_word_embeddings=True,
+        dtype="bfloat16",
+    )
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(cfg).to(dtype=torch.bfloat16)
+    model.save_pretrained(model_dir, safe_serialization=True)
+
+
+class TestHfOverridesLoading:
+    """Verify --hf-overrides reaches MLX-LM and MLX-VLM loaders instead of being ignored."""
+
+    def test_mlx_lm_text_applies_hf_overrides_and_deep_merges_nested_dicts(
+        self, tmp_path: Path
+    ) -> None:
+        from vllm.config import ModelConfig
+
+        model_dir = tmp_path / "tiny_qwen3"
+        _write_tiny_qwen3_checkpoint(model_dir)
+
+        base_mc = ModelConfig(
+            model=str(model_dir),
+            skip_tokenizer_init=True,
+            max_model_len=128,
+            enforce_eager=True,
+        )
+        base_lc, _ = _make_lifecycle(model_config=base_mc)
+        base_model = base_lc._load_generation_model(
+            str(model_dir), False, model_config=base_mc
+        )
+
+        overridden_mc = ModelConfig(
+            model=str(model_dir),
+            skip_tokenizer_init=True,
+            max_model_len=128,
+            enforce_eager=True,
+            hf_overrides={
+                "rms_norm_eps": 0.5,
+                "rope_parameters": {"rope_type": "default", "rope_theta": 50000.0},
+            },
+        )
+        overridden_lc, _ = _make_lifecycle(model_config=overridden_mc)
+        overridden_model = overridden_lc._load_generation_model(
+            str(model_dir), False, model_config=overridden_mc
+        )
+
+        assert base_model.args.rms_norm_eps == pytest.approx(1e-6)
+        assert overridden_model.args.rms_norm_eps == pytest.approx(0.5)
+        # Nested dict override preserves sibling keys from config.json.
+        assert overridden_model.args.rope_theta == pytest.approx(50000.0)
+        assert overridden_model.args.rope_parameters["rope_type"] == "default"
+
+        tokens = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+        base_logits = base_model(tokens)
+        overridden_logits = overridden_model(tokens)
+        mx.eval(base_logits, overridden_logits)
+        assert not bool(mx.allclose(base_logits, overridden_logits))
+
+    def test_mlx_vlm_applies_nested_hf_overrides_and_keeps_resolved_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vlm_dir = tmp_path / "tiny_vlm"
+        vlm_dir.mkdir()
+        (vlm_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen3_vl",
+                    "text_config": {
+                        "hidden_size": 32,
+                        "rms_norm_eps": 1e-6,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (vlm_dir / "model.safetensors").write_bytes(b"stub")
+
+        seen_configs: list[tuple[Path, dict[str, object]]] = []
+
+        def fake_vlm_load(path: Path, *, lazy: bool = False) -> SimpleNamespace:
+            del lazy
+            cfg = json.loads((path / "config.json").read_text(encoding="utf-8"))
+            seen_configs.append((path, cfg))
+            return SimpleNamespace(args=SimpleNamespace(**cfg))
+
+        monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", fake_vlm_load)
+        monkeypatch.setattr(
+            model_lifecycle, "ensure_lfm2_vl_torch_outputs", lambda _: None
+        )
+
+        # Empty overrides keep the original model directory untouched.
+        mc_empty = _runner_model_config(
+            model=str(vlm_dir),
+            hf_config=SimpleNamespace(model_type="qwen3_vl"),
+            hf_overrides={},
+            is_multimodal_model=True,
+        )
+        lc_empty, _ = _make_lifecycle(model_config=mc_empty)
+        lc_empty._load_generation_model(str(vlm_dir), True, model_config=mc_empty)
+        assert seen_configs[-1][0] == vlm_dir
+        assert seen_configs[-1][1]["text_config"] == {
+            "hidden_size": 32,
+            "rms_norm_eps": 1e-6,
+        }
+
+        # Non-empty nested overrides merge into config.json while preserving
+        # _resolved_model_path at the real checkpoint directory.
+        mc_ov = _runner_model_config(
+            model=str(vlm_dir),
+            hf_config=SimpleNamespace(model_type="qwen3_vl"),
+            hf_overrides={"text_config": {"rms_norm_eps": 0.5}},
+            is_multimodal_model=True,
+        )
+        lc_ov, _ = _make_lifecycle(model_config=mc_ov)
+        lc_ov._load_generation_model(str(vlm_dir), True, model_config=mc_ov)
+        assert seen_configs[-1][0] != vlm_dir
+        assert seen_configs[-1][1]["text_config"] == {
+            "hidden_size": 32,
+            "rms_norm_eps": 0.5,
+        }
+        assert lc_ov._resolved_model_path == vlm_dir
+
+    def test_callable_hf_overrides_rejected_on_mlx(self, tmp_path: Path) -> None:
+        from vllm.config import ModelConfig
+
+        model_dir = tmp_path / "tiny_qwen3"
+        _write_tiny_qwen3_checkpoint(model_dir)
+
+        mc = ModelConfig(
+            model=str(model_dir),
+            skip_tokenizer_init=True,
+            max_model_len=128,
+            enforce_eager=True,
+            hf_overrides=lambda cfg: cfg,
+        )
+        lc, _ = _make_lifecycle(model_config=mc)
+        with pytest.raises(NotImplementedError, match="Callable hf_overrides"):
+            lc._load_generation_model(str(model_dir), False, model_config=mc)
+
+    def test_config_override_dir_lazy_load_survives_tempdir_cleanup(
+        self, tmp_path: Path
+    ) -> None:
+        """Lazy MLX weights loaded through _config_override_dir must evaluate cleanly after exit."""
+        model_dir = tmp_path / "tiny_qwen3"
+        _write_tiny_qwen3_checkpoint(model_dir)
+
+        with model_lifecycle._config_override_dir(
+            model_dir, {"rms_norm_eps": 0.5}
+        ) as load_path:
+            assert load_path != model_dir
+            model, _ = model_lifecycle.mlx_lm_load_model(load_path, lazy=True)
+
+        assert not load_path.exists()
+        assert model.args.rms_norm_eps == pytest.approx(0.5)
+        mx.eval(model.parameters())
+        logits = model(mx.array([[1, 2, 3]], dtype=mx.int32))
+        mx.eval(logits)
+        assert logits.shape == (1, 3, 64)
