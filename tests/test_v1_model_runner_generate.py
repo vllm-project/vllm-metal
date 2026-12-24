@@ -4806,7 +4806,6 @@ class TestDeferredDecodeSampleThreading:
                 id="logprobs",
             ),
             pytest.param({"prompt_embeds": Mock()}, id="multimodal"),
-            pytest.param({"prompt_is_token_ids": [True, True]}, id="token-mask"),
             pytest.param(
                 {"sampling_params": SamplingParams(temperature=0.8)}, id="random"
             ),

@@ -114,11 +114,9 @@ def _is_fresh_request(
 
 
 def _plain_text_prompt(new: NewRequestData) -> bool:
-    # A token mask can mark placeholder IDs, so only admit unmasked prompts.
     return (
         not new.mm_features
         and new.prompt_embeds is None
-        and new.prompt_is_token_ids is None
         and new.lora_request is None
         and new.pooling_params is None
     )
