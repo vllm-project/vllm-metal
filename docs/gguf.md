@@ -92,6 +92,8 @@ missing, ambiguous, or shard-only matches also fail before model load.
   blocks and run on custom Metal kernels. Small batches use a fused kernel on
   the packed blocks, and larger ones, such as a prefill, dequantize a
   transient dense copy of the weight for one GEMM and free it afterwards.
+  Expert stacks above 2^28 weights dequantize only the experts the batch
+  routes to, a group at a time.
 - When a tied model's file also carries `output.weight`, logits use it, as
   llama.cpp does: llama-quantize stores that table at the output qtype (for
   example Q6_K) even when `token_embd` uses a lower one. An `output.weight` in
