@@ -7,7 +7,7 @@ import ctypes
 import mmap
 import sys
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -67,11 +67,21 @@ def gather_cache_rows(cache: mx.array, ids: mx.array, block_stride: int) -> mx.a
 
 # Darwin <sys/mman.h>. Python's mmap module does not expose MADV_ZERO.
 _MADV_ZERO = 11
-_madvise = None
-if sys.platform == "darwin":
-    _madvise = ctypes.CDLL(None).madvise
-    _madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
-    _madvise.restype = ctypes.c_int
+
+
+def _load_madvise() -> Callable[[int, int, int], int] | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        madvise = ctypes.CDLL(None).madvise
+    except (AttributeError, OSError):
+        return None
+    madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    madvise.restype = ctypes.c_int
+    return madvise
+
+
+_madvise = _load_madvise()
 
 
 def _zero_kv_backing(raw: torch.Tensor) -> None:
@@ -85,20 +95,29 @@ def _zero_kv_backing(raw: torch.Tensor) -> None:
         raw.zero_()
         return
 
-    # MADV_ZERO clears recycled pages without faulting in untouched ones.
-    # Only advise whole pages owned by this buffer, never its neighbours.
+    # Round both byte offsets inward. Partial pages may contain other allocations.
     address = raw.data_ptr()
-    first = -address % mmap.PAGESIZE
-    end = raw.numel() - (address + raw.numel()) % mmap.PAGESIZE
-    if (
-        _madvise is None
-        or end <= first
-        or _madvise(address + first, end - first, _MADV_ZERO) != 0
-    ):
+    size = raw.nbytes
+    start = (-address) % mmap.PAGESIZE
+    stop = size - (address + size) % mmap.PAGESIZE
+    if start >= stop:
         raw.zero_()
         return
-    raw[:first].zero_()
-    raw[end:].zero_()
+
+    # MADV_ZERO clears recycled pages without faulting in untouched ones.
+    if (
+        _madvise is not None
+        and _madvise(address + start, stop - start, _MADV_ZERO) == 0
+    ):
+        raw[:start].zero_()
+        raw[stop:].zero_()
+        return
+
+    raw.zero_()
+    logger.warning_once(
+        "MADV_ZERO %s. Zeroed the KV cache eagerly.",
+        "is unavailable" if _madvise is None else "failed",
+    )
 
 
 def allocate_kv_cache_lazily(

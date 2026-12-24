@@ -11,6 +11,7 @@ Deterministic, no model load.
 from __future__ import annotations
 
 import mmap
+from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
@@ -169,18 +170,77 @@ def test_hybrid_leaves_full_pages_to_darwin_on_startup_and_wake(monkeypatch):
     check_span(storage)
 
 
-@pytest.mark.parametrize("size", [37, 4 * mmap.PAGESIZE])
-@pytest.mark.parametrize("mode", ["native", "unavailable", "rejected"])
-def test_zero_recycled_bytes_preserves_neighbours(monkeypatch, size, mode):
-    """Partial pages may also hold data belonging to another allocation."""
-    if mode == "unavailable":
-        monkeypatch.setattr(storage_module, "_madvise", None)
-    elif mode == "rejected":
-        monkeypatch.setattr(storage_module, "_madvise", lambda *_: -1)
-    raw = torch.full((size + 2,), 7, dtype=torch.int8)
-    storage_module._zero_kv_backing(raw[1:-1])
-    assert raw[0] == raw[-1] == 7
-    assert not raw[1:-1].any()
+@pytest.fixture
+def native_advice_results(monkeypatch):
+    """A zero buffer alone cannot distinguish MADV_ZERO from the eager fallback."""
+    native = storage_module._madvise
+    if native is None:
+        pytest.skip("Darwin madvise is unavailable")
+    results = []
+
+    def observe(address, size, advice):
+        assert advice == 11  # Darwin MADV_ZERO in <sys/mman.h>.
+        rc = native(address, size, advice)
+        results.append(rc)
+        return rc
+
+    monkeypatch.setattr(storage_module, "_madvise", observe)
+    return results
+
+
+def test_hybrid_zeroes_dirty_backing_on_wake(native_advice_results):
+    storage = KVCacheStorage(_hybrid_config(num_blocks=64))
+    assert native_advice_results == [0]
+    storage._raw.fill_(7)
+
+    storage.release()
+    storage.reallocate()
+    assert native_advice_results == [0, 0]
+    assert not storage._raw.any()
+
+
+@pytest.mark.parametrize("error", [None, OSError], ids=["missing_symbol", "load_error"])
+def test_madvise_lookup_failure_is_nonfatal(error):
+    with patch.object(storage_module, "ctypes") as ffi:
+        ffi.CDLL.side_effect = error
+        ffi.CDLL.return_value = object()  # Library without a madvise symbol.
+        assert storage_module._load_madvise() is None
+
+
+def _check_zero_recycled_bytes(size):
+    # Start one byte into a page. Even a page-sized view has no whole page.
+    raw = torch.full((size + 2 * mmap.PAGESIZE,), 7, dtype=torch.int8)
+    start = (-raw.data_ptr()) % mmap.PAGESIZE + 1
+    end = start + size
+    storage_module._zero_kv_backing(raw[start:end])
+    assert not raw[start:end].any()
+    assert (raw[:start] == 7).all()
+    assert (raw[end:] == 7).all()
+
+
+@pytest.mark.parametrize(
+    "size, expected", [(37, []), (mmap.PAGESIZE, []), (4 * mmap.PAGESIZE, [0])]
+)
+def test_native_zero_recycled_bytes_preserves_neighbours(
+    native_advice_results, size, expected
+):
+    _check_zero_recycled_bytes(size)
+    assert native_advice_results == expected
+
+
+@pytest.mark.parametrize(
+    "size, expected_warnings", [(37, 0), (mmap.PAGESIZE, 0), (4 * mmap.PAGESIZE, 1)]
+)
+@pytest.mark.parametrize(
+    "advice", [None, lambda *_: -1], ids=["unavailable", "rejected"]
+)
+def test_eager_zero_fallback_preserves_neighbours(
+    monkeypatch, advice, size, expected_warnings
+):
+    monkeypatch.setattr(storage_module, "_madvise", advice)
+    with patch.object(storage_module.logger, "warning_once") as warning:
+        _check_zero_recycled_bytes(size)
+    assert warning.call_count == expected_warnings
 
 
 def test_no_eager_fill_after_successful_advice(monkeypatch):
