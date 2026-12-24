@@ -3,18 +3,6 @@ name: Build and Release
 on:
   push:
     branches: [ main ]
-    paths-ignore:
-      - 'docs/**'
-      - 'tests/**'
-      - 'recipes/**'
-      - 'tools/**'
-      - 'Formula/**'
-      - 'mkdocs.yaml'
-      - '.readthedocs.yaml'
-      - 'AGENTS.md'
-      - 'CODE_OF_CONDUCT.md'
-      - 'CONTRIBUTING.md'
-      - 'RELEASE.md'
   workflow_dispatch:
     inputs:
       version:
