@@ -118,8 +118,10 @@ class _MmAdapter:
         visual_pos_masks: Any | None = None,
         deepstack_visual_embeds: Any | None = None,
     ) -> Any:
+        context = get_context()
         self.call_lm_calls.append(
             {
+                "segment_positions": context.segment_positions if context else None,
                 "input_ids": input_ids,
                 "inputs_embeds": inputs_embeds,
                 "cache": cache,
@@ -578,15 +580,18 @@ class TestMmDecodeSegmentPositions:
         # No visual mask positions on a decode token.
         assert call["visual_pos_masks"].tolist() == [[False]]
 
-    def test_spec_decode_for_mm_request_is_rejected(self) -> None:
-        # A multi-token verification window is one merged cu_seqlens
-        # segment now, but M-RoPE positions for a verify window have
-        # never been supplied or validated on the mm paged path.  Until
-        # that lands (RFC #319 follow-up), spec decode on the mm paged
-        # path must fail fast instead of running the window with
-        # unvalidated positions.
+    @pytest.mark.parametrize("merged", [False, True], ids=["expanded", "merged"])
+    def test_verify_window_for_mm_request_gets_consecutive_positions(
+        self,
+        monkeypatch,
+        merged,
+    ) -> None:
+        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", str(int(merged)))
+        # A verify window's rows take the positions its tokens would get
+        # decoded one at a time: cache_start_pos + delta + arange(n).
         adapter = _MmAdapter()
         runner = _runner(adapter)
+        runner.head_dim_per_layer = [64]
         state = RequestState(
             token_ids=[1, 2, 3, 4, 5, 6],
             prompt_len=5,
@@ -607,23 +612,29 @@ class TestMmDecodeSegmentPositions:
             return_value=(segment,)
         )
 
-        with pytest.raises(NotImplementedError, match="Speculative decode"):
-            runner._start_paged_forward(
-                batch=MagicMock(),
-                prefill_reqs=[],
-                decode_reqs=[("req-mm", state)],
-                scheduler_output=_scheduler_output(),
-            )
-        assert adapter.call_lm_calls == []
+        runner._start_paged_forward(
+            batch=MagicMock(),
+            prefill_reqs=[],
+            decode_reqs=[("req-mm", state)],
+            scheduler_output=_scheduler_output(),
+        )
 
-    def test_text_spec_decode_alongside_mm_prefill_is_rejected(self) -> None:
-        # Mixed batch: an mm prefill forces the runner onto
-        # ``_run_mm_paged_forward``, and a text-only request with
-        # ``num_query_tokens > 1`` rides along.  The window is one merged
-        # segment, but the mm path has never supplied or validated M-RoPE
-        # positions for a multi-token verify window (RFC #319 follow-up),
-        # so the guard must trigger on the segment regardless of
-        # mm-vs-text origin.
+        call = adapter.call_lm_calls[0]
+        assert call["position_ids"].tolist() == [[[2, 3, 4, 5]]] * 3
+        assert call["visual_pos_masks"].tolist() == [[False] * 4]
+        expected = [[2, 3, 4, 5]] if merged else [[2], [3], [4], [5]]
+        assert [pos.tolist() for pos in call["segment_positions"]] == [
+            [[rows]] * 3 for rows in expected
+        ]
+
+    def test_text_verify_window_alongside_mm_prefill_keeps_text_positions(
+        self,
+        monkeypatch,
+    ) -> None:
+        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "0")
+        # An mm prefill routes the whole batch through the mm path; a text
+        # request's verify window riding along keeps plain positions and no
+        # caller-supplied segment positions.
         adapter = _MmAdapter()
         runner = _runner(adapter)
         features = [_feature("img-0", offset=0, length=2)]
@@ -649,7 +660,6 @@ class TestMmDecodeSegmentPositions:
         runner._spec_decode_controller.build_decode_segments = MagicMock(
             return_value=(text_segment,)
         )
-
         mm_prefill = _mm_prefill(
             "req-mm",
             token_ids=[99, 99],
@@ -658,14 +668,17 @@ class TestMmDecodeSegmentPositions:
             full_prompt=[99, 99],
         )
 
-        with pytest.raises(NotImplementedError, match="Speculative decode"):
-            runner._start_paged_forward(
-                batch=MagicMock(),
-                prefill_reqs=[mm_prefill],
-                decode_reqs=[("req-text", text_state)],
-                scheduler_output=_scheduler_output(),
-            )
-        assert adapter.call_lm_calls == []
+        runner._start_paged_forward(
+            batch=MagicMock(),
+            prefill_reqs=[mm_prefill],
+            decode_reqs=[("req-text", text_state)],
+            scheduler_output=_scheduler_output(),
+        )
+
+        call = adapter.call_lm_calls[0]
+        assert call["position_ids"][:, :, :3].tolist() == [[[4, 5, 6]]] * 3
+        assert call["segment_positions"][:3] == [None] * 3
+        assert call["segment_positions"][3].tolist() == [[[0, 1]]] * 3
 
 
 class TestMixedMmAndText:

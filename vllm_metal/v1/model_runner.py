@@ -1585,11 +1585,12 @@ class MetalModelRunner:
         # Prompt logprobs read every prompt row, so no forward path may prune rows.
         needs_prompt_logprob_rows = self._needs_prompt_logprob_rows(prefill_reqs)
 
+        merge_verify_windows = self.merge_verify_windows
         prepare_grouped(
             decode_info,
             prefill_info,
             self._paged_group_block_sizes,
-            merge_verify_windows=self.merge_verify_windows,
+            merge_verify_windows=merge_verify_windows,
             tq_prefill_workspace_bytes=self.tq_prefill_workspace_bytes,
             # LoRA routing covers every packed row, so pruning rows (Gemma 4
             # YOCO) would leave the adapter layers with fewer rows than routes.
@@ -1694,6 +1695,7 @@ class MetalModelRunner:
                     offset_caches,
                     prefill_reqs,
                     decode_segments,
+                    merge_verify_windows=merge_verify_windows,
                     hidden_states_only=logits_layout.indices is not None,
                 )
                 if logits_layout.indices is None:
@@ -2498,6 +2500,7 @@ class MetalModelRunner:
         prefill_reqs: list[PrefillRequest],
         decode_segments: tuple[PagedDecodeSegment, ...],
         *,
+        merge_verify_windows: bool,
         hidden_states_only: bool = False,
     ) -> tuple[Any, dict[str, int]]:
         """Run paged forward through ``adapter.call_lm`` with packed splice.
@@ -2519,33 +2522,14 @@ class MetalModelRunner:
         caller-supplied positions on mm segments and falls back to the
         int-offset arange path on text segments.
 
-        Any speculative-decode segment in the batch is rejected up
-        front: ``prepare_grouped`` may keep a ``num_query_tokens > 1``
-        verification window as one ``cu_seqlens`` segment, but this
-        method's M-RoPE position handling has only been exercised with
-        single-token decode segments. Supplying and validating per-row
-        positions for a multi-token verification window is untracked
-        territory, including text-only spec decode that shares the batch
-        with an mm prefill, since the whole batch routes through this
-        method. Lifting the restriction is tracked as a follow-up to RFC
-        #319.
+        Verification rows use the same positions as single-token decode.
+        Attention metadata expands the positions to one segment per row
+        when the verification window is not merged.
         """
         adapter = self._multimodal_adapter
         assert adapter is not None and adapter.forward_ready
         encoder_cache = self.encoder_cache
         assert encoder_cache is not None
-
-        for segment in decode_segments:
-            if segment.num_query_tokens > 1:
-                raise NotImplementedError(
-                    "Speculative decode is not supported on the multimodal "
-                    "paged path yet: M-RoPE positions for a multi-token "
-                    "verification window have never been supplied or "
-                    "validated on this path, and every segment in the batch "
-                    "routes through it, including text-only spec decode "
-                    "sharing the batch with an mm prefill. Tracked as a "
-                    "follow-up to RFC #319."
-                )
 
         # Full-prompt M-RoPE positions per mm prefill request.
         mm_request_meta: dict[
@@ -2599,8 +2583,16 @@ class MetalModelRunner:
             seg_positions = mx.broadcast_to(
                 mx.array(offset_arr)[None, None, :], (3, 1, n)
             )
-            ctx_segment_positions.append(seg_positions if is_mm_decode else None)
-            ctx_segment_bidi.append(None)
+            num_attention_segments = 1 if merge_verify_windows else n
+            if not is_mm_decode:
+                ctx_segment_positions.extend([None] * num_attention_segments)
+            elif num_attention_segments == 1:
+                ctx_segment_positions.append(seg_positions)
+            else:
+                ctx_segment_positions.extend(
+                    mx.split(seg_positions, num_attention_segments, axis=2)
+                )
+            ctx_segment_bidi.extend([None] * num_attention_segments)
             position_ids_parts.append(seg_positions)
             cursor += n
 
