@@ -529,17 +529,27 @@ def test_store_cap_seeds_from_a_previous_run(tmp_path: Path) -> None:
         second.shutdown()
 
 
-def test_hybrid_layout_keeps_previous_files_under_the_cap(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ({"hybrid_layout": "old-layout"}, {"hybrid_layout": "new-layout"}),
+        ({}, {"longrope_short": True}),
+    ],
+    ids=["hybrid", "longrope"],
+)
+def test_layout_change_keeps_previous_files_under_the_cap(
+    tmp_path: Path, old: dict[str, object], new: dict[str, object]
+) -> None:
     cap = BLOCK / (1 << 30)
     key = _key(b"same prompt")
-    first = _tier(tmp_path, max_size_gib=cap, hybrid_layout="old-layout")
+    first = _tier(tmp_path, max_size_gib=cap, **old)
     try:
         _store_keys(first, [key])
         old_path = Path(first.file_mapper.get_file_name(key))
     finally:
         first.shutdown()
 
-    second = _tier(tmp_path, max_size_gib=cap, hybrid_layout="new-layout")
+    second = _tier(tmp_path, max_size_gib=cap, **new)
     try:
         assert _lookup(second, key, ReqContext(req_id="old")) is LookupResult.MISS
         _store_keys(second, [key])
