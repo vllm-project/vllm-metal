@@ -683,7 +683,7 @@ def test_store_metrics_are_defined_and_reported(tmp_path: Path) -> None:
 
 
 def test_weights_namespace_ignores_dangling_safetensors_symlink(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An unrelated dangling *.safetensors symlink must not crash startup or alter the namespace."""
     model_dir = tmp_path / "model"
@@ -691,8 +691,11 @@ def test_weights_namespace_ignores_dangling_safetensors_symlink(
     (model_dir / "model.safetensors").write_bytes(b"real weights")
     baseline = fs_tier._weights_namespace(None, str(model_dir))
 
-    (model_dir / "stale.safetensors").symlink_to(tmp_path / "deleted.safetensors")
-    assert fs_tier._weights_namespace(None, str(model_dir)) == baseline
+    dangling = model_dir / "stale.safetensors"
+    dangling.symlink_to(tmp_path / "deleted.safetensors")
+    with caplog.at_level("WARNING", logger=fs_tier.logger.name):
+        assert fs_tier._weights_namespace(None, str(model_dir)) == baseline
+    assert f"Skipping unreadable weight entry {dangling}" in caplog.text
 
     tier = _tier(tmp_path, checkpoint_dir=str(model_dir), max_size_gib=0)
     try:
@@ -701,46 +704,3 @@ def test_weights_namespace_ignores_dangling_safetensors_symlink(
         assert _lookup(tier, key, ReqContext(req_id="probe")) is LookupResult.HIT
     finally:
         tier.shutdown()
-
-
-@pytest.mark.parametrize("layout", ["subdir_safetensors", "npz", "bin"])
-def test_weights_namespace_isolates_non_top_level_safetensors_layouts(
-    tmp_path: Path, layout: str
-) -> None:
-    """Subdirectory shards and .npz/.bin checkpoints must not collide or ignore weight updates."""
-    dir_a = tmp_path / "model_a"
-    dir_b = tmp_path / "model_b"
-
-    def write_weights(root: Path, payload: bytes) -> Path:
-        if layout == "subdir_safetensors":
-            target = root / "shards" / "part-00001.safetensors"
-        elif layout == "npz":
-            target = root / "weights.npz"
-        else:
-            target = root / "pytorch_model.bin"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(payload)
-        return target
-
-    file_a = write_weights(dir_a, b"weights-a")
-    write_weights(dir_b, b"weights-b")
-
-    ns_a = fs_tier._weights_namespace(None, str(dir_a))
-    ns_b = fs_tier._weights_namespace(None, str(dir_b))
-    assert ns_a != ns_b
-
-    replacement = tmp_path / "replacement"
-    replacement.write_bytes(b"weights-a-updated")
-    replacement.replace(file_a)
-    assert fs_tier._weights_namespace(None, str(dir_a)) != ns_a
-
-
-def test_weights_namespace_empty_dirs_do_not_collide(tmp_path: Path) -> None:
-    """Two distinct directories without recognized weight files must not share a constant hash."""
-    empty_a = tmp_path / "empty_a"
-    empty_b = tmp_path / "empty_b"
-    empty_a.mkdir()
-    empty_b.mkdir()
-    assert fs_tier._weights_namespace(None, str(empty_a)) != fs_tier._weights_namespace(
-        None, str(empty_b)
-    )

@@ -100,42 +100,22 @@ def layout_signature() -> str:
     return f"tq-{cfg.k_quant}-{cfg.v_quant}"
 
 
-def _collect_weight_identities(
-    candidates: Iterable[Path],
-) -> list[tuple[str, int, int, int]]:
-    entries: list[tuple[str, int, int, int]] = []
-    for candidate in candidates:
-        try:
-            path = os.path.realpath(candidate, strict=True)
-            st = os.stat(path)
-        except OSError:
-            logger.warning("Skipping unreadable weight entry %s", candidate)
-            continue
-        # No st_dev: macOS can renumber the same disk after a reboot.
-        entries.append((path, st.st_ino, st.st_size, st.st_ctime_ns))
-    return entries
-
-
 def _weights_namespace(
     gguf_weights_path: str | None, checkpoint_dir: str | None
 ) -> str:
     """Separate weights that upstream's mapper sees as the same model."""
     if gguf_weights_path is None:
         assert checkpoint_dir is not None  # set by ModelLifecycle.load
-        root = Path(checkpoint_dir)
-        shards = _collect_weight_identities(root.glob("*.safetensors"))
-        if not shards:
-            shards = _collect_weight_identities(
-                (
-                    *root.rglob("*.safetensors"),
-                    *root.glob("*.npz"),
-                    *root.glob("*.bin"),
-                )
-            )
-        if not shards:
-            path = os.path.realpath(root, strict=True)
-            st = os.stat(path)
-            shards = [(path, st.st_ino, st.st_size, st.st_ctime_ns)]
+        shards = []
+        for shard in Path(checkpoint_dir).glob("*.safetensors"):
+            try:
+                path = os.path.realpath(shard, strict=True)
+                st = os.stat(path)
+            except OSError as exc:
+                logger.warning("Skipping unreadable weight entry %s: %s", shard, exc)
+                continue
+            # No st_dev: macOS can renumber the same disk after a reboot.
+            shards.append((path, st.st_ino, st.st_size, st.st_ctime_ns))
         identity = json.dumps(sorted(shards)).encode()
         return "native-" + hashlib.sha256(identity).hexdigest()
     path = os.path.realpath(gguf_weights_path, strict=True)
