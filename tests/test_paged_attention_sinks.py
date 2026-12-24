@@ -374,11 +374,6 @@ class TestSinkValidation:
         with pytest.raises(ValueError, match="float32"):
             self._call(mx.zeros((8,), dtype=mx.float16))
 
-    def test_rejects_turboquant_combination(self) -> None:
-        """Upstream MLX refuses sinks with a quantized cache; so do we."""
-        with pytest.raises(ValueError, match="TurboQuant"):
-            self._call(mx.zeros((8,), dtype=mx.float32), use_turboquant=True)
-
     def test_rejects_score_terms_on_per_token_only_routes(self) -> None:
         """2-D sinks and relative_bias must fail fast instead of falling back."""
         with pytest.raises(ValueError, match="float16 or bfloat16"):

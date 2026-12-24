@@ -149,6 +149,8 @@ class GGUFArchSpec:
     param_to_gguf: Mapping[str, str] = field(default_factory=dict)
     # Key of ``param_to_gguf`` -> its layout change (two keys can share a GGUF name).
     param_transforms: Mapping[str, GGUFPlainTransform] = field(default_factory=dict)
+    # Per-layer GGUF tensors with no live parameter (llama.cpp synthesizes them).
+    skipped_layer_tensors: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -232,6 +234,24 @@ class GGUFModelAdapter:
         "controllers.mlp.forget_weight": "loop_ffn_ctrl_forget.weight",
     }
 
+    # gguf-py releases predate llama.cpp's muse-glimmer arch, so mlx-vlm's Muse
+    # Glimmer language model maps onto the tensor names
+    # conversion/muse_glimmer.py writes (gguf-py MODEL_TENSOR names).
+    _MUSE_GLIMMER_PARAM_TO_GGUF: Mapping[str, str] = {
+        "self_attn.q_proj.weight": "attn_q.weight",
+        "self_attn.k_proj.weight": "attn_k.weight",
+        "self_attn.v_proj.weight": "attn_v.weight",
+        "self_attn.o_proj.weight": "attn_output.weight",
+        "self_attn.gate_proj.weight": "attn_gate.weight",
+        "mlp.gate_proj.weight": "ffn_gate.weight",
+        "mlp.up_proj.weight": "ffn_up.weight",
+        "mlp.down_proj.weight": "ffn_down.weight",
+        "input_layernorm.weight": "attn_norm.weight",
+        "post_attention_layernorm.weight": "post_attention_norm.weight",
+        "pre_feedforward_layernorm.weight": "ffn_norm.weight",
+        "post_feedforward_layernorm.weight": "post_ffw_norm.weight",
+    }
+
     # Archs this loader is verified against, each with every rule it needs. The
     # scope guard is an allowlist (default-deny), so an untested arch is never
     # silently admitted. MistralForCausalLM converts under llama; a .gguf
@@ -243,6 +263,23 @@ class GGUFModelAdapter:
             config_model_types=frozenset({"mistral"}),
             rope_permuted_qk=True,
             hadamard_weights=True,
+        ),
+        # conversion/muse_glimmer.py adds 1 to the four centered layer norms
+        # and un-permutes Q/K into llama.cpp's interleaved RoPE layout. It also
+        # synthesizes QK-norm weights that absorb qk_scale_factor; mlx-vlm's
+        # port applies the weightless QK norm and query scale itself.
+        "muse_glimmer": GGUFArchSpec(
+            layer_transforms={
+                "attn_norm.weight": _ShiftedByOne(),
+                "post_attention_norm.weight": _ShiftedByOne(),
+                "ffn_norm.weight": _ShiftedByOne(),
+                "post_ffw_norm.weight": _ShiftedByOne(),
+            },
+            rope_permuted_qk=True,
+            skipped_layer_tensors=frozenset(
+                {"attn_q_norm.weight", "attn_k_norm.weight"}
+            ),
+            param_to_gguf=_MUSE_GLIMMER_PARAM_TO_GGUF,
         ),
         "qwen35": GGUFArchSpec(
             config_model_types=frozenset({"qwen3_5"}),
@@ -561,6 +598,9 @@ class GGUFModelAdapter:
         translation_map.update(cls._STATIC_GLOBAL_OVERRIDE)
         for name in cls._KNOWN_SKIP:
             translation_map[name] = None
+        for layer in range(num_hidden_layers):
+            for tensor in spec.skipped_layer_tensors:
+                translation_map[f"blk.{layer}.{tensor}"] = None
         if spec.appended_mtp_blocks:
             for name in cls._nextn_block_names(
                 gguf, arch_enum, num_hidden_layers, nextn_predict_layers

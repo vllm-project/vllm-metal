@@ -39,7 +39,7 @@ from vllm_metal.gguf.hadamard import (
     GGUFHadamardTransform,
 )
 from vllm_metal.gguf.layout import GGUFColumnPermutedTensor
-from vllm_metal.gguf.mlx_native import AFFINE_GGUF_TYPES
+from vllm_metal.gguf.mlx_native import AFFINE_GGUF_TYPES, GGUFMLXQuantizedTensor
 from vllm_metal.gguf.offload import GGUFExpertStack, GGUFMoEInfo
 from vllm_metal.gguf.raw_block import RAW_KERNEL_GGUF_TYPES
 from vllm_metal.gguf.source import GGUFLoadSource
@@ -584,6 +584,10 @@ class GGUFModelLoader:
                 self._validate_quant_shape(
                     module_path, current, qt, name, is_moe=is_moe
                 )
+                if isinstance(current, nn.Linear) and isinstance(
+                    qt, GGUFMLXQuantizedTensor
+                ):
+                    qt = qt.compact_q4_k()
                 qt = qt.permute_rows(permute) if permute is not None else qt
                 if columns is not None:
                     qt = GGUFColumnPermutedTensor(qt, columns)

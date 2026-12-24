@@ -234,6 +234,7 @@ class _Attention(nn.Module):
                 meta.block_size,
                 meta.max_seq_len,
                 runtime.plan.windows[visit],
+                window_seqlen_q=ctx.verify_window_q,
                 **_whole_batch_decode_routing_kwargs(ctx, length, ops),
                 sinks=attn.sink_proj(x)[0].astype(mx.float32),
                 relative_bias=_relative_bias(r, attn.rel_proj.astype(x.dtype)).astype(
@@ -328,18 +329,43 @@ class _DynamicConvolution(_ConvolutionBase):
 
 
 class _TokenRowsMoE(nn.Module):
-    """Give the MoE vLLM's packed tokens as independent one-token rows."""
+    """Keep packed experts together only when MLX-VLM can group their weights."""
 
     def __init__(self, inner):
         super().__init__()
         self.inner = inner
+        self._groupable = self._supports_grouped_verify(inner)
+
+    @staticmethod
+    def _supports_grouped_verify(moe) -> bool:
+        from mlx_vlm.models.inkling2.grouped_experts import _supports_projection
+        from mlx_vlm.models.switch_layers import SwitchGLU
+
+        # Check the installed projections once. Trying the grouped path and
+        # missing it can run a full masked projection per verification token.
+        mlp = moe.switch_mlp
+        if type(mlp) is not SwitchGLU or moe.top_k >= 64:
+            return False
+        hidden = moe.gate_weight.shape[-1]
+        intermediate = getattr(mlp.up_proj, "output_dims", None)
+        return (
+            intermediate is not None
+            and _supports_projection(mlp.up_proj, mlp.num_experts, hidden, intermediate)
+            and _supports_projection(
+                mlp.gate_proj, mlp.num_experts, hidden, intermediate
+            )
+            and _supports_projection(
+                mlp.down_proj, mlp.num_experts, intermediate, hidden
+            )
+        )
 
     def __call__(self, x, *args, **kwargs):
-        if get_context() is None:
+        if get_context() is None or (
+            kwargs.get("speculative_verify")
+            and self._groupable
+            and x.dtype == mx.bfloat16
+        ):
             return self.inner(x, *args, **kwargs)
-        # A packed step is one sequence [1, T, D]. Routing and experts are
-        # per token, so [T, 1, D] is the same computation while keeping
-        # mlx-vlm off its 2-8 token speculative-verify MoE branches.
         out = self.inner(x.reshape(-1, 1, x.shape[-1]), *args, **kwargs)
         return out.reshape(x.shape)
 
@@ -365,8 +391,11 @@ class _Backbone(nn.Module):
             return getattr(self["inner"], name)
 
     def __call__(self, *args, cache=None, **kwargs):
-        if get_context() is not None:
+        ctx = get_context()
+        if ctx is not None:
             cache = self._visit_caches
+            # Only a pure decode step can have a multi-token verify window.
+            kwargs["speculative_verify"] = ctx.verify_window_q > 1
         return self.inner(*args, cache=cache, **kwargs)
 
 

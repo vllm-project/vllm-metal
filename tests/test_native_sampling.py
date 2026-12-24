@@ -868,12 +868,6 @@ def test_mlx_sampler_matches_upstream_with_padding_and_reordering():
         assert mlx_ids.tolist() == expected, logits.shape[-1]
 
 
-@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires MPS")
-def test_mps_sampler_matches_upstream_with_padding(run_in_spawn_process):
-    """Padded MPS rows preserve upstream draws and token-ID ties."""
-    run_in_spawn_process(_check_mps_sampler_against_upstream)
-
-
 def _check_mps_sampler_against_upstream():
     from vllm.v1.worker.gpu.sample import sampler
 

@@ -26,6 +26,10 @@ from mlx_lm import utils as mlx_lm_utils
 from mlx_lm.models import gemma4_text
 from mlx_vlm.models.inkling2.config import TextConfig as Inkling2TextConfig
 from mlx_vlm.models.inkling2.language import LanguageModel as Inkling2LanguageModel
+from mlx_vlm.models.muse_glimmer.config import TextConfig as MuseGlimmerTextConfig
+from mlx_vlm.models.muse_glimmer.language import (
+    LanguageModel as MuseGlimmerLanguageModel,
+)
 from mlx_vlm.models.switch_layers import SwitchLinear as VLMSwitchLinear
 
 import vllm_metal.gguf.loader as gguf_loader
@@ -620,8 +624,8 @@ def test_resolve_arch_rejects_unsupported_gguf_archs(gguf_arch, config_model_typ
 
     assert str(unsupported.value) == (
         f"Architecture {gguf_arch!r} is not supported; the GGUF loader supports "
-        "['gemma3', 'gemma4', 'inkling2_loop', 'llama', 'qwen2', 'qwen3', 'qwen35', "
-        "'qwen35moe', 'qwen3moe']."
+        "['gemma3', 'gemma4', 'inkling2_loop', 'llama', 'muse_glimmer', 'qwen2', "
+        "'qwen3', 'qwen35', 'qwen35moe', 'qwen3moe']."
     )
 
 
@@ -1431,6 +1435,41 @@ def test_loads_llama_cpp_qtype_mixes(tmp_path, body_type, embd_type):
     assert model.model.embed_tokens.tensor.qweight_type == embd_type
     assert model.model.layers[0].mlp.down_proj.tensor.qweight_type == body_type
     _assert_forward_vocab_shape(model)
+
+
+def test_q4_k_shares_only_bit_identical_scale_and_offset_groups(tmp_path):
+    path, config = _build_dense_fixture(
+        tmp_path,
+        "qwen3",
+        config_overrides=_KQUANT_CONFIG,
+        has_qk_norm=True,
+        quant_type=QT.Q4_K,
+    )
+    tensors = {t.name: t.data for t in gguf.GGUFReader(path, "r+").tensors}
+    # Each half of the block has its own repeated scale and minimum.
+    for name in ("up", "gate", "down"):
+        data = tensors[f"blk.0.ffn_{name}.weight"]
+        data[:, 4:8] = 3
+        data[:, 8:12] = 5
+        data[:, 12:16] = 0x72
+    # A single differing scale or minimum rules out the entire matrix.
+    tensors["blk.0.ffn_gate.weight"][-1, 7] ^= 1
+    tensors["blk.0.ffn_down.weight"][-1, 11] ^= 1
+
+    model = GGUFModelLoader(path, config_dir=config, target_dtype=mx.bfloat16).load()
+    mlp = model.model.layers[0].mlp
+    assert mlp.gate_proj.tensor.group_size == mlp.down_proj.tensor.group_size == 32
+    qt = mlp.up_proj.tensor
+    assert qt.group_size == 128
+    assert qt.scales.shape == qt.biases.shape == (256, 2)
+    raw = tensors["blk.0.ffn_up.weight"]
+    expected = gguf.quants.dequantize(raw, QT.Q4_K)
+    np.testing.assert_array_equal(
+        np.array(qt.embedding(mx.arange(256), mx.float32)), expected
+    )
+    x = mx.ones((1, 256), dtype=mx.bfloat16)
+    original = _file_quant_tensor(path, "blk.0.ffn_up.weight")
+    assert mx.array_equal(mlp.up_proj(x), original.matmul(x)).item()
 
 
 def test_loads_untied_q6_k_output_head(tmp_path):
@@ -2448,12 +2487,18 @@ _GEMMA_LIVE_TO_GGUF_GLOBAL = {
 }
 
 
-def _gemma_gguf_name(param_path: str) -> str:
-    """Live mlx-lm parameter path -> the GGUF tensor llama.cpp writes for it."""
+def _gguf_name(
+    param_path: str, layer_names: dict[str, str], global_names: dict[str, str]
+) -> str:
+    """Live parameter path -> the GGUF tensor llama.cpp writes for it."""
     if not param_path.startswith("model.layers."):
-        return _GEMMA_LIVE_TO_GGUF_GLOBAL[param_path]
+        return global_names[param_path]
     _, _, layer, leaf = param_path.split(".", 3)
-    return f"blk.{layer}.{_GEMMA_LIVE_TO_GGUF_LAYER[leaf]}"
+    return f"blk.{layer}.{layer_names[leaf]}"
+
+
+def _gemma_gguf_name(param_path: str) -> str:
+    return _gguf_name(param_path, _GEMMA_LIVE_TO_GGUF_LAYER, _GEMMA_LIVE_TO_GGUF_GLOBAL)
 
 
 def _build_gemma3_fixture(
@@ -2608,6 +2653,139 @@ def test_truncated_header_raises_gguf_load_error(tmp_path, cut):
 
 
 _GEMMA4_KV_WEIGHTS = ("attn_k.weight", "attn_v.weight", "attn_k_norm.weight")
+
+
+# Two layers in Glimmer's [local, local, local, global] pattern, nested like
+# Meta's official composite checkpoints.
+_MUSE_GLIMMER_TEXT_CONFIG = {
+    "model_type": "muse_glimmer_text",
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 16,
+    "vocab_size": 256,
+    "rms_norm_eps": 1e-6,
+    "post_norm_eps": 1e-8,
+    "sliding_window": 4,
+    "qk_scale_factor": 3.87,
+    "tie_word_embeddings": False,
+    "max_position_embeddings": 512,
+    "layer_types": ["sliding_attention", "full_attention"],
+    "layer_rope_theta": [500000.0, 0.0],
+    "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+}
+
+# Glimmer's language model shares Gemma's parameter names, which llama.cpp writes
+# under the same GGUF names, plus an attention output gate and an untied head.
+_MUSE_GLIMMER_LIVE_TO_GGUF_LAYER = {
+    **_GEMMA_LIVE_TO_GGUF_LAYER,
+    "self_attn.gate_proj.weight": "attn_gate.weight",
+}
+_MUSE_GLIMMER_LIVE_TO_GGUF_GLOBAL = {
+    **_GEMMA_LIVE_TO_GGUF_GLOBAL,
+    "lm_head.weight": "output.weight",
+}
+# llama.cpp's conversion/muse_glimmer.py adds 1 to the four centered norms.
+_MUSE_GLIMMER_SHIFTED_NORMS = (
+    "attn_norm.weight",
+    "post_attention_norm.weight",
+    "ffn_norm.weight",
+    "post_ffw_norm.weight",
+)
+
+
+def _muse_glimmer_rope_gguf_layout(tensor: np.ndarray, n_heads: int) -> np.ndarray:
+    """HF half-split rows -> llama.cpp's interleaved RoPE layout."""
+    out_features, in_features = tensor.shape
+    return (
+        tensor.reshape(n_heads, 2, out_features // n_heads // 2, in_features)
+        .transpose(0, 2, 1, 3)
+        .reshape(out_features, in_features)
+    )
+
+
+def _build_muse_glimmer_fixture(tmp_path: Path) -> tuple[str, nn.Module]:
+    """Write a tiny Muse Glimmer config and the GGUF llama.cpp converts it to.
+
+    Returns the GGUF path and the language model it was converted from.
+    """
+    text_config = _MUSE_GLIMMER_TEXT_CONFIG
+    config = {
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "model_type": "muse_glimmer",
+        "text_config": text_config,
+        "vision_config": {"model_type": "muse_glimmer_vision"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    source = MuseGlimmerLanguageModel(MuseGlimmerTextConfig.from_dict(text_config))
+    rng = np.random.default_rng(0)
+    live: dict[str, np.ndarray] = {}
+    for path, param in tree_flatten(source.parameters()):
+        shape = tuple(param.shape)
+        value = rng.standard_normal(shape).astype(np.float32)
+        if path.endswith("norm.weight"):
+            value = 0.1 * value  # Glimmer norms scale by 1 + weight
+        elif len(shape) > 1:
+            value = value / np.sqrt(shape[1])
+        live[path] = value
+    source.load_weights([(path, mx.array(value)) for path, value in live.items()])
+    source.eval()
+
+    values: dict[str, np.ndarray] = {}
+    for path, value in live.items():
+        name = _gguf_name(
+            path, _MUSE_GLIMMER_LIVE_TO_GGUF_LAYER, _MUSE_GLIMMER_LIVE_TO_GGUF_GLOBAL
+        )
+        if name.endswith(".attn_q.weight"):
+            value = _muse_glimmer_rope_gguf_layout(
+                value, text_config["num_attention_heads"]
+            )
+        elif name.endswith(".attn_k.weight"):
+            value = _muse_glimmer_rope_gguf_layout(
+                value, text_config["num_key_value_heads"]
+            )
+        if any(name.endswith(f".{norm}") for norm in _MUSE_GLIMMER_SHIFTED_NORMS):
+            value = value + 1
+        values[name] = value.astype(np.float32)
+    head_dim = text_config["head_dim"]
+    for layer in range(text_config["num_hidden_layers"]):
+        # llama.cpp synthesizes QK-norm weights absorbing qk_scale_factor.
+        values[f"blk.{layer}.attn_q_norm.weight"] = np.full(
+            (head_dim,), text_config["qk_scale_factor"], dtype=np.float32
+        )
+        values[f"blk.{layer}.attn_k_norm.weight"] = np.ones(
+            (head_dim,), dtype=np.float32
+        )
+
+    specs = {
+        name: ("f" if name.endswith("norm.weight") else "q", value.shape)
+        for name, value in values.items()
+    }
+    gguf_path = tmp_path / "muse-glimmer.gguf"
+    _write_gguf(gguf_path, "muse-glimmer", specs, quant_type=QT.F32, values=values)
+    return str(gguf_path), source
+
+
+def test_muse_glimmer_loads_the_model_it_was_converted_from(tmp_path):
+    # llama.cpp un-permutes Q/K into the interleaved RoPE layout, adds 1 to the
+    # four centered layer norms and synthesizes QK-norm weights; the loader must
+    # invert the layout and norm shifts and skip the synthetic QK-norm tensors.
+    gguf_path, source = _build_muse_glimmer_fixture(tmp_path)
+    names = {tensor.name for tensor in gguf.GGUFReader(gguf_path).tensors}
+    assert {"blk.0.attn_q_norm.weight", "blk.0.attn_k_norm.weight"} <= names
+    tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+    expected = np.array(source(tokens).logits)
+
+    model = GGUFModelLoader(
+        gguf_path, config_dir=tmp_path, target_dtype=mx.float32, use_mlx_vlm=True
+    ).load()
+    logits = np.array(model.language_model(tokens).logits)
+
+    np.testing.assert_allclose(
+        logits, expected, rtol=0, atol=float(np.abs(expected).max()) * 1e-5
+    )
 
 
 @pytest.fixture

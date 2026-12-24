@@ -19,9 +19,8 @@ DRAFT_MODELS = {
 DRAFT_WIDTHS = {"dflash": 3, "dspark": 7}
 
 
-def _spawn_env(verify_window):
+def _spawn_env():
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-    os.environ["VLLM_METAL_SPEC_VERIFY_WINDOW"] = "1" if verify_window else "0"
 
 
 def _block_draft_llm(**overrides):
@@ -44,10 +43,8 @@ def _block_draft_llm(**overrides):
     )
 
 
-def _serve(
-    mode, baseline_path, verify_window, draft_quantization=None, draft_checkpoint=None
-):
-    _spawn_env(verify_window)
+def _serve(mode, baseline_path, draft_quantization=None, draft_checkpoint=None):
+    _spawn_env()
     from vllm import SamplingParams
     from vllm.sampling_params import StructuredOutputsParams
 
@@ -388,22 +385,19 @@ def _serve(
         ),
     ],
 )
-@pytest.mark.parametrize("verify_window", [False, True])
 def test_block_draft_serving_parity_and_lifecycle(
     tmp_path,
     run_in_spawn_process,
-    verify_window,
     method,
     draft_quantization,
     draft_checkpoint,
 ):
     baseline = tmp_path / "target.json"
-    run_in_spawn_process(_serve, "target", baseline, verify_window, label="target")
+    run_in_spawn_process(_serve, "target", baseline, label="target")
     run_in_spawn_process(
         _serve,
         method,
         baseline,
-        verify_window,
         draft_quantization,
         draft_checkpoint,
         label=method,

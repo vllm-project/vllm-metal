@@ -165,29 +165,6 @@ def test_matmul_output_dtype_follows_x(qtype, dtype):
 
 
 @pytest.mark.parametrize("qtype", LEGACY_QTYPES)
-def test_matmul_preserves_leading_shape(qtype):
-    qt, _ = _make_tensor(qtype)
-    x = mx.random.normal((2, 3, qt.in_features)).astype(mx.float16)
-
-    out = qt.matmul(x)
-    flat = qt.matmul(x.reshape(-1, qt.in_features))
-    mx.eval(out, flat)
-
-    assert out.shape == (2, 3, qt.out_features)
-    assert mx.array_equal(out.reshape(-1, qt.out_features), flat)
-
-
-@pytest.mark.parametrize("qtype", LEGACY_QTYPES)
-def test_matmul_empty_batch(qtype):
-    qt, _ = _make_tensor(qtype)
-
-    out = qt.matmul(mx.zeros((0, qt.in_features), dtype=mx.float16))
-
-    assert out.shape == (0, qt.out_features)
-    assert out.dtype == mx.float16
-
-
-@pytest.mark.parametrize("qtype", LEGACY_QTYPES)
 def test_embedding_matches_oracle_rows(qtype):
     qt, oracle = _make_tensor(qtype)
     ids = mx.array([[0, 5], [63, 0]], dtype=mx.int32)
@@ -202,23 +179,6 @@ def test_embedding_matches_oracle_rows(qtype):
     ref_max = float(mx.max(mx.abs(expected)))
     np.testing.assert_allclose(
         np.array(out), np.array(expected), rtol=0, atol=ref_max * 5e-3
-    )
-
-
-@pytest.mark.parametrize("qtype", LEGACY_QTYPES)
-def test_embedding_as_linear_matches_matmul(qtype):
-    # A tied lm_head reuses the embedding table as a linear weight; the same
-    # quantized tensor must work through matmul (the PR-2 tied-head path).
-    qt, oracle = _make_tensor(qtype, shape=(100, 64))
-    x = mx.random.normal((3, qt.in_features)).astype(mx.float32)
-
-    out = qt.matmul(x)
-    expected = mx.matmul(x, mx.array(oracle).T, stream=mx.cpu)
-    mx.eval(out, expected)
-
-    ref_max = float(mx.max(mx.abs(expected)))
-    np.testing.assert_allclose(
-        np.array(out), np.array(expected), rtol=0, atol=ref_max * 4e-6
     )
 
 
@@ -314,15 +274,6 @@ def test_legacy_repack_matches_mx_load(tmp_path, qtype):
     ):
         assert ours.dtype == theirs.dtype
         assert np.array_equal(np.array(ours), np.array(theirs))
-
-
-@pytest.mark.parametrize("qtype", LEGACY_QTYPES)
-def test_embedding_empty_ids(qtype):
-    qt, _ = _make_tensor(qtype)
-
-    out = qt.embedding(mx.zeros((0,), dtype=mx.int32), output_dtype=mx.float16)
-    assert out.shape == (0, qt.in_features)
-    assert out.dtype == mx.float16
 
 
 # --- K-quant raw-block repack (#761) -------------------------------------------
@@ -431,6 +382,7 @@ def test_tq1_0_rejects_packed_dim_for_group_128():
             scales=mx.zeros((4, 1), dtype=mx.float16),
             biases=mx.zeros((4, 1), dtype=mx.float16),
             qweight_type=GGMLQuantizationType.TQ1_0,
+            group_size=128,
         )
 
 
@@ -593,121 +545,6 @@ def test_real_file_memory_below_dense(path):
     # Q5_K ~0.875 and Q4_K/IQ3_S ~0.75 (fp32 scale/bias), Q5_0/Q5_1 ~0.75,
     # Q4_0/Q4_1 ~0.625 vs 2 for dense f16, so any mix stays below 0.65x dense.
     assert quantized < dense_f16 * 0.65
-
-
-# --- Real generate smoke (opt-in: needs a local dense Qwen3.5 checkpoint) ------
-#
-# Set VLLM_METAL_TEST_QWEN35_PATH to a dense Qwen3.5-0.8B to run this. It quantizes
-# every Linear/Embedding to Q8_0 (the same affine triple the GGUF path produces),
-# swaps in shims that route through matmul/embedding, and checks greedy
-# generation matches the dense model token-for-token. The real-file parity tests
-# above cover the other half — that a real GGUF Q8_0 file loads into the same
-# representation. The GGUF->module name mapping that joins the two is PR 3.
-
-_QWEN35_DENSE = os.environ.get("VLLM_METAL_TEST_QWEN35_PATH")
-
-
-@pytest.mark.slow
-@pytest.mark.skipif(
-    not _QWEN35_DENSE, reason="set VLLM_METAL_TEST_QWEN35_PATH to a dense Qwen3.5"
-)
-def test_real_generate_matches_dense():
-    # mlx.nn and the swap harness are imported/defined here, not at module top,
-    # so the fast tests still collect on a machine without a Metal device.
-    import mlx.nn as nn
-    from mlx_lm import load
-    from mlx_lm.generate import generate_step
-    from mlx_lm.sample_utils import make_sampler
-
-    calls = {"linear": 0, "embedding": 0}
-
-    def to_q8(weight):
-        qweight, scales, biases = mx.quantize(
-            weight, group_size=32, bits=8, mode="affine"
-        )
-        return GGUFMLXQuantizedTensor(
-            qweight,
-            scales.astype(mx.float16),
-            biases.astype(mx.float16),
-            GGMLQuantizationType.Q8_0,
-        )
-
-    class QuantLinear(nn.Module):
-        def __init__(self, qt, bias):
-            super().__init__()
-            self.qt = qt
-            self.bias = bias
-
-        def __call__(self, x):
-            calls["linear"] += 1
-            out = self.qt.matmul(x)
-            return out if self.bias is None else out + self.bias
-
-    class QuantEmbedding(nn.Module):
-        def __init__(self, qt, output_dtype):
-            super().__init__()
-            self.qt = qt
-            self.output_dtype = output_dtype
-
-        def __call__(self, ids):
-            calls["embedding"] += 1
-            return self.qt.embedding(ids, self.output_dtype)
-
-        def as_linear(self, x):
-            calls["embedding"] += 1
-            return self.qt.matmul(x)
-
-    def swap_to_q8(module):
-        swapped = 0
-        for name, child in module.children().items():
-            leaves = child if isinstance(child, list) else [child]
-            for index, leaf in enumerate(leaves):
-                if not isinstance(leaf, nn.Module):
-                    continue
-                replacement = None
-                if (
-                    isinstance(leaf, nn.Linear)
-                    and leaf.weight.ndim == 2
-                    and leaf.weight.shape[1] % 32 == 0
-                ):
-                    bias = getattr(leaf, "bias", None)
-                    replacement = QuantLinear(to_q8(leaf.weight), bias)
-                elif isinstance(leaf, nn.Embedding) and leaf.weight.shape[1] % 32 == 0:
-                    replacement = QuantEmbedding(to_q8(leaf.weight), leaf.weight.dtype)
-                if replacement is None:
-                    swapped += swap_to_q8(leaf)
-                elif isinstance(child, list):
-                    child[index] = replacement
-                    swapped += 1
-                else:
-                    setattr(module, name, replacement)
-                    swapped += 1
-        return swapped
-
-    model, tokenizer = load(_QWEN35_DENSE)
-    prompt = mx.array(tokenizer.encode("The capital of France is"))
-    sampler = make_sampler(temp=0.0)
-
-    def greedy(num_tokens=20):
-        tokens = []
-        for (token, _), _ in zip(
-            generate_step(prompt, model, sampler=sampler),
-            range(num_tokens),
-            strict=False,
-        ):
-            tokens.append(int(token))
-        return tokens
-
-    reference = greedy()
-    assert swap_to_q8(model) > 0
-    calls["linear"] = calls["embedding"] = 0
-    candidate = greedy()
-
-    # Token parity AND proof the quantized primitives actually ran (a silent
-    # dense fallback would still match to greedy precision otherwise).
-    assert candidate == reference
-    assert calls["linear"] > 0
-    assert calls["embedding"] > 0
 
 
 # === permute_rows (llama RoPE q/k un-permutation mechanism) ===

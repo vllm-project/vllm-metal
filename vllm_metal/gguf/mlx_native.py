@@ -15,8 +15,9 @@ Q8_0/Q4_0/Q4_1 triples are byte for byte what MLX's own GGUF repack in
 ``mx.load`` produces (it cannot read Q5_0/Q5_1). Q4_K and Q5_K sub-blocks are
 also 32 wide, but their scales are the fp32 products ``d*sc`` / ``-dmin*m``, so
 those triples store ``float32`` to reproduce ``gguf.quants.dequantize`` bit for
-bit (#761). K-quants with 16-element sub-groups (Q6_K/Q3_K/Q2_K) cannot repack,
-since MLX has no group_size=16 kernels, and stay out of scope for this path.
+bit (#761). Q4_K linear layers can share four identical pairs per 128 weights.
+K-quants with 16-element sub-groups (Q6_K/Q3_K/Q2_K) cannot repack, since MLX
+has no group_size=16 kernels, and stay out of scope for this path.
 
 IQ4_NL and IQ4_XS nibbles index llama.cpp's 16-entry int8 codebook, which is
 not affine in the nibble. Storing the codebook value plus 128 as an 8-bit code
@@ -71,8 +72,9 @@ _IQ4_CODES = mx.array(np.array(IQ4_NL.kvalues, dtype=np.int16) + 128, dtype=mx.u
 IQ3_S.init_grid()
 _IQ3S_GRID = mx.array(np.asarray(IQ3_S.grid, dtype=np.uint8).reshape(-1, 4))
 
-# MLX's affine quant mode groups by 32 except TQ1_0, whose 256-element block
-# carries one scale and therefore repacks as two 128-element groups.
+# The raw GGUF repack starts with 32 weights per affine group, except TQ1_0,
+# whose 256-element block carries one scale and therefore repacks as two
+# 128-element groups.
 _GROUP_SIZE = 32
 _GROUP_SIZES: dict[GGMLQuantizationType, int] = {
     GGMLQuantizationType.TQ1_0: 128,
@@ -104,9 +106,9 @@ class GGUFMLXQuantizedTensor:
     * ``qweight_type`` — a ``gguf.GGMLQuantizationType`` in
       :data:`AFFINE_GGUF_TYPES`.
     * logical weight is ``(out_features, in_features)``; :attr:`group_size` is
-      128 for TQ1_0 and 32 otherwise; :attr:`bits` is 8 for
-      Q8_0/IQ4_NL/IQ4_XS, 5 for Q5_0/Q5_1/Q5_K, 4 for Q4_0/Q4_1/Q4_K/IQ3_S,
-      2 for TQ1_0.
+      128 for TQ1_0, 32 otherwise, or 128 for a Q4_K matrix with repeated
+      affine parameters; :attr:`bits` is 8 for Q8_0/IQ4_NL/IQ4_XS, 5 for
+      Q5_0/Q5_1/Q5_K, 4 for Q4_0/Q4_1/Q4_K/IQ3_S, 2 for TQ1_0.
     * activations: :meth:`matmul` accepts float16/bfloat16/float32 ``x`` and
       returns ``x``'s dtype; :meth:`embedding` returns an explicit ``output_dtype``.
 
@@ -119,6 +121,7 @@ class GGUFMLXQuantizedTensor:
     scales: mx.array
     biases: mx.array
     qweight_type: GGMLQuantizationType
+    group_size: int = _GROUP_SIZE
 
     def __post_init__(self) -> None:
         # Coerce ints to the enum (rejecting unsupported qtypes), then validate
@@ -179,16 +182,22 @@ class GGUFMLXQuantizedTensor:
                 f"{self.qweight_type.name} scales rows {scale_rows} must match "
                 f"qweight rows {out_features}"
             )
+        if self.group_size != _group_size(self.qweight_type) and not (
+            self.qweight_type == GGMLQuantizationType.Q4_K and self.group_size == 128
+        ):
+            raise ValueError(
+                f"Unexpected affine group size {self.group_size} for "
+                f"{self.qweight_type.name}"
+            )
         # affine packing: a group of `group_size` weights is `group_size * bits`
         # bits, i.e. that many bits / 32 uint32 words, so the packed inner dim
         # is num_groups * words_per_group.
-        group_size = self.group_size
-        words_per_group = group_size * bits // 32
-        if packed_in != num_groups * words_per_group:
+        expected_words = num_groups * self.group_size * bits // 32
+        if packed_in != expected_words:
             raise ValueError(
                 f"{self.qweight_type.name} packed inner dim {packed_in} is "
-                f"inconsistent with {num_groups} groups of {group_size} at "
-                f"{bits} bits (expected {num_groups * words_per_group})"
+                f"inconsistent with {num_groups} groups of {self.group_size} at "
+                f"{bits} bits (expected {expected_words})"
             )
         if num_groups < 1:
             raise ValueError(
@@ -281,6 +290,7 @@ class GGUFMLXQuantizedTensor:
             scales=scales,
             biases=biases,
             qweight_type=qweight_type,
+            group_size=group_size,
         )
 
     @staticmethod
@@ -537,9 +547,29 @@ class GGUFMLXQuantizedTensor:
     def bits(self) -> int:
         return _BITS[self.qweight_type]
 
-    @property
-    def group_size(self) -> int:
-        return _group_size(self.qweight_type)
+    def compact_q4_k(self) -> GGUFMLXQuantizedTensor:
+        """Share one FP32 affine pair per 128 codes when every quartet agrees."""
+        if (
+            self.qweight_type != GGMLQuantizationType.Q4_K
+            or self.group_size != _GROUP_SIZE
+            or self.in_features % 128
+        ):
+            return self
+
+        def repeated(values: mx.array) -> mx.array:
+            # Match the bits, including the sign of zero.
+            words = values.view(mx.uint32).reshape(-1, 4)
+            return mx.all(words == words[..., :1])
+
+        if not mx.logical_and(repeated(self.scales), repeated(self.biases)).item():
+            return self
+        # Copy the columns so the strided views can release the original arrays.
+        scales = mx.contiguous(self.scales[:, ::4])
+        biases = mx.contiguous(self.biases[:, ::4])
+        mx.eval(scales, biases)
+        return GGUFMLXQuantizedTensor(
+            self.qweight, scales, biases, self.qweight_type, group_size=128
+        )
 
     @property
     def out_features(self) -> int:
@@ -663,6 +693,7 @@ class GGUFMLXQuantizedTensor:
             scales=self.scales[index],
             biases=self.biases[index],
             qweight_type=self.qweight_type,
+            group_size=self.group_size,
         )
 
     def eval_arrays(self) -> None:
