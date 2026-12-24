@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import mlx.core as mx
@@ -101,23 +102,24 @@ class MLAPagedAttentionRuntime(PagedAttentionRuntimeBase):
 
     def warm_up(self) -> None:
         super().warm_up()
-        self._log_decode_path()
+        log_mla_decode_path(self._wrappers)
 
-    def _log_decode_path(self) -> None:
-        """Say at startup whether eligible MLA decode rows take the Metal kernel."""
-        mismatches = [w.decode_kernel_mismatch() for w in self._wrappers]
-        if not mismatches:
-            return
-        on_sdpa = [m for m in mismatches if m is not None]
-        if not on_sdpa:
-            logger.info(
-                "Metal: MLA decode rows (pure and mixed batches) take the "
-                "paged MLA Metal kernel"
-            )
-            return
+
+def log_mla_decode_path(wrappers: Sequence[MLAPagedAttentionWrapper]) -> None:
+    """Say at startup whether eligible MLA decode rows take the Metal kernel."""
+    if not wrappers:
+        return
+    mismatches = [w.decode_kernel_mismatch() for w in wrappers]
+    on_sdpa = [m for m in mismatches if m is not None]
+    if not on_sdpa:
         logger.info(
-            "Metal: MLA decode rows take the MLX SDPA path on %d of %d layers (%s)",
-            len(on_sdpa),
-            len(mismatches),
-            "; ".join(sorted(set(on_sdpa))),
+            "Metal: MLA decode rows (pure and mixed batches) take the "
+            "paged MLA Metal kernel"
         )
+        return
+    logger.info(
+        "Metal: MLA decode rows take the MLX SDPA path on %d of %d layers (%s)",
+        len(on_sdpa),
+        len(mismatches),
+        "; ".join(sorted(set(on_sdpa))),
+    )
