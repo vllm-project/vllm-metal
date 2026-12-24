@@ -395,7 +395,6 @@ class MetalPlatform(Platform):
                 name
                 for name, enabled in (
                     ("temperature", params.temperature != 0 and cls._mps_speculative),
-                    ("bad_words", bool(params.bad_words)),
                 )
                 if enabled
             ]

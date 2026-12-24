@@ -89,6 +89,7 @@ def install():
     from vllm.v1.attention.ops import vit_attn_wrappers
     from vllm.v1.worker.gpu import buffer_utils, model_runner
     from vllm.v1.worker.gpu.sample import (
+        bad_words,
         logit_bias,
         logprob,
         penalties,
@@ -144,6 +145,7 @@ def install():
     sampler.gumbel_sample = sampling.gumbel_sample
     sampler.apply_top_k_top_p = sampling.apply_top_k_top_p
     states.apply_top_k_top_p = sampling.apply_top_k_top_p
+    bad_words.apply_bad_words = sampling.apply_bad_words
     logit_bias.apply_logit_bias = sampling.apply_logit_bias
     penalties.bincount = sampling.bincount
     penalties.apply_penalties = sampling.apply_penalties

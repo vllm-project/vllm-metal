@@ -339,3 +339,81 @@ def gumbel_sample(
     )
     # The first maximal block wins, so ties keep the lowest token ID as upstream.
     return local_argmax.gather(1, local_max.argmax(1, keepdim=True)).view(-1)
+
+
+def apply_bad_words(
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    bad_word_token_ids: torch.Tensor,
+    bad_word_offsets: torch.Tensor,
+    num_bad_words: torch.Tensor,
+    all_token_ids: torch.Tensor,
+    prompt_len: torch.Tensor,
+    total_len: torch.Tensor,
+    input_ids: torch.Tensor,
+    expanded_local_pos: torch.Tensor,
+    max_num_bad_words: int,
+) -> None:
+    """Apply bad_words in place on MPS."""
+    reqs = expanded_idx_mapping.long()
+    offsets = bad_word_offsets[reqs].long()
+    start = offsets[:, :max_num_bad_words]
+    end = offsets[:, 1 : max_num_bad_words + 1]
+    active = (
+        torch.arange(max_num_bad_words, device=logits.device)
+        < num_bad_words[reqs, None]
+    )
+    bad_words = bad_word_token_ids[reqs].long()
+    last = bad_words.gather(dim=1, index=(end - 1).clamp(min=0))
+    prefix_len = end - start - 1
+
+    # Label each flattened token with its word: the count of words ending at
+    # or before it. Inactive words mark a spare column, so stale offsets from
+    # earlier requests are ignored without a host sync.
+    bad_words_len = bad_words.shape[1]
+    marks = torch.zeros(
+        len(reqs), bad_words_len + 1, dtype=torch.long, device=logits.device
+    )
+    marks.scatter_add_(1, torch.where(active, end, bad_words_len), active.long())
+    word_id = marks.cumsum(1)[:, :bad_words_len]
+
+    # Position of each token within its word; only prefix tokens are compared.
+    valid = word_id < num_bad_words[reqs, None]
+    w = word_id.clamp(max=max_num_bad_words - 1)
+    i = torch.arange(bad_words_len, device=logits.device) - start.gather(1, w)
+    plen = prefix_len.gather(1, w)
+    in_prefix = valid & (i < plen)
+
+    # Fetch the generated token each prefix token must match. Row `local` of a
+    # verification window also sees its first `local` drafts, which are only
+    # in input_ids: position 0 holds the last committed token, drafts follow.
+    local = expanded_local_pos.long()[:, None]
+    output_len = (total_len - prompt_len)[reqs, None].long()
+    effective_len = output_len + local
+    actual_pos = effective_len - plen + i
+    from_output = all_token_ids[
+        reqs[:, None],
+        (prompt_len[reqs, None] + actual_pos).clamp(0, all_token_ids.shape[1] - 1),
+    ]
+    rows = torch.arange(len(reqs), device=logits.device)[:, None]
+    draft_idx = rows - local + (actual_pos - output_len) + 1
+    from_draft = input_ids[draft_idx.clamp(0, input_ids.shape[0] - 1)]
+    actual = torch.where(actual_pos >= output_len, from_draft, from_output)
+
+    mismatch = in_prefix & (bad_words != actual)
+    num_mismatch = torch.zeros(
+        len(reqs), max_num_bad_words + 1, dtype=torch.long, device=logits.device
+    )
+    num_mismatch.scatter_add_(1, word_id, mismatch.long())
+
+    # A prefix longer than the generated text would reach into the prompt.
+    banned = (
+        active
+        & (prefix_len <= effective_len)
+        & (num_mismatch[:, :max_num_bad_words] == 0)
+    )
+
+    # Words may share a last token; amin keeps -inf when any of them matches,
+    # and +inf leaves logits of unmatched words unchanged.
+    value = torch.where(banned, -float("inf"), float("inf")).to(logits.dtype)
+    logits.scatter_reduce_(1, torch.where(active, last, 0), value, "amin")
