@@ -248,7 +248,7 @@ def test_packed_verification_reads_only_the_visible_prefix(dtype: mx.Dtype) -> N
             cache,
             tables,
             mx.array([67, 19]),
-            cu_seqlens_q=mx.array([0, 4, 5]),
+            cu_seqlens_q=mx.array([0, -1, 4, -1, 5])[::2],
             **kw,
         )
         single = metal_mla_paged_attention(

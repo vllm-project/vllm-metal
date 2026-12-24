@@ -1012,22 +1012,24 @@ class TestMLAPerForwardMetadata:
 
         # Unequal block-table lengths force zero-padding in the kernel input.
         ctx = pac.PagedAttentionContext(
-            slot_mapping=[0, 32],
+            slot_mapping=[4, 33, 34, 35],
             block_tables=[[0], [1, 2]],
             context_lens=[5, 20],
-            cu_seqlens=[0, 1, 2],
-            offsets=[4, 19],
+            cu_seqlens=[0, 1, 4],
+            offsets=[4, 17],
+            num_decode_requests=2,
+            num_decode_tokens=4,
         )
         pac.set_context(ctx)
 
-        q_nope = mx.random.normal((1, 8, 2, _KERNEL_NOPE_DIM)).astype(mx.float16)
-        q_pe = mx.random.normal((1, 8, 2, _KERNEL_ROPE_DIM)).astype(mx.float16)
+        q_nope = mx.random.normal((1, 8, 4, _KERNEL_NOPE_DIM)).astype(mx.float16)
+        q_pe = mx.random.normal((1, 8, 4, _KERNEL_ROPE_DIM)).astype(mx.float16)
 
         mx.eval(
-            wrapper0._kernel_mqa_forward(inner, cache, 0, q_nope, q_pe, ctx, seq_len=2)
+            wrapper0._kernel_mqa_forward(inner, cache, 0, q_nope, q_pe, ctx, seq_len=4)
         )
         mx.eval(
-            wrapper1._kernel_mqa_forward(inner, cache, 1, q_nope, q_pe, ctx, seq_len=2)
+            wrapper1._kernel_mqa_forward(inner, cache, 1, q_nope, q_pe, ctx, seq_len=4)
         )
 
         assert len(calls) == 2
@@ -1035,7 +1037,7 @@ class TestMLAPerForwardMetadata:
         for key in ("block_tables", "context_lens", "cu_seqlens_q"):
             assert second[key] is first[key]
         assert first["max_seq_len"] == 20
-        assert first["total_ctx_tokens"] == 25
+        assert first["total_ctx_tokens"] == 5 + 18 + 19 + 20
         assert first["head_major_out"] is True
 
         block_tables = first["block_tables"]

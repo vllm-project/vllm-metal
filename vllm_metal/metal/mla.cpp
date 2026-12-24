@@ -393,17 +393,19 @@ array mla_paged_attention_primitive_fn(
         "MLA kernel: expected one block table and context length per request, "
         "int32 cu_seqlens_q, and matching query and latent dimensions");
   }
-  auto cu = contiguous(cu_seqlens_q);
   if (num_tokens != num_requests) {
-    // The wrapper builds these offsets from CPU lists once per forward.
+    // Validate the host-built offsets before adding a lazy contiguous op.
+    // Evaluating that op here would force a new evaluation at every layer.
+    array cu = cu_seqlens_q;
     cu.eval();
     const auto* starts = cu.data<int32_t>();
-    if (starts[0] != 0 || starts[num_requests] != num_tokens) {
+    const auto stride = cu.strides(0);
+    if (starts[0] != 0 || starts[num_requests * stride] != num_tokens) {
       throw std::runtime_error(
           "MLA kernel: cu_seqlens_q must start at zero and span all queries");
     }
     for (int i = 0; i < num_requests; ++i) {
-      if (starts[i] >= starts[i + 1]) {
+      if (starts[i * stride] >= starts[(i + 1) * stride]) {
         throw std::runtime_error("MLA kernel: empty or reversed query segment");
       }
     }
@@ -463,5 +465,5 @@ array mla_paged_attention_primitive_fn(
       q_nope.dtype(),
       std::move(prim),
       {q_nope, q_pe, latent_cache, contiguous(block_tables),
-       contiguous(ctx_lens), cu});
+       contiguous(ctx_lens), contiguous(cu_seqlens_q)});
 }
