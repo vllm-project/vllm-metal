@@ -63,8 +63,6 @@ from vllm_metal.attention.context import (
 from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
 from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.mm_prefix import image_block_path
-from vllm_metal.attention.runtime.families.gdn import GDN_FAMILY, GDN_STATE_KIND
-from vllm_metal.attention.runtime.families.qwen4 import QWEN4_FAMILY
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.protocol import PagedAttentionRuntime
@@ -94,6 +92,12 @@ from vllm_metal.v1.decode_pipeline import (
 )
 from vllm_metal.v1.diffusion import DiffusionGemmaRuntime, validate_diffusion_model
 from vllm_metal.v1.lora import EncoderLoRATarget, MetalLoRARuntime
+from vllm_metal.v1.mixed_decode import (
+    bounded_qsa_completion,
+    is_qwen4_text_path,
+    needs_gdn_flush,
+    plan_mixed_decode,
+)
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import (
     DefaultModelAdapter,
@@ -150,10 +154,6 @@ if TYPE_CHECKING:
     from vllm_metal.v1.kv_offload.connector import MetalOffloadingConnector
 
 logger = init_logger(__name__)
-
-# Amortize one outstanding forward over up to 32 chunks. A shorter window
-# leaves more of the wait between adjacent tokens on short overlaps.
-_MIXED_DRAIN_CHUNKS = 32
 
 
 SchedulerMemoryReportingMode: TypeAlias = Literal[
@@ -749,7 +749,7 @@ class MetalModelRunner:
         mixed_selection = (
             envs.VLLM_METAL_MIXED_DECODE_PIPELINE
             and envs.VLLM_METAL_DECODE_PIPELINE
-            and self._is_qwen4_text_path()
+            and is_qwen4_text_path(self)
         )
         can_select = (
             self.pp is None
@@ -1816,7 +1816,11 @@ class MetalModelRunner:
             forward_outputs.extend(target_aux_hidden_states)
             if target_hidden_states is not None:
                 forward_outputs.append(target_hidden_states)
-            marker, finish_mixed = self._mixed_prefill_marker(prefill_reqs)
+            mixed = self._decode_pipeline.mixed_plan
+            marker = None
+            if mixed is not None:
+                finish_mixed = mixed.finish_prefill
+                marker = mixed.marker_after_forward(self)
             if marker is not None:
                 # Capture this layer's write before the runtime makes the
                 # entire cache depend on the final forward outputs.
@@ -1844,171 +1848,10 @@ class MetalModelRunner:
             mm_prefill_deltas=mm_prefill_deltas,
             intermediate_only=intermediate_only,
             finish_mixed=finish_mixed,
-            bounded_qsa=(
-                ctx is not None
-                and ctx.qsa_step_plan is not None
-                and self._decode_pipeline.step_eligible
-                and any(pr.prompt_len is not None for pr in prefill_reqs)
-                and any(
-                    chunk.evaluate
-                    for group in ctx.qsa_step_plan.score_batches
-                    for chunk in group.chunks
-                )
+            bounded_qsa=bounded_qsa_completion(
+                ctx, self._decode_pipeline.step_eligible, prefill_reqs
             ),
         )
-
-    def _is_qwen4_text_path(self) -> bool:
-        # Qwen4 loads through MLX-VLM. Only the adapter-free text path
-        # calls the same language model as the selective-logits probe.
-        plan = self.hybrid_runtime_plan
-        return (
-            plan is not None
-            and plan.family == QWEN4_FAMILY
-            and not self._supports_mm_inputs
-            and self._multimodal_adapter is None
-        )
-
-    def _mixed_prefill_keys(self) -> list[mx.array] | None:
-        """KV writes that can bound outstanding work on an SDPA or GDN step."""
-        from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
-        from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
-
-        runtime = self._paged_attention_runtime
-        if isinstance(runtime, HybridPagedAttentionRuntime):
-            plan = self.hybrid_runtime_plan
-            if plan is None or plan.family != GDN_FAMILY:
-                return None
-        elif not isinstance(runtime, SDPAPagedAttentionRuntime):
-            return None
-        cache = runtime.kv_cache
-        if not isinstance(cache, MetalPagedKVCache) or cache.turboquant:
-            return None
-        return cache.key_caches if len(cache.key_caches) >= 2 else None
-
-    def _mixed_prefill_marker(
-        self, prompts: list[PrefillRequest]
-    ) -> tuple[mx.array | None, bool]:
-        """Select a KV write to wait for, or drain sampling on the final chunk."""
-        if (
-            not prompts
-            or not self._decode_pipeline.step_eligible
-            or self._is_qwen4_text_path()
-        ):
-            return None, False
-        # The gate guarantees one continuation. A newly admitted prompt
-        # can also finish in this step, but does not set the wait depth.
-        (prompt,) = (p for p in prompts if p.start_pos)
-        if prompt.prompt_len is not None:
-            return None, True
-        keys = self._mixed_prefill_keys()
-        assert keys is not None
-        state = self._request_states[prompt.req_id]
-        left = state.prompt_len - prompt.start_pos - len(prompt.token_ids)
-        chunk = self.scheduler_config.long_prefill_token_threshold
-        # Allow less overlap as the prompt finishes. Cache layers only
-        # approximate GPU progress because writes can share a backing region.
-        window = _MIXED_DRAIN_CHUNKS * chunk
-        depth = len(keys) * (window - left) // window
-        if depth <= 0:
-            return None, False
-        return keys[depth - 1], False
-
-    def _can_admit_mixed_prompt(self, step: SchedulerOutput) -> bool:
-        """Admit a complete text prompt while a decode sample is pending."""
-        if (
-            len(step.scheduled_new_reqs) != 1
-            or not self._decode_pipeline.has_pending
-            or self._is_vlm
-            or self._is_qwen4_text_path()
-        ):
-            return False
-        new = step.scheduled_new_reqs[0]
-        params = new.sampling_params
-        return (
-            new.req_id not in self._request_states
-            and new.req_id not in self._awaiting_readmission
-            and new.req_id not in step.scheduled_cached_reqs.req_ids
-            and new.num_computed_tokens == 0
-            and new.replay_start == 0
-            and not new.mm_features
-            and new.prompt_embeds is None
-            and new.prompt_is_token_ids is None
-            and new.lora_request is None
-            and new.pooling_params is None
-            and bool(new.prompt_token_ids)
-            and new.prompt_len == len(new.prefill_token_ids)
-            and step.num_scheduled_tokens.get(new.req_id) == new.prompt_len
-            and params is not None
-            and params.prompt_logprobs is None
-            and params.structured_outputs is None
-            and SamplingBatch.params_allow_native_greedy([params], [0])
-        )
-
-    def _can_defer_mixed_decode(
-        self, scheduler_output: SchedulerOutput, decode_ids: list[str]
-    ) -> bool:
-        """All rows that can emit a token must support native greedy sampling."""
-        if (
-            not envs.VLLM_METAL_MIXED_DECODE_PIPELINE
-            or not decode_ids
-            or self.vllm_config.cache_config.enable_prefix_caching
-            or has_kv_transfer_group()
-            or (
-                scheduler_output.scheduled_new_reqs
-                and not self._can_admit_mixed_prompt(scheduler_output)
-            )
-        ):
-            return False
-        plan = self.hybrid_runtime_plan
-        is_qwen4 = self._is_qwen4_text_path()
-        if self._is_vlm and not is_qwen4:
-            return False
-        if plan is not None and (
-            (plan.family != GDN_FAMILY and not is_qwen4)
-            or plan.state_kind(GDN_STATE_KIND) is None
-        ):
-            return False
-        cached = scheduler_output.scheduled_cached_reqs
-        # Qwen4 has its own QSA completion path. Progressive synchronization
-        # on SDPA/GDN needs exactly one cached prefill alongside decode.
-        if not is_qwen4 and (
-            len(cached.req_ids) != len(decode_ids) + 1
-            or self.scheduler_config.long_prefill_token_threshold <= 0
-            or self._mixed_prefill_keys() is None
-        ):
-            return False
-        for idx, req_id in enumerate(cached.req_ids):
-            state = self._request_states[req_id]
-            n = scheduler_output.num_scheduled_tokens[req_id]
-            if (
-                state.lora_id is not None
-                or state.pooling_params is not None
-                or state.mrope_position_delta is not None
-                or self._is_mm_request(req_id)
-                or self._prompt_logprobs_tracker.wants(req_id)
-            ):
-                return False
-            if n <= 0 or (state.generated_tokens and n != 1):
-                return False
-            if state.generated_tokens:
-                continue
-            if not is_qwen4 and (
-                cached.num_computed_tokens[idx] == 0
-                or len(state.token_ids) != state.prompt_len
-            ):
-                return False
-            # Check the prompt's eventual sample even on intermediate chunks.
-            # Switching back to synchronous sampling on its last chunk would
-            # hold up the already submitted decode by one whole forward pass.
-            if (
-                not 0 <= cached.num_computed_tokens[idx] <= len(state.token_ids) - n
-                or state.sampling_params is None
-                or not SamplingBatch.params_allow_native_greedy(
-                    [state.sampling_params], [len(state.token_ids) - state.prompt_len]
-                )
-            ):
-                return False
-        return True
 
     def _evaluate_pipeline_gate(
         self, scheduler_output: SchedulerOutput
@@ -2055,14 +1898,17 @@ class MetalModelRunner:
         greedy = not states_missing and SamplingBatch.params_allow_native_greedy(
             decode_params, decode_output_lengths
         )
+        mixed = None
+        if has_prefill_phase and capabilities.pipeline_enabled:
+            all_greedy = greedy and len(decode_params) == len(decode_req_ids)
+            if (
+                all_greedy
+                and envs.VLLM_METAL_MIXED_DECODE_PIPELINE
+                and not has_kv_transfer_group()
+            ):
+                mixed = plan_mixed_decode(self, scheduler_output, len(decode_req_ids))
         step = SchedulerStepShape(
-            mixed_prefill_eligible=(
-                has_prefill_phase
-                and capabilities.pipeline_enabled
-                and greedy
-                and len(decode_params) == len(decode_req_ids)
-                and self._can_defer_mixed_decode(scheduler_output, decode_req_ids)
-            ),
+            mixed_plan=mixed,
             has_new_requests=(
                 bool(scheduler_output.scheduled_new_reqs) or states_missing
             ),
@@ -3444,14 +3290,7 @@ class MetalModelRunner:
         self._collect_cached_requests(batch, cached_reqs, scheduler_output)
 
         if self._paged_attention_runtime is not None and batch.has_paged_work():
-            if (
-                evicted_req_ids
-                and self._decode_pipeline.step_eligible
-                and batch.paged_prefill_entries
-                and batch.paged_decode_reqs
-                and self.hybrid_runtime_plan is not None
-                and self.hybrid_runtime_plan.family == GDN_FAMILY
-            ):
+            if evicted_req_ids and needs_gdn_flush(self, batch):
                 # Release marks the previous state for a synchronous flush.
                 # Drain it before this forward updates the same arrays, so
                 # returning the preceding sample need not wait for both.
