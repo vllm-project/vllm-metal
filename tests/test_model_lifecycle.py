@@ -1403,35 +1403,49 @@ class TestModelLifecycle:
 
 @pytest.mark.usefixtures("inspect_vllm_models_in_process")
 class TestLongRopeFactors:
-    @staticmethod
-    def _save_model(path: Path, config: dict[str, object]) -> torch.nn.Module:
-        """Save a random Transformers model under ``config`` and return it."""
-        torch.manual_seed(0)
-        config_path = path / "config.json"
-        config_path.write_text(json.dumps(config))
-        reference = AutoModelForCausalLM.from_config(AutoConfig.from_pretrained(path))
-        reference.save_pretrained(path)
-        # Published checkpoints use the legacy key that save_pretrained renames.
-        if "rope_scaling" in config:
-            config_path.write_text(json.dumps(config))
-        return reference.eval()
+    _rope = TINY_PHI3_CONFIG["rope_scaling"]
+    _same_factors = _rope | {"long_factor": _rope["short_factor"]}
 
     @pytest.mark.parametrize(
-        ("config", "max_model_len"),
+        ("config", "max_model_len", "short_override"),
         [
-            pytest.param(TINY_PHI3_CONFIG, 16, id="short"),
-            pytest.param(TINY_PHI3_MODERN_CONFIG, 16, id="rope-parameters"),
-            pytest.param(TINY_PHI3_CONFIG, 32, id="long"),
-            pytest.param(TINY_PHI3_CONFIG | {"rope_scaling": None}, 16, id="plain"),
-            # No long case: Transformers' PhiMoE uses the short factors at any length.
-            pytest.param(TINY_PHIMOE_CONFIG, 16, id="short-mscale"),
+            pytest.param(TINY_PHI3_CONFIG, 16, True, id="short"),
+            pytest.param(TINY_PHI3_MODERN_CONFIG, 16, True, id="rope-parameters"),
+            pytest.param(TINY_PHI3_CONFIG, 32, False, id="long"),
+            pytest.param(
+                TINY_PHI3_CONFIG | {"rope_scaling": None}, 16, False, id="plain"
+            ),
+            # MiniCPM3 and MiniCPM4 ship the same list twice.
+            pytest.param(
+                TINY_PHI3_CONFIG | {"rope_scaling": _same_factors},
+                16,
+                False,
+                id="same-list",
+            ),
+            # Transformers' PhiMoE uses the short factors at any length.
+            pytest.param(TINY_PHIMOE_CONFIG, 16, True, id="short-mscale"),
         ],
     )
     def test_loaded_model_matches_transformers(
-        self, tmp_path: Path, config: dict[str, object], max_model_len: int
+        self,
+        tmp_path: Path,
+        config: dict[str, object],
+        max_model_len: int,
+        short_override: bool,
     ) -> None:
         """Transformers picks by prompt length, so the prompt fills max_model_len."""
-        reference = self._save_model(tmp_path, config)
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps(config))
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            reference = AutoModelForCausalLM.from_config(
+                AutoConfig.from_pretrained(tmp_path)
+            ).eval()
+        reference.save_pretrained(tmp_path)
+        # Published checkpoints use the legacy key that save_pretrained renames.
+        if "rope_scaling" in config:
+            config_path.write_text(json.dumps(config))
+
         tokens = [list(range(max_model_len))]
         with torch.no_grad():
             expected = reference(torch.tensor(tokens)).logits.numpy()
@@ -1440,29 +1454,6 @@ class TestLongRopeFactors:
                 model=str(tmp_path), dtype="float32", max_model_len=max_model_len
             )
         )
-
-        lifecycle.load()
-        logits = np.array(runner.model(mx.array(tokens)))
-
-        np.testing.assert_allclose(logits, expected, atol=1e-3)
-
-    @pytest.mark.parametrize(
-        ("long_factor", "max_model_len", "short"),
-        [
-            pytest.param([4.0, 8.0] * 8, 16, True, id="short"),
-            pytest.param([4.0, 8.0] * 8, 32, False, id="long"),
-            # MiniCPM3 and MiniCPM4 ship the same list twice.
-            pytest.param([1.0, 2.0] * 8, 16, False, id="same-list"),
-        ],
-    )
-    def test_load_tells_disk_tiers_which_factors_are_installed(
-        self, tmp_path: Path, long_factor: list[float], max_model_len: int, short: bool
-    ) -> None:
-        rope = TINY_PHI3_CONFIG["rope_scaling"] | {"long_factor": long_factor}
-        self._save_model(tmp_path, TINY_PHI3_CONFIG | {"rope_scaling": rope})
-        lifecycle, runner = _make_lifecycle(
-            model_config=ModelConfig(model=str(tmp_path), max_model_len=max_model_len)
-        )
         tier = {"type": "fs"}
         runner.vllm_config.kv_transfer_config = SimpleNamespace(
             kv_connector="MetalOffloadingConnector",
@@ -1470,8 +1461,10 @@ class TestLongRopeFactors:
         )
 
         lifecycle.load()
+        logits = np.array(runner.model(mx.array(tokens)))
 
-        assert tier["longrope_short"] is short
+        np.testing.assert_allclose(logits, expected, atol=1e-3)
+        assert tier["longrope_short"] is short_override
 
 
 class TestResolveModelDims:
