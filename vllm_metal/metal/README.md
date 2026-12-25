@@ -86,8 +86,8 @@ MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
   `gdn_recurrent_decode.metal` and `gdn_recurrent_prefill.metal`. Recurrent
   prefill packs eight value rows per SIMD group when the key dimension is
   128 and the value dimension is divisible by eight. Other shapes use one row.
-- [qsa.py](../attention/impls/qsa.py) uses `qsa_sparse_attention.metal` for
-  attention over selected key groups.
+- [qsa.py](../attention/impls/qsa.py) uses `qsa_sparse_attention.metal` and
+  `qsa_sparse_attention_mma.metal` for attention over selected key groups.
 - [raw_block.py](../gguf/raw_block.py) uses `gguf_raw_block.metal` for
   dequantization and matrix-vector products, including gathered experts.
 
