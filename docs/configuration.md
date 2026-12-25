@@ -81,6 +81,14 @@ token 20, so the first 20 entries of `prompt_logprobs` are `None`.
 Set `skip_reading_prefix_cache=False` to allow reuse of cached prefix
 blocks before the first scored row when prefix caching is enabled.
 
+To score specific candidates on MLX, pass `prompt_logprob_token_ids` as
+one list of vocabulary IDs per scored row. For a six-token prompt,
+`SamplingParams(prompt_logprob_start=4, prompt_logprob_token_ids=[[42, 7]])`
+scores IDs 42 and 7 as predictions for token 5. The result is a float32
+array in `RequestOutput.prompt_token_id_logprobs` with shape `(1, 2)`.
+Columns follow the requested order. A padding ID of `-1` scores `-inf`.
+Set `prompt_logprobs` too to receive the usual target and top-K scores separately.
+
 ## Full-vocabulary output logprobs
 
 For MLX text generation, set `--max-logprobs -1` to allow full-vocabulary
