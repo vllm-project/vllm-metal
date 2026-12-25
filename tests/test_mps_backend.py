@@ -10,8 +10,10 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.kv_cache_interface import KVCacheLayout
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.token_buffer import TokenBuffer
+from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.sample import sampler, states
 from vllm.v1.worker.gpu.states import RequestState
@@ -247,19 +249,6 @@ def mps_memory(monkeypatch):
         override(-1)
 
 
-BUFFER_LIMITS = pytest.mark.parametrize(
-    ("limit", "largest"),
-    [
-        # PyTorch rounds the backing heap up to 2 MiB, so an unaligned limit
-        # still leaves only 1 GiB usable.
-        ((1 << 30) + (1 << 20), 1 << 30),
-        # PyTorch rejects size == maxBufferLength.
-        (1 << 30, (1 << 30) - (2 << 20)),
-    ],
-    ids=["unaligned", "aligned"],
-)
-
-
 @pytest.mark.parametrize(
     ("config_name", "fields", "width"),
     [
@@ -276,6 +265,7 @@ def test_cache_budget_handles_model_dimensions(mps_memory, config_name, fields, 
 
     from vllm_metal.pytorch_backend.worker import MPSWorker
 
+    mps_memory(1 << 30)  # Both budgets below exceed one Metal buffer.
     hf = getattr(transformers, config_name)(**fields)
     worker = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -293,251 +283,114 @@ def test_cache_budget_handles_model_dimensions(mps_memory, config_name, fields, 
         expected = (2 << 30) - (128 << 20) - (512 << 20) - 8 * (width * 2 + 64 * 8) * 4
         assert MPSWorker.determine_available_memory(worker) == expected
     # Explicit budgets bypass dimension introspection, including unknown layouts.
-    worker.cache_config.kv_cache_memory_bytes = 1234
+    worker.cache_config.kv_cache_memory_bytes = 2 << 30
     worker.model_config = None
-    assert MPSWorker.determine_available_memory(worker) == 1234
-
-
-def test_cache_budget_is_not_capped_by_one_metal_buffer(mps_memory):
-    import transformers
-
-    from vllm_metal.pytorch_backend.worker import MPSWorker
-
-    hf = transformers.Qwen3Config(hidden_size=64, intermediate_size=192)
-    worker = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            kv_cache_memory_bytes=None, resolved_gpu_memory_utilization=0.9
-        ),
-        model_config=SimpleNamespace(hf_text_config=hf, get_hidden_size=lambda: 64),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
-    )
-    mps_memory(1 << 30)
-    expected = (
-        int((4 << 30) * 0.9) - (128 << 20) - (512 << 20) - 8 * (192 * 2 + 64 * 8) * 4
-    )
-    assert expected > 1 << 30
-    assert MPSWorker.determine_available_memory(worker) == expected
-
-
-def test_explicit_cache_budget_can_exceed_one_metal_buffer(mps_memory):
-    from vllm_metal.pytorch_backend.worker import MPSWorker
-
-    mps_memory(1 << 30)
-    worker = SimpleNamespace(
-        cache_config=SimpleNamespace(kv_cache_memory_bytes=2 << 30)
-    )
     assert MPSWorker.determine_available_memory(worker) == 2 << 30
 
 
-_MPS_TEST_BLOCK_SIZE = 16
-
-
-def _mps_attention_config(num_blocks, layer_names, *, block_size=_MPS_TEST_BLOCK_SIZE):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+def _mps_cache_config(*, hybrid=False, num_blocks=64):
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
-        KVCacheConfig,
-        KVCacheGroup,
-        KVCacheTensor,
-        ManagerConfig,
-    )
-
-    spec = AttentionSpec(
-        block_size=block_size,
-        num_kv_heads=2,
-        head_size=32,
-        dtype=torch.float16,
-    )
-    page = spec.page_size_bytes
-    group = KVCacheGroup(
-        kv_cache_specs=dict.fromkeys(layer_names, spec),
-        manager_config=ManagerConfig(
-            FullAttentionManager, FullAttentionManager.Params()
-        ),
-        block_size=spec.block_size,
-    )
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_groups=[group],
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=len(layer_names) * num_blocks * page,
-                layers=list(layer_names),
-                layer_stride=num_blocks * page,
-                block_stride=page,
-            )
-        ],
-        kv_cache_layout="LBNHC",
-    )
-
-
-def _mps_hybrid_config():
-    from dataclasses import replace
-
-    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-    from vllm.v1.kv_cache_interface import (
         KVCacheGroup,
         MambaSpec,
         ManagerConfig,
     )
 
-    config = _mps_attention_config(3, ("a0", "a1", "a2"))
-    tensor = config.kv_cache_tensors[0]
-    state = MambaSpec(
-        block_size=_MPS_TEST_BLOCK_SIZE,
-        shapes=((2, 4), (1, 4, 32)),
-        dtypes=(torch.float16, torch.float32),
-        page_size_padded=tensor.block_stride,
+    from tests.stub_runner import make_cache_config
+
+    # 64 blocks of 16 KiB give each attention layer 1 MiB.
+    attention = AttentionSpec(
+        block_size=32, num_kv_heads=2, head_size=64, dtype=torch.float16
     )
-    layers = ["s0", "s1"]
-    config.kv_cache_groups.append(
+    groups = [
         KVCacheGroup(
-            kv_cache_specs=dict.fromkeys(layers, state),
-            manager_config=ManagerConfig(
-                MambaManager, MambaManager.Params(enable_prefix_caching=True)
-            ),
-            block_size=state.block_size,
+            dict.fromkeys(("a0", "a1", "a2"), attention),
+            ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+            attention.block_size,
         )
+    ]
+    if hybrid:
+        state = MambaSpec(
+            block_size=32,
+            shapes=((2, 4), (1, 4, 32)),
+            dtypes=(torch.float16, torch.float32),
+            page_size_padded=attention.page_size_bytes,
+        )
+        groups.append(
+            KVCacheGroup(
+                dict.fromkeys(("s0", "s1"), state),
+                ManagerConfig(
+                    MambaManager, MambaManager.Params(enable_prefix_caching=True)
+                ),
+                state.block_size,
+            )
+        )
+    config = SimpleNamespace(
+        cache_config=make_cache_config(block_size=32),
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
-    config.kv_cache_tensors.append(replace(tensor, layers=layers))
-    return config
+    return get_kv_cache_config_from_groups(config, groups, num_blocks)
 
 
-@BUFFER_LIMITS
-def test_max_buffer_bytes_stays_below_limit(limit, largest):
-    from vllm_metal.pytorch_backend.kv_cache import max_buffer_bytes
-
-    assert max_buffer_bytes(limit) == largest
-
-
-@pytest.mark.parametrize("kernel_block_sizes", [None, [16]])
-def test_split_kv_cache_preserves_upstream_layer_views(kernel_block_sizes):
-    from vllm.v1.kv_cache_interface import KVCacheLayout
-    from vllm.v1.worker.utils import allocate_kv_cache
-
-    from vllm_metal.pytorch_backend.kv_cache import allocate_kv_cache_split
-
-    config = _mps_attention_config(4, ("k0", "k1", "k2"), block_size=32)
-    region = config.kv_cache_tensors[0].layer_stride
-    args = (config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
-    reference = allocate_kv_cache(*args)
-    views = allocate_kv_cache_split(*args, chunk_limit=2 * region)
-    assert list(views) == list(reference)
-    assert len({v.untyped_storage().data_ptr() for v in views.values()}) == 2
-    for i, (name, expected) in enumerate(reference.items()):
-        actual = views[name]
-        assert actual.shape == expected.shape
-        assert actual.stride() == expected.stride()
-        assert actual.dtype == expected.dtype
-        assert actual.storage_offset() * actual.element_size() == (i % 2) * region
-        actual.fill_(i + 1)
-    for i, view in enumerate(views.values()):
-        assert torch.all(view == i + 1)
-
-
-def test_split_kv_cache_overlays_cache_groups():
-    from vllm.v1.kv_cache_interface import KVCacheLayout
-
-    from vllm_metal.pytorch_backend.kv_cache import allocate_kv_cache_split
-
-    config = _mps_hybrid_config()
-    region = config.kv_cache_tensors[0].layer_stride
-    views = allocate_kv_cache_split(
-        config, torch.device("cpu"), KVCacheLayout.LBNHC, chunk_limit=2 * region
-    )
-    assert views["a0"].data_ptr() == views["s0"].data_ptr()
-    assert views["a1"].data_ptr() == views["s1"].data_ptr()
-    assert views["a0"].data_ptr() != views["a1"].data_ptr()
-    assert not any(torch.any(view) for view in views.values())
-
-
-def test_split_kv_cache_keeps_layer_regions_whole():
-    from vllm.v1.kv_cache_interface import KVCacheLayout
-
-    from vllm_metal.pytorch_backend.kv_cache import allocate_kv_cache_split
-
-    config = _mps_attention_config(6, ("k0", "k1"))
-    region = config.kv_cache_tensors[0].layer_stride
-    args = (config, torch.device("cpu"), KVCacheLayout.LBNHC)
-    views = allocate_kv_cache_split(*args, chunk_limit=2 * region - 1)
-    assert all(v.untyped_storage().nbytes() == region for v in views.values())
-    with pytest.raises(ValueError, match=f"k0.*{region} bytes.*one Metal buffer"):
-        allocate_kv_cache_split(*args, chunk_limit=region - 1)
-
-
-def test_split_kv_cache_requires_layer_compact_layout():
-    from vllm.v1.kv_cache_interface import KVCacheLayout
-
-    from vllm_metal.pytorch_backend.kv_cache import allocate_kv_cache_split
-
-    config = _mps_attention_config(6, ("k0",))
-    with pytest.raises(NotImplementedError, match="LBNHC"):
-        allocate_kv_cache_split(config, torch.device("cpu"), KVCacheLayout.LBHNC)
-
-
-def test_split_kv_cache_views_support_upstream_block_copy():
+@pytest.mark.parametrize(
+    ("hybrid", "kernel_sizes", "limit_mib"),
+    [(False, None, 4), (False, [16], 3), (True, None, 4)],
+)
+def test_mps_kv_cache_matches_upstream(mps_memory, hybrid, kernel_sizes, limit_mib):
     from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
-    from vllm.v1.kv_cache_interface import KVCacheLayout
-    from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
+    from vllm.v1.worker.utils import allocate_kv_cache, copy_kv_cache_blocks_inplace
 
-    from vllm_metal.pytorch_backend.kv_cache import allocate_kv_cache_split
-
-    config = _mps_attention_config(4, ("k0", "k1", "k2", "k3"))
-    layout = KVCacheLayout[config.kv_cache_layout]
-    region = config.kv_cache_tensors[0].layer_stride
-    views = allocate_kv_cache_split(
-        config, torch.device("cpu"), layout, chunk_limit=2 * region
-    )
-    for layer_index, view in enumerate(views.values()):
-        for block in range(view.shape[0]):
-            view[block].fill_(layer_index * 100 + block)
-    before = {name: view.clone() for name, view in views.items()}
-    copy_kv_cache_blocks_inplace(
-        list(views.values()), config.num_blocks, [KVCacheBlockCopy(0, 2)]
-    )
-    for name, view in views.items():
-        assert torch.equal(view[0], before[name][0])
-        assert torch.equal(view[1], before[name][1])
-        assert torch.equal(view[2], before[name][0])
-        assert torch.equal(view[3], before[name][3])
-
-
-def test_mps_allocator_adapter_delegates_non_mps_devices():
-    from vllm.v1.kv_cache_interface import KVCacheLayout
-    from vllm.v1.worker.gpu import attn_utils
-
-    config = _mps_attention_config(2, ("k0", "k1"))
-    backing = torch.zeros(config.kv_cache_tensors[0].size, dtype=torch.int8)
     install()
+    mps_memory(limit_mib << 20)
+    config = _mps_cache_config(hybrid=hybrid)
+    args = (config, torch.device("mps"), KVCacheLayout.LBNHC, kernel_sizes)
+    expected = allocate_kv_cache(*args)
+    actual = attn_utils.allocate_kv_cache(*args)
+    # Both limits allow at most 2 MiB after strict 2 MiB heap rounding.
+    assert all(v.untyped_storage().nbytes() <= 2 << 20 for v in actual.values())
+    torch.testing.assert_close(actual, expected, check_stride=True)
+    for views in (expected, actual):
+        # Write only attention layers. Overlaid state must reflect the same writes.
+        for i, name in enumerate(("a0", "a1", "a2"), 1):
+            views[name][0].fill_(i)
+        copy_kv_cache_blocks_inplace(
+            list(views.values()), config.num_blocks, [KVCacheBlockCopy(0, 2)]
+        )
+    blocks = actual["a2"].unflatten(0, (config.num_blocks, -1))
+    assert torch.all(blocks[2][0] == 3)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_mps_kv_cache_rejects_oversize_layer(mps_memory):
+    install()
+    mps_memory(4 << 20)
+    config = _mps_cache_config(num_blocks=192)
+    with pytest.raises(ValueError, match=f"a0.*{3 << 20} bytes.*one Metal buffer"):
+        attn_utils.allocate_kv_cache(config, torch.device("mps"), KVCacheLayout.LBNHC)
+
+
+def test_mps_kv_cache_requires_layer_compact_layout():
+    install()
+    with pytest.raises(NotImplementedError, match="LBNHC"):
+        attn_utils.allocate_kv_cache(
+            _mps_cache_config(), torch.device("mps"), KVCacheLayout.LBHNC
+        )
+
+
+def test_mps_allocator_preserves_custom_cpu_allocation():
+    install()
+    config = _mps_cache_config(num_blocks=1)
+    backing = torch.zeros(config.kv_cache_tensors[0].size, dtype=torch.int8)
     views = attn_utils.allocate_kv_cache(
         config, torch.device("cpu"), KVCacheLayout.LBNHC, allocate=lambda size: backing
     )
-    assert views["k0"].data_ptr() == backing.data_ptr()
-
-
-def test_mps_split_allocation_uses_native_max_buffer_limit(mps_memory):
-    from vllm.v1.kv_cache_interface import KVCacheLayout
-    from vllm.v1.worker.gpu import attn_utils
-
-    from vllm_metal.pytorch_backend.kv_cache import max_buffer_bytes
-
-    layer_names = tuple(f"k{i}" for i in range(10))
-    config = _mps_attention_config(64, layer_names)
-    region = config.kv_cache_tensors[0].layer_stride
-    limit = 3 << 20
-    mps_memory(limit)
-    install()
-    views = attn_utils.allocate_kv_cache(
-        config, torch.device("mps"), KVCacheLayout[config.kv_cache_layout]
-    )
-    storages = {
-        view.untyped_storage().data_ptr(): view.untyped_storage().nbytes()
-        for view in views.values()
-    }
-    assert len(views) == len(layer_names)
-    assert len(storages) == 2
-    assert all(size <= max_buffer_bytes(limit) for size in storages.values())
-    assert sum(storages.values()) == len(layer_names) * region
+    views["a0"].fill_(1)
+    assert backing.any()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
