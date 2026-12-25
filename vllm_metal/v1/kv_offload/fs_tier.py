@@ -108,8 +108,12 @@ def _weights_namespace(
         assert checkpoint_dir is not None  # set by ModelLifecycle.load
         shards = []
         for shard in Path(checkpoint_dir).glob("*.safetensors"):
-            path = os.path.realpath(shard, strict=True)
-            st = os.stat(path)
+            try:
+                path = os.path.realpath(shard, strict=True)
+                st = os.stat(path)
+            except OSError as exc:
+                logger.warning("Skipping unreadable weight entry %s: %s", shard, exc)
+                continue
             # No st_dev: macOS can renumber the same disk after a reboot.
             shards.append((path, st.st_ino, st.st_size, st.st_ctime_ns))
         identity = json.dumps(sorted(shards)).encode()

@@ -680,3 +680,27 @@ def test_store_metrics_are_defined_and_reported(tmp_path: Path) -> None:
         assert EVICTED_BLOCKS_METRIC not in tier.get_stats()._values
     finally:
         tier.shutdown()
+
+
+def test_weights_namespace_ignores_dangling_safetensors_symlink(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unrelated dangling *.safetensors symlink must not crash startup or alter the namespace."""
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "model.safetensors").write_bytes(b"real weights")
+    baseline = fs_tier._weights_namespace(None, str(model_dir))
+
+    dangling = model_dir / "stale.safetensors"
+    dangling.symlink_to(tmp_path / "deleted.safetensors")
+    with caplog.at_level("WARNING", logger=fs_tier.logger.name):
+        assert fs_tier._weights_namespace(None, str(model_dir)) == baseline
+    assert f"Skipping unreadable weight entry {dangling}" in caplog.text
+
+    tier = _tier(tmp_path, checkpoint_dir=str(model_dir), max_size_gib=0)
+    try:
+        key = _key(b"dangling-symlink-block")
+        _store_keys(tier, [key])
+        assert _lookup(tier, key, ReqContext(req_id="probe")) is LookupResult.HIT
+    finally:
+        tier.shutdown()
