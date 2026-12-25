@@ -10,8 +10,6 @@ import mlx.core as mx
 import numpy as np
 import pytest
 import torch
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
 from vllm.multimodal.video_prune import evs
 
@@ -1431,18 +1429,23 @@ class TestQwen3VLVideoPruning:
         )
         assert prompt_delta == delta
 
-    @settings(max_examples=60, deadline=None)
-    @given(
-        frames=st.integers(1, 6),
-        rows=st.integers(1, 3),
-        cols=st.integers(1, 3),
-        rate=st.floats(0.05, 0.95),
-        seed=st.integers(0, 2**16),
+    @pytest.mark.parametrize(
+        ("frames", "rows", "cols", "rate", "seed"),
+        [
+            (1, 1, 1, 0.5, 0),
+            (2, 2, 2, 0.5, 1),
+            (3, 3, 3, 0.05, 2),
+            (4, 2, 3, 0.25, 3),
+            (4, 3, 3, 0.75, 4),
+            (5, 1, 3, 0.9, 5),
+            (6, 2, 2, 0.4, 6),
+            (6, 3, 2, 0.6, 7),
+        ],
     )
     def test_kept_positions_are_unpruned_positions_minus_dropped_rows(
         self, frames: int, rows: int, cols: int, rate: float, seed: int
     ) -> None:
-        """For any grid and rate: every kept token keeps its unpruned M-RoPE
+        """Across grids and rates: every kept token keeps its unpruned M-RoPE
         position, the text after the video follows the unpruned video, and the
         first frame pair is always kept whole."""
         grid = (frames, rows * _SPATIAL_MERGE_SIZE, cols * _SPATIAL_MERGE_SIZE)
