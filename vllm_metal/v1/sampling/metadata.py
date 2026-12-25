@@ -55,6 +55,6 @@ class SamplingMetadata:
 
     # Each key is a row in the current batch. Its value is the next token ID
     # to force from that request's trace_decode_token_ids.
-    # For example, {1: 9} replaces sampled[1] with 9 before we gather logprobs.
-    # All other rows keep their sampled tokens.
+    # For example, {1: 9} changes [42, 68, 33] to [42, 9, 33].
+    # If logprobs are requested, we look up token 9's score for row 1.
     trace_token_ids: dict[int, int] = field(default_factory=dict)
