@@ -212,6 +212,9 @@ class ModelLifecycle:
                     request.gguf_source.weights_path if request.gguf_source else None
                 )
                 tier["checkpoint_dir"] = str(checkpoint_dir) if checkpoint_dir else None
+                tier["longrope_short"] = bool(
+                    self._model_adapter.longrope_overrides(request.model_config)
+                )
 
         self._install_generation_model(loaded_model, request)
 
@@ -417,6 +420,7 @@ class ModelLifecycle:
             and getattr(model_config.hf_config, "model_type", None)
             in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
+        config_overrides = self._model_adapter.longrope_overrides(model_config)
         if is_gguf:
             load_label = "GGUF model"
             model = self._load_gguf_text_model(
@@ -466,6 +470,7 @@ class ModelLifecycle:
                 revision=revision,
                 token=hub.token,
                 cache_dir=hub.cache_dir,
+                config_overrides=config_overrides,
             )
 
         else:
@@ -476,6 +481,7 @@ class ModelLifecycle:
                 token=hub.token,
                 cache_dir=hub.cache_dir,
                 revision=revision,
+                config_overrides=config_overrides,
             )
             if expert_cache_bytes:
                 model_dir = self._resolved_model_path
@@ -533,6 +539,7 @@ class ModelLifecycle:
         revision: str | None = None,
         token: str | bool | None = None,
         cache_dir: str | None = None,
+        config_overrides: Mapping[str, Any] | None = None,
     ) -> Any:
         model_path = resolve_mlx_lm_model_path(
             model_name, revision=revision, token=token, cache_dir=cache_dir
@@ -544,6 +551,7 @@ class ModelLifecycle:
                 revision=revision,
                 token=token,
                 cache_dir=cache_dir,
+                config_overrides=config_overrides,
             )
 
     def _load_mlx_lm_text_model(
@@ -554,6 +562,7 @@ class ModelLifecycle:
         revision: str | None = None,
         token: str | bool | None = None,
         cache_dir: str | None = None,
+        config_overrides: Mapping[str, Any] | None = None,
     ) -> Any:
         model_path = resolve_mlx_lm_model_path(
             model_name, revision=revision, token=token, cache_dir=cache_dir
@@ -564,7 +573,9 @@ class ModelLifecycle:
         # snapshot that is missing a file the loader never asked for.
         self._resolved_model_path = model_path
         with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
-            model, _ = mlx_lm_load_model(compatible_model_name, lazy=lazy)
+            model, _ = mlx_lm_load_model(
+                compatible_model_name, lazy=lazy, model_config=config_overrides
+            )
         return model
 
     def _install_generation_model(

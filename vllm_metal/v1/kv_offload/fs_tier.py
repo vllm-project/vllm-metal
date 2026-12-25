@@ -145,6 +145,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         gguf_weights_path: str | None = None,
         checkpoint_dir: str | None = None,
         hybrid_layout: str = "",
+        longrope_short: bool = False,
         **kwargs,
     ) -> None:
         # kwargs carries the primary tier: primary_kv_view on vLLM 0.35,
@@ -168,7 +169,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             offloading_spec,
             tier_type=tier_type,
             root_dir=os.path.join(
-                layout_dir, _weights_namespace(gguf_weights_path, checkpoint_dir)
+                layout_dir,
+                "longrope-short" if longrope_short else "",
+                _weights_namespace(gguf_weights_path, checkpoint_dir),
             ),
             **kwargs,
         )
