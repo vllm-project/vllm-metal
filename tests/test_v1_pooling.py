@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 import torch
@@ -22,6 +23,7 @@ from transformers import XLMRobertaModel as TorchXLMRobertaModel
 pytest.importorskip("vllm", reason="vllm not installed")
 
 from vllm.config import ModelConfig  # noqa: E402
+from vllm.lora.request import LoRARequest  # noqa: E402
 from vllm.multimodal.inputs import (  # noqa: E402
     MultiModalFieldConfig,
     MultiModalKwargsItem,
@@ -91,24 +93,16 @@ class _SequenceModel:
 
 class _TiedEmbedding:
     def as_linear(self, vector):
-        logits = mx.zeros((8,), dtype=mx.float32)
-        return mx.concatenate(
-            [
-                mx.stack([vector[0], vector[0] * 2.0]),
-                logits[2:],
-            ]
-        )
+        col0 = vector[..., 0:1]
+        pad = mx.zeros((*vector.shape[:-1], 6), dtype=mx.float32)
+        return mx.concatenate([col0, col0 * 2.0, pad], axis=-1)
 
 
 class _UntiedLmHead:
     def __call__(self, vector):
-        logits = mx.zeros((8,), dtype=mx.float32)
-        return mx.concatenate(
-            [
-                mx.stack([vector[0] * 0.0, vector[0] + 10.0]),
-                logits[2:],
-            ]
-        )
+        col0 = vector[..., 0:1]
+        pad = mx.zeros((*vector.shape[:-1], 6), dtype=mx.float32)
+        return mx.concatenate([col0 * 0.0, col0 + 10.0, pad], axis=-1)
 
 
 class _BadTiedEmbedding:
@@ -347,6 +341,7 @@ def _new_req(
     num_computed_tokens: int = 0,
     block_ids: list[int] | None = None,
     pooling_params: PoolingParams | None = None,
+    lora_request: LoRARequest | None = None,
 ) -> NewRequestData:
     return NewRequestData(
         req_id=req_id,
@@ -357,7 +352,7 @@ def _new_req(
         pooling_params=pooling_params or _pooling_params(task),
         block_ids=(block_ids or [0, 1],),
         num_computed_tokens=num_computed_tokens,
-        lora_request=None,
+        lora_request=lora_request,
         prompt_embeds=None,
     )
 
@@ -1597,6 +1592,94 @@ class TestMetalPoolingRunnerOutput:
 
         assert out.pooler_output is not None
         assert torch.allclose(out.pooler_output[0], torch.tensor([13.0]))
+
+    def test_paged_classify_untied_reranker_with_lora_lm_head(self) -> None:
+        from vllm_metal.v1.lora.peft_loader import LoadedLoRA, LoRALayerWeightsMLX
+        from vllm_metal.v1.lora.worker_manager import MetalWorkerLoRAManager
+
+        class _Backbone(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.proj = nn.Linear(3, 3, bias=False)
+                self.proj.weight = mx.eye(3, dtype=mx.float32)
+
+            def __call__(self, input_ids, cache=None):
+                del cache
+                rows = [
+                    [float(t), float(t + 1), 1.0]
+                    for t in np.array(input_ids).reshape(-1)
+                ]
+                return self.proj(mx.array([rows], dtype=mx.float32))
+
+        class _UntiedLoRAModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.args = SimpleNamespace(tie_word_embeddings=False)
+                self.model = _Backbone()
+                self.lm_head = nn.Linear(3, 8, bias=False)
+                w = np.zeros((8, 3), dtype=np.float32)
+                w[0], w[1] = [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]
+                self.lm_head.weight = mx.array(w)
+
+        def _weight(name: str, b_col: list[float]) -> LoRALayerWeightsMLX:
+            return LoRALayerWeightsMLX(
+                module_name=name,
+                lora_a=mx.array([[0.0, 0.0, 1.0]], dtype=mx.float32),
+                lora_b=mx.array([[v] for v in b_col], dtype=mx.float32),
+                rank=1,
+                scaling=1.0,
+            )
+
+        model = _UntiedLoRAModel()
+        lora_cfg = SimpleNamespace(
+            max_loras=2,
+            max_lora_rank=2,
+            max_cpu_loras=2,
+            target_modules=None,
+            enable_embedding_modules=True,
+        )
+        manager = MetalWorkerLoRAManager(
+            model=model, lora_config=lora_cfg, dtype=mx.float32
+        )
+        manager._mm.add_adapter(
+            LoadedLoRA(1, 1, {"lm_head": _weight("lm_head", [0, 3, 0, 0, 0, 0, 0, 0])})
+        )
+        manager._mm.add_adapter(
+            LoadedLoRA(2, 1, {"model.proj": _weight("model.proj", [5, 0, 0])})
+        )
+
+        runner = _make_runner(
+            model=model,
+            model_config=_classification_model_config(
+                hf_config=_qwen3_reranker_hf_config(tie_word_embeddings=False)
+            ),
+            tokenizer=_ClassifierTokenizer(),
+        )
+        r1, r2 = LoRARequest("a1", 1, "/unused-1"), LoRARequest("a2", 2, "/unused-2")
+        runner._lora._manager = manager
+        runner._lora._requests_by_id = {1: r1, 2: r2}
+
+        raw = _pooling_params(task="classify", use_activation=False)
+        sched = _scheduler_output(
+            new_reqs=[
+                _new_req("base", [2, 3], pooling_params=raw),
+                _new_req("head", [4, 5, 6], pooling_params=raw, lora_request=r1),
+                _new_req("partial", [1, 2, 3, 4], pooling_params=raw, lora_request=r1),
+                _new_req("backbone", [7, 8], pooling_params=raw, lora_request=r2),
+            ],
+            num_scheduled_tokens={"base": 2, "head": 3, "partial": 2, "backbone": 2},
+        )
+        with (
+            patch("vllm_metal.v1.model_runner.prepare_grouped"),
+            patch("vllm_metal.v1.model_runner.clear_context"),
+        ):
+            out = _execute_pooling(runner, sched)
+
+        assert out.pooler_output is not None
+        assert torch.allclose(out.pooler_output[0], torch.tensor([3.0]), atol=1e-5)
+        assert torch.allclose(out.pooler_output[1], torch.tensor([9.0]), atol=1e-5)
+        assert out.pooler_output[2] is None
+        assert torch.allclose(out.pooler_output[3], torch.tensor([13.0]), atol=1e-5)
 
     def test_paged_classify_applies_logit_calibration(self) -> None:
         runner = _make_runner(
