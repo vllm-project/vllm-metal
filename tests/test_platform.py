@@ -1334,6 +1334,42 @@ class TestMetalPlatform:
 
         MetalPlatform.check_and_update_config(vllm_config)
 
+    @pytest.mark.parametrize("method", ["ngram_gpu", "suffix", "eagle3", "mtp"])
+    def test_check_and_update_config_rejects_unsupported_speculative_methods(
+        self, method: str
+    ) -> None:
+        """Refuse before any worker loads weights. MTP needs a Gemma4 drafter."""
+        vllm_config = self._platform_config(
+            speculative_config=SimpleNamespace(
+                method=method,
+                custom_method=None,
+                num_speculative_tokens=3,
+                draft_model_config=None,
+            )
+        )
+
+        with pytest.raises(NotImplementedError, match=f"Speculative method '{method}'"):
+            MetalPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        ("method", "drafter"), [("dflash", "qwen3"), ("mtp", "gemma4_assistant")]
+    )
+    def test_check_and_update_config_accepts_supported_drafters(
+        self, method: str, drafter: str
+    ) -> None:
+        vllm_config = self._platform_config(
+            speculative_config=SimpleNamespace(
+                method=method,
+                custom_method=None,
+                num_speculative_tokens=3,
+                draft_model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(model_type=drafter)
+                ),
+            )
+        )
+
+        MetalPlatform.check_and_update_config(vllm_config)
+
     def test_check_and_update_config_rejects_clipped_spec_decode_padding(
         self,
     ) -> None:
