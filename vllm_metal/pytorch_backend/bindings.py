@@ -84,38 +84,10 @@ def install_omni():
     install_predictor()
 
 
-def _install_mps_kv_cache_allocator():
-    from vllm.v1.worker.gpu import attn_utils
-
-    from vllm_metal.pytorch_backend.kv_cache import allocate_kv_cache_split
-
-    original = attn_utils.allocate_kv_cache
-    if getattr(original, "_vllm_metal_mps_split", False):
-        return
-
-    def allocate_kv_cache(
-        kv_cache_config, device, layout, kernel_block_sizes=None, allocate=None
-    ):
-        if device.type != "mps":
-            return original(
-                kv_cache_config,
-                device,
-                layout,
-                kernel_block_sizes,
-                allocate=allocate,
-            )
-        return allocate_kv_cache_split(
-            kv_cache_config, device, layout, kernel_block_sizes, allocate=allocate
-        )
-
-    allocate_kv_cache._vllm_metal_mps_split = True
-    attn_utils.allocate_kv_cache = allocate_kv_cache
-
-
 def install():
     from vllm.model_executor.layers.mamba.short_conv import ShortConv
     from vllm.v1.attention.ops import vit_attn_wrappers
-    from vllm.v1.worker.gpu import buffer_utils, model_runner
+    from vllm.v1.worker.gpu import attn_utils, buffer_utils, model_runner
     from vllm.v1.worker.gpu.sample import (
         logit_bias,
         logprob,
@@ -126,6 +98,7 @@ def install():
     )
 
     from vllm_metal.pytorch_backend import runtime, sampling
+    from vllm_metal.pytorch_backend.kv_cache import allocate_kv_cache_split
     from vllm_metal.pytorch_backend.models.qwen3_5 import install as install_qwen3_5
 
     if getattr(buffer_utils, "_metal_installed", False):
@@ -167,7 +140,13 @@ def install():
     buffer_utils.StagedWriteTensor.apply_write = runtime.staged_write
     buffer_utils.UvaBackedTensor.copy_to_uva = runtime.copy_changed_state
 
-    _install_mps_kv_cache_allocator()
+    original = attn_utils.allocate_kv_cache
+
+    def allocate_kv_cache(kv_cache_config, device, *args, **kwargs):
+        allocator = allocate_kv_cache_split if device.type == "mps" else original
+        return allocator(kv_cache_config, device, *args, **kwargs)
+
+    attn_utils.allocate_kv_cache = allocate_kv_cache
     _install_input_ops()
     _install_speculative_ops()
     sampler.gumbel_sample = sampling.gumbel_sample
