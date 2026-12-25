@@ -36,8 +36,10 @@ slows the step submit. `2000` sits on the measured plateau.
 overhead. The plugin defaults it to `2000` when the usable budget (total
 memory times the effective memory fraction) is at least 90 GiB, and leaves it
 unset below that, on Ray executors, or when `max_num_batched_tokens` exceeds
-4096 (the #585 startup-failure shape). A value you export yourself always
-wins. Outputs are unaffected.
+4096 (the #585 startup-failure shape). When the checkpoint leaves less than
+60 GiB of the usable budget, the default is `512`, which keeps most of the
+memory for the KV cache. A value you export yourself always wins. Outputs are
+unaffected.
 
 ## PyTorch MPS Allocator Watermark
 

@@ -34,9 +34,13 @@ logger = logging.getLogger(__name__)
 # transient profile peak that profile_run charges against the KV budget, so
 # the default applies only where its measured overhead stays a small share of
 # the usable budget, and never for #585's large-batch shape. Measurements in
-# PR #637.
+# PR #637. A checkpoint that leaves less than _MB_BUFFER_MIN_FREE_GIB of that
+# budget gets the tight value: at 2000 the overhead alone can take 33 GiB. The
+# tight value is not the default for all, since it slows smaller models' decode.
 _MB_BUFFER_DEFAULT = "2000"
+_MB_BUFFER_TIGHT_DEFAULT = "512"
 _MB_BUFFER_MIN_USABLE_GIB = 90
+_MB_BUFFER_MIN_FREE_GIB = 60
 _MB_BUFFER_MAX_BATCHED_TOKENS = 4096
 # Only the local executors share this process's memory and inherit its
 # environment; Ray workers must not receive a driver-derived value.
@@ -75,6 +79,7 @@ def _pick_mb_buffer_default(
     memory_fraction: float,
     max_num_batched_tokens: int,
     executor_backend: str | None,
+    model_config: Any,
 ) -> str | None:
     """Return the ``MLX_MAX_MB_PER_BUFFER`` default for this shape, or ``None``."""
     if executor_backend not in _MB_BUFFER_LOCAL_BACKENDS:
@@ -82,9 +87,30 @@ def _pick_mb_buffer_default(
     if max_num_batched_tokens > _MB_BUFFER_MAX_BATCHED_TOKENS:
         return None
     usable_gib = total_memory_bytes / (1 << 30) * memory_fraction
-    if usable_gib >= _MB_BUFFER_MIN_USABLE_GIB:
-        return _MB_BUFFER_DEFAULT
-    return None
+    if usable_gib < _MB_BUFFER_MIN_USABLE_GIB:
+        return None
+    checkpoint_bytes = _indexed_checkpoint_bytes(model_config)
+    if (
+        checkpoint_bytes is not None
+        and usable_gib - checkpoint_bytes / (1 << 30) < _MB_BUFFER_MIN_FREE_GIB
+    ):
+        return _MB_BUFFER_TIGHT_DEFAULT
+    return _MB_BUFFER_DEFAULT
+
+
+def _indexed_checkpoint_bytes(model_config: Any) -> int | None:
+    """Return the safetensors index's total size, or ``None`` without an index."""
+    # A GGUF reference (``repo:quant`` or a file) is not a repository id.
+    if model_config.quantization == "gguf":
+        return None
+
+    from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+
+    index = get_hf_file_to_dict(
+        "model.safetensors.index.json", model_config.model, model_config.revision
+    )
+    total_size = ((index or {}).get("metadata") or {}).get("total_size")
+    return None if total_size is None else int(total_size)
 
 
 def _apply_vision_sidecar_scheduler_policy(vllm_config: Any, model_config: Any) -> None:
@@ -1272,6 +1298,7 @@ class MetalPlatform(Platform):
                 vllm_config.scheduler_config.max_num_batched_tokens
             ),
             executor_backend=(vllm_config.parallel_config.distributed_executor_backend),
+            model_config=vllm_config.model_config,
         )
         if desired is None:
             if current is not None:
