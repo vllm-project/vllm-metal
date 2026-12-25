@@ -24,7 +24,11 @@ from vllm.model_executor.models import ModelRegistry
 
 import vllm_metal.envs as envs
 from tests.stub_runner import NEMOTRON_H_TINY_ARGS, make_stub_runner
-from tests.tiny_configs import TINY_PHI3_CONFIG, TINY_PHIMOE_CONFIG
+from tests.tiny_configs import (
+    TINY_PHI3_CONFIG,
+    TINY_PHI3_MODERN_CONFIG,
+    TINY_PHIMOE_CONFIG,
+)
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.config import reset_config
 from vllm_metal.distributed.pipeline import PipelineGroup
@@ -1407,14 +1411,16 @@ class TestLongRopeFactors:
         config_path.write_text(json.dumps(config))
         reference = AutoModelForCausalLM.from_config(AutoConfig.from_pretrained(path))
         reference.save_pretrained(path)
-        # save_pretrained renames rope_scaling, the key published checkpoints use.
-        config_path.write_text(json.dumps(config))
+        # Published checkpoints use the legacy key that save_pretrained renames.
+        if "rope_scaling" in config:
+            config_path.write_text(json.dumps(config))
         return reference.eval()
 
     @pytest.mark.parametrize(
         ("config", "max_model_len"),
         [
             pytest.param(TINY_PHI3_CONFIG, 16, id="short"),
+            pytest.param(TINY_PHI3_MODERN_CONFIG, 16, id="rope-parameters"),
             pytest.param(TINY_PHI3_CONFIG, 32, id="long"),
             pytest.param(TINY_PHI3_CONFIG | {"rope_scaling": None}, 16, id="plain"),
             # No long case: Transformers' PhiMoE uses the short factors at any length.
