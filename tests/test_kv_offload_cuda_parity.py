@@ -5,11 +5,12 @@ The CUDA worker builds its copy descriptors with that function; it is pure
 pointer math and runs anywhere. Each page region is checked separately.
 """
 
+from importlib.util import find_spec
+
 import numpy as np
 import pytest
 import torch
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
 
 from tests.kv_offload_helpers import (
     device_ptrs,
@@ -45,8 +46,17 @@ def _expected_offsets(
     rows = pool.reshape(NUM_CPU_BLOCKS, -1).view(np.int8)
     cpu_tensor = torch.from_numpy(rows)
     ptrs = np.empty(count, dtype=np.uint64)
+    if find_spec("vllm.v1.kv_offload.cpu.worker") is None:
+        from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
+
+        source = cpu_tensor
+    else:
+        from vllm.v1.kv_offload.cpu.rows import TensorRows
+        from vllm.v1.kv_offload.cpu.worker import compute_sub_block_ptrs
+
+        source = TensorRows.of(cpu_tensor)
     compute_sub_block_ptrs(
-        np.asarray(cpu_blocks), factor, ptrs, cpu_tensor, skip_count=skip
+        np.asarray(cpu_blocks), factor, ptrs, source, skip_count=skip
     )
     return (ptrs - np.uint64(cpu_tensor.data_ptr())).astype(np.int64)
 
