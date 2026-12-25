@@ -37,7 +37,7 @@ _SPLIT_MIN_KV_LEN = 1024
 _REDUCE_SIMDGROUPS = 8
 QSA_KERNEL_HEAD_SIZES = (64, 96, 128, 192, 256, 512)
 
-_ATTENTION_INPUT_NAMES = [
+_ATTENTION_INPUT_NAMES = (
     "queries",
     "k_cache",
     "v_cache",
@@ -46,78 +46,58 @@ _ATTENTION_INPUT_NAMES = [
     "selected_groups",
     "query_ends",
     "scale",
-]
-
-_SINGLE_PASS_SOURCE = """
-threadgroup qsa_vec_t<HEADS_PER_TG> outputs[SIMD_SIZE * SIMD_SIZE];
-threadgroup qsa_vec_t<HEADS_PER_TG> max_scores[SIMD_SIZE];
-threadgroup qsa_vec_t<HEADS_PER_TG> sum_exp_scores[SIMD_SIZE];
-qsa_single_pass<T, D_SIZE, NUM_Q_HEADS, GQA_FACTOR, HEADS_PER_TG, GROUP,
-                BLOCK_SIZE, TOPK_GROUPS, SIMD_SIZE, NUM_SIMDGROUPS>(
-    queries, k_cache, v_cache, block_tables, row_requests, selected_groups,
-    query_ends, scale[0], out,
-    int64_t(k_cache_strides[0]), int64_t(k_cache_strides[1]),
-    int64_t(k_cache_strides[2]), int64_t(v_cache_strides[0]),
-    int64_t(v_cache_strides[1]), int64_t(v_cache_strides[2]),
-    int64_t(block_tables_strides[0]),
-    threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup,
-    thread_index_in_simdgroup, outputs, max_scores, sum_exp_scores);
-"""
-
-_SPLIT_PASS1_SOURCE = """
-qsa_split_pass1<D_SIZE, NUM_Q_HEADS, GQA_FACTOR, HEADS_PER_TG, GROUP,
-                BLOCK_SIZE, TOPK_GROUPS, SIMD_SIZE, NUM_SIMDGROUPS>(
-    queries, k_cache, v_cache, block_tables, row_requests, selected_groups,
-    query_ends, scale[0], partials, max_scores, sum_scores,
-    int64_t(k_cache_strides[0]), int64_t(k_cache_strides[1]),
-    int64_t(k_cache_strides[2]), int64_t(v_cache_strides[0]),
-    int64_t(v_cache_strides[1]), int64_t(v_cache_strides[2]),
-    int64_t(block_tables_strides[0]),
-    threadgroup_position_in_grid.y, threadgroup_position_in_grid.z,
-    simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-"""
-
-_SPLIT_REDUCE_SOURCE = """
-threadgroup float tile[SIMD_SIZE * (SIMD_SIZE + 1)];
-qsa_split_reduce<T, D_SIZE, SIMD_SIZE, NUM_SIMDGROUPS>(
-    partials, max_scores, sum_scores, out,
-    threadgroup_position_in_grid.y, threadgroup_position_in_grid.z,
-    simdgroup_index_in_threadgroup, thread_index_in_simdgroup, tile);
-"""
+)
+_REDUCE_INPUT_NAMES = ("partials", "max_scores", "sum_scores")
 
 
-@cache
-def _sparse_attention_kernel() -> Any:
-    return mx.fast.metal_kernel(
-        name="qsa_sparse_attention",
-        input_names=_ATTENTION_INPUT_NAMES,
-        output_names=["out"],
-        header=_SPARSE_ATTENTION_HEADER,
-        source=_SINGLE_PASS_SOURCE,
-        ensure_row_contiguous=False,
+def _attend_source(split: bool) -> str:
+    if split:
+        setup = ""
+        args = (
+            "static_cast<device T*>(nullptr), partials, max_scores, sum_scores, "
+            "threadgroup_position_in_grid.z, nullptr, nullptr, nullptr"
+        )
+    else:
+        setup = (
+            "threadgroup qsa_vec_t<HEADS_PER_TG> outputs[SIMD_SIZE * SIMD_SIZE];\n"
+            "threadgroup qsa_vec_t<HEADS_PER_TG> tg_max[SIMD_SIZE], tg_sum[SIMD_SIZE];\n"
+        )
+        args = "out, nullptr, nullptr, nullptr, 0u, outputs, tg_max, tg_sum"
+    return (
+        f"{setup}qsa_attend<{'true' if split else 'false'}, T, D_SIZE, NUM_Q_HEADS, "
+        "GQA_FACTOR, HEADS_PER_TG, GROUP, BLOCK_SIZE, TOPK_GROUPS, SIMD_SIZE, "
+        "NUM_SIMDGROUPS>(queries, k_cache, v_cache, block_tables, row_requests, "
+        "selected_groups, query_ends, scale[0], "
+        "int64_t(k_cache_strides[0]), int64_t(k_cache_strides[1]), "
+        "int64_t(k_cache_strides[2]), int64_t(v_cache_strides[0]), "
+        "int64_t(v_cache_strides[1]), int64_t(v_cache_strides[2]), "
+        "int64_t(block_tables_strides[0]), threadgroup_position_in_grid.y, "
+        f"simdgroup_index_in_threadgroup, thread_index_in_simdgroup, {args});\n"
     )
 
 
-@cache
-def _sparse_attention_split_kernel() -> Any:
-    return mx.fast.metal_kernel(
-        name="qsa_sparse_attention_split",
-        input_names=_ATTENTION_INPUT_NAMES,
-        output_names=["partials", "max_scores", "sum_scores"],
-        header=_SPARSE_ATTENTION_HEADER,
-        source=_SPLIT_PASS1_SOURCE,
-        ensure_row_contiguous=False,
-    )
+_SPLIT_REDUCE_SOURCE = (
+    "threadgroup float tile[SIMD_SIZE * (SIMD_SIZE + 1)];\n"
+    "qsa_split_reduce<T, D_SIZE, SIMD_SIZE, NUM_SIMDGROUPS>("
+    "partials, max_scores, sum_scores, out, threadgroup_position_in_grid.y, "
+    "threadgroup_position_in_grid.z, simdgroup_index_in_threadgroup, "
+    "thread_index_in_simdgroup, tile);\n"
+)
 
 
 @cache
-def _sparse_attention_reduce_kernel() -> Any:
+def _qsa_kernel(
+    name: str,
+    input_names: tuple[str, ...],
+    output_names: tuple[str, ...],
+    source: str,
+) -> Any:
     return mx.fast.metal_kernel(
-        name="qsa_sparse_attention_reduce",
-        input_names=["partials", "max_scores", "sum_scores"],
-        output_names=["out"],
+        name=name,
+        input_names=list(input_names),
+        output_names=list(output_names),
         header=_SPARSE_ATTENTION_HEADER,
-        source=_SPLIT_REDUCE_SOURCE,
+        source=source,
         ensure_row_contiguous=False,
     )
 
@@ -233,7 +213,12 @@ def paged_qsa_attention(
         # Use two logical KV stripes per SIMD group to preserve reduction order.
         simdgroups = 16 if head_dim * heads_per_tg > 256 else 32
         threads = _SIMD_SIZE * simdgroups
-        return _sparse_attention_kernel()(
+        return _qsa_kernel(
+            "qsa_sparse_attention",
+            _ATTENTION_INPUT_NAMES,
+            ("out",),
+            _attend_source(split=False),
+        )(
             inputs=inputs,
             template=[*base_template, ("NUM_SIMDGROUPS", simdgroups)],
             grid=(threads, rows * (q_heads // heads_per_tg), 1),
@@ -244,7 +229,12 @@ def paged_qsa_attention(
 
     simdgroups = _SIMD_SIZE // num_splits
     threads = _SIMD_SIZE * simdgroups
-    partials, max_scores, sum_scores = _sparse_attention_split_kernel()(
+    partials, max_scores, sum_scores = _qsa_kernel(
+        "qsa_sparse_attention_split",
+        _ATTENTION_INPUT_NAMES,
+        _REDUCE_INPUT_NAMES,
+        _attend_source(split=True),
+    )(
         inputs=inputs,
         template=[*base_template, ("NUM_SIMDGROUPS", simdgroups)],
         grid=(threads, rows * (q_heads // heads_per_tg), num_splits),
@@ -257,7 +247,12 @@ def paged_qsa_attention(
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
     reduce_threads = _SIMD_SIZE * _REDUCE_SIMDGROUPS
-    return _sparse_attention_reduce_kernel()(
+    return _qsa_kernel(
+        "qsa_sparse_attention_reduce",
+        _REDUCE_INPUT_NAMES,
+        ("out",),
+        _SPLIT_REDUCE_SOURCE,
+    )(
         inputs=[partials, max_scores, sum_scores],
         template=[
             ("T", queries.dtype),
