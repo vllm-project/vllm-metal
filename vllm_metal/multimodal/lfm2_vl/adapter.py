@@ -23,6 +23,7 @@ class Lfm2VlVisionEncodeResult:
 
     hidden_states: mx.array
     deepstack_visual_embeds: None = None
+    mrope_positions: None = None
 
 
 class Lfm2VlMultimodalAdapter(LfmTextAdapter):

@@ -8,12 +8,14 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
 from types import SimpleNamespace
-from typing import Any, NamedTuple
+from typing import Any, ClassVar, Literal, NamedTuple
 
 import mlx.core as mx
+import numpy as np
 import torch
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.multimodal.inputs import MultiModalKwargsItem
+from vllm.multimodal.inputs import MultiModalKwargsItem, PlaceholderRange
+from vllm.multimodal.video_prune import evs, vidcom2
 
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
 from vllm_metal.multimodal.text_backbone import (
@@ -30,6 +32,53 @@ class Qwen3VLVisionEncodeResult:
 
     hidden_states: mx.array
     deepstack_visual_embeds: Sequence[mx.array] | None
+    mrope_positions: mx.array | None = None
+    """``(3, placeholder_len)`` M-RoPE positions of a pruned video, counted
+    from its placeholder's first token; ``None`` keeps the positions of
+    :meth:`Qwen3VLMultimodalAdapter.get_mrope_input_positions`."""
+
+
+@dataclass(frozen=True)
+class Qwen3VLVideoPruning:
+    """Video token pruning settings from ``--video-pruning-rate``."""
+
+    method: str
+    rate: float
+    tokenizer: Any
+    """Tokenizes the per-frame timestamps that delimit the kept rows."""
+
+    @classmethod
+    def from_model_config(cls, model_config: Any) -> Qwen3VLVideoPruning | None:
+        multimodal_config = getattr(model_config, "multimodal_config", None)
+        if multimodal_config is None:
+            return None
+        spec = multimodal_config.get_video_pruning_spec()
+        if spec is None:
+            return None
+        from vllm.tokenizers import cached_tokenizer_from_config
+
+        method, rate = spec
+        return cls(
+            method=method,
+            rate=rate,
+            tokenizer=cached_tokenizer_from_config(model_config),
+        )
+
+    def retained_tokens(self, tokens_per_frame: int, num_frames: int) -> int:
+        """Video tokens kept per video; vLLM sizes the placeholder with it."""
+        module = vidcom2 if self.method == "vidcom2" else evs
+        return module.compute_retained_tokens_count(
+            tokens_per_frame=tokens_per_frame, num_frames=num_frames, q=self.rate
+        )
+
+    def retention_mask(
+        self, embeds: torch.Tensor, grid_thw: tuple[int, int, int], merge_size: int
+    ) -> np.ndarray:
+        module = vidcom2 if self.method == "vidcom2" else evs
+        mask = module.compute_retention_mask(
+            embeds, grid_thw, spatial_merge_size=merge_size, q=self.rate
+        )
+        return mask.cpu().numpy()
 
 
 class _VisionTokenIds(NamedTuple):
@@ -59,6 +108,9 @@ class Qwen3VLMultimodalAdapter:
     (``apply_packed_rope`` + ``ctx.offsets``), so text-only batches are
     safe on the plain text path."""
 
+    supports_video_pruning: ClassVar[Literal[True]] = True
+    """Serves ``--video-pruning-rate`` (``SupportsVideoPruning``)."""
+
     text_path_selective_logits_ok: bool = True
     """``text_model()`` is the very object the runner profiles for the
     split backbone/head path."""
@@ -85,6 +137,7 @@ class Qwen3VLMultimodalAdapter:
         backbone: Any | None = None,
         backbone_embeds_kwarg: str | None = None,
         vision_token_ids: _VisionTokenIds | None = None,
+        video_pruning: Qwen3VLVideoPruning | None = None,
     ) -> None:
         if spatial_merge_size <= 0:
             raise ValueError(
@@ -99,6 +152,7 @@ class Qwen3VLMultimodalAdapter:
         self._backbone = backbone
         self._backbone_embeds_kwarg = backbone_embeds_kwarg
         self._vision_token_ids = vision_token_ids
+        self._video_pruning = video_pruning
 
     # HF checkpoint names -> the module names the runner wraps for LoRA: the
     # language model's own tree, and the vision tower under ``visual.``.
@@ -120,11 +174,18 @@ class Qwen3VLMultimodalAdapter:
         return EncoderLoRATarget(module=self._vision_tower, prefix="visual.")
 
     @classmethod
-    def from_loaded_model(cls, model: Any, hf_config: Any) -> Qwen3VLMultimodalAdapter:
+    def from_loaded_model(
+        cls,
+        model: Any,
+        hf_config: Any,
+        *,
+        model_config: Any | None = None,
+    ) -> Qwen3VLMultimodalAdapter:
         """Create an adapter from an mlx-vlm Qwen3-VL/Qwen3.5 composite.
 
         Video token ids come from vLLM's ``hf_config``: mlx-vlm's config
-        defaults for them differ from some checkpoints'.
+        defaults for them differ from some checkpoints'.  Video pruning
+        settings come from vLLM's ``model_config``, when given.
         """
         vision_tower = model.vision_tower
         language_model = model.language_model
@@ -153,6 +214,7 @@ class Qwen3VLMultimodalAdapter:
                 vision_start_token_id=int(hf_config.vision_start_token_id),
                 vision_end_token_id=int(hf_config.vision_end_token_id),
             ),
+            video_pruning=Qwen3VLVideoPruning.from_model_config(model_config),
         )
 
     @classmethod
@@ -277,14 +339,118 @@ class Qwen3VLMultimodalAdapter:
                 pixel_values,
                 grid_thw,
             )
-            outputs.append(
-                Qwen3VLVisionEncodeResult(
-                    hidden_states=hidden_states,
-                    deepstack_visual_embeds=deepstack_visual_embeds,
-                )
+            result = Qwen3VLVisionEncodeResult(
+                hidden_states=hidden_states,
+                deepstack_visual_embeds=deepstack_visual_embeds,
             )
+            if feature.modality == "video" and self._video_pruning is not None:
+                result = self._prune_video(feature, result)
+            outputs.append(result)
 
         return outputs
+
+    def _prune_video(
+        self,
+        feature: MultiModalFeatureSpec,
+        encoded: Qwen3VLVisionEncodeResult,
+    ) -> Qwen3VLVisionEncodeResult:
+        """Keep the rows vLLM's video pruning keeps, laid out like vLLM's model.
+
+        vLLM's processor sizes the placeholder for the kept rows but puts them
+        all in the first frame, and marks every placeholder token as an
+        embedding.  Like vLLM's Qwen3-VL ``embed_multimodal``, the result
+        covers the whole placeholder: each frame's timestamp and delimiter
+        embeddings around that frame's kept rows, deepstack residuals that are
+        zero off the video rows, and the unpruned positions of what is kept.
+        """
+        pruning = self._video_pruning
+        ids = self._vision_token_ids
+        assert pruning is not None
+        if ids is None:
+            raise NotImplementedError(
+                f"Feature {feature.identifier!r}: video needs the model's "
+                "frame token ids; construct the adapter with from_loaded_model."
+            )
+        assert feature.data is not None
+        t, h, w = self._grid_thw(feature.data, "video_grid_thw")
+        merge = self._spatial_merge_size
+        rows_per_frame = (h // merge) * (w // merge)
+
+        hidden_states = encoded.hidden_states
+        # vLLM's vision tower returns the deepstack features concatenated after
+        # the merger output, and scores frame similarity on all of it.
+        scored = mx.concatenate(
+            [hidden_states, *(encoded.deepstack_visual_embeds or ())], axis=-1
+        )
+        keep = pruning.retention_mask(
+            torch.from_numpy(np.array(scored.astype(mx.float32))), (t, h, w), merge
+        )
+        kept_per_frame = keep.reshape(t, rows_per_frame).sum(axis=1).tolist()
+        timestamps = self._feature_value(feature.data, "timestamps")
+        token_ids = self._video_token_layout(kept_per_frame, timestamps)
+        if len(token_ids) != feature.mm_position.length:
+            raise ValueError(
+                f"Feature {feature.identifier!r}: pruned video lays out "
+                f"{len(token_ids)} tokens, but its placeholder holds "
+                f"{feature.mm_position.length}."
+            )
+
+        is_video = np.asarray(token_ids) == ids.video_token_id
+        video_slots = mx.array(np.flatnonzero(is_video))
+        kept_rows = mx.array(np.flatnonzero(keep))
+
+        embeds = self.embed_tokens(mx.array(token_ids)[None])[0]
+        embeds[video_slots] = hidden_states[kept_rows].astype(embeds.dtype)
+
+        deepstack = None
+        if encoded.deepstack_visual_embeds is not None:
+            deepstack = []
+            for layer in encoded.deepstack_visual_embeds:
+                residual = mx.zeros((len(token_ids), layer.shape[-1]), layer.dtype)
+                residual[video_slots] = layer[kept_rows]
+                deepstack.append(residual)
+
+        # Unpruned positions of the full layout, minus the dropped rows.
+        full_ids = self._video_token_layout([rows_per_frame] * t, timestamps)
+        full_positions, _ = self._qwen3_vl_cls()._get_mrope_input_positions(
+            input_tokens=full_ids,
+            mm_features=[
+                MultiModalFeatureSpec(
+                    data=feature.data,
+                    modality="video",
+                    identifier=feature.identifier,
+                    mm_position=PlaceholderRange(offset=0, length=len(full_ids)),
+                )
+            ],
+            config=self._mrope_config(),
+        )
+        kept_tokens = np.asarray(full_ids) != ids.video_token_id
+        kept_tokens[~kept_tokens] = keep
+        positions = full_positions.numpy()[:, kept_tokens]
+
+        return Qwen3VLVisionEncodeResult(
+            hidden_states=embeds,
+            deepstack_visual_embeds=deepstack,
+            mrope_positions=mx.array(positions, dtype=mx.int32),
+        )
+
+    def _video_token_layout(
+        self, tokens_per_frame: list[int], timestamps: Sequence[float]
+    ) -> list[int]:
+        """Token ids vLLM's Qwen3-VL processor emits for one video."""
+        from vllm.model_executor.models.qwen3_vl import Qwen3VLMultiModalProcessor
+
+        pruning = self._video_pruning
+        ids = self._vision_token_ids
+        assert pruning is not None and ids is not None
+        return Qwen3VLMultiModalProcessor.get_video_repl(
+            tokens_per_frame=tokens_per_frame,
+            timestamps=timestamps,
+            tokenizer=pruning.tokenizer,
+            vision_start_token_id=ids.vision_start_token_id,
+            vision_end_token_id=ids.vision_end_token_id,
+            video_token_id=ids.video_token_id,
+        ).full
 
     def call_lm(
         self,
@@ -408,7 +574,7 @@ class Qwen3VLMultimodalAdapter:
         if not input_tokens:
             return mx.zeros((3, 1, 0), dtype=mx.int32), 0
 
-        self._validate_features(mm_features)
+        self._validate_features(mm_features, input_tokens)
 
         torch_positions, mrope_position_delta = (
             self._qwen3_vl_cls()._get_mrope_input_positions(
@@ -424,6 +590,7 @@ class Qwen3VLMultimodalAdapter:
     def _validate_features(
         self,
         features: list[MultiModalFeatureSpec],
+        input_tokens: list[int],
     ) -> None:
         """Validate the image and video feature shapes the adapter accepts."""
         for feature in sorted(features, key=lambda feature: feature.mm_position.offset):
@@ -456,6 +623,11 @@ class Qwen3VLMultimodalAdapter:
 
             llm_grid_h = h // self._spatial_merge_size
             llm_grid_w = w // self._spatial_merge_size
+            if modality == "video" and self._video_pruning is not None:
+                self._validate_pruned_video(
+                    feature, input_tokens, llm_grid_h * llm_grid_w, t
+                )
+                continue
             num_grid_tokens = t * llm_grid_h * llm_grid_w
             num_embeds = feature.mm_position.get_num_embeds()
             if num_embeds != num_grid_tokens:
@@ -464,6 +636,26 @@ class Qwen3VLMultimodalAdapter:
                     f"{num_grid_tokens} multimodal embeddings, got "
                     f"mm_position.get_num_embeds()={num_embeds}"
                 )
+
+    def _validate_pruned_video(
+        self,
+        feature: MultiModalFeatureSpec,
+        input_tokens: list[int],
+        tokens_per_frame: int,
+        num_frames: int,
+    ) -> None:
+        """Check the placeholder holds the rows video pruning keeps."""
+        assert self._video_pruning is not None and self._vision_token_ids is not None
+        position = feature.mm_position
+        placeholder = input_tokens[position.offset : position.offset + position.length]
+        num_video_tokens = placeholder.count(self._vision_token_ids.video_token_id)
+        expected = self._video_pruning.retained_tokens(tokens_per_frame, num_frames)
+        if num_video_tokens != expected:
+            raise ValueError(
+                f"Feature {feature.identifier!r}: video pruning keeps "
+                f"{expected} video tokens, but the placeholder holds "
+                f"{num_video_tokens}."
+            )
 
     def _mrope_config(self) -> SimpleNamespace:
         """Build the minimal config read by Qwen3-VL's M-RoPE helper."""

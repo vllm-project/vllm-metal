@@ -874,6 +874,45 @@ class TestMmPrefillDeltaRoundTrip:
         assert new_state.token_ids == [99, 11, 42]
 
 
+class TestEncoderSuppliedPositions:
+    def test_encoder_positions_replace_the_placeholder_and_the_delta(self) -> None:
+        """A pruned video's encode result carries its own positions: they
+        follow the token before the placeholder, and the delta is recomputed."""
+        adapter = _MmAdapter()
+        runner = _runner(adapter)
+        features = [_feature("vid-0", offset=1, length=3)]
+        runner.encoder_cache.add_request("req-0", features)
+        runner.encoder_cache.encoder_outputs["vid-0"] = Qwen3VLVisionEncodeResult(
+            hidden_states=mx.ones((3, adapter.hidden_size)),
+            deepstack_visual_embeds=None,
+            mrope_positions=mx.array([[0, 0, 4], [0, 1, 4], [0, 1, 4]]),
+        )
+        runner._spec_decode_controller.build_decode_segments = MagicMock(
+            return_value=()
+        )
+        prompt = [10, 99, 99, 99, 11]
+        prefill = _mm_prefill(
+            "req-0", token_ids=prompt, prompt_len=len(prompt), full_prompt=prompt
+        )
+
+        runner._start_paged_forward(
+            batch=MagicMock(),
+            prefill_reqs=[prefill],
+            decode_reqs=[],
+            scheduler_output=_scheduler_output(),
+        )
+
+        (call,) = adapter.call_lm_calls
+        assert call["position_ids"][:, 0, :].tolist() == [
+            [0, 1, 1, 5, 4],
+            [0, 1, 2, 5, 4],
+            [0, 1, 2, 5, 4],
+        ]
+        state = runner._execute_model_state
+        assert state is not None
+        assert state.mm_prefill_deltas == {"req-0": 6 - len(prompt)}
+
+
 class TestMmPrefillFullPromptRequired:
     def test_raises_when_full_prompt_missing(self) -> None:
         adapter = _MmAdapter()

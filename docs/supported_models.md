@@ -50,8 +50,9 @@ and `/v1/systemone` usage.
 
 ## Multimodal Language Models
 
-Native multimodal support uses the paged backend. Video token pruning is
-unsupported; leave `--video-pruning-rate` unset.
+Native multimodal support uses the paged backend. Video token pruning
+(`--video-pruning-rate`, with `--video-pruning-method` `evs` or `vidcom2`)
+works on Qwen3-VL and Qwen3.5 / 3.6 on MLX; other models reject it.
 
 | Model | MLX | PyTorch MPS | Runner | Scope | Example checkpoint |
 | --- | --- | --- | --- | --- | --- |
