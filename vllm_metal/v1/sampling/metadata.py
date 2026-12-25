@@ -53,8 +53,8 @@ class SamplingMetadata:
     # req_index -> list of token IDs to get logprobs for
     logprob_token_ids: dict[int, list[int]] | None = None
 
-    # Each key is a row in the current batch. Its value is the next token ID
-    # to force from that request's trace_decode_token_ids.
-    # For example, {1: 9} changes [42, 68, 33] to [42, 9, 33].
-    # If logprobs are requested, we look up token 9's score for row 1.
+    # Map each batch row to the token ID we want to force this step.
+    # For example, a batch of 3 sequences samples [42, 68, 33] as
+    # their next token IDs. With {1: 9}, the second sequence emits
+    # token 9 instead of 68, so the final output is [42, 9, 33].
     trace_token_ids: dict[int, int] = field(default_factory=dict)
