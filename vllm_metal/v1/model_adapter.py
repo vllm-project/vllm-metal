@@ -508,6 +508,7 @@ class DefaultModelAdapter(ModelAdapter):
         return {
             "rope_scaling": {
                 **rope,
+                "type": rope["rope_type"],
                 "long_factor": rope["short_factor"],
                 "long_mscale": rope.get("short_mscale"),
             }
