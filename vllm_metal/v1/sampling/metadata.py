@@ -53,5 +53,8 @@ class SamplingMetadata:
     # req_index -> list of token IDs to get logprobs for
     logprob_token_ids: dict[int, list[int]] | None = None
 
-    # Batch row -> token ID to emit instead of the sampled token.
+    # Each key is a row in the current batch. Its value is the next token ID
+    # to force from that request's trace_decode_token_ids.
+    # For example, {1: 9} replaces sampled[1] with 9 before we gather logprobs.
+    # All other rows keep their sampled tokens.
     trace_token_ids: dict[int, int] = field(default_factory=dict)
