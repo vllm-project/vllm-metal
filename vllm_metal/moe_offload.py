@@ -17,11 +17,14 @@ switch layer load its experts into all projections at once.
 
 from __future__ import annotations
 
+import fcntl
 import os
+import sys
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from itertools import batched, chain, islice
 from pathlib import Path
@@ -43,6 +46,24 @@ logger = init_logger(__name__)
 
 # Parallel preads; SSD reads are latency bound.
 READ_THREADS = 8
+
+# macOS <sys/fcntl.h> constant; Python <3.13 does not expose fcntl.F_RDAHEAD.
+_F_RDAHEAD: int | None = getattr(
+    fcntl, "F_RDAHEAD", 45 if sys.platform == "darwin" else None
+)
+
+
+def _open_checkpoint_fd(path: Path) -> int:
+    """Open a checkpoint file for sparse expert ``pread`` calls.
+
+    Disables macOS sequential kernel read-ahead so scattered expert misses do
+    not pull adjacent unselected experts into the unified page cache.
+    """
+    fd = os.open(path, os.O_RDONLY)
+    if _F_RDAHEAD is not None:
+        with suppress(OSError):
+            fcntl.fcntl(fd, _F_RDAHEAD, 0)
+    return fd
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,10 +147,12 @@ class ExpertStore:
 
     def _read_all(self, pieces: list[ByteRange]) -> Iterator[bytes]:
         """Start reading ``pieces``; the result yields their bytes in order."""
+        if not pieces:
+            return iter(())
         for piece in pieces:
             if piece.path not in self._handles:
                 # Opened here: reads run on pool threads.
-                self._handles[piece.path] = os.open(piece.path, os.O_RDONLY)
+                self._handles[piece.path] = _open_checkpoint_fd(piece.path)
         # One batch per I/O worker: a wide prefill otherwise schedules
         # hundreds of reads for one projection.
         batch_size = max(1, cdiv(len(pieces), READ_THREADS))
