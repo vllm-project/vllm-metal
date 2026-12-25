@@ -1022,17 +1022,27 @@ class MetalPlatform(Platform):
             # skip it for text-only models so a bare hf_config doesn't crash
             # config-time checks that never touch vision at all.
             if model_config.multimodal_config is not None:
-                if model_config.multimodal_config.is_multimodal_pruning_enabled():
-                    raise NotImplementedError(
-                        "Video token pruning is not supported on Metal. "
-                        "Remove --video-pruning-rate."
-                    )
                 # MLX vision towers take the processor's normalized pixels;
                 # vLLM's device-side normalization only runs in its own models.
                 model_config.multimodal_config.mm_device_do_normalize = False
                 mode = adapter.multimodal_backbone_mode(
                     model_config, speculative_config=vllm_config.speculative_config
                 )
+                # Pruning shrinks vLLM's video placeholders; only the native
+                # Qwen3-VL adapter returns matching embeddings and positions.
+                if (
+                    model_config.multimodal_config.is_multimodal_pruning_enabled()
+                    and mode != "text_only"
+                    and not (
+                        backend == "mlx"
+                        and mode == "native"
+                        and adapter.supports_video_pruning(model_config.hf_config)
+                    )
+                ):
+                    raise NotImplementedError(
+                        "Video token pruning on Metal needs a Qwen3-VL family "
+                        "model on the MLX backend. Remove --video-pruning-rate."
+                    )
                 if mode == "text_sidecar":
                     _apply_vision_sidecar_scheduler_policy(vllm_config, model_config)
 

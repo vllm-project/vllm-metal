@@ -25,6 +25,7 @@ class PaddleOCRVLVisionEncodeResult:
 
     hidden_states: mx.array
     deepstack_visual_embeds: None = None
+    mrope_positions: None = None
 
 
 class PaddleOCRVLMultimodalAdapter:

@@ -78,6 +78,7 @@ from vllm_metal.metal import get_ops
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.multimodal import merge_multimodal_embeddings
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
+from vllm_metal.multimodal.mrope import place_encoder_mrope_positions
 from vllm_metal.v1.cache_policy import ModelCachePolicy
 from vllm_metal.v1.decode_pipeline import (
     PENDING_TOKEN_PLACEHOLDER,
@@ -2565,6 +2566,11 @@ class MetalModelRunner:
             full_positions, delta = adapter.get_mrope_input_positions(
                 full_prompt, sorted_features
             )
+            full_positions, placed_delta = place_encoder_mrope_positions(
+                full_positions, sorted_features, encoder_cache.encoder_outputs
+            )
+            if placed_delta is not None:
+                delta = placed_delta
             mm_request_meta[pr.req_id] = (full_positions, delta, sorted_features)
 
         total_len = int(input_ids.shape[1])
