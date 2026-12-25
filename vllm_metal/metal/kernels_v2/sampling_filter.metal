@@ -12,6 +12,7 @@ constexpr constant uint SF_LAST_BIN = SF_HISTOGRAM_BINS - 1u;
 constexpr constant float SF_LOGIT_BIN_SCALE = 16.0f;
 constexpr constant uint SF_CANDIDATE_CAPACITY = 1024u;
 constexpr constant uint SF_THREADGROUP_SIZE = 512u;
+constexpr constant int SF_SMALL_K_LIMIT = 128;  // Empirical limit to bound fallback overhead.
 // Split 64-bit sums retain small weights without floating-point atomic rounding.
 constexpr constant float SF_Q32_UNIT = 4294967296.0f;
 
@@ -374,6 +375,7 @@ inline void sf_copy_row(
 template <uint TG_SIZE, typename InPtr>
 inline SamplingRowSummary sf_reduce_row(
     InPtr input_row, uint vocab_size, float temperature, bool scale_logits,
+    thread float& local_max_out,
     uint thread_index, uint simd_group, uint simd_lane,
     threadgroup SamplingFilterScratch<TG_SIZE>& scratch
 ) {
@@ -396,6 +398,7 @@ inline SamplingRowSummary sf_reduce_row(
         }
     }
 
+    local_max_out = local_max;
     float group_maximum = simd_max(local_max);
     uint group_valid_count = simd_sum(local_valid_count);
     if (simd_lane == 0u) {
@@ -421,7 +424,7 @@ inline SamplingRowSummary sf_reduce_row(
 template <uint TG_SIZE, typename InPtr>
 inline SamplingTopK sf_select_top_k(
     InPtr input_row, uint vocab_size, float temperature, bool scale_logits,
-    int top_k, SamplingRowSummary row,
+    int top_k, SamplingRowSummary row, float thread_max,
     uint thread_index, uint simd_group, uint simd_lane,
     threadgroup SamplingFilterScratch<TG_SIZE>& scratch
 ) {
@@ -429,6 +432,54 @@ inline SamplingTopK sf_select_top_k(
     if (top_k <= 0 || uint(top_k) >= row.valid_count) return {-INFINITY, 0u};
     if (top_k == 1) return {row.maximum, 0u};
     const float row_max = row.maximum;
+    if (top_k <= SF_SMALL_K_LIMIT && isfinite(row_max)) {
+        static_assert(NUM_SG <= 32u);
+        uint bucket = sf_logit_distance_bin(row_max - thread_max, SF_LOGIT_BIN_SCALE);
+        bool in_head = thread_max > -INFINITY && bucket > 0u;
+        uint votes = simd_sum(uint(in_head));
+        if (simd_lane == 0u) scratch.group_values[simd_group] = votes;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint total_head_votes = simd_sum(simd_lane < NUM_SG ? scratch.group_values[simd_lane] : 0u);
+        if (total_head_votes >= uint(top_k)) {
+            for (uint bin = thread_index; bin < SF_HISTOGRAM_BINS; bin += TG_SIZE) {
+                atomic_store_explicit(&scratch.counts[bin], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (in_head) {
+                atomic_fetch_add_explicit(&scratch.counts[bucket], 1u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (thread_index == 0u) {
+                scratch.selected_bin = int(sf_select_count_bin(scratch, uint(top_k)));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // At least k distinct tokens reach this bound, one per selected thread.
+            if (scratch.selected_bin > 0) {
+                float group_bound = simd_min(bucket >= uint(scratch.selected_bin) ? thread_max : INFINITY);
+                if (simd_lane == 0u) scratch.group_maxima[simd_group] = group_bound;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (thread_index == 0u) {
+                    float bound = INFINITY;
+                    for (uint group = 0u; group < NUM_SG; ++group) {
+                        bound = fmin(bound, scratch.group_maxima[group]);
+                    }
+                    scratch.group_maxima[0] = bound;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float bound = scratch.group_maxima[0];
+                if (bound == row_max) return {row_max, 0u};
+                uint count = sf_gather_candidates<TG_SIZE>(
+                    input_row, vocab_size, temperature, scale_logits, bound,
+                    0u, SF_LAST_BIN, 0u, 0u, thread_index, scratch
+                );
+                uint raw = atomic_load_explicit(&scratch.candidate_count, memory_order_relaxed);
+                if (raw >= uint(top_k) && raw <= SF_CANDIDATE_CAPACITY) {
+                    sf_bitonic_sort_desc<TG_SIZE>(scratch.candidate_logits, scratch.candidate_token_ids, count, thread_index);
+                    return {scratch.candidate_logits[uint(top_k) - 1u], count};
+                }
+            }
+        }
+    }
     for (uint bin = thread_index; bin < SF_HISTOGRAM_BINS; bin += TG_SIZE) {
         atomic_store_explicit(&scratch.counts[bin], 0u, memory_order_relaxed);
     }
@@ -827,8 +878,9 @@ inline void sampling_filter_row(
         return;
     }
 
+    float thread_max;
     SamplingRowSummary row = sf_reduce_row<TG_SIZE>(
-        input, vocab_size, temperature, scale_logits,
+        input, vocab_size, temperature, scale_logits, thread_max,
         thread_index, simd_group, simd_lane, scratch
     );
     if (row.valid_count == 0u) {
@@ -839,7 +891,7 @@ inline void sampling_filter_row(
     }
 
     SamplingTopK selected = sf_select_top_k<TG_SIZE>(
-        input, vocab_size, temperature, scale_logits, top_k, row,
+        input, vocab_size, temperature, scale_logits, top_k, row, thread_max,
         thread_index, simd_group, simd_lane, scratch
     );
     float min_p_cutoff = min_p > 0.0f ? row.maximum + log(min_p) : -INFINITY;

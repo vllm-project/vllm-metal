@@ -276,6 +276,69 @@ class TestTopKTopPMaskParity:
         assert torch.equal(actual > cutoff, expected > cutoff)
         assert mx.array_equal(masked[0], logits[0].astype(mx.float32)).item()
 
+    @pytest.mark.parametrize(
+        ("size", "tail", "peaks", "top_p", "kept"),
+        [
+            (512, -38.0, 64, 0.5, 33),
+            (151936, -32.0, 64, 0.5, 33),
+            (151936, -32.0, 80, 0.95, 77),
+        ],
+    )
+    def test_top_p_counts_tiny_tail_mass_before_breaking_ties(
+        self, size, tail, peaks, top_p, kept
+    ) -> None:
+        # The tiny positive tail pushes the prefix just past a tie boundary.
+        logits = mx.full((size,), tail)
+        logits[: 4 * peaks : 4] = 0.0
+        if peaks == 80:
+            logits[320:327] = -16.0
+            logits[327:338] = -17.75
+
+        actual = SamplingBatch._filter_candidate_logits(
+            logits[None], [0], [top_p], [0.0]
+        )
+
+        expected = mx.full((size,), -mx.inf)
+        expected[: 4 * kept : 4] = 0.0
+        assert mx.array_equal(actual[0], expected).item()
+
+    @pytest.mark.parametrize(
+        ("size", "top_k", "min_p"),
+        [(151937, 0, 0.0), (2048, 3, 0.0), (151936, 3, 4.66e-15)],
+        ids=["odd-vocab", "saturated-bin", "min-p"],
+    )
+    def test_tail_mass_retains_both_maxima_at_half_probability(
+        self, size, top_k, min_p
+    ) -> None:
+        logits = mx.full((size,), -100.0 if top_k else -mx.inf)
+        if not top_k:
+            logits[388:390] = -32.0
+            logits[-1] = -32.0
+        elif min_p:
+            logits[388:391] = -32.0
+        else:
+            logits[::4] = -36.5
+        logits[:2] = 0.0
+
+        actual = SamplingBatch._filter_candidate_logits(
+            logits[None], [top_k], [0.5], [min_p]
+        )
+
+        assert actual[0, :2].tolist() == [0.0, 0.0]
+        assert mx.all(actual[0, 2:] == -mx.inf).item()
+
+    @pytest.mark.parametrize("top_k", [1, 20, 64, 65, 128, 129, 256, 512, 1024])
+    def test_top_k_on_odd_vocab_keeps_boundary_ties_and_last_token(self, top_k) -> None:
+        logits = -(mx.arange(32001, dtype=mx.float32) // 3) / 64
+        logits[-1] = 1.0
+        actual = SamplingBatch._filter_candidate_logits(
+            logits[None], [top_k], [1.0], [0.0]
+        )
+        # The final token ranks first, then the remaining tokens are descending.
+        cutoff = 1.0 if top_k == 1 else logits[top_k - 2]
+        expected = mx.where(logits >= cutoff, logits, -mx.inf)
+        assert mx.array_equal(actual[0], expected).item()
+
     def test_qwen_sized_vocabulary_matches_upstream_candidate_mask(self) -> None:
         logits = mx.random.normal((2, 151936), key=mx.random.key(31)) * 2.5
         expected = _reference_filtered_logits(
