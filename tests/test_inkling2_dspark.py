@@ -391,3 +391,51 @@ def test_target_check_compares_unpadded_vocabulary():
             raw,
             target_config={**runtime_args, "vocab_size": 79, "unpadded_vocab_size": 79},
         )
+
+
+@pytest.mark.parametrize(
+    ("quant", "expected_params"),
+    [("nvfp4", (16, 4, "nvfp4")), ("fp8", (32, 8, "mxfp8"))],
+)
+def test_inkling2_dspark_quantized_lm_head_decode(
+    tiny_inkling2_pair, quant, expected_params
+):
+    _raw, target, draft = tiny_inkling2_pair
+    hidden_size = draft.config.hidden_size
+    x = mx.random.normal((2, 4, hidden_size)).astype(mx.bfloat16)
+    target_logits_before = np.array(target.lm_head(x).astype(mx.float32))
+
+    spec = inkling2_dspark_spec(
+        draft, target_model=target, draft_lm_head_quantization=quant
+    )
+    assert type(target.lm_head) is nn.Linear
+    assert isinstance(spec.head._lm_head, nn.QuantizedLinear)
+    assert (
+        spec.head._lm_head.group_size,
+        spec.head._lm_head.bits,
+        spec.head._lm_head.mode,
+    ) == expected_params
+
+    np.testing.assert_array_equal(
+        np.array(target.lm_head(x).astype(mx.float32)), target_logits_before
+    )
+
+    state = (
+        mx.random.normal((2, draft.config.block_size, hidden_size)).astype(mx.bfloat16),
+        None,
+    )
+    anchors = mx.array([1, 2], dtype=mx.int32)
+    anchor_features = [
+        mx.random.normal((2, hidden_size)).astype(mx.bfloat16)
+        for _ in draft.config.target_layer_ids
+    ]
+    tokens = spec.head.decode(
+        state,
+        anchors,
+        num_draft_tokens=5,
+        anchor_features=anchor_features,
+    )
+    mx.eval(tokens)
+    assert tokens.shape == (2, 5)
+    assert tokens.dtype == mx.int32
+    assert bool(mx.all((tokens >= 0) & (tokens < draft.config.unpadded_vocab_size)))

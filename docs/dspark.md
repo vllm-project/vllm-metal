@@ -63,10 +63,16 @@ checkpoint.
   `--additional-config '{"dspark_draft_quantization":"q4"}'` to quantize supported
   draft linear layers at startup. This requires a floating-point checkpoint;
   pre-quantized drafts are not supported.
+- **Draft LM head quantization:** Add
+  `"draft_lm_head_quantization": "nvfp4"` or `"fp8"` to `--speculative-config`
+  to quantize only the draft output projection at startup (`nvfp4` or `mxfp8`
+  on MLX) without mutating target weights. Requires an unquantized
+  floating-point `lm_head` and cannot be combined with
+  `dspark_draft_quantization`.
 
-Candidate limits and Q4 conversion can change acceptance. Measure end-to-end
-latency and throughput alongside acceptance; lower memory use alone does not
-establish a speedup.
+Candidate limits, Q4 conversion, and LM head quantization can change acceptance.
+Measure end-to-end latency and throughput alongside acceptance; lower memory use
+alone does not establish a speedup.
 
 ## Validate your setup
 

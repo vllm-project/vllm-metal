@@ -400,6 +400,33 @@ class TestMetalPlatform:
         assert config.additional_config == additional
         assert config.speculative_config.method == "dspark"
 
+    @pytest.mark.parametrize("quant", ["nvfp4", "fp8"])
+    def test_draft_lm_head_quantization_rejects_dspark_q4(self, quant):
+        config = self._platform_config(
+            speculative_config=SimpleNamespace(
+                method="dspark",
+                custom_method=None,
+                num_speculative_tokens=7,
+                draft_lm_head_quantization=quant,
+            ),
+        )
+        config.additional_config = {"dspark_draft_quantization": "q4"}
+        with pytest.raises(ValueError, match="Cannot combine"):
+            MetalPlatform.check_and_update_config(config)
+
+    @pytest.mark.parametrize("method", ["draft_model", "ngram", "mtp"])
+    def test_draft_lm_head_quantization_rejects_other_methods(self, method):
+        config = self._platform_config(
+            speculative_config=SimpleNamespace(
+                method=method,
+                custom_method=None,
+                num_speculative_tokens=3,
+                draft_lm_head_quantization="nvfp4",
+            ),
+        )
+        with pytest.raises(NotImplementedError, match="supported only on the MLX"):
+            MetalPlatform.check_and_update_config(config)
+
     def test_set_device_valid(self) -> None:
         """Test setting valid device."""
         MetalPlatform.set_device(0)  # Should not raise

@@ -69,6 +69,33 @@ Measure it on your workload: fixed-width drafting can be slower than the target
 alone at higher concurrency. The default remains fixed-width when no schedule
 is supplied.
 
+## Quantize the draft LM head
+
+For large-vocabulary targets where the draft output projection dominates draft
+latency, pass `"draft_lm_head_quantization": "nvfp4"` or `"fp8"` inside
+`--speculative-config`. On MLX, this quantizes only the draft LM head weights
+at startup (`nvfp4` or `mxfp8`), leaving the target model's own `lm_head` and
+embeddings untouched.
+
+This requires an unquantized floating-point `lm_head` (or tied `embed_tokens`):
+pre-quantized target checkpoints such as `mlx-community/Qwen3-4B-4bit` are
+rejected at startup. Example with a floating-point target:
+
+```bash
+vllm serve Qwen/Qwen3-4B \
+    --enable-prefix-caching --no-async-scheduling \
+    --max-model-len 4096 --max-num-seqs 4 \
+    --speculative-config '{
+      "method": "dflash",
+      "model": "z-lab/Qwen3-4B-DFlash-b16",
+      "num_speculative_tokens": 7,
+      "draft_lm_head_quantization": "nvfp4"
+    }'
+```
+
+Quantization can slightly change draft acceptance; measure acceptance and
+end-to-end throughput on your target/draft pair.
+
 ## Cache lifecycle and validation
 
 Draft weights load before memory profiling. Draft layer specs are included in

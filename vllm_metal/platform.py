@@ -677,6 +677,23 @@ class MetalPlatform(Platform):
                 "method such as ngram or draft_model."
             )
 
+        if speculative_config is not None and (
+            getattr(speculative_config, "draft_lm_head_quantization", None) is not None
+        ):
+            if backend != "mlx" or speculative_config.method not in (
+                "dflash",
+                "dspark",
+            ):
+                raise NotImplementedError(
+                    "draft_lm_head_quantization on Metal is supported only on the MLX "
+                    "backend with method='dflash' or method='dspark'"
+                )
+            if isinstance(add, dict) and DSPARK_DRAFT_QUANTIZATION_KEY in add:
+                raise ValueError(
+                    f"Cannot combine {DSPARK_DRAFT_QUANTIZATION_KEY} with "
+                    "draft_lm_head_quantization"
+                )
+
         serves_diffusion = model_config is not None and getattr(
             model_config, "is_diffusion", False
         )

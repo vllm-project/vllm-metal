@@ -34,6 +34,7 @@ from vllm_metal.v1.spec_decode.draft_checkpoint import (
     default_rope_theta,
     load_draft_weights,
     load_nvfp4_draft_weights,
+    quantize_draft_lm_head,
     validate_anchor_metadata,
     validate_num_draft_tokens,
 )
@@ -645,12 +646,17 @@ def dflash2_spec(
     *,
     target_model: nn.Module,
     metadata: DFlash2SpecMetadata | None = None,
+    draft_lm_head_quantization: str | None = None,
 ) -> BlockDraftSpec:
     """Build a :class:`BlockDraftSpec` for an MLX-VLM DFlash2 model."""
     meta = metadata or getattr(model, "_vllm_metal_meta", None)
     if not isinstance(meta, DFlash2SpecMetadata):
         raise ValueError("DFlash2 model is missing validated DFlash2SpecMetadata")
     DFlashDraftModel.bind(model, target_model)
+    if draft_lm_head_quantization is not None:
+        model.lm_head = quantize_draft_lm_head(
+            model.lm_head, draft_lm_head_quantization, name="DFlash2"
+        )
     if not meta.is_speculators:
         lm = getattr(target_model, "language_model", target_model)
         inner = getattr(lm, "model", lm)
