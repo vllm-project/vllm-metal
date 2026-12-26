@@ -2018,15 +2018,23 @@ class MetalModelRunner:
 
         # ---- sample tokens ----
         vocab_size = self._vocab_size
-        # Draft rows use the greedy verifier below. Only plain decode rows
-        # and completed prefills can use the native sampling key.
-        next_native_rng_key = (
-            self._next_native_sample_key
-            if self._native_sampling_enabled
-            and grammar_output is None
-            and not scheduler_output.has_structured_output_requests
-            else None
+        masked_decode = (
+            grammar_output is not None
+            and not prefill_reqs
+            and len(decode_reqs) == 1
+            and not has_scheduled_drafts
+            and grammar_output.structured_output_request_ids == [decode_reqs[0][0]]
+            and decode_reqs[0][1].sampling_params.seed is None
         )
+        next_native_rng_key = None
+        if self._native_sampling_enabled and (
+            masked_decode
+            or (
+                grammar_output is None
+                and not scheduler_output.has_structured_output_requests
+            )
+        ):
+            next_native_rng_key = self._next_native_sample_key
         decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
         decode_logprobs_rows: list[LogprobsLists | None] = [None for _ in decode_reqs]
         if has_scheduled_drafts:
@@ -2106,6 +2114,7 @@ class MetalModelRunner:
                 self._sampler,
                 vocab_size=vocab_size,
                 next_native_rng_key=next_native_rng_key,
+                grammar_applied=masked_decode,
             )
             decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
             decode_logprobs = decode_result.logprobs

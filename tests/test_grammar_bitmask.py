@@ -10,13 +10,14 @@ from types import SimpleNamespace
 import mlx.core as mx
 import numpy as np
 import pytest
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
 import vllm_metal.v1.model_runner as mr
 import vllm_metal.v1.structured_output as so
 from tests.stub_runner import make_stub_runner
 from vllm_metal.v1.sampling import Sampler
+from vllm_metal.v1.sampling_batch import create_request_generator
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
@@ -747,8 +748,19 @@ class TestApplyGrammarBitmaskPaged:
 class TestSampleTokensGrammarPagedPath:
     """Integration tests for the paged decode path: execute_model → sample_tokens."""
 
-    def test_grammar_constraint_applied_on_paged_decode(self) -> None:
-        """Grammar bitmask must constrain greedy sampling on the paged path.
+    @pytest.mark.parametrize(
+        ("temperature", "seed", "enabled", "steps"),
+        [
+            (0.0, None, True, 0),
+            (1.0, None, True, 1),
+            (1.0, 42, True, 0),
+            (1.0, None, False, 0),
+        ],
+    )
+    def test_grammar_constraint_applied_on_paged_decode(
+        self, temperature: float, seed: int | None, enabled: bool, steps: int
+    ) -> None:
+        """Grammar bitmask must constrain sampling on the paged path.
 
         Injects _execute_model_state directly (no live model available in unit
         tests) to isolate the sample_tokens bitmask-then-sample ordering.
@@ -760,14 +772,20 @@ class TestSampleTokensGrammarPagedPath:
         runner = make_stub_runner(
             model_args={"vocab_size": vocab},
             _paged_request_seq_lens={},
+            _native_sampling_enabled=enabled,
         )
         runner._sampler = Sampler()
 
+        params = SamplingParams(
+            temperature=temperature,
+            seed=seed,
+            structured_outputs=StructuredOutputsParams(choice=["yes", "no"]),
+        )
         req_state = mr.RequestState(
             token_ids=[1],
             prompt_len=1,
-            sampling_params=SamplingParams(temperature=0.0),
-            generator=None,
+            sampling_params=params,
+            generator=create_request_generator(params),
             generated_tokens=0,
         )
         decode_reqs = [("r0", req_state)]
@@ -775,7 +793,9 @@ class TestSampleTokensGrammarPagedPath:
         # Uniform logits: without bitmask, greedy argmax = token 0.
         logits = mx.zeros((1, 1, vocab))
 
-        scheduler_output = _make_scheduler_output(["r0"])
+        scheduler_output = _make_scheduler_output(
+            ["r0"], has_structured_output_requests=True
+        )
         grammar_output = _make_grammar_output(
             ["r0"], _make_single_token_bitmask(allowed_token)
         )
@@ -812,6 +832,7 @@ class TestSampleTokensGrammarPagedPath:
 
         assert output is not None
         assert output.sampled_token_ids[0][0] == allowed_token
+        assert runner._native_sampling_step == steps
 
     def test_scheduler_padded_structured_req_pairs_its_single_row(self) -> None:
         """A padded structured-output req keeps its bitmask span but one logits row.

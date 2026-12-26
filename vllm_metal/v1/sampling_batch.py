@@ -215,13 +215,16 @@ class SamplingBatch:
     def params_allow_native_random(
         sampling_params_list: Sequence[SamplingParams],
         output_lengths: Sequence[int] | None = None,
+        *,
+        grammar_applied: bool = False,
     ) -> bool:
         """Whether the native MLX sampler supports *sampling_params_list*.
 
         Requests must use plain temperature/top-k/top-p/min-p sampling; the
         mask is built per row, so rows may mix greedy (temperature 0) with
         random sampling and differ in top-k/top-p/min-p. Requests with sample
-        logprobs, structured outputs, or ``logit_bias`` stay on the torch path.
+        logprobs or ``logit_bias`` stay on the torch path. Structured outputs
+        require an applied grammar mask and unseeded sampling.
         ``output_lengths`` is as in :meth:`params_allow_native_greedy`.
         Sync and deferred seeded keys use the row's output length before
         sampling (see :func:`native_sampling_key`).
@@ -235,7 +238,7 @@ class SamplingBatch:
             and sp.presence_penalty == 0.0
             and sp.repetition_penalty == 1.0
             and sp.num_logprobs is None
-            and sp.structured_outputs is None
+            and (sp.structured_outputs is None or (grammar_applied and sp.seed is None))
             and not sp.allowed_token_ids
             and not sp.bad_words_token_ids
             and not sp.logit_bias
@@ -270,6 +273,7 @@ class SamplingBatch:
         *,
         next_native_rng_key: Callable[[], mx.array] | None,
         output_lengths: Sequence[int],
+        grammar_applied: bool = False,
     ) -> mx.array:
         """Build the lazy native token graph from vocabulary-width logits.
 
@@ -286,7 +290,7 @@ class SamplingBatch:
         if cls.params_allow_native_greedy(sampling_params_list, output_lengths):
             return mlx_greedy_tokens(logits_2d)
         random_eligible = cls.params_allow_native_random(
-            sampling_params_list, output_lengths
+            sampling_params_list, output_lengths, grammar_applied=grammar_applied
         )
         if next_native_rng_key is not None and random_eligible:
             row_keys = None
@@ -768,6 +772,7 @@ def sample_from_logits(
     sampler: Sampler,
     *,
     next_native_rng_key: Callable[[], mx.array] | None = None,
+    grammar_applied: bool = False,
 ) -> _SamplingResult:
     """Sample tokens from pre-sliced 2D logits ``(batch_size, vocab)``.
 
@@ -793,7 +798,9 @@ def sample_from_logits(
         and not batch.needs_logprobs
         and batch.generators_are_seeded()
         and SamplingBatch.params_allow_native_random(
-            batch.sampling_params_list, batch.output_lengths
+            batch.sampling_params_list,
+            batch.output_lengths,
+            grammar_applied=grammar_applied,
         )
     ):
         tokens = SamplingBatch.native_sample_tokens(
@@ -801,6 +808,7 @@ def sample_from_logits(
             batch.sampling_params_list,
             next_native_rng_key=next_native_rng_key,
             output_lengths=batch.output_lengths,
+            grammar_applied=grammar_applied,
         )
         mx.eval(tokens)
         return _SamplingResult(tokens.tolist())
@@ -828,6 +836,7 @@ def sample_decode_tokens(
     *,
     vocab_size: int,
     next_native_rng_key: Callable[[], mx.array] | None = None,
+    grammar_applied: bool = False,
 ) -> _SamplingResult:
     """Sample one token per decode request from evaluated logits.
 
@@ -866,7 +875,11 @@ def sample_decode_tokens(
         generators=generators,
     )
     return sample_from_logits(
-        decode_logits, batch, sampler, next_native_rng_key=next_native_rng_key
+        decode_logits,
+        batch,
+        sampler,
+        next_native_rng_key=next_native_rng_key,
+        grammar_applied=grammar_applied,
     )
 
 
