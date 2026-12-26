@@ -996,6 +996,65 @@ def test_mps_penalties_match_upstream():
     torch.testing.assert_close(actual.cpu(), expected, atol=1e-5, rtol=1e-5)
 
 
+def test_mps_bad_words_match_reference():
+    """Verify multi-token words, prompt boundaries, shared last tokens, and drafts."""
+    from vllm_metal.pytorch_backend.sampling import apply_bad_words
+    from vllm_metal.v1.sampling.ops.bad_words import _apply_bad_words_single_batch
+
+    vocab_size = 40
+    prompts = [[1, 2, 3], [20, 21], [30]]
+    outputs = [[5, 6], [22], [31]]
+    # Slot 1's word needs a prompt token, so it stays allowed.
+    words = [[[9], [6, 7], [8, 7]], [[21, 22, 23]], [[32, 34], [31, 32, 35], [33]]]
+    # Slot 2 verifies drafts 32 and 33.
+    slots = [2, 2, 2, 0, 1]
+    local_pos = [0, 1, 2, 0, 0]
+    input_ids = [31, 32, 33, 6, 22]
+
+    max_tokens, max_words = 8, 4
+    # Stale values from earlier requests must be ignored.
+    token_ids = torch.full((3, max_tokens), 39, dtype=torch.int32)
+    offsets = torch.full((3, max_words + 1), max_tokens - 1, dtype=torch.int32)
+    all_ids = torch.zeros((3, 8), dtype=torch.int32)
+    for slot, slot_words in enumerate(words):
+        flat = [t for word in slot_words for t in word]
+        token_ids[slot, : len(flat)] = torch.tensor(flat)
+        bounds = [0]
+        for word in slot_words:
+            bounds.append(bounds[-1] + len(word))
+        offsets[slot, : len(bounds)] = torch.tensor(bounds)
+        seq = prompts[slot] + outputs[slot]
+        all_ids[slot, : len(seq)] = torch.tensor(seq)
+
+    logits = torch.randn(len(slots), vocab_size)
+    expected = logits.clone()
+    for row, (slot, pos) in enumerate(zip(slots, local_pos, strict=True)):
+        drafts = input_ids[row - pos + 1 : row + 1]
+        _apply_bad_words_single_batch(
+            expected[row], words[slot], outputs[slot] + drafts
+        )
+    assert expected.isinf().sum(1).tolist() == [1, 3, 1, 2, 0]
+
+    def mps(values):
+        return torch.tensor(values, dtype=torch.int32, device="mps")
+
+    actual = logits.to("mps")
+    apply_bad_words(
+        actual,
+        mps(slots),
+        token_ids.to("mps"),
+        offsets.to("mps"),
+        mps([len(w) for w in words]),
+        all_ids.to("mps"),
+        mps([len(p) for p in prompts]),
+        mps([len(p) + len(o) for p, o in zip(prompts, outputs, strict=True)]),
+        mps(input_ids),
+        mps(local_pos),
+        max(len(w) for w in words),
+    )
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
 @pytest.mark.parametrize("with_metadata", [False, True])
 def test_omni_macos_transport_handles_long_names_and_page_padding(with_metadata):
     pytest.importorskip("vllm_omni")

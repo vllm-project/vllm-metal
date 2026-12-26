@@ -19,7 +19,7 @@ Use unquantized FP16/BF16 checkpoints.
 MoE models with SiLU experts and softmax top-k routing run their experts in
 PyTorch operations; decode is slower than on MLX.
 Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,
-`allowed_token_ids`, `logit_bias`, `min_tokens`, `repetition_penalty`,
+`allowed_token_ids`, `bad_words`, `logit_bias`, `min_tokens`, `repetition_penalty`,
 `frequency_penalty`, and `presence_penalty` are supported. Output-token and
 prompt logprobs are supported; explicit token-ID scoring is not yet supported.
 
