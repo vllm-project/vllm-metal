@@ -8,9 +8,10 @@ import os
 import re
 import subprocess
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from vllm_metal.hub import HubCache
 
@@ -332,3 +333,81 @@ def probe_commit(nbytes: int) -> CommitProbe:
         compressed_before=before.compressed_bytes,
         compressed_after=after.compressed_bytes,
     )
+
+
+def _is_flat_rope_dict(mapping: Mapping[str, Any]) -> bool:
+    """Return True for a single RoPE dict (not a per-layer dict of dicts)."""
+    return not any(isinstance(v, Mapping) for v in mapping.values())
+
+
+def sync_rope_overrides(
+    base: Mapping[str, Any], overrides: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Keep top-level ``rope_theta``/``rope_scaling`` and ``rope_parameters`` in sync.
+
+    Older checkpoints store ``rope_theta`` / ``rope_scaling`` at the top level
+    while transformers >= 5 nests them under ``rope_parameters``.  Some MLX
+    model loaders prefer top-level ``rope_theta`` when present (ignoring
+    ``rope_parameters.rope_theta``), while others read ``rope_parameters`` first.
+    """
+    synced = dict(overrides)
+    rope_params = synced.get("rope_parameters")
+    if isinstance(rope_params, Mapping) and _is_flat_rope_dict(rope_params):
+        if "rope_theta" not in synced and "rope_theta" in rope_params:
+            synced["rope_theta"] = rope_params["rope_theta"]
+        if "rope_scaling" not in synced and isinstance(
+            base.get("rope_scaling"), Mapping
+        ):
+            rope_type = rope_params.get("rope_type", rope_params.get("type"))
+            if rope_type == "default":
+                synced["rope_scaling"] = None
+            elif rope_type is not None:
+                synced["rope_scaling"] = {**rope_params, "type": rope_type}
+
+    base_rope_params = base.get("rope_parameters")
+    if (
+        "rope_parameters" not in synced
+        and isinstance(base_rope_params, Mapping)
+        and _is_flat_rope_dict(base_rope_params)
+    ):
+        updated_rp: dict[str, Any] | None = None
+        if isinstance(synced.get("rope_scaling"), Mapping):
+            scaling = synced["rope_scaling"]
+            updated_rp = {**base_rope_params, **scaling}
+            if "rope_type" not in updated_rp and "type" in scaling:
+                updated_rp["rope_type"] = scaling["type"]
+        if "rope_theta" in synced:
+            updated_rp = {
+                **(updated_rp or base_rope_params),
+                "rope_theta": synced["rope_theta"],
+            }
+        if updated_rp is not None:
+            synced["rope_parameters"] = updated_rp
+
+    return synced
+
+
+def apply_config_overrides(
+    base: Mapping[str, Any],
+    overrides: Mapping[str, Any],
+    sub_config_keys: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Apply vLLM-resolved overrides to a ``config.json`` dict.
+
+    Sub-configs (e.g. ``text_config``, ``vision_config``) are updated in place
+    to preserve untouched fields, while plain dict fields replace the base value
+    to match upstream ``ModelConfig._apply_dict_overrides``.
+    """
+    synced = sync_rope_overrides(base, overrides)
+    merged = dict(base)
+    for key, value in synced.items():
+        existing = merged.get(key)
+        if (
+            key in sub_config_keys
+            and isinstance(existing, Mapping)
+            and isinstance(value, Mapping)
+        ):
+            merged[key] = apply_config_overrides(existing, value)
+        else:
+            merged[key] = value
+    return merged

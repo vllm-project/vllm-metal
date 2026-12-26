@@ -16,9 +16,9 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
@@ -100,6 +100,14 @@ def layout_signature() -> str:
     return f"tq-{cfg.k_quant}-{cfg.v_quant}"
 
 
+def _overrides_namespace(hf_overrides: Mapping[str, Any] | None) -> str:
+    """Separate disk KV blocks when effective ``hf_overrides`` differ."""
+    if not hf_overrides:
+        return ""
+    canonical = json.dumps(hf_overrides, sort_keys=True, separators=(",", ":")).encode()
+    return "overrides-" + hashlib.sha256(canonical).hexdigest()
+
+
 def _weights_namespace(
     gguf_weights_path: str | None, checkpoint_dir: str | None
 ) -> str:
@@ -146,6 +154,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         checkpoint_dir: str | None = None,
         hybrid_layout: str = "",
         longrope_short: bool = False,
+        hf_overrides: Mapping[str, Any] | None = None,
         **kwargs,
     ) -> None:
         # kwargs carries the primary tier: primary_kv_view on vLLM 0.35,
@@ -171,6 +180,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             root_dir=os.path.join(
                 layout_dir,
                 "longrope-short" if longrope_short else "",
+                _overrides_namespace(hf_overrides),
                 _weights_namespace(gguf_weights_path, checkpoint_dir),
             ),
             **kwargs,

@@ -64,6 +64,7 @@ def _runner_model_config(**overrides: object) -> object:
         "model": "stub-model",
         "hf_config": None,
         "hf_text_config": None,
+        "hf_overrides": {},
         "multimodal_config": None,
         "is_multimodal_model": False,
         "trust_remote_code": False,
@@ -377,7 +378,11 @@ class TestModelLifecycle:
             )
         )
         # An earlier engine in this process may have used the same config.
-        tier = {"type": "fs", "gguf_weights_path": "earlier.gguf"}
+        tier = {
+            "type": "fs",
+            "gguf_weights_path": "earlier.gguf",
+            "hf_overrides": {"rms_norm_eps": 0.5},
+        }
         runner.vllm_config.kv_transfer_config = SimpleNamespace(
             kv_connector="MetalOffloadingConnector",
             kv_connector_extra_config={"secondary_tiers": [tier]},
@@ -387,6 +392,7 @@ class TestModelLifecycle:
 
         assert tier["gguf_weights_path"] is None
         assert tier["checkpoint_dir"] == str(tmp_path)
+        assert tier["hf_overrides"] == {}
 
     @pytest.mark.parametrize(
         "shard", ["layers-0.safetensors", "model-part.safetensors"]
@@ -2154,7 +2160,9 @@ class TestTextSidecarLifecycle:
             lifecycle.load()
 
 
-def _write_tiny_qwen3_checkpoint(model_dir: Path) -> None:
+def _write_tiny_qwen3_checkpoint(
+    model_dir: Path, *, top_level_rope_theta: float | None = None
+) -> None:
     """Write a minimal real Qwen3 safetensors checkpoint loadable by mlx_lm and vLLM."""
     from transformers import Qwen3Config, Qwen3ForCausalLM
 
@@ -2174,14 +2182,68 @@ def _write_tiny_qwen3_checkpoint(model_dir: Path) -> None:
     torch.manual_seed(0)
     model = Qwen3ForCausalLM(cfg).to(dtype=torch.bfloat16)
     model.save_pretrained(model_dir, safe_serialization=True)
+    if top_level_rope_theta is not None:
+        config_path = model_dir / "config.json"
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        raw.pop("rope_parameters", None)
+        raw["rope_theta"] = top_level_rope_theta
+        config_path.write_text(json.dumps(raw), encoding="utf-8")
+
+
+def _write_tiny_qwen3_vl_checkpoint(model_dir: Path) -> None:
+    """Write a minimal real Qwen3-VL safetensors checkpoint loadable by mlx_vlm."""
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.qwen3_vl import Model as Qwen3VLModel
+    from mlx_vlm.models.qwen3_vl import ModelConfig as Qwen3VLModelConfig
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "model_type": "qwen3_vl",
+        "image_token_id": 10,
+        "video_token_id": 11,
+        "vision_start_token_id": 12,
+        "vision_end_token_id": 13,
+        "text_config": {
+            "model_type": "qwen3_vl",
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "max_position_embeddings": 128,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "tie_word_embeddings": True,
+            "rope_scaling": {"type": "default", "mrope_section": [2, 3, 3]},
+        },
+        "vision_config": {
+            "model_type": "qwen3_vl",
+            "depth": 1,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_heads": 2,
+            "out_hidden_size": 32,
+            "patch_size": 4,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "in_channels": 3,
+            "num_position_embeddings": 16,
+            "deepstack_visual_indexes": [],
+        },
+    }
+    (model_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    model = Qwen3VLModel(Qwen3VLModelConfig.from_dict(cfg))
+    weights = dict(tree_flatten(model.parameters()))
+    mx.eval(weights)
+    mx.save_safetensors(str(model_dir / "model.safetensors"), weights)
 
 
 class TestHfOverridesLoading:
     """Verify --hf-overrides reaches MLX-LM and MLX-VLM loaders instead of being ignored."""
 
-    def test_mlx_lm_text_applies_hf_overrides_and_deep_merges_nested_dicts(
-        self, tmp_path: Path
-    ) -> None:
+    def test_mlx_lm_text_applies_rms_norm_eps_override(self, tmp_path: Path) -> None:
         from vllm.config import ModelConfig
 
         model_dir = tmp_path / "tiny_qwen3"
@@ -2203,10 +2265,7 @@ class TestHfOverridesLoading:
             skip_tokenizer_init=True,
             max_model_len=128,
             enforce_eager=True,
-            hf_overrides={
-                "rms_norm_eps": 0.5,
-                "rope_parameters": {"rope_type": "default", "rope_theta": 50000.0},
-            },
+            hf_overrides={"rms_norm_eps": 0.5},
         )
         overridden_lc, _ = _make_lifecycle(model_config=overridden_mc)
         overridden_model = overridden_lc._load_generation_model(
@@ -2215,15 +2274,221 @@ class TestHfOverridesLoading:
 
         assert base_model.args.rms_norm_eps == pytest.approx(1e-6)
         assert overridden_model.args.rms_norm_eps == pytest.approx(0.5)
-        # Nested dict override preserves sibling keys from config.json.
-        assert overridden_model.args.rope_theta == pytest.approx(50000.0)
-        assert overridden_model.args.rope_parameters["rope_type"] == "default"
 
         tokens = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
         base_logits = base_model(tokens)
         overridden_logits = overridden_model(tokens)
         mx.eval(base_logits, overridden_logits)
         assert not bool(mx.allclose(base_logits, overridden_logits))
+
+    def test_mlx_lm_rope_parameters_overrides_top_level_rope_theta(
+        self, tmp_path: Path
+    ) -> None:
+        """RoPE override must take effect on checkpoints with top-level rope_theta."""
+        from vllm.config import ModelConfig
+
+        model_dir = tmp_path / "tiny_qwen3_top_level_rope"
+        _write_tiny_qwen3_checkpoint(model_dir, top_level_rope_theta=1000000.0)
+
+        base_mc = ModelConfig(
+            model=str(model_dir),
+            skip_tokenizer_init=True,
+            max_model_len=128,
+            enforce_eager=True,
+        )
+        base_lc, _ = _make_lifecycle(model_config=base_mc)
+        base_model = base_lc._load_generation_model(
+            str(model_dir), False, model_config=base_mc
+        )
+
+        overridden_mc = ModelConfig(
+            model=str(model_dir),
+            skip_tokenizer_init=True,
+            max_model_len=128,
+            enforce_eager=True,
+            hf_overrides={
+                "rope_parameters": {"rope_type": "default", "rope_theta": 50000.0},
+            },
+        )
+        overridden_lc, _ = _make_lifecycle(model_config=overridden_mc)
+        overridden_model = overridden_lc._load_generation_model(
+            str(model_dir), False, model_config=overridden_mc
+        )
+
+        assert base_model.args.rope_theta == pytest.approx(1000000.0)
+        assert overridden_model.args.rope_theta == pytest.approx(50000.0)
+        assert overridden_model.args.rms_norm_eps == pytest.approx(
+            base_model.args.rms_norm_eps
+        )
+
+        tokens = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+        base_logits = base_model(tokens)
+        overridden_logits = overridden_model(tokens)
+        mx.eval(base_logits, overridden_logits)
+        assert not bool(mx.allclose(base_logits, overridden_logits))
+
+    def test_mlx_lm_top_level_rope_theta_overrides_rope_parameters_layout(
+        self, tmp_path: Path
+    ) -> None:
+        """Top-level rope_theta override must also sync nested rope_parameters."""
+        from vllm.config import ModelConfig
+
+        model_dir = tmp_path / "tiny_qwen3_rope_params"
+        _write_tiny_qwen3_checkpoint(model_dir)
+
+        base_mc = ModelConfig(
+            model=str(model_dir),
+            skip_tokenizer_init=True,
+            max_model_len=128,
+            enforce_eager=True,
+        )
+        base_lc, _ = _make_lifecycle(model_config=base_mc)
+        base_model = base_lc._load_generation_model(
+            str(model_dir), False, model_config=base_mc
+        )
+
+        overridden_mc = ModelConfig(
+            model=str(model_dir),
+            skip_tokenizer_init=True,
+            max_model_len=128,
+            enforce_eager=True,
+            hf_overrides={"rope_theta": 50000.0},
+        )
+        overridden_lc, _ = _make_lifecycle(model_config=overridden_mc)
+        overridden_model = overridden_lc._load_generation_model(
+            str(model_dir), False, model_config=overridden_mc
+        )
+
+        assert base_model.args.rope_theta != pytest.approx(50000.0)
+        assert overridden_model.args.rope_theta == pytest.approx(50000.0)
+        assert overridden_model.args.rope_parameters["rope_theta"] == pytest.approx(
+            50000.0
+        )
+
+        tokens = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+        base_logits = base_model(tokens)
+        overridden_logits = overridden_model(tokens)
+        mx.eval(base_logits, overridden_logits)
+        assert not bool(mx.allclose(base_logits, overridden_logits))
+
+    def test_dict_override_matches_upstream_replacement_semantics(
+        self, tmp_path: Path
+    ) -> None:
+        """Plain dict fields replace config.json values like upstream ModelConfig."""
+        model_dir = tmp_path / "dict_replace"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen3",
+                    "rope_parameters": {
+                        "rope_type": "yarn",
+                        "factor": 4.0,
+                        "rope_theta": 1000000.0,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        prepared = model_lifecycle._prepare_mlx_lm_overrides(
+            model_dir,
+            {"rope_parameters": {"rope_type": "default", "rope_theta": 50000.0}},
+        )
+        assert prepared["rope_parameters"] == {
+            "rope_type": "default",
+            "rope_theta": 50000.0,
+        }
+        assert prepared["rope_theta"] == 50000.0
+
+    def test_partial_rope_parameters_syncs_top_level_rope_theta(
+        self, tmp_path: Path
+    ) -> None:
+        """Partial rope_parameters without rope_type still overrides top-level rope_theta."""
+        model_dir = tmp_path / "partial_rope"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps({"model_type": "qwen3", "rope_theta": 1000000.0}),
+            encoding="utf-8",
+        )
+        prepared = model_lifecycle._prepare_mlx_lm_overrides(
+            model_dir, {"rope_parameters": {"rope_theta": 50000.0}}
+        )
+        assert prepared["rope_theta"] == 50000.0
+        assert prepared["rope_parameters"] == {"rope_theta": 50000.0}
+
+    def test_resolved_overrides_stay_json_serializable_for_non_json_attrs(
+        self, tmp_path: Path
+    ) -> None:
+        """Non-JSON hf_config attributes (e.g. torch.dtype) must not break JSON hashing/dumping."""
+        from transformers import PreTrainedConfig
+
+        from vllm_metal.v1.kv_offload.fs_tier import _overrides_namespace
+
+        mc = _runner_model_config(
+            hf_config=SimpleNamespace(
+                dtype=torch.float16,
+                torch_dtype=torch.bfloat16,
+                custom_cfg=PreTrainedConfig(vocab_size=32),
+            ),
+            hf_overrides={
+                "dtype": "float16",
+                "torch_dtype": torch.bfloat16,
+                "custom_cfg": "override",
+            },
+        )
+        resolved = model_lifecycle._resolve_hf_overrides(mc)
+        assert resolved["dtype"] == "float16"
+        assert resolved["torch_dtype"] == "torch.bfloat16"
+        assert isinstance(resolved["custom_cfg"], dict)
+        assert _overrides_namespace(resolved).startswith("overrides-")
+
+        model_dir = tmp_path / "json_safe"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps({"model_type": "qwen3"}), encoding="utf-8"
+        )
+        with model_lifecycle._config_override_dir(model_dir, resolved) as view:
+            written = json.loads((view / "config.json").read_text(encoding="utf-8"))
+        assert written["dtype"] == "float16"
+        assert written["torch_dtype"] == "torch.bfloat16"
+
+    def test_hf_overrides_and_longrope_overrides_compose_cleanly(
+        self, tmp_path: Path
+    ) -> None:
+        """User hf_overrides and #1710 LongRoPE short-factor overrides must not clobber each other."""
+        from tests.tiny_configs import TINY_PHI3_MODERN_CONFIG
+        from vllm_metal.v1.model_adapter import DefaultModelAdapter
+
+        model_dir = tmp_path / "tiny_phi3_modern"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps(TINY_PHI3_MODERN_CONFIG), encoding="utf-8"
+        )
+
+        mc = ModelConfig(
+            model=str(model_dir),
+            skip_tokenizer_init=True,
+            max_model_len=16,
+            enforce_eager=True,
+            hf_overrides={"rms_norm_eps": 1e-4, "rope_theta": 50000.0},
+        )
+        hf_overrides = model_lifecycle._resolve_hf_overrides(mc)
+        longrope_overrides = DefaultModelAdapter().longrope_overrides(mc)
+        assert longrope_overrides  # short_factor active at max_model_len=16
+        prepared = model_lifecycle._prepare_mlx_lm_overrides(
+            model_dir, {**hf_overrides, **longrope_overrides}
+        )
+        assert prepared["rms_norm_eps"] == pytest.approx(1e-4)
+        assert prepared["rope_theta"] == pytest.approx(50000.0)
+        assert (
+            prepared["rope_scaling"]["long_factor"]
+            == TINY_PHI3_MODERN_CONFIG["rope_parameters"]["short_factor"]
+        )
+        assert prepared["rope_parameters"]["rope_theta"] == pytest.approx(50000.0)
+        assert (
+            prepared["rope_parameters"]["long_factor"]
+            == TINY_PHI3_MODERN_CONFIG["rope_parameters"]["short_factor"]
+        )
 
     def test_mlx_vlm_applies_nested_hf_overrides_and_keeps_resolved_path(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2260,7 +2525,9 @@ class TestHfOverridesLoading:
         # Empty overrides keep the original model directory untouched.
         mc_empty = _runner_model_config(
             model=str(vlm_dir),
-            hf_config=SimpleNamespace(model_type="qwen3_vl"),
+            hf_config=SimpleNamespace(
+                model_type="qwen3_vl", sub_configs={"text_config": object}
+            ),
             hf_overrides={},
             is_multimodal_model=True,
         )
@@ -2272,11 +2539,13 @@ class TestHfOverridesLoading:
             "rms_norm_eps": 1e-6,
         }
 
-        # Non-empty nested overrides merge into config.json while preserving
+        # Non-empty nested overrides update text_config while preserving
         # _resolved_model_path at the real checkpoint directory.
         mc_ov = _runner_model_config(
             model=str(vlm_dir),
-            hf_config=SimpleNamespace(model_type="qwen3_vl"),
+            hf_config=SimpleNamespace(
+                model_type="qwen3_vl", sub_configs={"text_config": object}
+            ),
             hf_overrides={"text_config": {"rms_norm_eps": 0.5}},
             is_multimodal_model=True,
         )
@@ -2309,19 +2578,21 @@ class TestHfOverridesLoading:
     def test_config_override_dir_lazy_load_survives_tempdir_cleanup(
         self, tmp_path: Path
     ) -> None:
-        """Lazy MLX weights loaded through _config_override_dir must evaluate cleanly after exit."""
-        model_dir = tmp_path / "tiny_qwen3"
-        _write_tiny_qwen3_checkpoint(model_dir)
+        """Lazy MLX-VLM weights loaded via _config_override_dir evaluate cleanly after exit."""
+        model_dir = tmp_path / "tiny_qwen3_vl"
+        _write_tiny_qwen3_vl_checkpoint(model_dir)
 
         with model_lifecycle._config_override_dir(
-            model_dir, {"rms_norm_eps": 0.5}
+            model_dir,
+            {"text_config": {"rms_norm_eps": 0.5}},
+            sub_config_keys=frozenset({"text_config"}),
         ) as load_path:
             assert load_path != model_dir
-            model, _ = model_lifecycle.mlx_lm_load_model(load_path, lazy=True)
+            model = model_lifecycle.mlx_vlm_load_model(load_path, lazy=True)
 
         assert not load_path.exists()
-        assert model.args.rms_norm_eps == pytest.approx(0.5)
+        assert model.config.text_config.rms_norm_eps == pytest.approx(0.5)
         mx.eval(model.parameters())
-        logits = model(mx.array([[1, 2, 3]], dtype=mx.int32))
-        mx.eval(logits)
-        assert logits.shape == (1, 3, 64)
+        out = model.language_model(mx.array([[1, 2, 3]], dtype=mx.int32))
+        mx.eval(out.logits)
+        assert out.logits.shape == (1, 3, 64)

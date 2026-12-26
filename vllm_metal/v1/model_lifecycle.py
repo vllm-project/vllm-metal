@@ -16,6 +16,7 @@ import mlx.core as mx
 import torch
 from mlx_lm.utils import load_model as mlx_lm_load_model
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
+from transformers import PreTrainedConfig
 from vllm.logger import init_logger
 
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
@@ -36,7 +37,12 @@ from vllm_metal.multimodal.gemma4 import Gemma4VisionSidecar
 from vllm_metal.quant.awq_loader import AWQQuantLoader
 from vllm_metal.safetensors_offload import find_expert_stacks
 from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE
-from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
+from vllm_metal.utils import (
+    apply_config_overrides,
+    get_model_download_path,
+    resolve_mlx_lm_model_path,
+    sync_rope_overrides,
+)
 from vllm_metal.v1.cache_policy import uses_metal_offloading
 from vllm_metal.v1.mlx_lm_paths import (
     mlx_lm_compatible_model_path as _mlx_lm_compatible_model_path,
@@ -64,14 +70,73 @@ from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantLoader
 apply_compat_patches()
 
 if TYPE_CHECKING:
+    from vllm.config import ModelConfig
+
     from vllm_metal.v1.model_runner import MetalModelRunner
 
 logger = init_logger(__name__)
 
 
-def _extract_hf_overrides(model_config: Any) -> dict[str, Any]:
-    """Return dict ``hf_overrides`` from ``model_config``; reject callables."""
-    overrides = getattr(model_config, "hf_overrides", None)
+def _sub_config_keys(hf_config: Any) -> frozenset[str]:
+    """Return nested ``PreTrainedConfig`` attribute names on ``hf_config``."""
+    sub_configs = getattr(hf_config, "sub_configs", None)
+    if isinstance(sub_configs, Mapping):
+        return frozenset(sub_configs)
+    if hf_config is None or not hasattr(hf_config, "__dict__"):
+        return frozenset()
+    return frozenset(
+        key
+        for key, value in vars(hf_config).items()
+        if isinstance(value, PreTrainedConfig)
+    )
+
+
+def _to_json_value(value: Any, fallback: Any) -> Any:
+    """Convert a resolved ``hf_config`` attribute into a JSON-safe value."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, PreTrainedConfig):
+        return value.to_dict()
+    if isinstance(value, Mapping):
+        return {
+            str(k): _to_json_value(
+                v, fallback.get(k) if isinstance(fallback, Mapping) else None
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            _to_json_value(
+                item,
+                fallback[i]
+                if isinstance(fallback, (list, tuple)) and i < len(fallback)
+                else None,
+            )
+            for i, item in enumerate(value)
+        ]
+    try:
+        json.dumps(fallback)
+        return fallback
+    except TypeError:
+        return str(value)
+
+
+def _read_resolved_overrides(
+    target: Any, overrides: Mapping[str, Any]
+) -> dict[str, Any]:
+    resolved: dict[str, Any] = {}
+    for key, raw_value in overrides.items():
+        value = getattr(target, key, raw_value)
+        if isinstance(raw_value, Mapping) and isinstance(value, PreTrainedConfig):
+            resolved[key] = _read_resolved_overrides(value, raw_value)
+        else:
+            resolved[key] = _to_json_value(value, raw_value)
+    return resolved
+
+
+def _resolve_hf_overrides(model_config: ModelConfig) -> dict[str, Any]:
+    """Return vLLM-resolved dict ``hf_overrides`` from ``model_config``."""
+    overrides = model_config.hf_overrides
     if not overrides:
         return {}
     if callable(overrides):
@@ -79,49 +144,44 @@ def _extract_hf_overrides(model_config: Any) -> dict[str, Any]:
             "Callable hf_overrides is not supported on the MLX backend; "
             "pass a dict instead."
         )
-    if not isinstance(overrides, Mapping):
-        raise TypeError(
-            f"hf_overrides must be a dict or callable, got {type(overrides).__name__}"
-        )
-    return dict(overrides)
+    hf_config = model_config.hf_config
+    if hf_config is None:
+        return dict(overrides)
+    return _read_resolved_overrides(hf_config, overrides)
 
 
-def _deep_merge_dicts(
-    base: Mapping[str, Any], overrides: Mapping[str, Any]
+def _prepare_mlx_lm_overrides(
+    model_path: Path,
+    overrides: Mapping[str, Any],
+    sub_config_keys: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    merged = dict(base)
-    for key, value in overrides.items():
-        existing = merged.get(key)
-        if isinstance(existing, Mapping) and isinstance(value, Mapping):
-            merged[key] = _deep_merge_dicts(existing, value)
-        else:
-            merged[key] = value
-    return merged
-
-
-def _merged_mlx_lm_overrides(
-    model_path: Path, hf_overrides: Mapping[str, Any]
-) -> dict[str, Any]:
-    """Deep-merge nested dict overrides against ``config.json`` for ``mlx_lm``."""
+    """Build the ``model_config`` dict passed to ``mlx_lm.utils.load_model``."""
     config_file = model_path / "config.json"
-    base: Mapping[str, Any] = {}
-    if config_file.is_file():
-        base = json.loads(config_file.read_text(encoding="utf-8"))
+    base: Mapping[str, Any] = (
+        json.loads(config_file.read_text(encoding="utf-8"))
+        if config_file.is_file()
+        else {}
+    )
+    synced = sync_rope_overrides(base, overrides)
     return {
         key: (
-            _deep_merge_dicts(base[key], value)
-            if isinstance(base.get(key), Mapping) and isinstance(value, Mapping)
+            apply_config_overrides(base[key], value)
+            if key in sub_config_keys
+            and isinstance(base.get(key), Mapping)
+            and isinstance(value, Mapping)
             else value
         )
-        for key, value in hf_overrides.items()
+        for key, value in synced.items()
     }
 
 
 @contextmanager
 def _config_override_dir(
-    model_path: Path, hf_overrides: Mapping[str, Any]
+    model_path: Path,
+    hf_overrides: Mapping[str, Any],
+    sub_config_keys: frozenset[str] = frozenset(),
 ) -> Iterator[Path]:
-    """Yield a symlink view whose ``config.json`` merges ``hf_overrides``."""
+    """Yield a symlink view whose ``config.json`` applies ``hf_overrides``."""
     if not hf_overrides:
         yield model_path
         return
@@ -129,8 +189,10 @@ def _config_override_dir(
     if not config_file.is_file():
         yield model_path
         return
-    merged = _deep_merge_dicts(
-        json.loads(config_file.read_text(encoding="utf-8")), hf_overrides
+    merged = apply_config_overrides(
+        json.loads(config_file.read_text(encoding="utf-8")),
+        hf_overrides,
+        sub_config_keys,
     )
     with TemporaryDirectory(prefix="vllm-metal-hf-overrides-") as tmpdir:
         view = Path(tmpdir)
@@ -291,6 +353,7 @@ class ModelLifecycle:
                 tier["longrope_short"] = bool(
                     self._model_adapter.longrope_overrides(request.model_config)
                 )
+                tier["hf_overrides"] = _resolve_hf_overrides(request.model_config)
 
         self._install_generation_model(loaded_model, request)
 
@@ -496,13 +559,10 @@ class ModelLifecycle:
             and getattr(model_config.hf_config, "model_type", None)
             in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
-        hf_overrides = _extract_hf_overrides(model_config)
+        hf_overrides = _resolve_hf_overrides(model_config)
         longrope_overrides = self._model_adapter.longrope_overrides(model_config)
-        config_overrides = (
-            _deep_merge_dicts(hf_overrides, longrope_overrides)
-            if hf_overrides and longrope_overrides
-            else (longrope_overrides or hf_overrides)
-        )
+        config_overrides = {**hf_overrides, **longrope_overrides}
+        sub_config_keys = _sub_config_keys(model_config.hf_config)
         if is_gguf:
             load_label = "GGUF model"
             model = self._load_gguf_text_model(
@@ -510,7 +570,8 @@ class ModelLifecycle:
                 target_dtype,
                 expert_cache_bytes,
                 use_mlx_vlm=use_mlx_vlm,
-                hf_overrides=hf_overrides,
+                hf_overrides=config_overrides,
+                sub_config_keys=sub_config_keys,
             )
             if vlm_text_only:
                 model = model.language_model
@@ -533,7 +594,9 @@ class ModelLifecycle:
                 ],
             )
             self._resolved_model_path = model_path
-            with _config_override_dir(model_path, hf_overrides) as load_path:
+            with _config_override_dir(
+                model_path, hf_overrides, sub_config_keys
+            ) as load_path:
                 model = mlx_vlm_load_model(
                     load_path, lazy=lazy_weights or vlm_text_only
                 )
@@ -557,6 +620,7 @@ class ModelLifecycle:
                 token=hub.token,
                 cache_dir=hub.cache_dir,
                 config_overrides=config_overrides,
+                sub_config_keys=sub_config_keys,
             )
 
         else:
@@ -568,6 +632,7 @@ class ModelLifecycle:
                 cache_dir=hub.cache_dir,
                 revision=revision,
                 config_overrides=config_overrides,
+                sub_config_keys=sub_config_keys,
             )
             if expert_cache_bytes:
                 model_dir = self._resolved_model_path
@@ -602,6 +667,7 @@ class ModelLifecycle:
         *,
         use_mlx_vlm: bool,
         hf_overrides: Mapping[str, Any] | None = None,
+        sub_config_keys: frozenset[str] = frozenset(),
     ) -> Any:
         """Load a GGUF checkpoint through the optional GGUF owner."""
         from vllm_metal.gguf.loader import GGUFModelLoader
@@ -614,6 +680,7 @@ class ModelLifecycle:
         }
         if hf_overrides:
             loader_kwargs["hf_overrides"] = hf_overrides
+            loader_kwargs["sub_config_keys"] = sub_config_keys
         loader = GGUFModelLoader(source.weights_path, **loader_kwargs)
         model = loader.load()
         if loader.expert_store is not None:
@@ -629,6 +696,7 @@ class ModelLifecycle:
         token: str | bool | None = None,
         cache_dir: str | None = None,
         config_overrides: Mapping[str, Any] | None = None,
+        sub_config_keys: frozenset[str] = frozenset(),
     ) -> Any:
         model_path = resolve_mlx_lm_model_path(
             model_name, revision=revision, token=token, cache_dir=cache_dir
@@ -636,9 +704,11 @@ class ModelLifecycle:
         self._resolved_model_path = model_path
         with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
             merged_overrides = (
-                _merged_mlx_lm_overrides(compatible_model_name, config_overrides)
+                _prepare_mlx_lm_overrides(
+                    compatible_model_name, config_overrides, sub_config_keys
+                )
                 if config_overrides
-                else None
+                else config_overrides
             )
             return awq_loader.load(
                 str(compatible_model_name),
@@ -657,6 +727,7 @@ class ModelLifecycle:
         token: str | bool | None = None,
         cache_dir: str | None = None,
         config_overrides: Mapping[str, Any] | None = None,
+        sub_config_keys: frozenset[str] = frozenset(),
     ) -> Any:
         model_path = resolve_mlx_lm_model_path(
             model_name, revision=revision, token=token, cache_dir=cache_dir
@@ -668,9 +739,11 @@ class ModelLifecycle:
         self._resolved_model_path = model_path
         with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
             merged_overrides = (
-                _merged_mlx_lm_overrides(compatible_model_name, config_overrides)
+                _prepare_mlx_lm_overrides(
+                    compatible_model_name, config_overrides, sub_config_keys
+                )
                 if config_overrides
-                else None
+                else config_overrides
             )
             model, _ = mlx_lm_load_model(
                 compatible_model_name, lazy=lazy, model_config=merged_overrides

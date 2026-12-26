@@ -47,6 +47,7 @@ from vllm_metal.moe_offload import (
     find_expert_projections,
     offload_experts,
 )
+from vllm_metal.utils import apply_config_overrides
 
 __all__ = ["GGUFLoadError", "GGUFModelLoader"]
 
@@ -104,19 +105,6 @@ class _InstalledWrapper:
     wrapper: GGUFWrapper
 
 
-def _deep_merge_config(
-    base: Mapping[str, Any], overrides: Mapping[str, Any]
-) -> dict[str, Any]:
-    merged = dict(base)
-    for key, value in overrides.items():
-        existing = merged.get(key)
-        if isinstance(existing, Mapping) and isinstance(value, Mapping):
-            merged[key] = _deep_merge_config(existing, value)
-        else:
-            merged[key] = value
-    return merged
-
-
 class GGUFModelLoader:
     """Load a GGUF checkpoint into its MLX model.
 
@@ -138,6 +126,7 @@ class GGUFModelLoader:
         expert_cache_bytes: int = 0,
         use_mlx_vlm: bool = False,
         hf_overrides: Mapping[str, Any] | None = None,
+        sub_config_keys: frozenset[str] = frozenset(),
     ) -> None:
         self._gguf_path = Path(gguf_path)
         self._config_dir = Path(config_dir)
@@ -149,6 +138,7 @@ class GGUFModelLoader:
         self._expert_cache_bytes = expert_cache_bytes
         self._use_mlx_vlm = use_mlx_vlm
         self._hf_overrides = dict(hf_overrides) if hf_overrides else None
+        self._sub_config_keys = sub_config_keys
         self.expert_store: ExpertStore | None = None
 
     def load(self) -> nn.Module:
@@ -256,7 +246,9 @@ class GGUFModelLoader:
             ) from exc
         config = load_config(self._config_dir)
         if self._hf_overrides:
-            config = _deep_merge_config(config, self._hf_overrides)
+            config = apply_config_overrides(
+                config, self._hf_overrides, self._sub_config_keys
+            )
         return reader, config
 
     def _preflight(self, reader: Any, arch: str) -> None:
