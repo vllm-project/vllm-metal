@@ -39,6 +39,7 @@ from tests.gguf_kquant_fixtures import (
     build_kquant_blocks,
 )
 from vllm_metal.gguf.adapter import GGUFModelAdapter
+from vllm_metal.gguf.hadamard import GGUFHadamardTensor
 from vllm_metal.gguf.loader import GGUFLoadError, GGUFModelLoader
 from vllm_metal.gguf.mlx_native import GGUFMLXQuantizedTensor
 from vllm_metal.gguf.raw_block import (
@@ -125,6 +126,18 @@ def _dense_tensor_specs(config: dict, *, has_qk_norm: bool, with_bias: bool) -> 
     return specs
 
 
+def _add_gguf_metadata(writer, metadata: dict | None) -> None:
+    for key, value in (metadata or {}).items():
+        if isinstance(value, bool):
+            writer.add_key_value(key, value, gguf.GGUFValueType.BOOL)
+        elif isinstance(value, int):
+            writer.add_key_value(key, value, gguf.GGUFValueType.UINT32)
+        elif isinstance(value, str):
+            writer.add_key_value(key, value, gguf.GGUFValueType.STRING)
+        else:
+            writer.add_array(key, value)
+
+
 def _write_gguf(
     path: Path,
     arch: str,
@@ -135,9 +148,11 @@ def _write_gguf(
     inject: dict | None = None,
     values: dict[str, np.ndarray] | None = None,
     nextn_predict_layers: int | None = None,
+    metadata: dict | None = None,
 ) -> None:
     rng = np.random.default_rng(0)
     writer = gguf.GGUFWriter(str(path), arch)
+    _add_gguf_metadata(writer, metadata)
     if nextn_predict_layers is not None:
         writer.add_nextn_predict_layers(nextn_predict_layers)
     for name, (kind, shape) in {**specs, **(inject or {})}.items():
@@ -1377,7 +1392,7 @@ def test_rejects_unsupported_kquant_weight_at_preflight(tmp_path):
     assert str(excinfo.value) == (
         "Unsupported qtype TQ2_0 on mapped weight 'blk.0.ffn_gate.weight'; "
         "only Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/"
-        "IQ3_XXS/IQ4_NL/IQ3_S/IQ2_S/IQ4_XS "
+        "IQ3_XXS/IQ4_NL/IQ3_S/IQ2_S/IQ4_XS/TQ1_0 "
         "(and plain F32/F16/BF16) are supported."
     )
 
@@ -1713,6 +1728,7 @@ def _build_qwen35_fixture(
     nextn_predict_layers: int | None = None,
     moe: bool = False,
     drop_unit_dims: bool = False,
+    metadata: dict | None = None,
 ) -> tuple[str, str, dict[str, np.ndarray]]:
     """Write a tiny Qwen3.5 (MoE) config and the GGUF llama.cpp converts it to.
 
@@ -1753,6 +1769,7 @@ def _build_qwen35_fixture(
         inject=inject,
         values=values,
         nextn_predict_layers=nextn_predict_layers,
+        metadata=metadata,
     )
     return str(gguf_path), str(tmp_path), hf
 
@@ -1841,6 +1858,227 @@ def _gguf_dense(gguf_path: str, name: str) -> np.ndarray:
     """A file tensor's values, dequantized by the gguf-py oracle."""
     tensor = next(t for t in gguf.GGUFReader(gguf_path).tensors if t.name == name)
     return gguf.quants.dequantize(tensor.data, tensor.tensor_type).astype(np.float32)
+
+
+_HADAMARD_BLOCK = 64
+_HADAMARD_TRANSFORM = "normalized-sylvester-walsh-hadamard"
+_QWEN35_FOLDED_KINDS = frozenset(
+    {
+        "attn_q.weight",
+        "attn_k.weight",
+        "attn_v.weight",
+        "attn_output.weight",
+        "attn_qkv.weight",
+        "attn_gate.weight",
+        "ssm_out.weight",
+        "ffn_gate.weight",
+        "ffn_up.weight",
+        "ffn_down.weight",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _HadamardFixture:
+    folded_names: frozenset[str]
+    signs_by_width: dict[int, np.ndarray]
+    block_size: int
+    sign_mode: str
+
+
+def _hadamard_metadata(
+    weight_names: list[str],
+    widths: list[int],
+    signs_by_width: dict[int, np.ndarray],
+    *,
+    block_size: int = _HADAMARD_BLOCK,
+    sign_mode: str = "explicit-post",
+    gdn_v_grouped: bool = False,
+) -> dict:
+    metadata: dict = {
+        "prism.hadamard.version": 1,
+        "prism.hadamard.block_size": block_size,
+        "prism.hadamard.transform": _HADAMARD_TRANSFORM,
+        "prism.hadamard.axis": "input-last-dimension",
+        "prism.hadamard.sign_mode": sign_mode,
+        "prism.hadamard.weight_names": weight_names,
+        "prism.hadamard.gdn_v_grouped": gdn_v_grouped,
+    }
+    if sign_mode != "identity":
+        metadata["prism.hadamard.sign_widths"] = widths
+        metadata["prism.hadamard.sign_values"] = [
+            int(v) for width in widths for v in signs_by_width[width]
+        ]
+    return metadata
+
+
+def _block_hadamard(block: int) -> np.ndarray:
+    index = np.arange(block, dtype=np.int64)
+    parity = index[:, None] & index[None, :]
+    bits = np.zeros_like(parity)
+    while parity.any():
+        bits += parity & 1
+        parity >>= 1
+    return (np.where(bits & 1, -1.0, 1.0) / math.sqrt(block)).astype(np.float32)
+
+
+def _apply_hadamard(x: np.ndarray, block: int) -> np.ndarray:
+    return (x.reshape(-1, block) @ _block_hadamard(block)).reshape(x.shape)
+
+
+def _fold_hadamard_weight(
+    weight: np.ndarray, block: int, signs: np.ndarray, sign_mode: str
+) -> np.ndarray:
+    y = weight.astype(np.float32)
+    if sign_mode == "explicit":
+        y = y * signs
+    y = _apply_hadamard(y, block)
+    if sign_mode == "explicit-post":
+        y = y * signs
+    return y
+
+
+def _unfold_hadamard_weight(
+    folded: np.ndarray, block: int, signs: np.ndarray, sign_mode: str
+) -> np.ndarray:
+    y = folded.astype(np.float32)
+    if sign_mode == "explicit-post":
+        y = y * signs
+    y = _apply_hadamard(y, block)
+    if sign_mode == "explicit":
+        y = y * signs
+    return y
+
+
+def _v_head_perm(geometry: _GDNGeometry, width: int) -> np.ndarray:
+    return _reorder_v_heads(
+        np.arange(geometry.num_v_heads * width),
+        0,
+        geometry.num_k_heads,
+        geometry.num_v_heads // geometry.num_k_heads,
+        width,
+    )
+
+
+def _invert_qwen35_layout(
+    kind: str,
+    stored: np.ndarray,
+    geometry: _GDNGeometry,
+    *,
+    gdn_v_grouped: bool,
+) -> np.ndarray:
+    if geometry.num_k_heads == geometry.num_v_heads:
+        return stored
+    if kind == "attn_qkv.weight":
+        qk_rows = 2 * geometry.num_k_heads * _QWEN35_TEXT_CONFIG["linear_key_head_dim"]
+        out = stored.copy()
+        perm = _v_head_perm(geometry, geometry.v_head_dim)
+        out[qk_rows:][perm] = stored[qk_rows:]
+        return out
+    if kind == "attn_gate.weight":
+        perm = _v_head_perm(geometry, geometry.v_head_dim)
+        out = np.empty_like(stored)
+        out[perm] = stored
+        return out
+    if kind == "ssm_out.weight" and not gdn_v_grouped:
+        perm = _v_head_perm(geometry, geometry.v_head_dim)
+        out = np.empty_like(stored)
+        out[:, perm] = stored
+        return out
+    return stored
+
+
+def _build_qwen35_hadamard_fixture(
+    tmp_path: Path,
+    geometry: _GDNGeometry,
+    *,
+    sign_mode: str = "explicit-post",
+    gdn_v_grouped: bool = True,
+    block_size: int = _HADAMARD_BLOCK,
+) -> tuple[str, str, dict[str, np.ndarray], _HadamardFixture]:
+    base = tmp_path / "base"
+    base.mkdir()
+    _, cfg_dir, hf = _build_qwen35_fixture(base, geometry, tie=False, quant_type=QT.F32)
+    folded_names = sorted(
+        name
+        for name in hf
+        if name.startswith("blk.") and name.split(".", 2)[2] in _QWEN35_FOLDED_KINDS
+    )
+    rng = np.random.default_rng(11)
+    widths = sorted({int(hf[name].shape[1]) for name in folded_names})
+    signs_by_width = {
+        width: rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=width)
+        for width in widths
+    }
+    values = {}
+    quant_overrides = {}
+    for name, value in hf.items():
+        stored_hf = value
+        if name in folded_names:
+            stored_hf = _fold_hadamard_weight(
+                value, block_size, signs_by_width[value.shape[1]], sign_mode
+            )
+            quant_overrides[name] = QT.TQ1_0
+        kind = _qwen35_kind(name)
+        if name in folded_names and kind == "ssm_out.weight" and gdn_v_grouped:
+            values[name] = stored_hf
+        else:
+            values[name] = _qwen35_llama_cpp_tensor(kind, stored_hf, geometry)
+    specs = {
+        name: ("f" if _qwen35_kind(name) in _QWEN35_PLAIN_TENSORS else "q", v.shape)
+        for name, v in values.items()
+    }
+    metadata = _hadamard_metadata(
+        folded_names,
+        widths,
+        signs_by_width,
+        block_size=block_size,
+        sign_mode=sign_mode,
+        gdn_v_grouped=gdn_v_grouped,
+    )
+    gguf_path = Path(cfg_dir) / "hadamard.gguf"
+    _write_gguf(
+        gguf_path,
+        "qwen35",
+        specs,
+        quant_type=QT.F32,
+        quant_overrides=quant_overrides,
+        values=values,
+        metadata=metadata,
+    )
+    info = _HadamardFixture(
+        folded_names=frozenset(folded_names),
+        signs_by_width=signs_by_width,
+        block_size=block_size,
+        sign_mode=sign_mode,
+    )
+    return str(gguf_path), cfg_dir, hf, info
+
+
+def _qwen35_hadamard_reference_weights(
+    gguf_path: str,
+    hf: dict[str, np.ndarray],
+    info: _HadamardFixture,
+    geometry: _GDNGeometry,
+    *,
+    gdn_v_grouped: bool,
+) -> dict[str, np.ndarray]:
+    hf_ref = {}
+    for name, value in hf.items():
+        if name not in info.folded_names:
+            hf_ref[name] = value
+            continue
+        stored = _gguf_dense(gguf_path, name)
+        hf_layout = _invert_qwen35_layout(
+            _qwen35_kind(name), stored, geometry, gdn_v_grouped=gdn_v_grouped
+        )
+        hf_ref[name] = _unfold_hadamard_weight(
+            hf_layout,
+            info.block_size,
+            info.signs_by_width[value.shape[1]],
+            info.sign_mode,
+        )
+    return hf_ref
 
 
 def _packed_arrays(qt: GGUFMLXQuantizedTensor | GGUFRawBlockTensor) -> list:
@@ -1978,6 +2216,53 @@ def test_qwen35_ssm_out_reads_hf_order_columns(tmp_path, ssm_out_type, geometry)
         atol = float(np.abs(expected[i]).max()) * 4e-5
         np.testing.assert_allclose(out[i], expected[i], rtol=0, atol=atol)
         assert not np.allclose(out[i], untransformed[i], rtol=0, atol=atol)
+
+
+@pytest.mark.parametrize("gdn_v_grouped", [True, False], ids=["grouped", "tiled"])
+def test_qwen35_hadamard_tq1_0_matches_unfolded_source(tmp_path, gdn_v_grouped):
+    gguf_path, cfg_dir, hf, info = _build_qwen35_hadamard_fixture(
+        tmp_path, _GDN_R2, gdn_v_grouped=gdn_v_grouped
+    )
+    tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+    hf_ref = _qwen35_hadamard_reference_weights(
+        gguf_path, hf, info, _GDN_R2, gdn_v_grouped=gdn_v_grouped
+    )
+    expected = np.array(_qwen35_source_model(cfg_dir, hf_ref)(tokens))
+
+    model = GGUFModelLoader(
+        gguf_path, config_dir=cfg_dir, target_dtype=mx.float32
+    ).load()
+    logits = np.array(model(tokens))
+
+    assert isinstance(_gdn(model, 0).out_proj.tensor, GGUFHadamardTensor)
+    atol = float(np.abs(expected).max()) * 1e-4
+    np.testing.assert_allclose(logits, expected, rtol=0, atol=atol)
+
+
+def test_qwen35_hadamard_rejects_missing_folded_weight(tmp_path):
+    metadata = _hadamard_metadata(
+        ["blk.0.missing.weight"],
+        [256],
+        {256: np.ones(256, dtype=np.float32)},
+        gdn_v_grouped=False,
+    )
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(tmp_path, _GDN_R1, metadata=metadata)
+
+    with pytest.raises(GGUFLoadError, match="prism.hadamard weight not found"):
+        GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+
+def test_qwen35_hadamard_rejects_plain_folded_weight(tmp_path):
+    metadata = _hadamard_metadata(
+        ["blk.0.attn_norm.weight"],
+        [256],
+        {256: np.ones(256, dtype=np.float32)},
+        gdn_v_grouped=False,
+    )
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(tmp_path, _GDN_R1, metadata=metadata)
+
+    with pytest.raises(GGUFLoadError, match="must be a quantized nn.Linear"):
+        GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
 
 
 @pytest.mark.parametrize(

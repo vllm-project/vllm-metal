@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,6 +32,11 @@ from vllm_metal.gguf.decode import (
     decode_dequantized_tensor,
     decode_plain_tensor,
     decode_quant_tensor,
+)
+from vllm_metal.gguf.hadamard import (
+    GGUFHadamardSpec,
+    GGUFHadamardTensor,
+    GGUFHadamardTransform,
 )
 from vllm_metal.gguf.layout import GGUFColumnPermutedTensor
 from vllm_metal.gguf.mlx_native import AFFINE_GGUF_TYPES, GGUFMLXQuantizedTensor
@@ -150,6 +155,12 @@ class GGUFModelLoader:
             config_model_type=str(config.get("model_type", "")),
         )
         self._preflight(reader, arch)
+        hadamard = GGUFHadamardSpec.from_reader(reader)
+        if hadamard is not None and arch not in GGUFModelAdapter.HADAMARD_ARCHS:
+            raise GGUFLoadError(
+                f"prism.hadamard folded weights are not supported for GGUF arch "
+                f"{arch!r}; supported: {sorted(GGUFModelAdapter.HADAMARD_ARCHS)}."
+            )
 
         # llama.cpp computes logits from output.weight whenever the file has one,
         # and llama-quantize stores that table at the output qtype (e.g. Q6_K)
@@ -183,6 +194,10 @@ class GGUFModelLoader:
             arch=arch,
             num_hidden_layers=self._num_hidden_layers(config),
             nextn_predict_layers=self._nextn_predict_layers(reader, arch),
+            gdn_v_grouped=hadamard.gdn_v_grouped if hadamard is not None else False,
+        )
+        hadamard_transforms = self._hadamard_transforms(
+            reader, text_model, adapter, hadamard
         )
 
         # Swap in the offloaded experts before any weight is read, so
@@ -203,7 +218,12 @@ class GGUFModelLoader:
 
             # Split tensors into wrapper installs, plain weights, and side biases.
             partition = self._partition(
-                tensors, text_model, tied, adapter, cast_predicate
+                tensors,
+                text_model,
+                tied,
+                adapter,
+                cast_predicate,
+                hadamard_transforms,
             )
             installed = self._install_quant_modules(
                 text_model, partition.quant, partition.biases
@@ -452,6 +472,57 @@ class GGUFModelLoader:
             shape = np.array([*parts[0].shape, len(parts)], parts[0].shape.dtype)
             yield _FileTensor(name, parts[0].tensor_type, shape, data)
 
+    def _hadamard_transforms(
+        self,
+        reader: Any,
+        text_model: nn.Module,
+        adapter: GGUFModelAdapter,
+        spec: GGUFHadamardSpec | None,
+    ) -> dict[str, GGUFHadamardTransform]:
+        """Validate every folded weight and build its activation transform."""
+        if spec is None:
+            return {}
+        tensors = {tensor.name: tensor for tensor in reader.tensors}
+        transforms: dict[str, GGUFHadamardTransform] = {}
+        for name in sorted(spec.weight_names):
+            tensor = tensors.get(name)
+            if tensor is None:
+                raise GGUFLoadError(f"prism.hadamard weight not found: {name}")
+            if (
+                adapter.merged_parts(name) is not None
+                or adapter.split_part(name) is not None
+            ):
+                raise GGUFLoadError(
+                    f"prism.hadamard weight {name!r} is a merged or split "
+                    "tensor; folded weights must be stored unmerged."
+                )
+            translated = adapter.translate(name)
+            if translated is None:
+                raise GGUFLoadError(
+                    f"prism.hadamard weight {name!r} maps to no model weight."
+                )
+            module_path, _, param_name = translated.rpartition(".")
+            try:
+                current = self._resolve_path(text_model, module_path)
+            except (AttributeError, KeyError, IndexError) as exc:
+                raise GGUFLoadError(
+                    f"prism.hadamard weight {name!r} maps to {translated!r} "
+                    "but its module is absent from the model."
+                ) from exc
+            if (
+                param_name != _WEIGHT_PARAM
+                or tensor.tensor_type not in _QUANT_GGUF_TYPES
+                or not isinstance(current, nn.Linear)
+            ):
+                raise GGUFLoadError(
+                    f"prism.hadamard weight {name!r} must be a quantized "
+                    f"nn.Linear weight; got {tensor.tensor_type.name} mapped "
+                    f"to {translated!r}."
+                )
+            width = self._logical_shape(tensor)[1]
+            transforms[name] = spec.transform_for(width)
+        return transforms
+
     def _partition(
         self,
         tensors: Iterable[Any],
@@ -459,6 +530,7 @@ class GGUFModelLoader:
         tied: bool,
         adapter: GGUFModelAdapter,
         cast_predicate: Callable[[str], bool],
+        hadamard_transforms: Mapping[str, GGUFHadamardTransform] | None = None,
     ) -> _PartitionedTensors:
         """Route each GGUF tensor to quant-install / plain-load / bias-side-map.
 
@@ -474,6 +546,11 @@ class GGUFModelLoader:
             translated = adapter.translate(name)
             if translated is None:
                 continue
+            hadamard = (
+                hadamard_transforms.get(name)
+                if hadamard_transforms is not None
+                else None
+            )
             if tied and translated == "lm_head.weight":
                 continue  # unloadable output table; the tied head uses as_linear
 
@@ -512,10 +589,17 @@ class GGUFModelLoader:
                 ):
                     qt = qt.compact_q4_k()
                 qt = qt.permute_rows(permute) if permute is not None else qt
-                quant[module_path] = (
-                    GGUFColumnPermutedTensor(qt, columns) if columns is not None else qt
-                )
+                if columns is not None:
+                    qt = GGUFColumnPermutedTensor(qt, columns)
+                if hadamard is not None:
+                    qt = GGUFHadamardTensor(qt, hadamard)
+                quant[module_path] = qt
             else:  # plain, or dequantized since only a module's weight takes a wrapper
+                if hadamard is not None:
+                    raise GGUFLoadError(
+                        f"prism.hadamard weight {name!r} must be a quantized "
+                        "nn.Linear weight."
+                    )
                 transform = adapter.plain_transform(name)
                 weight = self._plain_tensor(tensor)
                 self._validate_plain_shape(model, translated, weight, name, transform)
