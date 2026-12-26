@@ -446,6 +446,62 @@ class TestModelLifecycle:
         with model_lifecycle._mlx_lm_compatible_model_path(str(model_dir)) as compat:
             assert Path(compat) == model_dir
 
+    def test_private_mlx_lm_compatible_model_path_ignores_a_stale_index(
+        self, tmp_path: Path
+    ) -> None:
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        (model_dir / "model.safetensors").write_text("", encoding="utf-8")
+        (model_dir / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "weight_map": {
+                        "a": "model-00001-of-00002.safetensors",
+                        "b": "model-00002-of-00002.safetensors",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with model_lifecycle._mlx_lm_compatible_model_path(str(model_dir)) as compat:
+            assert Path(compat) == model_dir
+
+    def test_private_mlx_lm_compatible_model_path_hides_unindexed_model_files(
+        self, tmp_path: Path
+    ) -> None:
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        for name in (
+            "config.json",
+            "model-00001-of-00002.safetensors",
+            "model-00002-of-00002.safetensors",
+            "model_stale.safetensors",
+        ):
+            (model_dir / name).write_text("", encoding="utf-8")
+        (model_dir / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "weight_map": {
+                        "a": "model-00001-of-00002.safetensors",
+                        "b": "model-00002-of-00002.safetensors",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with model_lifecycle._mlx_lm_compatible_model_path(str(model_dir)) as compat:
+            compat_path = Path(compat)
+
+            assert compat_path != model_dir
+            shards = sorted(compat_path.glob("model*.safetensors"))
+            assert [p.name for p in shards] == [
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ]
+            assert all(shard.is_file() for shard in shards)
+
     def test_load_uses_adapter_override_for_text_only_multimodal_model(
         self,
         monkeypatch: pytest.MonkeyPatch,
