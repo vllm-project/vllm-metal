@@ -2,17 +2,22 @@
 """Tests for MLX-native temperature/top-k/top-p sampling."""
 
 import math
+from importlib.util import find_spec
 from unittest.mock import Mock
 
 import mlx.core as mx
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 from tests.stub_runner import make_stub_runner
 from vllm_metal.metal import get_ops
 from vllm_metal.v1.sampling_batch import SamplingBatch, native_sampling_key
+
+if find_spec("vllm.v1.sample") is None:
+    from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
+else:
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 VOCAB_SIZE = 512
 BATCH_SIZE = 4

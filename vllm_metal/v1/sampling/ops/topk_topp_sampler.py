@@ -9,10 +9,16 @@
 #     forward_native is therefore bound directly as forward.
 """Top-k / top-p filtering followed by Gumbel-max random sampling."""
 
+from importlib.util import find_spec
+
 import torch
 import torch.nn as nn
 from vllm.config.model import LogprobsMode
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+
+if find_spec("vllm.v1.sample") is None:
+    from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
+else:
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 
 class TopKTopPSampler(nn.Module):

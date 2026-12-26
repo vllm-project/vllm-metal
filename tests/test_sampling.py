@@ -1245,20 +1245,23 @@ class TestV1SamplingBatch:
         output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
         output_processor.add_request(request, prompt=None)
 
-        result = output_processor.process_outputs(
-            [
-                EngineCoreOutput(
-                    request_id="req-1",
-                    new_token_ids=[7],
-                    new_logprobs=LogprobsLists(
-                        logprob_token_ids=np.array([[7, 5, 3]], dtype=np.int32),
-                        logprobs=np.array([[-0.1, -1.0, -2.0]], dtype=np.float32),
-                        sampled_token_ranks=np.array([1], dtype=np.int32),
-                    ),
-                    finish_reason=FinishReason.LENGTH,
-                )
-            ]
+        logprobs = LogprobsLists(
+            logprob_token_ids=np.array([[7, 5, 3]], dtype=np.int32),
+            logprobs=np.array([[-0.1, -1.0, -2.0]], dtype=np.float32),
+            sampled_token_ranks=np.array([1], dtype=np.int32),
         )
+        output = EngineCoreOutput(
+            request_id="req-1",
+            new_token_ids=[7],
+            finish_reason=FinishReason.LENGTH,
+        )
+        # vLLM 0.36 packs sample logprobs across the batch.
+        if hasattr(output, "new_logprobs"):
+            output.new_logprobs = logprobs
+            result = output_processor.process_outputs([output])
+        else:
+            packed = logprobs.gather_requests([(0, 0, 1)], num_outputs=1)
+            result = output_processor.process_outputs([output], packed_logprobs=packed)
 
         assert not result.reqs_to_abort
         [request_output] = result.request_outputs
