@@ -11,6 +11,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
+from huggingface_hub.utils import validate_repo_id
 from vllm.config import (
     AuxOutputConfig,
     CacheConfig,
@@ -149,6 +151,12 @@ _TINY_QWEN4_MOE_CONFIG = {
 }
 
 
+def _unreachable_hub(repo_id: str, **_: object) -> str:
+    """Stand in for the Hub, which the MB default asks for the model's size."""
+    validate_repo_id(repo_id)
+    raise LocalEntryNotFoundError("tests do not reach the Hub")
+
+
 @pytest.fixture(autouse=True)
 def _isolate_mb_buffer_default(monkeypatch):
     """``check_and_update_config`` installs an env default when the machine
@@ -156,6 +164,7 @@ def _isolate_mb_buffer_default(monkeypatch):
     the session, and reset the plugin-ownership marker."""
     saved = os.environ.get("MLX_MAX_MB_PER_BUFFER")
     monkeypatch.setattr(MetalPlatform, "_mb_default_installed", None)
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", _unreachable_hub)
     yield
     if saved is None:
         os.environ.pop("MLX_MAX_MB_PER_BUFFER", None)
@@ -190,6 +199,7 @@ class TestMetalPlatform:
         """Build the upstream DTOs without re-entering the platform hook."""
         model_fields = vars(model_config) if model_config is not None else {}
         model_fields.setdefault("revision", None)
+        model_fields.setdefault("quantization", None)
         model_fields.setdefault("runner_type", "generate")
         max_model_len = int(model_fields.get("max_model_len", 2048))
         cache = (
@@ -2401,6 +2411,33 @@ class TestMetalPlatform:
         assert vllm_config.parallel_config.distributed_executor_backend == "uni"
         assert os.environ["MLX_MAX_MB_PER_BUFFER"] == "2000"
         vm_config.reset_config()
+
+    @pytest.mark.parametrize(
+        ("checkpoint_gib", "quantization", "expected"),
+        [(20, None, "2000"), (75, None, "512"), (None, "gguf", "2000")],
+    )
+    def test_check_and_update_config_mb_default_leaves_room_for_kv(
+        self, monkeypatch, tmp_path, checkpoint_gib, quantization, expected
+    ) -> None:
+        """A checkpoint that fills most of a large Mac gets the smaller limit,
+        and a GGUF reference, which is not a repository id, still starts."""
+        monkeypatch.delenv("MLX_MAX_MB_PER_BUFFER", raising=False)
+        monkeypatch.setattr(
+            platform_module.psutil,
+            "virtual_memory",
+            lambda: SimpleNamespace(total=128 * (1 << 30), available=100 * (1 << 30)),
+        )
+        model = "org/model-GGUF:Q4_K_M"
+        if checkpoint_gib is not None:
+            model = str(tmp_path)
+            index = {"metadata": {"total_size": checkpoint_gib * (1 << 30)}}
+            (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+        config = self._detection_platform_config(model=model, model_type="qwen3")
+        config.model_config.quantization = quantization
+
+        MetalPlatform.check_and_update_config(config)
+
+        assert os.environ["MLX_MAX_MB_PER_BUFFER"] == expected
 
     def test_check_and_update_config_skips_mb_default_off_allowlist(
         self, monkeypatch
