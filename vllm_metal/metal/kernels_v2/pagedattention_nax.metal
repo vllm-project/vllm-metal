@@ -19,6 +19,9 @@
 // 512 teams all 4 simdgroups per 16 queries (BQ=16, 2 key halves x 2 dim
 // halves), exchanging FP32 scores in 4 KiB of threadgroup memory.
 //
+// A split launch packs query tiles and KV partitions into grid.y. Direct
+// writers in the same batch skip both the FP32 workspace and the reducer.
+//
 // Each 16-row K/V fragment is two 8-token page-local loads. Block sizes
 // 8/16/32 therefore need four block-table lookups per 32-token KV tile.
 // This optional metallib requires macOS 26.2.
@@ -30,9 +33,27 @@
 using namespace metal;
 
 constant bool nax_use_sinks [[function_constant(40)]];
+constant bool nax_split_kv [[function_constant(42)]];
 constant int nax_bias_extent [[function_constant(140)]];
 constant bool nax_query_sinks [[function_constant(141)]];
 constant bool nax_use_bias = nax_bias_extent > 0;
+
+// Matches kernels::NaxSpan. Equal prefixes (zero work) are skipped.
+struct NaxSpan {
+  int first_tile, first_reduce, first_slot, splits, start, tokens;
+};
+
+template <bool REDUCE>
+METAL_FUNC int nax_request(constant NaxSpan *spans, int n, int target) {
+  int lo = 0, hi = n - 1;
+  while (lo < hi) {
+    int mid = (lo + hi + 1) / 2;
+    int start = REDUCE ? spans[mid].first_reduce : spans[mid].first_tile;
+    if (start <= target) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
 
 template <typename T>
 using nax_frag8 = metal::vec<T, 8>;
@@ -439,6 +460,14 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     device const int *cu_seqlens_q [[buffer(19)]],
     const constant int &num_seqs [[buffer(20)]],
     const constant int &sliding_window [[buffer(21)]],
+    device float *partial_out
+    [[buffer(23), function_constant(nax_split_kv)]],
+    device float2 *partial_ml
+    [[buffer(24), function_constant(nax_split_kv)]],
+    constant NaxSpan *spans
+    [[buffer(25), function_constant(nax_split_kv)]],
+    const constant int &first_seq
+    [[buffer(26), function_constant(nax_split_kv)]],
     device const T *relative_bias
     [[buffer(28), function_constant(nax_use_bias)]],
     const constant int &q_block_offset [[buffer(30)]],
@@ -462,28 +491,38 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
                 "an 8-token fragment half must never cross a block boundary");
 
   const int kv_head_idx = int(tgp.x);
-  // Mixed batches dispatch only the prefill suffix; the host skips the
-  // pair-blocks of the leading decode rows.
-  const int q_block_global_idx = int(tgp.y) + q_block_offset;
   const int sg = int(sg_idx) / TEAM_SIMDGROUPS;
   const int v_slice = int(sg_idx) % TEAM_SIMDGROUPS;
   const uint team_base = uint(sg * TEAM_SIMDGROUPS) * 64 +
                          __metal_get_thread_index_in_simdgroup(ushort());
   threadgroup float4 exchange[TEAM_SIMDGROUPS > 1 ? 256 : 1];
   const long kv_token_stride = long(num_kv_heads) * kv_head_stride;
-
-  // Varlen: map global pair-block -> (sequence, pair offset within sequence).
-  const int seq_idx = find_seq_idx<BQ>(
-      cu_seqlens_q, q_block_global_idx, num_seqs, group_size);
-  const int q_seq_start = cu_seqlens_q[seq_idx];
-  const int cur_batch_query_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
-  const int seq_pairs = cur_batch_query_len * group_size;
-  const int q_block_start = first_q_block<BQ>(q_seq_start, seq_idx, group_size);
-  const int pair_pos_start = (q_block_global_idx - q_block_start) * BQ;
+  int seq_idx, q_seq_start, query_len, pair_pos_start;
+  int split_idx = 0, splits = 1, first_slot = 0;
+  if (nax_split_kv) {
+    const int i = nax_request<false>(spans, num_seqs - first_seq, int(tgp.y));
+    const NaxSpan span = spans[i];
+    seq_idx = first_seq + i;
+    q_seq_start = span.start;
+    query_len = span.tokens;
+    splits = span.splits;
+    first_slot = span.first_slot;
+    const int tile = int(tgp.y) - span.first_tile;
+    split_idx = tile % splits;
+    pair_pos_start = (tile / splits) * BQ;
+  } else {
+    const int block = int(tgp.y) + q_block_offset;
+    seq_idx = find_seq_idx<BQ>(cu_seqlens_q, block, num_seqs, group_size);
+    q_seq_start = cu_seqlens_q[seq_idx];
+    query_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
+    pair_pos_start = (block - first_q_block<BQ>(
+        q_seq_start, seq_idx, group_size)) * BQ;
+  }
+  const int seq_pairs = query_len * group_size;
   if (pair_pos_start >= seq_pairs) return;
 
   const int seq_len = context_lens[seq_idx];
-  const int context_len = seq_len - cur_batch_query_len;
+  const int context_len = seq_len - query_len;
   const int valid_pairs = min(BQ, seq_pairs - pair_pos_start);
 
   const short2 sc = nax_coord();
@@ -520,7 +559,8 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     if (nax_use_bias) {
       bias_row[i] = relative_bias + row_head * nax_bias_extent;
     }
-    if (nax_use_sinks) {
+    // Only the first partition contributes the sink to the denominator.
+    if (nax_use_sinks && split_idx == 0) {
       max_score[i] = M_LOG2E_F * sinks[nax_query_sinks ? row_head : head_idx];
       sum_score[i] = 1.0f;
     } else {
@@ -544,7 +584,13 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
     kb_start = max(0, (context_len + min_tok_tg + 1 - sliding_window) / TILE_KV);
   }
   const int num_kv_tiles = (seq_len + TILE_KV - 1) / TILE_KV;
-  const int kb_end = min(num_kv_tiles, (context_len + max_tok_tg) / TILE_KV + 1);
+  int kb_end = min(num_kv_tiles, (context_len + max_tok_tg) / TILE_KV + 1);
+  if (nax_split_kv && splits > 1) {
+    // Partition only the causal/window-visible range for this query tile.
+    const uint tiles = uint(max(0, kb_end - kb_start));
+    kb_end = kb_start + int(tiles * uint(split_idx + 1) / uint(splits));
+    kb_start += int(tiles * uint(split_idx) / uint(splits));
+  }
   // Keep loop bounds uniform across the threadgroup (nax_kv_tile has a
   // threadgroup barrier). Clamped q_row lets partial Q blocks run all complete
   // KV tiles unguarded; only a trailing partial KV tile runs guarded.
@@ -566,6 +612,34 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
   }
 
   threadgroup_barrier(mem_flags::mem_none);
+  if (nax_split_kv && splits > 1) {
+    const int num_heads = num_kv_heads * group_size;
+#pragma clang loop unroll(full)
+    for (short i = 0; i < 2; i++) {
+      const int pair = pair_pos_start + sg * 16 + fm + i * 8;
+      if (pair < seq_pairs) {
+        const int tok = pair / group_size;
+        const int lh = pair - tok * group_size;
+        const int head_idx = kv_head_idx * group_size + lh;
+        const long slot = long(first_slot) * num_heads +
+            (long(tok) * num_heads + head_idx) * splits + split_idx;
+        if (v_slice == 0 && fn == 0) {
+          partial_ml[slot] = float2(max_score[i], sum_score[i]);
+        }
+        if (sum_score[i] > 0.0f) {
+          device float *po =
+              partial_out + slot * HEAD_SIZE + value_offset + fn;
+#pragma clang loop unroll(full)
+          for (short d = 0; d < VD; d++) {
+            *(device float4 *)(po + d * 16) = float4(
+                Otile[d][i * 4 + 0], Otile[d][i * 4 + 1],
+                Otile[d][i * 4 + 2], Otile[d][i * 4 + 3]);
+          }
+        }
+      }
+    }
+    return;
+  }
   // Normalize and store valid rows only.
 #pragma clang loop unroll(full)
   for (short i = 0; i < 2; i++) {
@@ -609,6 +683,14 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
       device const int *cu_seqlens_q [[buffer(19)]],                         \
       const constant int &num_seqs [[buffer(20)]],                           \
       const constant int &sliding_window [[buffer(21)]],                     \
+      device float *partial_out                                              \
+      [[buffer(23), function_constant(nax_split_kv)]],                       \
+      device float2 *partial_ml                                              \
+      [[buffer(24), function_constant(nax_split_kv)]],                       \
+      constant NaxSpan *spans                                               \
+      [[buffer(25), function_constant(nax_split_kv)]],                       \
+      const constant int &first_seq                                         \
+      [[buffer(26), function_constant(nax_split_kv)]],                       \
       device const type *relative_bias                                       \
       [[buffer(28), function_constant(nax_use_bias)]],                        \
       const constant int &q_block_offset [[buffer(30)]],                     \
@@ -634,3 +716,71 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE>
 
 instantiate_paged_attention_nax_all(half);
 instantiate_paged_attention_nax_all(bfloat16_t);
+
+// Split-KV reduce for paged_attention_nax (num_splits <= 32). One 32-thread
+// simdgroup reduces one (prefill_tok, head_idx) row across splits using
+// uniform simd_shuffle weights with zero threadgroup memory or barriers.
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(32)]]
+void paged_attention_nax_split_reduce(
+    device T *out [[buffer(0)]],
+    device const float *partial_out [[buffer(1)]],
+    device const float2 *partial_ml [[buffer(2)]],
+    constant NaxSpan *spans [[buffer(3)]],
+    const constant int &head_size [[buffer(4)]],
+    const constant int &num_spans [[buffer(5)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint3 tgpg [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+  using T4 = metal::vec<T, 4>;
+  const int head_idx = int(tgp.x);
+  const int num_heads = int(tgpg.x);
+  const NaxSpan span = spans[nax_request<true>(spans, num_spans, int(tgp.y))];
+  const int tok = int(tgp.y) - span.first_reduce;
+  const int num_splits = span.splits;
+  const long slot = long(span.first_slot) * num_heads +
+      (long(tok) * num_heads + head_idx) * num_splits;
+  const device float2 *row_ml = partial_ml + slot;
+  const float2 ml =
+      lane < uint(num_splits) ? row_ml[lane] : float2(NAX_FINITE_MIN, 0.0f);
+  const bool valid_s = ml.y > 0.0f;
+  const float M = simd_max(valid_s ? ml.x : NAX_FINITE_MIN);
+  const float my_w = valid_s ? fast::exp2(ml.x - M) : 0.0f;
+  const float L = simd_sum(ml.y * my_w);
+  const float rcp = 1.0f / (L + 1e-6f);
+
+  const device float *row_po = partial_out + slot * head_size;
+  device T *out_row = out +
+      (long(span.start + tok) * num_heads + head_idx) * head_size;
+
+  for (int d_base = 0; d_base < head_size; d_base += 128) {
+    const int d = d_base + int(lane) * 4;
+    float4 acc = float4(0.0f);
+    for (int s = 0; s < num_splits; s++) {
+      const float w = simd_shuffle(my_w, ushort(s));
+      if (w > 0.0f && d < head_size) {
+        acc += w * *(const device float4 *)(row_po + long(s) * head_size + d);
+      }
+    }
+    if (d < head_size) {
+      *(device T4 *)(out_row + d) = T4(acc * rcp);
+    }
+  }
+}
+
+#define instantiate_paged_attention_nax_split_reduce(type)                   \
+  template [[host_name("paged_attention_nax_split_reduce_" #type)]]          \
+  [[kernel]] void paged_attention_nax_split_reduce<type>(                    \
+      device type *out [[buffer(0)]],                                        \
+      device const float *partial_out [[buffer(1)]],                         \
+      device const float2 *partial_ml [[buffer(2)]],                         \
+      constant NaxSpan *spans [[buffer(3)]],                                \
+      const constant int &head_size [[buffer(4)]],                          \
+      const constant int &num_spans [[buffer(5)]],                          \
+      uint3 tgp [[threadgroup_position_in_grid]],                            \
+      uint3 tgpg [[threadgroups_per_grid]],                                  \
+      uint lane [[thread_index_in_simdgroup]]);
+
+instantiate_paged_attention_nax_split_reduce(half);
+instantiate_paged_attention_nax_split_reduce(bfloat16_t);
