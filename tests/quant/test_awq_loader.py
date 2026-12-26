@@ -94,7 +94,8 @@ class TestConfigDetection:
         hub = {"token": "test-token", "cache_dir": str(tmp_path)}
         loader = AWQQuantLoader.for_model("org/model", revision=revision, **hub)
         assert loader is not None
-        loader.load("org/model", revision=revision, **hub)
+        overrides = {"rope_scaling": {"type": "longrope"}, "quantization_config": {}}
+        loader.load("org/model", revision=revision, config_overrides=overrides, **hub)
 
         download.assert_called_once_with(
             repo_id="org/model", filename="config.json", revision=revision, **hub
@@ -103,7 +104,8 @@ class TestConfigDetection:
         resolve.assert_called_once_with("org/model", revision=revision, **hub)
         assert load.call_args.args == (config_dir,)
         assert load.call_args.kwargs["model_config"] == {
-            "quantization_config": _AWQ_INNER
+            **overrides,
+            "quantization_config": _AWQ_INNER,
         }
 
     def test_returns_none_for_non_awq(self, tmp_path):

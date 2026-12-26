@@ -529,17 +529,27 @@ def test_store_cap_seeds_from_a_previous_run(tmp_path: Path) -> None:
         second.shutdown()
 
 
-def test_hybrid_layout_keeps_previous_files_under_the_cap(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ({"hybrid_layout": "old-layout"}, {"hybrid_layout": "new-layout"}),
+        ({}, {"longrope_short": True}),
+    ],
+    ids=["hybrid", "longrope"],
+)
+def test_layout_change_keeps_previous_files_under_the_cap(
+    tmp_path: Path, old: dict[str, object], new: dict[str, object]
+) -> None:
     cap = BLOCK / (1 << 30)
     key = _key(b"same prompt")
-    first = _tier(tmp_path, max_size_gib=cap, hybrid_layout="old-layout")
+    first = _tier(tmp_path, max_size_gib=cap, **old)
     try:
         _store_keys(first, [key])
         old_path = Path(first.file_mapper.get_file_name(key))
     finally:
         first.shutdown()
 
-    second = _tier(tmp_path, max_size_gib=cap, hybrid_layout="new-layout")
+    second = _tier(tmp_path, max_size_gib=cap, **new)
     try:
         assert _lookup(second, key, ReqContext(req_id="old")) is LookupResult.MISS
         _store_keys(second, [key])
@@ -678,5 +688,29 @@ def test_store_metrics_are_defined_and_reported(tmp_path: Path) -> None:
         assert stats._values[EVICTED_BLOCKS_METRIC][()] == 1
         # Counters are deltas: nothing new since the last report.
         assert EVICTED_BLOCKS_METRIC not in tier.get_stats()._values
+    finally:
+        tier.shutdown()
+
+
+def test_weights_namespace_ignores_dangling_safetensors_symlink(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unrelated dangling *.safetensors symlink must not crash startup or alter the namespace."""
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "model.safetensors").write_bytes(b"real weights")
+    baseline = fs_tier._weights_namespace(None, str(model_dir))
+
+    dangling = model_dir / "stale.safetensors"
+    dangling.symlink_to(tmp_path / "deleted.safetensors")
+    with caplog.at_level("WARNING", logger=fs_tier.logger.name):
+        assert fs_tier._weights_namespace(None, str(model_dir)) == baseline
+    assert f"Skipping unreadable weight entry {dangling}" in caplog.text
+
+    tier = _tier(tmp_path, checkpoint_dir=str(model_dir), max_size_gib=0)
+    try:
+        key = _key(b"dangling-symlink-block")
+        _store_keys(tier, [key])
+        assert _lookup(tier, key, ReqContext(req_id="probe")) is LookupResult.HIT
     finally:
         tier.shutdown()

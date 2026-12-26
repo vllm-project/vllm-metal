@@ -288,6 +288,9 @@ class ModelLifecycle:
                     request.gguf_source.weights_path if request.gguf_source else None
                 )
                 tier["checkpoint_dir"] = str(checkpoint_dir) if checkpoint_dir else None
+                tier["longrope_short"] = bool(
+                    self._model_adapter.longrope_overrides(request.model_config)
+                )
 
         self._install_generation_model(loaded_model, request)
 
@@ -494,6 +497,12 @@ class ModelLifecycle:
             in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
         hf_overrides = _extract_hf_overrides(model_config)
+        longrope_overrides = self._model_adapter.longrope_overrides(model_config)
+        config_overrides = (
+            _deep_merge_dicts(hf_overrides, longrope_overrides)
+            if hf_overrides and longrope_overrides
+            else (longrope_overrides or hf_overrides)
+        )
         if is_gguf:
             load_label = "GGUF model"
             model = self._load_gguf_text_model(
@@ -547,7 +556,7 @@ class ModelLifecycle:
                 revision=revision,
                 token=hub.token,
                 cache_dir=hub.cache_dir,
-                hf_overrides=hf_overrides,
+                config_overrides=config_overrides,
             )
 
         else:
@@ -558,7 +567,7 @@ class ModelLifecycle:
                 token=hub.token,
                 cache_dir=hub.cache_dir,
                 revision=revision,
-                hf_overrides=hf_overrides,
+                config_overrides=config_overrides,
             )
             if expert_cache_bytes:
                 model_dir = self._resolved_model_path
@@ -619,29 +628,24 @@ class ModelLifecycle:
         revision: str | None = None,
         token: str | bool | None = None,
         cache_dir: str | None = None,
-        hf_overrides: Mapping[str, Any] | None = None,
+        config_overrides: Mapping[str, Any] | None = None,
     ) -> Any:
         model_path = resolve_mlx_lm_model_path(
             model_name, revision=revision, token=token, cache_dir=cache_dir
         )
         self._resolved_model_path = model_path
         with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
-            if hf_overrides:
-                merged_overrides = _merged_mlx_lm_overrides(
-                    compatible_model_name, hf_overrides
-                )
-                return awq_loader.load(
-                    str(compatible_model_name),
-                    revision=revision,
-                    token=token,
-                    cache_dir=cache_dir,
-                    model_config=merged_overrides,
-                )
+            merged_overrides = (
+                _merged_mlx_lm_overrides(compatible_model_name, config_overrides)
+                if config_overrides
+                else None
+            )
             return awq_loader.load(
                 str(compatible_model_name),
                 revision=revision,
                 token=token,
                 cache_dir=cache_dir,
+                config_overrides=merged_overrides,
             )
 
     def _load_mlx_lm_text_model(
@@ -652,7 +656,7 @@ class ModelLifecycle:
         revision: str | None = None,
         token: str | bool | None = None,
         cache_dir: str | None = None,
-        hf_overrides: Mapping[str, Any] | None = None,
+        config_overrides: Mapping[str, Any] | None = None,
     ) -> Any:
         model_path = resolve_mlx_lm_model_path(
             model_name, revision=revision, token=token, cache_dir=cache_dir
@@ -663,15 +667,14 @@ class ModelLifecycle:
         # snapshot that is missing a file the loader never asked for.
         self._resolved_model_path = model_path
         with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
-            if hf_overrides:
-                merged_overrides = _merged_mlx_lm_overrides(
-                    compatible_model_name, hf_overrides
-                )
-                model, _ = mlx_lm_load_model(
-                    compatible_model_name, lazy=lazy, model_config=merged_overrides
-                )
-            else:
-                model, _ = mlx_lm_load_model(compatible_model_name, lazy=lazy)
+            merged_overrides = (
+                _merged_mlx_lm_overrides(compatible_model_name, config_overrides)
+                if config_overrides
+                else None
+            )
+            model, _ = mlx_lm_load_model(
+                compatible_model_name, lazy=lazy, model_config=merged_overrides
+            )
         return model
 
     def _install_generation_model(

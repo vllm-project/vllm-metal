@@ -95,7 +95,7 @@ class AWQQuantLoader:
         revision: str | None = None,
         token: str | bool | None = None,
         cache_dir: str | None = None,
-        model_config: Mapping[str, Any] | None = None,
+        config_overrides: Mapping[str, Any] | None = None,
     ) -> Any:
         """Run ``mlx_lm.utils.load_model`` with the normalized quant config.
 
@@ -112,12 +112,10 @@ class AWQQuantLoader:
         resolved_path = resolve_mlx_lm_model_path(
             model_path, revision=revision, token=token, cache_dir=cache_dir
         )
-        effective_config = (
-            {**model_config, **self._mlx_lm_model_config}
-            if model_config
-            else self._mlx_lm_model_config
+        model, _ = mlx_lm_load_model(
+            resolved_path,
+            model_config={**(config_overrides or {}), **self._mlx_lm_model_config},
         )
-        model, _ = mlx_lm_load_model(resolved_path, model_config=effective_config)
         return model
 
     # -- private helpers (owned by the loader, not module-level) -----------

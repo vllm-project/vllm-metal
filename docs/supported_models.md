@@ -204,10 +204,10 @@ and refuses image, video and audio input.
 | DeepSeek-R1-Distill-Qwen | ✅ | | GQA (paged) | ✅ | `mlx-community/DeepSeek-R1-Distill-Qwen-7B-3bit` |
 | Phi-4-mini | ✅ | | GQA packed qkv (paged) | ✅ | `microsoft/Phi-4-mini-instruct` |
 | Phi-3.5-mini | ✅ | | MHA packed qkv (paged) | ✅ | `mlx-community/Phi-3.5-mini-instruct-4bit` |
-| Qwen2.5 | ✅ | | GQA (paged) | ✅ | `mlx-community/Qwen2.5-7B-Instruct-4bit` |
+| Qwen2.5 | ✅ | 🔵 | GQA (paged) | ✅ | `mlx-community/Qwen2.5-7B-Instruct-4bit` |
 | Qwen2-7B | ✅ | | GQA (paged) | ✅ | `mlx-community/Qwen2-7B-Instruct-4bit` |
 | Yi-1.5-9B | ✅ | | GQA (paged, LlamaForCausalLM) | ✅ | `mlx-community/Yi-1.5-9B-Chat-4bit` |
-| SmolLM3-3B | ✅ | | GQA (paged) | ✅ | `mlx-community/SmolLM3-3B-4bit` |
+| SmolLM3-3B | ✅ | 🔵 | GQA (paged) | ✅ | `mlx-community/SmolLM3-3B-4bit` |
 | Granite 3.3 | 🔵 | | GQA (paged) | ✅ | `mlx-community/granite-3.3-8b-instruct-4bit` |
 | Granite 3.1 MoE | 🔵 | 🔵 | GQA (paged) | 🔵 | `ibm-granite/granite-3.1-1b-a400m-instruct` |
 | EXAONE 4.0 | 🔵 | | GQA (paged) | ✅ | `mlx-community/exaone-4.0-1.2b-4bit` |
@@ -220,7 +220,7 @@ and refuses image, video and audio input.
 | Muse Glimmer | 🔵 | | GQA + per-layer sliding window, gated attention with QK norm (paged) | ✅ | `meta-models/Muse-Glimmer-1.5-30B` |
 | Muse Spark | 🟡 | | GQA + per-layer sliding window, fused QKV and gate projection, gated attention with QK norm (paged) | Not verified | — |
 | Nanbeige 4.2 | 🔵 | | GQA, weight-tied looped decoder (paged) | ✅ | `mlx-community/Nanbeige4.2-3B-OptiQ-4bit` |
-| ERNIE 4.5 (dense) | ✅ | | GQA (paged) | ✅ | `baidu/ERNIE-4.5-0.3B-PT` |
+| ERNIE 4.5 (dense) | ✅ | 🔵 | GQA (paged) | ✅ | `baidu/ERNIE-4.5-0.3B-PT` |
 
 **Hunyuan on MPS:** use `--generation-config vllm` to override the checkpoint’s unsupported `repetition_penalty=1.05` default.
 
