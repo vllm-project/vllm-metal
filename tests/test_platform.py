@@ -931,7 +931,6 @@ class TestMetalPlatform:
         ):
             VllmConfig(watermark_config=WatermarkConfig(key=0))
 
-    @pytest.mark.parametrize("backend", ["mlx", "mps"])
     @pytest.mark.parametrize(
         "offload",
         [
@@ -939,26 +938,53 @@ class TestMetalPlatform:
             OffloadConfig(prefetch=PrefetchOffloadConfig(offload_group_size=4)),
         ],
     )
-    def test_metal_rejects_weight_offloading(
-        self, monkeypatch: pytest.MonkeyPatch, backend: str, offload: OffloadConfig
+    def test_mlx_rejects_weight_offloading(
+        self, monkeypatch: pytest.MonkeyPatch, offload: OffloadConfig
     ) -> None:
-        monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
         config = self._platform_config(model_config=SimpleNamespace())
         config.offload_config = offload
 
         with pytest.raises(NotImplementedError, match="weight offloading"):
             MetalPlatform.check_and_update_config(config)
 
-    @pytest.mark.parametrize("backend", ["mlx", "mps"])
-    def test_metal_rejects_dummy_load_format(
-        self, monkeypatch: pytest.MonkeyPatch, backend: str
+    def test_mlx_rejects_dummy_load_format(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
         config = self._platform_config(model_config=SimpleNamespace())
         config.load_config = LoadConfig(load_format="dummy")
 
         with pytest.raises(NotImplementedError, match="--load-format dummy"):
             MetalPlatform.check_and_update_config(config)
+
+    @pytest.mark.parametrize(
+        ("option", "value"),
+        [("cpu_offload_gb", 8), ("offload_group_size", 4), ("load_format", "dummy")],
+    )
+    def test_mps_preserves_upstream_loader_and_offload_config(
+        self, monkeypatch, tmp_path, option, value
+    ) -> None:
+        """MPS delegates loading and offloading to the upstream runner."""
+        monkeypatch.setitem(vars(platform_module.envs), "VLLM_METAL_BACKEND", "mps")
+        (tmp_path / "config.json").write_text(json.dumps(TINY_QWEN3_CONFIG))
+        config = EngineArgs(
+            model=str(tmp_path),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            max_model_len=128,
+            **{option: value},
+        ).create_engine_config()
+
+        assert config.parallel_config.worker_cls == (
+            "vllm_metal.pytorch_backend.worker.MPSWorker"
+        )
+        if option == "load_format":
+            assert config.load_config.load_format == value
+        elif option == "cpu_offload_gb":
+            assert config.offload_config.uva.cpu_offload_gb == value
+        else:
+            assert config.offload_config.prefetch.offload_group_size == value
 
     @pytest.mark.parametrize("quantization", ["fp8", "fp8_per_tensor", "mxfp4"])
     def test_mlx_rejects_online_quantization(self, monkeypatch, quantization):
