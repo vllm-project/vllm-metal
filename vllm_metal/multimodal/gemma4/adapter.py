@@ -51,6 +51,7 @@ class Gemma4VisionEncodeResult:
 
     hidden_states: mx.array
     deepstack_visual_embeds: Sequence[mx.array] | None = None
+    mrope_positions: None = None
 
 
 class Gemma4MultimodalAdapter:

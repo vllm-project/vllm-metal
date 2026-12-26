@@ -1240,6 +1240,29 @@ class TestBuildMultimodalAdapter:
         assert adapter is None
 
 
+class TestSupportsVideoPruning:
+    """The family's adapter class says whether it serves video pruning."""
+
+    @pytest.mark.parametrize(
+        ("hf_config", "expected"),
+        [
+            (SimpleNamespace(model_type="qwen3_5"), True),
+            (
+                SimpleNamespace(
+                    model_type="custom",
+                    architectures=["Qwen3VLForConditionalGeneration"],
+                ),
+                True,
+            ),
+            (SimpleNamespace(model_type="paddleocr_vl"), False),
+            (SimpleNamespace(model_type="lfm2_vl"), False),
+            (SimpleNamespace(model_type="llama"), False),
+        ],
+    )
+    def test_asks_the_family_adapter(self, hf_config: Any, expected: bool) -> None:
+        assert DefaultModelAdapter().supports_video_pruning(hf_config) is expected
+
+
 class TestResolveMaxHeadDim:
     """Tests for resolve_max_head_dim()."""
 

@@ -20,6 +20,7 @@ class Lfm3AudioEncodeResult:
 
     hidden_states: mx.array
     deepstack_visual_embeds: None = None
+    mrope_positions: None = None
 
 
 class Lfm3AudioMultimodalAdapter(LfmTextAdapter):

@@ -7,16 +7,22 @@ from types import SimpleNamespace
 from typing import Any
 
 import mlx.core as mx
+import numpy as np
 import pytest
 import torch
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
+from vllm.multimodal.video_prune import evs
 
 from vllm_metal.multimodal import (
     MultiModalFeatureSpec,
     PlaceholderRange,
     merge_multimodal_embeddings,
 )
-from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
+from vllm_metal.multimodal.mrope import place_encoder_mrope_positions
+from vllm_metal.multimodal.qwen3_vl import (
+    Qwen3VLMultimodalAdapter,
+    Qwen3VLVideoPruning,
+)
 from vllm_metal.multimodal.qwen3_vl.adapter import _VisionTokenIds
 from vllm_metal.tensor_bridge import torch_to_mlx
 
@@ -1251,6 +1257,312 @@ class TestAdapterCapabilities:
 
         adapter = Qwen3VLMultimodalAdapter(spatial_merge_size=2)
         assert text_path_selective_logits_allowed(True, adapter) is True
+
+
+class _TimestampTokenizer:
+    """Tokenizes ``"<X.X seconds>"`` into two ids, as a real tokenizer splits it."""
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        assert not add_special_tokens
+        seconds = float(text.strip("<>").split()[0])
+        return [100 + round(seconds * 10), 99]
+
+
+_PRUNE_TEXT, _PRUNE_VIDEO, _PRUNE_START, _PRUNE_END = 1, 3, 4, 5
+_PRUNE_GRID_THW = (4, 4, 4)  # four frames of 2x2 merged rows each
+_PRUNE_TIMESTAMPS = (0.5, 1.5, 2.5, 3.5)
+# Frame 0 always stays; the other frames keep only the rows that change.
+_PRUNE_CHANGED_ROWS = {4, 9, 11, 14}
+_PRUNE_KEEP = np.array([i < 4 or i in _PRUNE_CHANGED_ROWS for i in range(16)])
+
+
+def _pruning_video_hidden() -> mx.array:
+    """Each frame repeats the one before except the changed rows, which EVS
+    keeps because they differ from the same row of the previous frame."""
+    rng = np.random.default_rng(0)
+    hidden = rng.standard_normal((16, 8)).astype(np.float32)
+    for row in range(4, 16):
+        if row not in _PRUNE_CHANGED_ROWS:
+            hidden[row] = hidden[row - 4]
+    return mx.array(hidden)
+
+
+def _video_layout(
+    tokens_per_frame: list[int], timestamps: tuple[float, ...] = _PRUNE_TIMESTAMPS
+) -> list[int]:
+    from vllm.model_executor.models.qwen3_vl import Qwen3VLMultiModalProcessor
+
+    return Qwen3VLMultiModalProcessor.get_video_repl(
+        tokens_per_frame=tokens_per_frame,
+        timestamps=list(timestamps),
+        tokenizer=_TimestampTokenizer(),
+        vision_start_token_id=_PRUNE_START,
+        vision_end_token_id=_PRUNE_END,
+        video_token_id=_PRUNE_VIDEO,
+    ).full
+
+
+def _pruning_video_feature(
+    *,
+    offset: int,
+    length: int,
+    is_embed: torch.Tensor | None = None,
+    grid_thw: tuple[int, int, int] = _PRUNE_GRID_THW,
+    timestamps: tuple[float, ...] = _PRUNE_TIMESTAMPS,
+) -> MultiModalFeatureSpec:
+    field_config = MultiModalFieldConfig.batched("video", keep_on_cpu=True)
+    data = MultiModalKwargsItem(
+        {
+            "video_grid_thw": field_config.build_elems(
+                "video_grid_thw", torch.tensor([grid_thw])
+            )[0],
+            "pixel_values_videos": field_config.build_elems(
+                "pixel_values_videos", torch.zeros((1, 64, 8), dtype=torch.float32)
+            )[0],
+            "timestamps": field_config.build_elems(
+                "timestamps", torch.tensor([timestamps])
+            )[0],
+        }
+    )
+    return MultiModalFeatureSpec(
+        data=data,
+        modality="video",
+        identifier="video-pruned",
+        mm_position=PlaceholderRange(offset=offset, length=length, is_embed=is_embed),
+    )
+
+
+def _pruning_adapter(
+    rate: float | None, hidden: mx.array | None = None, *, deepstack: bool = True
+) -> Qwen3VLMultimodalAdapter:
+    if hidden is None:
+        hidden = _pruning_video_hidden()
+    return Qwen3VLMultimodalAdapter(
+        spatial_merge_size=_SPATIAL_MERGE_SIZE,
+        vision_tower=_RecordingVisionTower(
+            hidden_factory=lambda _: hidden,
+            deepstack_factory=lambda _: [hidden * 10] if deepstack else None,
+        ),
+        embed_tokens_fn=lambda ids: mx.broadcast_to(
+            ids[..., None].astype(mx.float32), (*ids.shape, 8)
+        ),
+        vision_token_ids=_VisionTokenIds(
+            video_token_id=_PRUNE_VIDEO,
+            vision_start_token_id=_PRUNE_START,
+            vision_end_token_id=_PRUNE_END,
+        ),
+        video_pruning=(
+            None
+            if rate is None
+            else Qwen3VLVideoPruning(
+                method="evs", rate=rate, tokenizer=_TimestampTokenizer()
+            )
+        ),
+    )
+
+
+class TestQwen3VLVideoPruning:
+    """``--video-pruning-rate`` (EVS) on the native Qwen3-VL path."""
+
+    def _pruned_prompt(self) -> tuple[list[int], MultiModalFeatureSpec]:
+        # vLLM's processor sizes the placeholder for the 8 kept rows and puts
+        # them all in the first frame.
+        lumped = _video_layout([8, 0, 0, 0])
+        tokens = [_PRUNE_TEXT] * 3 + lumped + [_PRUNE_TEXT] * 2
+        return tokens, _pruning_video_feature(offset=3, length=len(lumped))
+
+    def test_encode_lays_kept_rows_out_frame_by_frame(self) -> None:
+        """Each frame's kept rows sit between that frame's own timestamp and
+        delimiters, as vLLM's Qwen3-VL ``embed_multimodal`` lays them out."""
+        _, feature = self._pruned_prompt()
+        hidden = _pruning_video_hidden()
+
+        (result,) = _pruning_adapter(0.5).encode_multimodal([feature])
+
+        layout = _video_layout([4, 1, 2, 1])
+        assert result.hidden_states.shape == (len(layout), 8)
+        is_video = np.array(layout) == _PRUNE_VIDEO
+        rows = np.array(result.hidden_states)
+        np.testing.assert_array_equal(rows[is_video], np.array(hidden)[_PRUNE_KEEP])
+        np.testing.assert_array_equal(
+            rows[~is_video][:, 0], np.array(layout)[~is_video]
+        )
+        (deepstack,) = result.deepstack_visual_embeds
+        deepstack_rows = np.array(deepstack)
+        np.testing.assert_array_equal(
+            deepstack_rows[is_video], np.array(hidden * 10)[_PRUNE_KEEP]
+        )
+        assert not deepstack_rows[~is_video].any()
+
+    def test_positions_match_the_unpruned_video_minus_dropped_rows(self) -> None:
+        """EVS keeps every surviving token's unpruned M-RoPE position, so the
+        text after the video and the decode offset match the unpruned prompt."""
+        full = _video_layout([4, 4, 4, 4])
+        full_tokens = [_PRUNE_TEXT] * 3 + full + [_PRUNE_TEXT] * 2
+        full_feature = _pruning_video_feature(
+            offset=3, length=len(full), is_embed=torch.tensor(full) == _PRUNE_VIDEO
+        )
+        full_positions, _ = _pruning_adapter(None).get_mrope_input_positions(
+            full_tokens, [full_feature]
+        )
+        keep = np.array(full_tokens) != _PRUNE_VIDEO
+        keep[~keep] = _PRUNE_KEEP
+        expected = np.array(full_positions)[:, 0, keep]
+
+        tokens, feature = self._pruned_prompt()
+        adapter = _pruning_adapter(0.5)
+        outputs = {feature.identifier: adapter.encode_multimodal([feature])[0]}
+        prompt_positions, prompt_delta = adapter.get_mrope_input_positions(
+            tokens, [feature]
+        )
+        positions, delta = place_encoder_mrope_positions(
+            prompt_positions, [feature], outputs
+        )
+
+        np.testing.assert_array_equal(np.array(positions)[:, 0, :], expected)
+        assert delta == expected.max() + 1 - len(tokens)
+        # Without the encoder output (a prefix-cache hit) the text after the
+        # video, and so the decode offset, already agree.
+        tail = feature.mm_position.offset + feature.mm_position.length
+        np.testing.assert_array_equal(
+            np.array(prompt_positions)[:, 0, tail:], expected[:, tail:]
+        )
+        assert prompt_delta == delta
+
+    @pytest.mark.parametrize(
+        ("frames", "rows", "cols", "rate", "seed"),
+        [
+            (1, 1, 1, 0.5, 0),
+            (2, 2, 2, 0.5, 1),
+            (3, 3, 3, 0.05, 2),
+            (4, 2, 3, 0.25, 3),
+            (4, 3, 3, 0.75, 4),
+            (5, 1, 3, 0.9, 5),
+            (6, 2, 2, 0.4, 6),
+            (6, 3, 2, 0.6, 7),
+        ],
+    )
+    def test_kept_positions_are_unpruned_positions_minus_dropped_rows(
+        self, frames: int, rows: int, cols: int, rate: float, seed: int
+    ) -> None:
+        """Across grids and rates: every kept token keeps its unpruned M-RoPE
+        position, the text after the video follows the unpruned video, and the
+        first frame pair is always kept whole."""
+        grid = (frames, rows * _SPATIAL_MERGE_SIZE, cols * _SPATIAL_MERGE_SIZE)
+        per_frame = rows * cols
+        timestamps = tuple(0.5 + i for i in range(frames))
+        rng = np.random.default_rng(seed)
+        # Some rows repeat the frame before, as on a mostly static screen.
+        hidden_np = rng.standard_normal((frames * per_frame, 8)).astype(np.float32)
+        repeat = rng.random(frames * per_frame) < 0.5
+        for row in range(per_frame, frames * per_frame):
+            if repeat[row]:
+                hidden_np[row] = hidden_np[row - per_frame]
+        hidden = mx.array(hidden_np)
+
+        full = _video_layout([per_frame] * frames, timestamps)
+        full_tokens = [_PRUNE_TEXT] * 3 + full + [_PRUNE_TEXT] * 2
+        full_feature = _pruning_video_feature(
+            offset=3,
+            length=len(full),
+            is_embed=torch.tensor(full) == _PRUNE_VIDEO,
+            grid_thw=grid,
+            timestamps=timestamps,
+        )
+        full_positions, _ = _pruning_adapter(
+            None, hidden, deepstack=False
+        ).get_mrope_input_positions(full_tokens, [full_feature])
+
+        kept = evs.compute_retained_tokens_count(per_frame, frames, rate)
+        lumped = _video_layout([kept] + [0] * (frames - 1), timestamps)
+        tokens = [_PRUNE_TEXT] * 3 + lumped + [_PRUNE_TEXT] * 2
+        feature = _pruning_video_feature(
+            offset=3, length=len(lumped), grid_thw=grid, timestamps=timestamps
+        )
+        # No deepstack, so the test scores frames on exactly what the adapter
+        # does; repeated rows tie, and ties must break the same way.
+        adapter = _pruning_adapter(rate, hidden, deepstack=False)
+        (result,) = adapter.encode_multimodal([feature])
+        prompt_positions, prompt_delta = adapter.get_mrope_input_positions(
+            tokens, [feature]
+        )
+        positions, delta = place_encoder_mrope_positions(
+            prompt_positions, [feature], {feature.identifier: result}
+        )
+
+        keep = evs.compute_retention_mask(
+            torch.from_numpy(hidden_np), grid, _SPATIAL_MERGE_SIZE, rate
+        ).numpy()
+        assert keep[:per_frame].all()
+        assert keep.sum() == kept
+        keep_tokens = np.array(full_tokens) != _PRUNE_VIDEO
+        keep_tokens[~keep_tokens] = keep
+        expected = np.array(full_positions)[:, 0, keep_tokens]
+        np.testing.assert_array_equal(np.array(positions)[:, 0, :], expected)
+        assert delta == prompt_delta == expected.max() + 1 - len(tokens)
+        is_video = (
+            np.array(
+                _video_layout(
+                    keep.reshape(frames, per_frame).sum(axis=1).tolist(), timestamps
+                )
+            )
+            == _PRUNE_VIDEO
+        )
+        np.testing.assert_array_equal(
+            np.array(result.hidden_states)[is_video], hidden_np[keep]
+        )
+
+    def test_scores_frames_on_deepstack_features_too(self) -> None:
+        """vLLM scores frame similarity on the tower output with its deepstack
+        features concatenated, so a row that only changes there is kept."""
+        hidden = mx.zeros((16, 8)) + mx.arange(8, dtype=mx.float32)
+        changed = np.zeros((16, 8), dtype=np.float32)
+        changed[6:] = np.eye(8, dtype=np.float32)[0] * 5  # row 6 onwards
+        changed[7:] = 0  # only row 6 differs from its row in the frame before
+        deepstack = hidden + mx.array(changed)
+        adapter = _pruning_adapter(0.6875)  # keeps 5 of 16 rows
+        adapter._vision_tower = _RecordingVisionTower(
+            hidden_factory=lambda _: hidden, deepstack_factory=lambda _: [deepstack]
+        )
+        lumped = _video_layout([5, 0, 0, 0])
+        feature = _pruning_video_feature(offset=0, length=len(lumped))
+
+        (result,) = adapter.encode_multimodal([feature])
+
+        layout = np.array(_video_layout([4, 1, 0, 0]))
+        (residual,) = result.deepstack_visual_embeds
+        np.testing.assert_array_equal(
+            np.array(residual)[layout == _PRUNE_VIDEO],
+            np.array(deepstack)[[0, 1, 2, 3, 6]],
+        )
+
+    def test_rejects_a_placeholder_sized_for_another_rate(self) -> None:
+        tokens, feature = self._pruned_prompt()
+
+        with pytest.raises(ValueError, match="keeps 4 video tokens"):
+            _pruning_adapter(0.75).get_mrope_input_positions(tokens, [feature])
+
+    def test_rejects_encoding_into_a_placeholder_of_another_size(self) -> None:
+        _, feature = self._pruned_prompt()
+        short = _pruning_video_feature(offset=3, length=feature.mm_position.length - 1)
+
+        with pytest.raises(ValueError, match="placeholder holds"):
+            _pruning_adapter(0.5).encode_multimodal([short])
+
+    def test_images_keep_their_rows_when_video_pruning_is_on(self) -> None:
+        tower = _RecordingVisionTower()
+        adapter = Qwen3VLMultimodalAdapter(
+            spatial_merge_size=_SPATIAL_MERGE_SIZE,
+            vision_tower=tower,
+            video_pruning=Qwen3VLVideoPruning(
+                method="evs", rate=0.5, tokenizer=_TimestampTokenizer()
+            ),
+        )
+
+        (result,) = adapter.encode_multimodal([_vision_feature()])
+
+        assert result.hidden_states.shape == (4, 8)
+        assert result.mrope_positions is None
 
 
 _TINY_VOCAB = 64

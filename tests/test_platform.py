@@ -2351,6 +2351,41 @@ class TestMetalPlatform:
 
         assert multimodal_config.merge_mm_processor_kwargs({}) == {}
 
+    @pytest.mark.parametrize(
+        ("model_type", "accepted"),
+        [
+            ("qwen3_vl", True),
+            ("paddleocr_vl", False),
+        ],
+    )
+    def test_video_pruning_needs_the_native_qwen3_vl_adapter(
+        self, model_type: str, accepted: bool
+    ) -> None:
+        """Pruned placeholders only match the native Qwen3-VL adapter's rows."""
+        model_config = SimpleNamespace(
+            quantization=None,
+            enable_sleep_mode=False,
+            model="test-model",
+            tokenizer=None,
+            max_model_len=128,
+            multimodal_config=MultiModalConfig(video_pruning_rate=0.5),
+            hf_config=SimpleNamespace(model_type=model_type, architectures=[]),
+            is_hybrid=False,
+        )
+        reset_config()
+        try:
+            vllm_config = self._platform_config(
+                model_config=model_config,
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+            )
+            if accepted:
+                MetalPlatform.check_and_update_config(vllm_config)
+            else:
+                with pytest.raises(NotImplementedError, match="video-pruning-rate"):
+                    MetalPlatform.check_and_update_config(vllm_config)
+        finally:
+            reset_config()
+
     def test_synchronize_runs_mlx_barrier(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
