@@ -41,12 +41,13 @@ wins. Outputs are unaffected.
 
 ## PyTorch MPS Allocator Watermark
 
-On the PyTorch MPS backend each worker process defaults
-`PYTORCH_MPS_LOW_WATERMARK_RATIO` to its effective memory fraction
-(`--gpu-memory-utilization`), so PyTorch starts returning cached heaps once
-the pool passes the configured budget. Colocated Omni stages each use their
-own stage's fraction. PyTorch's own default is 1.4 times the recommended
-working set, which an 8 GB Mac cannot reach before Metal runs out of memory.
+With automatic KV cache sizing, each PyTorch MPS worker profiles a large
+scheduled forward and reserves memory for that step. The worker defaults
+`PYTORCH_MPS_LOW_WATERMARK_RATIO` to `0.01` so the profile and serving use
+request-sized heaps instead of grouping allocations into 1 GiB heaps.
+
+An explicit `--kv-cache-memory-bytes` skips this profile and keeps the
+worker's effective `--gpu-memory-utilization` as its low watermark.
 Exporting either `PYTORCH_MPS_LOW_WATERMARK_RATIO` or
 `PYTORCH_MPS_HIGH_WATERMARK_RATIO` yourself leaves both untouched.
 

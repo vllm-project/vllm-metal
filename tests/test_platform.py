@@ -2268,9 +2268,13 @@ class TestMetalPlatform:
         ],
         ids=["unset", "low-exported", "high-exported"],
     )
-    @pytest.mark.parametrize("budget", [0.5, None], ids=["budget-set", "budget-unset"])
-    def test_mps_worker_reclaims_cached_heaps_at_its_own_budget(
-        self, tmp_path, monkeypatch, exported, budget
+    @pytest.mark.parametrize(
+        ("budget", "cache_bytes"),
+        [(0.5, None), (None, None), (0.5, 64 << 20)],
+        ids=["budget-set", "budget-unset", "explicit-cache"],
+    )
+    def test_mps_worker_sets_the_allocator_watermark(
+        self, tmp_path, monkeypatch, exported, budget, cache_bytes
     ) -> None:
         from transformers import Qwen3Config
 
@@ -2288,6 +2292,7 @@ class TestMetalPlatform:
             skip_tokenizer_init=True,
             max_model_len=128,
             gpu_memory_utilization=budget,
+            kv_cache_memory_bytes=cache_bytes,
         ).create_engine_config()
         resolved = str(config.cache_config.resolved_gpu_memory_utilization)
 
@@ -2316,8 +2321,9 @@ class TestMetalPlatform:
             )
         )
         # An exported watermark always wins.
+        expected = "0.01" if cache_bytes is None else resolved
         assert watermarks() == (
-            exported or {"PYTORCH_MPS_LOW_WATERMARK_RATIO": resolved}
+            exported or {"PYTORCH_MPS_LOW_WATERMARK_RATIO": expected}
         )
 
     def test_kept_multimodal_config_normalizes_pixels_on_the_host(
