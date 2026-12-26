@@ -34,7 +34,7 @@ For speech and image generation and duplex conversations, see [Omni](omni.md).
 
 ## EAGLE3 speculative decoding
 
-Use a matching EAGLE3 draft with a dense FP16/BF16 text target and greedy requests:
+Use a matching EAGLE3 draft with a dense FP16/BF16 text target:
 
 ```bash
 VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
@@ -42,9 +42,10 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
   --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"use_local_argmax_reduction":true}'
 ```
 
-Output logprobs and structured outputs are supported. Parallel drafting,
-probabilistic sampling, and hybrid recurrent targets are not supported. Measure
-draft length on your workload; more draft tokens do not always improve throughput.
+Greedy and sampled requests, output logprobs, and structured outputs are
+supported. Drafts are always greedy: `draft_sample_method="probabilistic"`,
+parallel drafting, and hybrid recurrent targets are not supported. Measure draft
+length on your workload; more draft tokens do not always improve throughput.
 
 ## Speech-to-text (Whisper and Qwen3-ASR)
 

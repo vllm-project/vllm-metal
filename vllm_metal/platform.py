@@ -138,7 +138,6 @@ class MetalPlatform(Platform):
     _serves_diffusion: ClassVar[bool] = False
     # Its served canvas_length, recorded by _check_diffusion_config.
     _diffusion_canvas_length: ClassVar[int | None] = None
-    _mps_speculative: ClassVar[bool] = False
 
     # --- Ray distributed executor support (Phase 1) ---
     # Advertise the Apple GPU as a custom Ray resource named "mlx".  Because this
@@ -397,7 +396,6 @@ class MetalPlatform(Platform):
             unsupported_controls += [
                 name
                 for name, enabled in (
-                    ("temperature", params.temperature != 0 and cls._mps_speculative),
                     ("bad_words", bool(params.bad_words)),
                     ("logprob_token_ids", params.logprob_token_ids is not None),
                 )
@@ -698,7 +696,6 @@ class MetalPlatform(Platform):
         if backend == "mps" and model_config is not None:
             from vllm_metal.pytorch_backend.worker import configure_mps
 
-            cls._mps_speculative = vllm_config.speculative_config is not None
             configure_mps(
                 vllm_config,
                 omni=getattr(model_config, "model_stage", None) is not None,

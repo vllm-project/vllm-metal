@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MPS tensor operations for upstream MRv2's greedy EAGLE3 path.
+"""MPS tensor operations for upstream MRv2's EAGLE3 path with greedy drafts.
 
 The model, auxiliary-state extraction, proposal loop, verifier bookkeeping and
 cache management remain upstream. These replace its Triton-only device helpers.
@@ -8,6 +8,7 @@ cache management remain upstream. These replace its Triton-only device helpers.
 import torch
 
 from vllm_metal.pytorch_backend.input_ops import token_rows
+from vllm_metal.pytorch_backend.sampling import gumbel_sample
 
 
 def prepare_prefill_inputs(
@@ -103,11 +104,21 @@ def rejection_sample(
     synthetic_conditional_rates=None,
     **kwargs,
 ):
-    # Greedy verification accepts only the consecutive matching draft prefix,
-    # then emits the target's correction (or its bonus token if all matched).
+    # Drafts are greedy, so q is one-hot at the draft token d. Accepting d with
+    # probability p(d), else resampling from p without d, is the same as drawing
+    # from p and accepting when the draw is d. Temperature 0 draws the argmax.
+    drawn = gumbel_sample(
+        logits,
+        expanded_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=False,
+        is_drafting=False,
+    )
     cols = torch.arange(num_steps + 1, device=logits.device)
     rows = (cu[:-1, None] + cols).long().clamp_max(logits.shape[0] - 1)
-    target = logits.argmax(-1)[rows]
+    target = drawn[rows]
     proposed = draft_tokens[(rows[:, :-1] + 1).clamp_max(logits.shape[0] - 1)]
     matches = (target[:, :-1] == proposed) & (cols[:-1] < cu.diff()[:, None] - 1)
     count = matches.to(torch.int32).cumprod(1).sum(1).to(torch.int32) + 1

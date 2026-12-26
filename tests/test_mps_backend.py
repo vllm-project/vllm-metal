@@ -892,6 +892,78 @@ def _check_chunked_verification(logprobs):
         assert chunked_scores.cu_num_generated_tokens == scores.cu_num_generated_tokens
 
 
+def test_sampled_verification_preserves_target_distribution(mps_worker):
+    mps_worker.run(_check_sampled_verification)
+
+
+def _check_sampled_verification():
+    """Drive upstream RejectionSampler with greedy drafts at temperature > 0."""
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+    register_kernel_overrides()
+    install()
+    device = torch.device("mps")
+    n = 4096
+    state = RequestState(n, 64, 16, 0, 64, device)
+    state.prefill_len.np[:] = 10
+    state.prefill_len.copy_to_uva()
+    config = SimpleNamespace(reasoning_config=None, speculative_config=None)
+    sampler = Sampler(config, n, 5, device, state)
+    for slot in range(n):
+        sampler.add_request(slot, SamplingParams(temperature=0.5, top_k=4, seed=slot))
+    sampler.apply_staged_writes()
+    verifier = RejectionSampler(
+        sampler,
+        SimpleNamespace(
+            num_speculative_tokens=2,
+            enable_adaptive_verification=False,
+            rejection_sample_method="standard",
+            fly_entropy_threshold=0.3,
+            fly_entropy_top_k=3,
+        ),
+        device,
+    )
+    # Token 4 always falls outside top-k.
+    probs = torch.tensor(
+        [[0.4, 0.3, 0.2, 0.1, 0], [0.1, 0.2, 0.3, 0.4, 0], [0.25, 0.25, 0.4, 0.1, 0]]
+    )
+    logits = (0.5 * probs.log()).clamp_min(-5).to(device).repeat(n, 1)
+    first_draft, second_draft = 1, 2
+    slots = np.arange(n)
+    mapping = torch.arange(n, dtype=torch.int32, device=device)
+    cu_np = np.arange(0, 3 * n + 1, 3, dtype=np.int32)
+    batch = SimpleNamespace(
+        num_reqs=n,
+        input_ids=torch.tensor([0, first_draft, second_draft], device=device).repeat(n),
+        positions=torch.tensor([10, 11, 12], device=device).repeat(n),
+        logits_indices=torch.arange(3 * n, device=device),
+        idx_mapping=mapping,
+        idx_mapping_np=slots,
+        expanded_idx_mapping=mapping.repeat_interleave(3),
+        expanded_local_pos=torch.tensor([0, 1, 2], device=device).repeat(n),
+        cu_num_logits=torch.tensor(cu_np, device=device),
+        cu_num_logits_np=cu_np,
+        seq_lens=torch.full((n,), 13, dtype=torch.int32, device=device),
+        seq_lens_cpu_upper_bound=torch.full((n,), 13),
+    )
+    output = verifier(logits, batch)
+    tokens = output.sampled_token_ids.cpu()
+    count = output.num_sampled.cpu()
+
+    # A draft is accepted exactly when the target draws it.
+    assert torch.equal((tokens >= 0).sum(1), count)
+    assert torch.equal(count > 1, tokens[:, 0] == first_draft)
+    assert torch.equal(count > 2, tokens[:, 1] == second_draft)
+    for step, expected in enumerate(probs):
+        drawn = tokens[count > step, step]
+        rates = torch.bincount(drawn, minlength=5) / len(drawn)
+        # At least five standard errors.
+        atol = 2.5 / len(drawn) ** 0.5
+        torch.testing.assert_close(rates, expected, atol=atol, rtol=0)
+
+
 def test_eagle3_draft_decode_inputs_run_on_mps(mps_worker):
     mps_worker.run(_check_eagle3_draft_decode_inputs)
 
