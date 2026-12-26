@@ -147,7 +147,7 @@ PLE_STATE_KIND = StateKindSpec(
 )
 
 
-QWEN4_FAMILY = StateFamilySpec(label="qwen4", supports_prefix_caching=False)
+QWEN4_FAMILY = StateFamilySpec(label="qwen4", supports_prefix_caching=True)
 
 
 def build_qwen4_hybrid_plan(
