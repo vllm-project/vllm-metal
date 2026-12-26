@@ -17,9 +17,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheTensor,
     MambaSpec,
-    ManagerConfig,
 )
 
+from tests.stub_runner import make_cache_groups
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
@@ -56,30 +56,8 @@ def make_storage(num_blocks=4, *, with_state=True):
     attention = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
     )
-    state = MambaSpec(
-        block_size=16,
-        shapes=((2, 4), (1, 4, 32)),
-        dtypes=(torch.float16, torch.float32),
-        page_size_padded=attention.page_size_bytes,
-    )
     page = attention.page_size_bytes
-    groups = [
-        KVCacheGroup(
-            dict.fromkeys(["a0", "a1"], attention),
-            ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
-            attention.block_size,
-        )
-    ]
-    if with_state:
-        groups.append(
-            KVCacheGroup(
-                dict.fromkeys(["s0", "s1"], state),
-                ManagerConfig(
-                    MambaManager, MambaManager.Params(enable_prefix_caching=True)
-                ),
-                state.block_size,
-            )
-        )
+    groups = make_cache_groups(attention, ("a0", "a1"), with_state=with_state)
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_groups=groups,

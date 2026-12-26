@@ -9,12 +9,9 @@ from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.worker.workspace import init_workspace_manager
 
 from vllm_metal.pytorch_backend.attention import MPSAttentionBackend
-from vllm_metal.pytorch_backend.mps_ops import _load_mps_module
 from vllm_metal.pytorch_backend.runner import MPSModelRunner
 from vllm_metal.v1.worker import MetalWorker, init_worker_distributed_environment
 
-# PyTorch's MPS allocator rounds large heaps up to this size (kRoundLarge).
-_MPS_HEAP_ALIGNMENT = 2 << 20
 _MPS_WATERMARK_ENVS = (
     "PYTORCH_MPS_LOW_WATERMARK_RATIO",
     "PYTORCH_MPS_HIGH_WATERMARK_RATIO",
@@ -124,19 +121,12 @@ class MPSWorker(MetalWorker):
     def determine_available_memory(self):
         torch.mps.synchronize()
         torch.mps.empty_cache()
-        # Upstream backs all KV layers with one MPS buffer. PyTorch requires
-        # size < maxBufferLength, after rounding up to the heap alignment.
-        # TODO: total KV capacity should not be capped by one buffer; this is a
-        # current limitation of the Apple Silicon MPS path.
-        limit = _load_mps_module().max_buffer_length()
-        max_buffer = (limit - 1) // _MPS_HEAP_ALIGNMENT * _MPS_HEAP_ALIGNMENT
+        # The split KV cache allocator places layer regions in separate Metal
+        # buffers, so the budget is bounded by the working set rather than by
+        # one maxBufferLength allocation. A single layer region still has to
+        # fit in one buffer; allocation checks that.
         requested = self.cache_config.kv_cache_memory_bytes
         if requested is not None:
-            if requested > max_buffer:
-                raise ValueError(
-                    f"--kv-cache-memory-bytes={requested} does not fit in one "
-                    f"MPS buffer; use at most {max_buffer} bytes on this device."
-                )
             return requested
         hf = self.model_config.hf_text_config
         hidden_size = self.model_config.get_hidden_size()
@@ -167,7 +157,7 @@ class MPSWorker(MetalWorker):
             raise ValueError(
                 "MPS model and activation allowance exceed the memory budget"
             )
-        return min(available, max_buffer)
+        return available
 
     def synchronize_device(self):
         torch.mps.synchronize()
