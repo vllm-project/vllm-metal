@@ -1394,8 +1394,7 @@ class MetalModelRunner:
         elif spec.method == "ngram":
             from vllm_metal.v1.spec_decode.ngram_proposer import NgramProposer
 
-            # N-gram drafts from token history alone.
-            self._drafter = NgramProposer.build(
+            self._drafter = NgramProposer(
                 vllm_config=self.vllm_config,
                 controller=self._spec_decode_controller,
             )

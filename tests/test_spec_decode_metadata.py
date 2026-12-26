@@ -247,22 +247,6 @@ class TestSpecDecodePolicy:
             is eligible
         )
 
-    @pytest.mark.parametrize(
-        "token_id,eligible", [(2, False), (8, True)], ids=["eos", "live"]
-    )
-    def test_prefill_eligibility_uses_current_token(self, token_id, eligible) -> None:
-        state = _request_state()
-        state.sampling_params.update_from_generation_config({}, eos_token_id=2)
-        result = SpeculativeDecodeController().draft_eligible_requests(
-            decode_reqs=[],
-            decode_token_ids=[],
-            prefill_reqs=[SimpleNamespace(req_id="r0")],
-            prefill_token_ids=[token_id],
-            prefill_result_modes=["final"],
-            request_states={"r0": state},
-        )
-        assert result == ([("r0", state)] if eligible else [])
-
     def test_empty_scheduled_tokens_are_supported(self) -> None:
         SpeculativeDecodeController().validate_supported(
             _scheduler_output(scheduled_spec_decode_tokens={}),

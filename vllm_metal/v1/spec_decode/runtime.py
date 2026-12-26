@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
 
     from vllm_metal.v1.model_runner import RequestState
+    from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
 class _PagedDecodeStateLike(Protocol):
@@ -361,50 +362,33 @@ class SpeculativeDecodeController:
 
     def draft_eligible_requests(
         self,
-        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
-        decode_token_ids: Sequence[Sequence[int]],
-        prefill_reqs: Sequence[_SpecDecodePrefillLike],
-        prefill_token_ids: Sequence[int],
-        prefill_result_modes: Sequence[str],
-        request_states: Mapping[str, _SpecDecodeRequestStateLike],
-    ) -> Sequence[tuple[str, RequestState]]:
-        """Filter ``ctx`` to requests eligible for drafting this step.
-
-        Shared eligibility filter for block-draft, draft-model and n-gram
-        proposers: skip decode rows that did not sample this step, skip
-        finished or non-greedy requests via :meth:`can_draft_greedy`, skip
-        intermediate prefill chunks, and de-duplicate prefill rows whose
-        ``req_id`` was already admitted through decode.
-
-        Callers post-process the returned pairs (e.g. the draft-model
-        proposer maps each to its per-step ingest plan and drops rows with
-        no newly-committed tokens), but the eligibility decisions live here
-        so the proposers cannot drift out of sync.
-        """
+        ctx: ProposeContext,
+    ) -> list[tuple[str, RequestState]]:
+        """Filter ``ctx`` to requests eligible for drafting this step."""
         eligible: list[tuple[str, RequestState]] = []
         seen: set[str] = set()
 
         for (req_id, state), sampled_ids in zip(
-            decode_reqs, decode_token_ids, strict=True
+            ctx.decode_reqs, ctx.decode_token_ids, strict=True
         ):
             if not sampled_ids:
                 continue
             if not self.can_draft_greedy(req_id, state, sampled_ids):
                 continue
-            eligible.append((req_id, state))  # type: ignore[arg-type]
+            eligible.append((req_id, state))
             seen.add(req_id)
 
         for i, (prefill, result_mode) in enumerate(
-            zip(prefill_reqs, prefill_result_modes, strict=True)
+            zip(ctx.prefill_reqs, ctx.prefill_result_modes, strict=True)
         ):
             if result_mode == "intermediate" or prefill.req_id in seen:
                 continue
-            state = request_states.get(prefill.req_id)
+            state = ctx.request_states.get(prefill.req_id)
             if state is None or not self.can_draft_greedy(
-                prefill.req_id, state, (prefill_token_ids[i],)
+                prefill.req_id, state, (ctx.prefill_token_ids[i],)
             ):
                 continue
-            eligible.append((prefill.req_id, state))  # type: ignore[arg-type]
+            eligible.append((prefill.req_id, state))
 
         return eligible
 

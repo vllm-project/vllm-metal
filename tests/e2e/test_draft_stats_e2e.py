@@ -253,17 +253,8 @@ def _run_controlled_recovery(batch_size, path):
 
             def propose(ctx):
                 req_ids, drafts = [], []
-                for (
-                    req_id,
-                    state,
-                ) in runner._spec_decode_controller.draft_eligible_requests(
-                    ctx.decode_reqs,
-                    ctx.decode_token_ids,
-                    ctx.prefill_reqs,
-                    ctx.prefill_token_ids,
-                    ctx.prefill_result_modes,
-                    ctx.request_states,
-                ):
+                eligible = runner._spec_decode_controller.draft_eligible_requests(ctx)
+                for req_id, state in eligible:
                     offset = state.generated_tokens
                     if offset == 37:
                         continue
