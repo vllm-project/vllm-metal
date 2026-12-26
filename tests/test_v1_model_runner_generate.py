@@ -3534,6 +3534,36 @@ class TestPipelineGateSpecDecodeDerivation:
         assert decision.eligible is True
         assert decision.reason == "eligible"
 
+    @pytest.mark.parametrize(
+        ("mrope_position_delta", "requires_explicit_positions"),
+        [(-2, False), (None, True)],
+        ids=["mm-request", "text-on-explicit-position-adapter"],
+    )
+    def test_decode_through_the_mm_forward_is_eligible(
+        self, mrope_position_delta: int | None, requires_explicit_positions: bool
+    ) -> None:
+        # M-RoPE decode positions come from the cache position and the stored
+        # delta, so the step does not need the previous token's value.
+        runner = self._runner(drafter=None)
+        runner._multimodal_adapter = SimpleNamespace(
+            forward_ready=True,
+            requires_explicit_positions=requires_explicit_positions,
+        )
+        runner._request_states = {
+            "r0": mr.RequestState(
+                token_ids=[1, 7],
+                prompt_len=1,
+                sampling_params=SamplingParams(temperature=0.0),
+                generator=None,
+                generated_tokens=1,
+                mrope_position_delta=mrope_position_delta,
+            )
+        }
+
+        decision = runner._evaluate_pipeline_gate(self._cached_decode_output("r0"))
+
+        assert decision.reason == "eligible"
+
     @pytest.mark.parametrize("backend", ["mp", "ray", "external_launcher", None])
     def test_non_uniproc_executor_backend_disables_pipeline(self, backend) -> None:
         # Arrange — the pipeline's pending state assumes the in-process
