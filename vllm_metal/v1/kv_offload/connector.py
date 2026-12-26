@@ -40,7 +40,7 @@ logger = init_logger(__name__)
 
 
 def _distinct_specs(group: KVCacheGroup) -> tuple[KVCacheSpec, ...]:
-    """The group's distinct specs; vLLM 0.36 drops ``KVCacheGroup.distinct_specs``."""
+    """The group's distinct specs, in layer order."""
     return tuple(dict.fromkeys(group.kv_cache_specs.values()))
 
 
