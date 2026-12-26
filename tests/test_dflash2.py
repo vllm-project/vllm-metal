@@ -231,7 +231,7 @@ def _assert_paged_matches_mlx_vlm(
 
 
 def test_parser_accepts_vllm_serialized_inkling2_target():
-    """vLLM 0.35 serializes the target as inkling2_model with an unpadded vocab_size."""
+    """vLLM serializes the target as inkling2_model with an unpadded vocab_size."""
     target = Inkling2LoopMMConfig(**_tiny_raw_config()).to_dict()
     assert target["text_config"]["model_type"] == "inkling2_model"
     assert target["text_config"]["vocab_size"] == 80

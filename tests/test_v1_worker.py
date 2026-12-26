@@ -18,8 +18,8 @@ import vllm.v1.worker.worker_base as worker_base  # noqa: E402
 from vllm.config import AttentionConfig, CacheConfig, VllmConfig  # noqa: E402
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout  # noqa: E402
 from vllm.v1.core.kv_cache_planning import (  # noqa: E402
-    get_kv_cache_configs,
     get_kv_cache_groups,
+    plan_kv_cache,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager  # noqa: E402
 from vllm.v1.executor.abstract import UniProcExecutor  # noqa: E402
@@ -763,12 +763,12 @@ class TestPagedAttentionPlanDiagnostics:
 
         available_memory = worker.determine_available_memory()
         groups = get_kv_cache_groups(config, worker.get_kv_cache_layer_configs())
-        kv_config = get_kv_cache_configs(
+        kv_config = plan_kv_cache(
             config,
             [worker.get_kv_cache_layer_configs()],
             [available_memory],
             groups,
-        )[0]
+        )[1][0]
         kv_config.kv_cache_layout = config.cache_config.kv_cache_layout
         worker.initialize_from_config(kv_config)
 

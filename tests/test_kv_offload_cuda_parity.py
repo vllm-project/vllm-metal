@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
+from vllm.v1.kv_offload.cpu.rows import TensorRows
+from vllm.v1.kv_offload.cpu.worker import compute_sub_block_ptrs
 
 from tests.kv_offload_helpers import (
     device_ptrs,
@@ -46,7 +47,7 @@ def _expected_offsets(
     cpu_tensor = torch.from_numpy(rows)
     ptrs = np.empty(count, dtype=np.uint64)
     compute_sub_block_ptrs(
-        np.asarray(cpu_blocks), factor, ptrs, cpu_tensor, skip_count=skip
+        np.asarray(cpu_blocks), factor, ptrs, TensorRows.of(cpu_tensor), skip_count=skip
     )
     return (ptrs - np.uint64(cpu_tensor.data_ptr())).astype(np.int64)
 

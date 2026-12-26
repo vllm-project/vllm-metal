@@ -905,6 +905,7 @@ def test_remote_load_source_rejects_gemma4_moe_before_download(
         "model_type": "gemma4",
         "architectures": ["Gemma4ForConditionalGeneration"],
         "text_config": _TINY_CONFIG,
+        "vision_config": {},
         **moe_config,
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
