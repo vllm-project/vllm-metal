@@ -220,6 +220,49 @@ def apply_packed_rope(
     return rotated_q, rotated_k
 
 
+_NYTRO_POSITIONS_FN = None
+_NYTRO_POSITIONS_LOADED = False
+
+
+def _load_nytro_positions():
+    """Optionally load a SHA-256-verified Nytro C11 position-buffer kernel."""
+    global _NYTRO_POSITIONS_FN, _NYTRO_POSITIONS_LOADED
+    if _NYTRO_POSITIONS_LOADED:
+        return _NYTRO_POSITIONS_FN
+    _NYTRO_POSITIONS_LOADED = True
+    import ctypes
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+
+    raw_dir = os.environ.get("VLLM_METAL_NYTRO_POSITIONS_DIR", "").strip()
+    if not raw_dir:
+        return None
+    try:
+        d = Path(raw_dir)
+        manifest = json.loads((d / "positions.native-manifest.json").read_text(encoding="utf-8"))
+        for field, filename in (
+            ("pyvir", "positions.pyvir"),
+            ("pyrcert", "positions.pyrcert"),
+            ("shared_lib", manifest["shared_lib"]),
+        ):
+            if hashlib.sha256((d / filename).read_bytes()).hexdigest() != manifest[f"{field}_sha256"]:
+                return None
+        lib = ctypes.CDLL(str(d / manifest["shared_lib"]))
+        fn = lib.positions_positions_rt
+        fn.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+        fn.restype = ctypes.c_int
+        _NYTRO_POSITIONS_FN = fn
+    except Exception:
+        _NYTRO_POSITIONS_FN = None
+    return _NYTRO_POSITIONS_FN
+
+
 def _packed_mrope_positions(
     cu_seqlens: list[int],
     offsets: list[int] | None,
@@ -235,6 +278,20 @@ def _packed_mrope_positions(
     lengths = [cu_seqlens[i + 1] - cu_seqlens[i] for i in range(segment_count)]
     starts = offsets if offsets is not None else [0] * segment_count
     if positions is None or all(p is None for p in positions):
+        nytro_fn = _load_nytro_positions()
+        if nytro_fn is not None and segment_count == 128 and all(n == 128 for n in lengths):
+            import ctypes
+
+            starts_arr = np.asarray(starts, dtype=np.int32)
+            flat = np.empty((16384,), dtype=np.int32)
+            ret = ctypes.c_int64()
+            rc = nytro_fn(
+                starts_arr.ctypes.data, starts_arr.size,
+                flat.ctypes.data, flat.size,
+                ctypes.byref(ret),
+            )
+            if rc == 0 and ret.value == flat.size:
+                return mx.broadcast_to(mx.array(flat)[None, None, :], (3, 1, flat.size))
         ranges = [
             np.arange(start, start + n, dtype=np.int32)
             for start, n in zip(starts, lengths, strict=True)
