@@ -27,14 +27,32 @@ from vllm_metal.metal import _read_v2_metal_source, get_ops
 logger = init_logger(__name__)
 
 _SPARSE_ATTENTION_SOURCE = _read_v2_metal_source("qsa_sparse_attention.metal")
+_SPARSE_ATTENTION_MMA_SOURCE = _read_v2_metal_source("qsa_sparse_attention_mma.metal")
 _SIMD_SIZE = 32
+_MMA_BLOCK_H = 8
+_MMA_D_SPLIT = 4
+_MMA_MIN_GQA = 4
+_MMA_MIN_TGS = 64
+_MMA_MAX_SHMEM_BYTES = 32768
+_MMA_HEADER = """#include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+template <typename V, typename T>
+inline void qsa_load_vec(threadgroup T* dst, const device T* src) {
+  *reinterpret_cast<threadgroup V*>(dst) = *reinterpret_cast<const device V*>(src);
+}
+template <typename V, typename T>
+inline void qsa_load_vec(threadgroup T* dst, const constant T* src) {
+  *reinterpret_cast<threadgroup V*>(dst) = *reinterpret_cast<const constant V*>(src);
+}
+"""
 QSA_KERNEL_HEAD_SIZES = (64, 96, 128, 192, 256, 512)
 
 
 @cache
-def _sparse_attention_kernel() -> Any:
+def _sparse_attention_kernel(mma: bool = False) -> Any:
     return mx.fast.metal_kernel(
-        name="qsa_sparse_attention",
+        name="qsa_sparse_attention_mma" if mma else "qsa_sparse_attention",
         input_names=[
             "queries",
             "k_cache",
@@ -46,8 +64,12 @@ def _sparse_attention_kernel() -> Any:
             "scale",
         ],
         output_names=["out"],
-        header="#include <metal_simdgroup>\nusing namespace metal;\n",
-        source=_SPARSE_ATTENTION_SOURCE,
+        header=(
+            _MMA_HEADER
+            if mma
+            else "#include <metal_simdgroup>\nusing namespace metal;\n"
+        ),
+        source=_SPARSE_ATTENTION_MMA_SOURCE if mma else _SPARSE_ATTENTION_SOURCE,
         ensure_row_contiguous=False,
     )
 
@@ -55,6 +77,26 @@ def _sparse_attention_kernel() -> Any:
 @lru_cache(maxsize=8)
 def _scale_array(scale: float) -> mx.array:
     return mx.array([scale], dtype=mx.float32)
+
+
+def _mma_tile_kv(head_dim: int) -> int:
+    """Largest KV tile (16 or 8) whose K/V staging and S exchange fit in 32 KiB."""
+    shmem_16 = 2 * 16 * (head_dim + 8) * 2 + _MMA_D_SPLIT * 2 * 256 + 16
+    return 16 if shmem_16 <= _MMA_MAX_SHMEM_BYTES else 8
+
+
+def _use_mma_kernel(queries: mx.array, kv_heads: int) -> bool:
+    """Use the 8x8 MMA kernel once GQA fills half the tile and grid saturates GPUs."""
+    rows, q_heads, head_dim = queries.shape
+    gqa = q_heads // kv_heads
+    if (
+        queries.dtype not in (mx.float16, mx.bfloat16)
+        or gqa < _MMA_MIN_GQA
+        or head_dim % (_MMA_D_SPLIT * 8) != 0
+    ):
+        return False
+    tiles_per_row = kv_heads * ((gqa + _MMA_BLOCK_H - 1) // _MMA_BLOCK_H)
+    return rows * tiles_per_row >= _MMA_MIN_TGS
 
 
 def _pick_heads_per_tg(
@@ -91,32 +133,49 @@ def paged_qsa_attention(
     """
     rows, q_heads, head_dim = queries.shape
     _, block_size, kv_heads, _ = k_cache.shape
+    gqa = q_heads // kv_heads
+    inputs = [
+        mx.contiguous(queries),
+        k_cache,
+        v_cache,
+        mx.contiguous(block_tables),
+        mx.contiguous(row_requests),
+        mx.contiguous(selected_groups),
+        mx.contiguous(query_ends),
+        _scale_array(scale),
+    ]
+    template: list[tuple[str, Any]] = [
+        ("T", queries.dtype),
+        ("D_SIZE", head_dim),
+        ("NUM_Q_HEADS", q_heads),
+        ("NUM_KV_HEADS", kv_heads),
+        ("GQA_FACTOR", gqa),
+        ("GROUP", group_size),
+        ("BLOCK_SIZE", block_size),
+        ("TOPK_GROUPS", selected_groups.shape[-1]),
+    ]
+    if _use_mma_kernel(queries, kv_heads):
+        tiles_per_row = kv_heads * ((gqa + _MMA_BLOCK_H - 1) // _MMA_BLOCK_H)
+        threads = _SIMD_SIZE * _MMA_D_SPLIT
+        return _sparse_attention_kernel(mma=True)(
+            inputs=inputs,
+            template=[*template, ("TILE_KV", _mma_tile_kv(head_dim))],
+            grid=(threads, rows, tiles_per_row),
+            threadgroup=(threads, 1, 1),
+            output_shapes=[queries.shape],
+            output_dtypes=[queries.dtype],
+        )[0]
+
     heads_per_tg = _pick_heads_per_tg(queries.shape, kv_heads, num_decode_tokens)
     # Wide accumulators can lower the pipeline's thread limit below 1024.
     # Use two logical KV stripes per SIMD group to preserve reduction order.
     simdgroups = 16 if head_dim * heads_per_tg > 256 else 32
     threads = _SIMD_SIZE * simdgroups
     return _sparse_attention_kernel()(
-        inputs=[
-            mx.contiguous(queries),
-            k_cache,
-            v_cache,
-            mx.contiguous(block_tables),
-            mx.contiguous(row_requests),
-            mx.contiguous(selected_groups),
-            mx.contiguous(query_ends),
-            _scale_array(scale),
-        ],
+        inputs=inputs,
         template=[
-            ("T", queries.dtype),
-            ("D_SIZE", head_dim),
-            ("NUM_Q_HEADS", q_heads),
-            ("NUM_KV_HEADS", kv_heads),
-            ("GQA_FACTOR", q_heads // kv_heads),
+            *template,
             ("HEADS_PER_TG", heads_per_tg),
-            ("GROUP", group_size),
-            ("BLOCK_SIZE", block_size),
-            ("TOPK_GROUPS", selected_groups.shape[-1]),
             ("SIMD_SIZE", _SIMD_SIZE),
             ("NUM_SIMDGROUPS", simdgroups),
         ],

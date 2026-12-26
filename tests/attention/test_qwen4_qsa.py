@@ -39,7 +39,9 @@ from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
 from vllm_metal.attention.impls.qsa import (
     QSAPagedAttentionWrapper,
+    _mma_tile_kv,
     _pick_heads_per_tg,
+    _use_mma_kernel,
     paged_qsa_attention,
 )
 from vllm_metal.attention.impls.qsa_indexer import PagedQSAIndexer, QSAStepPlan
@@ -496,11 +498,16 @@ class TestQSASparseAttention:
     # (context length, scheduler blocks) for a decode request and a prefill one.
     REQUESTS = ((3001, [5, 2, 7]), (2202, [1, 8, 0]))
     # Decode rows with tails 1, 0, 3, 2, then prefill rows across the bound.
-    ROWS = ((0, 3000), (0, 2999), (0, 2998), (0, 2997)) + tuple(
-        (1, p) for p in range(1600, 2202)
-    )
+    DECODE_ROWS = ((0, 3000), (0, 2999), (0, 2998), (0, 2997))
+    ROWS = DECODE_ROWS + tuple((1, p) for p in range(1600, 2202))
 
-    def _launch(self, dtype: mx.Dtype):
+    def _launch(
+        self,
+        dtype: mx.Dtype,
+        rows: tuple[tuple[int, int], ...] = ROWS,
+        *,
+        num_decode_tokens: int = 4,
+    ):
         mx.random.seed(3)
         kv_cache = _bind_kv_pages(
             MLX_TO_TORCH_DTYPE[dtype],
@@ -523,7 +530,7 @@ class TestQSASparseAttention:
                 keys, values, keys_cache, values_cache, slots
             )
             contexts.append((keys, values))
-        complete = mx.array([(p + 1) // 4 for _, p in self.ROWS], dtype=mx.int32)
+        complete = mx.array([(p + 1) // 4 for _, p in rows], dtype=mx.int32)
         picks = mx.stack(
             [
                 mx.random.permutation(max(int(c), 512))[:512].astype(mx.int32)
@@ -533,9 +540,9 @@ class TestQSASparseAttention:
             ]
         )
         selected = mx.sort(mx.where(picks < complete[:, None], picks, -1), axis=-1)
-        queries = mx.random.normal((len(self.ROWS), 16, 256)).astype(dtype)
-        query_ends = mx.array([p + 1 for _, p in self.ROWS], dtype=mx.int32)
-        row_requests = mx.array([r for r, _ in self.ROWS], dtype=mx.int32)
+        queries = mx.random.normal((len(rows), 16, 256)).astype(dtype)
+        query_ends = mx.array([p + 1 for _, p in rows], dtype=mx.int32)
+        row_requests = mx.array([r for r, _ in rows], dtype=mx.int32)
         out = paged_qsa_attention(
             queries,
             keys_cache,
@@ -546,7 +553,7 @@ class TestQSASparseAttention:
             query_ends,
             scale=256**-0.5,
             group_size=4,
-            num_decode_tokens=4,
+            num_decode_tokens=num_decode_tokens,
         )
         return out, contexts, queries, selected, query_ends, row_requests
 
@@ -557,26 +564,56 @@ class TestQSASparseAttention:
         assert _pick_heads_per_tg((3, 6, 256), kv_heads=2, num_decode_tokens=0) == 1
         assert _pick_heads_per_tg((3, 16, 512), kv_heads=2, num_decode_tokens=0) == 1
 
-    @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-    def test_rows_equal_mlx_vlm_kernel_bit_for_bit(self, dtype: mx.Dtype) -> None:
-        out, contexts, queries, selected, query_ends, row_requests = self._launch(dtype)
-        expected = []
-        for request, (keys, values) in enumerate(contexts):
-            rows = mx.array(np.flatnonzero(np.array(row_requests) == request))
-            expected.append(
-                qsa_sparse_attention(
-                    queries[rows].transpose(1, 0, 2)[None],
-                    keys.transpose(1, 0, 2)[None],
-                    values.transpose(1, 0, 2)[None],
-                    selected[rows][None],
-                    query_ends[rows][None],
-                    scale=256**-0.5,
-                    block_size=4,
-                    allow_sparse_decode=True,
-                )[0].transpose(1, 0, 2)
-            )
+    def test_mma_admission(self) -> None:
+        assert _use_mma_kernel(mx.zeros((32, 16, 256), dtype=mx.bfloat16), kv_heads=2)
+        assert _use_mma_kernel(mx.zeros((32, 8, 512), dtype=mx.float16), kv_heads=2)
+        assert not _use_mma_kernel(
+            mx.zeros((16, 16, 256), dtype=mx.bfloat16), kv_heads=2
+        )
+        assert not _use_mma_kernel(
+            mx.zeros((64, 4, 256), dtype=mx.bfloat16), kv_heads=2
+        )
+        assert not _use_mma_kernel(
+            mx.zeros((64, 16, 256), dtype=mx.float32), kv_heads=2
+        )
+        assert _mma_tile_kv(256) == 16
+        assert _mma_tile_kv(512) == 8
 
-        assert mx.array_equal(out, mx.concatenate(expected))
+    @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+    def test_rows_match_mlx_vlm_kernel(self, dtype: mx.Dtype) -> None:
+        # Small decode batch stays on the vector kernel (bitwise match);
+        # prefill-sized batch routes through the 8x8 MMA kernel.
+        for rows, bitwise in ((self.DECODE_ROWS, True), (self.ROWS, False)):
+            out, contexts, queries, selected, query_ends, row_requests = self._launch(
+                dtype, rows, num_decode_tokens=4
+            )
+            expected = []
+            for request, (keys, values) in enumerate(contexts):
+                req_rows = mx.array(np.flatnonzero(np.array(row_requests) == request))
+                if req_rows.size == 0:
+                    continue
+                expected.append(
+                    qsa_sparse_attention(
+                        queries[req_rows].transpose(1, 0, 2)[None],
+                        keys.transpose(1, 0, 2)[None],
+                        values.transpose(1, 0, 2)[None],
+                        selected[req_rows][None],
+                        query_ends[req_rows][None],
+                        scale=256**-0.5,
+                        block_size=4,
+                        allow_sparse_decode=True,
+                    )[0].transpose(1, 0, 2)
+                )
+            ref = mx.concatenate(expected)
+            if bitwise:
+                assert mx.array_equal(out, ref)
+            else:
+                atol = 2e-3 if dtype == mx.bfloat16 else 5e-4
+                np.testing.assert_allclose(
+                    np.array(out.astype(mx.float32)),
+                    np.array(ref.astype(mx.float32)),
+                    atol=atol,
+                )
 
     def test_f32_rows_match_float64_attention(self) -> None:
         out, contexts, queries, selected, query_ends, row_requests = self._launch(
