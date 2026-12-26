@@ -14,9 +14,12 @@ then resolves step ``k`` with a pure wait.
 
 Invariants the runner must keep (pinned by tests):
 
-- ``submit()`` happens only on gate-eligible steps: pure decode, batch-wide
-  native greedy or native random sampling (including seeded requests), no
-  spec/structured-output/pooling/PP/mm work in flight.
+- ``submit()`` defers single-token native greedy or random decode. Only
+  greedy decode can share a deferred step with cached text chunks. Finishing
+  prompts join the pending rows so they can decode on the next step.
+  When a sample is pending, the mixed gate can admit one new greedy
+  text prompt that fits entirely in the current step.
+  No spec/structured-output/pooling/PP/mm work may be in flight.
 - All value-independent bookkeeping (placeholder append, ``generated_tokens``,
   seq-len advance) is done by the runner BEFORE ``submit()``; ``resolve()``
   only backfills token values through direct ``RequestState`` references and
@@ -41,6 +44,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import KVConnectorOutput
 
+    from vllm_metal.v1.mixed_decode import MixedDecodePlan
     from vllm_metal.v1.model_runner import RequestState, _ExecutionBatch
     from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
@@ -99,12 +103,14 @@ class SchedulerStepShape:
     # against its pending rows (a cached request can re-enter after being
     # absent from the previous step and then has no pending row).
     decode_req_ids: tuple[str, ...]
+    mixed_plan: MixedDecodePlan | None = None
 
     def block_reason(self) -> str | None:
         """First step-shape fact that rules the pipeline out, or ``None``."""
+        mixed = self.has_prefill_phase_requests and self.mixed_plan is not None
         blockers = (
-            (self.has_new_requests, "new requests scheduled"),
-            (self.has_prefill_phase_requests, "prefill-phase requests"),
+            (self.has_new_requests and not mixed, "new requests scheduled"),
+            (self.has_prefill_phase_requests and not mixed, "prefill-phase requests"),
             (self.has_preempted_requests, "preempted requests"),
             (self.has_encoder_inputs, "encoder inputs scheduled"),
             (self.has_spec_tokens, "speculative decode"),
@@ -143,6 +149,7 @@ class PipelineGateDecision:
 
     eligible: bool
     reason: str
+    mixed_plan: MixedDecodePlan | None = None
 
 
 @dataclass(frozen=True)
@@ -212,7 +219,7 @@ class DecodePipeline:
         self._pending_serial = 0
         self._resolved: tuple[int, ModelRunnerOutput] | None = None
         self._rows: dict[str, int] = {}
-        self._step_eligible = False
+        self._decision = PipelineGateDecision(False, "no active step")
 
     def evaluate_gate(
         self,
@@ -236,7 +243,9 @@ class DecodePipeline:
         ):
             if reason is not None:
                 return PipelineGateDecision(eligible=False, reason=reason)
-        return PipelineGateDecision(eligible=True, reason="eligible")
+        return PipelineGateDecision(
+            eligible=True, reason="eligible", mixed_plan=step.mixed_plan
+        )
 
     def _pending_coverage_reason(self, step: SchedulerStepShape) -> str | None:
         """Block a step whose decode membership exceeds the pending rows.
@@ -257,13 +266,13 @@ class DecodePipeline:
         Must run before the runner mutates any request state for the new
         step, so the synchronous path never sees a pending placeholder.
         """
-        self._step_eligible = decision.eligible
+        self._decision = decision
         if not decision.eligible:
             self.barrier()
 
     def submit(self, step: PendingSampleStep) -> MetalAsyncModelRunnerOutput:
         """Register a deferred step and return its async output wrapper."""
-        if not self._step_eligible:
+        if not self._decision.eligible:
             raise RuntimeError(
                 "DecodePipeline.submit called on a gate-ineligible step; "
                 "the runner must route ineligible steps through the "
@@ -297,10 +306,10 @@ class DecodePipeline:
         Returns ``None`` when there is no pending step or the current step is
         ineligible — the caller then assembles host token ids as before. On an
         eligible step with a pending predecessor, every decode segment must map
-        to a pending row (the gate guarantees membership can only shrink).
+        to a pending row, including any prompt that just finished.
         """
         pending = self._pending
-        if pending is None or not self._step_eligible or not decode_segments:
+        if pending is None or not self._decision.eligible or not decode_segments:
             return None
 
         perm: list[int] = []
@@ -356,7 +365,11 @@ class DecodePipeline:
 
     @property
     def step_eligible(self) -> bool:
-        return self._step_eligible
+        return self._decision.eligible
+
+    @property
+    def mixed_plan(self) -> MixedDecodePlan | None:
+        return self._decision.mixed_plan
 
     def _resolve_pending(self) -> None:
         """Wait for the pending tokens and materialize the step output."""

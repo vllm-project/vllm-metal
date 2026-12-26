@@ -92,6 +92,12 @@ from vllm_metal.v1.decode_pipeline import (
 )
 from vllm_metal.v1.diffusion import DiffusionGemmaRuntime, validate_diffusion_model
 from vllm_metal.v1.lora import EncoderLoRATarget, MetalLoRARuntime
+from vllm_metal.v1.mixed_decode import (
+    bounded_qsa_completion,
+    is_qwen4_text_path,
+    needs_gdn_flush,
+    plan_mixed_decode,
+)
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import (
     DefaultModelAdapter,
@@ -392,6 +398,8 @@ class _PagedForwardState(NamedTuple):
     # forward was available (skip-sampling is decoupled from skip-projection
     # so unsupported models cannot advance seeded RNG on a discarded token).
     intermediate_only: bool = False
+    bounded_qsa: bool = False
+    finish_mixed: bool = False
 
 
 class MetalModelRunner:
@@ -402,6 +410,7 @@ class MetalModelRunner:
 
     # Class-level defaults so stub runners built via __new__ are safe on
     # paths that check connector state.
+    _mixed_selective_logits: bool = False
     _kv_connector_driver: KVConnector | None = None
     _kv_step_finished_req_ids: set[str] | None = None
     _expert_store: "ExpertStore | None" = None
@@ -734,14 +743,22 @@ class MetalModelRunner:
         # Probed here because it runs an isolated one-token forward, which is
         # only safe before a paged context is installed. PP takes another
         # forward branch that never requests selection.
-        self._selective_logits_supported = (
+        text_selection = text_path_selective_logits_allowed(
+            self._is_vlm, self._multimodal_adapter
+        )
+        mixed_selection = (
+            envs.VLLM_METAL_MIXED_DECODE_PIPELINE
+            and envs.VLLM_METAL_DECODE_PIPELINE
+            and is_qwen4_text_path(self)
+        )
+        can_select = (
             self.pp is None
-            and text_path_selective_logits_allowed(
-                self._is_vlm, self._multimodal_adapter
-            )
+            and (text_selection or mixed_selection)
             and not self._lora.enabled
             and self._model_adapter.supports_selective_logits(self._forward_model)
         )
+        self._selective_logits_supported = can_select and text_selection
+        self._mixed_selective_logits = can_select and mixed_selection
         if self._is_pooling:
             self._model_lifecycle.install_pooling_backend()
 
@@ -953,7 +970,14 @@ class MetalModelRunner:
         prefill_ends = cu_seqlens[num_decode_segments + 1 :]
         num_decode_rows = decode_bounds[-1]
         num_selected = num_decode_rows + len(prefill_ends)
-        if not self._selective_logits_supported or num_selected == cu_seqlens[-1]:
+        mixed_selection = (
+            self._mixed_selective_logits
+            and num_decode_segments > 0
+            and self._decode_pipeline.step_eligible
+        )
+        if num_selected == cu_seqlens[-1] or not (
+            self._selective_logits_supported or mixed_selection
+        ):
             return _PagedLogitsLayout(None, cu_seqlens)
         return _PagedLogitsLayout(
             mx.array(
@@ -1650,9 +1674,13 @@ class MetalModelRunner:
                 decode_segments
             )
             if pipeline_input_ids is not None and prefill_reqs:
-                raise RuntimeError(
-                    "Pipelined decode input assembled on a step with prefill "
-                    "work — the pipeline gate desynced from the batch."
+                # Only the decode prefix has pending tokens. Keep it on the
+                # device and append the prompt suffix in the original KV order.
+                prompt_ids = mx.array(
+                    [all_token_ids[num_decode_tokens:]], dtype=mx.int32
+                )
+                pipeline_input_ids = mx.concatenate(
+                    [pipeline_input_ids, prompt_ids], axis=1
                 )
             input_ids = (
                 pipeline_input_ids
@@ -1765,7 +1793,8 @@ class MetalModelRunner:
         finally:
             clear_context()
 
-        # Submit to GPU — returns immediately, GPU runs in background.
+        finish_mixed = False
+        # Submit the forward and its cache updates before waiting.
         if has_pooling_work:
             assert pooling_hidden_states is not None
             self._submit_paged_forward_outputs(pooling_hidden_states)
@@ -1787,7 +1816,18 @@ class MetalModelRunner:
             forward_outputs.extend(target_aux_hidden_states)
             if target_hidden_states is not None:
                 forward_outputs.append(target_hidden_states)
+            mixed = self._decode_pipeline.mixed_plan
+            marker = None
+            if mixed is not None:
+                finish_mixed = mixed.finish_prefill
+                marker = mixed.marker_after_forward(self)
+            if marker is not None:
+                # Capture this layer's write before the runtime makes the
+                # entire cache depend on the final forward outputs.
+                mx.async_eval(marker)
             self._submit_paged_forward_outputs(*forward_outputs)
+            if marker is not None:
+                mx.eval(marker)
 
         # `cu_seqlens` keeps describing the packed hidden states, which the
         # pooler and the Gemma4 MTP proposer index; `logits_layout.cu_seqlens`
@@ -1807,6 +1847,10 @@ class MetalModelRunner:
             num_decode_tokens=num_decode_tokens,
             mm_prefill_deltas=mm_prefill_deltas,
             intermediate_only=intermediate_only,
+            finish_mixed=finish_mixed,
+            bounded_qsa=bounded_qsa_completion(
+                ctx, self._decode_pipeline.step_eligible, prefill_reqs
+            ),
         )
 
     def _evaluate_pipeline_gate(
@@ -1851,7 +1895,20 @@ class MetalModelRunner:
                 self.vllm_config.parallel_config.distributed_executor_backend == "uni"
             ),
         )
+        greedy = not states_missing and SamplingBatch.params_allow_native_greedy(
+            decode_params, decode_output_lengths
+        )
+        mixed = None
+        if has_prefill_phase and capabilities.pipeline_enabled:
+            all_greedy = greedy and len(decode_params) == len(decode_req_ids)
+            if (
+                all_greedy
+                and envs.VLLM_METAL_MIXED_DECODE_PIPELINE
+                and not has_kv_transfer_group()
+            ):
+                mixed = plan_mixed_decode(self, scheduler_output, len(decode_req_ids))
         step = SchedulerStepShape(
+            mixed_plan=mixed,
             has_new_requests=(
                 bool(scheduler_output.scheduled_new_reqs) or states_missing
             ),
@@ -1866,12 +1923,7 @@ class MetalModelRunner:
             decode_req_ids=tuple(decode_req_ids),
         )
         sampling = SamplingShape(
-            native_greedy=(
-                not states_missing
-                and SamplingBatch.params_allow_native_greedy(
-                    decode_params, decode_output_lengths
-                )
-            ),
+            native_greedy=greedy,
             native_random=(
                 self._native_sampling_enabled
                 and not states_missing
@@ -1911,6 +1963,10 @@ class MetalModelRunner:
         banned = mx.zeros((logits.shape[-1],), dtype=mx.bool_)
         banned[self._masked_token_ids] = True
         return mx.where(banned, -float("inf"), logits)
+
+    def _advance_prefill_seq_lens(self, prefill_reqs: list[PrefillRequest]) -> None:
+        for pr in prefill_reqs:
+            self._paged_request_seq_lens[pr.req_id] = pr.start_pos + len(pr.token_ids)
 
     def _sample_paged_batch(
         self,
@@ -1987,10 +2043,7 @@ class MetalModelRunner:
                 logits_cu_seqlens,
                 num_decode_segments,
             )
-            for pr in prefill_reqs:
-                self._paged_request_seq_lens[pr.req_id] = pr.start_pos + len(
-                    pr.token_ids
-                )
+            self._advance_prefill_seq_lens(prefill_reqs)
             return batch, scheduler_output
 
         # ---- wait for MLX forward to complete ----
@@ -2129,9 +2182,7 @@ class MetalModelRunner:
                 len(state.token_ids) - len(sampled_ids) - 1,
             ) + len(sampled_ids)
 
-        # ---- update prefill seq lens ----
-        for pr in prefill_reqs:
-            self._paged_request_seq_lens[pr.req_id] = pr.start_pos + len(pr.token_ids)
+        self._advance_prefill_seq_lens(prefill_reqs)
 
         # ---- roll hybrid GDN state back to the accepted depth ----
         # The verify forward staged each GDN layer's span-final state as a
@@ -3239,6 +3290,11 @@ class MetalModelRunner:
         self._collect_cached_requests(batch, cached_reqs, scheduler_output)
 
         if self._paged_attention_runtime is not None and batch.has_paged_work():
+            if evicted_req_ids and needs_gdn_flush(self, batch):
+                # Release marks the previous state for a synchronous flush.
+                # Drain it before this forward updates the same arrays, so
+                # returning the preceding sample need not wait for both.
+                self._paged_attention_runtime.materialize_pending_state()
             prefill_pack = self._build_prefill_pack(batch)
             self._lora.prepare_step(
                 self._paged_lora_routing(batch.paged_decode_reqs, prefill_pack)
@@ -3355,11 +3411,13 @@ class MetalModelRunner:
         self._execute_model_state = None
         batch = paged_state.batch
         decode_reqs = paged_state.decode_reqs
-        if paged_state.prefill_reqs or paged_state.num_decode_tokens != len(
-            decode_reqs
+        if (
+            not decode_reqs
+            or paged_state.num_decode_tokens != len(decode_reqs)
+            or len(batch.paged_prefill_entries) != len(paged_state.prefill_reqs)
         ):
             raise RuntimeError(
-                "Deferred sampling requires a pure single-token decode batch "
+                "Deferred sampling requires single-token decode and aligned prefills "
                 f"(prefills={len(paged_state.prefill_reqs)}, "
                 f"decode_tokens={paged_state.num_decode_tokens}, "
                 f"decode_reqs={len(decode_reqs)}) — gate desync."
@@ -3368,29 +3426,66 @@ class MetalModelRunner:
         assert logits is not None
         self._draft_token_ids = None
 
+        sample_reqs = decode_reqs
+        output_lengths = [state.generated_tokens for _, state in decode_reqs]
+        sample_logits = logits[0, : len(decode_reqs), :]
+        # Only completing prompts need logits. Most mixed steps keep the
+        # decode prefix as a view and never build a gather index.
+        rows: list[int] = []
+        for i, entry in enumerate(batch.paged_prefill_entries):
+            if entry.result_mode == "intermediate":
+                continue
+            if not rows:
+                rows = list(range(len(decode_reqs)))
+                sample_reqs = list(decode_reqs)
+            req_id = entry.prefill.req_id
+            prompt_state = self._request_states[req_id]
+            sample_reqs.append((req_id, prompt_state))
+            output_lengths.append(len(prompt_state.token_ids) - prompt_state.prompt_len)
+            rows.append(paged_state.logits_cu_seqlens[len(decode_reqs) + i + 1] - 1)
+        if rows:
+            if rows[-1] == len(rows) - 1:
+                sample_logits = logits[0, : len(rows), :]
+            else:
+                sample_logits = logits[0, mx.array(rows, dtype=mx.int32), :]
+
         tokens = SamplingBatch.native_sample_tokens(
-            self._mask_sampling_logits(logits[0, : len(decode_reqs), :]),
-            [state.sampling_params for _, state in decode_reqs],
+            self._mask_sampling_logits(sample_logits),
+            [state.sampling_params for _, state in sample_reqs],
             next_native_rng_key=(
                 self._next_native_sample_key if self._native_sampling_enabled else None
             ),
-            output_lengths=[state.generated_tokens for _, state in decode_reqs],
+            output_lengths=output_lengths,
         )
         # Submit now: the token buffer is scheduled right after this step's
         # forward and ahead of the next step's encode, so the deferred
         # resolve is a pure wait on already-queued GPU work.
-        mx.async_eval(tokens)
+        if rows and (paged_state.bounded_qsa or paged_state.finish_mixed):
+            # Bounded QSA already synchronized within the forward. Other
+            # eligible prefills progressively waited on their KV writes.
+            # Finish the short tail before switching to pure decode.
+            mx.eval(tokens)
+        else:
+            mx.async_eval(tokens)
+
+        if paged_state.prefill_reqs:
+            # _collect_prefill_chunk already reserved their empty output slots.
+            self._advance_prefill_seq_lens(paged_state.prefill_reqs)
 
         entries: list[PendingBackfillEntry] = []
-        for row, (req_id, state) in enumerate(decode_reqs):
+        for row, (req_id, state) in enumerate(sample_reqs):
             state.token_ids.append(PENDING_TOKEN_PLACEHOLDER)
-            state.generated_tokens += 1
-            # Same seq-len advance as the synchronous path (one new token);
-            # the .get default matches its post-append equation.
-            self._paged_request_seq_lens[req_id] = (
-                self._paged_request_seq_lens.get(req_id, len(state.token_ids) - 2) + 1
-            )
-            output_idx = batch.add_output(req_id, [])
+            if row < len(decode_reqs):
+                state.generated_tokens += 1
+                self._paged_request_seq_lens[req_id] = (
+                    self._paged_request_seq_lens.get(req_id, len(state.token_ids) - 2)
+                    + 1
+                )
+                output_idx = batch.add_output(req_id, [])
+            else:
+                # A readmitted prompt can include a replayed generated suffix.
+                state.generated_tokens = len(state.token_ids) - state.prompt_len
+                output_idx = batch.req_id_to_index[req_id]
             entries.append(
                 PendingBackfillEntry(
                     req_id=req_id,

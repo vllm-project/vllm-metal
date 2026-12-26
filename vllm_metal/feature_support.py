@@ -16,6 +16,7 @@ from collections.abc import Collection
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from vllm_metal import envs
 from vllm_metal.config import moe_expert_cache_bytes
 
 if TYPE_CHECKING:
@@ -32,6 +33,7 @@ class Mode(Enum):
     TURBOQUANT = "TurboQuant"
     KV_OFFLOAD = "KV offloading"
     MASKED_TOKEN_IDS = "masked token ids"
+    MIXED_DECODE_PIPELINE = "mixed decode pipelining"
     # Both a feature of the generate runner and a path for the features above.
     PIPELINE_PARALLEL = "pipeline parallelism"
     DATA_PARALLEL = "data parallelism"
@@ -84,6 +86,8 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
     # The diffusion sampler does not apply the mask, and pipeline parallelism
     # is untested with it.
     Mode.MASKED_TOKEN_IDS: frozenset({Mode.MPS, Mode.DATA_PARALLEL}),
+    # The one-step sample queue belongs to the single-process MLX runner.
+    Mode.MIXED_DECODE_PIPELINE: frozenset(),
     # Stages slice the generate runner's layers; no other runner has a split
     # path. Under data parallelism each replica would need its own ring
     # bootstrap and ports.
@@ -114,6 +118,9 @@ def active_modes(
         Mode.TURBOQUANT: turboquant,
         Mode.KV_OFFLOAD: kv_offloading_requested(vllm_config),
         Mode.MASKED_TOKEN_IDS: bool(getattr(model_config, "masked_token_ids", None)),
+        Mode.MIXED_DECODE_PIPELINE: (
+            envs.VLLM_METAL_DECODE_PIPELINE and envs.VLLM_METAL_MIXED_DECODE_PIPELINE
+        ),
         Mode.PIPELINE_PARALLEL: parallel_config.pipeline_parallel_size > 1,
         Mode.DATA_PARALLEL: parallel_config.data_parallel_size > 1,
         Mode.DIFFUSION: serves_diffusion,
