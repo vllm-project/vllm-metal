@@ -2154,6 +2154,30 @@ class TestMetalPlatform:
             MetalPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
+        ("omni", "worker_type", "accepted"),
+        [(True, "generation", True), (True, "ar", False), (False, None, False)],
+        ids=["omni-generation", "omni-ar", "not-omni"],
+    )
+    def test_mps_accepts_fp32_only_for_omni_generation_stages(
+        self, omni: bool, worker_type: str | None, accepted: bool
+    ) -> None:
+        """Generation stages skip paged attention, whose kernels take fp16/bf16."""
+        from vllm_metal.pytorch_backend.worker import configure_mps
+
+        vllm_config = self._stt_mps_config(
+            model="ResembleAI/chatterbox-turbo", model_type="chatterbox"
+        )
+        vllm_config.model_config.dtype = torch.float32
+        vllm_config.model_config.worker_type = worker_type
+        if accepted:
+            configure_mps(vllm_config, omni=omni)
+        else:
+            with pytest.raises(
+                NotImplementedError, match="fp32 for an Omni generation"
+            ):
+                configure_mps(vllm_config, omni=omni)
+
+    @pytest.mark.parametrize(
         ("mode", "quantization", "hf_fields", "should_clear"),
         [
             (None, None, {"model_type": "gemma4"}, True),

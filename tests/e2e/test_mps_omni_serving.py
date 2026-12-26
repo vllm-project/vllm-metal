@@ -1,35 +1,54 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional real HTTP regression using a local Qwen3-TTS CustomVoice checkpoint."""
+"""Optional real HTTP regressions using local Omni speech checkpoints."""
 
 import asyncio
 import base64
 import importlib.util
+import io
 import json
 import os
 import socket
 import subprocess
 import sys
 import time
+import wave
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
 import torch
 
-MODEL = os.environ.get("QWEN3_TTS_TEST_MODEL")
 pytestmark = [
     pytest.mark.slow,
     pytest.mark.skipif(
-        not MODEL
-        or not torch.backends.mps.is_available()
+        not torch.backends.mps.is_available()
         or importlib.util.find_spec("vllm_omni") is None,
-        reason="Requires MPS, the Omni extra, and QWEN3_TTS_TEST_MODEL (CustomVoice)",
+        reason="Requires MPS and the Omni extra",
     ),
 ]
 
+QWEN3_TTS = ("QWEN3_TTS_TEST_MODEL", "qwen3_tts_mps")
+# A profile of None serves with vLLM-Omni's own deploy file.
+CHATTERBOX_TURBO = ("CHATTERBOX_TURBO_TEST_MODEL", "chatterbox_turbo_mps")
+PHONON = ("PHONON_TEST_MODEL", None)
+
 
 @pytest.fixture(scope="module")
-def speech_server(tmp_path_factory):
+def speech_server(tmp_path_factory, request):
+    model_env, profile = request.param
+    model = os.environ.get(model_env)
+    if not model:
+        pytest.skip(f"Set {model_env} to a local checkpoint")
+    deploy = []
+    if profile is not None:
+        deploy = [
+            "--deploy-config",
+            str(
+                Path(__file__).resolve().parents[2]
+                / f"vllm_metal/pytorch_backend/deploy/{profile}.yaml"
+            ),
+        ]
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -49,13 +68,9 @@ def speech_server(tmp_path_factory):
                 "-m",
                 "vllm_omni.entrypoints.cli.main",
                 "serve",
-                MODEL,
+                model,
                 "--omni",
-                "--deploy-config",
-                str(
-                    Path(__file__).resolve().parents[2]
-                    / "vllm_metal/pytorch_backend/deploy/qwen3_tts_mps.yaml"
-                ),
+                *deploy,
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -103,6 +118,7 @@ def speech_request(index):
     }
 
 
+@pytest.mark.parametrize("speech_server", [QWEN3_TTS], indirect=True, ids=["qwen3-tts"])
 @pytest.mark.parametrize("concurrency,temperature", [(1, 0), (4, 0), (8, 0), (1, 0.9)])
 async def test_speech_streams_complete_for_concurrent_requests(
     speech_server, concurrency, temperature
@@ -130,5 +146,38 @@ async def test_speech_streams_complete_for_concurrent_requests(
             assert audio
             assert events.count("speech.audio.delta") > 1
             assert events[-1] == "speech.audio.done"
+
+        await asyncio.gather(*(generate(index) for index in range(concurrency)))
+
+
+@pytest.mark.parametrize(
+    "speech_server",
+    [CHATTERBOX_TURBO, PHONON],
+    indirect=True,
+    ids=["chatterbox-turbo", "phonon"],
+)
+@pytest.mark.parametrize("concurrency", [1, 4, 8])
+async def test_default_voice_returns_audible_wav_for_concurrent_requests(
+    speech_server, concurrency
+):
+    """Each request returns a nonempty 24 kHz WAV that is neither silent nor NaN."""
+    async with httpx.AsyncClient(timeout=300, trust_env=False) as client:
+
+        async def generate(index):
+            response = await client.post(
+                f"{speech_server}/v1/audio/speech",
+                json={
+                    "input": speech_request(index)["input"],
+                    "voice": "default",
+                    "response_format": "wav",
+                },
+            )
+            assert response.status_code == 200, response.text
+            with wave.open(io.BytesIO(response.content)) as audio:
+                assert audio.getframerate() == 24000
+                frames = audio.readframes(audio.getnframes())
+            samples = np.frombuffer(frames, dtype=np.int16)
+            assert samples.size > 24000 // 2
+            assert np.abs(samples).max() > 100
 
         await asyncio.gather(*(generate(index) for index in range(concurrency)))

@@ -1,0 +1,53 @@
+# Chatterbox Turbo on MPS: T3 (GPT-2) in BF16 -> S3Gen flow + HiFT vocoder.
+# Derived from vLLM-Omni's chatterbox_turbo.yaml, sized for up to 8 requests.
+# Stage 1 stays FP32 because HiFT is not half-precision safe; MPS accepts FP32
+# for Omni generation stages, which run without paged attention.
+pipeline: chatterbox_turbo
+async_chunk: true
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      codec_chunk_frames: 15
+      codec_max_chunk_frames: 60
+      codec_stream_scale_factor: 2
+      codec_left_context_frames: 50
+      # Must not exceed max_num_seqs.
+      generation_min_batch_size: 4
+      generation_max_wait_ms: 6
+stages:
+- stage_id: 0
+  dtype: bfloat16
+  max_num_seqs: 8
+  max_model_len: 2048
+  max_num_batched_tokens: 2048
+  gpu_memory_utilization: 0.15
+  enforce_eager: true
+  # Prompts are placeholder ids; the real prefix arrives as embeddings.
+  enable_prefix_caching: false
+  skip_tokenizer_init: true
+  devices: '0'
+  output_connectors:
+    to_stage_1: connector_of_shared_memory
+  additional_config:
+    # vLLM-Omni's reference encoders run on cpu or cuda only.
+    conditioning_device: cpu
+  default_sampling_params:
+    temperature: 0.8
+    top_k: 1000
+    top_p: 0.95
+    repetition_penalty: 1.2
+    max_tokens: 1000
+- stage_id: 1
+  dtype: float32
+  seed: 0
+  max_num_seqs: 8
+  max_model_len: 2048
+  # max_num_seqs * max_model_len, as the stage requires.
+  max_num_batched_tokens: 16384
+  gpu_memory_utilization: 0.1
+  enforce_eager: true
+  skip_tokenizer_init: true
+  devices: '0'
+  input_connectors:
+    from_stage_0: connector_of_shared_memory

@@ -31,6 +31,12 @@ def configure_mps(config, *, omni=False):
 
     model = config.model_config
     state_layers = set(getattr(model.hf_text_config, "layer_types", None) or ())
+    # The Metal attention kernels take fp16/bf16 only. Omni generation stages
+    # run without paged attention, so they may keep fp32 where their decoders
+    # need it, such as Chatterbox's HiFT vocoder.
+    dtypes = (torch.float16, torch.bfloat16)
+    if omni and getattr(model, "worker_type", None) == "generation":
+        dtypes += (torch.float32,)
     if (
         model.get_head_size() not in MPSAttentionBackend.get_supported_head_sizes()
         or model.is_diffusion
@@ -49,7 +55,7 @@ def configure_mps(config, *, omni=False):
         or model.use_mla
         or model.quantization is not None
         or (model.runner_type != "generate" and not omni)
-        or model.dtype not in (torch.float16, torch.bfloat16)
+        or model.dtype not in dtypes
         or config.parallel_config.world_size != 1
         or config.parallel_config.data_parallel_size != 1
         or config.lora_config is not None
@@ -59,8 +65,9 @@ def configure_mps(config, *, omni=False):
         raise NotImplementedError(
             "Experimental MPS requires an unquantized autoregressive "
             "decoder or encoder-decoder model with a supported attention head "
-            "size, optional ShortConv or Gated DeltaNet state, fp16/bf16, "
-            "one GPU, and no LoRA/KV transfer."
+            "size, optional ShortConv or Gated DeltaNet state, fp16/bf16 "
+            "(or fp32 for an Omni generation stage), one GPU, and no LoRA/KV "
+            "transfer."
         )
     spec = config.speculative_config
     if spec is not None and (
