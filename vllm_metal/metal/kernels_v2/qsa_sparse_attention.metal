@@ -40,7 +40,11 @@ uint simd_gid = simdgroup_index_in_threadgroup;
 uint simd_lid = thread_index_in_simdgroup;
 
 constexpr int BN = SIMD_SIZE;
+#if SPLIT_KV
+constexpr int stripes_per_simd = 1;
+#else
 constexpr int stripes_per_simd = BN / NUM_SIMDGROUPS;
+#endif
 constexpr int BD = SIMD_SIZE;
 constexpr int qk_per_thread = D_SIZE / BD;
 constexpr int v_per_thread = D_SIZE / BD;
@@ -48,12 +52,17 @@ constexpr int selected_length = TOPK_GROUPS * GROUP;
 
 // Paired heads share the selected rows and K/V loads. Each component
 // carries its own dot product, online softmax and output accumulator.
-using U = metal::conditional_t<HEADS_PER_TG == 2, float2, float>;
+using U = metal::conditional_t<
+    HEADS_PER_TG == 4,
+    float4,
+    metal::conditional_t<HEADS_PER_TG == 2, float2, float>>;
 thread U q[qk_per_thread];
 thread U partial[stripes_per_simd][v_per_thread] = {};
+#if !SPLIT_KV
 threadgroup U outputs[BN * BD];
 threadgroup U max_scores[BN];
 threadgroup U sum_exp_scores[BN];
+#endif
 
 constexpr int tiles_per_row = NUM_Q_HEADS / HEADS_PER_TG;
 int row = int(tg_row) / tiles_per_row;
@@ -66,11 +75,15 @@ int64_t v_head = int64_t(kv_head_idx) * v_cache_strides[2];
 
 auto qptr = queries + ((row * NUM_Q_HEADS + q_head_idx) * D_SIZE) +
     int(simd_lid) * qk_per_thread;
+#if !SPLIT_KV
 auto optr = out + (row * NUM_Q_HEADS + q_head_idx) * D_SIZE;
+#endif
 
 U s = U(scale[0]);
 for (int i = 0; i < qk_per_thread; ++i) {
-    if constexpr (HEADS_PER_TG == 2) {
+    if constexpr (HEADS_PER_TG == 4) {
+        q[i] = s * U(qptr[i], qptr[D_SIZE + i], qptr[2 * D_SIZE + i], qptr[3 * D_SIZE + i]);
+    } else if constexpr (HEADS_PER_TG == 2) {
         q[i] = s * U(qptr[i], qptr[D_SIZE + i]);
     } else {
         q[i] = s * static_cast<U>(qptr[i]);
@@ -86,7 +99,11 @@ constexpr int tail_base = (selected_length + BN - 1) / BN * BN;
 
 #pragma clang loop unroll(full)
 for (int part = 0; part < stripes_per_simd; ++part) {
+#if SPLIT_KV
+    const int stripe = int(threadgroup_position_in_grid.z) * NUM_SIMDGROUPS + int(simd_gid);
+#else
     const int stripe = int(simd_gid) + part * NUM_SIMDGROUPS;
+#endif
     thread U *o = partial[part];
     U max_score = -3.4028234663852886e38f;
     U sum_exp_score = 0;
@@ -123,6 +140,19 @@ for (int part = 0; part < stripes_per_simd; ++part) {
             o[j] = o[j] * factor + exp_score * static_cast<U>(vptr[j]);
         }
     }
+#if SPLIT_KV
+    int64_t head_base = int64_t(row) * NUM_Q_HEADS + q_head_idx;
+    int64_t off = (head_base * BN + stripe) * D_SIZE + int(simd_lid) * v_per_thread;
+    for (int j = 0; j < v_per_thread; ++j) {
+        qsa_store_heads<HEADS_PER_TG>(partials + off + j, int64_t(BN) * D_SIZE, o[j]);
+    }
+    if (simd_lid == 0) {
+        int64_t stat_off = head_base * BN + stripe;
+        qsa_store_heads<HEADS_PER_TG>(max_scores + stat_off, BN, max_score);
+        qsa_store_heads<HEADS_PER_TG>(sum_scores + stat_off, BN, sum_exp_score);
+    }
+}
+#else
     if (simd_lid == 0) {
         max_scores[stripe] = max_score;
         sum_exp_scores[stripe] = sum_exp_score;
@@ -147,14 +177,9 @@ for (int i = 0; i < v_per_thread; ++i) {
         int col = int(simd_gid) + part * NUM_SIMDGROUPS;
         U result = simd_sum(outputs[col * BD + simd_lid] * factor) / total_sum;
         if (simd_lid == 0) {
-            int dst = col * v_per_thread + i;
-            if constexpr (HEADS_PER_TG == 2) {
-                optr[dst] = static_cast<T>(result.x);
-                optr[dst + D_SIZE] = static_cast<T>(result.y);
-            } else {
-                optr[dst] = static_cast<T>(result);
-            }
+            qsa_store_heads<HEADS_PER_TG>(optr + col * v_per_thread + i, D_SIZE, result);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
+#endif
