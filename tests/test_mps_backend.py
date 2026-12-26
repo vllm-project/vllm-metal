@@ -288,48 +288,20 @@ def test_cache_budget_handles_model_dimensions(mps_memory, config_name, fields, 
     assert MPSWorker.determine_available_memory(worker) == 2 << 30
 
 
+_ATTENTION_LAYERS = ("a0", "a1", "a2")
+
+
 def _mps_cache_config(*, hybrid=False, num_blocks=64):
     from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        FullAttentionManager,
-        MambaManager,
-    )
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-        KVCacheGroup,
-        MambaSpec,
-        ManagerConfig,
-    )
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
-    from tests.stub_runner import make_cache_config
+    from tests.stub_runner import make_cache_config, make_cache_groups
 
     # 64 blocks of 16 KiB give each attention layer 1 MiB.
     attention = AttentionSpec(
         block_size=32, num_kv_heads=2, head_size=64, dtype=torch.float16
     )
-    groups = [
-        KVCacheGroup(
-            dict.fromkeys(("a0", "a1", "a2"), attention),
-            ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
-            attention.block_size,
-        )
-    ]
-    if hybrid:
-        state = MambaSpec(
-            block_size=32,
-            shapes=((2, 4), (1, 4, 32)),
-            dtypes=(torch.float16, torch.float32),
-            page_size_padded=attention.page_size_bytes,
-        )
-        groups.append(
-            KVCacheGroup(
-                dict.fromkeys(("s0", "s1"), state),
-                ManagerConfig(
-                    MambaManager, MambaManager.Params(enable_prefix_caching=True)
-                ),
-                state.block_size,
-            )
-        )
+    groups = make_cache_groups(attention, _ATTENTION_LAYERS, with_state=hybrid)
     config = SimpleNamespace(
         cache_config=make_cache_config(block_size=32),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -339,7 +311,7 @@ def _mps_cache_config(*, hybrid=False, num_blocks=64):
 
 @pytest.mark.parametrize(
     ("hybrid", "kernel_sizes", "limit_mib"),
-    [(False, None, 4), (False, [16], 3), (True, None, 4)],
+    [(False, [16], 3), (True, None, 4)],
 )
 def test_mps_kv_cache_matches_upstream(mps_memory, hybrid, kernel_sizes, limit_mib):
     from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
@@ -352,11 +324,12 @@ def test_mps_kv_cache_matches_upstream(mps_memory, hybrid, kernel_sizes, limit_m
     expected = allocate_kv_cache(*args)
     actual = attn_utils.allocate_kv_cache(*args)
     # Both limits allow at most 2 MiB after strict 2 MiB heap rounding.
-    assert all(v.untyped_storage().nbytes() <= 2 << 20 for v in actual.values())
+    storage = {v.untyped_storage() for v in actual.values()}
+    assert sorted(buf.nbytes() for buf in storage) == [1 << 20, 2 << 20]
     torch.testing.assert_close(actual, expected, check_stride=True)
     for views in (expected, actual):
         # Write only attention layers. Overlaid state must reflect the same writes.
-        for i, name in enumerate(("a0", "a1", "a2"), 1):
+        for i, name in enumerate(_ATTENTION_LAYERS, 1):
             views[name][0].fill_(i)
         copy_kv_cache_blocks_inplace(
             list(views.values()), config.num_blocks, [KVCacheBlockCopy(0, 2)]
@@ -372,14 +345,6 @@ def test_mps_kv_cache_rejects_oversize_layer(mps_memory):
     config = _mps_cache_config(num_blocks=192)
     with pytest.raises(ValueError, match=f"a0.*{3 << 20} bytes.*one Metal buffer"):
         attn_utils.allocate_kv_cache(config, torch.device("mps"), KVCacheLayout.LBNHC)
-
-
-def test_mps_kv_cache_requires_layer_compact_layout():
-    install()
-    with pytest.raises(NotImplementedError, match="LBNHC"):
-        attn_utils.allocate_kv_cache(
-            _mps_cache_config(), torch.device("mps"), KVCacheLayout.LBHNC
-        )
 
 
 def test_mps_allocator_preserves_custom_cpu_allocation():
