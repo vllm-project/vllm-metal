@@ -177,9 +177,11 @@ class _LetterStack(OffloadedExpertStack):
         raise NotImplementedError
 
 
-def _fetch(store: ExpertStore, stack: _LetterStack, letters: str) -> str:
+def _fetch(
+    store: ExpertStore, stack: _LetterStack, letters: str, layer: int = 0
+) -> str:
     experts = ["abcd".index(letter) for letter in letters]
-    return "".join(store.fetch(stack, experts)())
+    return "".join(store.fetch(stack, experts, layer)())
 
 
 def test_store_evicts_the_least_recently_used_down_to_its_budget(
@@ -212,6 +214,147 @@ def test_store_returns_a_call_over_budget_without_retaining_it(
     assert store.bytes == 0
     assert _fetch(store, stack, "ab") == "ab"
     assert (store.hits, store.misses) == (0, 5)
+
+
+def test_private_caches_keep_each_layers_experts_below_one_step(tmp_path: Path) -> None:
+    """A cache smaller than a step still serves each layer its own experts (#1634)."""
+    stacks = []
+    for name in ("a", "b"):
+        path = tmp_path / name
+        path.write_bytes(b"abcd")
+        stacks.append(_LetterStack(path))
+    store = ExpertStore(cache_bytes=6, stack_bytes=0, num_layers=2)
+    for layer in range(len(stacks)):
+        store.observe_step(layer, 4)
+
+    def step() -> str:
+        return "".join(
+            _fetch(store, stack, "abcd", layer) for layer, stack in enumerate(stacks)
+        )
+
+    step()
+    hits, misses = store.hits, store.misses
+
+    # The other layer's reads no longer evict the three experts each layer keeps.
+    assert step() == "abcdabcd"
+    assert (store.hits - hits, store.misses - misses) == (6, 2)
+
+
+def test_a_thrashing_layer_only_takes_from_the_shared_budget(tmp_path: Path) -> None:
+    """One layer's misses evict the shared cache, not another layer's own experts."""
+
+    class _WideStack(_LetterStack):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.num_experts = 16
+
+    quiet_path = tmp_path / "quiet"
+    quiet_path.write_bytes(b"ab")
+    quiet = _WideStack(quiet_path)
+    noisy_path = tmp_path / "noisy"
+    noisy_path.write_bytes(b"a" * 16)
+    noisy = _WideStack(noisy_path)
+    store = ExpertStore(cache_bytes=24, stack_bytes=0, num_layers=2)
+    store.observe_step(0, 2)
+    store.observe_step(1, 2)
+    assert store.fetch(quiet, [0, 1], 0)() == ["a", "b"]
+
+    for first in range(0, 16, 2):
+        store.fetch(noisy, [first, first + 1], 1)()
+
+    assert store.fetch(quiet, [0, 1], 0)() == ["a", "b"]
+    assert (store.hits, store.misses) == (2, 18)
+    assert store.bytes <= 24
+
+
+def test_a_spilled_private_cache_keeps_no_shared_reservation(tmp_path: Path) -> None:
+    """Experts larger than a layer's share all spill to the shared cache, so the
+    layer must not keep reserving space for its empty private cache."""
+
+    class _BigStack(_LetterStack):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path, sizes={"a": 5, "b": 5, "c": 5, "d": 5})
+
+    path = tmp_path / "big"
+    path.write_bytes(b"abcd")
+    stack = _BigStack(path)
+    store = ExpertStore(cache_bytes=8, stack_bytes=0, num_layers=2)
+    store.observe_step(0, 10)
+    store.fetch(stack, [0, 1], 0)()
+
+    hits, misses = store.hits, store.misses
+    store.fetch(stack, [0, 1], 0)()
+
+    # Room for one 5-byte expert survives: the empty private share is not held.
+    assert (store.hits - hits, store.misses - misses) == (1, 1)
+    assert store.bytes <= 8
+
+
+def test_a_wide_prefill_reclaims_the_other_layers_private_caches(
+    tmp_path: Path,
+) -> None:
+    """A call many times wider than a decode step takes the other layers'
+    private entries, so its own experts are not evicted straight away."""
+
+    class _WideStack(_LetterStack):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.num_experts = 32
+
+    wide_path = tmp_path / "wide"
+    wide_path.write_bytes(b"a" * 32)
+    wide = _WideStack(wide_path)
+    store = ExpertStore(cache_bytes=24, stack_bytes=0, num_layers=4)
+    warm = []
+    for layer in range(3):
+        path = tmp_path / f"warm{layer}"
+        path.write_bytes(b"abcd")
+        warm.append(_LetterStack(path))
+        store.observe_step(layer, 4)
+        store.fetch(warm[layer], [0, 1, 2, 3], layer)()
+
+    store.observe_step(3, 20)
+    store.fetch(wide, list(range(20)), 3)()
+
+    hits, misses = store.hits, store.misses
+    store.fetch(wide, list(range(20)), 3)()
+
+    assert (store.hits - hits, store.misses - misses) == (20, 0)
+    assert store.bytes <= 24
+
+
+def test_private_budget_follows_the_layers_latest_step(tmp_path: Path) -> None:
+    """A prefill-sized call must not pin a layer's budget for later decode steps."""
+
+    class _WideStack(_LetterStack):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.num_experts = 32
+
+    wide_path = tmp_path / "wide"
+    wide_path.write_bytes(b"a" * 32)
+    wide = _WideStack(wide_path)
+    other_path = tmp_path / "other"
+    other_path.write_bytes(b"b" * 32)
+    other = _WideStack(other_path)
+    store = ExpertStore(cache_bytes=64, stack_bytes=0, num_layers=2)
+
+    store.observe_step(0, 32)
+    store.fetch(wide, list(range(32)), 0)()
+    store.observe_step(1, 32)
+    store.fetch(other, list(range(32)), 1)()
+    assert store.bytes <= 64
+
+    # Decode is small again: the private caches shrink and the shared pool grows.
+    store.observe_step(0, 2)
+    store.fetch(wide, [0, 1], 0)()
+    store.observe_step(1, 2)
+    hits, misses = store.hits, store.misses
+    store.fetch(wide, [0, 1], 0)()
+    store.fetch(other, [0, 1], 1)()
+
+    assert (store.hits - hits, store.misses - misses) == (4, 0)
+    assert store.bytes <= 64
 
 
 def test_failed_read_is_retried(checkpoint) -> None:
