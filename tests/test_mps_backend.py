@@ -782,7 +782,11 @@ def _check_chunked_verification(logprobs):
     install()
     state = RequestState(4, 64, 16, 0, 64, torch.device("mps"))
     sampler = Sampler(
-        SimpleNamespace(reasoning_config=None), 4, 64, torch.device("mps"), state
+        SimpleNamespace(reasoning_config=None, speculative_config=None),
+        4,
+        64,
+        torch.device("mps"),
+        state,
     )
     state.prefill_len.np[:] = 10
     state.prefill_len.copy_to_uva()
@@ -1185,7 +1189,11 @@ def _check_mrv2_sampling_filters():
     state.prompt_len.np[:] = 10
     state.prompt_len.copy_to_uva()
     sampler = Sampler(
-        SimpleNamespace(reasoning_config=None), 4, 5, torch.device("mps"), state
+        SimpleNamespace(reasoning_config=None, speculative_config=None),
+        4,
+        5,
+        torch.device("mps"),
+        state,
     )
     params = [
         SamplingParams(temperature=0),
@@ -1492,7 +1500,7 @@ def hybrid_state():
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
         cache_config=CacheConfig(enable_prefix_caching=True, mamba_block_size=4),
         compilation_config=SimpleNamespace(static_forward_context={}),
-        num_speculative_tokens=0,
+        num_spec_tokens_for_verification=0,
         use_replayssm_trackers=False,
     )
     return MambaHybridModelState(config, torch.nn.Module(), None, torch.device("mps"))
@@ -1500,10 +1508,16 @@ def hybrid_state():
 
 def test_hybrid_prefix_cache_uses_mps_aligned_indices(hybrid_state):
     from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 
-    spec = MambaSpec(block_size=4, shapes=((2, 2),), dtypes=(torch.float16,))
+    spec = MambaSpec(
+        block_size=4,
+        shapes=((2, 2),),
+        dtypes=(torch.float16,),
+        mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+    )
     hybrid_state.model.get_mamba_state_copy_funcs = lambda types: {
         spec.mamba_type: (get_temporal_copy_spec,)
     }

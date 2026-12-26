@@ -381,7 +381,9 @@ class TestTurboQuantHybridAlignment:
         expected_block = 64 * -(-self._MAMBA_PAGE // (64 * self._TQ_PAGE_1_TOKEN))
         assert cache_config.block_size == expected_block
         assert {
-            spec.page_size_bytes for group in groups for spec in group.distinct_specs
+            spec.page_size_bytes
+            for group in groups
+            for spec in group.kv_cache_specs.values()
         } == {cache_config.block_size * self._TQ_PAGE_1_TOKEN}
         expected_scheduler = math.lcm(expected_block, runner.model_config.max_model_len)
         assert scheduler_block_size == expected_scheduler

@@ -31,7 +31,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig
 from vllm.v1.core.kv_cache_planning import (
     get_global_kv_cache_groups,
-    get_kv_cache_configs,
+    plan_kv_cache,
 )
 from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -93,8 +93,7 @@ _TINY_QWEN3_5_TEXT_CONFIG = {
 }
 
 
-# A shrunken qwen4_moe checkpoint config: vllm-metal's shim maps it onto
-# vLLM's Qwen4Exp model, as vllm#71659 does upstream.
+# A shrunken qwen4_moe checkpoint config, which vLLM maps onto its Qwen4Exp model.
 _TINY_QWEN4_MOE_CONFIG = {
     "architectures": ["Qwen4MoeForConditionalGeneration"],
     "model_type": "qwen4_moe",
@@ -2702,7 +2701,7 @@ class TestAutoFitMaxModelLenChain:
     """The -1 sentinel drives the null-block auto-fit contract on Metal shapes.
 
     Builds the gemma-4-31B mixed-attention KV shape and runs vLLM's
-    ``get_kv_cache_configs`` against fixed synthetic memory budgets: the
+    ``plan_kv_cache`` against fixed synthetic memory budgets: the
     fitted length leaves the null block free, a too-small pool fails, and
     the mixed layout keeps its budget shape (issue #505).
     """
@@ -2737,12 +2736,12 @@ class TestAutoFitMaxModelLenChain:
         available = num_pool_blocks * self._PACKED_BLOCK_BYTES
         vllm_config, specs = self.gemma4_config_and_specs(original_max_model_len=-1)
 
-        config = get_kv_cache_configs(
+        config = plan_kv_cache(
             vllm_config,
             [specs],
             [available],
             get_global_kv_cache_groups(vllm_config, [specs]),
-        )[0]
+        )[1][0]
 
         capacity, _ = get_kv_cache_capacity(vllm_config, config)
         assert vllm_config.model_config.max_model_len < self._DERIVED_MAX_LEN
@@ -2754,12 +2753,12 @@ class TestAutoFitMaxModelLenChain:
             original_max_model_len=self._DERIVED_MAX_LEN
         )
 
-        config = get_kv_cache_configs(
+        config = plan_kv_cache(
             vllm_config,
             [specs],
             [available],
             get_global_kv_cache_groups(vllm_config, [specs]),
-        )[0]
+        )[1][0]
 
         full_groups = [
             group
@@ -2790,4 +2789,4 @@ class TestAutoFitMaxModelLenChain:
         groups = get_global_kv_cache_groups(vllm_config, [specs])
 
         with pytest.raises(ValueError, match="Cannot auto-fit max_model_len"):
-            get_kv_cache_configs(vllm_config, [specs], [available], groups)
+            plan_kv_cache(vllm_config, [specs], [available], groups)
