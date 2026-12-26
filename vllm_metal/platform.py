@@ -693,6 +693,8 @@ class MetalPlatform(Platform):
             cls._check_sleep_mode_config(vllm_config)
         if Mode.MOE_OFFLOAD in modes:
             cls._check_moe_expert_offload_config(vllm_config)
+        if Mode.POOLING in modes and Mode.MPS not in modes:
+            cls._check_step_pooling_config(vllm_config)
 
         # Set worker class for Metal
         # vLLM-Omni builds diffusion-stage configs before attaching a model.
@@ -1116,6 +1118,26 @@ class MetalPlatform(Platform):
             raise NotImplementedError(
                 f"MoE expert offloading does not support {unsupported} on Metal."
             )
+
+    @staticmethod
+    def _check_step_pooling_config(vllm_config: "VllmConfig") -> None:
+        """The MLX STEP pooler scores every prompt row in one step. vLLM leaves
+        chunked prefill and prefix caching off for STEP pooling, but honors
+        either flag when set, and the scheduler then splits long prompts.
+        """
+        model_config = vllm_config.model_config
+        if getattr(model_config.pooler_config, "tok_pooling_type", None) != "STEP":
+            return
+        if vllm_config.scheduler_config.enable_chunked_prefill:
+            option = "--enable-chunked-prefill"
+        elif model_config.is_hybrid and vllm_config.cache_config.enable_prefix_caching:
+            option = "--enable-prefix-caching"
+        else:
+            return
+        raise NotImplementedError(
+            "STEP pooling on Metal scores every prompt row in one step, and "
+            f"{option} splits long prompts across steps. Start without {option}."
+        )
 
     @classmethod
     def _check_sleep_mode_config(cls, vllm_config: "VllmConfig") -> None:
