@@ -71,7 +71,7 @@ dependencies = [
 [project.optional-dependencies]
 omni = [
     "step-audio2==1.0.0",
-    "vllm-omni @ git+https://github.com/vllm-project/vllm-omni@3c25397fae0dad53c8c6fbadc8b569dfaf830af4",
+    "vllm-omni @ git+https://github.com/vllm-project/vllm-omni@41a7bb9b387121555e34ec764d1bdcc6474eab35",
 ]
 build = [
     # Native Metal extension source builds
