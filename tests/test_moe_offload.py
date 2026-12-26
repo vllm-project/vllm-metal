@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -212,6 +213,50 @@ def test_store_returns_a_call_over_budget_without_retaining_it(
     assert store.bytes == 0
     assert _fetch(store, stack, "ab") == "ab"
     assert (store.hits, store.misses) == (0, 5)
+
+
+def test_store_disables_readahead_on_opened_checkpoint_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each opened expert checkpoint fd disables macOS sequential read-ahead once."""
+    from vllm_metal import moe_offload
+
+    path = tmp_path / "values"
+    path.write_bytes(b"abcd")
+    stack = _LetterStack(path)
+    calls: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(moe_offload, "_F_RDAHEAD", 45)
+    monkeypatch.setattr(
+        fcntl,
+        "fcntl",
+        lambda fd, cmd, arg=0: calls.append((fd, cmd, arg)) or 0,
+    )
+
+    store = ExpertStore(cache_bytes=2, stack_bytes=0)
+    try:
+        assert _fetch(store, stack, "ab") == "ab"
+        assert _fetch(store, stack, "cd") == "cd"
+        assert calls == [(store._handles[path], 45, 0)]
+    finally:
+        store.close()
+
+    # Unsupported or refused F_RDAHEAD must not block reads.
+    def refuse(*args: object) -> int:
+        raise OSError("unsupported")
+
+    monkeypatch.setattr(fcntl, "fcntl", refuse)
+    store = ExpertStore(cache_bytes=2, stack_bytes=0)
+    try:
+        assert _fetch(store, stack, "a") == "a"
+    finally:
+        store.close()
+
+    monkeypatch.setattr(moe_offload, "_F_RDAHEAD", None)
+    store = ExpertStore(cache_bytes=2, stack_bytes=0)
+    try:
+        assert _fetch(store, stack, "b") == "b"
+    finally:
+        store.close()
 
 
 def test_failed_read_is_retried(checkpoint) -> None:
