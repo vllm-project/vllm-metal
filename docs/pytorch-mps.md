@@ -40,9 +40,10 @@ Output logprobs and structured outputs are supported. Parallel drafting,
 probabilistic sampling, and hybrid recurrent targets are not supported. Measure
 draft length on your workload; more draft tokens do not always improve throughput.
 
-## Speech-to-text (Whisper and Qwen3-ASR)
+## Speech-to-text (Whisper, Qwen3-ASR, and Voxtral)
 
-Set `VLLM_METAL_BACKEND=mps` to serve speech-to-text models.
+Set `VLLM_METAL_BACKEND=mps` to serve speech-to-text models, including real-time
+WebSocket streaming (`/v1/realtime`) with `Voxtral-Mini-4B-Realtime-2602`.
 See [STT](stt.md) for commands and endpoint options.
 
 ## Models

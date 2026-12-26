@@ -2118,8 +2118,9 @@ class TestMetalPlatform:
         [
             ("openai/whisper-small", "whisper"),
             ("Qwen/Qwen3-ASR-0.6B", "qwen3_asr"),
+            ("mistralai/Voxtral-Mini-4B-Realtime-2602", "voxtral"),
         ],
-        ids=["whisper", "qwen3-asr"],
+        ids=["whisper", "qwen3-asr", "voxtral"],
     )
     def test_stt_requires_mps(
         self, monkeypatch: pytest.MonkeyPatch, model: str, model_type: str
