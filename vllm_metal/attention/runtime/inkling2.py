@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
+from types import SimpleNamespace
 from typing import Any
 
 import mlx.core as mx
@@ -175,6 +177,53 @@ def _relative_bias(rel: mx.array, proj: mx.array) -> mx.array:
     )[0]
 
 
+@mx.compile
+def _gated_output(out: mx.array, gate: mx.array) -> mx.array:
+    return (out.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(
+        out.dtype
+    )
+
+
+@lru_cache(maxsize=8)
+def _compiled_message_controller_fn(eps: float):
+    from mlx_vlm.models.inkling2.language import MessageController
+
+    @mx.compile
+    def _run(
+        x: mx.array,
+        message: mx.array,
+        down_weight: mx.array,
+        forget_weight: mx.array,
+        gain_weight: mx.array,
+    ) -> mx.array:
+        proxy = SimpleNamespace(
+            eps=eps,
+            down_weight=down_weight,
+            forget_weight=forget_weight,
+            gain_weight=gain_weight,
+        )
+        return MessageController.__call__(proxy, x, message)
+
+    return _run
+
+
+class _CompiledMessageController(nn.Module):
+    """Compiled MessageController keeping row-major GEMV layout with zero weight copies."""
+
+    def __init__(self, inner: nn.Module):
+        super().__init__()
+        self.inner = inner
+        object.__setattr__(
+            self, "_fn", _compiled_message_controller_fn(float(inner.eps))
+        )
+
+    def __call__(self, x: mx.array, message: mx.array) -> mx.array:
+        inner = self.inner
+        return self._fn(
+            x, message, inner.down_weight, inner.forget_weight, inner.gain_weight
+        )
+
+
 class _Attention(nn.Module):
     def __init__(self, inner, runtime):
         super().__init__()
@@ -182,10 +231,11 @@ class _Attention(nn.Module):
         object.__setattr__(self, "runtime", runtime)
 
     def __call__(self, x, key_input=None, value_input=None, cache=None, conv_mask=None):
-        if get_context() is None:
+        ctx = get_context()
+        if ctx is None:
             return self.inner(x, key_input, value_input, cache, conv_mask)
         runtime, attn = self.runtime, self.inner
-        cfg, ctx = attn.config, runtime.context
+        cfg = attn.config
         visit, conv = cache[1].visit, cache[1]
         length = x.shape[1]
         key_input = x if key_input is None else key_input
@@ -196,7 +246,8 @@ class _Attention(nn.Module):
         else:
             k = attn.k_sconv(k, key_input, conv)
             v = attn.v_sconv(v, value_input, conv)
-        q, k, v, r = (t[0] for t in attn._prepare_heads(x, k, v))
+        q, k, v, r = attn._prepare_heads(x, k, v)
+        q, k, v, r = q[0], k[0], v[0], r[0]
         tau = (
             None
             if attn.is_sliding or cfg.log_scaling_n_floor is None
@@ -205,48 +256,54 @@ class _Attention(nn.Module):
         if tau is not None:
             q = (q.astype(mx.float32) * tau[:, None, None]).astype(x.dtype)
             r = (r.astype(mx.float32) * tau[:, None, None]).astype(x.dtype)
-        group_index = runtime._groups[runtime.plan.attention_name(visit)]
+        group_index = runtime._attn_groups[visit]
         group = ctx.kv_groups[group_index]
         meta = _kernel_metadata(
             ctx, group_index, group.slot_mapping, group.block_tables, group.block_size
         )
         kv = runtime.kv_cache
-        ops = get_ops()
+        ops = runtime._ops
+        kv_dtype = kv.dtype
+        k_in = k if k.dtype == kv_dtype else k.astype(kv_dtype)
+        v_in = v if v.dtype == kv_dtype else v.astype(kv_dtype)
+        q_in = q if q.dtype == kv_dtype else q.astype(kv_dtype)
         keys, values = ops.reshape_and_cache(
-            mx.contiguous(k.astype(kv.dtype)),
-            mx.contiguous(v.astype(kv.dtype)),
+            mx.contiguous(k_in),
+            mx.contiguous(v_in),
             kv.key_caches[visit],
             kv.value_caches[visit],
             meta.slot_mapping,
         )
         kv.key_caches[visit], kv.value_caches[visit] = keys, values
-        out = (
-            ops.paged_attention_primitive(
-                mx.contiguous(q.astype(kv.dtype)),
-                keys,
-                values,
-                attn.n_kv,
-                attn.head_dim**-0.5,
-                0.0,
-                meta.block_tables,
-                meta.seq_lens,
-                meta.cu_seqlens_q,
-                meta.block_size,
-                meta.max_seq_len,
-                runtime.plan.windows[visit],
-                window_seqlen_q=ctx.verify_window_q,
-                **_whole_batch_decode_routing_kwargs(ctx, length, ops),
-                sinks=attn.sink_proj(x)[0].astype(mx.float32),
-                relative_bias=_relative_bias(r, attn.rel_proj.astype(x.dtype)).astype(
-                    kv.dtype
-                ),
-            )
-            .astype(x.dtype)
-            .reshape(1, length, -1)
+        rel_proj = (
+            attn.rel_proj
+            if attn.rel_proj.dtype == x.dtype
+            else attn.rel_proj.astype(x.dtype)
         )
-        out = (
-            out.astype(mx.float32) * mx.sigmoid(attn.gate_proj(x).astype(mx.float32))
-        ).astype(x.dtype)
+        rel_bias = _relative_bias(r, rel_proj)
+        if rel_bias.dtype != kv_dtype:
+            rel_bias = rel_bias.astype(kv_dtype)
+        out = ops.paged_attention_primitive(
+            mx.contiguous(q_in),
+            keys,
+            values,
+            attn.n_kv,
+            attn.head_dim**-0.5,
+            0.0,
+            meta.block_tables,
+            meta.seq_lens,
+            meta.cu_seqlens_q,
+            meta.block_size,
+            meta.max_seq_len,
+            runtime.plan.windows[visit],
+            window_seqlen_q=ctx.verify_window_q,
+            **_whole_batch_decode_routing_kwargs(ctx, length, ops),
+            sinks=attn.sink_proj(x)[0].astype(mx.float32),
+            relative_bias=rel_bias,
+        )
+        if out.dtype != x.dtype:
+            out = out.astype(x.dtype)
+        out = _gated_output(out.reshape(1, length, -1), attn.gate_proj(x))
         return attn.o_proj(out)
 
 
@@ -256,6 +313,7 @@ class _ConvolutionBase(nn.Module):
         self.inner = inner
         self.divisor = divisor
         object.__setattr__(self, "runtime", runtime)
+        object.__setattr__(self, "_conv_idx", int(inner.conv_idx))
 
     def _paged_conv(
         self,
@@ -269,16 +327,17 @@ class _ConvolutionBase(nn.Module):
         num_heads: int = 0,
     ) -> mx.array:
         runtime = self.runtime
-        name = runtime.plan.conv_name(visit, self.inner.conv_idx)
-        index = runtime.conv_indices[name]
+        index = visit * 4 + self._conv_idx
         views = runtime.conv_views
-        cu_seqlens, history_slots, write_ids = runtime.conv_plan(name)
+        cu_seqlens, history_slots, write_ids = runtime.conv_plan_for_group(
+            runtime._conv_groups[index]
+        )
         target_dtype = x.dtype if output_dtype is None else output_dtype
         if target_dtype not in (x.dtype, mx.float32):
             raise ValueError(
                 f"Unsupported Inkling convolution output_dtype {target_dtype}"
             )
-        out, views[index] = get_ops().inkling_short_conv(
+        out, views[index] = runtime._ops.inkling_short_conv(
             x[0],
             views[index],
             weight,
@@ -409,6 +468,7 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
 
     def initialize_from_config(self, config):
         self.storage = KVCacheStorage(config)
+        self._ops = get_ops()
         names = tuple(
             self.plan.attention_name(i) for i in range(len(self.plan.windows))
         )
@@ -420,12 +480,14 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
             for i, group in enumerate(config.kv_cache_groups)
             for name in group.layer_names
         }
+        self._attn_groups = tuple(self._groups[name] for name in names)
         conv_names = tuple(
             self.plan.conv_name(visit, stream)
             for visit in range(len(names))
             for stream in range(4)
         )
         self.conv_indices = {name: i for i, name in enumerate(conv_names)}
+        self._conv_groups = tuple(self._groups[name] for name in conv_names)
         self.conv_views = self.storage.views(
             [self.storage.tensors[name][:, 0] for name in conv_names]
         )
@@ -482,25 +544,38 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
 
     def conv_plan(self, name: str):
         """Per-forward segment bounds, paged history slots, and write slots."""
-        group = self._groups[name]
+        return self.conv_plan_for_group(self._groups[name])
+
+    def conv_plan_for_group(self, group: int):
+        """Per-forward conv plan keyed directly by KV-cache group index."""
         return self._per_forward(("conv", group), lambda: self._build_conv_plan(group))
+
+    def _conv_spans_and_cu_seqlens(self):
+        return self._per_forward(
+            "conv_spans",
+            lambda: self._build_conv_spans(),
+        )
+
+    def _build_conv_spans(self):
+        ctx = self.context
+        spans = ctx.request_spans or tuple(
+            (i, ctx.offsets[i], lo, hi) for i, (lo, hi) in enumerate(self.segments())
+        )
+        cu_seqlens = mx.array([0, *(hi for _, _, _, hi in spans)], dtype=mx.int32)
+        return spans, cu_seqlens
 
     def _build_conv_plan(self, group_index: int):
         ctx = self.context
         group = ctx.kv_groups[group_index]
         block_size = group.block_size
         tail = self.plan.conv_kernel_size - 1
-        spans = ctx.request_spans or tuple(
-            (i, ctx.offsets[i], lo, hi) for i, (lo, hi) in enumerate(self.segments())
-        )
+        spans, cu_seqlens = self._conv_spans_and_cu_seqlens()
         num_reqs = len(spans)
 
         # Verification can split one request into multiple attention segments.
         # Read its pre-step history once and take all in-step lags from x.
-        cu_seqlens = [0]
         history_slots = []
-        for seg_idx, offset, _, hi in spans:
-            cu_seqlens.append(hi)
+        for seg_idx, offset, _, _ in spans:
             table = group.block_tables[seg_idx]
             for position in range(offset - tail, offset):
                 if position < 0:
@@ -510,7 +585,7 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
                     history_slots.append(block * block_size + position % block_size)
 
         return (
-            mx.array(cu_seqlens, dtype=mx.int32),
+            cu_seqlens,
             mx.array(history_slots, dtype=mx.int32).reshape(num_reqs, tail),
             mx.array(group.slot_mapping, dtype=mx.int32),
         )
@@ -526,6 +601,10 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
             layer.attn_sconv = _StaticConvolution(layer.attn_sconv, self)
             layer.mlp_sconv = _StaticConvolution(layer.mlp_sconv, self)
             layer.mlp = _TokenRowsMoE(layer.mlp)
+            controllers = getattr(layer, "controllers", None)
+            if controllers:
+                for name, ctrl in list(controllers.items()):
+                    controllers[name] = _CompiledMessageController(ctrl)
         text.model = _Backbone(text.model, self.plan)
         return len(self.plan.layer_indices)
 
