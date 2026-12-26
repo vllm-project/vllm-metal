@@ -398,6 +398,43 @@ def test_region_chunk_count_mismatch_raises() -> None:
         region.cleanup()
 
 
+def test_anonymous_region_can_be_replaced_after_cleanup(tmp_path) -> None:
+    engine_id = tmp_path.name
+    region = MetalSharedOffloadRegion(engine_id, 2, 0, ALIGN, ALIGN)
+    region.cleanup()
+    region.cleanup()
+
+    replacement = MetalSharedOffloadRegion(engine_id, 3, 0, ALIGN, ALIGN)
+    try:
+        assert replacement.num_chunks == 3
+    finally:
+        replacement.cleanup()
+
+
+def test_anonymous_region_abort_releases_only_its_attachment(tmp_path) -> None:
+    engine_id = tmp_path.name
+    scheduler = MetalSharedOffloadRegion(engine_id, 2, None, ALIGN, ALIGN)
+    worker = MetalSharedOffloadRegion(engine_id, 2, 0, ALIGN, ALIGN)
+    try:
+        view = worker.create_next_worker_view(ALIGN)
+        view[0, 0] = 73
+        scheduler.abort_startup_cleanup()
+        scheduler.abort_startup_cleanup()
+        assert view[0, 0].item() == 73
+        with pytest.raises(ValueError, match="mismatched geometry"):
+            MetalSharedOffloadRegion(engine_id, 3, 0, ALIGN, ALIGN)
+        del view
+    finally:
+        scheduler.cleanup()
+        worker.cleanup()
+
+    replacement = MetalSharedOffloadRegion(engine_id, 3, 0, ALIGN, ALIGN)
+    try:
+        assert replacement.create_next_worker_view(ALIGN)[0, 0].item() == 0
+    finally:
+        replacement.cleanup()
+
+
 def test_shut_down_worker_raises() -> None:
     worker = make_worker(make_storage())
     worker.shutdown()
