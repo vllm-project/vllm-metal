@@ -26,7 +26,7 @@ from vllm.config.multimodal import MultiModalConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
 from vllm.pooling_params import LateInteractionParams, PoolingParams
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig
 from vllm.v1.core.kv_cache_planning import (
@@ -595,6 +595,13 @@ class TestMetalPlatform:
                 MetalPlatform.validate_request({}, params)
         else:
             MetalPlatform.validate_request({}, params)
+
+    def test_mps_accepts_structured_outputs(self, monkeypatch) -> None:
+        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mps")
+        params = SamplingParams(
+            temperature=0, structured_outputs=StructuredOutputsParams(choice=["a"])
+        )
+        MetalPlatform.validate_request({}, params)
 
     def test_sleep_mode_is_available(self) -> None:
         assert MetalPlatform.is_sleep_mode_available()

@@ -396,13 +396,9 @@ class MetalPlatform(Platform):
                 for name, enabled in (
                     ("temperature", params.temperature != 0 and cls._mps_speculative),
                     ("bad_words", bool(params.bad_words)),
+                    ("logprob_token_ids", params.logprob_token_ids is not None),
                 )
                 if enabled
-            ]
-            unsupported_controls += [
-                name
-                for name in ("logprob_token_ids", "structured_outputs")
-                if getattr(params, name, None) is not None
             ]
         if unsupported_controls:
             controls = ", ".join(unsupported_controls)

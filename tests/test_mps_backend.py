@@ -1421,6 +1421,45 @@ def test_mps_logit_bias_controls(state):
     assert torch.equal(out, expected)
 
 
+def test_mps_grammar_bitmask(mps_worker):
+    mps_worker.run(_check_grammar_bitmask)
+
+
+def _check_grammar_bitmask():
+    """Upstream StructuredOutputsWorker masks each grammar request's own rows."""
+    from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
+
+    register_kernel_overrides()
+    install()
+    device = torch.device("mps")
+    vocab_size = 70
+    # Speculation gives each request up to three rows; "b" uses one of them.
+    worker = StructuredOutputsWorker(9, vocab_size, device, mask_stride=3)
+    batch = SimpleNamespace(
+        req_ids=["a", "b", "c"],
+        cu_num_logits=torch.tensor([0, 3, 4, 7], dtype=torch.int32, device=device),
+    )
+    allowed = torch.zeros(6, vocab_size, dtype=torch.bool)
+    allowed[range(6), [0, 31, 32, 63, 64, 69]] = True
+    # Bit 31 is the sign bit of a packed word.
+    padded = np.pad(allowed.numpy(), ((0, 0), (0, 96 - vocab_size)))
+    bitmask = np.packbits(padded, axis=1, bitorder="little").view(np.int32).copy()
+    logits = torch.zeros(7, vocab_size, device=device)
+
+    # Queue enough GPU work that the bitmask upload is still pending below.
+    busy = torch.rand(2048, 2048, device=device)
+    for _ in range(20):
+        busy = (busy @ busy).tanh()
+    worker.apply_grammar_bitmask(logits, batch, ["c", "b"], bitmask)
+    # The scheduler refills its buffer for the next step without waiting.
+    bitmask[:] = 0
+
+    expected = torch.zeros(7, vocab_size)
+    expected[4:7].masked_fill_(~allowed[:3], -float("inf"))
+    expected[3].masked_fill_(~allowed[3], -float("inf"))
+    assert torch.equal(logits.cpu(), expected)
+
+
 def test_omni_platform_peak_memory_resets_per_interval():
     pytest.importorskip("vllm_omni")
     from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
