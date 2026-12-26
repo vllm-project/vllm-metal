@@ -56,6 +56,7 @@ def register_model_compat() -> None:
 
     from vllm_metal.patches.nanbeige_config import NanbeigeConfig
     from vllm_metal.patches.prism_hadamard_config import PrismHadamardQwen35Config
+    from vllm_metal.patches.qwen3_5_mtp_config import Qwen35MTPDrafterConfig
 
     # vLLM supplies the Inkling configs, but its model implementations import
     # NVIDIA-only operators. Keep text-serving and draft metadata for the MLX
@@ -99,6 +100,12 @@ def register_model_compat() -> None:
     # the packs declare architectures.
     if "prism_hadamard_qwen35" not in CONFIG_MAPPING:
         AutoConfig.register("prism_hadamard_qwen35", PrismHadamardQwen35Config)
+
+    # SCAFFOLDING: remove once Transformers registers qwen3_5_mtp. Split
+    # Qwen3.5 MTP drafters (MLX conversions drop the target's mtp.* tensors)
+    # are named by --speculative-config '{"method": "mtp", "model": ...}'.
+    if "qwen3_5_mtp" not in CONFIG_MAPPING:
+        AutoConfig.register("qwen3_5_mtp", Qwen35MTPDrafterConfig)
 
     # SCAFFOLDING: remove when the MLX LFM3 adapters accept the placeholders and
     # processor outputs of vLLM's native LFM3-VL and LFM3-Audio classes; until

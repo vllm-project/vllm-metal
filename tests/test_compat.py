@@ -400,7 +400,7 @@ def _hide_config_registration(monkeypatch, model_type: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "model_type", ["nanbeige", "qwen4_moe", "prism_hadamard_qwen35"]
+    "model_type", ["nanbeige", "qwen4_moe", "prism_hadamard_qwen35", "qwen3_5_mtp"]
 )
 def test_existing_config_registration_is_kept(
     metal_mlx_platform, monkeypatch, model_type: str
@@ -514,6 +514,62 @@ class TestQwen4MoeCompat:
         assert config.model_type == "qwen4_exp"
         assert config.text_config.model_type == "qwen4_exp_text"
         assert config.text_config.ple_layer_ids == [2]
+
+
+def _write_qwen3_5_mtp_drafter_config(path, *, moe: bool) -> None:
+    """Config of a split mlx-vlm Qwen3.5 MTP drafter (no ``architectures``)."""
+    text_config = {
+        "model_type": "qwen3_5_moe_text" if moe else "qwen3_5_text",
+        "hidden_size": 64,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "vocab_size": 256,
+        "mtp_num_hidden_layers": 1,
+    }
+    if moe:
+        text_config |= {"num_experts": 4, "num_experts_per_tok": 2}
+    (path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_5_mtp",
+                "block_size": 3,
+                "text_config": text_config,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+class TestQwen35MTPDrafterCompat:
+    @pytest.fixture(autouse=True)
+    def without_qwen3_5_mtp(self, metal_mlx_platform, monkeypatch):
+        _hide_config_registration(monkeypatch, "qwen3_5_mtp")
+
+    @pytest.mark.parametrize(
+        ("moe", "architecture"),
+        [(False, "Qwen3_5MTP"), (True, "Qwen3_5MoeMTP")],
+        ids=["dense", "moe"],
+    )
+    def test_split_drafter_resolves_to_vllm_mtp_config(
+        self, tmp_path, moe: bool, architecture: str
+    ) -> None:
+        """A split drafter repo becomes the draft config of ``method="mtp"``,
+        named as vLLM names a target checkpoint's own MTP layer."""
+        import pickle
+
+        from transformers import AutoConfig
+        from vllm.config import SpeculativeConfig
+
+        _write_qwen3_5_mtp_drafter_config(tmp_path, moe=moe)
+        compat.register_model_compat()
+        config = pickle.loads(pickle.dumps(AutoConfig.from_pretrained(tmp_path)))
+        draft = SpeculativeConfig.hf_config_override(config)
+
+        assert draft.model_type == "qwen3_5_mtp"
+        assert draft.architectures == [architecture]
+        assert draft.n_predict == 1
 
 
 def _write_prism_hadamard_config(
