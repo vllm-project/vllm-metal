@@ -11,8 +11,11 @@ After the [development setup](CONTRIBUTING.md#development-setup), install:
 VLLM_OMNI_TARGET_DEVICE=cpu uv pip install -e '.[omni]'
 ```
 
-Run the commands below from the repository root. Quantized models and
-distributed serving are not supported.
+Run the commands below from the repository root. Distributed serving is not
+supported. W8A8 E4M3 FP8 quantization (online `--quantization fp8` /
+`fp8_per_channel` and per-tensor or per-channel/per-token serialized FP8
+checkpoints) is supported on MPS linear layers; other quantization formats are
+not supported.
 
 ## Qwen3-TTS
 
