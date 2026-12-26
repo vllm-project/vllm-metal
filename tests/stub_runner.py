@@ -241,6 +241,7 @@ def make_stub_runner(
             max_model_len=2048,
             is_hybrid=is_hybrid,
             seed=0,
+            hf_overrides={},
         ),
         "model": object(),
         "_is_vlm": False,

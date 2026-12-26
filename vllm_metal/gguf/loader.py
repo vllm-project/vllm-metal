@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -47,6 +47,7 @@ from vllm_metal.moe_offload import (
     find_expert_projections,
     offload_experts,
 )
+from vllm_metal.utils import apply_config_overrides
 
 __all__ = ["GGUFLoadError", "GGUFModelLoader"]
 
@@ -124,6 +125,8 @@ class GGUFModelLoader:
         target_dtype: mx.Dtype,
         expert_cache_bytes: int = 0,
         use_mlx_vlm: bool = False,
+        hf_overrides: Mapping[str, Any] | None = None,
+        sub_config_keys: frozenset[str] = frozenset(),
     ) -> None:
         self._gguf_path = Path(gguf_path)
         self._config_dir = Path(config_dir)
@@ -134,6 +137,8 @@ class GGUFModelLoader:
         self._target_dtype = target_dtype
         self._expert_cache_bytes = expert_cache_bytes
         self._use_mlx_vlm = use_mlx_vlm
+        self._hf_overrides = dict(hf_overrides) if hf_overrides else None
+        self._sub_config_keys = sub_config_keys
         self.expert_store: ExpertStore | None = None
 
     def load(self) -> nn.Module:
@@ -239,7 +244,12 @@ class GGUFModelLoader:
             raise GGUFLoadError(
                 f"Could not read GGUF file {str(self._gguf_path)!r}: {exc}"
             ) from exc
-        return reader, load_config(self._config_dir)
+        config = load_config(self._config_dir)
+        if self._hf_overrides:
+            config = apply_config_overrides(
+                config, self._hf_overrides, self._sub_config_keys
+            )
+        return reader, config
 
     def _preflight(self, reader: Any, arch: str) -> None:
         """Reject out-of-scope tensors / qtypes from the reader, before any load."""
