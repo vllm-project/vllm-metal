@@ -32,6 +32,7 @@ class Mode(Enum):
     TURBOQUANT = "TurboQuant"
     KV_OFFLOAD = "KV offloading"
     MASKED_TOKEN_IDS = "masked token ids"
+    TRACE_REPLAY = "trace replay"
     # Both a feature of the generate runner and a path for the features above.
     PIPELINE_PARALLEL = "pipeline parallelism"
     DATA_PARALLEL = "data parallelism"
@@ -84,6 +85,7 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
     # The diffusion sampler does not apply the mask, and pipeline parallelism
     # is untested with it.
     Mode.MASKED_TOKEN_IDS: frozenset({Mode.MPS, Mode.DATA_PARALLEL}),
+    Mode.TRACE_REPLAY: frozenset(),
     # Stages slice the generate runner's layers; no other runner has a split
     # path. Under data parallelism each replica would need its own ring
     # bootstrap and ports.
@@ -114,6 +116,7 @@ def active_modes(
         Mode.TURBOQUANT: turboquant,
         Mode.KV_OFFLOAD: kv_offloading_requested(vllm_config),
         Mode.MASKED_TOKEN_IDS: bool(getattr(model_config, "masked_token_ids", None)),
+        Mode.TRACE_REPLAY: bool(getattr(model_config, "enable_trace_replay", False)),
         Mode.PIPELINE_PARALLEL: parallel_config.pipeline_parallel_size > 1,
         Mode.DATA_PARALLEL: parallel_config.data_parallel_size > 1,
         Mode.DIFFUSION: serves_diffusion,

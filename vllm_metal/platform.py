@@ -604,7 +604,6 @@ class MetalPlatform(Platform):
         unsupported = [
             name
             for name in (
-                "enable_trace_replay",
                 "return_sampling_mask",
                 # MLX ignores the embeds; MPS hits MRv2's Triton overlay kernel.
                 "enable_prompt_embeds",
@@ -685,6 +684,11 @@ class MetalPlatform(Platform):
             serves_diffusion=serves_diffusion,
         )
         refuse_unserved(modes)
+        # Draft verification can commit several tokens without calling the sampler.
+        if Mode.TRACE_REPLAY in modes and Mode.SPEC_DECODE in modes:
+            raise NotImplementedError(
+                "Metal does not support trace replay with speculative decoding."
+            )
         if Mode.SLEEP in modes:
             cls._check_sleep_mode_config(vllm_config)
         if Mode.MOE_OFFLOAD in modes:

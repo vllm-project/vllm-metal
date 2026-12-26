@@ -1012,6 +1012,40 @@ class TestV1SamplingBatch:
         expected_other = [1, 3, 0] if specific else [1, 1, 2]
         assert rows.logprob_token_ids[1, :3].tolist() == expected_other
 
+    @pytest.mark.parametrize(
+        ("temperature", "logprobs"), [(0, None), (0.7, None), (0, 1)]
+    )
+    def test_trace_replay_uses_output_length_per_request(
+        self, temperature: float, logprobs: int | None
+    ) -> None:
+        # The second request has already emitted ID 3. Its next token (0)
+        # ranks last, so it must not displace the real top prediction (2).
+        logits = mx.array([[0.0, 1.0, 4.0, 2.0]] * 2)
+        batch = SamplingBatch(
+            [
+                SamplingParams(temperature=0),
+                SamplingParams(
+                    temperature=temperature,
+                    trace_decode_token_ids=[3, 0],
+                    logprobs=logprobs,
+                ),
+            ],
+            [[1], [1]],
+            [[], [3]],
+            vocab_size=4,
+        )
+        result = sample_from_logits(
+            logits, batch, Sampler(), next_native_rng_key=lambda: mx.random.key(0)
+        )
+        assert result.token_ids == [2, 0]
+        if logprobs is not None:
+            scores = result.logprobs
+            assert scores is not None
+            assert scores.logprob_token_ids[1].tolist() == [0, 2]
+            assert scores.sampled_token_ranks[1] == 4
+            expected = torch.tensor([0.0, 1.0, 4.0, 2.0]).log_softmax(0)
+            np.testing.assert_allclose(scores.logprobs[1], expected[[0, 2]])
+
     def test_sample_from_logits_returns_logprobs_for_greedy_request(self) -> None:
         logits = mx.array([[0.0, 1.0, 4.0, 2.0]], dtype=mx.float32)
         batch = SamplingBatch(
