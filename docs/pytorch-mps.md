@@ -20,7 +20,8 @@ MoE models with SiLU experts and softmax top-k routing run their experts in
 PyTorch operations; decode is slower than on MLX.
 Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,
 `allowed_token_ids`, `logit_bias`, `min_tokens`, `repetition_penalty`,
-`frequency_penalty`, and `presence_penalty` are supported. Output-token and
+`frequency_penalty`, and `presence_penalty` are supported. Structured outputs
+(JSON schema, regex, and choice) are supported. Output-token and 
 prompt logprobs, including explicit `logprob_token_ids`, are supported.
 
 For speech and image generation and duplex conversations, see [Omni](omni.md).
@@ -35,9 +36,9 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
   --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"use_local_argmax_reduction":true}'
 ```
 
-Output logprobs are supported. Parallel drafting, probabilistic sampling, and
-hybrid recurrent targets are not supported. Measure draft length on your workload;
-more draft tokens do not always improve throughput.
+Output logprobs and structured outputs are supported. Parallel drafting,
+probabilistic sampling, and hybrid recurrent targets are not supported. Measure
+draft length on your workload; more draft tokens do not always improve throughput.
 
 ## Speech-to-text (Whisper and Qwen3-ASR)
 

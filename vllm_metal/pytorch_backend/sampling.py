@@ -391,3 +391,31 @@ def gumbel_sample(
     )
     # The first maximal block wins, so ties keep the lowest token ID as upstream.
     return local_argmax.gather(1, local_max.argmax(1, keepdim=True)).view(-1)
+
+
+def apply_grammar_bitmask(
+    logits,
+    logits_stride,
+    logits_indices,
+    cu_num_logits,
+    bitmask,
+    bitmask_stride,
+    vocab_size,
+    MASK_STRIDE,
+    BLOCK_SIZE=None,
+):
+    """Set the tokens each request's grammar forbids to -inf, in place."""
+    indices = logits_indices.long()
+    req = indices // MASK_STRIDE
+    position = indices % MASK_STRIDE
+    start = cu_num_logits[req].long()
+    active = position < cu_num_logits[req + 1] - start
+    # Positions past a request's logits all write to a spare row, dropped below.
+    rows = torch.where(active, start + position, logits.shape[0])
+    allowed = bitmask[:, :, None].bitwise_and(_bit_masks(logits.device)) != 0
+    forbidden = ~allowed.flatten(1)[:, :vocab_size]
+    mask = torch.zeros(
+        (logits.shape[0] + 1, vocab_size), dtype=torch.bool, device=logits.device
+    )
+    mask.index_copy_(0, rows, forbidden)
+    logits.masked_fill_(mask[:-1], -float("inf"))

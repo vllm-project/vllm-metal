@@ -108,8 +108,12 @@ def _weights_namespace(
         assert checkpoint_dir is not None  # set by ModelLifecycle.load
         shards = []
         for shard in Path(checkpoint_dir).glob("*.safetensors"):
-            path = os.path.realpath(shard, strict=True)
-            st = os.stat(path)
+            try:
+                path = os.path.realpath(shard, strict=True)
+                st = os.stat(path)
+            except OSError as exc:
+                logger.warning("Skipping unreadable weight entry %s: %s", shard, exc)
+                continue
             # No st_dev: macOS can renumber the same disk after a reboot.
             shards.append((path, st.st_ino, st.st_size, st.st_ctime_ns))
         identity = json.dumps(sorted(shards)).encode()
@@ -141,6 +145,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         gguf_weights_path: str | None = None,
         checkpoint_dir: str | None = None,
         hybrid_layout: str = "",
+        longrope_short: bool = False,
         **kwargs,
     ) -> None:
         # kwargs carries the primary tier: primary_kv_view on vLLM 0.35,
@@ -164,7 +169,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             offloading_spec,
             tier_type=tier_type,
             root_dir=os.path.join(
-                layout_dir, _weights_namespace(gguf_weights_path, checkpoint_dir)
+                layout_dir,
+                "longrope-short" if longrope_short else "",
+                _weights_namespace(gguf_weights_path, checkpoint_dir),
             ),
             **kwargs,
         )

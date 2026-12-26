@@ -274,6 +274,14 @@ class ModelAdapter(Protocol):
     ) -> Literal["mlx-lm", "mlx-vlm"]:
         """Choose model definitions independently of accepted input modalities."""
 
+    def longrope_overrides(self, model_config: ModelConfig) -> dict[str, Any]:
+        """Return the mlx-lm config that loads LongRoPE's short factors.
+
+        Empty above the original context length, or when both lists are the same.
+        ``max_model_len`` decides once, as in upstream vLLM, because cached KV keeps
+        the rotation it was written with.
+        """
+
     def multimodal_backbone_mode(
         self, model_config: ModelConfig, *, speculative_config: Any | None = None
     ) -> BackboneMode:
@@ -486,6 +494,25 @@ class DefaultModelAdapter(ModelAdapter):
         ):
             return "mlx-vlm"
         return "mlx-lm"
+
+    def longrope_overrides(self, model_config: ModelConfig) -> dict[str, Any]:
+        rope = getattr(model_config.hf_text_config, "rope_parameters", None) or {}
+        if (
+            rope.get("rope_type") != "longrope"
+            or rope["short_factor"] == rope["long_factor"]
+            or model_config.max_model_len > rope["original_max_position_embeddings"]
+        ):
+            return {}
+        # SCAFFOLDING: remove the swap once the pinned mlx-lm has use_short_factor
+        # (ml-explore/mlx-lm#2208); until then it only reads long_factor.
+        return {
+            "rope_scaling": {
+                **rope,
+                "type": rope["rope_type"],
+                "long_factor": rope["short_factor"],
+                "long_mscale": rope.get("short_mscale"),
+            }
+        }
 
     def _multimodal_mode(self) -> str:
         from vllm_metal.config import get_config
