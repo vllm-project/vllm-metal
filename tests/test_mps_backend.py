@@ -646,6 +646,45 @@ def _assert_logprobs_match_fp64(logits, sampled, num_logprobs, logits_mode=False
     )
 
 
+def test_mps_logprob_token_ids(mps_worker):
+    mps_worker.run(_check_logprob_token_ids)
+
+
+def _check_logprob_token_ids():
+    from vllm.v1.worker.gpu.sample import sampler
+
+    from vllm_metal.platform import MetalPlatform
+
+    MetalPlatform.register_triton_kernel_overrides()
+    install()
+    # Slot 2 asks for more IDs than num_logprobs; slots 0 and 1 use top-k.
+    custom_ids = torch.tensor([[9, 9, 9, 9], [9, 9, 9, 9], [11, 2, 5, 9]])
+    state = SimpleNamespace(
+        num_token_ids=SimpleNamespace(gpu=torch.tensor([0, 0, 3], device="mps")),
+        token_ids=SimpleNamespace(gpu=custom_ids.int().to("mps")),
+    )
+    torch.manual_seed(0)
+    logits = torch.randn(3, 20)
+    sampled = torch.tensor([4, 7, 1])
+    actual = sampler.compute_topk_scores(
+        logits.to("mps"),
+        2,
+        sampled.to("mps"),
+        logprob_token_ids_state=state,
+        expanded_idx_mapping=torch.tensor([2, 0, 1], device="mps"),
+        max_per_req_token_ids=3,
+    )
+
+    top2 = logits.topk(2, -1).indices
+    expected_ids = torch.tensor([[4, 11, 2, 5], [7, *top2[1], 0], [1, *top2[2], 0]])
+    expected = logits.log_softmax(-1).gather(-1, expected_ids)
+    expected[1:, 3] = -float("inf")
+    assert actual.logprob_token_ids.tolist() == expected_ids.tolist()
+    torch.testing.assert_close(actual.logprobs.cpu(), expected)
+    ranks = (logits >= logits.gather(-1, sampled[:, None])).sum(-1)
+    assert actual.selected_token_ranks.tolist() == ranks.tolist()
+
+
 def test_prompt_logprobs_match_cpu_reference(mps_worker):
     mps_worker.run(_check_prompt_logprobs)
 

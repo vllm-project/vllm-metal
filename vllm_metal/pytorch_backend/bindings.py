@@ -69,7 +69,7 @@ def _install_speculative_ops():
     from vllm.v1.worker.gpu.spec_decode import rejection_sampler
     from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator
 
-    from vllm_metal.pytorch_backend import input_ops, speculative_ops
+    from vllm_metal.pytorch_backend import input_ops, sampling, speculative_ops
 
     speculator.prepare_prefill_inputs = speculative_ops.prepare_prefill_inputs
     speculator.update_draft_inputs = speculative_ops.update_draft_inputs
@@ -77,6 +77,7 @@ def _install_speculative_ops():
     rejection_sampler.get_num_sampled_and_rejected = (
         input_ops.get_num_sampled_and_rejected
     )
+    rejection_sampler.compute_topk_scores = sampling.compute_topk_scores
 
 
 def install_omni():
@@ -154,6 +155,7 @@ def install():
     penalties.bincount = sampling.bincount
     penalties.apply_penalties = sampling.apply_penalties
     logprob.compute_token_logprobs = sampling.compute_token_logprobs
+    sampler.compute_topk_scores = sampling.compute_topk_scores
     prompt_logprob.compute_token_logprobs = sampling.compute_token_logprobs
     # MPS topk over a chunk's logits peaks at about 6x their size: 3 GB for
     # upstream's 1024 rows of a 248k vocab.

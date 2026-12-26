@@ -21,8 +21,8 @@ PyTorch operations; decode is slower than on MLX.
 Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,
 `allowed_token_ids`, `logit_bias`, `min_tokens`, `repetition_penalty`,
 `frequency_penalty`, and `presence_penalty` are supported. Structured outputs
-(JSON schema, regex, and choice) are supported. Output-token and prompt logprobs
-are supported; explicit token-ID scoring is not yet supported.
+(JSON schema, regex, and choice) are supported. Output-token and 
+prompt logprobs, including explicit `logprob_token_ids`, are supported.
 
 For speech and image generation and duplex conversations, see [Omni](omni.md).
 
