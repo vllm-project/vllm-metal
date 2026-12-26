@@ -22,6 +22,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
@@ -199,6 +200,80 @@ def test_sync_load_completion_cannot_overtake_its_forward(polling_group):
     assert not output1.invalid_block_ids
     assert output2.finished_recving == {"r-2"}
     assert output2.invalid_block_ids == {7}
+
+
+def test_pipelined_decode_publishes_hybrid_state_before_next_offload(
+    spy_group, monkeypatch
+):
+    """The next step's synchronous store copy must see this step's update."""
+    from tests.stub_runner import make_state_cache
+    from vllm_metal.attention.state import AlignStateManager
+
+    cache = make_state_cache(
+        num_layers=1,
+        max_seqs=8,
+        conv_kernel_dim=2,
+        conv_dim=4,
+        num_v_heads=1,
+        value_head_dim=4,
+        key_head_dim=32,
+        dtype=mx.float32,
+    )
+    manager = AlignStateManager((cache,), 4, prefix_caching=True)
+    manager._needs_materialize = False
+    expected = np.full(tuple(cache.recurrent_states[0].shape[1:]), 9, dtype=np.float32)
+    cache.write_recurrent_rows(
+        0,
+        mx.full((1, *expected.shape), 7, dtype=mx.float32),
+        mx.array([3], dtype=mx.int32),
+    )
+    cache.set_pending_recurrent_state(
+        0, [3], mx.full((1, *expected.shape), 9, dtype=mx.float32)
+    )
+
+    class StateRuntime:
+        def materialize_pending_state(self):
+            manager.materialize_pending_state()
+
+    runner = make_stub_runner(model=SimpleNamespace())
+    runner._paged_attention_runtime = StateRuntime()
+
+    deferred = _pipelined_decode_step(runner, spy_group, "current")
+    deferred.get_output()
+
+    # OffloadingConnectorWorker submits the previous step's queued stores in
+    # the next handle_preemptions, and Metal's submit_store copies pages now.
+    original_handle_preemptions = spy_group.handle_preemptions
+
+    def assert_state_published_before_store(metadata):
+        # This is the stable page that MetalKVOffloadWorker gathers into the
+        # host pool. Before publication it still holds the previous value.
+        np.testing.assert_array_equal(
+            np.array(cache.recurrent_states[0][3]),
+            expected,
+            err_msg=(
+                "next step submits the KV store before this step's pending "
+                "recurrent state has been scattered; the copy can be stale"
+            ),
+        )
+        original_handle_preemptions(metadata)
+
+    monkeypatch.setattr(
+        spy_group, "handle_preemptions", assert_state_published_before_store
+    )
+
+    next_step = _pipelined_decode_step(runner, spy_group, "next")
+    next_step.get_output()
+
+    assert not cache.has_pending_recurrent_state(0)
+    assert spy_group.events == [
+        "preempt:current",
+        "open:current",
+        "close:current",
+        "preempt:next",
+        "open:next",
+        "close:next",
+    ]
 
 
 def test_step_closes_before_the_next_step_handles_preemptions(spy_group):
