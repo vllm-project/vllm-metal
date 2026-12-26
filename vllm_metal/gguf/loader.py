@@ -170,6 +170,8 @@ class GGUFModelLoader:
         text_model = GGUFModelAdapter.text_model(model)
         # mlx-lm resolves the text config on ``args``, mlx-vlm on ``config``.
         text_args = text_model.config if use_mlx_vlm else text_model.args
+        if arch in {"qwen35", "qwen35moe"}:
+            text_args = getattr(text_args, "text", text_args)
         tied = bool(getattr(text_args, "tie_word_embeddings", False))
         self._preflight_deferred_output(reader, tied=tied)
         # The per-parameter dtype policy, read where mlx_lm.convert and
