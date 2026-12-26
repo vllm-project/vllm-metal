@@ -751,6 +751,156 @@ def test_rope_matches_upstream(dtype, rows, heads, kv_heads, head_size, gapped_h
         torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("mrope_interleaved", [True, False])
+@pytest.mark.parametrize("pos_ndim", [2, 1])
+@pytest.mark.parametrize("rows", [1, 16, 800])
+def test_mrope_matches_upstream(dtype, mrope_interleaved, pos_ndim, rows):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+    from vllm_metal.pytorch_backend.rotary import MPSMRotaryEmbedding
+
+    heads, kv_heads, head_size = 16, 8, 128
+    widths = [heads * head_size, kv_heads * head_size, kv_heads * head_size]
+    packed = torch.randn(rows + 1, sum(widths), device="mps", dtype=dtype)
+    q, k, _ = packed[1:].split(widths, dim=-1)
+    if pos_ndim == 2:
+        # Distinct T/H/W coordinates in a strided slice like RopeState.get_positions.
+        base = torch.arange(rows + 7, device="mps", dtype=torch.int64)
+        positions = torch.stack(
+            [base % 2048, (base * 3 + 17) % 2048, (base * 7 + 53) % 2048]
+        )[:, 2 : 2 + rows]
+    else:
+        positions = (torch.arange(rows + 5, device="mps", dtype=torch.int64) * 5 + 3)[
+            2 : 2 + rows
+        ] % 2048
+
+    with set_current_vllm_config(VllmConfig()):
+        layer = MRotaryEmbedding(
+            head_size,
+            head_size,
+            2048,
+            1_000_000,
+            True,
+            dtype,
+            mrope_section=[24, 20, 20],
+            mrope_interleaved=mrope_interleaved,
+            positions_factor=1,
+        )
+    assert isinstance(layer, MPSMRotaryEmbedding)
+    expected = MRotaryEmbedding.forward_native(layer, positions, q, k)
+    for got, want in zip(layer(positions, q, k), expected, strict=True):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
+def test_mrope_handles_empty_strided_and_gapped_inputs():
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding import get_rope
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+    from vllm_metal.pytorch_backend.rotary import MPSMRotaryEmbedding
+
+    dtype = torch.bfloat16
+    heads, kv_heads, head_size = 4, 2, 128
+    widths = [heads * head_size, kv_heads * head_size, kv_heads * head_size]
+    with set_current_vllm_config(VllmConfig()):
+        layer = get_rope(
+            head_size,
+            2048,
+            True,
+            {
+                "rope_type": "default",
+                "rope_theta": 1_000_000,
+                "mrope_section": [24, 20, 20],
+                "mrope_interleaved": True,
+            },
+            dtype=dtype,
+            mrope_positions_factor=1,
+        )
+    assert isinstance(layer, MPSMRotaryEmbedding)
+
+    empty_q = torch.empty((0, heads * head_size), device="mps", dtype=dtype)
+    empty_k = torch.empty((0, kv_heads * head_size), device="mps", dtype=dtype)
+    for empty_pos in (
+        torch.empty((3, 0), device="mps", dtype=torch.int64),
+        torch.empty((0,), device="mps", dtype=torch.int64),
+    ):
+        assert tuple(t.shape for t in layer(empty_pos, empty_q, empty_k)) == (
+            empty_q.shape,
+            empty_k.shape,
+        )
+
+    rows = 4
+    q, k, _ = torch.randn(rows + 1, sum(widths), device="mps", dtype=dtype)[1:].split(
+        widths, dim=-1
+    )
+    pos_3d = torch.tensor(
+        [[1, 2, 3, 4], [10, 11, 12, 13], [20, 21, 22, 23]],
+        device="mps",
+        dtype=torch.int64,
+    )
+    pos_1d = torch.tensor([5, 6, 7, 8], device="mps", dtype=torch.int64)
+    cases = (
+        (pos_3d.T.contiguous().T, q, k),
+        (pos_1d.unsqueeze(0).expand(3, -1), q, k),
+        (
+            pos_3d,
+            q.view(rows, heads, head_size)[:, ::2],
+            k.view(rows, kv_heads, head_size)[:, ::2],
+        ),
+    )
+    for pos, q_in, k_in in cases:
+        expected = MRotaryEmbedding.forward_native(layer, pos, q_in, k_in)
+        for got, want in zip(layer(pos, q_in, k_in), expected, strict=True):
+            torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("case", ["fp32", "offsets", "gptj", "partial"])
+def test_mrope_falls_back_for_unsupported_inputs(case):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+    from vllm_metal.pytorch_backend import rotary
+
+    head_size = 128
+    dtype = torch.float32 if case == "fp32" else torch.bfloat16
+    rotary_dim = 64 if case == "partial" else head_size
+    section = [12, 10, 10] if case == "partial" else [24, 20, 20]
+    with set_current_vllm_config(VllmConfig()):
+        layer = MRotaryEmbedding(
+            head_size,
+            rotary_dim,
+            2048,
+            1_000_000,
+            case != "gptj",
+            dtype,
+            mrope_section=section,
+            mrope_interleaved=True,
+            positions_factor=1,
+        )
+    q = torch.randn(4, 4 * head_size, device="mps", dtype=dtype)
+    k = torch.randn(4, 2 * head_size, device="mps", dtype=dtype)
+    pos = torch.tensor(
+        [[1, 2, 3, 4], [10, 11, 12, 13], [20, 21, 22, 23]],
+        device="mps",
+        dtype=torch.int64,
+    )
+    offsets = (
+        torch.zeros(4, dtype=torch.int64, device="mps") if case == "offsets" else None
+    )
+    with patch.object(
+        rotary,
+        "apply_mrope",
+        side_effect=AssertionError("Unsupported MRotaryEmbedding hit Metal kernel"),
+    ) as kernel_fn:
+        actual = layer(pos, q, k, offsets)
+        kernel_fn.assert_not_called()
+    expected = MRotaryEmbedding.forward_native(layer, pos, q, k, offsets)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
 def test_vision_encoder_attention_runs_on_mps():
     # Upstream registers this op for the platform's CPU key only.
     from vllm.v1.attention.ops.vit_attn_wrappers import vit_torch_sdpa_wrapper
