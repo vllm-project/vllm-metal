@@ -395,19 +395,22 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 continue
             # Upstream keeps the blocks loaded before a failure
             # (successful_keys); the rest are a miss.
-            n_loaded = len(load_paths)
             if not result.success:
-                n_loaded = len(result.successful_keys or ())
+                loaded = {
+                    self.file_mapper.get_file_name(key)
+                    for key in result.successful_keys or ()
+                }
                 # Upstream deletes a short-read file; stop counting it.
                 removed: list[OffloadKey] = []
-                for path in load_paths[n_loaded:]:
+                for path in load_paths:
                     if path in self._store_index and not os.path.exists(path):
                         size, key = self._store_index.pop(path)
                         self._store_bytes -= size
                         if key is not None:
                             removed.append(key)
                 self._on_removed(removed)
-            self._on_loaded(load_paths[:n_loaded])
+                load_paths = [path for path in load_paths if path in loaded]
+            self._on_loaded(load_paths)
         return results
 
     def submit_store(self, job_metadata: TransferJob) -> None:

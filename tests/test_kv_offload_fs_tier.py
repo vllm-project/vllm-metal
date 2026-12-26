@@ -15,6 +15,7 @@ import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 from vllm.v1.kv_offload.base import LookupResult, ReqContext
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering import base as tiering_base
+from vllm.v1.kv_offload.tiering import manager as tiering_manager
 from vllm.v1.kv_offload.tiering.base import ScheduleEndContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs import io as upstream_io
@@ -320,6 +321,31 @@ def test_failed_load_overrides_cached_hit(tmp_path: Path) -> None:
 
         _store_keys(tier, [key], first_job_id=3)
         assert _lookup(tier, key, ReqContext(req_id="r-4")) is LookupResult.HIT
+    finally:
+        tier.shutdown()
+
+
+def test_partial_promotion_failure_touches_the_loaded_key(tmp_path: Path) -> None:
+    """A requested key the claim skips is not taken for the one that loaded."""
+    tier = _tier(tmp_path, max_size_gib=0)
+    try:
+        a, b, c = _key(b"A"), _key(b"B"), _key(b"C")
+        _store_keys(tier, [a, b, c])
+        pa, pb, pc = (tier.file_mapper.get_file_name(k) for k in (a, b, c))
+        Path(pc).write_bytes(b"x" * 10)
+        ids = np.array([1, 2], dtype=np.int64)
+        job = tiering_manager.TieringTransferJob(
+            2,
+            ReqContext(req_id="r-partial"),
+            [a, b, c],
+            True,
+            alloc_fn=lambda requested, _ctx: (list(requested)[1:], ids),
+        )
+
+        tier.submit_load(job)
+
+        assert _finish(tier) == [(2, False)]
+        assert list(tier._store_index) == [pa, pb]
     finally:
         tier.shutdown()
 
