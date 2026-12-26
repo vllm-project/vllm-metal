@@ -4,6 +4,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import ctypes
+import hashlib
+import hmac
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import threading
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -220,52 +229,104 @@ def apply_packed_rope(
     return rotated_q, rotated_k
 
 
-_NYTRO_POSITIONS_FN = None
-_NYTRO_POSITIONS_LOADED = False
+_logger = logging.getLogger(__name__)
+_NYTRO_POSITIONS_LOCK = threading.Lock()
+_NYTRO_POSITIONS_CACHE: dict[Path, Callable[..., int] | None] = {}
+_NYTRO_MANIFEST_NAME = "positions_varlen.native-manifest.json"
+_NYTRO_SCHEMA = "nytro.native_lib.v1"
+_NYTRO_MODULE = "positions_varlen"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_INT32_MIN = -(2**31)
+_INT32_MAX = 2**31 - 1
+
+
+def _is_plain_relative_filename(name: object) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and name not in (".", "..")
+        and "/" not in name
+        and "\\" not in name
+        and Path(name).name == name
+    )
 
 
 def _load_nytro_positions():
     """Optionally load a SHA-256-verified Nytro C11 varlen position kernel."""
-    global _NYTRO_POSITIONS_FN, _NYTRO_POSITIONS_LOADED
-    if _NYTRO_POSITIONS_LOADED:
-        return _NYTRO_POSITIONS_FN
-    _NYTRO_POSITIONS_LOADED = True
-    import ctypes
-    import hashlib
-    import json
-    import os
-    from pathlib import Path
-
     raw_dir = os.environ.get("VLLM_METAL_NYTRO_POSITIONS_DIR", "").strip()
     if not raw_dir:
         return None
+    d = Path(raw_dir)
     try:
-        d = Path(raw_dir)
-        manifest_path = d / "positions_varlen.native-manifest.json"
-        if not manifest_path.is_file():
-            return None
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for field, filename in (
-            ("pyvir", "positions_varlen.pyvir"),
-            ("pyrcert", "positions_varlen.pyrcert"),
-            ("shared_lib", manifest["shared_lib"]),
-        ):
-            if hashlib.sha256((d / filename).read_bytes()).hexdigest() != manifest[f"{field}_sha256"]:
+        resolved_dir = d.resolve()
+    except OSError as exc:
+        _logger.warning("Failed to resolve Nytro positions directory %r: %s", raw_dir, exc)
+        return None
+
+    with _NYTRO_POSITIONS_LOCK:
+        if resolved_dir in _NYTRO_POSITIONS_CACHE:
+            return _NYTRO_POSITIONS_CACHE[resolved_dir]
+
+        fn = None
+        try:
+            manifest_path = d / _NYTRO_MANIFEST_NAME
+            if (
+                manifest_path.is_symlink()
+                or not manifest_path.resolve().is_relative_to(resolved_dir)
+                or not manifest_path.is_file()
+            ):
+                _NYTRO_POSITIONS_CACHE[resolved_dir] = None
                 return None
-        lib = ctypes.CDLL(str(d / manifest["shared_lib"]))
-        fn = lib.positions_varlen_positions_varlen_rt
-        fn.argtypes = [
-            ctypes.c_void_p, ctypes.c_size_t,
-            ctypes.c_void_p, ctypes.c_size_t,
-            ctypes.c_void_p, ctypes.c_size_t,
-            ctypes.c_int64,
-            ctypes.POINTER(ctypes.c_int64),
-        ]
-        fn.restype = ctypes.c_int
-        _NYTRO_POSITIONS_FN = fn
-    except Exception:
-        _NYTRO_POSITIONS_FN = None
-    return _NYTRO_POSITIONS_FN
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("Nytro positions manifest must be a JSON object")
+            if manifest.get("schema") != _NYTRO_SCHEMA:
+                raise ValueError(f"unexpected Nytro manifest schema: {manifest.get('schema')!r}")
+            if manifest.get("module") != _NYTRO_MODULE:
+                raise ValueError(f"unexpected Nytro manifest module: {manifest.get('module')!r}")
+
+            shared_lib = manifest.get("shared_lib")
+            if not _is_plain_relative_filename(shared_lib):
+                raise ValueError(f"invalid Nytro shared_lib filename: {shared_lib!r}")
+
+            for field, filename in (
+                ("pyvir", f"{_NYTRO_MODULE}.pyvir"),
+                ("pyrcert", f"{_NYTRO_MODULE}.pyrcert"),
+                ("shared_lib", shared_lib),
+            ):
+                if not _is_plain_relative_filename(filename):
+                    raise ValueError(f"invalid Nytro artifact filename for {field}: {filename!r}")
+                expected = manifest.get(f"{field}_sha256")
+                if not isinstance(expected, str) or not _SHA256_HEX_RE.fullmatch(expected):
+                    raise ValueError(f"invalid SHA-256 digest for {field}: {expected!r}")
+                target = d / filename
+                if target.is_symlink():
+                    raise ValueError(f"Nytro artifact must not be a symlink: {filename!r}")
+                resolved_target = target.resolve()
+                if not resolved_target.is_relative_to(resolved_dir) or not resolved_target.is_file():
+                    raise ValueError(f"Nytro artifact escapes directory or is missing: {filename!r}")
+                actual = hashlib.sha256(resolved_target.read_bytes()).hexdigest()
+                if not hmac.compare_digest(actual, expected):
+                    raise ValueError(f"SHA-256 mismatch for Nytro artifact {filename!r}")
+
+            lib = ctypes.CDLL(str((d / shared_lib).resolve()))
+            loaded_fn = lib.positions_varlen_positions_varlen_rt
+            loaded_fn.argtypes = [
+                ctypes.c_void_p, ctypes.c_size_t,
+                ctypes.c_void_p, ctypes.c_size_t,
+                ctypes.c_void_p, ctypes.c_size_t,
+                ctypes.c_int64,
+                ctypes.POINTER(ctypes.c_int64),
+            ]
+            loaded_fn.restype = ctypes.c_int
+            fn = loaded_fn
+        except Exception as exc:
+            _logger.warning("Failed to load Nytro positions kernel from %s: %s", resolved_dir, exc)
+            fn = None
+
+        _NYTRO_POSITIONS_CACHE[resolved_dir] = fn
+        return fn
 
 
 def _packed_mrope_positions(
@@ -284,14 +345,17 @@ def _packed_mrope_positions(
     starts = offsets if offsets is not None else [0] * segment_count
     if positions is None or all(p is None for p in positions):
         nytro_fn = _load_nytro_positions()
-        if nytro_fn is not None and segment_count >= 0:
-            import ctypes
-
+        if nytro_fn is not None and segment_count > 0 and len(starts) == segment_count:
             total_len = cu_seqlens[-1]
             if (
-                total_len >= 0
+                0 < total_len <= _INT32_MAX
                 and cu_seqlens[0] == 0
                 and all(n >= 0 for n in lengths)
+                and all(
+                    _INT32_MIN <= s and s + n - 1 <= _INT32_MAX
+                    for s, n in zip(starts, lengths)
+                    if n > 0
+                )
             ):
                 cu_arr = np.asarray(cu_seqlens, dtype=np.int32)
                 starts_arr = np.asarray(starts, dtype=np.int32)
