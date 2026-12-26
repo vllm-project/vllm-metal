@@ -970,11 +970,11 @@ _PROBE_RESERVE = 1 << 30
 
 
 class TestCommitProbeBudget:
-    """The startup probe tells the machine's answer without capping the plan.
+    """The startup probe sizes an automatic plan to what the machine can hold.
 
-    The pool is allocated lazily, so without the probe a plan the machine
-    cannot hold stays invisible until a request writes a block -- a swap storm
-    or a jetsam kill mid-generation instead of an answer at load time.
+    The first request makes the whole pool resident, so without the probe a
+    plan the machine cannot hold stays invisible until then -- a swap storm or
+    a jetsam kill mid-generation instead of an answer at load time.
     """
 
     def _plan(
@@ -987,6 +987,7 @@ class TestCommitProbeBudget:
         turboquant_workspace: int = 0,
         qsa_workspace: int = 0,
         compressed_bytes: int = 0,
+        explicit: int | None = None,
     ):
         worker = _make_worker(
             SimpleNamespace(
@@ -997,6 +998,7 @@ class TestCommitProbeBudget:
             )
         )
         worker.cache_config.gpu_memory_utilization = 0.5
+        worker.cache_config.kv_cache_memory_bytes = explicit
         worker.get_cache_block_size_bytes = MagicMock(return_value=per_block_bytes)
         planner = WorkerCachePlanner(worker)
         monkeypatch.setattr(
@@ -1037,18 +1039,24 @@ class TestCommitProbeBudget:
         assert plan.kv_budget == _PLANNED_KV_BUDGET
         assert "increase --gpu-memory-utilization" in plan.format_mitigations()
 
-    def test_busy_machine_keeps_the_capacity_it_was_given(
+    def test_busy_machine_sizes_an_automatic_pool_to_free_memory(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Free memory below the plan is reported, not charged to capacity.
-
-        The pool backs blocks as requests use them, so an idle pool never needs
-        the blocks the plan allows; shrinking to today's free memory would hand
-        back exactly the capacity the lazy allocation exists to keep.
-        """
+        """No paging needed: the first request makes the whole pool resident,
+        so a pool past free memory would push the machine into swap then."""
         caplog.set_level("WARNING", logger="vllm_metal.v1.cache_policy")
 
         plan = self._plan(monkeypatch, free_bytes=2 << 30)
+
+        assert plan.kv_budget == (2 << 30) - _PROBE_RESERVE
+        assert "sized down" in caplog.text
+
+    def test_busy_machine_keeps_an_explicit_pool_with_a_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level("WARNING", logger="vllm_metal.v1.cache_policy")
+
+        plan = self._plan(monkeypatch, free_bytes=2 << 30, explicit=_PLANNED_KV_BUDGET)
 
         assert plan.kv_budget == _PLANNED_KV_BUDGET
         assert "larger than this machine's free memory" in caplog.text
@@ -1166,8 +1174,13 @@ class TestCommitProbeBudget:
     def test_background_paging_is_not_pressure(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Other processes paging out a few MB must not cost the pool capacity."""
-        plan = self._plan(monkeypatch, free_bytes=2 << 30, swap_out_bytes=8 << 20)
+        """Other processes paging out a few MB must not refuse an explicit pool."""
+        plan = self._plan(
+            monkeypatch,
+            free_bytes=2 << 30,
+            swap_out_bytes=8 << 20,
+            explicit=_PLANNED_KV_BUDGET,
+        )
 
         assert plan.kv_budget == _PLANNED_KV_BUDGET
 
@@ -1268,7 +1281,12 @@ class TestKvPoolBytesAfterProbe:
         )
 
     def _fit(
-        self, plan: int, probe: CommitProbe, *, future_reserved_bytes: int = 0
+        self,
+        plan: int,
+        probe: CommitProbe,
+        *,
+        future_reserved_bytes: int = 0,
+        automatic: bool = False,
     ) -> int:
         return kv_pool_bytes_after_probe(
             plan,
@@ -1276,10 +1294,23 @@ class TestKvPoolBytesAfterProbe:
             reserve_bytes=1 << 30,
             future_reserved_bytes=future_reserved_bytes,
             swap_tolerance_bytes=self._TOLERANCE,
+            automatic=automatic,
         )
 
-    def test_free_memory_short_of_the_plan_is_not_a_reason_to_shrink(self) -> None:
+    def test_free_memory_short_of_an_explicit_plan_is_not_a_reason_to_shrink(
+        self,
+    ) -> None:
         assert self._fit(6 << 30, self._probe(2 << 30, 512 << 20, 0)) == 6 << 30
+
+    def test_an_automatic_plan_caps_at_free_memory_without_paging(self) -> None:
+        probe = self._probe(3 << 30, 512 << 20, 0)
+
+        assert self._fit(6 << 30, probe, automatic=True) == (3 << 30) - (1 << 30)
+
+    def test_an_automatic_plan_inside_free_memory_is_kept(self) -> None:
+        probe = self._probe(8 << 30, 512 << 20, 0)
+
+        assert self._fit(6 << 30, probe, automatic=True) == 6 << 30
 
     def test_paging_beyond_the_tolerance_caps_at_free_memory(self) -> None:
         probe = self._probe(3 << 30, 512 << 20, self._TOLERANCE + 1)
