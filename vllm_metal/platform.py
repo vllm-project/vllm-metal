@@ -552,6 +552,22 @@ class MetalPlatform(Platform):
 
         backend = envs.VLLM_METAL_BACKEND
 
+        # Only MLX replaces the upstream loader and weight offloader.
+        if backend == "mlx":
+            offload = getattr(vllm_config, "offload_config", None)
+            if offload is not None and (
+                offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size
+            ):
+                raise NotImplementedError(
+                    "Metal MLX does not support weight offloading: --cpu-offload-gb "
+                    "and --offload-group-size have no MLX implementation."
+                )
+            if vllm_config.load_config.load_format == "dummy":
+                raise NotImplementedError(
+                    "Metal MLX does not support --load-format dummy: "
+                    "the MLX runner always loads the checkpoint's weights."
+                )
+
         from vllm_metal.compat import ensure_vllm_bytelevel_tokenizer_patch
 
         # Retry after vLLM is fully imported, before serving tokenizers are built.
