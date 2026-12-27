@@ -1442,7 +1442,7 @@ def _check_grammar_bitmask():
     device = torch.device("mps")
     vocab_size = 70
     # Speculation gives each request up to three rows; "b" uses one of them.
-    worker = StructuredOutputsWorker(9, vocab_size, device, mask_stride=3)
+    worker = StructuredOutputsWorker(vocab_size=vocab_size, mask_stride=3)
     batch = SimpleNamespace(
         req_ids=["a", "b", "c"],
         cu_num_logits=torch.tensor([0, 3, 4, 7], dtype=torch.int32, device=device),
