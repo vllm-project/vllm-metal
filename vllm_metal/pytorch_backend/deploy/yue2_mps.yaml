@@ -1,0 +1,31 @@
+# YuE2-3B: synchronous acoustic synthesis on the AR worker.
+pipeline: yue2
+async_chunk: false
+dtype: bfloat16
+stages:
+  - stage_id: 0
+    devices: "0"
+    max_num_seqs: 2
+    async_scheduling: false
+    enable_chunked_prefill: false
+    enable_prefix_caching: false
+    enforce_eager: true
+    # Bound the KV allocation independently of NAR and FP32 VAE activations.
+    # Also lower the worker allocator watermark for transient acoustic work.
+    gpu_memory_utilization: 0.45
+    kv_cache_memory_bytes: 1342177280
+    max_model_len: 10240
+    max_num_batched_tokens: 10240
+    skip_tokenizer_init: true
+    hf_overrides:
+      architectures: ["Yue2ForCausalLM"]
+    default_sampling_params:
+      extra_args:
+        yue2_phase: semantic
+        yue2_seed: 831001
+        yue2_max_audio_frames: 200
+        yue2_max_hold_steps: 0
+      detokenize: false
+      stop_token_ids: [151848, 151852]
+      max_tokens: 202
+      temperature: 1.0
