@@ -26,6 +26,7 @@ def _planner(
 ) -> WorkerCachePlanner:
     runner = SimpleNamespace(
         moe_expert_reserved_bytes=0,
+        qsa_selection_workspace_bytes=0,
         scheduler_memory_reporting_mode=lambda: "paged_attention_layout_budget",
         profile_run=lambda: _GB,
     )

@@ -15,6 +15,7 @@ polymorphic here.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Protocol
 
 import mlx.core as mx
@@ -22,7 +23,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.outputs import DraftTokenIds
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
@@ -93,6 +94,35 @@ class ProposeContext:
     draft_caps: Mapping[str, int] | None = None
 
 
+class PendingDraftTokens:
+    """Submit a GPU proposal now and read it once at the runner hand-off."""
+
+    def __init__(
+        self,
+        req_ids: list[str],
+        tokens: mx.array,
+        *,
+        buffers: Sequence[mx.array] = (),
+        limits: list[int] | None = None,
+        on_ready: Callable[[list[list[int]]], None] | None = None,
+    ) -> None:
+        mx.async_eval(tokens, *buffers)
+        self.req_ids = req_ids
+        self._tokens = tokens
+        self._limits = limits
+        self._on_ready = on_ready
+
+    @cached_property
+    def draft_token_ids(self) -> list[list[int]]:
+        """Keep the same editable rows if a probe reads them before hand-off."""
+        rows: list[list[int]] = self._tokens.tolist()  # type: ignore[assignment]
+        if self._on_ready is not None:
+            self._on_ready(rows)
+        if self._limits is None:
+            return rows
+        return [row[:limit] for row, limit in zip(rows, self._limits, strict=True)]
+
+
 class MetalProposer(Protocol):
     """Uniform drafting seam."""
 
@@ -105,8 +135,12 @@ class MetalProposer(Protocol):
         """Whether the runner must collect target hidden states for this drafter."""
         ...
 
-    def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
-        """Return per-request draft tokens for the next step, or ``None``."""
+    def propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftTokens | None:
+        """Return pending device tokens without waiting for the GPU.
+
+        Only CPU proposers (n-gram) return host IDs directly. The runner
+        reads device tokens in ``take_draft_token_ids``.
+        """
         ...
 
     def release_requests(self, req_ids: set[str]) -> None:
@@ -207,7 +241,7 @@ class Gemma4MTPProposer(NoOwnKVProposer):
         # the proposer holds no per-request state of its own.
         del req_ids
 
-    def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+    def propose(self, ctx: ProposeContext) -> PendingDraftTokens | None:
         if ctx.num_speculative_tokens <= 0:
             return None
 
@@ -234,7 +268,7 @@ class Gemma4MTPProposer(NoOwnKVProposer):
         if not seeds:
             return None
 
-        draft_token_ids = assistant.propose_draft_token_ids(
+        tokens = assistant.propose_draft_token_ids(
             seeds=seeds,
             target_hidden_states=ctx.target_hidden_states,
             # Each recurrence step embeds its own drafted token, so the
@@ -243,10 +277,4 @@ class Gemma4MTPProposer(NoOwnKVProposer):
             embed_target_tokens=runner._target_input_embeddings,
             num_speculative_tokens=ctx.num_speculative_tokens,
         )
-        if not draft_token_ids:
-            return None
-
-        return DraftTokenIds(
-            req_ids=[seed.req_id for seed in seeds],
-            draft_token_ids=draft_token_ids,
-        )
+        return PendingDraftTokens([seed.req_id for seed in seeds], tokens)

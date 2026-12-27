@@ -13,8 +13,9 @@ import tempfile
 from pathlib import Path
 
 from vllm_metal.metal.constants import (
+    GQA_MAX_SIMDGROUPS,
+    GQA_WINDOW_ROWS,
     PA_WINDOW_MAX_HEAD_SIZE,
-    PA_WINDOW_ROWS,
     PARTITION_SIZE,
 )
 
@@ -23,6 +24,7 @@ logger = logging.getLogger(__name__)
 _THIS_DIR = Path(__file__).resolve().parent
 _SRC = _THIS_DIR / "mlx_bindings.cpp"
 _PAGED_ATTENTION = _THIS_DIR / "paged_attention.cpp"
+_TURBOQUANT = _THIS_DIR / "turboquant.cpp"
 _GDN = _THIS_DIR / "gdn.cpp"
 _SAMPLING = _THIS_DIR / "sampling.cpp"
 _MLA = _THIS_DIR / "mla.cpp"
@@ -58,6 +60,7 @@ _MLX_VERSION = _THIS_DIR / "_paged_ops.mlx-version"
 # Required precompiled shader libraries bundled in every wheel.
 METALLIB_NAMES = (
     "paged_attention_v2_kern",
+    "turboquant_kern",
     "gdn_kern",
     "paged_mla_kern",
     "rope_kern",
@@ -147,11 +150,13 @@ def _metallib_source(name: str) -> str:
         _build_normalization_source,
         _build_rope_source,
         _build_sampling_source,
+        _build_turboquant_source,
         _build_v2_paged_attention_source,
     )
 
     builders = {
         "paged_attention_v2_kern": _build_v2_paged_attention_source,
+        "turboquant_kern": _build_turboquant_source,
         "gdn_kern": _build_gdn_source,
         "paged_mla_kern": _build_mla_paged_attention_source,
         NAX_METALLIB_NAME: _build_nax_source,
@@ -281,6 +286,7 @@ def _build_extension(sources: dict[str, str], build_dir: Path) -> None:
         sources=[
             str(_SRC),
             str(_PAGED_ATTENTION),
+            str(_TURBOQUANT),
             str(_GDN),
             str(_SAMPLING),
             str(_MLA),
@@ -294,8 +300,9 @@ def _build_extension(sources: dict[str, str], build_dir: Path) -> None:
             ("_METAL_", None),
             ("ACCELERATE_NEW_LAPACK", None),
             ("VLLM_METAL_PARTITION_SIZE", str(PARTITION_SIZE)),
-            ("VLLM_METAL_PA_WINDOW_ROWS", str(PA_WINDOW_ROWS)),
+            ("VLLM_METAL_GQA_WINDOW_ROWS", str(GQA_WINDOW_ROWS)),
             ("VLLM_METAL_PA_WINDOW_MAX_HEAD", str(PA_WINDOW_MAX_HEAD_SIZE)),
+            ("VLLM_METAL_GQA_MAX_SIMDGROUPS", str(GQA_MAX_SIMDGROUPS)),
         ],
         extra_compile_args={"cxx": ["-O2", "-fvisibility=default"]},
         extra_link_args=[
@@ -399,6 +406,7 @@ def _input_hash() -> str:
     for p in (
         _SRC,
         _PAGED_ATTENTION,
+        _TURBOQUANT,
         _GDN,
         _SAMPLING,
         _MLA,
@@ -554,8 +562,9 @@ def build_mps() -> Path:
             "-O3",
             f"-mmacosx-version-min={MIN_MACOS_VERSION}",
             f"-DVLLM_METAL_PARTITION_SIZE={PARTITION_SIZE}",
-            f"-DVLLM_METAL_PA_WINDOW_ROWS={PA_WINDOW_ROWS}",
+            f"-DVLLM_METAL_GQA_WINDOW_ROWS={GQA_WINDOW_ROWS}",
             f"-DVLLM_METAL_PA_WINDOW_MAX_HEAD={PA_WINDOW_MAX_HEAD_SIZE}",
+            f"-DVLLM_METAL_GQA_MAX_SIMDGROUPS={GQA_MAX_SIMDGROUPS}",
         ],
         extra_link_args=[
             f"-mmacosx-version-min={MIN_MACOS_VERSION}",

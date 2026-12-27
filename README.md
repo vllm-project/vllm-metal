@@ -14,6 +14,7 @@ vLLM Metal is a plugin that enables vLLM to run on Apple Silicon Macs using MLX 
 ---
 *Latest News* 🔥
 
+- [2026/12] [Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) text serving now runs on Metal from Meta's BF16 and 4-bit GGUF checkpoints, with DFlash-2 speculative decoding: one request runs about 1.7x faster on the GGUF checkpoint and 3x faster on BF16 on an M5 Max.
 - [2026/12] [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) text serving now runs on Metal, with per-visit paged KV and short-convolution caches across all 48 loop visits.
 - [2026/11] Looped transformers now run on Metal! [Nanbeige 4.2](https://huggingface.co/Nanbeige/Nanbeige4.2-3B) passes every token through its layer stack twice.
 - [2026/11] [MiniCPM-o 4.5](https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#minicpm-o-45) now supports concurrent duplex audio/video conversations on Apple Silicon through vLLM-Omni.

@@ -106,7 +106,14 @@ def _tables_for_request(sizes, base: int, total_len: int):
     ]
 
 
-def run_paged(model, runtime, requests, *, decode_count: int = 0):
+def run_paged(
+    model,
+    runtime,
+    requests,
+    *,
+    decode_count: int = 0,
+    merge_verify_windows: bool = False,
+):
     """Requests are (tokens, absolute offset, physical block base)."""
     decode = []
     prefill = []
@@ -121,7 +128,7 @@ def run_paged(model, runtime, requests, *, decode_count: int = 0):
         else:
             prefill.append((tables, len(ids), offset))
         tokens.extend(ids)
-    prepare_grouped(decode, prefill, sizes)
+    prepare_grouped(decode, prefill, sizes, merge_verify_windows=merge_verify_windows)
     try:
         logits = model(mx.array([tokens])).logits
         outputs = [logits]
@@ -260,8 +267,39 @@ def test_cache_specs_reject_unsupported_block_size_or_dtype():
         )
 
 
-def test_multi_token_speculative_verify_and_partial_acceptance(models):
-    """Expanded verify windows convolve per request and overwrite rejected slots."""
+def test_only_supported_experts_group_packed_verification_rows(models, monkeypatch):
+    from mlx_vlm.models.inkling2 import grouped_experts
+
+    model, _, runtime = models
+    # Just the first layer can group. The other layers must keep single rows.
+    mlp = model.model.layers[0].mlp.switch_mlp
+    for name in ("up_proj", "gate_proj", "down_proj"):
+        mlp[name] = mlp[name].to_quantized(group_size=32, bits=8, mode="mxfp8")
+    model.eval()
+    expected = model(mx.array([[1, 2, 3, 4]]), cache=model.make_cache()).logits
+    runtime.patch_model(model)
+
+    grouped = grouped_experts.grouped_expert_projections
+    calls = []
+
+    def record(layer, x, indices):
+        calls.append((layer is mlp, x.shape[:2]))
+        return grouped(layer, x, indices)
+
+    monkeypatch.setattr(grouped_experts, "grouped_expert_projections", record)
+    run_paged(model, runtime, [([1, 2], 0, 1)])
+    actual = run_paged(
+        model, runtime, [([3, 4], 2, 1)], decode_count=1, merge_verify_windows=True
+    )
+    _assert_logits_close(actual, expected[:, 2:])
+    assert calls == [(True, (1, 2))]
+
+
+@pytest.mark.parametrize("merge_verify_windows", [False, True])
+def test_multi_token_speculative_verify_and_partial_acceptance(
+    models, merge_verify_windows
+):
+    """Merged and expanded verify windows convolve per request and overwrite rejected slots."""
     reference, paged, runtime = models
     prefixes = [[1, 2, 3, 4, 5], [8, 9]]
     run_paged(paged, runtime, [(prefixes[0], 0, 1), (prefixes[1], 0, 40)])
@@ -272,6 +310,7 @@ def test_multi_token_speculative_verify_and_partial_acceptance(models):
         runtime,
         [(verify_step_1[0], 5, 1), (verify_step_1[1], 2, 40)],
         decode_count=2,
+        merge_verify_windows=merge_verify_windows,
     )
     expected_1 = [
         reference(mx.array([prefix + window]), cache=reference.make_cache()).logits[
@@ -295,6 +334,7 @@ def test_multi_token_speculative_verify_and_partial_acceptance(models):
             (fresh_prefill, 0, 80),
         ],
         decode_count=2,
+        merge_verify_windows=merge_verify_windows,
     )
     expected_2 = [
         reference(

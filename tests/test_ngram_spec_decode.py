@@ -16,6 +16,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from vllm.sampling_params import SamplingParams
+from vllm.v1.outputs import DraftTokenIds
 
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode import ngram_proposer as ngram_mod
@@ -129,17 +130,23 @@ class TestNgramMatcher:
         self, history, k, max_model_len, expected
     ) -> None:
         matcher = _proposer(max_model_len=max_model_len)._ngram
-        token_ids = np.array([history], dtype=np.int32)
-        lengths = np.array([len(history)], dtype=np.int32)
 
-        assert matcher.propose(k, lengths, token_ids) == [expected]
+        assert matcher.propose(k, [history]) == [expected]
 
-    def test_reads_each_row_up_to_its_own_length(self) -> None:
-        matcher = _proposer()._ngram
-        token_ids = np.array([[1, 2, 3, 1, 2, 0], [5, 6, 7, 8, 5, 6]], dtype=np.int32)
-        lengths = np.array([5, 4], dtype=np.int32)
+    def test_ragged_empty_and_max_model_len_sequences(self) -> None:
+        """Ragged lists/ndarrays, empty histories, and max-length sequences match independently."""
+        matcher = _proposer(max_model_len=64)._ngram
+        assert matcher.propose(
+            3,
+            [
+                [1, 2, 3, 1, 2],
+                np.array([5, 6, 7, 8], dtype=np.int32),
+                [],
+            ],
+        ) == [[3, 1, 2], [], []]
 
-        assert matcher.propose(3, lengths, token_ids) == [[3, 1, 2], []]
+        at_limit = _proposer(max_model_len=5)._ngram
+        assert at_limit.propose(3, [[1, 2, 3, 1, 2]]) == [[]]
 
 
 class TestNgramProposerProtocol:
@@ -158,7 +165,7 @@ class TestNgramProposePropose:
 
         drafts = proposer.propose(ctx)
 
-        assert drafts is not None
+        assert isinstance(drafts, DraftTokenIds)
         assert drafts.req_ids == ["r0"]
         assert drafts.draft_token_ids == [[3, 1, 2]]
 

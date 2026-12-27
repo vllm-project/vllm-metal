@@ -1,0 +1,37 @@
+name: Omni
+
+# The Omni tests import vllm_omni lazily, so they keep passing when the `omni`
+# extra pins an Omni commit that cannot import against the current vLLM
+# (#1565). Install the extra and load the Omni CLI whenever either pin moves.
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - pyproject.toml
+      - .github/vllm-release-tag.commit
+      - .github/workflows/omni.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cli:
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Install vLLM Metal with the omni extra
+      run: |
+        ./install.sh
+        source .venv-vllm-metal/bin/activate
+        uv pip install -e ".[omni]"
+
+    - name: Load the Omni CLI
+      run: |
+        source .venv-vllm-metal/bin/activate
+        vllm-omni serve --help > /dev/null

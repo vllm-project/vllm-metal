@@ -984,15 +984,6 @@ class TestPlatformDiffusionConfig:
             MetalPlatform.validate_request(None, SamplingParams(**params))
         assert exc_info.value.parameter == parameter
 
-    def test_rejects_turboquant(self, monkeypatch) -> None:
-        import vllm_metal.platform as platform_mod
-
-        monkeypatch.setattr(
-            platform_mod, "get_config", lambda: SimpleNamespace(turboquant=True)
-        )
-        with pytest.raises(NotImplementedError, match="TurboQuant"):
-            MetalPlatform._check_diffusion_config(_vllm_config())
-
     def test_rejects_long_prefill_threshold_below_the_canvas(self) -> None:
         MetalPlatform._check_diffusion_config(
             _vllm_config(long_prefill_token_threshold=_CANVAS)

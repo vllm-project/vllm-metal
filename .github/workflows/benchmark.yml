@@ -4,19 +4,49 @@ on:
   schedule:
     - cron: '17 13 * * 0' # Sundays at 13:17 UTC.
   workflow_dispatch:
+  issue_comment:
+    types: [created]
 
 permissions: {}
 
 jobs:
+  resolve:
+    if: >-
+      github.repository == 'vllm-project/vllm-metal' &&
+      (github.event_name != 'issue_comment' ||
+       (github.event.issue.pull_request && github.event.comment.body == '/ci bench'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+    outputs:
+      run: ${{ steps.target.outputs.run }}
+      sha: ${{ steps.target.outputs.sha }}
+      repository: ${{ steps.target.outputs.repository }}
+      key: ${{ steps.target.outputs.key }}
+      check_id: ${{ steps.target.outputs.check_id }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }} # Trusted default-branch code, not the PR checkout.
+          persist-credentials: false
+      - name: Resolve benchmark target
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/parity.py resolve --command bench
+
   benchmark:
-    if: github.repository == 'vllm-project/vllm-metal'
+    needs: resolve
+    if: needs.resolve.outputs.run == 'true'
     name: Benchmark (${{ matrix.model.name }})
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 45
     permissions:
       contents: read
     concurrency:
-      group: benchmark-${{ matrix.model.name }}
+      group: benchmark-${{ needs.resolve.outputs.key }}-${{ matrix.model.name }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
@@ -34,16 +64,34 @@ jobs:
       GLOO_SOCKET_IFNAME: lo0
       MODEL_ID: ${{ matrix.model.id }}
       MODEL_REVISION: ${{ matrix.model.revision }}
+      TESTED_SHA: ${{ needs.resolve.outputs.sha }}
     defaults:
       run:
         shell: bash
+        working-directory: main
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          path: main
           persist-credentials: false
-      - name: Install the tested checkout
+      # `/ci bench` also runs the PR, in its own checkout and environment.
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: github.event_name == 'issue_comment'
+        with:
+          repository: ${{ needs.resolve.outputs.repository }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: pr
+          persist-credentials: false
+      - name: Install main
         id: install
         run: ./install.sh
+      - name: Install the PR
+        id: install-pr
+        if: github.event_name == 'issue_comment'
+        working-directory: pr
+        run: |
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          ./install.sh
       - name: Prepare checkpoint
         id: checkpoint
         # Same pinned revisions as the parity workflow, from the runner's HF cache.
@@ -56,23 +104,58 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a") as f:
               print(f"MODEL_PATH={model}", file=f)
           PY
-      - name: Benchmark with an 8 GiB KV pool
+      - name: Benchmark main with an 8 GiB KV pool
         run: |
           source .venv-vllm-metal/bin/activate
           python -m tools.benchmark.serving_benchmark run --model "$MODEL_PATH" \
-            --output-dir "$RUNNER_TEMP/benchmark/kv-8gib" --kv-cache-memory-bytes 8589934592
+            --output-dir "$RUNNER_TEMP/benchmark/main" --kv-cache-memory-bytes 8589934592
+      - name: Benchmark the PR with an 8 GiB KV pool
+        # Right after main, so both runs see the same machine.
+        if: >-
+          !cancelled() && steps.install-pr.outcome == 'success'
+          && steps.checkpoint.outcome == 'success'
+        working-directory: pr
+        run: |
+          source .venv-vllm-metal/bin/activate
+          python -m tools.benchmark.serving_benchmark run --model "$MODEL_PATH" \
+            --output-dir "$RUNNER_TEMP/benchmark/pr" --kv-cache-memory-bytes 8589934592
       - name: Summarize
         if: always()
         run: |
+          title="$MODEL_ID at ${GITHUB_SHA::8}"
+          if [ "$GITHUB_EVENT_NAME" = issue_comment ]; then
+            title="$MODEL_ID, main at ${GITHUB_SHA::8} and the PR at ${TESTED_SHA::8}"
+          fi
           if [ -d "$RUNNER_TEMP/benchmark" ]; then
             .venv-vllm-metal/bin/python -m tools.benchmark.serving_benchmark summary "$RUNNER_TEMP/benchmark" \
-              --title "$MODEL_ID at ${GITHUB_SHA::8}"
+              --title "$title"
           else
             printf '### %s\n\nNo benchmark results.\n' "$MODEL_ID"
           fi >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()
         with:
-          name: benchmark-${{ matrix.model.name }}-${{ github.sha }}
+          name: benchmark-${{ matrix.model.name }}-${{ needs.resolve.outputs.sha }}
           path: ${{ runner.temp }}/benchmark
           retention-days: 90
+
+  report:
+    needs: [resolve, benchmark]
+    if: always() && needs.resolve.outputs.check_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Report benchmark result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PARITY_CHECK_ID: ${{ needs.resolve.outputs.check_id }}
+          PARITY_RESULT: ${{ needs.benchmark.result }}
+          PARITY_TESTED_SHA: ${{ needs.resolve.outputs.sha }}
+        run: python3 .github/scripts/parity.py report --command bench

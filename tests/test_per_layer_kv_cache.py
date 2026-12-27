@@ -18,8 +18,8 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
     get_global_kv_cache_groups,
     get_kv_cache_config_from_groups,
-    get_kv_cache_configs,
     get_kv_cache_groups,
+    plan_kv_cache,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -143,12 +143,12 @@ def test_uniform_olmo3_geometry_uses_window_groups(monkeypatch) -> None:
     assert sum(spec.manager_cls is FullAttentionManager for spec in specs.values()) == 2
     assert runner.scheduler_memory_reporting_mode() == "paged_attention_layout_budget"
     budget = runner.get_cache_block_size_bytes() * 64
-    grouped = get_kv_cache_configs(
+    grouped = plan_kv_cache(
         runner.vllm_config,
         [specs],
         [budget],
         get_global_kv_cache_groups(runner.vllm_config, [specs]),
-    )[0]
+    )[1][0]
     grouped.kv_cache_layout = runner.cache_config.kv_cache_layout
     assert runner.paged_attention_runtime is None
     runner.initialize_kv_cache(grouped)
@@ -182,12 +182,12 @@ def test_uniform_olmo3_window_groups_release_old_blocks(monkeypatch) -> None:
     )
     specs = runner.get_kv_cache_layer_configs()
     budget = runner.get_cache_block_size_bytes() * 64
-    grouped = get_kv_cache_configs(
+    grouped = plan_kv_cache(
         runner.vllm_config,
         [specs],
         [budget],
         get_global_kv_cache_groups(runner.vllm_config, [specs]),
-    )[0]
+    )[1][0]
     grouped.kv_cache_layout = runner.cache_config.kv_cache_layout
     manager = KVCacheManager(
         grouped,
@@ -601,12 +601,12 @@ class TestUpstreamAttentionStorage:
             assert available == runner.cache_config.kv_cache_memory_bytes
 
         specs = runner.get_kv_cache_layer_configs()
-        config = get_kv_cache_configs(
+        config = plan_kv_cache(
             runner.vllm_config,
             [specs],
             [available],
             get_global_kv_cache_groups(runner.vllm_config, [specs]),
-        )[0]
+        )[1][0]
         config.kv_cache_layout = runner.cache_config.kv_cache_layout
 
         assert runner.paged_attention_runtime is None
@@ -673,12 +673,12 @@ class TestUpstreamAttentionStorage:
 
         available = planner.determine_available_memory()
         specs = runner.get_kv_cache_layer_configs()
-        config = get_kv_cache_configs(
+        config = plan_kv_cache(
             runner.vllm_config,
             [specs],
             [available],
             get_global_kv_cache_groups(runner.vllm_config, [specs]),
-        )[0]
+        )[1][0]
         config.kv_cache_layout = runner.cache_config.kv_cache_layout
         runner.initialize_kv_cache(config)
 
@@ -728,12 +728,12 @@ class TestUpstreamAttentionStorage:
 
         available = planner.determine_available_memory()
         specs = runner.get_kv_cache_layer_configs()
-        config = get_kv_cache_configs(
+        config = plan_kv_cache(
             runner.vllm_config,
             [specs],
             [available],
             get_global_kv_cache_groups(runner.vllm_config, [specs]),
-        )[0]
+        )[1][0]
         config.kv_cache_layout = runner.cache_config.kv_cache_layout
 
         if explicit:

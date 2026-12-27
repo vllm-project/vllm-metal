@@ -93,6 +93,7 @@ def make_storage(num_blocks=4, *, with_state=True):
             for group in groups
         ],
         kv_cache_layout="LBNHC",
+        needs_kv_cache_zeroing=with_state,
     )
     return KVCacheStorage(config)
 
@@ -253,6 +254,7 @@ def test_budget_above_buffer_limit_uses_shared_regions(monkeypatch):
     runner = SimpleNamespace(
         is_hybrid=True,
         moe_expert_reserved_bytes=0,
+        qsa_selection_workspace_bytes=0,
         scheduler_memory_reporting_mode=lambda: "paged_attention_layout_budget",
         profile_run=lambda: 0,
     )

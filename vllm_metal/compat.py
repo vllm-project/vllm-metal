@@ -49,10 +49,6 @@ def register_model_compat() -> None:
     from transformers import AutoConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm.model_executor.models import ModelRegistry
-    from vllm.model_executor.models.config import (
-        Qwen4ExpForConditionalGenerationConfig,
-        register_model_config,
-    )
 
     from vllm_metal.patches.nanbeige_config import NanbeigeConfig
     from vllm_metal.patches.prism_hadamard_config import PrismHadamardQwen35Config
@@ -69,6 +65,13 @@ def register_model_compat() -> None:
         "vllm_metal.patches.inkling2_registry:Inkling2DSparkModel",
     )
 
+    # SCAFFOLDING: remove once vLLM registers XLMRobertaForMaskedLM. Unregistered,
+    # it runs as a decoder and the engine fails to start.
+    ModelRegistry.register_model(
+        "XLMRobertaForMaskedLM",
+        "vllm.model_executor.models.roberta:RobertaEmbeddingModel",
+    )
+
     # SCAFFOLDING: remove once the pinned Transformers registers nanbeige.
     # Without it, Nanbeige 4.2 checkpoints load only with --trust-remote-code.
     if "nanbeige" not in CONFIG_MAPPING:
@@ -76,17 +79,6 @@ def register_model_compat() -> None:
 
     # SCAFFOLDING: remove once the pinned Transformers registers qwen4_moe.
     _register_qwen4_moe_config()
-
-    # SCAFFOLDING: remove when the vLLM pin includes vllm#71659, which maps
-    # qwen4_moe checkpoints onto vLLM's own Qwen4Exp model and config hook.
-    if "Qwen4MoeForConditionalGeneration" not in ModelRegistry.get_supported_archs():
-        ModelRegistry.register_model(
-            "Qwen4MoeForConditionalGeneration",
-            "vllm.models.qwen4_exp:Qwen4ExpForConditionalGeneration",
-        )
-        register_model_config(
-            "Qwen4MoeForConditionalGeneration", Qwen4ExpForConditionalGenerationConfig
-        )
 
     # SCAFFOLDING: remove once Transformers registers prism_hadamard_qwen35 and
     # the packs declare architectures.
@@ -131,6 +123,7 @@ def apply_compat_patches() -> None:
     _patch_mlx_lm_minicpm4_model_type()
     _patch_mlx_lm_qwen35_text_model_type()
     _patch_transformers_exaone4_config()
+    _patch_transformers_roberta_position_embedding_type()
 
 
 def _patch_torch_mps_empty_host_cache() -> None:
@@ -224,6 +217,21 @@ def _patch_transformers_exaone4_config() -> None:
     config_cls.__post_init__ = _patched_post_init
     config_cls._vllm_metal_exaone4_patched = True
     logger.debug("Installed Exaone4 config compatibility patch")
+
+
+def _patch_transformers_roberta_position_embedding_type() -> None:
+    """Restore the ``position_embedding_type`` default Transformers 5 dropped.
+
+    Without it vLLM ignores the tokenizer's length limit, and longer inputs read
+    past RoBERTa's position table without an error.
+
+    TODO: remove once vLLM handles configs without the field.
+    """
+    from transformers import RobertaConfig, XLMRobertaConfig
+
+    config_cls: Any
+    for config_cls in (RobertaConfig, XLMRobertaConfig):
+        config_cls.position_embedding_type = "absolute"
 
 
 def _metal_ray_local_gpu_ids(

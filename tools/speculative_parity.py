@@ -303,8 +303,7 @@ def run(args) -> bool:
                 "additional_config": args.additional_config,
                 "audit_continuations": args.audit_continuations,
                 "environment": {
-                    name: os.environ.get(name)
-                    for name in ("MLX_ENABLE_TF32", "VLLM_METAL_SPEC_VERIFY_WINDOW")
+                    name: os.environ.get(name) for name in ("MLX_ENABLE_TF32",)
                 },
                 "versions": {
                     name: importlib.metadata.version(name)

@@ -699,8 +699,11 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
 // in vllm_metal/metal/paged_attention_kernels.h.
 #define instantiate_paged_attention_tiled_heads(type, block_size)              \
   instantiate_paged_attention_tiled_inner(type, 64,  block_size, 32, 32, 128, 1); \
+  instantiate_paged_attention_tiled_inner(type, 80,  block_size, 32, 32, 128, 1); \
   instantiate_paged_attention_tiled_inner(type, 96,  block_size, 32, 32, 128, 1); \
+  instantiate_paged_attention_tiled_inner(type, 112, block_size, 32, 32, 128, 1); \
   instantiate_paged_attention_tiled_inner(type, 128, block_size, 32, 32, 128, 1); \
+  instantiate_paged_attention_tiled_inner(type, 192, block_size, 16, 16,  64, 1); \
   instantiate_paged_attention_tiled_inner(type, 256, block_size, 16, 16,  64, 1); \
   instantiate_paged_attention_tiled_inner(type, 512, block_size,  8,  8, 128, 4);
 

@@ -1,0 +1,84 @@
+meta:
+  date_updated: "2026-12-19"
+  hardware:
+    apple_64gb: supported
+    apple_96gb: supported
+    apple_128gb: verified
+  default_variant:
+    apple_128gb: default
+
+variants:
+  # Meta's BF16 release: the model and its overhead take about 59 GB before
+  # any KV cache, and its default DFlash-2 drafter 9 GB more, too close to a
+  # 96 GB Mac's GPU budget to offer unmeasured.
+  default:
+    supported_hardware: [apple_128gb]
+    hardware_overrides:
+      metal:
+        extra_args:
+          - --host
+          - "127.0.0.1"
+          - --max-model-len
+          - "32768"
+        install:
+          pip:
+            note: Requires Apple Silicon and macOS 15 or later. Install vLLM Metal.
+            command: |
+              curl -fsSL https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh | bash
+              source ~/.venv-vllm-metal/bin/activate
+          docker: false
+  gguf_q4_k:
+    label: GGUF Q4_K
+    model_id: meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K
+    description: |-
+      Muse Glimmer 1.5 text generation from Meta's official 4-bit GGUF
+      checkpoint, with room for conversations of about 24,000 words.
+    precision: int4
+    # ceil(15,686,273,440 checkpoint bytes / 1e9 * 1.2), not a serving budget.
+    vram_minimum_gb: 19
+    supported_hardware: [apple_64gb, apple_96gb, apple_128gb]
+    min_vllm_version: "0.35.0"
+    nightly_required: false
+    install:
+      pip:
+        note: Requires Apple Silicon and macOS 15 or later. Install vLLM Metal.
+        command: |
+          curl -fsSL https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh | bash
+          source ~/.venv-vllm-metal/bin/activate
+      docker: false
+    supported_frontends: [python]
+    supported_features: [tool_calling, reasoning]
+    base_args:
+      # Replaces the base recipe's arguments; keep its generation config, which
+      # holds the <|eot|> stop token.
+      - --generation-config
+      - auto
+      - --host
+      - "127.0.0.1"
+      - --tokenizer
+      - meta-models/Muse-Glimmer-1.5-30B
+      - --max-model-len
+      - "32768"
+
+notes:
+  - title: Text serving on Metal
+    when:
+      hardware: [apple_64gb, apple_96gb, apple_128gb]
+      variants: [gguf_q4_k]
+    body: |
+      - The first run downloads about 16 GB.
+      - Text chat and completions are supported. Image and video inputs are
+        unsupported on Metal.
+      - For faster replies, add DFlash-2 speculative decoding with Meta's NVFP4
+        assistant, a further 1.9 GB download:
+        `--speculative-config '{"method": "dflash", "model": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "num_speculative_tokens": 15}'`
+  - title: BF16 serving on Metal
+    when:
+      hardware: [apple_128gb]
+      variants: [default]
+    body: |
+      - The first run downloads about 60 GB, and 5.5 GB more for the DFlash-2
+        assistant.
+      - Text chat and completions are supported. Image and video inputs are
+        unsupported on Metal.
+      - DFlash-2 makes one request about four times as fast as BF16 alone.

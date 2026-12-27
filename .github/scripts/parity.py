@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Authorize parity runs, summarize results and report checks."""
+"""Authorize parity and benchmark runs, summarize results and report checks."""
 
 import argparse
 import json
@@ -11,6 +11,15 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 REPOSITORY = "vllm-project/vllm-metal"
+# `/ci <command>` on a PR: the check run it reports to, and what its summaries hold.
+COMMANDS = {
+    "parity": (
+        "Parity",
+        "summaries of EXACT, TOP_K_MATCH, and FAIL. Download the parity "
+        "artifacts for per-batch logs and environment versions.",
+    ),
+    "bench": ("Benchmark", "TTFT, TPOT and memory tables."),
+}
 
 
 def workflow_url() -> str:
@@ -36,11 +45,11 @@ def github_api(path: str, *, method: str = "GET", data: dict | None = None) -> d
         return json.load(response)
 
 
-def resolve_target() -> dict | None:
+def resolve_target(command: str = "parity") -> dict | None:
     if os.environ["GITHUB_REPOSITORY"] != REPOSITORY:
         return None
     event_name = os.environ["GITHUB_EVENT_NAME"]
-    if event_name == "schedule":
+    if event_name in ("schedule", "workflow_dispatch"):
         return {
             "repository": REPOSITORY,
             "sha": os.environ["GITHUB_SHA"],
@@ -50,7 +59,7 @@ def resolve_target() -> dict | None:
     if (
         event_name != "issue_comment"
         or event.get("issue", {}).get("pull_request") is None
-        or event.get("comment", {}).get("body") != "/ci parity"
+        or event.get("comment", {}).get("body") != f"/ci {command}"
     ):
         return None
     username = urllib.parse.quote(event["comment"]["user"]["login"], safe="")
@@ -73,20 +82,21 @@ def resolve_target() -> dict | None:
     }
 
 
-def start() -> dict | None:
-    target = resolve_target()
+def start(command: str = "parity") -> dict | None:
+    target = resolve_target(command)
     if target is None:
         return None
+    name = COMMANDS[command][0]
     check = github_api(
         "check-runs",
         method="POST",
         data={
-            "name": "Parity",
+            "name": name,
             "head_sha": target["sha"],
             "status": "in_progress",
             "details_url": workflow_url(),
             "output": {
-                "title": "Parity matrix requested",
+                "title": f"{name} matrix requested",
                 "summary": f"Testing {target['repository']}@{target['sha']}. "
                 f"[View workflow run]({workflow_url()}) for results and logs.",
             },
@@ -95,7 +105,8 @@ def start() -> dict | None:
     return {**target, "check_id": str(check["id"])}
 
 
-def finish(check_id: str, result: str) -> None:
+def finish(check_id: str, result: str, command: str = "parity") -> None:
+    name, details = COMMANDS[command]
     conclusion = result if result in {"success", "cancelled"} else "failure"
     tested_sha = os.environ["PARITY_TESTED_SHA"]
     summary = f"Tested commit: `{tested_sha}`.\n\n"
@@ -108,17 +119,13 @@ def finish(check_id: str, result: str) -> None:
                 "Up to date at report time."
                 if head_sha == tested_sha
                 else "Outdated — the current PR head was not tested by this run. "
-                "Comment `/ci parity` to test the current head."
+                f"Comment `/ci {command}` to test the current head."
             )
             summary += f"Current PR head: `{head_sha}`.\n\n{freshness}\n\n"
         except (OSError, ValueError, KeyError) as error:
             print(f"::warning::Could not read current PR head: {error}")
             summary += "Freshness unknown: could not read the current PR head.\n\n"
-    summary += (
-        f"[View workflow run]({workflow_url()}) for per-model "
-        "summaries of EXACT, TOP_K_MATCH, and FAIL. Download the parity "
-        "artifacts for per-batch logs and environment versions."
-    )
+    summary += f"[View workflow run]({workflow_url()}) for per-model {details}"
     github_api(
         f"check-runs/{int(check_id)}",
         method="PATCH",
@@ -126,13 +133,13 @@ def finish(check_id: str, result: str) -> None:
             "status": "completed",
             "conclusion": conclusion,
             "output": {
-                "title": f"Parity matrix: {conclusion}",
+                "title": f"{name} matrix: {conclusion}",
                 "summary": summary,
             },
         },
     )
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
-        print(f"### Parity matrix: {conclusion}\n\n{summary}", file=output)
+        print(f"### {name} matrix: {conclusion}\n\n{summary}", file=output)
 
 
 def _junit_line(junit: Path, label: str) -> str:
@@ -300,6 +307,7 @@ def summarize(directory: Path, *, model: str, revision: str, sha: str) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("resolve", "report", "summary"))
+    parser.add_argument("--command", choices=COMMANDS, default="parity")
     args = parser.parse_args()
     if args.action == "summary":
         print(
@@ -312,15 +320,16 @@ def main() -> None:
         )
         return
     if args.action == "report":
-        finish(os.environ["PARITY_CHECK_ID"], os.environ["PARITY_RESULT"])
+        finish(os.environ["PARITY_CHECK_ID"], os.environ["PARITY_RESULT"], args.command)
         return
-    target = start()
+    target = start(args.command)
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"run={str(target is not None).lower()}", file=output)
         for key, value in (target or {}).items():
             print(f"{key}={value}", file=output)
     if target is None:
-        print("::notice::Parity was not authorized or the PR is no longer open.")
+        name = COMMANDS[args.command][0]
+        print(f"::notice::{name} was not authorized or the PR is no longer open.")
 
 
 if __name__ == "__main__":
