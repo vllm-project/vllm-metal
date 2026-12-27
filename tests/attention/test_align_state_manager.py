@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import mlx.core as mx
 import numpy as np
+import pytest
 
 from tests.stub_runner import (
     initialize_hybrid_runtime,
@@ -99,67 +102,35 @@ class TestAlignStateManager:
         assert not cache.has_pending_recurrent_state(0)
         np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 9)
 
-    def test_prefix_mode_publishes_without_full_eval_until_block_is_full(
-        self, monkeypatch
+    @pytest.mark.parametrize(
+        ("computed", "scheduled", "checkpoint"),
+        [(1, 1, False), (BLOCK - 1, 1, True), (BLOCK, 1, True), (0, BLOCK + 1, True)],
+    )
+    def test_prefix_state_waits_only_at_checkpoints(
+        self, computed, scheduled, checkpoint
     ) -> None:
-        cache = _make_cache()
-        manager = AlignStateManager((cache,), BLOCK, prefix_caching=True)
-        eval_calls = []
-
-        def record_eval(*args, **kwargs):
-            eval_calls.append((args, kwargs))
-
-        monkeypatch.setattr("vllm_metal.attention.state.align.mx.eval", record_eval)
-
-        self._populate(manager, ["a"], [[[3]]], [(1, 1)])
-        cache.set_pending_recurrent_state(
-            0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
-        )
-        manager.materialize_pending_state()
-        # Hybrid-KV save runs after this call. Publish the scatter so its copy
-        # is queued before the connector store, but do not force a whole-pool
-        # evaluation before the block is a checkpoint.
-        assert not cache.has_pending_recurrent_state(0)
-        np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 9)
-        assert eval_calls == []
-
-        # Reaching the end of the block creates a cacheable checkpoint.
-        self._populate(manager, ["a"], [[[3]]], [(3, 1)])
-        cache.set_pending_recurrent_state(
-            0, [3], mx.full((1, 1, 4, 32), 10, dtype=mx.float32)
-        )
-        manager.materialize_pending_state()
-        assert not cache.has_pending_recurrent_state(0)
-        np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 10)
-        assert len(eval_calls) == 1
-
-    def test_long_prefill_materializes_crossed_state_blocks(self) -> None:
-        cache = _make_cache()
-        manager = AlignStateManager((cache,), BLOCK, prefix_caching=True)
-
-        self._populate(manager, ["a"], [[[3, 6]]], [(0, BLOCK + 1)])
-        cache.set_pending_recurrent_state(
-            0, [6], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
-        )
-        manager.materialize_pending_state()
-
-        assert not cache.has_pending_recurrent_state(0)
-        np.testing.assert_array_equal(np.array(cache.recurrent_states[0][6]), 9)
-
-    def test_block_boundary_materializes_every_state_cache(self) -> None:
         caches = (_make_cache(), _make_cache(num_layers=1))
-        manager = AlignStateManager(caches, BLOCK, prefix_caching=True)
-
-        self._populate(manager, ["a"], [[[3]]], [(3, 1)])
+        manager = AlignStateManager(caches, BLOCK)
+        ctx = self._populate(manager, ["a"], [[[3, 6]]], [(computed, scheduled)])
+        slot = ctx.state_group_slot_mappings[0][0]
         for cache, value in zip(caches, (9, 10), strict=True):
             cache.set_pending_recurrent_state(
-                0, [3], mx.full((1, 1, 4, 32), value, dtype=mx.float32)
+                0, [slot], mx.full((1, 1, 4, 32), value, dtype=mx.float32)
             )
-        manager.materialize_pending_state()
 
+        with patch.object(mx, "eval", wraps=mx.eval) as evaluate:
+            manager.materialize_pending_state()
+        if checkpoint:
+            evaluate.assert_called_once_with(
+                *caches[0].updated_state_arrays(), *caches[1].updated_state_arrays()
+            )
+        else:
+            evaluate.assert_not_called()
         for cache, value in zip(caches, (9, 10), strict=True):
             assert not cache.has_pending_recurrent_state(0)
-            np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), value)
+            np.testing.assert_array_equal(
+                np.array(cache.recurrent_states[0][slot]), value
+            )
 
     def test_state_motion_flushes_only_intersecting_pending_updates(self) -> None:
         cache = _make_cache()
@@ -198,13 +169,6 @@ class TestAlignStateManager:
             np.testing.assert_array_equal(rec_src, 5.0)
             np.testing.assert_array_equal(conv_dst, 5.0)  # state moved forward
             np.testing.assert_array_equal(rec_dst, 5.0)
-
-        cache.set_pending_recurrent_state(
-            0, [6], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
-        )
-        manager.materialize_pending_state()
-        assert not cache.has_pending_recurrent_state(0)
-        np.testing.assert_array_equal(np.array(cache.recurrent_states[0][6]), 9)
 
         # Slabs belong to scheduler blocks, not requests: releasing the
         # request must leave the checkpoint readable for later restores.
