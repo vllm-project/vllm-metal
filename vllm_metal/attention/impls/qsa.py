@@ -154,7 +154,7 @@ def paged_qsa_attention(
         ("BLOCK_SIZE", block_size),
         ("TOPK_GROUPS", selected_groups.shape[-1]),
     ]
-    if _use_mma_kernel(queries, kv_heads):
+    if num_decode_tokens != rows and _use_mma_kernel(queries, kv_heads):
         tiles_per_row = kv_heads * ((gqa + _MMA_BLOCK_H - 1) // _MMA_BLOCK_H)
         threads = _SIMD_SIZE * _MMA_D_SPLIT
         return _sparse_attention_kernel(mma=True)(

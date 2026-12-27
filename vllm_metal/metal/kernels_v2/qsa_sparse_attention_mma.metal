@@ -45,7 +45,7 @@ auto row_groups = selected_groups + int64_t(row) * TOPK_GROUPS;
 const int64_t k_head = int64_t(kv_head_idx) * k_cache_strides[2];
 const int64_t v_head = int64_t(kv_head_idx) * v_cache_strides[2];
 
-threadgroup T KV_smem[2 * TILE_KV * LD];
+alignas(vecLoadT) threadgroup T KV_smem[2 * TILE_KV * LD];
 threadgroup T* K_smem = KV_smem;
 threadgroup T* V_smem = KV_smem + TILE_KV * LD;
 threadgroup vec2F S_xchg[D_SPLIT * TK * 32];
@@ -70,7 +70,6 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 
 // Column coordinate of this lane's 2 elements inside an 8x8 MMA fragment.
 const int fn = ((int(lane) >> 3) & 1) * 4 + (int(lane) & 1) * 2;
-const float scale_log2 = scale[0] * M_LOG2E_F;
 float max_score = -INFINITY;
 float sum_score = 0.0f;
 vec2F Oreg[TD_O];
@@ -117,10 +116,20 @@ for (int tile = start_tile; tile < total_tiles; ++tile) {
       int64_t tok = int64_t(pos % BLOCK_SIZE);
       auto kptr = k_cache + cached_page * k_cache_strides[0] + tok * k_cache_strides[1] + k_head;
       auto vptr = v_cache + cached_page * v_cache_strides[0] + tok * v_cache_strides[1] + v_head;
-      #pragma unroll
-      for (int d = int(lane) * VEC; d < D_SIZE; d += 32 * VEC) {
-        qsa_load_vec<vecLoadT>(&K_smem[t * LD + d], kptr + d);
-        qsa_load_vec<vecLoadT>(&V_smem[t * LD + d], vptr + d);
+      // Indexer padding can misalign a physical page. All lanes share the row.
+      if (__builtin_is_aligned(kptr, alignof(vecLoadT)) &&
+          __builtin_is_aligned(vptr, alignof(vecLoadT))) {
+        #pragma unroll
+        for (int d = int(lane) * VEC; d < D_SIZE; d += 32 * VEC) {
+          qsa_load_vec<vecLoadT>(&K_smem[t * LD + d], kptr + d);
+          qsa_load_vec<vecLoadT>(&V_smem[t * LD + d], vptr + d);
+        }
+      } else {
+        #pragma unroll
+        for (int d = int(lane); d < D_SIZE; d += 32) {
+          K_smem[t * LD + d] = kptr[d];
+          V_smem[t * LD + d] = vptr[d];
+        }
       }
     } else {
       #pragma unroll
@@ -162,13 +171,14 @@ for (int tile = start_tile; tile < total_tiles; ++tile) {
     Sreg[k] = acc;
   }
 
-  // Online softmax in registers; rows span 4 lanes differing in bits {0, 3}.
+  // Convert differences to base two only after subtracting the maximum.
+  // Each row spans four lanes differing in bits {0, 3}.
   float row_max = -INFINITY;
   #pragma unroll
   for (int k = 0; k < TK; ++k) {
     #pragma unroll
     for (int jj = 0; jj < 2; ++jj) {
-      float s = valid_slot[k * 8 + fn + jj] ? (Sreg[k][jj] * scale_log2) : -INFINITY;
+      float s = valid_slot[k * 8 + fn + jj] ? (Sreg[k][jj] * scale[0]) : -INFINITY;
       Sreg[k][jj] = s;
       row_max = max(row_max, s);
     }
@@ -177,7 +187,7 @@ for (int tile = start_tile; tile < total_tiles; ++tile) {
   row_max = max(row_max, simd_shuffle_xor(row_max, ushort(8)));
   float new_max = max(max_score, row_max);
   float factor = (new_max > max_score)
-                     ? ((max_score == -INFINITY) ? 0.0f : fast::exp2(max_score - new_max))
+                     ? ((max_score == -INFINITY) ? 0.0f : fast::exp2((max_score - new_max) * M_LOG2E_F))
                      : 1.0f;
   max_score = new_max;
 
@@ -186,7 +196,7 @@ for (int tile = start_tile; tile < total_tiles; ++tile) {
   for (int k = 0; k < TK; ++k) {
     #pragma unroll
     for (int jj = 0; jj < 2; ++jj) {
-      float p = (Sreg[k][jj] == -INFINITY) ? 0.0f : fast::exp2(Sreg[k][jj] - new_max);
+      float p = (Sreg[k][jj] == -INFINITY) ? 0.0f : fast::exp2((Sreg[k][jj] - new_max) * M_LOG2E_F);
       Sreg[k][jj] = p;
       row_sum += p;
     }
