@@ -2190,58 +2190,8 @@ def _write_tiny_qwen3_checkpoint(
         config_path.write_text(json.dumps(raw), encoding="utf-8")
 
 
-def _write_tiny_qwen3_vl_checkpoint(model_dir: Path) -> None:
-    """Write a minimal real Qwen3-VL safetensors checkpoint loadable by mlx_vlm."""
-    from mlx.utils import tree_flatten
-    from mlx_vlm.models.qwen3_vl import Model as Qwen3VLModel
-    from mlx_vlm.models.qwen3_vl import ModelConfig as Qwen3VLModelConfig
-
-    model_dir.mkdir(parents=True, exist_ok=True)
-    cfg = {
-        "model_type": "qwen3_vl",
-        "image_token_id": 10,
-        "video_token_id": 11,
-        "vision_start_token_id": 12,
-        "vision_end_token_id": 13,
-        "text_config": {
-            "model_type": "qwen3_vl",
-            "vocab_size": 64,
-            "hidden_size": 32,
-            "intermediate_size": 64,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 2,
-            "head_dim": 16,
-            "max_position_embeddings": 128,
-            "rms_norm_eps": 1e-6,
-            "rope_theta": 1000000.0,
-            "tie_word_embeddings": True,
-            "rope_scaling": {"type": "default", "mrope_section": [2, 3, 3]},
-        },
-        "vision_config": {
-            "model_type": "qwen3_vl",
-            "depth": 1,
-            "hidden_size": 32,
-            "intermediate_size": 64,
-            "num_heads": 2,
-            "out_hidden_size": 32,
-            "patch_size": 4,
-            "spatial_merge_size": 2,
-            "temporal_patch_size": 2,
-            "in_channels": 3,
-            "num_position_embeddings": 16,
-            "deepstack_visual_indexes": [],
-        },
-    }
-    (model_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-    model = Qwen3VLModel(Qwen3VLModelConfig.from_dict(cfg))
-    weights = dict(tree_flatten(model.parameters()))
-    mx.eval(weights)
-    mx.save_safetensors(str(model_dir / "model.safetensors"), weights)
-
-
 class TestHfOverridesLoading:
-    """Verify --hf-overrides reaches MLX-LM and MLX-VLM loaders instead of being ignored."""
+    """Verify --hf-overrides reaches MLX-LM instead of being ignored."""
 
     def test_mlx_lm_text_applies_rms_norm_eps_override(self, tmp_path: Path) -> None:
         from vllm.config import ModelConfig
@@ -2416,42 +2366,6 @@ class TestHfOverridesLoading:
         assert prepared["rope_theta"] == 50000.0
         assert prepared["rope_parameters"] == {"rope_theta": 50000.0}
 
-    def test_resolved_overrides_stay_json_serializable_for_non_json_attrs(
-        self, tmp_path: Path
-    ) -> None:
-        """Non-JSON hf_config attributes (e.g. torch.dtype) must not break JSON hashing/dumping."""
-        from transformers import PreTrainedConfig
-
-        from vllm_metal.v1.kv_offload.fs_tier import _overrides_namespace
-
-        mc = _runner_model_config(
-            hf_config=SimpleNamespace(
-                dtype=torch.float16,
-                torch_dtype=torch.bfloat16,
-                custom_cfg=PreTrainedConfig(vocab_size=32),
-            ),
-            hf_overrides={
-                "dtype": "float16",
-                "torch_dtype": torch.bfloat16,
-                "custom_cfg": "override",
-            },
-        )
-        resolved = model_lifecycle._resolve_hf_overrides(mc)
-        assert resolved["dtype"] == "float16"
-        assert resolved["torch_dtype"] == "torch.bfloat16"
-        assert isinstance(resolved["custom_cfg"], dict)
-        assert _overrides_namespace(resolved).startswith("overrides-")
-
-        model_dir = tmp_path / "json_safe"
-        model_dir.mkdir()
-        (model_dir / "config.json").write_text(
-            json.dumps({"model_type": "qwen3"}), encoding="utf-8"
-        )
-        with model_lifecycle._config_override_dir(model_dir, resolved) as view:
-            written = json.loads((view / "config.json").read_text(encoding="utf-8"))
-        assert written["dtype"] == "float16"
-        assert written["torch_dtype"] == "torch.bfloat16"
-
     def test_hf_overrides_and_longrope_overrides_compose_cleanly(
         self, tmp_path: Path
     ) -> None:
@@ -2490,74 +2404,6 @@ class TestHfOverridesLoading:
             == TINY_PHI3_MODERN_CONFIG["rope_parameters"]["short_factor"]
         )
 
-    def test_mlx_vlm_applies_nested_hf_overrides_and_keeps_resolved_path(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        vlm_dir = tmp_path / "tiny_vlm"
-        vlm_dir.mkdir()
-        (vlm_dir / "config.json").write_text(
-            json.dumps(
-                {
-                    "model_type": "qwen3_vl",
-                    "text_config": {
-                        "hidden_size": 32,
-                        "rms_norm_eps": 1e-6,
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        (vlm_dir / "model.safetensors").write_bytes(b"stub")
-
-        seen_configs: list[tuple[Path, dict[str, object]]] = []
-
-        def fake_vlm_load(path: Path, *, lazy: bool = False) -> SimpleNamespace:
-            del lazy
-            cfg = json.loads((path / "config.json").read_text(encoding="utf-8"))
-            seen_configs.append((path, cfg))
-            return SimpleNamespace(args=SimpleNamespace(**cfg))
-
-        monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", fake_vlm_load)
-        monkeypatch.setattr(
-            model_lifecycle, "ensure_lfm2_vl_torch_outputs", lambda _: None
-        )
-
-        # Empty overrides keep the original model directory untouched.
-        mc_empty = _runner_model_config(
-            model=str(vlm_dir),
-            hf_config=SimpleNamespace(
-                model_type="qwen3_vl", sub_configs={"text_config": object}
-            ),
-            hf_overrides={},
-            is_multimodal_model=True,
-        )
-        lc_empty, _ = _make_lifecycle(model_config=mc_empty)
-        lc_empty._load_generation_model(str(vlm_dir), True, model_config=mc_empty)
-        assert seen_configs[-1][0] == vlm_dir
-        assert seen_configs[-1][1]["text_config"] == {
-            "hidden_size": 32,
-            "rms_norm_eps": 1e-6,
-        }
-
-        # Non-empty nested overrides update text_config while preserving
-        # _resolved_model_path at the real checkpoint directory.
-        mc_ov = _runner_model_config(
-            model=str(vlm_dir),
-            hf_config=SimpleNamespace(
-                model_type="qwen3_vl", sub_configs={"text_config": object}
-            ),
-            hf_overrides={"text_config": {"rms_norm_eps": 0.5}},
-            is_multimodal_model=True,
-        )
-        lc_ov, _ = _make_lifecycle(model_config=mc_ov)
-        lc_ov._load_generation_model(str(vlm_dir), True, model_config=mc_ov)
-        assert seen_configs[-1][0] != vlm_dir
-        assert seen_configs[-1][1]["text_config"] == {
-            "hidden_size": 32,
-            "rms_norm_eps": 0.5,
-        }
-        assert lc_ov._resolved_model_path == vlm_dir
-
     def test_callable_hf_overrides_rejected_on_mlx(self, tmp_path: Path) -> None:
         from vllm.config import ModelConfig
 
@@ -2574,25 +2420,3 @@ class TestHfOverridesLoading:
         lc, _ = _make_lifecycle(model_config=mc)
         with pytest.raises(NotImplementedError, match="Callable hf_overrides"):
             lc._load_generation_model(str(model_dir), False, model_config=mc)
-
-    def test_config_override_dir_lazy_load_survives_tempdir_cleanup(
-        self, tmp_path: Path
-    ) -> None:
-        """Lazy MLX-VLM weights loaded via _config_override_dir evaluate cleanly after exit."""
-        model_dir = tmp_path / "tiny_qwen3_vl"
-        _write_tiny_qwen3_vl_checkpoint(model_dir)
-
-        with model_lifecycle._config_override_dir(
-            model_dir,
-            {"text_config": {"rms_norm_eps": 0.5}},
-            sub_config_keys=frozenset({"text_config"}),
-        ) as load_path:
-            assert load_path != model_dir
-            model = model_lifecycle.mlx_vlm_load_model(load_path, lazy=True)
-
-        assert not load_path.exists()
-        assert model.config.text_config.rms_norm_eps == pytest.approx(0.5)
-        mx.eval(model.parameters())
-        out = model.language_model(mx.array([[1, 2, 3]], dtype=mx.int32))
-        mx.eval(out.logits)
-        assert out.logits.shape == (1, 3, 64)

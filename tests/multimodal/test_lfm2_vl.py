@@ -126,7 +126,6 @@ def test_model_load_preserves_processor_pixels_in_requested_format(
             revision=None,
             hf_config=SimpleNamespace(model_type=model_type),
             hf_text_config=None,
-            hf_overrides={},
         )
     )
     lifecycle = model_lifecycle.ModelLifecycle(runner, DefaultModelAdapter())

@@ -5,11 +5,9 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
@@ -175,35 +173,6 @@ def _prepare_mlx_lm_overrides(
     }
 
 
-@contextmanager
-def _config_override_dir(
-    model_path: Path,
-    hf_overrides: Mapping[str, Any],
-    sub_config_keys: frozenset[str] = frozenset(),
-) -> Iterator[Path]:
-    """Yield a symlink view whose ``config.json`` applies ``hf_overrides``."""
-    if not hf_overrides:
-        yield model_path
-        return
-    config_file = model_path / "config.json"
-    if not config_file.is_file():
-        yield model_path
-        return
-    merged = apply_config_overrides(
-        json.loads(config_file.read_text(encoding="utf-8")),
-        hf_overrides,
-        sub_config_keys,
-    )
-    with TemporaryDirectory(prefix="vllm-metal-hf-overrides-") as tmpdir:
-        view = Path(tmpdir)
-        for entry in model_path.iterdir():
-            if entry.name == "config.json":
-                continue
-            (view / entry.name).symlink_to(entry.resolve())
-        (view / "config.json").write_text(json.dumps(merged), encoding="utf-8")
-        yield view
-
-
 @dataclass(frozen=True, slots=True)
 class GenerationLoadRequest:
     """Immutable load-time view of the runner config."""
@@ -314,6 +283,7 @@ class ModelLifecycle:
         self._model_adapter = model_adapter
         # The checkpoint directory the loader read; ``None`` for GGUF loads.
         self._resolved_model_path: Path | None = None
+        self._loaded_overrides: dict[str, Any] = {}
 
     def load(self) -> None:
         """Load the configured model and install runner runtime state."""
@@ -353,7 +323,7 @@ class ModelLifecycle:
                 tier["longrope_short"] = bool(
                     self._model_adapter.longrope_overrides(request.model_config)
                 )
-                tier["hf_overrides"] = _resolve_hf_overrides(request.model_config)
+                tier["hf_overrides"] = self._loaded_overrides
 
         self._install_generation_model(loaded_model, request)
 
@@ -559,7 +529,10 @@ class ModelLifecycle:
             and getattr(model_config.hf_config, "model_type", None)
             in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
-        hf_overrides = _resolve_hf_overrides(model_config)
+        hf_overrides = (
+            {} if is_gguf or use_mlx_vlm else _resolve_hf_overrides(model_config)
+        )
+        self._loaded_overrides = hf_overrides
         longrope_overrides = self._model_adapter.longrope_overrides(model_config)
         config_overrides = {**hf_overrides, **longrope_overrides}
         sub_config_keys = _sub_config_keys(model_config.hf_config)
@@ -570,8 +543,6 @@ class ModelLifecycle:
                 target_dtype,
                 expert_cache_bytes,
                 use_mlx_vlm=use_mlx_vlm,
-                hf_overrides=config_overrides,
-                sub_config_keys=sub_config_keys,
             )
             if vlm_text_only:
                 model = model.language_model
@@ -594,19 +565,14 @@ class ModelLifecycle:
                 ],
             )
             self._resolved_model_path = model_path
-            with _config_override_dir(
-                model_path, hf_overrides, sub_config_keys
-            ) as load_path:
-                model = mlx_vlm_load_model(
-                    load_path, lazy=lazy_weights or vlm_text_only
-                )
-                if vlm_text_only:
-                    model = model.language_model
-                    if not lazy_weights:
-                        # Bound checkpoint conversion work per Metal command buffer.
-                        for layer in model.model.layers:
-                            mx.eval(layer.parameters())
-                        mx.eval(model.parameters())
+            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or vlm_text_only)
+            if vlm_text_only:
+                model = model.language_model
+                if not lazy_weights:
+                    # Bound checkpoint conversion work per Metal command buffer.
+                    for layer in model.model.layers:
+                        mx.eval(layer.parameters())
+                    mx.eval(model.parameters())
             ensure_lfm2_vl_torch_outputs(
                 getattr(model_config.hf_config, "model_type", None)
             )
@@ -666,22 +632,17 @@ class ModelLifecycle:
         expert_cache_bytes: int,
         *,
         use_mlx_vlm: bool,
-        hf_overrides: Mapping[str, Any] | None = None,
-        sub_config_keys: frozenset[str] = frozenset(),
     ) -> Any:
         """Load a GGUF checkpoint through the optional GGUF owner."""
         from vllm_metal.gguf.loader import GGUFModelLoader
 
-        loader_kwargs: dict[str, Any] = {
-            "config_dir": source.config_dir,
-            "target_dtype": target_dtype,
-            "expert_cache_bytes": expert_cache_bytes,
-            "use_mlx_vlm": use_mlx_vlm,
-        }
-        if hf_overrides:
-            loader_kwargs["hf_overrides"] = hf_overrides
-            loader_kwargs["sub_config_keys"] = sub_config_keys
-        loader = GGUFModelLoader(source.weights_path, **loader_kwargs)
+        loader = GGUFModelLoader(
+            source.weights_path,
+            config_dir=source.config_dir,
+            target_dtype=target_dtype,
+            expert_cache_bytes=expert_cache_bytes,
+            use_mlx_vlm=use_mlx_vlm,
+        )
         model = loader.load()
         if loader.expert_store is not None:
             self._runner._expert_store = loader.expert_store
