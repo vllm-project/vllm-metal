@@ -32,8 +32,8 @@ do not add columns for unimplemented features. -->
 
 The MLX backend has experimental text-only pooling support. See
 [Text Pooling](text_embedding_pooling.md) for scope, usage, and
-validation guidance. The reranker requires Qwen3 sequence-classification
-`hf_overrides`.
+validation guidance. Rerankers converted from a causal LM need
+`hf_overrides` with their classifier tokens, as shown there.
 
 D3 (Decision 3.0) answers choice, yes/no, and score questions about text or JSON.
 See [Structured decisions](structured_decisions.md) for supported checkpoints
@@ -43,6 +43,8 @@ and `/v1/systemone` usage.
 | --- | --- | --- | --- | --- |
 | Qwen3-Embedding | 🔵 | | `pooling` / `embed` (paged) | `mlx-community/Qwen3-Embedding-0.6B-8bit` |
 | Qwen3-Reranker | 🔵 | | `pooling` / `classify` (paged) | `mku64/Qwen3-Reranker-0.6B-mlx-8Bit` |
+| mxbai-rerank-v2 | 🔵 | | `pooling` / `classify` (paged) | `mixedbread-ai/mxbai-rerank-base-v2` |
+| bge-reranker-v2-gemma | 🔵 | | `pooling` / `classify` (paged) | `BAAI/bge-reranker-v2-gemma` |
 | d3 (Decision 3.0) | 🔵 | | `pooling` / `classify` + `/v1/systemone` (text-only) | `vllm-sr/d3-nano` |
 | BGE-M3 | 🔵 | | `pooling` / `embed`, `token_classify` (encoder) | `BAAI/bge-m3` |
 | Multilingual E5 Base | 🔵 | | `pooling` / `embed` (encoder) | `intfloat/multilingual-e5-base` |

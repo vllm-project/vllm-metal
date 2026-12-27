@@ -47,7 +47,7 @@ from vllm_metal.v1.pooling.backends.decoder.models.d3 import (  # noqa: E402
     D3ReadoutPooler,
 )
 from vllm_metal.v1.pooling.backends.decoder.models.qwen3 import (  # noqa: E402
-    Qwen3RerankerPooler,
+    RerankerPooler,
 )
 from vllm_metal.v1.pooling.backends.decoder.runtime import (  # noqa: E402
     DecoderModelView,
@@ -193,7 +193,7 @@ def _qwen3_reranker_hf_config(**overrides):
     values = {
         "architectures": ["Qwen3ForSequenceClassification"],
         "classifier_from_token": ["no", "yes"],
-        "is_original_qwen3_reranker": True,
+        "method": "from_2_way_softmax",
         "num_labels": 1,
         "tie_word_embeddings": True,
     }
@@ -220,6 +220,7 @@ def _pooler_config(**overrides):
 def _pooling_model_config(**overrides):
     values = {
         "runner_type": "pooling",
+        "convert_type": "none",
         "multimodal_config": None,
         "served_model_name": "stub-pooling-model",
         "model": "stub-pooling-model",
@@ -242,6 +243,7 @@ def _pooling_model_config(**overrides):
 
 def _classification_model_config(**overrides):
     values = {
+        "convert_type": "classify",
         "hf_config": _qwen3_reranker_hf_config(),
         "pooler_config": _pooler_config(),
     }
@@ -551,7 +553,7 @@ class TestMetalPoolingCapabilities:
                 _PoolingModel(_ClassifierSequenceModel()),
                 _classification_model_config(
                     hf_config=_qwen3_reranker_hf_config(
-                        is_original_qwen3_reranker=False,
+                        method="no_post_processing",
                     )
                 ),
                 _ClassifierTokenizer(),
@@ -592,19 +594,18 @@ class TestMetalPoolingCapabilities:
             ),
         ],
     )
-    def test_supported_worker_tasks_rejects_incomplete_qwen3_reranker_contract(
+    def test_incomplete_reranker_contract_fails_at_startup(
         self,
         model: object,
         model_config: object,
         tokenizer: object,
     ) -> None:
-        runner = _make_runner(
-            model=model,
-            model_config=model_config,
-            tokenizer=tokenizer,
-        )
-
-        assert runner.supported_worker_tasks() == ()
+        with pytest.raises(ValueError, match="convert_type='classify'"):
+            _make_runner(
+                model=model,
+                model_config=model_config,
+                tokenizer=tokenizer,
+            )
 
     def test_supported_worker_tasks_requires_initialized_pooling_runtime(self) -> None:
         runner = _make_runner(paged=False)
@@ -1598,6 +1599,40 @@ class TestMetalPoolingRunnerOutput:
         assert out.pooler_output is not None
         assert torch.allclose(out.pooler_output[0], torch.tensor([13.0]))
 
+    @pytest.mark.parametrize(
+        "architecture", ["GemmaForCausalLM", "GemmaForSequenceClassification"]
+    )
+    def test_paged_classify_scores_one_token_without_post_processing(
+        self, architecture
+    ) -> None:
+        runner = _make_runner(
+            model=_UntiedClassifierModel(),
+            model_config=_classification_model_config(
+                hf_config=_qwen3_reranker_hf_config(
+                    architectures=[architecture],
+                    classifier_from_token=["yes"],
+                    method="no_post_processing",
+                    tie_word_embeddings=False,
+                )
+            ),
+            tokenizer=_ClassifierTokenizer(),
+        )
+        req = _new_req("req-0", [2, 3], task="classify")
+
+        with (
+            patch("vllm_metal.v1.model_runner.prepare_grouped"),
+            patch("vllm_metal.v1.model_runner.clear_context"),
+        ):
+            out = _execute_pooling(runner, _scheduler_output(new_reqs=[req]))
+
+        assert runner.supported_worker_tasks() == ("classify",)
+        assert out.pooler_output is not None
+        assert torch.allclose(out.pooler_output[0], torch.sigmoid(torch.tensor([13.0])))
+
+    def test_classifier_conversion_is_never_served_as_embeddings(self) -> None:
+        with pytest.raises(ValueError, match="method=None"):
+            _make_runner(model_config=_pooling_model_config(convert_type="classify"))
+
     def test_paged_classify_applies_logit_calibration(self) -> None:
         runner = _make_runner(
             model=_PoolingModel(_ClassifierSequenceModel()),
@@ -1698,12 +1733,8 @@ class TestMetalPoolingFailFast:
         with pytest.raises(NotImplementedError, match="task"):
             runner.execute_model(_scheduler_output(new_reqs=[req]))
 
-    def test_incomplete_classify_contract_fails_before_forward(self) -> None:
-        runner = _make_runner(
-            model=_PoolingModel(_SequenceModel()),
-            model_config=_classification_model_config(),
-            tokenizer=_ClassifierTokenizer(),
-        )
+    def test_classify_on_embedding_model_fails_before_forward(self) -> None:
+        runner = _make_runner()
         req = _new_req("req-0", [1, 2], task="classify")
 
         assert runner._pooling_backend is not None
@@ -1737,7 +1768,7 @@ class TestMetalPoolingFailFast:
             pooling_params=_pooling_params(task="classify"),
         )
         with pytest.raises(ValueError, match="hidden states with shape"):
-            Qwen3RerankerPooler(
+            RerankerPooler(
                 model,
                 model.model,
                 _classification_model_config(),
@@ -1756,7 +1787,7 @@ class TestMetalPoolingFailFast:
             pooling_params=_pooling_params(task="classify"),
         )
         with pytest.raises(ValueError, match="classifier logits with shape"):
-            Qwen3RerankerPooler(
+            RerankerPooler(
                 model,
                 model.model,
                 _classification_model_config(),

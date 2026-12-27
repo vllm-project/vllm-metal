@@ -5,11 +5,10 @@ The MLX backend has experimental text-only `embed`, `classify`, and
 requests return CPU tensors through vLLM's `pooler_output` contract and do not
 sample generation tokens.
 
-It also has experimental text-only `classify` support for original Qwen3
-reranker checkpoints that vLLM converts with
-`Qwen3ForSequenceClassification`, `classifier_from_token=["no", "yes"]`, and
-`is_original_qwen3_reranker=True`. This path returns one scalar score tensor
-per request through the same `pooler_output` contract.
+It also has experimental text-only `classify` support for rerankers that vLLM
+converts from a causal LM with `classifier_from_token`, such as the original
+Qwen3 reranker, `mxbai-rerank-v2`, and `bge-reranker-v2-gemma`. This path returns
+one scalar score tensor per request through the same `pooler_output` contract.
 
 Canonical unquantized `BAAI/bge-m3` is supported on the encoder pooling path
 for dense `embed` output and sparse `token_classify` lexical weights.
@@ -20,14 +19,13 @@ Current scope is intentionally narrow:
 
 - text `embed` requests with `runner="pooling"` and embedding-capable
   pooler configs (`pooler_config.task` unset or `pooler_config.task="embed"`)
-- original Qwen3 reranker `classify` requests with
-  `Qwen3ForSequenceClassification`, `classifier_from_token=["no", "yes"]`,
-  and `is_original_qwen3_reranker=True`
+- reranker `classify` requests with `method="from_2_way_softmax"` and two
+  classifier tokens, or `method="no_post_processing"` and one
 - decoder-style text models that expose token hidden states through the MLX
   transformer body
 - decoder sequence embeddings from the final prompt-token hidden state with
   LAST pooling and L2 normalization on the paged MLX path
-- Qwen3 reranker cross-encoder scores from the final prompt-token hidden state,
+- reranker cross-encoder scores from the final prompt-token hidden state,
   using `lm_head` for untied checkpoints or `embed_tokens.as_linear` when word
   embeddings are tied
 - BGE-M3 dense embeddings from the CLS hidden state, L2-normalized
@@ -42,7 +40,7 @@ Current scope is intentionally narrow:
 
 The Metal runner rejects these cases with diagnostic errors:
 
-- generic classification heads, generic reranking models, and late interaction
+- trained classification heads, other reranking models, and late interaction
 - decoder sequence pooling strategies other than LAST (`MEAN`, `CLS`, `ALL`,
   `STEP`)
 - generic token-level pooling outside the BGE-M3 `token_classify` path
