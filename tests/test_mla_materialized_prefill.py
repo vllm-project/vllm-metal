@@ -332,9 +332,10 @@ def test_mixed_decode_prefill_batch_routes_per_segment(
 
     monkeypatch.setattr(MLAPagedAttentionWrapper, "_absorbed_segment", spy)
     mat = run()
-    assert absorbed_calls == [0, 1, 4]  # decode rows + the small continuation
+    assert absorbed_calls == [4]  # only the small continuation
 
-    # Reference: routing off → every segment on the absorbed loop.
+    # Exercise the general SDPA path for the reference.
+    monkeypatch.setattr(cache, "has_strided_pages", False)
     monkeypatch.setattr(
         MLAPagedAttentionWrapper, "_materialized_segments", lambda *a, **k: None
     )
@@ -380,230 +381,13 @@ def test_threshold_none_blocks_only_cached_context_segments(
     ) == [False, True]
 
 
-def test_decode_batch_rows_gating(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Batched decode picks single-token rows under the per-row context cap,
-    and only when enough rows batch to amortize the dispatch; rows over the
-    cap or past the padded-volume cap keep the per-segment loop."""
-    import vllm_metal.attention.impls.mla as mla_mod
-
-    _, _, wrapper = _make()
-    route = wrapper._decode_batch_rows
-
-    # Below the row-count floor: nothing batches.
-    assert route(_ctx([16] * 8, list(range(9)))) is None
-
-    monkeypatch.setattr(mla_mod, "_DECODE_BATCH_MIN_ROWS", 4)
-    ctx = _ctx([16] * 4, list(range(5)))
-    assert route(ctx) == [0, 1, 2, 3]
-
-    # Rows over the context cap are excluded; the rest still batch.
-    ctx = _ctx([16, 4096, 16, 16, 16], list(range(6)))
-    assert route(ctx) == [0, 2, 3, 4]
-
-    # Eligible rows come out sorted by context length so chunks group
-    # similar-sized rows and stay tight under the token cap.
-    ctx = _ctx([32, 8, 16, 8, 24], list(range(6)))
-    assert route(ctx) == [1, 3, 2, 4, 0]
-
-    # Multi-token segments (fresh prefill, continuation chunk) never batch.
-    ctx = _ctx([16, 16, 32, 16, 16], [0, 1, 2, 4, 5, 6])
-    assert route(ctx) == [0, 1, 3, 4]
-
-    # Padded volume past the cap no longer rejects: the batch chunks
-    # inside _absorbed_decode_batch instead.
-    monkeypatch.setattr(mla_mod, "_DECODE_BATCH_MAX_TOKENS", 512)
-    ctx = _ctx([64] * 16, list(range(17)))
-    assert route(ctx) == list(range(16))
-
-    # The row list is memoized on the per-forward metadata.
-    assert mla_mod._mla_metadata(ctx).decode_batch_rows == list(range(16))
-
-
-@pytest.mark.parametrize(
-    ("quantize", "atol"),
-    [(False, 2e-2), (True, 6e-2)],
-    ids=["dense", "quantized-4bit"],
-)
-@pytest.mark.parametrize(
-    "token_cap",
-    [65536, 64],
-    ids=["single-chunk", "chunked"],
-)
-def test_batched_decode_matches_absorbed_loop(
-    quantize: bool, atol: float, token_cap: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """18 decode rows with varied contexts, one over the cap: the short rows
-    take the batched absorbed pass (unequal contexts exercise the padding
-    mask), the long row stays on the per-segment loop, and the packed output
-    matches the all-looped reference.  The chunked variant caps the padded
-    volume so the batch splits into multiple passes instead of falling back
-    to the loop."""
-    import math
-
-    import vllm_metal.attention.impls.mla as mla_mod
-
-    n_rows = 18
-    attn_passes: list[int] = []
-    real_attn = MLAPagedAttentionWrapper._apply_absorbed_mla_attention
-
-    def attn_spy(self, *args, **kwargs):
-        # rq_nope is [n_rows, nheads, 1, dim]: the pass's batch size.
-        attn_passes.append(kwargs["rq_nope"].shape[0])
-        return real_attn(self, *args, **kwargs)
-
-    # _apply_mla_attention is bound to _apply_absorbed_mla_attention at
-    # __init__, so the spy must be installed before the wrapper is built.
-    monkeypatch.setattr(
-        MLAPagedAttentionWrapper, "_apply_absorbed_mla_attention", attn_spy
-    )
-    inner, cache, wrapper = _make(quantize=quantize, num_blocks=64)
-    # Scaled-down gates: the row with 48 cached tokens stays on the
-    # per-segment loop while the other 17 rows batch.  max_ctx is 29, so a
-    # 64-token cap chunks the batch into groups of 2.
-    monkeypatch.setattr(mla_mod, "_DECODE_BATCH_MAX_CTX", 40)
-    monkeypatch.setattr(mla_mod, "_DECODE_BATCH_MIN_ROWS", 4)
-    monkeypatch.setattr(mla_mod, "_DECODE_BATCH_MAX_TOKENS", token_cap)
-
-    # Varied past lengths (16..30) so batched rows pad to the max context.
-    pasts = [16 + 3 * (i % 5) for i in range(n_rows)]
-    pasts[9] = 47  # context 48 > cap -> loops
-    tables: list[list[int]] = []
-    nb = 0
-    for p in pasts:
-        n_blocks = math.ceil((p + 1) / _BLK)
-        tables.append(list(range(nb, nb + n_blocks)))
-        nb += n_blocks
-
-    def slots(block_ids: list[int], start: int, num: int) -> list[int]:
-        return [
-            block_ids[pos // _BLK] * _BLK + pos % _BLK
-            for pos in range(start, start + num)
-        ]
-
-    # Phase 1 seeds each row's past context.
-    ctx1 = pac.PagedAttentionContext(
-        slot_mapping=[
-            s for t, p in zip(tables, pasts, strict=True) for s in slots(t, 0, p)
-        ],
-        block_tables=tables,
-        context_lens=pasts,
-        cu_seqlens=[0] + [int(c) for c in np.cumsum(pasts)],
-        offsets=[0] * n_rows,
-    )
-    x1 = mx.random.normal((1, int(np.cumsum(pasts)[-1]), _HID)).astype(mx.float16)
-
-    # Phase 2: one decode token per row, appended at each row's last slot.
-    ctx2 = pac.PagedAttentionContext(
-        slot_mapping=[slots(t, p, 1)[0] for t, p in zip(tables, pasts, strict=True)],
-        block_tables=tables,
-        context_lens=[p + 1 for p in pasts],
-        cu_seqlens=list(range(n_rows + 1)),
-        offsets=pasts,
-        num_decode_requests=n_rows,
-    )
-    x2 = mx.random.normal((1, n_rows, _HID)).astype(mx.float16)
-
-    absorbed_calls: list[int] = []
-    batched_groups: list[list[int]] = []
-    batch_calls: list[tuple[tuple, mx.array]] = []
-    real_segment = MLAPagedAttentionWrapper._absorbed_segment
-    real_batch = MLAPagedAttentionWrapper._absorbed_decode_batch
-
-    def segment_spy(self, *args, **kwargs):
-        absorbed_calls.append(args[-1])
-        return real_segment(self, *args, **kwargs)
-
-    def batch_spy(self, *args, **kwargs):
-        batched_groups.append(list(args[-1]))
-        result = real_batch(self, *args, **kwargs)
-        batch_calls.append((args, result))
-        return result
-
-    def run() -> mx.array:
-        cache.latent_caches[0] = mx.zeros_like(cache.latent_caches[0])
-        pac.set_context(ctx1)
-        mx.eval(wrapper(x1, mask=None, cache=None))
-        pac.clear_context()
-        absorbed_calls.clear()
-        batched_groups.clear()
-        batch_calls.clear()
-        attn_passes.clear()
-        pac.set_context(ctx2)
-        out = wrapper(x2, mask=None, cache=None)
-        mx.eval(out)
-        pac.clear_context()
-        return out
-
-    monkeypatch.setattr(MLAPagedAttentionWrapper, "_absorbed_segment", segment_spy)
-    monkeypatch.setattr(MLAPagedAttentionWrapper, "_absorbed_decode_batch", batch_spy)
-    out = run()
-    assert absorbed_calls == [9]  # only the over-cap row loops
-    batched = [i for i in range(n_rows) if i != 9]
-    # The batch rows are sorted by context length so chunk bounds group
-    # similar-sized rows.
-    batched.sort(key=lambda i: pasts[i])
-    assert batched_groups == [batched]
-    # Greedy chunks: take sorted rows until count * ctx of the next row would
-    # pass the cap — one pass when the cap fits everything, chunks otherwise.
-    expected_chunks: list[int] = []
-    run_rows = 0
-    for i in batched:
-        if run_rows and (run_rows + 1) * (pasts[i] + 1) > token_cap:
-            expected_chunks.append(run_rows)
-            run_rows = 0
-        run_rows += 1
-    expected_chunks.append(run_rows)
-    assert attn_passes == expected_chunks + [1]
-
-    # The memoized device index is keyed on the row list itself.
-    idx = mla_mod._mla_metadata(ctx2).decode_batch_idx
-    assert idx is not None and idx.tolist() == batched
-
-    # A different same-length row list must get its own index, not the memoized
-    # one, and the token cap must hold for rows that are not sorted.
-    ((call_args, first),) = batch_calls
-    rev_rows = batched[::-1]
-    attn_passes.clear()
-    rev = real_batch(wrapper, *call_args[:-1], rev_rows)
-    mx.eval(rev)
-    expected_rev: list[int] = []
-    run_rows = run_max = 0
-    for i in rev_rows:
-        if run_rows and (run_rows + 1) * max(run_max, pasts[i] + 1) > token_cap:
-            expected_rev.append(run_rows)
-            run_rows = run_max = 0
-        run_rows += 1
-        run_max = max(run_max, pasts[i] + 1)
-    expected_rev.append(run_rows)
-    assert attn_passes == expected_rev
-    np.testing.assert_allclose(
-        np.array(rev), np.array(first)[::-1], atol=atol, rtol=1e-2
-    )
-    assert idx.tolist() == batched  # the memoized index is left untouched
-
-    # Reference: batching gate off -> every row on the per-segment loop.
-    monkeypatch.setattr(
-        MLAPagedAttentionWrapper, "_decode_batch_rows", lambda *a, **k: None
-    )
-    ref = run()
-    assert absorbed_calls == list(range(n_rows))
-    assert batched_groups == []
-
-    assert out.shape == (1, n_rows, _HID)
-    np.testing.assert_allclose(np.array(out), np.array(ref), atol=atol, rtol=1e-2)
-
-
-@pytest.mark.parametrize("kernel", [False, True], ids=["batched-sdpa", "kernel"])
 def test_shared_storage_matches_count_based_cache(
-    kernel: bool, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Prefill, then decode over dirty shared storage must match a zeroed cache."""
-    import vllm_metal.attention.impls.mla as mla_mod
     from tests.stub_runner import initialize_mla_runtime
     from vllm_metal.attention.caches import storage as storage_mod
 
-    monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", kernel)
-    monkeypatch.setattr(mla_mod, "_DECODE_BATCH_MIN_ROWS", 4)
     allocate = storage_mod.allocate_kv_cache_lazily
 
     def allocate_dirty(*args, **kwargs):
@@ -711,11 +495,8 @@ def test_absorbed_attention_folds_query_heads(
     np.testing.assert_allclose(np.array(out), np.array(ref), atol=1e-2, rtol=1e-2)
 
 
-def test_batched_decode_matches_single_request(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_batched_decode_matches_single_request() -> None:
     """Batched MLA kernel decode must match decoding each request alone."""
-    monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
     _, _, wrapper = _make(num_blocks=4)
     pasts = [3, 5]
     x_prefill = mx.random.normal((1, sum(pasts), _HID)).astype(mx.float16)
@@ -766,3 +547,121 @@ def test_batched_decode_matches_single_request(
         rtol=2e-3,
         atol=2e-3,
     )
+
+
+def _mixed_step_ctx(
+    tables: list[list[int]],
+    entries: list[tuple[int, int]],
+    num_decode_requests: int = 0,
+) -> pac.PagedAttentionContext:
+    slots = [
+        tbl[(p + k) // _BLK] * _BLK + (p + k) % _BLK
+        for tbl, (p, q) in zip(tables, entries, strict=True)
+        for k in range(q)
+    ]
+    return pac.PagedAttentionContext(
+        slot_mapping=slots,
+        num_decode_requests=num_decode_requests,
+        num_decode_tokens=sum(q for _, q in entries[:num_decode_requests]),
+        block_tables=tables,
+        context_lens=[p + q for p, q in entries],
+        cu_seqlens=[0] + [int(c) for c in np.cumsum([q for _, q in entries])],
+        offsets=[p for p, _ in entries],
+    )
+
+
+@pytest.mark.parametrize(
+    ("entries", "num_decode", "expected_batch"),
+    [
+        ([(0, 1), (0, 1)], 0, (2, 2)),
+        ([(16, 1), (0, 1)], 1, (2, 2)),
+        ([(16, 4), (16, 1)], 2, (2, 5)),
+        ([(16, 4), (16, 1), (0, 8)], 2, (2, 5)),
+        ([(16, 1), (0, 8), (16, 1), (0, 1)], 1, (2, 2)),
+        ([(16, 1), (16, 3), (0, 1)], 1, (2, 2)),
+    ],
+    ids=["fresh", "decode-fresh", "verify", "verify-prefill", "prefix-hit", "chunk"],
+)
+def test_paged_batch_matches_sdpa(
+    monkeypatch: pytest.MonkeyPatch, entries, num_decode, expected_batch
+) -> None:
+    """One table per request, including when verification packs several queries."""
+    from vllm_metal import metal
+
+    _, cache, wrapper = _make(quantize=True)
+    tables = [[4, i] if past else [i] for i, (past, _) in enumerate(entries)]
+    initial = mx.random.normal(cache.latent_caches[0].shape).astype(mx.float16)
+    x = mx.random.normal((1, sum(q for _, q in entries), _HID)).astype(mx.float16)
+    calls = []
+    kernel = metal.metal_mla_paged_attention
+
+    def record(**kwargs):
+        calls.append((kwargs["block_tables"].shape[0], kwargs["q_nope"].shape[0]))
+        return kernel(**kwargs)
+
+    def run(enabled: bool) -> mx.array:
+        cache.has_strided_pages = enabled
+        cache.latent_caches[0] = mx.array(initial)
+        pac.set_context(_mixed_step_ctx(tables, entries, num_decode))
+        return wrapper(x)
+
+    monkeypatch.setattr(metal, "metal_mla_paged_attention", record)
+    ref = run(False)
+    assert not calls
+    got = run(True)
+    assert calls == [expected_batch]
+    np.testing.assert_allclose(np.array(got), np.array(ref), atol=2e-2, rtol=1e-2)
+    np.testing.assert_array_equal(
+        np.array(cache.latent_caches[0][4]), np.array(initial[4])
+    )
+
+
+def test_two_layers_share_one_kernel_conversion() -> None:
+    inner, _, _ = _make()
+    cache = MLAPagedLatentCache(2, _KVL + _ROPE, 3, _BLK, dtype=mx.float16)
+    ctx = _mixed_step_ctx([[0], [1, 2]], [(4, 1), (17, 3)], 2)
+    pac.set_context(ctx)
+    x = mx.random.normal((1, 4, _HID)).astype(mx.float16)
+    mx.eval(MLAPagedAttentionWrapper(inner, 0, cache)(x))
+    assert ctx.mla_metadata is not None
+    metadata = ctx.mla_metadata.kernel
+    assert metadata is not None
+    assert metadata.block_tables.tolist() == [[0, 0], [1, 2]]
+    plan = metadata.plans[_H]
+    mx.eval(MLAPagedAttentionWrapper(inner, 1, cache)(x))
+    assert ctx.mla_metadata.kernel is metadata
+    assert metadata.plans[_H] is plan
+
+
+def test_quantized_mixed_batch_shared_padded_cache_matches_dense() -> None:
+    from tests.stub_runner import initialize_hybrid_runtime, make_bailing_hybrid_plan
+    from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+
+    inner, _, dense_wrapper = _make(quantize=True, num_blocks=12)
+    runtime = HybridPagedAttentionRuntime(
+        hybrid_plan=make_bailing_hybrid_plan(2, head_dim=128), dtype=mx.float16
+    )
+    initialize_hybrid_runtime(
+        runtime, 12, block_size=_BLK, head_dim=_KVL + _ROPE, mla=True
+    )
+    assert not runtime.storage.tensors["layers.1.self_attn"].is_contiguous()
+    assert runtime.kv_cache.has_strided_pages
+    shared_wrapper = MLAPagedAttentionWrapper(inner, 0, runtime.kv_cache)
+
+    step_specs = [
+        ([[0, 1], [2]], [(0, 20), (0, 5)]),
+        ([[0, 1], [3], [2], [4]], [(20, 1), (0, 16), (5, 1), (0, 1)]),
+        ([[0, 1], [3, 5], [2], [4]], [(21, 1), (16, 1), (6, 1), (1, 1)]),
+    ]
+    try:
+        for tables, entries in step_specs:
+            x = mx.random.normal((1, sum(q for _, q in entries), _HID)).astype(
+                mx.float16
+            )
+            pac.set_context(_mixed_step_ctx(tables, entries))
+            ref = dense_wrapper(x)
+            pac.set_context(_mixed_step_ctx(tables, entries))
+            got = shared_wrapper(x)
+            np.testing.assert_array_equal(np.array(got), np.array(ref))
+    finally:
+        runtime.release_kv_memory()

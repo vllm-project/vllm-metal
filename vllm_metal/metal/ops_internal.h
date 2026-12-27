@@ -211,16 +211,25 @@ std::tuple<array, array> inkling_short_conv_primitive_fn(
     const array* dynamic_weight = nullptr,
     const array* residual = nullptr,
     bool output_f32 = false, int num_heads = 0);
+// Immutable launch metadata shared across the MLA layers of a forward.
+// Rows describe causal queries. Only split launches need a slot-to-token map.
+struct MlaDecodePlan {
+  int num_requests;
+  int num_heads;
+  int max_seq_len;
+  int split_len;
+  array rows;
+  std::optional<array> split_tokens;
+};
+
+MlaDecodePlan mla_decode_plan(
+    const std::vector<int>& context_lens,
+    const std::vector<int>& cu_seqlens_q,
+    int num_heads, int num_kv_splits_override);
 array mla_paged_attention_primitive_fn(
-    const array& q_nope,
-    const array& q_pe,
-    const array& latent_cache,
-    const array& block_tables,
-    const array& context_lens,
-    const array& cu_seqlens_q,
-    int block_size,
-    float scale,
-    int heads_per_tg);
+    const array& q_nope, const array& q_pe, const array& latent_cache,
+    const array& block_tables, const MlaDecodePlan& plan,
+    float scale, bool head_major_out);
 
 array gumbel_sample_primitive_fn(
     const array& logits, const array& seeds, const array& positions,

@@ -6,6 +6,19 @@ from collections.abc import Sequence
 import mlx.core as mx
 
 
+def _has_strided_pages(tensor) -> bool:
+    """True when 3D [blocks, block_size, dim] has contiguous rows and non-overlapping pages."""
+    if tensor.ndim != 3:
+        return False
+    num_blocks, block_size, latent_dim = tensor.shape
+    s_page, s_tok, s_dim = tensor.stride()
+    return (
+        s_dim == 1
+        and s_tok >= latent_dim
+        and (num_blocks <= 1 or s_page >= (block_size - 1) * s_tok + latent_dim)
+    )
+
+
 class MLAPagedLatentCache:
     """Per-layer latent views for MLA paged attention.
 
@@ -57,7 +70,9 @@ class MLAPagedLatentCache:
             latent_tensors.append(latent.squeeze(2))
         cache.latent_caches = storage.views(latent_tensors)
         cache.dtype = cache.latent_caches[0].dtype
-        cache.has_dense_pages = all(tensor.is_contiguous() for tensor in latent_tensors)
+        cache.has_strided_pages = all(
+            _has_strided_pages(tensor) for tensor in latent_tensors
+        )
         cache._storage = storage
         return cache
 
@@ -97,7 +112,7 @@ class MLAPagedLatentCache:
         self.num_blocks = num_blocks
         self.block_size = block_size
         self.dtype = dtype
-        self.has_dense_pages = True
+        self.has_strided_pages = True
         self._storage = None
 
         self.latent_caches: list[mx.array] = []

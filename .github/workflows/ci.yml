@@ -6,22 +6,47 @@ on:
   pull_request:
     branches: [ main ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-    strategy:
-      matrix:
-        os: [macos-15]
-    
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
 
+    # Run shellcheck and ruff on ubuntu-latest to free a macos-15 runner slot.
+    # mypy runs in the macos-15 test job because setup.py pins a
+    # macosx_15_0_arm64 editable wheel tag and mlx/mlx-lm/mlx-vlm typing stubs
+    # are Darwin-only.
     - name: Lint
+      shell: bash
       run: |
-        scripts/lint.sh
+        set -euo pipefail
+        source scripts/lib.sh
+        ensure_uv
+        if ! command -v shellcheck &> /dev/null; then
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+        fi
+        ruff_spec=$(uv run --no-project --python 3.12 python - <<'PY'
+        import re, tomllib
+        with open("pyproject.toml", "rb") as f:
+            deps = tomllib.load(f)["project"]["optional-dependencies"]["dev"]
+        print(next(d for d in deps if re.match(r"^ruff([<>=!~@;\s]|$)", d)))
+        PY
+        )
+        section "Running shellcheck"
+        shellcheck -- *.sh scripts/*.sh
+        section "Running ruff linter"
+        uv tool run --from "$ruff_spec" ruff check .
+        section "Running ruff formatter check"
+        uv tool run --from "$ruff_spec" ruff format --check .
 
   test:
     runs-on: ${{ matrix.os }}
@@ -139,3 +164,9 @@ jobs:
           vllm_metal/pytorch_backend/_mps_ops*.so.sha256
           vllm_metal/pytorch_backend/_mps_ops.torch-version
         key: ${{ steps.native-cache.outputs.cache-primary-key }}
+
+    # Run mypy in the macos-15 test venv, which already installs mypy alongside
+    # macOS-only mlx/mlx-lm/mlx-vlm, pinned torch, transformers, and vllm.
+    - name: Type check
+      run: |
+        .venv-vllm-metal/bin/mypy vllm_metal

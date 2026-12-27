@@ -11,8 +11,9 @@ After the [development setup](CONTRIBUTING.md#development-setup), install:
 VLLM_OMNI_TARGET_DEVICE=cpu uv pip install -e '.[omni]'
 ```
 
-Run the commands below from the repository root. Quantized models and
-distributed serving are not supported.
+Run the commands below from the repository root on a single Mac. Models run
+in FP16/BF16, or in per-tensor/per-channel FP8 (pre-quantized checkpoints, or
+online `--quantization fp8` / `fp8_per_channel`).
 
 ## Qwen3-TTS
 
