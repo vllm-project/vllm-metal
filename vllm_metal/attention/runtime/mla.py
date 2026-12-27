@@ -18,11 +18,7 @@ logger = init_logger(__name__)
 
 
 class MLAPagedAttentionRuntime(PagedAttentionRuntimeBase):
-    """Paged attention runtime for MLA models.
-
-    Eligible layers decode directly from the paged latent cache. Prefill
-    and unsupported geometries use MLX SDPA over the same cache.
-    """
+    """Decode from paged latents, with MLX SDPA for unsupported layers."""
 
     def __init__(self) -> None:
         self._cache = None
@@ -103,11 +99,9 @@ class MLAPagedAttentionRuntime(PagedAttentionRuntimeBase):
 
 
 def log_mla_decode_path(wrappers: Sequence[MLAPagedAttentionWrapper]) -> None:
-    """Say at startup whether eligible MLA decode rows take the Metal kernel."""
     if not wrappers:
         return
-    mismatches = [w.decode_kernel_mismatch() for w in wrappers]
-    on_sdpa = [m for m in mismatches if m is not None]
+    on_sdpa = [m for w in wrappers if (m := w.decode_kernel_mismatch()) is not None]
     if not on_sdpa:
         logger.info(
             "Metal: MLA decode rows (pure and mixed batches) take the "
@@ -117,6 +111,6 @@ def log_mla_decode_path(wrappers: Sequence[MLAPagedAttentionWrapper]) -> None:
     logger.info(
         "Metal: MLA decode rows take the MLX SDPA path on %d of %d layers (%s)",
         len(on_sdpa),
-        len(mismatches),
+        len(wrappers),
         "; ".join(sorted(set(on_sdpa))),
     )

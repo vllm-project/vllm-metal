@@ -2,7 +2,6 @@
 // MLA paged attention validation, analytical Split-KV planning, and dispatch.
 #include "ops_internal.h"
 
-// Validate that all T buffers share fp16 or bf16.
 static void mla_validate_t_dtypes(
     const char* name,
     std::initializer_list<std::pair<const char*, const array*>> tensors) {
@@ -38,7 +37,7 @@ static constexpr int kMlaSgsPerTg = (kMlaBlockH / 8) * kMlaDSplit;
 // Keep split boundaries independent of the layout of the partial outputs.
 static int mla_split_length(
     int max_seq_len, int64_t total_ctx_tokens, int num_tokens,
-    int num_heads, int num_kv_splits_override) {
+    int num_heads, int64_t max_slots, int num_kv_splits_override) {
   if (max_seq_len <= kMlaMinSplitLen || num_kv_splits_override == 1) {
     return max_seq_len;
   }
@@ -57,8 +56,7 @@ static int mla_split_length(
   const int slots = gpu_core_count() * tgs_per_core;
   const int occ_splits = std::max(1, int(slots / (b_eff * head_tiles)));
   const int work_splits = max_seq_len / kMlaMinSplitLen;
-  // Preserve the automatic planner's split budget even for uneven batches.
-  const int64_t max_slots = kMlaMaxScratchBytes / (num_heads * int64_t(kMlaRank + 1) * 4);
+  // Keep the dense split limit so packing changes no reduction boundaries.
   const int mem_splits = std::max(1, int(max_slots / num_tokens));
   const int splits = num_kv_splits_override > 0 ? num_kv_splits_override
       : std::min({occ_splits, work_splits, mem_splits});
@@ -92,13 +90,13 @@ MlaDecodePlan mla_decode_plan(
     total += width * std::max(0, length) - width * (width - 1) / 2;
   }
   const int tokens = cu_seqlens_q.back();
+  const int64_t max_slots =
+      kMlaMaxScratchBytes / (int64_t(num_heads) * (kMlaRank + 1) * sizeof(float));
   const int span = mla_split_length(
-      max_len, total, tokens, num_heads, num_kv_splits_override);
+      max_len, total, tokens, num_heads, max_slots, num_kv_splits_override);
   const bool split = span < max_len;
-  const int64_t max_slots = kMlaMaxScratchBytes / (int64_t(num_heads) * (kMlaRank + 1) * 4);
 
   // One int4 per query: request, visible keys, first partial, partial count.
-  // Enumerate only live splits so a single long prefix cannot inflate the grid.
   std::vector<int32_t> rows, owners;
   rows.reserve(size_t(tokens) * 4);
   for (size_t r = 0; r < context_lens.size(); ++r) {
@@ -170,10 +168,9 @@ static void dispatch_mla_paged_attention(
       latent_cache, block_size, kMlaRank + kMlaRopeDim);
 
   auto& d = metal::device(s.device);
-  const int num_tokens = static_cast<int>(q_nope.shape(0));
-  const int num_heads = static_cast<int>(q_nope.shape(1));
-  const int kv_lora_rank = kMlaRank;
-  const int max_num_blocks_per_seq = static_cast<int>(block_tables.shape(1));
+  const int num_tokens = q_nope.shape(0);
+  const int32_t num_heads = q_nope.shape(1);
+  const int32_t max_blocks = block_tables.shape(1);
 
   const int threads_x = kMlaSgsPerTg * 32;
   const int head_tiles = (num_heads + kMlaBlockH - 1) / kMlaBlockH;
@@ -183,7 +180,7 @@ static void dispatch_mla_paged_attention(
   const std::string dt = dtype_to_metal(q_nope.dtype());
   const std::string s1_name =
       "paged_mla_attention_" + dt +
-      "_kvr" + std::to_string(kv_lora_rank) +
+      "_kvr" + std::to_string(kMlaRank) +
       "_pe" + std::to_string(kMlaRopeDim) +
       "_bh" + std::to_string(kMlaBlockH) +
       "_tk" + std::to_string(kMlaTileKV) +
@@ -203,19 +200,17 @@ static void dispatch_mla_paged_attention(
   MTL::ComputePipelineState* s2_kernel = nullptr;
   if (use_splits) {
     const std::string s2_name =
-        "paged_mla_reduce_" + dt + "_kvr" + std::to_string(kv_lora_rank);
+        "paged_mla_reduce_" + dt + "_kvr" + std::to_string(kMlaRank);
     s2_kernel = d.get_kernel(s2_name, lib, s2_name);
     check_threadgroup_size(s2_kernel, 128, s2_name);
   }
 
   const int64_t stride_o_tok = head_major_out
-      ? int64_t(kv_lora_rank)
-      : int64_t(num_heads) * kv_lora_rank;
+      ? int64_t(kMlaRank)
+      : int64_t(num_heads) * kMlaRank;
   const int64_t stride_o_head = head_major_out
-      ? int64_t(num_tokens) * kv_lora_rank
-      : int64_t(kv_lora_rank);
-  const int32_t num_heads_i = static_cast<int32_t>(num_heads);
-  const int32_t max_blocks_i = static_cast<int32_t>(max_num_blocks_per_seq);
+      ? int64_t(num_tokens) * kMlaRank
+      : int64_t(kMlaRank);
   auto& enc = kv_cache_command_encoder(s);
   enc.set_compute_pipeline_state(s1_kernel);
 
@@ -226,7 +221,7 @@ static void dispatch_mla_paged_attention(
   } else {
     enc.set_input_array(*split_tokens, 10);
     mid_out = make_paged_attention_temp(
-        enc, {slots, num_heads, kv_lora_rank},
+        enc, {slots, num_heads, kMlaRank},
         float32);
     mid_lse = make_paged_attention_temp(
         enc, {slots, num_heads}, float32);
@@ -240,8 +235,8 @@ static void dispatch_mla_paged_attention(
   enc.set_input_array(block_tables, 6);
   enc.set_input_array(rows, 7);
 
-  enc.set_bytes(num_heads_i, 8);
-  enc.set_bytes(max_blocks_i, 9);
+  enc.set_bytes(num_heads, 8);
+  enc.set_bytes(max_blocks, 9);
   enc.set_bytes(split_len, 11);
   enc.set_bytes(scale, 12);
   enc.set_bytes(int64_t(latent_cache.strides(0)), 13);
@@ -263,7 +258,7 @@ static void dispatch_mla_paged_attention(
     enc.set_input_array(*mid_out, 1);
     enc.set_input_array(*mid_lse, 2);
     enc.set_input_array(rows, 3);
-    enc.set_bytes(num_heads_i, 4);
+    enc.set_bytes(num_heads, 4);
     enc.set_bytes(stride_o_tok, 5);
     enc.set_bytes(stride_o_head, 6);
     enc.dispatch_threadgroups(

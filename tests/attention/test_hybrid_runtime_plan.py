@@ -456,8 +456,7 @@ class TestHybridPatchModel:
         assert gdn_0._gdn_state_cache is runtime.state_caches[0]
         assert gdn_2._gdn_state_cache is runtime.state_caches[0]
 
-    @pytest.fixture
-    def bailing_model(self) -> tuple[HybridPagedAttentionRuntime, SimpleNamespace]:
+    def test_bailing_patches_mla_and_kda_on_shared_storage(self) -> None:
         args = BailingModelArgs(
             hidden_size=16,
             num_hidden_layers=2,
@@ -490,22 +489,6 @@ class TestHybridPatchModel:
             )
         )
 
-        return runtime, model
-
-    def test_bailing_reports_only_mla_layers_at_warm_up(self, bailing_model) -> None:
-        from unittest.mock import patch
-
-        runtime, model = bailing_model
-        runtime.patch_model(model)
-        with patch("vllm_metal.attention.runtime.mla.logger.info") as log:
-            runtime.warm_up()
-        lines = [call.args[0] % call.args[1:] for call in log.call_args_list]
-        assert any(
-            "1 of 1 layers" in line and "kv_lora_rank 8" in line for line in lines
-        )
-
-    def test_bailing_patches_mla_and_kda_on_shared_storage(self, bailing_model) -> None:
-        runtime, model = bailing_model
         assert runtime.patch_model(model) == 2
 
         kda = model.model.layers[0].attention

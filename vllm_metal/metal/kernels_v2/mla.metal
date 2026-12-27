@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//
-// Head-tiled Paged Multi-head Latent Attention (MLA) decode kernel using Apple
-// simdgroup_matrix 8x8 MMA and analytical Split-KV (RFC #360).
-//
-// References:
-//   - vLLM Triton MLA decode (triton_decode_attention.py): S == 1 direct write,
-//     S > 1 split-KV + FP32 LSE merge (#1493).
-//   - pagedattention_tiled.metal: frag_coord, frag_row_reduce, D_SPLIT tiling.
-//
-// Stage 1 (paged_mla_attention): BLOCK_H=16, TILE_KV=8, D_SPLIT=4 (256 threads,
-// 8 SGs, 11,392 B static shmem). Loads [kv_norm || k_pe] once into K_smem with
-// LD = LATENT_DIM + 8 and reuses K_smem[:, :KV_LORA_RANK] as V.
-// Stage 2 (paged_mla_reduce, S > 1): 128 threads, 0 B shmem, 0 barriers,
-// 2-pass FP32 log2-LSE merge with coalesced float4 reads.
+// Each head tile shares one [latent, RoPE] key tile and reuses the latent
+// columns as values. Split queries merge FP32 partials using log2-LSE.
 
 #include "utils.metal"
 #include <metal_simdgroup>
@@ -21,18 +9,12 @@
 
 using namespace metal;
 
-// ========================================== Function constants
-
 constant bool mla_use_splits [[function_constant(10)]];
 constant bool mla_direct_out = !mla_use_splits;
 constant bool mla_aligned_vec [[function_constant(11)]];
 constant int mla_block_size [[function_constant(12)]];
 
-// ========================================== Shared helpers
-
-// Thread -> (col, row) inside an 8x8 simdgroup_matrix fragment; element 0 is
-// at (fm, fn) and element 1 at (fm, fn + 1). Matches pagedattention_tiled.metal
-// and MLX Steel BaseMMAFrag<T, 8, 8>::get_coord.
+// Each lane owns two adjacent columns of an 8x8 fragment.
 inline short2 mla_frag_coord(ushort lane_id) {
   const short qid = short(lane_id) >> 2;
   const short fm = (qid & 4) + ((short(lane_id) >> 1) & 3);
@@ -55,9 +37,7 @@ inline float mla_frag_row_reduce(float v) {
   return v;
 }
 
-// ========================================== Stage 1: head-tiled MMA kernel
-//
-// The host computes visibility and compact scratch offsets once per forward.
+// Layout matches the int4 rows built by mla_decode_plan.
 struct MlaRow {
   int request;
   uint32_t length;
@@ -98,7 +78,7 @@ void paged_mla_attention(
   static_assert(BLOCK_H > 0 && BLOCK_H % 8 == 0 && TILE_KV > 0 && TILE_KV % 8 == 0,
                 "BLOCK_H and TILE_KV must be positive multiples of 8");
   static_assert(D_SPLIT > 0 && KV_LORA_RANK % (D_SPLIT * 8) == 0 &&
-                (QK_ROPE_HEAD_DIM == 0 || QK_ROPE_HEAD_DIM % (D_SPLIT * 8) == 0),
+                QK_ROPE_HEAD_DIM > 0 && QK_ROPE_HEAD_DIM % (D_SPLIT * 8) == 0,
                 "Latent dims must be divisible by D_SPLIT * 8");
 
   constexpr int LATENT_DIM = KV_LORA_RANK + QK_ROPE_HEAD_DIM;
@@ -112,7 +92,7 @@ void paged_mla_attention(
   constexpr int NOPE_UINT4S = KV_LORA_RANK / 8;
   constexpr int PE_UINTS = QK_ROPE_HEAD_DIM / 2;
   static_assert(TILE_KV % NUM_SG == 0 && NOPE_UINT4S % 32 == 0 &&
-                (QK_ROPE_HEAD_DIM == 0 || PE_UINTS % 32 == 0),
+                PE_UINTS % 32 == 0,
                 "Cooperative load geometry must divide evenly across wave32");
 
   threadgroup uint4 K_smem_raw[(TILE_KV * LD) / 8];
@@ -138,11 +118,10 @@ void paged_mla_attention(
   const bool head_valid = (head < num_heads);
   const bool row_sg_active = (first_head + row_sg * 8 < num_heads);
 
-  // Hold Q and O fragment payloads in vec<T, 2> / float2 registers (avoids
-  // compiler spilling seen with raw simdgroup_matrix arrays).
+  // Arrays of raw simdgroup_matrix fragments spill registers.
   using vec2T = vec<T, 2>;
   vec2T Qn[TD_NOPE];
-  vec2T Qp[TD_PE > 0 ? TD_PE : 1];
+  vec2T Qp[TD_PE];
   if (head_valid) {
     const device T *qnp =
         q_nope + int64_t(token_idx) * stride_qn_tok + int64_t(head) * stride_qn_head;
@@ -151,25 +130,21 @@ void paged_mla_attention(
       const int col = (d_part * TD_NOPE + d) * 8 + int(fn);
       Qn[d] = vec2T(qnp[col + 0], qnp[col + 1]);
     }
-    if constexpr (QK_ROPE_HEAD_DIM > 0) {
-      const device T *qpp =
-          q_pe + int64_t(token_idx) * stride_qp_tok + int64_t(head) * stride_qp_head;
+    const device T *qpp =
+        q_pe + int64_t(token_idx) * stride_qp_tok + int64_t(head) * stride_qp_head;
 #pragma unroll
-      for (int p = 0; p < TD_PE; ++p) {
-        const int col = (d_part * TD_PE + p) * 8 + int(fn);
-        Qp[p] = vec2T(qpp[col + 0], qpp[col + 1]);
-      }
+    for (int p = 0; p < TD_PE; ++p) {
+      const int col = (d_part * TD_PE + p) * 8 + int(fn);
+      Qp[p] = vec2T(qpp[col + 0], qpp[col + 1]);
     }
   } else {
 #pragma unroll
     for (int d = 0; d < TD_NOPE; ++d) {
       Qn[d] = vec2T(T(0));
     }
-    if constexpr (QK_ROPE_HEAD_DIM > 0) {
 #pragma unroll
-      for (int p = 0; p < TD_PE; ++p) {
-        Qp[p] = vec2T(T(0));
-      }
+    for (int p = 0; p < TD_PE; ++p) {
+      Qp[p] = vec2T(T(0));
     }
   }
 
@@ -191,9 +166,6 @@ void paged_mla_attention(
     const uint32_t base_inb = ts % uint32_t(mla_block_size);
     const device T *tile_src = latent_cache + int64_t(blk) * stride_page +
                                int64_t(base_inb) * stride_token;
-    // Cooperative K load into K_smem (uniform across all simdgroups).
-    // Constant-trip loops (0..N/W) enable full Metal LLVM unrolling of uint4
-    // loads.
 #pragma unroll
     for (int it = 0; it < TILE_KV / NUM_SG; ++it) {
       const int t_ld = it * NUM_SG + int(sg);
@@ -210,16 +182,14 @@ void paged_mla_attention(
             const int c = i * 32 + int(lane);
             dst4[c] = src4[c];
           }
-          if constexpr (QK_ROPE_HEAD_DIM > 0) {
-            threadgroup uint *dst_pe =
-                reinterpret_cast<threadgroup uint *>(k_dst + KV_LORA_RANK);
-            const device uint *src_pe =
-                reinterpret_cast<const device uint *>(k_src + KV_LORA_RANK);
+          threadgroup uint *dst_pe =
+              reinterpret_cast<threadgroup uint *>(k_dst + KV_LORA_RANK);
+          const device uint *src_pe =
+              reinterpret_cast<const device uint *>(k_src + KV_LORA_RANK);
 #pragma unroll
-            for (int i = 0; i < PE_UINTS / 32; ++i) {
-              const int c = i * 32 + int(lane);
-              dst_pe[c] = src_pe[c];
-            }
+          for (int i = 0; i < PE_UINTS / 32; ++i) {
+            const int c = i * 32 + int(lane);
+            dst_pe[c] = src_pe[c];
           }
         } else {
           for (int c = int(lane); c < LATENT_DIM; c += 32) {
@@ -232,20 +202,17 @@ void paged_mla_attention(
         for (int i = 0; i < NOPE_UINT4S / 32; ++i) {
           dst4[i * 32 + int(lane)] = uint4(0);
         }
-        if constexpr (QK_ROPE_HEAD_DIM > 0) {
-          threadgroup uint *dst_pe =
-              reinterpret_cast<threadgroup uint *>(k_dst + KV_LORA_RANK);
+        threadgroup uint *dst_pe =
+            reinterpret_cast<threadgroup uint *>(k_dst + KV_LORA_RANK);
 #pragma unroll
-          for (int i = 0; i < PE_UINTS / 32; ++i) {
-            dst_pe[i * 32 + int(lane)] = 0u;
-          }
+        for (int i = 0; i < PE_UINTS / 32; ++i) {
+          dst_pe[i * 32 + int(lane)] = 0u;
         }
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (row_sg_active) {
-      // QK^T partial over this simdgroup's D_SPLIT column slice.
       float2 Sreg[TK];
 #pragma unroll
       for (int k = 0; k < TK; ++k) {
@@ -267,23 +234,21 @@ void paged_mla_attention(
           Sreg[k] = reinterpret_cast<thread float2 &>(sf.thread_elements());
         }
       }
-      if constexpr (QK_ROPE_HEAD_DIM > 0) {
 #pragma unroll
-        for (int p = 0; p < TD_PE; ++p) {
-          simdgroup_matrix<T, 8, 8> qf;
-          reinterpret_cast<thread vec2T &>(qf.thread_elements()) = Qp[p];
+      for (int p = 0; p < TD_PE; ++p) {
+        simdgroup_matrix<T, 8, 8> qf;
+        reinterpret_cast<thread vec2T &>(qf.thread_elements()) = Qp[p];
 #pragma unroll
-          for (int k = 0; k < TK; ++k) {
-            simdgroup_matrix<T, 8, 8> kf;
-            simdgroup_load(kf,
-                           K_smem + k * 8 * LD + KV_LORA_RANK +
-                               (d_part * TD_PE + p) * 8,
-                           LD, ulong2(0), true);
-            simdgroup_matrix<float, 8, 8> sf;
-            reinterpret_cast<thread float2 &>(sf.thread_elements()) = Sreg[k];
-            simdgroup_multiply_accumulate(sf, qf, kf, sf);
-            Sreg[k] = reinterpret_cast<thread float2 &>(sf.thread_elements());
-          }
+        for (int k = 0; k < TK; ++k) {
+          simdgroup_matrix<T, 8, 8> kf;
+          simdgroup_load(kf,
+                         K_smem + k * 8 * LD + KV_LORA_RANK +
+                             (d_part * TD_PE + p) * 8,
+                         LD, ulong2(0), true);
+          simdgroup_matrix<float, 8, 8> sf;
+          reinterpret_cast<thread float2 &>(sf.thread_elements()) = Sreg[k];
+          simdgroup_multiply_accumulate(sf, qf, kf, sf);
+          Sreg[k] = reinterpret_cast<thread float2 &>(sf.thread_elements());
         }
       }
 #pragma unroll
@@ -294,7 +259,6 @@ void paged_mla_attention(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (row_sg_active) {
-      // Sum D_SPLIT partials + scale + uniform fast-path tail mask skip.
       float2 S[TK];
       float local_rm = -INFINITY;
 #pragma unroll
@@ -362,7 +326,6 @@ void paged_mla_attention(
     }
   }
 
-  // Epilogue: guard against sum_score == 0.0f (ctx_len == 0).
   if (head_valid) {
     const bool has = (sum_score > 0.0f);
     const float inv = has ? (1.0f / sum_score) : 0.0f;
@@ -392,11 +355,8 @@ void paged_mla_attention(
   }
 }
 
-// ========================================== Stage 2: zero-barrier LSE reducer
-//
-// Grid: (num_heads, num_tokens, 1), Threads: 128 (4 simdgroups).
-// 0 B threadgroup memory, 0 barriers, coalesced float4 reads from mid_out.
-
+// One threadgroup per (head, query). Each SIMD group computes the same
+// denominator so the merge needs no threadgroup barrier.
 template <typename T, int KV_LORA_RANK>
 [[kernel, max_total_threads_per_threadgroup(128)]]
 void paged_mla_reduce(
@@ -423,7 +383,6 @@ void paged_mla_reduce(
   device T *out_base =
       out + int64_t(token_idx) * stride_o_tok + int64_t(head) * stride_o_head;
 
-  // Zero output for empty sequences in a ragged batch.
   if (num_active == 0) {
     for (int col4 = int(tid); col4 < kVecCols; col4 += 128) {
       device T *dst = out_base + col4 * 4;
@@ -438,8 +397,6 @@ void paged_mla_reduce(
   const int64_t lse_base =
       int64_t(row.first_split) * num_heads + head * num_active;
 
-  // Pass 1: FP32 log2-LSE global max and denominator inside each 32-lane
-  // simdgroup.
   float local_m = -INFINITY;
   for (int s = int(lane); s < num_active; s += 32) {
     local_m = max(local_m, mid_lse[lse_base + s]);
@@ -454,7 +411,6 @@ void paged_mla_reduce(
   const float global_sum = simd_sum(local_sum);
   const float inv_sum = (global_sum > 0.0f) ? (1.0f / global_sum) : 0.0f;
 
-  // Pass 2: coalesced float4 accumulation across active splits.
   const device float4 *mo_base =
       reinterpret_cast<const device float4 *>(mid_out + lse_base * KV_LORA_RANK);
 
@@ -477,8 +433,6 @@ void paged_mla_reduce(
   }
 }
 
-// ========================================== Instantiations
-//
 #define instantiate_mla(type, kv_lora_rank, qk_rope_head_dim, block_h, tile_kv, d_split) \
   template [[host_name("paged_mla_attention_" #type "_kvr" #kv_lora_rank       \
                        "_pe" #qk_rope_head_dim "_bh" #block_h "_tk" #tile_kv  \

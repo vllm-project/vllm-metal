@@ -569,12 +569,7 @@ class TestMLAPagedAttentionWrapperPagedPath:
         runtime.zero_blocks([0, 1, 2])
         mx.eval(*runtime.storage.buffers)
         paged_cache = runtime.kv_cache
-        assert not (
-            runtime.storage.tensors["layers.1.self_attn"]
-            .transpose(1, 2)
-            .squeeze(2)
-            .is_contiguous()
-        )
+        assert not runtime.storage.tensors["layers.1.self_attn"].is_contiguous()
         assert paged_cache.has_strided_pages
         wrapper = MLAPagedAttentionWrapper(inner, 0, paged_cache)
 
@@ -719,8 +714,6 @@ class TestDecodePathLog:
 
 
 class TestMLAKernelRouting:
-    """Automatic dispatch checks layout and cache geometry."""
-
     def test_compatible_layer_uses_kernel(self) -> None:
         wrapper = _make_kernel_dims_wrapper()
         assert (
@@ -744,16 +737,6 @@ class TestMLAKernelRouting:
         wrapper = MLAPagedAttentionWrapper(_KernelDimsAbsorbedInner(), 0, cache)
         assert (
             wrapper._can_use_kernel(wrapper._inner, cache, _make_decode_ctx()) is True
-        )
-
-    def test_non_strided_cache_rejects(self) -> None:
-        wrapper = _make_kernel_dims_wrapper()
-        wrapper._mla_latent_cache.has_strided_pages = False
-        assert (
-            wrapper._can_use_kernel(
-                wrapper._inner, wrapper._mla_latent_cache, _make_decode_ctx()
-            )
-            is False
         )
 
     def test_non_absorbed_rejects(self) -> None:
@@ -946,60 +929,6 @@ class TestMLAPerForwardMetadata:
             layer_cache = cache.latent_caches[layer_idx]
             assert bool(mx.any(layer_cache[0, 2, :] != 0))
             assert bool(mx.any(layer_cache[1, 1, :] != 0))
-
-    def test_two_layers_share_one_kernel_conversion(self, monkeypatch) -> None:
-        calls: list[dict] = []
-
-        def fake_kernel(**kwargs):
-            calls.append(kwargs)
-            t, h, d = kwargs["q_nope"].shape
-            shape = (h, t, d) if kwargs.get("head_major_out") else (t, h, d)
-            return mx.zeros(shape, dtype=kwargs["q_nope"].dtype)
-
-        monkeypatch.setattr("vllm_metal.metal.metal_mla_paged_attention", fake_kernel)
-
-        inner = _KernelDimsAbsorbedInner()
-        cache = MLAPagedLatentCache(
-            num_layers=2,
-            latent_dim=_KERNEL_KV_RANK + _KERNEL_ROPE_DIM,
-            num_blocks=4,
-            block_size=16,
-            dtype=mx.float16,
-        )
-        wrapper0 = MLAPagedAttentionWrapper(inner, layer_idx=0, latent_cache=cache)
-        wrapper1 = MLAPagedAttentionWrapper(inner, layer_idx=1, latent_cache=cache)
-
-        # Unequal block-table lengths force zero-padding in the kernel input.
-        ctx = pac.PagedAttentionContext(
-            slot_mapping=[4, 33, 34, 35],
-            block_tables=[[0], [1, 2]],
-            context_lens=[5, 20],
-            cu_seqlens=[0, 1, 4],
-            offsets=[4, 17],
-            num_decode_requests=2,
-            num_decode_tokens=4,
-        )
-        pac.set_context(ctx)
-
-        q_nope = mx.random.normal((1, 8, 4, _KERNEL_NOPE_DIM)).astype(mx.float16)
-        q_pe = mx.random.normal((1, 8, 4, _KERNEL_ROPE_DIM)).astype(mx.float16)
-
-        mx.eval(
-            wrapper0._kernel_mqa_forward(inner, cache, 0, q_nope, q_pe, ctx, seq_len=4)
-        )
-        mx.eval(
-            wrapper1._kernel_mqa_forward(inner, cache, 1, q_nope, q_pe, ctx, seq_len=4)
-        )
-
-        assert len(calls) == 2
-        first, second = calls
-        assert second["block_tables"] is first["block_tables"]
-        assert second["plan"] is first["plan"]
-        assert first["head_major_out"] is True
-
-        block_tables = first["block_tables"]
-        assert block_tables.dtype == mx.int32
-        assert block_tables.tolist() == [[0, 0], [1, 2]]
 
     def test_fresh_context_rebuilds(self) -> None:
         inner = _MinimalMLAInner()

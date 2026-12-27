@@ -41,11 +41,8 @@ class MLAKernelMetadata:
 
 @dataclass(frozen=True, eq=False)
 class _MixedMQAPlan:
-    """Queries selected for paged attention in a mixed step."""
-
     req_indices: tuple[int, ...]
     q_selector: slice | mx.array
-    offsets: tuple[int, ...]
     kernel: MLAKernelMetadata
 
 
@@ -95,7 +92,6 @@ def _build_kernel_metadata(
     context_lens: Sequence[int],
     cu: Sequence[int],
 ) -> MLAKernelMetadata:
-    """Keep host lengths and query offsets alongside the padded page tables."""
     max_blocks = max((len(bt) for bt in block_tables), default=0)
     padded = [list(bt) + [0] * (max_blocks - len(bt)) for bt in block_tables]
     return MLAKernelMetadata(
@@ -106,7 +102,6 @@ def _build_kernel_metadata(
 
 
 def _kernel_inputs(ctx: PagedAttentionContext) -> MLAKernelMetadata:
-    """Padded paged MLA kernel inputs, built once per forward."""
     meta = _mla_metadata(ctx)
     if meta.kernel is None:
         assert ctx.cu_seqlens is not None
@@ -146,11 +141,10 @@ def _mixed_mqa_plan(
         meta.mqa_plan = _MixedMQAPlan(
             req_indices=req_indices,
             q_selector=selector,
-            offsets=tuple(offsets),
             kernel=_build_kernel_metadata(
                 [ctx.block_tables[i] for i in req_indices],
                 [ctx.context_lens[i] for i in req_indices],
-                offsets,
+                tuple(offsets),
             ),
         )
     meta.mqa_plan_materialized = materialized
@@ -256,9 +250,6 @@ class MLAPagedAttentionWrapper(nn.Module):
     When no PagedAttentionContext is active the original module is called as-is.
     """
 
-    # Head-tiled paged MLA Metal kernel admission: kv_lora_rank=512,
-    # qk_rope_head_dim=64, whole KV tiles per page, fp16 / bf16. Workloads outside
-    # this set fall through to the MLX SDPA slow path.
     _KERNEL_TILE_KV = 8
     _KERNEL_KV_LORA_RANK = 512
     _KERNEL_QK_ROPE_HEAD_DIM = 64
@@ -377,7 +368,6 @@ class MLAPagedAttentionWrapper(nn.Module):
     def _kernel_mismatch(
         self, inner: nn.Module, latent_cache: MLAPagedLatentCache
     ) -> str | None:
-        """Check the absorbed layout, latent dimensions and cache strides."""
         if not self._is_absorbed:
             return "no absorbed embed_q/unembed_out"
         if inner.kv_lora_rank != self._KERNEL_KV_LORA_RANK:
@@ -403,7 +393,6 @@ class MLAPagedAttentionWrapper(nn.Module):
         return None
 
     def decode_kernel_mismatch(self) -> str | None:
-        """Why decode on this layer skips the paged MLA Metal kernel, or ``None``."""
         return self._kernel_mismatch(self._inner, self._mla_latent_cache)
 
     def _kernel_mqa_unembed(
@@ -424,8 +413,7 @@ class MLAPagedAttentionWrapper(nn.Module):
             inner.embed_q(q_nope).astype(target_dtype).squeeze(0).transpose(1, 0, 2)
         )
         q_pe_kernel = q_pe.astype(target_dtype).squeeze(0).transpose(1, 0, 2)
-        # head_major_out=True writes contiguous [H, T, kv_lora_rank] directly
-        # for inner.unembed_out, eliminating a per-layer output transpose.
+        # Write head-major output so unembed_out needs no transpose.
         out_kvr = metal_mla_paged_attention(
             q_nope=q_nope_kernel,
             q_pe=q_pe_kernel,
@@ -436,22 +424,6 @@ class MLAPagedAttentionWrapper(nn.Module):
             head_major_out=True,
         )
         return inner.unembed_out(out_kvr[None])
-
-    def _kernel_mqa_forward(
-        self,
-        inner: nn.Module,
-        latent_cache: MLAPagedLatentCache,
-        layer_idx: int,
-        q_nope: mx.array,  # [1, num_heads, seq_len, qk_nope_head_dim]
-        q_pe: mx.array,  # [1, num_heads, seq_len, qk_rope_head_dim] (post-RoPE)
-        ctx: Any,
-        seq_len: int,
-    ) -> mx.array:
-        """Paged MLA Metal kernel decode fast path for a pure-decode batch."""
-        out_unembedded = self._kernel_mqa_unembed(
-            inner, latent_cache, layer_idx, q_nope, q_pe, _kernel_inputs(ctx)
-        )
-        return out_unembedded.transpose(0, 2, 1, 3).reshape(1, seq_len, -1)
 
     def _batched_decode(
         self,
@@ -483,7 +455,7 @@ class MLAPagedAttentionWrapper(nn.Module):
         return {
             i: dec[start:end]
             for i, (start, end) in zip(
-                plan.req_indices, pairwise(plan.offsets), strict=True
+                plan.req_indices, pairwise(plan.kernel.cu_seqlens_q), strict=True
             )
         }
 
@@ -594,9 +566,8 @@ class MLAPagedAttentionWrapper(nn.Module):
         Segments with past context (chunked prefill, prefix-cache hits)
         gather their past latents from the paged cache — the scatter in
         ``__call__`` already ran — and materialize their K/V with the same
-        recipe; new tokens keep using the in-graph kv_norm/k_pe. Segments not
-        flagged in ``routed`` (decode rows, small continuation chunks) run the
-        absorbed per-segment attention instead, in packed order."""
+        recipe; new tokens keep using the in-graph kv_norm/k_pe. Decode rows
+        can share a paged dispatch alongside materialized prefill."""
         nheads = inner.num_heads
         scale = self._attention_scale()
         # Leading [1, ...] axis so the per-head weights broadcast across heads.
@@ -817,9 +788,10 @@ class MLAPagedAttentionWrapper(nn.Module):
         )
 
         if self._can_use_kernel(inner, latent_cache, ctx):
-            final = self._kernel_mqa_forward(
-                inner, latent_cache, layer_idx, q_nope, q_pe, ctx, seq_len
+            out = self._kernel_mqa_unembed(
+                inner, latent_cache, layer_idx, q_nope, q_pe, _kernel_inputs(ctx)
             )
+            final = out.transpose(0, 2, 1, 3).reshape(1, seq_len, -1)
             return self._project_output(x, final)
 
         routed = self._materialized_segments(inner, ctx)
@@ -847,7 +819,6 @@ class MLAPagedAttentionWrapper(nn.Module):
             mx.async_eval(latent_cache.latent_caches[layer_idx])
             return self._project_output(x, final)
 
-        # Mixed non-materialized batch or unsupported decode geometry.
         batched = self._batched_decode(
             inner, latent_cache, layer_idx, q_nope, q_pe, ctx, materialized=False
         )
