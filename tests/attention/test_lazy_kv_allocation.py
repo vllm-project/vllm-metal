@@ -114,6 +114,7 @@ def _hybrid_config(num_blocks: int = 4) -> KVCacheConfig:
             for group in groups
         ],
         kv_cache_layout="LBNHC",
+        needs_kv_cache_zeroing=True,
     )
 
 

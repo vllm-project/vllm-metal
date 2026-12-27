@@ -90,7 +90,7 @@ def install_omni():
 def install():
     from vllm.model_executor.layers.mamba.short_conv import ShortConv
     from vllm.v1.attention.ops import vit_attn_wrappers
-    from vllm.v1.worker.gpu import buffer_utils, model_runner, structured_outputs
+    from vllm.v1.worker.gpu import buffer_utils, model_runner
     from vllm.v1.worker.gpu.sample import (
         logit_bias,
         logprob,
@@ -141,7 +141,6 @@ def install():
     # Explicit vLLM bindings for the supported single-device path.
     buffer_utils.NonUvaBuffer = runtime.MPSStagingBuffer
     model_runner.async_tensor_h2d = runtime.copy_to_device
-    structured_outputs.async_tensor_h2d = runtime.copy_snapshot_to_device
     buffer_utils.StagedWriteTensor.apply_write = runtime.staged_write
     buffer_utils.UvaBackedTensor.copy_to_uva = runtime.copy_changed_state
 
