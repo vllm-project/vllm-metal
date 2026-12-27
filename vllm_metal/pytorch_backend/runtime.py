@@ -29,6 +29,12 @@ def copy_to_device(x, **kwargs):
     return result
 
 
+def copy_snapshot_to_device(array, **kwargs):
+    # MPS reads the source of a non-blocking copy when the command runs, and
+    # the scheduler reuses its grammar bitmask buffer before then.
+    return async_tensor_h2d(array.copy(), **kwargs)
+
+
 def cpu_mirror(tensor):
     mirror = getattr(tensor, "_metal_cpu", None)
     if mirror is not None:

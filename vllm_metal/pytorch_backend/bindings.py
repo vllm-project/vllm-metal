@@ -18,6 +18,9 @@ def register_kernel_overrides():
             f"{sample_module}.gumbel._temperature_kernel": sampling.temperature,
             f"{sample_module}.min_p._min_p_kernel": sampling.min_p,
             f"{sample_module}.logprob._ranks_kernel": sampling.ranks,
+            "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel": (
+                sampling.apply_grammar_bitmask
+            ),
             f"{module}._gather_draft_sampled_kernel": speculative_ops.gather_draft_sampled,
             f"{module}._flatten_sampled_kernel": speculative_ops.flatten_sampled,
             f"{draft_module}._prepare_decode_inputs_kernel": (
@@ -87,7 +90,7 @@ def install_omni():
 def install():
     from vllm.model_executor.layers.mamba.short_conv import ShortConv
     from vllm.v1.attention.ops import vit_attn_wrappers
-    from vllm.v1.worker.gpu import buffer_utils, model_runner
+    from vllm.v1.worker.gpu import buffer_utils, model_runner, structured_outputs
     from vllm.v1.worker.gpu.sample import (
         logit_bias,
         logprob,
@@ -133,9 +136,12 @@ def install():
     torch.cuda.Event = partial(torch.Event, device="mps")
     torch.cuda.current_stream = partial(torch.accelerator.current_stream)
     torch.cuda.set_stream = partial(torch.accelerator.set_stream)
+    # A torch.Stream is its own context manager.
+    torch.cuda.stream = lambda stream: stream  # type: ignore[return-value]
     # Explicit vLLM bindings for the supported single-device path.
     buffer_utils.NonUvaBuffer = runtime.MPSStagingBuffer
     model_runner.async_tensor_h2d = runtime.copy_to_device
+    structured_outputs.async_tensor_h2d = runtime.copy_snapshot_to_device
     buffer_utils.StagedWriteTensor.apply_write = runtime.staged_write
     buffer_utils.UvaBackedTensor.copy_to_uva = runtime.copy_changed_state
 

@@ -559,8 +559,8 @@ class MetalModelRunner:
         """Whether spec-verify windows stay one cu_seqlens segment.
 
         Eligible uncompressed attention models merge verification windows by
-        default; unsupported shapes (TurboQuant compressed caches, MLA, or
-        head sizes above 256) keep the expanded per-token layout. Hybrid GDN
+        default; unsupported shapes (TurboQuant compressed caches or
+        standard attention heads above 256) keep the expanded per-token layout. Hybrid GDN
         speculation requires one segment per request for state rollback, so an
         unsupported window layout must fail instead. The head bound uses the
         resolved per-layer maximum, since every layer shares the same verify
@@ -601,10 +601,11 @@ class MetalModelRunner:
         else:
             if get_config().turboquant:
                 return "window mode does not support TurboQuant KV caches"
-            if self.is_mla:
-                return "window mode does not support MLA models"
             if self.is_hybrid:
                 return "window mode does not support hybrid models"
+            if self.is_mla:
+                # MLA reads packed queries independently of the GQA head limit.
+                return None
         head_dims = self.head_dim_per_layer
         max_head_dim = (
             max(head_dims) if head_dims else self.model_config.get_head_size()

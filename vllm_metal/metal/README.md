@@ -13,6 +13,11 @@ binds its buffers.
 names and grid calculations. Keep both launchers in sync with the shader
 when changing buffer indices, function constants or tile sizes.
 
+For [MLA decode](kernels_v2/mla.metal), keep kernel geometry, function
+constant indices and split selection in the shared header. The MLX launcher
+in [mla.cpp](mla.cpp) supplies device limits and builds the per-query rows
+and compact workspace from exact context lengths. MLA runs on MLX only.
+
 ## Packed NAX prefill
 
 [pagedattention_nax.metal](kernels_v2/pagedattention_nax.metal) uses Metal
@@ -75,7 +80,7 @@ for shared build parameters.
 | `paged_attention_nax_kern` | Optional packed prefill | `pagedattention_nax.metal` |
 | `turboquant_kern` | Quantized KV writes, attention and reduction | `turboquant.metal` |
 | `gdn_kern` | Convolution, recurrence, state updates and Inkling short convolution | `gdn_conv1d_update.metal`, `gdn_linear_attention.metal`, `gdn_state_scatter.metal`, `inkling_short_conv.metal` |
-| `paged_mla_kern` | Paged multi-head latent attention | `mla.metal` |
+| `paged_mla_kern` | Head-tiled paged MLA decode with optional split-KV reduction | `mla.metal` |
 | `rope_kern` | Q and K rotation | `rope.metal` |
 | `normalization_kern` | RMS normalization and residual addition | `normalization.metal` |
 | `sampling_kern` | Sampling and filtering | `sampling.metal`, `sampling_filter.metal` |
