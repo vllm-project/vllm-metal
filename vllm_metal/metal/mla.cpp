@@ -19,53 +19,7 @@ static void mla_validate_t_dtypes(
   }
 }
 
-// One SIMD-group matrix kernel per dtype. Page size is a Metal function
-// constant so the cache keeps the scheduler's physical page boundaries.
-static constexpr int kMlaRank = 512;
-static constexpr int kMlaRopeDim = 64;
-static constexpr int kMlaBlockH = 16;
-static constexpr int kMlaTileKV = 8;
-static constexpr int kMlaDSplit = 4;
-static constexpr int kMlaTargetSgsPerCore = 16;
-static constexpr int kMlaMinSplitLen = 4 * kMlaTileKV;
-static constexpr int kMlaSplitAlign = 2 * kMlaTileKV;
 static constexpr int64_t kMlaMaxScratchBytes = 128LL << 20;
-
-static constexpr int kMlaSgsPerTg = (kMlaBlockH / 8) * kMlaDSplit;
-
-// A short request contributes only its share of the longest request's work.
-// Keep split boundaries independent of the layout of the partial outputs.
-static int mla_split_length(
-    int max_seq_len, int64_t total_ctx_tokens, int num_tokens,
-    int num_heads, int64_t max_slots, int num_kv_splits_override) {
-  if (max_seq_len <= kMlaMinSplitLen || num_kv_splits_override == 1) {
-    return max_seq_len;
-  }
-  const double b_eff = double(total_ctx_tokens) / max_seq_len;
-  // K_smem (16-bit, padded) and S_xchg (float2) in paged_mla_attention.
-  constexpr size_t shmem_bytes =
-      kMlaTileKV * (kMlaRank + kMlaRopeDim + 8) * 2 +
-      kMlaSgsPerTg * (kMlaTileKV / 8) * 32 * 8;
-  const size_t max_shmem_bytes =
-      metal::device(Device::gpu).mtl_device()->maxThreadgroupMemoryLength();
-  // Empty SIMD groups in a partial tile skip the matrix multiplies.
-  // Count useful heads for the work estimate, but launch whole threadgroups.
-  const double head_tiles = std::max(1.0, double(num_heads) / kMlaBlockH);
-  const int tgs_per_core = std::max(1, std::min(
-      kMlaTargetSgsPerCore / kMlaSgsPerTg, int(max_shmem_bytes / shmem_bytes)));
-  const int slots = gpu_core_count() * tgs_per_core;
-  const int occ_splits = std::max(1, int(slots / (b_eff * head_tiles)));
-  const int work_splits = max_seq_len / kMlaMinSplitLen;
-  // Keep the dense split limit so packing changes no reduction boundaries.
-  const int mem_splits = std::max(1, int(max_slots / num_tokens));
-  const int splits = num_kv_splits_override > 0 ? num_kv_splits_override
-      : std::min({occ_splits, work_splits, mem_splits});
-  if (splits == 1) return max_seq_len;
-
-  const int64_t raw = std::max<int64_t>(
-      (int64_t(max_seq_len) + splits - 1) / splits, kMlaMinSplitLen);
-  return int((raw + kMlaSplitAlign - 1) / kMlaSplitAlign * kMlaSplitAlign);
-}
 
 MlaDecodePlan mla_decode_plan(
     const std::vector<int>& context_lens,
@@ -90,10 +44,16 @@ MlaDecodePlan mla_decode_plan(
     total += width * std::max(0, length) - width * (width - 1) / 2;
   }
   const int tokens = cu_seqlens_q.back();
-  const int64_t max_slots =
-      kMlaMaxScratchBytes / (int64_t(num_heads) * (kMlaRank + 1) * sizeof(float));
-  const int span = mla_split_length(
-      max_len, total, tokens, num_heads, max_slots, num_kv_splits_override);
+  const int64_t max_slots = kMlaMaxScratchBytes /
+      (int64_t(num_heads) * (kernels::kMlaRank + 1) * sizeof(float));
+  int span = max_len;
+  if (max_len > kernels::kMlaMinSplitLen && num_kv_splits_override != 1) {
+    const size_t max_shmem_bytes =
+        metal::device(Device::gpu).mtl_device()->maxThreadgroupMemoryLength();
+    span = kernels::select_mla_split_length(
+        max_len, total, tokens, num_heads, max_slots, num_kv_splits_override,
+        gpu_core_count(), max_shmem_bytes);
+  }
   const bool split = span < max_len;
 
   // One int4 per query: request, visible keys, first partial, partial count.
@@ -165,26 +125,18 @@ static void dispatch_mla_paged_attention(
   validate_strided_q("q_pe", q_pe);
   const int32_t block_size = latent_cache.shape(1);
   const bool aligned_vec = validate_strided_latent_cache(
-      latent_cache, block_size, kMlaRank + kMlaRopeDim);
+      latent_cache, block_size, kernels::kMlaRank + kernels::kMlaRopeDim);
 
   auto& d = metal::device(s.device);
   const int num_tokens = q_nope.shape(0);
   const int32_t num_heads = q_nope.shape(1);
   const int32_t max_blocks = block_tables.shape(1);
 
-  const int threads_x = kMlaSgsPerTg * 32;
-  const int head_tiles = (num_heads + kMlaBlockH - 1) / kMlaBlockH;
   const bool use_splits = split_tokens != nullptr;
   const int slots = use_splits ? split_tokens->shape(0) : num_tokens;
 
   const std::string dt = dtype_to_metal(q_nope.dtype());
-  const std::string s1_name =
-      "paged_mla_attention_" + dt +
-      "_kvr" + std::to_string(kMlaRank) +
-      "_pe" + std::to_string(kMlaRopeDim) +
-      "_bh" + std::to_string(kMlaBlockH) +
-      "_tk" + std::to_string(kMlaTileKV) +
-      "_ds" + std::to_string(kMlaDSplit);
+  const std::string s1_name = kernels::mla_decode_name(dt);
   const std::string s1_hash =
       s1_name + "_bs" + std::to_string(block_size) +
       "_sp" + (use_splits ? "1" : "0") +
@@ -193,24 +145,23 @@ static void dispatch_mla_paged_attention(
   auto* lib = d.get_library("paged_mla_kern");
   auto* s1_kernel = d.get_kernel(
       s1_name, lib, s1_hash,
-      {{&use_splits, MTL::DataType::DataTypeBool, NS::UInteger(10)},
-       {&aligned_vec, MTL::DataType::DataTypeBool, NS::UInteger(11)},
-       {&block_size, MTL::DataType::DataTypeInt, NS::UInteger(12)}});
-  check_threadgroup_size(s1_kernel, threads_x, s1_name);
+      {{&use_splits, MTL::DataType::DataTypeBool, kernels::kMlaUseSplitsIndex},
+       {&aligned_vec, MTL::DataType::DataTypeBool, kernels::kMlaAlignedVecIndex},
+       {&block_size, MTL::DataType::DataTypeInt, kernels::kMlaBlockSizeIndex}});
+  check_threadgroup_size(s1_kernel, kernels::kMlaThreads, s1_name);
   MTL::ComputePipelineState* s2_kernel = nullptr;
   if (use_splits) {
-    const std::string s2_name =
-        "paged_mla_reduce_" + dt + "_kvr" + std::to_string(kMlaRank);
+    const std::string s2_name = kernels::mla_reduce_name(dt);
     s2_kernel = d.get_kernel(s2_name, lib, s2_name);
-    check_threadgroup_size(s2_kernel, 128, s2_name);
+    check_threadgroup_size(s2_kernel, kernels::kMlaReduceThreads, s2_name);
   }
 
   const int64_t stride_o_tok = head_major_out
-      ? int64_t(kMlaRank)
-      : int64_t(num_heads) * kMlaRank;
+      ? int64_t(kernels::kMlaRank)
+      : int64_t(num_heads) * kernels::kMlaRank;
   const int64_t stride_o_head = head_major_out
-      ? int64_t(num_tokens) * kMlaRank
-      : int64_t(kMlaRank);
+      ? int64_t(num_tokens) * kernels::kMlaRank
+      : int64_t(kernels::kMlaRank);
   auto& enc = kv_cache_command_encoder(s);
   enc.set_compute_pipeline_state(s1_kernel);
 
@@ -221,7 +172,7 @@ static void dispatch_mla_paged_attention(
   } else {
     enc.set_input_array(*split_tokens, 10);
     mid_out = make_paged_attention_temp(
-        enc, {slots, num_heads, kMlaRank},
+        enc, {slots, num_heads, kernels::kMlaRank},
         float32);
     mid_lse = make_paged_attention_temp(
         enc, {slots, num_heads}, float32);
@@ -249,8 +200,8 @@ static void dispatch_mla_paged_attention(
   enc.set_bytes(stride_o_head, 20);
 
   enc.dispatch_threadgroups(
-      MTL::Size::Make(head_tiles, slots, 1),
-      MTL::Size::Make(threads_x, 1, 1));
+      MTL::Size::Make(kernels::mla_head_tiles(num_heads), slots, 1),
+      MTL::Size::Make(kernels::kMlaThreads, 1, 1));
 
   if (use_splits) {
     enc.set_compute_pipeline_state(s2_kernel);
@@ -263,7 +214,7 @@ static void dispatch_mla_paged_attention(
     enc.set_bytes(stride_o_head, 6);
     enc.dispatch_threadgroups(
         MTL::Size::Make(num_heads, num_tokens, 1),
-        MTL::Size::Make(128, 1, 1));
+        MTL::Size::Make(kernels::kMlaReduceThreads, 1, 1));
   }
 }
 
@@ -330,12 +281,12 @@ array mla_paged_attention_primitive_fn(
     throw std::runtime_error(
         "MLA kernel: metadata buffers must be int32/uint32");
   }
-  if (kv_lora_rank != kMlaRank || qk_rope_head_dim != kMlaRopeDim) {
+  if (kv_lora_rank != kernels::kMlaRank || qk_rope_head_dim != kernels::kMlaRopeDim) {
     throw std::runtime_error(
         "MLA kernel: no instantiation for these latent and RoPE dimensions");
   }
   const int block_size = latent_cache.shape(1);
-  if (block_size <= 0 || block_size % kMlaTileKV != 0) {
+  if (block_size <= 0 || block_size % kernels::kMlaTileKV != 0) {
     throw std::runtime_error(
         "MLA kernel: each page must contain a positive whole number of KV tiles");
   }
