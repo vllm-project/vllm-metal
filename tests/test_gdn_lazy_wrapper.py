@@ -184,7 +184,9 @@ class TestGDNPagedAttentionWrapperLazyKernels:
                     np.array(pool[0][slot]), np.array(state[0]), atol=1e-5
                 )
 
-    def test_expanded_separate_projection_uses_wider_decode_threadgroup(self) -> None:
+    def test_expanded_separate_projection_uses_fp32_prefill_and_wider_decode(
+        self,
+    ) -> None:
         # Arrange
         inner = _TinyExpandedValueGDNInner()
         cache = _make_state_cache(inner)
@@ -194,6 +196,8 @@ class TestGDNPagedAttentionWrapperLazyKernels:
 
         # Act / Assert
         assert wrapper._recurrent_decode_threadgroup_dv() == 8
+        dtype = wrapper._recurrent_prefill_compute_dtype()
+        assert dtype is not None and dtype == mx.float32
 
     def test_compact_and_combined_projection_keep_default_decode_threadgroup(
         self,
