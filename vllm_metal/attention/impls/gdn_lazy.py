@@ -110,11 +110,9 @@ class GDNLazyKernels:
         if conv_kernel is None and mx.metal.is_available():
             conv_kernel = get_ops().gdn_conv1d_update
         self._conv_kernel = conv_kernel
-        self._conv_prefill_kernel = (
-            conv_prefill_kernel
-            if conv_prefill_kernel is not None
-            else packed_conv_kernel()
-        )
+        if conv_prefill_kernel is None and mx.metal.is_available():
+            conv_prefill_kernel = packed_conv_kernel()
+        self._conv_prefill_kernel = conv_prefill_kernel
         self._recurrent_decode_kernel = (
             recurrent_decode_kernel
             if recurrent_decode_kernel is not None

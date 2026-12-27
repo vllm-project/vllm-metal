@@ -13,8 +13,6 @@ from vllm_metal.metal import _read_v2_metal_source
 
 @cache
 def packed_conv_kernel() -> Any:
-    if not mx.metal.is_available():
-        return None
     return mx.fast.metal_kernel(
         name="packed_conv1d",
         input_names=[
