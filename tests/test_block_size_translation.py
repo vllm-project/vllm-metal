@@ -9,9 +9,6 @@ kernel-compatible block sizes (8, 16, 32).
 from __future__ import annotations
 
 import re
-import shutil
-import subprocess
-from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -24,7 +21,7 @@ from vllm_metal.attention.context import (
     prepare_unified,
 )
 from vllm_metal.attention.impls.sdpa import _kernel_metadata
-from vllm_metal.metal.constants import KERNEL_BLOCK_SIZES, MLA_KERNEL_BLOCK_SIZES
+from vllm_metal.metal.constants import KERNEL_BLOCK_SIZES
 
 
 class TestPickKernelBlockSize:
@@ -171,357 +168,6 @@ class TestKernelMetadataMemo:
         assert m1.block_tables.tolist() == [[77, 78]]
 
 
-class TestMLAKernelBlockSizes:
-    """MLA_KERNEL_BLOCK_SIZES is the Python-side copy of the block sizes the
-    mla.metal single-pass kernel is instantiated for — drift between them
-    means the admission check admits a block size with no compiled kernel
-    (or rejects one that exists).  Parse the instantiate_mla calls and keep
-    the two in lockstep."""
-
-    _MLA_METAL = (
-        Path(__file__).resolve().parent.parent
-        / "vllm_metal"
-        / "metal"
-        / "kernels_v2"
-        / "mla.metal"
-    )
-    _MLA_OPS = (
-        Path(__file__).resolve().parent.parent / "vllm_metal" / "metal" / "mla.cpp"
-    )
-    _PAGED_ATTENTION_OPS = _MLA_OPS.with_name("paged_attention.cpp")
-
-    def _instantiations(self) -> set[tuple[str, int, int, int, int, int, int]]:
-        """The full (type, kvr, pe, bs, g, nt, ps) tuple per call site.
-
-        ``instantiate_mla(type, kv_lora_rank, qk_rope_head_dim, block_size,
-        heads_per_tg, num_threads, partition_size)`` — a call at the start
-        of a line; the #define and comments are excluded by that anchor.
-        """
-        src = self._MLA_METAL.read_text()
-        rows = {
-            (m.group(1), *map(int, m.groups()[1:]))
-            for m in re.finditer(
-                r"^instantiate_mla\(\s*(\w+),\s*(\d+),\s*(\d+),\s*(\d+),"
-                r"\s*(\d+),\s*(\d+),\s*(\d+)\s*\)",
-                src,
-                re.M,
-            )
-        }
-        assert rows, "no instantiate_mla call sites found in mla.metal"
-        return rows
-
-    @staticmethod
-    def _fn_body(src: str, signature: str) -> str:
-        """One top-level C++ function body: signature to its column-0 ``}``."""
-        start = src.index(signature)
-        return src[start : src.index("\n}\n", start)]
-
-    def _gate_rows(self) -> list[tuple[int, int, int, int, int, int]]:
-        """The (kvr, pe, bs, g, nt, ps) rows of the shared spec table.
-
-        ``kMlaKernelSpecs`` in mla.cpp is the single source of truth
-        the dispatch gate validates against — one ``{kvr, pe, bs, g, nt,
-        ps}`` row per instantiated shape. A list (not a set) so duplicate
-        rows stay visible to the geometry-uniqueness check.
-        """
-        cpp = self._MLA_OPS.read_text()
-        table = cpp[cpp.index("kMlaKernelSpecs") :]
-        rows = [
-            tuple(int(v) for v in m.groups())
-            for m in re.finditer(
-                r"\{\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,"
-                r"\s*(\d+)\s*,\s*(\d+)\s*\}",
-                table[: table.index("};")],
-            )
-        ]
-        assert rows, "could not parse the kMlaKernelSpecs table"
-        return rows
-
-    def test_matches_mla_metal_instantiations(self):
-        instantiated = {bs for _, _, _, bs, _, _, _ in self._instantiations()}
-        assert instantiated == set(MLA_KERNEL_BLOCK_SIZES)
-
-    def test_instantiations_match_the_cpp_dispatch_gate(self):
-        """Every instantiated specialization must be dispatchable.
-
-        ``dispatch_mla_paged_attention`` admits only the
-        (kv_lora_rank, qk_rope_head_dim, block_size, heads_per_tg,
-        num_threads, partition_size) rows in ``kMlaKernelSpecs``; an
-        instantiation beyond the table compiles dead binary and a table
-        row without an instantiation throws at runtime. The call sites
-        must be exactly the table's admitted space.
-        """
-        cpp = self._MLA_OPS.read_text()
-
-        # mla_validate_t_dtypes admits only fp16/bf16 for the T buffers; map
-        # them through dtype_to_metal to the instantiated type names.
-        dtype_map = dict(
-            re.findall(
-                r'case (\w+):\s*return "(\w+)";',
-                self._fn_body(
-                    self._PAGED_ATTENTION_OPS.read_text(),
-                    "std::string dtype_to_metal",
-                ),
-            )
-        )
-        gate_dtypes = {
-            dtype_map[d]
-            for d in re.findall(
-                r"expected != (\w+)",
-                self._fn_body(cpp, "static void mla_validate_t_dtypes"),
-            )
-        }
-        assert gate_dtypes, "could not parse the C++ dtype gate"
-
-        expected = {(t, *row) for t in gate_dtypes for row in self._gate_rows()}
-        assert self._instantiations() == expected
-
-    def test_python_g_picker_stays_inside_the_gate(self):
-        """_pick_heads_per_tg may only return G values the gate maps."""
-        from vllm_metal.attention.impls.mla import MLAPagedAttentionWrapper
-
-        admitted = {g for _, _, _, g, _, _ in self._gate_rows()}
-        picked = {
-            MLAPagedAttentionWrapper._pick_heads_per_tg(num_heads, batch)
-            for num_heads in range(1, 65)
-            for batch in (1, 2, 8, 32)
-        }
-        assert picked <= admitted
-
-    def test_each_geometry_selects_one_table_row(self):
-        """dispatch_mla_paged_attention takes the first kMlaKernelSpecs row
-        whose (kv_lora_rank, qk_rope_head_dim, block_size, heads_per_tg)
-        matches; a second row with the same geometry could never dispatch."""
-        geometries = Counter(row[:4] for row in self._gate_rows())
-        assert geometries and max(geometries.values()) == 1, geometries
-
-
-@pytest.fixture(scope="module")
-def nax_policy_binary(tmp_path_factory):
-    """Call the actual host admission and name helpers without loading a GPU."""
-    compiler = shutil.which("c++")
-    if compiler is None:
-        pytest.skip("The header-policy test requires a C++17 compiler")
-    directory = tmp_path_factory.mktemp("nax-config")
-    source = directory / "check.cpp"
-    source.write_text(
-        '#include "paged_attention_kernels.h"\n'
-        "#include <cstdlib>\n#include <iostream>\n"
-        "int main(int argc, char** argv) {\n"
-        "  using namespace vllm_metal::kernels;\n"
-        "  if (argc != 16) return 2;\n"
-        "  auto cfg = select_nax_config(\n"
-        "      std::atoi(argv[1]), std::atoi(argv[2]), std::atoi(argv[3]),\n"
-        "      std::atoi(argv[4]), std::atoi(argv[5]), std::atoi(argv[6]),\n"
-        "      std::atoi(argv[7]), std::atoi(argv[8]), std::atoi(argv[9]),\n"
-        "      std::atoi(argv[10]), std::atoi(argv[11]), std::atoi(argv[12]),\n"
-        "      std::atoi(argv[14]));\n"
-        "  cfg = nax_config_for_pipeline(cfg, std::strtoul(argv[13], nullptr, 10));\n"
-        "  std::cout << cfg.BQ << ' ' << cfg.HEADS_PER_TG << ' '\n"
-        "      << cfg.NUM_THREADS << ' '\n"
-        "      << nax_name(argv[15], std::atoi(argv[3]), std::atoi(argv[4]), cfg);\n"
-        "}\n"
-    )
-    binary = directory / "check"
-    include = Path(__file__).resolve().parent.parent / "vllm_metal/metal"
-    result = subprocess.run(
-        [compiler, "-std=c++17", "-I", str(include), str(source), "-o", str(binary)],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    return binary
-
-
-@pytest.fixture(scope="module")
-def nax_config_runner(nax_policy_binary):
-    def run(
-        *,
-        heads=24,
-        kv_heads=4,
-        head_dim=256,
-        page=16,
-        q=144,
-        seqs=1,
-        prefix=31360,
-        offset=0,
-        enabled=1,
-        dtype_ok=1,
-        unmasked=1,
-        upstream_split=0,
-        capacity=1024,
-        cores=40,
-        metal_dtype="bfloat16_t",
-    ):
-        args = (
-            heads,
-            kv_heads,
-            head_dim,
-            page,
-            q,
-            seqs,
-            prefix + q,
-            offset,
-            enabled,
-            dtype_ok,
-            unmasked,
-            upstream_split,
-            capacity,
-            cores,
-            metal_dtype,
-        )
-        result = subprocess.run(
-            [str(nax_policy_binary), *map(str, args)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        bq, group, threads, name = result.stdout.split()
-        return (int(bq), int(group), int(threads)), name
-
-    return run
-
-
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"enabled": 0},
-        {"dtype_ok": 0},
-        {"unmasked": 0},
-        {"seqs": 2},
-        {"offset": 1},
-        {"head_dim": 64},
-        {"head_dim": 96},
-        {"head_dim": 512},
-        {"page": 12},
-        {"cores": 0},
-        {"q": 0},
-        {"q": 1},
-        {"prefix": -1},
-        {"heads": 0},
-        {"kv_heads": 0},
-        {"heads": 25},
-        {"heads": 35, "kv_heads": 7},
-        {"q": 63, "upstream_split": 0},
-        {"q": 65, "upstream_split": 0},
-        {
-            "heads": 16,
-            "kv_heads": 4,
-            "q": 192,
-            "upstream_split": 1,
-            "cores": 10,
-        },
-        {
-            "heads": 16,
-            "kv_heads": 4,
-            "q": 256,
-            "upstream_split": 1,
-            "cores": 10,
-        },
-        {"q": 512, "prefix": 31360, "upstream_split": 1},
-        {"q": 2048, "prefix": 31360, "upstream_split": 1},
-    ],
-)
-def test_nax_grouped_preserves_unsupported_and_split_full_saturated_fallbacks(
-    nax_config_runner, changes
-):
-    cfg, name = nax_config_runner(**changes)
-    assert cfg == (64, 1, 128)
-    assert re.search(r"_h\d+$", name) is None
-
-
-@pytest.mark.parametrize(
-    ("changes", "group"),
-    [
-        # Unsplit grouped stays eligible past the ordinary occupancy cutoff.
-        (
-            {
-                "heads": 32,
-                "kv_heads": 8,
-                "head_dim": 128,
-                "q": 128,
-                "cores": 10,
-            },
-            4,
-        ),
-        ({"heads": 16, "kv_heads": 4, "q": 192, "cores": 10}, 4),
-        # GQA=6 (24/4, D256, BS16): h2 below 2 full waves/core, h3 at/above.
-        ({"q": 16}, 2),
-        ({"q": 144}, 2),
-        ({"q": 256, "upstream_split": 1}, 2),
-        ({"q": 257, "upstream_split": 1}, 2),
-        ({"q": 784, "upstream_split": 1}, 3),
-        ({"q": 1328, "upstream_split": 1}, 3),
-        ({"q": 144, "cores": 10}, 3),
-        ({"q": 2048, "prefix": 0, "upstream_split": 1}, 3),
-        # GQA=8 (16/2, D256, BS32): h2 below 2 full waves/core, h4 at/above.
-        ({"heads": 16, "kv_heads": 2, "page": 32, "q": 16}, 2),
-        ({"heads": 16, "kv_heads": 2, "page": 32, "q": 128}, 2),
-        ({"heads": 16, "kv_heads": 2, "page": 32, "q": 160, "cores": 10}, 4),
-        (
-            {
-                "heads": 16,
-                "kv_heads": 2,
-                "page": 32,
-                "q": 2048,
-                "prefix": 0,
-                "upstream_split": 1,
-            },
-            4,
-        ),
-        # GQA=4 (32/8, D128, FP16, BS8) and odd GQA=3 (12/4).
-        (
-            {
-                "heads": 32,
-                "kv_heads": 8,
-                "head_dim": 128,
-                "page": 8,
-                "q": 144,
-                "metal_dtype": "half",
-            },
-            2,
-        ),
-        ({"heads": 12, "kv_heads": 4, "q": 16}, 3),
-    ],
-)
-def test_nax_grouped_selects_width_from_waves_and_head_ratio(
-    nax_config_runner, changes, group
-):
-    cfg, name = nax_config_runner(**changes)
-    dtype = changes.get("metal_dtype", "bfloat16_t")
-    hs = changes.get("head_dim", 256)
-    bs = changes.get("page", 16)
-    assert cfg == (16, group, 32 * group)
-    assert name == f"paged_attention_nax_{dtype}_hs{hs}_bs{bs}_h{group}"
-
-
-@pytest.mark.parametrize(
-    ("changes", "capacity", "expected"),
-    [
-        ({"q": 144}, 63, (64, 1, 128)),
-        ({"q": 144}, 64, (16, 2, 64)),
-        ({"q": 784, "upstream_split": 1}, 95, (64, 1, 128)),
-        ({"q": 784, "upstream_split": 1}, 96, (16, 3, 96)),
-        (
-            {"heads": 16, "kv_heads": 2, "page": 32, "q": 2048, "prefix": 0},
-            127,
-            (64, 1, 128),
-        ),
-        (
-            {"heads": 16, "kv_heads": 2, "page": 32, "q": 2048, "prefix": 0},
-            128,
-            (16, 4, 128),
-        ),
-    ],
-)
-def test_nax_grouped_capacity_falls_back_at_the_pipeline_limit(
-    nax_config_runner, changes, capacity, expected
-):
-    cfg, name = nax_config_runner(**changes, capacity=capacity)
-    assert cfg == expected
-    assert (re.search(r"_h\d+$", name) is not None) == (expected[1] > 1)
-
-
 class TestNaxKernelInstantiations:
     """The NAX prefill gate and its kernel instantiations cannot drift.
 
@@ -539,7 +185,13 @@ class TestNaxKernelInstantiations:
         / "kernels_v2"
         / "pagedattention_nax.metal"
     )
-    _PAGED_ATTENTION_OPS = TestMLAKernelBlockSizes._PAGED_ATTENTION_OPS
+    _PAGED_ATTENTION_OPS = _NAX_METAL.parents[1] / "paged_attention.cpp"
+
+    @staticmethod
+    def _fn_body(src: str, signature: str) -> str:
+        """One top-level C++ function body up to its closing brace."""
+        start = src.index(signature)
+        return src[start : src.index("\n}\n", start)]
 
     def _instantiations(self) -> set[tuple[str, int, int]]:
         """The (metal-type, head_size, block_size) rows the library compiles.
@@ -569,14 +221,14 @@ class TestNaxKernelInstantiations:
 
     def test_instantiations_match_the_cpp_gate(self) -> None:
         cpp = self._PAGED_ATTENTION_OPS.read_text()
-        gate = TestMLAKernelBlockSizes._fn_body(cpp, "static bool nax_eligible")
+        gate = self._fn_body(cpp, "static bool nax_eligible")
 
         head_sizes = {int(v) for v in re.findall(r"head_size == (\d+)", gate)}
         block_sizes = {int(v) for v in re.findall(r"block_size == (\d+)", gate)}
         dtype_map = dict(
             re.findall(
                 r'case (\w+):\s*return "(\w+)";',
-                TestMLAKernelBlockSizes._fn_body(cpp, "std::string dtype_to_metal"),
+                self._fn_body(cpp, "std::string dtype_to_metal"),
             )
         )
         gate_dtypes = {dtype_map[d] for d in re.findall(r"dtype == (\w+)", gate)}

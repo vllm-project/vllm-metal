@@ -124,8 +124,14 @@ install_vllm() {
   local vllm_release_tag="$1"
   local vllm_version="${vllm_release_tag#v}"
   local download_url="https://github.com/vllm-project/vllm/releases/download/${vllm_release_tag}"
-  # vLLM's prebuilt macOS arm64 wheel is tagged cp38-abi3.
-  local vllm_wheel_url="${download_url}/vllm-${vllm_version}%2Bcpu-cp38-abi3-macosx_11_0_arm64.whl"
+  local version_major version_minor _version_patch python_tag=cp311
+
+  # vLLM 0.36 switched the macOS arm64 wheel from cp38 to cp311.
+  IFS=. read -r version_major version_minor _version_patch <<< "$vllm_version"
+  if (( 10#$version_major == 0 && 10#$version_minor < 36 )); then
+    python_tag=cp38
+  fi
+  local vllm_wheel_url="${download_url}/vllm-${vllm_version}%2Bcpu-${python_tag}-abi3-macosx_11_0_arm64.whl"
 
   echo ""
   section "Installing vLLM core"

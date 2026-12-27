@@ -48,10 +48,8 @@ Two levels:
 from __future__ import annotations
 
 import gc
-import importlib.util
 import os
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import mlx.core as mx
@@ -61,6 +59,8 @@ import torch
 from PIL import Image
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
 
+from tests.multimodal.parity import local_checkpoint
+from tools.gemma4_tiny_checkpoint import build_tiny_checkpoint
 from vllm_metal.multimodal import (
     MultiModalFeatureSpec,
     PlaceholderRange,
@@ -82,39 +82,6 @@ MODEL_ID = os.environ.get(
 # staying well under the ~7% a change in the pixel dtype would cost and far
 # under the factor-of-scale error a broken convention would produce.
 _IMAGE_ROW_RTOL = 0.02
-
-
-def _load_tiny_checkpoint_tool() -> ModuleType:
-    """Load ``tools/gemma4_tiny_checkpoint.py`` directly; ``tools/`` isn't a package."""
-    path = Path(__file__).resolve().parents[2] / "tools" / "gemma4_tiny_checkpoint.py"
-    spec = importlib.util.spec_from_file_location("gemma4_tiny_checkpoint", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _model_available(model_id: str) -> bool:
-    """A local checkpoint directory, or a repo id already pulled into the HF cache.
-
-    Mirrors what the engine accepts: ``_local_checkpoint_dir`` takes either.
-    """
-    if Path(model_id).is_dir():
-        return True
-    from huggingface_hub import scan_cache_dir
-    from huggingface_hub.errors import CacheNotFound
-
-    try:
-        info = scan_cache_dir()
-    except CacheNotFound:
-        return False
-    for repo in info.repos:
-        if repo.repo_id != model_id:
-            continue
-        for rev in repo.revisions:
-            if rev.size_on_disk > 100 * 1024 * 1024:
-                return True
-    return False
 
 
 def _processor_inputs(model_dir: Path, seed: int) -> dict[str, np.ndarray]:
@@ -332,9 +299,7 @@ class TestTinyCheckpointParity:
 
     @pytest.mark.parametrize("seed", [0, 1, 2])
     def test_input_embeddings_match_reference(self, tmp_path: Path, seed: int) -> None:
-        model_dir = _load_tiny_checkpoint_tool().build_tiny_checkpoint(
-            tmp_path / "tiny"
-        )
+        model_dir = build_tiny_checkpoint(tmp_path / "tiny")
         inputs = _processor_inputs(model_dir, seed)
         reference, _ref_logits, image_token_id, scale = _reference(model_dir, inputs)
         spliced, _logits, _adapter_scale = _adapter_side(
@@ -348,27 +313,13 @@ class TestTinyCheckpointParity:
 @pytest.fixture(scope="module")
 def prepared() -> tuple[Path, dict[str, np.ndarray], Any, Any, int, float]:
     """Load the real checkpoint once and keep only arrays (never the model)."""
-    from vllm_metal.utils import get_model_download_path
-
-    model_dir = (
-        Path(MODEL_ID)
-        if Path(MODEL_ID).is_dir()
-        else Path(get_model_download_path(MODEL_ID))
-    )
+    model_dir = local_checkpoint(MODEL_ID)
     inputs = _processor_inputs(model_dir, seed=0)
     reference, ref_logits, image_token_id, scale = _reference(model_dir, inputs)
     return model_dir, inputs, reference, ref_logits, image_token_id, scale
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not _model_available(MODEL_ID),
-    reason=(
-        f"{MODEL_ID} is neither a local directory nor in the HF cache; "
-        f"pre-pull with `hf download {MODEL_ID}`, or point GEMMA4_PARITY_MODEL "
-        "at a checkout"
-    ),
-)
 class TestRealModelParity:
     """Same comparison on a real checkpoint, plus the next-token argmax."""
 

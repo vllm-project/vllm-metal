@@ -171,7 +171,8 @@ def test_exhaustion_and_lifecycle_return_lookahead_to_scheduler(event):
 
     model = _WriteTrackingModel()
     proposer = _proposer(model)
-    assert proposer.propose(_prefill(manager, first, k=3)) is not None
+    drafts = proposer.propose(_prefill(manager, first, k=3))
+    assert drafts is not None and len(drafts.draft_token_ids[0]) == 3
     assert proposer._spec_kv_writes["first"]
     runner = make_stub_runner(_drafter=proposer)
     runner._reconcile_request_lifecycle(

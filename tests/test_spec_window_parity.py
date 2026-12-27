@@ -72,6 +72,7 @@ def _run(
     sliding_window: int,
     head_size: int = HEAD_SIZE,
     block_size: int = BLOCK_SIZE,
+    **kwargs: object,
 ) -> mx.array:
     out = get_ops().paged_attention_primitive(
         query,
@@ -87,6 +88,7 @@ def _run(
         max_kv,
         sliding_window,
         window_seqlen_q=window_seqlen_q,
+        **kwargs,
     )
     mx.eval(out)
     return out
@@ -96,18 +98,23 @@ def _expanded_and_windowed(
     num_q_heads: int,
     num_kv_heads: int,
     dtype: mx.Dtype,
-    ctx: int,
+    ctx: int | list[int],
     windows: list[int],
     sliding_window: int,
     seed: int,
     head_size: int = HEAD_SIZE,
     block_size: int = BLOCK_SIZE,
+    *,
+    compact: bool = False,
+    score_terms: bool = False,
 ) -> tuple[mx.array, mx.array, list[int]]:
     """Run the same query/cache expanded vs windowed; return (expanded, windowed,
     per-sequence total lengths)."""
     mx.random.seed(seed)
+    ops = get_ops()
+    prefixes = [ctx] * len(windows) if isinstance(ctx, int) else ctx
     total_q = sum(windows)
-    lens = [ctx + w for w in windows]
+    lens = [p + w for p, w in zip(prefixes, windows, strict=True)]
     max_kv = max(lens)
     blocks_per_seq = (max_kv + block_size - 1) // block_size
     key_cache = _cache(
@@ -117,18 +124,35 @@ def _expanded_and_windowed(
         blocks_per_seq * len(windows), num_kv_heads, dtype, head_size, block_size
     )
     query = mx.random.normal(shape=(total_q, num_q_heads, head_size)).astype(dtype)
-    mx.eval(key_cache, value_cache, query)
+    extra: dict[str, object] = {}
+    if score_terms:
+        extra["sinks"] = mx.random.normal((total_q, num_q_heads)).astype(mx.float32)
+        extra["relative_bias"] = mx.random.normal((total_q, num_q_heads, 64)).astype(
+            dtype
+        )
+    mx.eval(key_cache, value_cache, query, *extra.values())
     tables = [
         list(range(s * blocks_per_seq, (s + 1) * blocks_per_seq))
         for s in range(len(windows))
     ]
 
     exp_tables, exp_seq, exp_cu = [], [], [0]
-    for s, w in enumerate(windows):
+    for s, (p, w) in enumerate(zip(prefixes, windows, strict=True)):
         for j in range(w):
             exp_tables.append(tables[s])
-            exp_seq.append(ctx + j + 1)
+            exp_seq.append(p + j + 1)
             exp_cu.append(exp_cu[-1] + 1)
+    exp_extra = dict(extra)
+    win_extra = dict(extra)
+    if compact:
+        row_plan = ops.gqa_decode_length_plan(exp_seq)
+        exp_extra.update(
+            num_decode_requests=total_q,
+            num_decode_tokens=total_q,
+            max_decode_context_len=max_kv,
+            gqa_length_plan=row_plan,
+        )
+        win_extra["gqa_length_plan"] = row_plan
     expanded = _run(
         query,
         key_cache,
@@ -142,6 +166,7 @@ def _expanded_and_windowed(
         sliding_window,
         head_size,
         block_size,
+        **exp_extra,
     )
 
     win_cu = [0]
@@ -160,6 +185,7 @@ def _expanded_and_windowed(
         sliding_window,
         head_size,
         block_size,
+        **win_extra,
     )
     return expanded, windowed, lens
 
@@ -174,7 +200,7 @@ def _expanded_and_windowed(
 def test_windowed_matches_expanded(
     dtype: mx.Dtype, num_q_heads: int, num_kv_heads: int, ctx: int, window: int
 ) -> None:
-    """Windowed dispatch is bitwise identical to the per-token expanded path
+    """Windowed GQA dispatch is bitwise identical to the GQA expanded path
     (correctness vs the reference is covered by test_windowed_matches_reference)."""
     expanded, windowed, _ = _expanded_and_windowed(
         num_q_heads, num_kv_heads, dtype, ctx, [window], sliding_window=-1, seed=0
@@ -236,7 +262,7 @@ def test_windowed_matches_reference(
 @pytest.mark.parametrize("head_size", [64, 80, 96, 112, 192, 256])
 def test_windowed_matches_expanded_head_sizes(head_size: int) -> None:
     """Bitwise parity for every head size the dispatch gate admits (<= 256),
-    including the non-multiple-of-32 sizes only the per-token kernel serves."""
+    including non-multiple-of-32 head sizes."""
     expanded, windowed, _ = _expanded_and_windowed(
         16, 8, mx.float16, 512, [6], sliding_window=-1, seed=5, head_size=head_size
     )
@@ -253,11 +279,8 @@ def test_windowed_matches_expanded_block_sizes(block_size: int) -> None:
 
 
 def test_windowed_matches_expanded_large_window() -> None:
-    """Windows past the old 8-row cap still take window mode (sub-window count
-    is unbounded) and stay bitwise identical.  16 is the widest structurally
-    pinned window: the draft proposer's merged ingest caps at
-    ``_DECODE_INGEST_MAX_TOKENS`` (verify windows follow the unbounded
-    ``num_speculative_tokens``)."""
+    """Windows past the old 8-row cap still take GQA window mode and stay
+    bitwise identical."""
     for window in (12, 16):
         expanded, windowed, _ = _expanded_and_windowed(
             16, 8, mx.float16, 2048, [window], sliding_window=-1, seed=7
@@ -266,12 +289,7 @@ def test_windowed_matches_expanded_large_window() -> None:
 
 
 def test_windowed_matches_expanded_zero_context_window() -> None:
-    """A merged window over an empty prefix stays bitwise identical.
-
-    The verify path never makes this shape, but the draft proposer's
-    merged ingest does: the first ingest of a short prompt starts at
-    offset 0, and it recurs on every resume once release-and-resume
-    (#551) drops the draft's committed length."""
+    """A merged window over an empty prefix stays bitwise identical."""
     for window in (2, 4, 16):
         expanded, windowed, _ = _expanded_and_windowed(
             16, 8, mx.float16, 0, [window], sliding_window=-1, seed=9
@@ -280,28 +298,36 @@ def test_windowed_matches_expanded_zero_context_window() -> None:
 
 
 def test_windowed_single_partition_family() -> None:
-    """Force the single-pass (_ps0) family on every machine: total KV fits one
-    partition, so the split gate disengages regardless of GPU core count."""
-    ctx, window = 200, 6
-    assert ctx + window <= get_ops().PARTITION_SIZE
-    expanded, windowed, _ = _expanded_and_windowed(
-        16, 8, mx.float16, ctx, [window], sliding_window=-1, seed=8
-    )
-    assert mx.array_equal(expanded, windowed)
+    """Force the single-pass direct-output family on every machine: total KV
+    fits one 128-token partition."""
+    ops = get_ops()
+    prev = ops._set_paged_dispatch_diagnostics(True)
+    try:
+        ctx, window = 100, 6
+        expanded, windowed, _ = _expanded_and_windowed(
+            16, 8, mx.float16, ctx, [window], sliding_window=-1, seed=8
+        )
+        assert ops.last_paged_dispatch() == "gqa_window"
+        assert ops.last_gqa_num_partitions() == 1
+        assert mx.array_equal(expanded, windowed)
+    finally:
+        ops._set_paged_dispatch_diagnostics(prev)
 
 
 def test_windowed_forced_split_family() -> None:
-    """Force the partitioned (_ps512) family on every machine: 8 q-heads keep
-    the split-equivalent gate grid under any realistic min_decode_grid (>= 56
-    on the smallest Apple GPU; see test_split_kv_decode), and the context
-    spans several partitions."""
+    """Force the partitioned split-KV family on every machine."""
     ops = get_ops()
-    num_q_heads, window = 8, 6
-    assert num_q_heads * window < ops.min_decode_grid()
-    expanded, windowed, _ = _expanded_and_windowed(
-        num_q_heads, 8, mx.float16, 2048, [window], sliding_window=-1, seed=9
-    )
-    assert mx.array_equal(expanded, windowed)
+    prev = ops._set_paged_dispatch_diagnostics(True)
+    try:
+        num_q_heads, window = 8, 6
+        expanded, windowed, _ = _expanded_and_windowed(
+            num_q_heads, 8, mx.float16, 2048, [window], sliding_window=-1, seed=9
+        )
+        assert ops.last_paged_dispatch() == "gqa_window"
+        assert ops.last_gqa_num_partitions() > 1
+        assert mx.array_equal(expanded, windowed)
+    finally:
+        ops._set_paged_dispatch_diagnostics(prev)
 
 
 @pytest.mark.parametrize(
@@ -343,6 +369,7 @@ def test_windowed_forced_split_family() -> None:
             6,
             r"must start at 0 and end at the query row count \(6\), got 0 segment",
         ),
+        ([0], 6, 1, r"nonempty query needs at least one segment"),
         (
             [0, 0, 6],
             6,
@@ -369,6 +396,7 @@ def test_windowed_forced_split_family() -> None:
         "cu-end-mismatch",
         "cu-start-nonzero",
         "cu-no-segments",
+        "cu-no-segments-without-window",
         "empty-segment",
         "hint-zero",
         "hint-negative",
@@ -547,6 +575,71 @@ def test_windowed_matches_expanded_mixed_batch() -> None:
     expanded, windowed, _ = _expanded_and_windowed(
         16, 8, mx.float16, 8192, [1, 4, 6], sliding_window=-1, seed=3
     )
+    assert mx.array_equal(expanded, windowed)
+
+
+def test_windowed_compact_scratch_matches_expanded_skewed_batch() -> None:
+    """Skewed multi-request verification windows pack compact per-row Split-KV
+    scratch and reject per-sequence length plans."""
+    ops = get_ops()
+    prev = ops._set_paged_dispatch_diagnostics(True)
+    try:
+        expanded, windowed, lens = _expanded_and_windowed(
+            32,
+            8,
+            mx.bfloat16,
+            [8192, 120, 255, 64],
+            [4, 1, 5, 2],
+            sliding_window=-1,
+            seed=21,
+            compact=True,
+        )
+        assert ops.last_paged_dispatch() == "gqa_window"
+        assert ops.last_gqa_num_partitions() > 1
+    finally:
+        ops._set_paged_dispatch_diagnostics(prev)
+    assert mx.array_equal(expanded, windowed)
+
+    with pytest.raises(ValueError, match="gqa_length_plan"):
+        _run(
+            mx.zeros((4, 16, HEAD_SIZE), mx.float16),
+            _cache(4, 8, mx.float16),
+            _cache(4, 8, mx.float16),
+            8,
+            [[0, 1], [2, 3]],
+            [32, 32],
+            [0, 2, 4],
+            32,
+            2,
+            -1,
+            gqa_length_plan=ops.gqa_decode_length_plan(lens[:2]),
+        )
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("ctx", [100, 2048], ids=["single-pass", "split-kv"])
+@pytest.mark.parametrize("sliding_window", [-1, 256])
+def test_windowed_relative_bias_and_query_sinks_matches_expanded(
+    dtype: mx.Dtype, ctx: int, sliding_window: int
+) -> None:
+    """2-D query sinks + 3-D relative bias route to GqaWindow and match
+    expanded GqaDecode bit-for-bit across 1-pass and 2-pass."""
+    ops = get_ops()
+    prev = ops._set_paged_dispatch_diagnostics(True)
+    try:
+        expanded, windowed, _ = _expanded_and_windowed(
+            8,
+            2,
+            dtype,
+            ctx,
+            [5, 3],
+            sliding_window,
+            seed=27,
+            score_terms=True,
+        )
+        assert ops.last_paged_dispatch() == "gqa_window"
+    finally:
+        ops._set_paged_dispatch_diagnostics(prev)
     assert mx.array_equal(expanded, windowed)
 
 

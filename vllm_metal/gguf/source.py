@@ -48,6 +48,7 @@ _SUPPORTED_REMOTE_TAGS = frozenset(
         "Q3_K_S",
         "Q3_K_M",
         "Q3_K_L",
+        "Q4_K",
         "Q4_K_S",
         "Q4_K_M",
         "Q4_K_L",

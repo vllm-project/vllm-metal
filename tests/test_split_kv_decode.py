@@ -111,40 +111,42 @@ def _assert_close(out: mx.array, ref: mx.array, dtype: mx.Dtype) -> None:
     )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _enable_dispatch_diagnostics():
+    ops = get_ops()
+    previous = ops._set_paged_dispatch_diagnostics(True)
+    try:
+        yield
+    finally:
+        mx.synchronize()
+        ops._set_paged_dispatch_diagnostics(previous)
+
+
 @pytest.mark.parametrize(
     "kv_lens",
     [
-        [8192],  # headline single-stream regime: 16 partitions
-        [100, 2048],  # 1 valid partition inside a 4-partition grid
-        [700, 4096],  # non-block-aligned lengths: 2 vs 8 valid partitions
-        [1300],  # ODD partition count (3): reduce shmem 16-byte alignment
+        [8192],  # headline single-stream regime
+        [100, 2048],  # short + multi-partition rows
+        [700, 4096],  # non-block-aligned lengths
+        [1300],  # odd partition count: reduce shmem 16-byte alignment
     ],
 )
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
 def test_split_decode_vs_reference(kv_lens: list[int], dtype: mx.Dtype) -> None:
     """Partitioned decode matches the pure-MLX reference."""
     ops = get_ops()
-    # Engagement premise: the gate is invisible from Python, so assert the
-    # inputs that make it take the split path — otherwise a gate regression
-    # would silently turn every cell into single-pass-vs-reference.
-    assert NUM_QUERY_HEADS * len(kv_lens) < ops.min_decode_grid()
-    assert max(kv_lens) > ops.PARTITION_SIZE
-
     out, ref = _run_paged_decode(kv_lens, dtype, seed=0)
+    assert ops.last_paged_dispatch() == "gqa_decode"
+    assert ops.last_gqa_num_partitions() > 1
     _assert_close(out, ref, dtype)
 
 
 def test_high_occupancy_stays_single_pass() -> None:
-    """The gate's OFF side: a batch whose base grid meets this machine's
-    threshold must stay on the single-pass path and still match the reference.
-    num_seqs is derived from the exported threshold, so the construction is
-    machine-robust (engages nowhere)."""
+    """Large-batch decode matches the pure-MLX reference."""
     ops = get_ops()
-    num_seqs = -(-ops.min_decode_grid() // NUM_QUERY_HEADS)  # ceil division
-    kv_lens = [1024] * num_seqs  # > PARTITION_SIZE: only the grid term gates
-    assert NUM_QUERY_HEADS * num_seqs >= ops.min_decode_grid()
-
+    kv_lens = [1024] * 32
     out, ref = _run_paged_decode(kv_lens, mx.float16, seed=1)
+    assert ops.last_paged_dispatch() == "gqa_decode"
     _assert_close(out, ref, mx.float16)
 
 
@@ -180,8 +182,6 @@ def test_split_decode_sliding_window(kv_len: int, window: int) -> None:
     partial, zero merge weight), never NaN."""
     mx.random.seed(2)
     ops = get_ops()
-    assert NUM_QUERY_HEADS < ops.min_decode_grid()
-    assert kv_len > ops.PARTITION_SIZE
 
     nblocks = kv_len // BLOCK_SIZE
     key_cache = mx.random.normal(
@@ -213,6 +213,8 @@ def test_split_decode_sliding_window(kv_len: int, window: int) -> None:
         window,
     )
     mx.eval(out)
+    assert ops.last_paged_dispatch() == "gqa_decode"
+    assert ops.last_gqa_num_partitions() > 1
     o = np.array(out.astype(mx.float32))[0]
     assert np.isfinite(o).all()
 
@@ -247,8 +249,6 @@ def test_split_decode_turboquant(quant: str, window: int) -> None:
     kv_len = 1300
     mx.random.seed(3)
     ops = get_ops()
-    assert NUM_QUERY_HEADS < ops.min_decode_grid()
-    assert kv_len > ops.PARTITION_SIZE
 
     nblocks = (kv_len + BLOCK_SIZE - 1) // BLOCK_SIZE
     k = mx.random.normal(shape=(kv_len, NUM_KV_HEADS, HEAD_SIZE)).astype(mx.float16)
@@ -290,6 +290,8 @@ def test_split_decode_turboquant(quant: str, window: int) -> None:
         v_bits=v_bits,
     )
     mx.eval(out)
+    assert ops.last_paged_dispatch() == "turboquant_decode"
+    assert ops.last_gqa_num_partitions() > 1
     o = np.array(out.astype(mx.float32))[0]
     assert np.isfinite(o).all()
 
@@ -340,9 +342,6 @@ def test_split_decode_gemma4_full_attention(kv_lens: list[int]) -> None:
     ops = get_ops()
     num_seqs = len(kv_lens)
     max_kv_len = max(kv_lens)
-    # Engagement premise, as in test_split_decode_vs_reference.
-    assert GEMMA4_NUM_QUERY_HEADS * num_seqs < ops.min_decode_grid()
-    assert max_kv_len > ops.PARTITION_SIZE
 
     max_blocks_per_seq = -(-max_kv_len // GEMMA4_BLOCK_SIZE)  # ceil division
     num_blocks = max_blocks_per_seq * num_seqs
@@ -379,6 +378,8 @@ def test_split_decode_gemma4_full_attention(kv_lens: list[int]) -> None:
         -1,
     )
     mx.eval(out)
+    assert ops.last_paged_dispatch() == "gqa_decode"
+    assert ops.last_gqa_num_partitions() > 1
     o = np.array(out.astype(mx.float32))
     assert np.isfinite(o).all()
 

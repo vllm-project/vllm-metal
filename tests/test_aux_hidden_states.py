@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The compatibility bridge must observe, not replace, native model execution."""
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
@@ -371,7 +373,10 @@ def test_capture_preserves_paged_writes_and_packed_row_order(family):
         clear_context()
 
 
-def test_native_backbone_capture_supports_loop_visits_and_selective_logits():
+# Inkling 2's paged runtime replaces the backbone with a ``(*args, **kwargs)``
+# wrapper before serving, so capture must reach the backbone through it.
+@pytest.mark.parametrize("paged", [False, True], ids=["plain", "inkling2_paged"])
+def test_native_backbone_capture_supports_loop_visits_and_selective_logits(paged):
     class LoopedBackbone(nn.Module):
         def __init__(self):
             super().__init__()
@@ -407,6 +412,11 @@ def test_native_backbone_capture_supports_loop_visits_and_selective_logits():
 
     model = LoopedModel()
     mx.eval(model.parameters())
+    if paged:
+        from vllm_metal.attention.runtime.inkling2 import _Backbone
+
+        plan = SimpleNamespace(layer_indices=model.model.layer_indices)
+        model.model = _Backbone(model.model, plan)
     orig_backbone = model.model
     capture = NativeBackboneCapture(model, (1, 3, 4))
     adapter = DefaultModelAdapter()
@@ -426,3 +436,71 @@ def test_native_backbone_capture_supports_loop_visits_and_selective_logits():
     ):
         np.testing.assert_array_equal(np.array(got), np.array(exp[0]))
         np.testing.assert_array_equal(np.array(sel), np.array(exp[0]))
+
+
+def _tiny_muse_glimmer() -> nn.Module:
+    from mlx_vlm.models.muse_glimmer import language
+
+    return language.LanguageModel(
+        language.TextConfig(
+            hidden_size=32,
+            num_hidden_layers=4,
+            intermediate_size=64,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            vocab_size=64,
+        )
+    )
+
+
+def _tiny_qwen3() -> nn.Module:
+    from mlx_vlm.models.qwen3.config import ModelConfig
+    from mlx_vlm.models.qwen3.language import LanguageModel
+
+    return LanguageModel(
+        ModelConfig(
+            model_type="qwen3",
+            hidden_size=32,
+            num_hidden_layers=4,
+            intermediate_size=64,
+            num_attention_heads=2,
+            rms_norm_eps=1e-6,
+            vocab_size=64,
+            num_key_value_heads=1,
+            max_position_embeddings=64,
+            rope_theta=10000.0,
+            head_dim=16,
+            tie_word_embeddings=False,
+        )
+    )
+
+
+# Glimmer passes the capture arguments to its backbone by keyword, Qwen3 by position.
+@pytest.mark.parametrize("build", [_tiny_muse_glimmer, _tiny_qwen3])
+def test_native_backbone_capture_reads_mlx_vlm_hidden_sinks(build):
+    """mlx-vlm text models append decoder outputs to a ``hidden_sink``; tap i
+    must still be decoder i-1's output, in the requested order, for full and
+    selective forwards. A sink has no normed final output, so the last tap is
+    refused like tap 0."""
+    model = build()
+    mx.eval(model.parameters())
+    capture = NativeBackboneCapture(model, (3, 1))
+    adapter = DefaultModelAdapter()
+    tokens = mx.array([[2, 5, 7, 9]])
+
+    full = adapter.target_forward(model, tokens, aux_capture=capture)
+    selected = adapter.target_forward(
+        model, tokens, logits_indices=mx.array([0, 3]), aux_capture=capture
+    )
+    sink: list[mx.array] = []
+    model.model(tokens, capture_layer_ids=[0, 2], hidden_sink=sink)
+    mx.eval(full.aux_hidden_states, selected.aux_hidden_states, sink)
+    for got, sel, exp in zip(
+        full.aux_hidden_states, selected.aux_hidden_states, sink[::-1], strict=True
+    ):
+        np.testing.assert_array_equal(np.array(got), np.array(exp[0]))
+        np.testing.assert_array_equal(np.array(sel), np.array(exp[0]))
+    for layer_ids in ((0, 2), (2, 4)):
+        with pytest.raises(ValueError, match="Invalid auxiliary layer IDs"):
+            NativeBackboneCapture(model, layer_ids)

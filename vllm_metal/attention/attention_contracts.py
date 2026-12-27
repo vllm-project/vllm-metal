@@ -24,8 +24,8 @@ class AttentionContract:
     # Ministral 3: attention is called as ``(x, attn_scale, mask, cache)`` and
     # scales queries by a position-dependent Llama 4 factor.
     llama4_query_scaling: bool = False
-    # Muse Glimmer: a weightless Q/K RMSNorm (inline with the module's ``eps`` in
-    # mlx-lm, one shared ``qk_norm`` module in mlx-vlm), normed queries scaled
+    # Muse Glimmer: a weightless Q/K RMSNorm (one shared ``qk_norm`` module;
+    # Muse Spark's is inline with the module's ``eps``), normed queries scaled
     # by ``qk_scale_factor`` before RoPE, and a ``sigmoid(gate_proj(x))`` gate.
     scaleless_qk_norm: bool = False
     shared_qk_norm: bool = False
@@ -74,17 +74,12 @@ _ATTENTION_CONTRACTS: dict[str, AttentionContract] = {
     # Nemotron-H attention is position-free: no rotary module, none expected.
     "mlx_lm.models.nemotron_h": AttentionContract(use_rope=False),
     "mlx_lm.models.ministral3": AttentionContract(llama4_query_scaling=True),
-    # Muse Glimmer's Q/K norm, query scale and output gate are inline in its forward.
-    "mlx_lm.models.muse_glimmer": AttentionContract(
-        scaleless_qk_norm=True,
-        post_norm_query_scale=True,
-        sigmoid_output_gate="elementwise",
-    ),
     "mlx_lm.models.muse_spark": _MUSE_SPARK_CONTRACT,
     # Muse Spark has no multimodal adapter, so auto mode serves mlx-vlm's
     # port with media input refused.
     "mlx_vlm.models.muse_spark.language": _MUSE_SPARK_CONTRACT,
-    # VLLM_METAL_MULTIMODAL_MODE=multimodal-native loads mlx-vlm's port.
+    # Every serve mode builds Muse Glimmer with mlx-vlm
+    # (``MLX_VLM_TEXT_ONLY_MODEL_TYPES``).
     "mlx_vlm.models.muse_glimmer.language": AttentionContract(
         shared_qk_norm=True,
         post_norm_query_scale=True,

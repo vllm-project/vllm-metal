@@ -71,21 +71,20 @@ class PromptLogprobsAccumulator:
 
 
 class PromptLogprobsTracker:
-    """Active prompt-logprobs requests keyed by request id.
+    """Keep partial scores across preemption and deliver them once per request.
 
-    ``SamplingParams.prompt_logprobs`` stays on the request for its full
-    lifetime, but vLLM expects prompt logprobs exactly once.  The runner
-    registers each new request here, clears it after delivery, and keeps
-    in-progress chunks across prompt-stage preemption.
+    ``_active`` maps request IDs to (num_logprobs, scoring_start_pos).
     """
 
     def __init__(self) -> None:
-        self._active: dict[str, int] = {}
+        self._active: dict[str, tuple[int, int]] = {}
         self._in_progress: dict[str, PromptLogprobsAccumulator] = {}
 
-    def register(self, req_id: str, num_logprobs: int) -> None:
-        """Track one request until its prompt logprobs are delivered."""
-        self._active[req_id] = num_logprobs
+    def register(
+        self, req_id: str, num_logprobs: int, *, scoring_start_pos: int = 0
+    ) -> None:
+        """Track top-K scores starting with the token at ``scoring_start_pos + 1``."""
+        self._active[req_id] = (num_logprobs, scoring_start_pos)
 
     def wants(self, req_id: str) -> bool:
         """Whether *req_id* still needs prompt logprobs."""
@@ -106,30 +105,55 @@ class PromptLogprobsTracker:
     ) -> LogprobsTensors | None:
         """Score one prefill chunk's logits rows against the prompt.
 
-        ``chunk_logits`` holds one row per forwarded chunk position
-        (``num_tokens`` rows); only the leading ``window.num_logits`` rows
-        target prompt tokens and are scored.  Returns the completed tensors
-        when this chunk reaches the end of the prompt.
+        ``prompt_token_ids`` spans the full prompt. The chunk has ``num_tokens`` rows
+        starting at ``start_pos``. Row ``i`` scores the next prompt position,
+        ``start_pos + i + 1``. With two four-token chunks and
+        ``scoring_start_pos=3``, the first score is for P4.
+
+        ```text
+        Chunk start_pos | i | Prompt row | Vocab IDs 0 ... V-1 | Target | Buffer row
+               0        | 0 |     0      |       . ... .       | skip   |     -
+               0        | 1 |     1      |       . ... .       | skip   |     -
+               0        | 2 |     2      |       . ... .       | skip   |     -
+               0        | 3 |     3      |       . ... .       | P4     |     0
+               4        | 0 |     4      |       . ... .       | P5     |     1
+               4        | 1 |     5      |       . ... .       | P6     |     2
+               4        | 2 |     6      |       . ... .       | P7     |     3
+               4        | 3 |     7      |       . ... .       | gen    |     -
+        ```
         """
-        prompt_len = len(prompt_token_ids)
+        num_logprobs, scoring_start_pos = self._active[req_id]
+
+        # Start reading chunk_logits at chunk_offset. With 16 cached tokens
+        # and scoring_start_pos=19, skip only rows 16..18 of the full prompt.
+        chunk_offset = max(scoring_start_pos - start_pos, 0)
+        if chunk_offset >= num_tokens:  # The whole chunk precedes scoring.
+            return None
+
+        # The window counts from scoring_start_pos. Rows 3..6 score P4..P7.
+        window_start = start_pos + chunk_offset - scoring_start_pos
+        window_len = num_tokens - chunk_offset
+        scoring_prompt_len = len(prompt_token_ids) - scoring_start_pos
+
         window = prompt_logprobs_window(
-            start_pos=start_pos, num_tokens=num_tokens, prompt_len=prompt_len
+            start_pos=window_start,
+            num_tokens=window_len,
+            prompt_len=scoring_prompt_len,
         )
         accumulator = self._in_progress.get(req_id)
         if accumulator is None:
             accumulator = PromptLogprobsAccumulator(
-                prompt_len=prompt_len,
+                prompt_len=scoring_prompt_len,
                 num_logprobs=_resolve_num_logprobs(
-                    self._active[req_id], int(chunk_logits.shape[-1])
+                    num_logprobs, int(chunk_logits.shape[-1])
                 ),
             )
             self._in_progress[req_id] = accumulator
         if window.num_logits > 0:
-            targets = prompt_token_ids[
-                window.first_target : window.first_target + window.num_logits
-            ]
+            target = scoring_start_pos + window.first_target  # Full prompt index.
+            targets = prompt_token_ids[target : target + window.num_logits]
             chunk = gather_prompt_logprobs(
-                chunk_logits[: window.num_logits],
+                chunk_logits[chunk_offset : chunk_offset + window.num_logits],
                 targets,
                 accumulator.num_logprobs,
                 logprobs_mode=logprobs_mode,
@@ -164,6 +188,17 @@ def gather_prompt_logprobs(
     returned tensors carry the same layout as the sampled-token logprobs:
     column 0 is the target token, the rest are the top-``num_logprobs``
     alternatives, and ``selected_token_ranks`` holds the target's 1-based rank.
+
+    In the ``observe_chunk`` example, ``K = num_logprobs``. Each ``logprobs[i, j]``
+    scores ``logprob_token_ids[i, j]``. A target in the top K appears twice.
+
+    ```text
+    Prompt row | Column 0 | Column 1 | Column 2 | ... | Column K
+    Position 3 |    P4    |  Top 1   |  Top 2   | ... |  Top K
+    Position 4 |    P5    |  Top 1   |  Top 2   | ... |  Top K
+    Position 5 |    P6    |  Top 1   |  Top 2   | ... |  Top K
+    Position 6 |    P7    |  Top 1   |  Top 2   | ... |  Top K
+    ```
     """
     if logits_rows.ndim != 2 or logits_rows.shape[0] != len(target_token_ids):
         raise ValueError(

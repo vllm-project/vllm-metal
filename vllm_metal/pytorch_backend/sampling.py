@@ -107,6 +107,11 @@ def apply_top_k_top_p(
     return logits
 
 
+# Upstream's logprob kernel streams each row. The MPS scorer materializes fp32
+# rows, so it works in chunks of at most this many elements (32 MiB as fp32).
+_MAX_LOGPROB_CHUNK_ELEMENTS = 1 << 23
+
+
 @cache
 def _gumbel_kernel():
     library = _sampling_library()
@@ -271,6 +276,28 @@ def apply_penalties(
         logits.copy_(row_logits.to(logits.dtype))
 
 
+def compute_token_logprobs(logits, token_ids):
+    # Replaces the launcher, not _topk_log_softmax_kernel: it sizes its gather
+    # block with triton.next_power_of_2, which the Triton placeholder lacks.
+    token_ids = token_ids.long()
+    scores = logits.new_empty(token_ids.shape, dtype=torch.float32)
+    rows_per_chunk = max(1, _MAX_LOGPROB_CHUNK_ELEMENTS // logits.shape[-1])
+    for row_start in range(0, logits.shape[0], rows_per_chunk):
+        row_end = row_start + rows_per_chunk
+        # Left unnamed, each chunk's fp32 rows are freed before the next.
+        scores[row_start:row_end] = (
+            logits[row_start:row_end]
+            .log_softmax(-1, dtype=torch.float32)
+            .gather(-1, token_ids[row_start:row_end])
+        )
+    return scores
+
+
+def ranks(output, logits, logits_stride, token_ids, vocab_size, BLOCK_SIZE):
+    selected = logits.gather(-1, token_ids.long()[:, None])
+    torch.sum(logits[:, :vocab_size] >= selected, -1, out=output)
+
+
 def gumbel_sample(
     logits,
     expanded_idx_mapping,
@@ -312,3 +339,31 @@ def gumbel_sample(
     )
     # The first maximal block wins, so ties keep the lowest token ID as upstream.
     return local_argmax.gather(1, local_max.argmax(1, keepdim=True)).view(-1)
+
+
+def apply_grammar_bitmask(
+    logits,
+    logits_stride,
+    logits_indices,
+    cu_num_logits,
+    bitmask,
+    bitmask_stride,
+    vocab_size,
+    MASK_STRIDE,
+    BLOCK_SIZE=None,
+):
+    """Set the tokens each request's grammar forbids to -inf, in place."""
+    indices = logits_indices.long()
+    req = indices // MASK_STRIDE
+    position = indices % MASK_STRIDE
+    start = cu_num_logits[req].long()
+    active = position < cu_num_logits[req + 1] - start
+    # Positions past a request's logits all write to a spare row, dropped below.
+    rows = torch.where(active, start + position, logits.shape[0])
+    allowed = bitmask[:, :, None].bitwise_and(_bit_masks(logits.device)) != 0
+    forbidden = ~allowed.flatten(1)[:, :vocab_size]
+    mask = torch.zeros(
+        (logits.shape[0] + 1, vocab_size), dtype=torch.bool, device=logits.device
+    )
+    mask.index_copy_(0, rows, forbidden)
+    logits.masked_fill_(mask[:-1], -float("inf"))

@@ -104,9 +104,19 @@ class KDAPagedAttentionWrapper(nn.Module):
         step = self._prepare_step(ctx)
         self._kda_state_cache.apply_pending_conv_state(self._kda_cache_idx)
         self._kda_state_cache.apply_pending_recurrent_state(self._kda_cache_idx)
-        if step.num_decode_requests == step.num_requests:
-            return self._run_decode(x, step)
-        return self._run_requests(x, step)
+        # Decode rows are packed first, one token each, so they run as one batch.
+        num_decode = step.num_decode_requests
+        outputs = []
+        if num_decode:
+            outputs.append(
+                self._run_decode(x[:, :num_decode, :], step.slot_ids[:num_decode])
+            )
+        for req_idx in range(num_decode, step.num_requests):
+            start, end = step.cu_seqlens[req_idx : req_idx + 2]
+            outputs.append(
+                self._run_prefill(x[:, start:end, :], step.slot_ids[req_idx])
+            )
+        return mx.concatenate(outputs, axis=1)
 
     def _prepare_step(self, ctx: PagedAttentionContext) -> _KDAStep:
         cu_seqlens = ctx.cu_seqlens
@@ -122,22 +132,17 @@ class KDAPagedAttentionWrapper(nn.Module):
             num_decode_requests=ctx.num_decode_requests,
         )
 
-    def _run_decode(self, x: mx.array, step: _KDAStep) -> mx.array:
-        rows = x.reshape(step.num_requests, 1, x.shape[-1])
-        cache = self._slot_cache(mx.array(step.slot_ids, dtype=mx.int32))
-        output = self._inner(rows, mask=None, cache=cache)
+    def _run_decode(self, x: mx.array, slot_ids: list[int]) -> mx.array:
+        cache = self._slot_cache(mx.array(slot_ids, dtype=mx.int32))
+        output = self._inner(x.swapaxes(0, 1), mask=None, cache=cache)
         cache.flush()
-        return output.reshape(1, step.num_requests, -1)
+        return output.swapaxes(0, 1)
 
-    def _run_requests(self, x: mx.array, step: _KDAStep) -> mx.array:
-        outputs = []
-        for req_idx, slot in enumerate(step.slot_ids):
-            start = step.cu_seqlens[req_idx]
-            end = step.cu_seqlens[req_idx + 1]
-            cache = self._slot_cache(mx.array([slot], dtype=mx.int32))
-            outputs.append(self._inner(x[:, start:end, :], mask=None, cache=cache))
-            cache.flush()
-        return mx.concatenate(outputs, axis=1)
+    def _run_prefill(self, x: mx.array, slot_id: int) -> mx.array:
+        cache = self._slot_cache(mx.array([slot_id], dtype=mx.int32))
+        output = self._inner(x, mask=None, cache=cache)
+        cache.flush()
+        return output
 
     def _slot_cache(self, slot_ids: mx.array) -> StateSlotArraysCache:
         projection_size = int(self._inner.projection_size)

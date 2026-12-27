@@ -15,6 +15,7 @@ from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_KEY,
     DSPARK_DRAFT_QUANTIZATION_Q4,
     get_config,
+    set_config,
 )
 from vllm_metal.feature_support import Mode, active_modes, refuse_unserved
 from vllm_metal.hub import HubCache
@@ -123,6 +124,9 @@ class MetalPlatform(Platform):
     device_name: str = "cpu"  # PyTorch device name (use CPU for compatibility)
     device_type: str = "cpu"  # PyTorch device type (use CPU for compatibility)
     dispatch_key: str = "CPU"  # PyTorch dispatch key
+    # Metal/MPS does not use TorchInductor; eager avoids Inductor failures on
+    # upstream @torch.compile helpers (e.g. QuantFP8).
+    simple_compile_backend: str = "eager"
 
     # The MLX_MAX_MB_PER_BUFFER value this plugin installed, or ``None`` —
     # distinguishes a plugin default from a user export so reconfiguration
@@ -373,11 +377,6 @@ class MetalPlatform(Platform):
                 "prompt_logprob_token_ids is not supported on Metal.",
                 parameter="prompt_logprob_token_ids",
             )
-        if params.prompt_logprob_start and envs.VLLM_METAL_BACKEND == "mlx":
-            raise VLLMValidationError(
-                "prompt_logprob_start is not supported on the MLX backend.",
-                parameter="prompt_logprob_start",
-            )
         if params.logprobs == -1 and cls._serves_diffusion:
             raise VLLMValidationError(
                 "logprobs=-1 is not supported for diffusion models on Metal.",
@@ -400,13 +399,9 @@ class MetalPlatform(Platform):
                 for name, enabled in (
                     ("temperature", params.temperature != 0 and cls._mps_speculative),
                     ("bad_words", bool(params.bad_words)),
+                    ("logprob_token_ids", params.logprob_token_ids is not None),
                 )
                 if enabled
-            ]
-            unsupported_controls += [
-                name
-                for name in ("logprob_token_ids", "structured_outputs")
-                if getattr(params, name, None) is not None
             ]
         if unsupported_controls:
             controls = ", ".join(unsupported_controls)
@@ -569,7 +564,6 @@ class MetalPlatform(Platform):
                 "MetalModelRunner does not return routed experts."
             )
 
-        config = get_config()
         parallel_config = vllm_config.parallel_config
         model_config = vllm_config.model_config
 
@@ -620,8 +614,6 @@ class MetalPlatform(Platform):
             )
             if getattr(model_config, name, False)
         ]
-        if backend == "mlx" and getattr(model_config, "masked_token_ids", None):
-            unsupported.append("masked_token_ids")
         if unsupported:
             raise NotImplementedError(
                 f"Metal does not support {', '.join(unsupported)}."
@@ -667,14 +659,7 @@ class MetalPlatform(Platform):
                     f"{DSPARK_DRAFT_QUANTIZATION_KEY} requires method='dspark'"
                 )
 
-        turboquant = config.apply_turboquant(add)
-        if turboquant:
-            logger.info(
-                f"TurboQuant enabled via --additional-config: "
-                f"k_quant={config.k_quant}, v_quant={config.v_quant}"
-            )
-
-        logger.debug("Metal config: %s", config)
+        config = get_config().with_turboquant(add)
 
         speculative_config = vllm_config.speculative_config
         # vLLM moves a plugin's method name to custom_method and sets method to
@@ -699,7 +684,7 @@ class MetalPlatform(Platform):
         modes = active_modes(
             vllm_config,
             backend=backend,
-            turboquant=turboquant,
+            turboquant=config.turboquant,
             serves_diffusion=serves_diffusion,
         )
         refuse_unserved(modes)
@@ -1100,6 +1085,15 @@ class MetalPlatform(Platform):
         # above; spawned engine workers inherit the environment).
         cls._default_mb_per_buffer(vllm_config)
 
+        set_config(config)
+        if config.turboquant:
+            logger.info(
+                f"TurboQuant enabled via --additional-config: "
+                f"k_quant={config.k_quant}, v_quant={config.v_quant}"
+            )
+
+        logger.debug("Metal config: %s", config)
+
         # Log memory configuration
         total_mem = cls.get_device_total_memory()
         available_mem = cls.get_device_available_memory()
@@ -1195,16 +1189,6 @@ class MetalPlatform(Platform):
                 f"--long-prefill-token-threshold ({threshold}) below the "
                 f"canvas_length ({diffusion_config.canvas_length}); raise it "
                 "or leave it unset."
-            )
-        # The decoder's bidirectional canvas needs the mm_prefix kernel or the
-        # recompute, and neither reads a TurboQuant cache: the first denoising
-        # step would fail the engine step. The feature table refuses an engine
-        # that asks for TurboQuant; this reads the process-wide setting, which
-        # an earlier engine may have left on.
-        if get_config().turboquant:
-            raise NotImplementedError(
-                "TurboQuant KV cache is not supported with diffusion models on "
-                'Metal; drop "turboquant" from --additional-config.'
             )
         # The diffusion runtime is text-only. Zero modality limits turn an
         # image/video request into a per-request validation error instead of an
@@ -1339,36 +1323,11 @@ class MetalPlatform(Platform):
         if not model_config:
             return
 
-        # For hybrid models with paged attention, log a warning explaining the
-        # block-size translation mechanism.
-        #
-        # Background:
-        # - vLLM requires block_size=160 (or larger) for hybrid models to satisfy
-        #   page size divisibility validation between SDPA and Mamba layers.
-        #
-        # Solution (PR #235):
-        # - vLLM sees a large block_size (e.g., 144 = 16 * 9) for its scheduler
-        #   validation.
-        # - The Metal kernel uses a translated block_size (16, the kernel sweet
-        #   spot) that it supports.
-        # - Each vLLM block is split into ratio = cache_block_size / kernel_block_size
-        #   kernel blocks. For example, one vLLM block of 144 tokens becomes 9 kernel
-        #   blocks of 16 tokens each.
-        # - The KV cache is reshaped (zero-copy) to match: [num_blocks, 144, ...] →
-        #   [num_blocks*9, 16, ...]. The physical memory layout is unchanged.
-        # - Block tables are expanded so the kernel reads the correct blocks.
-        #
-        # This is a logical transformation only — the computation is identical, just
-        # the kernel sees more, smaller blocks.
         if model_config.is_hybrid:
             logger.warning(
-                "Hybrid model with paged attention enabled. "
-                "Using block-size translation (PR #235) to convert vLLM's large "
-                "block_size to a Metal kernel-compatible size.\n"
-                "  Mechanism: Each vLLM block is split into multiple kernel blocks.\n"
-                "  Example: vLLM block_size=144 → kernel block_size=16 (ratio=9).\n"
-                "  The KV cache is reshaped (zero-copy) and block tables are expanded.\n"
-                "  This is a logical transformation — physical memory is unchanged."
+                "Hybrid model with paged attention enabled. Standard attention "
+                "may split large scheduler pages into smaller logical blocks. "
+                "MLA reads the original scheduler pages directly."
             )
 
         # Delegate the rest to upstream. With our ``_find_non_ssm_backends``

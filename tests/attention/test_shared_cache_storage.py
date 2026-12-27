@@ -93,6 +93,7 @@ def make_storage(num_blocks=4, *, with_state=True):
             for group in groups
         ],
         kv_cache_layout="LBNHC",
+        needs_kv_cache_zeroing=with_state,
     )
     return KVCacheStorage(config)
 

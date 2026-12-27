@@ -5,8 +5,8 @@ edit_uri: edit/main/docs/
 
 theme:
   name: material
-  logo: assets/logos/vllm-logo-only-light.ico
-  favicon: assets/logos/vllm-logo-only-light.ico
+  logo: assets/vllm-metal-favicon.svg
+  favicon: assets/vllm-metal-favicon.svg
   palette:
     - media: "(prefers-color-scheme)"
       toggle:
