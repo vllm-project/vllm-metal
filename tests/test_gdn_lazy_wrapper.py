@@ -34,7 +34,7 @@ def _reset_lazy_gdn_kernels() -> Iterator[None]:
 
 class _LastTokenConv1D:
     def __init__(self, conv_dim: int) -> None:
-        self.weight = mx.ones((conv_dim, 1), dtype=mx.float32)
+        self.weight = mx.broadcast_to(mx.array([0.0, 1.0]), (conv_dim, 2))
 
     def __call__(self, x: mx.array) -> mx.array:
         return x[:, -1:, :]
@@ -368,26 +368,18 @@ class TestGDNPagedAttentionWrapperLazyKernels:
                 inner, layer_idx=0, cache_idx=0, state_cache=_make_state_cache(inner)
             )
 
-    def test_raises_when_no_recurrent_kernel_accepts_the_batch(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Arrange
-        monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    def test_raises_when_no_recurrent_kernel_accepts_the_batch(self) -> None:
         inner = _TinyGDNInner()
-        cache = _make_state_cache(inner)
         wrapper = GDNPagedAttentionWrapper(
-            inner, layer_idx=0, cache_idx=0, state_cache=cache
+            inner, layer_idx=0, cache_idx=0, state_cache=_make_state_cache(inner)
         )
         set_context(
             PagedAttentionContext(
                 slot_mapping=[0],
-                cu_seqlens=[0, 1],
-                state_group_slot_mappings=([0],),
-                num_decode_requests=1,
+                cu_seqlens=[0, 2],  # The prefill span exceeds the one input token.
+                state_slot_mapping=[0],
             )
         )
-
-        # Act / Assert
         try:
             with pytest.raises(RuntimeError, match="No Metal recurrent kernel"):
                 wrapper(mx.ones((1, 1, inner.conv_dim), dtype=mx.float32))
