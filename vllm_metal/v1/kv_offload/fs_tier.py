@@ -16,10 +16,11 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from vllm.config.utils import hash_factors, normalize_value
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
@@ -100,14 +101,6 @@ def layout_signature() -> str:
     return f"tq-{cfg.k_quant}-{cfg.v_quant}"
 
 
-def _overrides_namespace(hf_overrides: Mapping[str, Any] | None) -> str:
-    """Separate disk KV blocks when effective ``hf_overrides`` differ."""
-    if not hf_overrides:
-        return ""
-    canonical = json.dumps(hf_overrides, sort_keys=True, separators=(",", ":")).encode()
-    return "overrides-" + hashlib.sha256(canonical).hexdigest()
-
-
 def _weights_namespace(
     gguf_weights_path: str | None, checkpoint_dir: str | None
 ) -> str:
@@ -154,7 +147,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         checkpoint_dir: str | None = None,
         hybrid_layout: str = "",
         longrope_short: bool = False,
-        hf_overrides: Mapping[str, Any] | None = None,
+        hf_overrides: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
         # kwargs carries the primary tier: primary_kv_view on vLLM 0.35,
@@ -163,6 +156,10 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         # The factory passes the class name; report "fs" like the CUDA path.
         tier_type = "fs"
         store_dir = prepare_root_dir(root_dir)
+        override_dir = ""
+        if hf_overrides:
+            factors = {k: normalize_value(v) for k, v in hf_overrides.items()}
+            override_dir = f"overrides-{hash_factors(factors)}"
         signature = layout_signature()
         if signature:
             store_dir = os.path.join(store_dir, signature)
@@ -180,7 +177,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             root_dir=os.path.join(
                 layout_dir,
                 "longrope-short" if longrope_short else "",
-                _overrides_namespace(hf_overrides),
+                override_dir,
                 _weights_namespace(gguf_weights_path, checkpoint_dir),
             ),
             **kwargs,
