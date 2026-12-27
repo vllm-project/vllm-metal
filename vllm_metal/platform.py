@@ -124,6 +124,9 @@ class MetalPlatform(Platform):
     device_name: str = "cpu"  # PyTorch device name (use CPU for compatibility)
     device_type: str = "cpu"  # PyTorch device type (use CPU for compatibility)
     dispatch_key: str = "CPU"  # PyTorch dispatch key
+    # Metal/MPS does not use TorchInductor; eager avoids Inductor failures on
+    # upstream @torch.compile helpers (e.g. QuantFP8).
+    simple_compile_backend: str = "eager"
 
     # The MLX_MAX_MB_PER_BUFFER value this plugin installed, or ``None`` —
     # distinguishes a plugin default from a user export so reconfiguration
@@ -391,17 +394,13 @@ class MetalPlatform(Platform):
                 for name, enabled in (
                     ("temperature", params.temperature != 0 and cls._mps_speculative),
                     ("bad_words", bool(params.bad_words)),
+                    ("logprob_token_ids", params.logprob_token_ids is not None),
+                    (
+                        "prompt_logprob_token_ids",
+                        params.prompt_logprob_token_ids is not None,
+                    ),
                 )
                 if enabled
-            ]
-            unsupported_controls += [
-                name
-                for name in (
-                    "logprob_token_ids",
-                    "prompt_logprob_token_ids",
-                    "structured_outputs",
-                )
-                if getattr(params, name, None) is not None
             ]
         if unsupported_controls:
             controls = ", ".join(unsupported_controls)
@@ -1305,36 +1304,11 @@ class MetalPlatform(Platform):
         if not model_config:
             return
 
-        # For hybrid models with paged attention, log a warning explaining the
-        # block-size translation mechanism.
-        #
-        # Background:
-        # - vLLM requires block_size=160 (or larger) for hybrid models to satisfy
-        #   page size divisibility validation between SDPA and Mamba layers.
-        #
-        # Solution (PR #235):
-        # - vLLM sees a large block_size (e.g., 144 = 16 * 9) for its scheduler
-        #   validation.
-        # - The Metal kernel uses a translated block_size (16, the kernel sweet
-        #   spot) that it supports.
-        # - Each vLLM block is split into ratio = cache_block_size / kernel_block_size
-        #   kernel blocks. For example, one vLLM block of 144 tokens becomes 9 kernel
-        #   blocks of 16 tokens each.
-        # - The KV cache is reshaped (zero-copy) to match: [num_blocks, 144, ...] →
-        #   [num_blocks*9, 16, ...]. The physical memory layout is unchanged.
-        # - Block tables are expanded so the kernel reads the correct blocks.
-        #
-        # This is a logical transformation only — the computation is identical, just
-        # the kernel sees more, smaller blocks.
         if model_config.is_hybrid:
             logger.warning(
-                "Hybrid model with paged attention enabled. "
-                "Using block-size translation (PR #235) to convert vLLM's large "
-                "block_size to a Metal kernel-compatible size.\n"
-                "  Mechanism: Each vLLM block is split into multiple kernel blocks.\n"
-                "  Example: vLLM block_size=144 → kernel block_size=16 (ratio=9).\n"
-                "  The KV cache is reshaped (zero-copy) and block tables are expanded.\n"
-                "  This is a logical transformation — physical memory is unchanged."
+                "Hybrid model with paged attention enabled. Standard attention "
+                "may split large scheduler pages into smaller logical blocks. "
+                "MLA reads the original scheduler pages directly."
             )
 
         # Delegate the rest to upstream. With our ``_find_non_ssm_backends``

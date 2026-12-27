@@ -170,6 +170,71 @@ inline bool gqa_kv_splits_cover(int kv_splits, int64_t visible_bound) {
   return visible_bound <= int64_t(kv_splits) * 128;
 }
 
+// One SIMD-group matrix kernel per dtype. Page size is a Metal function
+// constant so the cache keeps the scheduler's physical page boundaries.
+inline constexpr int kMlaRank = 512;
+inline constexpr int kMlaRopeDim = 64;
+inline constexpr int kMlaBlockH = 16;
+inline constexpr int kMlaTileKV = 8;
+inline constexpr int kMlaDSplit = 4;
+inline constexpr int kMlaTargetSgsPerCore = 16;
+inline constexpr int kMlaMinSplitLen = 4 * kMlaTileKV;
+inline constexpr int kMlaSplitAlign = 2 * kMlaTileKV;
+inline constexpr int kMlaSgsPerTg = (kMlaBlockH / 8) * kMlaDSplit;
+inline constexpr int kMlaThreads = kMlaSgsPerTg * 32;
+inline constexpr int kMlaReduceThreads = 128;
+
+// Match the function constants in kernels_v2/mla.metal.
+inline constexpr size_t kMlaUseSplitsIndex = 10;
+inline constexpr size_t kMlaAlignedVecIndex = 11;
+inline constexpr size_t kMlaBlockSizeIndex = 12;
+
+inline std::string mla_decode_name(const std::string& dtype) {
+  return "paged_mla_attention_" + dtype +
+      "_kvr" + std::to_string(kMlaRank) +
+      "_pe" + std::to_string(kMlaRopeDim) +
+      "_bh" + std::to_string(kMlaBlockH) +
+      "_tk" + std::to_string(kMlaTileKV) +
+      "_ds" + std::to_string(kMlaDSplit);
+}
+
+inline std::string mla_reduce_name(const std::string& dtype) {
+  return "paged_mla_reduce_" + dtype + "_kvr" + std::to_string(kMlaRank);
+}
+
+inline constexpr int mla_head_tiles(int num_heads) {
+  return (num_heads + kMlaBlockH - 1) / kMlaBlockH;
+}
+
+// A short request contributes only its share of the longest request's work.
+inline int select_mla_split_length(
+    int max_seq_len, int64_t total_ctx_tokens, int num_tokens,
+    int num_heads, int64_t max_slots, int num_kv_splits_override,
+    int gpu_cores, size_t max_shmem_bytes) {
+  const double b_eff = double(total_ctx_tokens) / max_seq_len;
+  // K_smem (16-bit, padded) and S_xchg (float2) in paged_mla_attention.
+  constexpr size_t shmem_bytes =
+      kMlaTileKV * (kMlaRank + kMlaRopeDim + 8) * 2 +
+      kMlaSgsPerTg * (kMlaTileKV / 8) * 32 * 8;
+  // Empty SIMD groups in a partial tile skip the matrix multiplies.
+  // Count useful heads for the work estimate, but launch whole threadgroups.
+  const double head_tiles = std::max(1.0, double(num_heads) / kMlaBlockH);
+  const int tgs_per_core = std::max(1, std::min(
+      kMlaTargetSgsPerCore / kMlaSgsPerTg, int(max_shmem_bytes / shmem_bytes)));
+  const int slots = gpu_cores * tgs_per_core;
+  const int occ_splits = std::max(1, int(slots / (b_eff * head_tiles)));
+  const int work_splits = max_seq_len / kMlaMinSplitLen;
+  // Keep the dense split limit so packing changes no reduction boundaries.
+  const int mem_splits = std::max(1, int(max_slots / num_tokens));
+  const int splits = num_kv_splits_override > 0 ? num_kv_splits_override
+      : std::min({occ_splits, work_splits, mem_splits});
+  if (splits == 1) return max_seq_len;
+
+  const int64_t raw = std::max<int64_t>(
+      (int64_t(max_seq_len) + splits - 1) / splits, kMlaMinSplitLen);
+  return int((raw + kMlaSplitAlign - 1) / kMlaSplitAlign * kMlaSplitAlign);
+}
+
 inline constexpr int kNaxBQ = 64;             // default (token, head) pairs per TG
 inline constexpr int kNaxMaxValueCols = 128;  // <= 64 FP32 accumulator regs/lane
 inline constexpr int kNaxThreads = 128;       // 4 simdgroups x 32 lanes

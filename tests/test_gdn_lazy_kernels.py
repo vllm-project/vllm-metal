@@ -527,6 +527,13 @@ class TestLazyConvDecode:
 
 
 class TestLazyConvPrefill:
+    def test_rejects_empty_history_before_launch(self) -> None:
+        cache = _make_state_cache(conv_kernel_dim=1, conv_dim=1)
+        inner = SimpleNamespace(conv_kernel_size=1, conv1d=_LastTokenConv1D(1))
+        kernels = GDNLazyKernels(conv_prefill_kernel=_RaisingKernel())
+        with pytest.raises(ValueError, match="kernel size"):
+            kernels.try_conv_prefill(mx.ones((1, 2, 1)), inner, cache, 0, [0], [0, 2])
+
     @pytest.mark.parametrize("cu_seqlens", [[0, 2, 5], [0, 1, 3]])
     def test_matches_eager_per_request_conv(self, cu_seqlens: list[int]) -> None:
         # Arrange
@@ -1911,7 +1918,6 @@ class TestGDNLazySharedOwner:
         # Assert
         assert first is second
         assert calls == [
-            "gdn_conv1d_silu_prefill_v2",
             "gdn_recurrent_decode_v2",
             "gdn_recurrent_prefill_v2",
         ]

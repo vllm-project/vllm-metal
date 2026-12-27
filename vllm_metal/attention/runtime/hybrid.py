@@ -38,6 +38,7 @@ from vllm_metal.attention.runtime.hybrid_plan import (
     QSAIndexerGeometry,
     StateKindPlan,
 )
+from vllm_metal.attention.runtime.mla import log_mla_decode_path
 from vllm_metal.attention.state import AlignStateManager
 
 logger = init_logger(__name__)
@@ -63,6 +64,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 f"the {state_family.label!r} state family"
             )
         self._cache = None
+        self._mla_wrappers: list[MLAPagedAttentionWrapper] = []
         self._qsa: tuple[QSAIndexerCache, QSAIndexerGeometry] | None = None
         self._state_caches: tuple[PagedStateCache, ...] = ()
         self._state_manager: AlignStateManager | None = None
@@ -161,6 +163,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         attention_cache = self._require_initialized("patch_model")
         layer_plan = self._hybrid_plan.layers
         state_kinds = self._hybrid_plan.state_kinds
+        mla_wrappers: list[MLAPagedAttentionWrapper] = []
 
         def wrap_attention(layer_idx: int, attn: Any) -> Any:
             cache_idx = layer_plan.attention_cache_index(layer_idx)
@@ -171,14 +174,16 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             if isinstance(attention_cache, MLAPagedLatentCache):
                 if isinstance(attn, MLAPagedAttentionWrapper):
                     attn.rebind_cache(attention_cache, cache_idx=cache_idx)
-                    return attn
-                if is_mla_attention(attn):
-                    return MLAPagedAttentionWrapper(attn, cache_idx, attention_cache)
-                raise RuntimeError(
-                    f"Hybrid patch_model: layer {layer_idx} is an MLA layer in "
-                    f"the hybrid plan but {type(attn).__name__} does not expose "
-                    "the supported MLA interface."
-                )
+                elif is_mla_attention(attn):
+                    attn = MLAPagedAttentionWrapper(attn, cache_idx, attention_cache)
+                else:
+                    raise RuntimeError(
+                        f"Hybrid patch_model: layer {layer_idx} is an MLA layer in "
+                        f"the hybrid plan but {type(attn).__name__} does not expose "
+                        "the supported MLA interface."
+                    )
+                mla_wrappers.append(attn)
+                return attn
             if isinstance(attn, SDPAPagedAttentionWrapper):
                 attn.rebind_cache(
                     attention_cache,
@@ -223,7 +228,12 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         text_model: Any = getattr(model, "language_model", model)
         if callable(getattr(text_model, "_batch_invariant_decode", None)):
             text_model._batch_invariant_decode = None
+        self._mla_wrappers = mla_wrappers
         return patched
+
+    def warm_up(self) -> None:
+        super().warm_up()
+        log_mla_decode_path(self._mla_wrappers)
 
     def _wrap_qsa_attention(
         self,
