@@ -477,6 +477,43 @@ _NATIVE_MM_RULES: dict[
 }
 
 
+def mlx_lm_overrides(model_config: ModelConfig) -> dict[str, Any]:
+    """Select requested settings without replacing MLX checkpoint metadata."""
+    requested = model_config.hf_overrides
+    if not requested:
+        return {}
+    if callable(requested):
+        raise NotImplementedError("Callable hf_overrides are not supported by MLX-LM")
+
+    hf = model_config.hf_config
+    # MLX-LM shallowly updates config.json, so a partial subconfig would erase siblings.
+    if requested.keys() & hf.sub_configs.keys():
+        raise NotImplementedError("MLX-LM only supports top-level hf_overrides")
+
+    resolved = hf.to_dict()
+    overrides = {key: resolved.get(key, value) for key, value in requested.items()}
+    rope = resolved.get("rope_parameters")
+    if rope and requested.keys() & {"rope_parameters", "rope_scaling", "rope_theta"}:
+        _apply_mlx_rope_overrides(overrides, rope)
+    return overrides
+
+
+def _apply_mlx_rope_overrides(overrides: dict[str, Any], rope: dict[str, Any]) -> None:
+    """Llama reads legacy fields and Qwen3 prefers them over rope_parameters."""
+    # A scaling-only override must leave the checkpoint's theta in place.
+    theta = overrides.get("rope_theta", rope.get("rope_theta"))
+    if theta is not None:
+        overrides["rope_theta"] = theta
+        overrides["rope_parameters"] = {**rope, "rope_theta": theta}
+    if "rope_type" in rope:
+        if theta is None:
+            overrides.pop("rope_parameters", None)
+        kind = rope["rope_type"]
+        overrides["rope_scaling"] = (
+            None if kind == "default" else {**rope, "type": kind}
+        )
+
+
 class DefaultModelAdapter(ModelAdapter):
     """Default adapter implementation for known model quirks."""
 
