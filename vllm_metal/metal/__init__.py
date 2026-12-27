@@ -170,38 +170,14 @@ def metal_mla_paged_attention(
     q_pe,
     latent_cache,
     block_tables,
-    context_lens,
+    plan,
     scale: float,
-    max_seq_len: int,
     *,
-    cu_seqlens_q=None,
-    total_ctx_tokens: int = 0,
     head_major_out: bool = False,
-    num_kv_splits: int = 0,
 ):
-    """Paged MLA decode attention (RFC #360).
-
-    Queries are packed by request. Each block table and context length covers
-    the entire request, including new tokens. A missing ``cu_seqlens_q``
-    means one query per request. The optional work estimate counts visible
-    KV rows across all queries. Zero splits selects the native planner.
-    """
-    if cu_seqlens_q is None:
-        import mlx.core as mx
-
-        cu_seqlens_q = mx.arange(q_nope.shape[0] + 1, dtype=mx.int32)
+    """Read the paged latent cache for packed queries using a shared decode plan."""
     return get_ops().mla_paged_attention_primitive(
-        q_nope,
-        q_pe,
-        latent_cache,
-        block_tables,
-        context_lens,
-        cu_seqlens_q,
-        scale,
-        max_seq_len,
-        total_ctx_tokens=total_ctx_tokens,
-        head_major_out=head_major_out,
-        num_kv_splits=num_kv_splits,
+        q_nope, q_pe, latent_cache, block_tables, plan, scale, head_major_out
     )
 
 

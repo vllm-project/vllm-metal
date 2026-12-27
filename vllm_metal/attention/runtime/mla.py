@@ -20,11 +20,8 @@ logger = init_logger(__name__)
 class MLAPagedAttentionRuntime(PagedAttentionRuntimeBase):
     """Paged attention runtime for MLA models.
 
-    Implements the PagedAttentionRuntime protocol. Uses MLX-native
-    scatter/gather (cache I/O only; attention is MLX SDPA by default
-    or an opt-in head-tiled Metal paged MLA kernel, RFC #360) because
-    MLA latents do not fit the standard (num_heads, head_dim) kernel
-    layout.
+    Eligible layers decode directly from the paged latent cache. Prefill
+    and unsupported geometries use MLX SDPA over the same cache.
     """
 
     def __init__(self) -> None:

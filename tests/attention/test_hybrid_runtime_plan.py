@@ -492,12 +492,9 @@ class TestHybridPatchModel:
 
         return runtime, model
 
-    def test_bailing_reports_only_mla_layers_at_warm_up(
-        self, bailing_model, monkeypatch
-    ) -> None:
+    def test_bailing_reports_only_mla_layers_at_warm_up(self, bailing_model) -> None:
         from unittest.mock import patch
 
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
         runtime, model = bailing_model
         runtime.patch_model(model)
         with patch("vllm_metal.attention.runtime.mla.logger.info") as log:

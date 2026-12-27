@@ -57,26 +57,15 @@ inline float mla_frag_row_reduce(float v) {
 
 // ========================================== Stage 1: head-tiled MMA kernel
 //
-// The grid and split scratch index packed queries. Pages and final lengths
-// belong to requests. Each query can see only its own causal prefix.
+// The host computes visibility and compact scratch offsets once per forward.
 struct MlaRow {
   int request;
   uint32_t length;
+  int first_split;
+  int num_splits;
 };
 
-inline MlaRow mla_row(
-    int token, int num_requests, const device int32_t *cu_seqlens_q,
-    const device uint32_t *context_lens, int max_seq_len) {
-  if (num_requests == 0) {
-    return {token, min(context_lens[token], uint32_t(max_seq_len))};
-  }
-  const int req = find_seq_idx(cu_seqlens_q, token, num_requests);
-  const int after = cu_seqlens_q[req + 1] - 1 - token;
-  const int length = int(min(context_lens[req], uint32_t(max_seq_len)));
-  return {req, uint32_t(max(0, length - after))};
-}
-
-// Grid: (head tile, KV split, query token). Adjacent head tiles share KV.
+// Grid: (head tile, active split or unsplit query). Adjacent heads share KV.
 template <typename T, int KV_LORA_RANK, int QK_ROPE_HEAD_DIM,
           int BLOCK_H, int TILE_KV, int D_SPLIT>
 [[kernel, max_total_threads_per_threadgroup((BLOCK_H / 8) * D_SPLIT * 32)]]
@@ -88,23 +77,20 @@ void paged_mla_attention(
     device const T *q_pe [[buffer(4)]],
     device const T *latent_cache [[buffer(5)]],
     device const uint32_t *block_tables [[buffer(6)]],
-    device const uint32_t *context_lens [[buffer(7)]],
+    device const MlaRow *rows [[buffer(7)]],
     const constant int32_t &num_heads [[buffer(8)]],
     const constant int32_t &max_num_blocks_per_seq [[buffer(9)]],
-    const constant int32_t &max_seq_len [[buffer(10)]],
-    const constant int32_t &num_kv_splits [[buffer(11)]],
-    const constant int32_t &split_len [[buffer(12)]],
-    const constant float &scale [[buffer(13)]],
-    const constant int64_t &stride_page [[buffer(14)]],
-    const constant int64_t &stride_token [[buffer(15)]],
-    const constant int64_t &stride_qn_tok [[buffer(16)]],
-    const constant int64_t &stride_qn_head [[buffer(17)]],
-    const constant int64_t &stride_qp_tok [[buffer(18)]],
-    const constant int64_t &stride_qp_head [[buffer(19)]],
-    const constant int64_t &stride_o_tok [[buffer(20)]],
-    const constant int64_t &stride_o_head [[buffer(21)]],
-    device const int32_t *cu_seqlens_q [[buffer(22)]],
-    const constant int32_t &num_requests [[buffer(23)]],
+    device const int32_t *split_tokens [[buffer(10), function_constant(mla_use_splits)]],
+    const constant int32_t &split_len [[buffer(11)]],
+    const constant float &scale [[buffer(12)]],
+    const constant int64_t &stride_page [[buffer(13)]],
+    const constant int64_t &stride_token [[buffer(14)]],
+    const constant int64_t &stride_qn_tok [[buffer(15)]],
+    const constant int64_t &stride_qn_head [[buffer(16)]],
+    const constant int64_t &stride_qp_tok [[buffer(17)]],
+    const constant int64_t &stride_qp_head [[buffer(18)]],
+    const constant int64_t &stride_o_tok [[buffer(19)]],
+    const constant int64_t &stride_o_head [[buffer(20)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
@@ -134,22 +120,12 @@ void paged_mla_attention(
   threadgroup float2 S_xchg[ROW_SGS * D_SPLIT * TK * 32];
 
   const int head_block = int(tgp.x);
-  const int split_id = int(tgp.y);
-  const int token_idx = int(tgp.z);
-
-  const MlaRow row =
-      mla_row(token_idx, num_requests, cu_seqlens_q, context_lens, max_seq_len);
-  const uint32_t ctx_len = row.length;
-  const uint64_t split_len_u = uint64_t(uint32_t(split_len));
-  const uint64_t split_start_u =
-      mla_use_splits ? uint64_t(uint32_t(split_id)) * split_len_u : 0ull;
-  if (mla_use_splits && split_start_u >= uint64_t(ctx_len)) {
-    return;
-  }
-  const uint32_t split_start = uint32_t(split_start_u);
-  const uint32_t split_end = mla_use_splits
-      ? uint32_t(min(split_start_u + split_len_u, uint64_t(ctx_len)))
-      : ctx_len;
+  const int work = int(tgp.y);
+  const int token_idx = mla_use_splits ? split_tokens[work] : work;
+  const MlaRow row = rows[token_idx];
+  const int split_id = work - row.first_split;
+  const uint32_t split_start = mla_use_splits ? uint32_t(split_id * split_len) : 0;
+  const uint32_t split_end = min(split_start + uint32_t(split_len), row.length);
 
   const float scale_log2 = scale * M_LOG2E_F;
   const int row_sg = int(sg) / D_SPLIT;
@@ -401,7 +377,7 @@ void paged_mla_attention(
       }
     } else {
       const int64_t slot =
-          (int64_t(token_idx) * num_heads + head) * num_kv_splits + split_id;
+          int64_t(row.first_split) * num_heads + head * row.num_splits + split_id;
       device float *mo = mid_out + slot * KV_LORA_RANK;
 #pragma unroll
       for (int d = 0; d < TD_NOPE; ++d) {
@@ -427,15 +403,10 @@ void paged_mla_reduce(
     device T *out [[buffer(0)]],
     device const float *mid_out [[buffer(1)]],
     device const float *mid_lse [[buffer(2)]],
-    device const uint32_t *context_lens [[buffer(3)]],
+    device const MlaRow *rows [[buffer(3)]],
     const constant int32_t &num_heads [[buffer(4)]],
-    const constant int32_t &max_seq_len [[buffer(5)]],
-    const constant int32_t &num_kv_splits [[buffer(6)]],
-    const constant int32_t &split_len [[buffer(7)]],
-    const constant int64_t &stride_o_tok [[buffer(8)]],
-    const constant int64_t &stride_o_head [[buffer(9)]],
-    device const int32_t *cu_seqlens_q [[buffer(10)]],
-    const constant int32_t &num_requests [[buffer(11)]],
+    const constant int64_t &stride_o_tok [[buffer(5)]],
+    const constant int64_t &stride_o_head [[buffer(6)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
@@ -445,13 +416,8 @@ void paged_mla_reduce(
   const int head = int(tgp.x);
   const int token_idx = int(tgp.y);
 
-  const MlaRow row =
-      mla_row(token_idx, num_requests, cu_seqlens_q, context_lens, max_seq_len);
-  const uint32_t ctx_len = row.length;
-  const int num_active =
-      (ctx_len > 0u)
-          ? min(num_kv_splits, int((ctx_len - 1u) / uint32_t(split_len) + 1u))
-          : 0;
+  const MlaRow row = rows[token_idx];
+  const int num_active = row.num_splits;
 
   constexpr int kVecCols = KV_LORA_RANK / 4;
   device T *out_base =
@@ -469,7 +435,8 @@ void paged_mla_reduce(
     return;
   }
 
-  const int64_t lse_base = (int64_t(token_idx) * num_heads + head) * num_kv_splits;
+  const int64_t lse_base =
+      int64_t(row.first_split) * num_heads + head * num_active;
 
   // Pass 1: FP32 log2-LSE global max and denominator inside each 32-lane
   // simdgroup.
@@ -518,30 +485,27 @@ void paged_mla_reduce(
                        "_ds" #d_split)]] [[kernel]]                           \
   void paged_mla_attention<type, kv_lora_rank, qk_rope_head_dim,              \
                            block_h, tile_kv, d_split>(                        \
-      device type *out [[buffer(0), function_constant(mla_direct_out)]],       \
-      device float *mid_out [[buffer(1), function_constant(mla_use_splits)]],  \
-      device float *mid_lse [[buffer(2), function_constant(mla_use_splits)]],  \
-      device const type *q_nope [[buffer(3)]],                                 \
-      device const type *q_pe [[buffer(4)]],                                   \
-      device const type *latent_cache [[buffer(5)]],                           \
-      device const uint32_t *block_tables [[buffer(6)]],                       \
-      device const uint32_t *context_lens [[buffer(7)]],                       \
-      const constant int32_t &num_heads [[buffer(8)]],                         \
-      const constant int32_t &max_num_blocks_per_seq [[buffer(9)]],            \
-      const constant int32_t &max_seq_len [[buffer(10)]],                      \
-      const constant int32_t &num_kv_splits [[buffer(11)]],                    \
-      const constant int32_t &split_len [[buffer(12)]],                        \
-      const constant float &scale [[buffer(13)]],                              \
-      const constant int64_t &stride_page [[buffer(14)]],                      \
-      const constant int64_t &stride_token [[buffer(15)]],                     \
-      const constant int64_t &stride_qn_tok [[buffer(16)]],                    \
-      const constant int64_t &stride_qn_head [[buffer(17)]],                   \
-      const constant int64_t &stride_qp_tok [[buffer(18)]],                    \
-      const constant int64_t &stride_qp_head [[buffer(19)]],                   \
-      const constant int64_t &stride_o_tok [[buffer(20)]],                     \
-      const constant int64_t &stride_o_head [[buffer(21)]],                    \
-      device const int32_t *cu_seqlens_q [[buffer(22)]],                       \
-      const constant int32_t &num_requests [[buffer(23)]],                     \
+      device type *out [[buffer(0), function_constant(mla_direct_out)]],         \
+      device float *mid_out [[buffer(1), function_constant(mla_use_splits)]],    \
+      device float *mid_lse [[buffer(2), function_constant(mla_use_splits)]],    \
+      device const type *q_nope [[buffer(3)]],                                   \
+      device const type *q_pe [[buffer(4)]],                                     \
+      device const type *latent_cache [[buffer(5)]],                             \
+      device const uint32_t *block_tables [[buffer(6)]],                         \
+      device const MlaRow *rows [[buffer(7)]],                                   \
+      const constant int32_t &num_heads [[buffer(8)]],                           \
+      const constant int32_t &max_num_blocks_per_seq [[buffer(9)]],              \
+      device const int32_t *split_tokens [[buffer(10), function_constant(mla_use_splits)]], \
+      const constant int32_t &split_len [[buffer(11)]],                          \
+      const constant float &scale [[buffer(12)]],                                \
+      const constant int64_t &stride_page [[buffer(13)]],                        \
+      const constant int64_t &stride_token [[buffer(14)]],                       \
+      const constant int64_t &stride_qn_tok [[buffer(15)]],                      \
+      const constant int64_t &stride_qn_head [[buffer(16)]],                     \
+      const constant int64_t &stride_qp_tok [[buffer(17)]],                      \
+      const constant int64_t &stride_qp_head [[buffer(18)]],                     \
+      const constant int64_t &stride_o_tok [[buffer(19)]],                       \
+      const constant int64_t &stride_o_head [[buffer(20)]],                      \
       uint3 tgp [[threadgroup_position_in_grid]],                              \
       ushort sg [[simdgroup_index_in_threadgroup]],                            \
       ushort lane [[thread_index_in_simdgroup]]);
@@ -549,18 +513,13 @@ void paged_mla_reduce(
 #define instantiate_mla_reduce(type, kv_lora_rank)                             \
   template [[host_name("paged_mla_reduce_" #type "_kvr" #kv_lora_rank)]]       \
   [[kernel]] void paged_mla_reduce<type, kv_lora_rank>(                        \
-      device type *out [[buffer(0)]],                                          \
-      device const float *mid_out [[buffer(1)]],                               \
-      device const float *mid_lse [[buffer(2)]],                               \
-      device const uint32_t *context_lens [[buffer(3)]],                       \
-      const constant int32_t &num_heads [[buffer(4)]],                         \
-      const constant int32_t &max_seq_len [[buffer(5)]],                       \
-      const constant int32_t &num_kv_splits [[buffer(6)]],                     \
-      const constant int32_t &split_len [[buffer(7)]],                         \
-      const constant int64_t &stride_o_tok [[buffer(8)]],                      \
-      const constant int64_t &stride_o_head [[buffer(9)]],                     \
-      device const int32_t *cu_seqlens_q [[buffer(10)]],                       \
-      const constant int32_t &num_requests [[buffer(11)]],                     \
+      device type *out [[buffer(0)]],                                            \
+      device const float *mid_out [[buffer(1)]],                                 \
+      device const float *mid_lse [[buffer(2)]],                                 \
+      device const MlaRow *rows [[buffer(3)]],                                   \
+      const constant int32_t &num_heads [[buffer(4)]],                           \
+      const constant int64_t &stride_o_tok [[buffer(5)]],                        \
+      const constant int64_t &stride_o_head [[buffer(6)]],                       \
       uint3 tgp [[threadgroup_position_in_grid]],                              \
       ushort tid [[thread_index_in_threadgroup]],                              \
       ushort lane [[thread_index_in_simdgroup]]);

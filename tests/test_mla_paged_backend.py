@@ -678,11 +678,9 @@ class TestDecodePathLog:
         self,
         monkeypatch: pytest.MonkeyPatch,
         *,
-        kernel_env: bool,
         kv_lora_rank: int = _KERNEL_KV_RANK,
         patches: int = 1,
     ) -> list[str]:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", kernel_env)
         inners = [_KernelDimsAbsorbedInner() for _ in range(2)]
         for inner in inners:
             inner.kv_lora_rank = kv_lora_rank
@@ -703,31 +701,16 @@ class TestDecodePathLog:
         return [call.args[0] % call.args[1:] for call in info.call_args_list]
 
     def test_logs_the_kernel(self, monkeypatch) -> None:
-        lines = self._warm_up(monkeypatch, kernel_env=True)
+        lines = self._warm_up(monkeypatch)
 
         assert (
             "Metal: MLA decode rows (pure and mixed batches) take the "
             "paged MLA Metal kernel"
         ) in lines
 
-    def test_logs_the_env_switch_when_off(self, monkeypatch) -> None:
-        lines = self._warm_up(monkeypatch, kernel_env=False)
-
-        assert (
-            "Metal: MLA decode rows take the MLX SDPA path on 2 of 2 layers "
-            "(VLLM_METAL_MLA_KERNEL is off)"
-        ) in lines
-
-    def test_a_repatch_counts_each_layer_once(self, monkeypatch) -> None:
-        lines = self._warm_up(monkeypatch, kernel_env=False, patches=2)
-
-        assert (
-            "Metal: MLA decode rows take the MLX SDPA path on 2 of 2 layers "
-            "(VLLM_METAL_MLA_KERNEL is off)"
-        ) in lines
-
-    def test_logs_the_shape_the_kernel_lacks(self, monkeypatch) -> None:
-        lines = self._warm_up(monkeypatch, kernel_env=True, kv_lora_rank=256)
+    @pytest.mark.parametrize("patches", [1, 2])
+    def test_logs_each_unsupported_layer_once(self, monkeypatch, patches) -> None:
+        lines = self._warm_up(monkeypatch, kv_lora_rank=256, patches=patches)
 
         assert (
             "Metal: MLA decode rows take the MLX SDPA path on 2 of 2 layers "
@@ -736,24 +719,9 @@ class TestDecodePathLog:
 
 
 class TestMLAKernelRouting:
-    """Focused tests for the env-gated paged MLA kernel fast path.
-    Each test exercises one admission rule of ``_can_use_kernel`` —
-    no exhaustive cell sweeps. Per the alignment with reviewers on
-    ``Ship one kernel, prove it wins'', the kernel routing is a
-    single boolean gate, not a multi-variant priority chain."""
+    """Automatic dispatch checks layout and cache geometry."""
 
-    def test_env_off_rejects(self, monkeypatch) -> None:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", False)
-        wrapper = _make_kernel_dims_wrapper()
-        assert (
-            wrapper._can_use_kernel(
-                wrapper._inner, wrapper._mla_latent_cache, _make_decode_ctx()
-            )
-            is False
-        )
-
-    def test_env_on_accepts(self, monkeypatch) -> None:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    def test_compatible_layer_uses_kernel(self) -> None:
         wrapper = _make_kernel_dims_wrapper()
         assert (
             wrapper._can_use_kernel(
@@ -763,8 +731,7 @@ class TestMLAKernelRouting:
         )
 
     @pytest.mark.parametrize("padded", [False, True])
-    def test_shared_cache_accepts_strided_pages(self, monkeypatch, padded) -> None:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    def test_shared_cache_accepts_strided_pages(self, padded) -> None:
         runtime = HybridPagedAttentionRuntime(
             hybrid_plan=make_bailing_hybrid_plan(2, head_dim=128 if padded else 4),
             dtype=mx.float16,
@@ -779,8 +746,7 @@ class TestMLAKernelRouting:
             wrapper._can_use_kernel(wrapper._inner, cache, _make_decode_ctx()) is True
         )
 
-    def test_non_strided_cache_rejects(self, monkeypatch) -> None:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    def test_non_strided_cache_rejects(self) -> None:
         wrapper = _make_kernel_dims_wrapper()
         wrapper._mla_latent_cache.has_strided_pages = False
         assert (
@@ -790,10 +756,9 @@ class TestMLAKernelRouting:
             is False
         )
 
-    def test_non_absorbed_rejects(self, monkeypatch) -> None:
+    def test_non_absorbed_rejects(self) -> None:
         """Inner without embed_q / unembed_out (kv_b_proj-style models
         like MiniCPM3) is not routed through the absorbed-MLA kernel."""
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
         cache = MLAPagedLatentCache(
             num_layers=1,
             latent_dim=_KERNEL_KV_RANK + _KERNEL_ROPE_DIM,
@@ -811,8 +776,7 @@ class TestMLAKernelRouting:
             is False
         )
 
-    def test_wrong_kv_lora_rank_rejects(self, monkeypatch) -> None:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    def test_wrong_kv_lora_rank_rejects(self) -> None:
         wrapper = _make_kernel_dims_wrapper()
         wrapper._inner.kv_lora_rank = 256  # not 512
         assert (
@@ -822,8 +786,7 @@ class TestMLAKernelRouting:
             is False
         )
 
-    def test_wrong_qk_rope_head_dim_rejects(self, monkeypatch) -> None:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    def test_wrong_qk_rope_head_dim_rejects(self) -> None:
         wrapper = _make_kernel_dims_wrapper()
         wrapper._inner.qk_rope_head_dim = 32  # not 64
         assert (
@@ -833,8 +796,7 @@ class TestMLAKernelRouting:
             is False
         )
 
-    def test_unsupported_block_size_rejects(self, monkeypatch) -> None:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    def test_unsupported_block_size_rejects(self) -> None:
         wrapper = _make_kernel_dims_wrapper(block_size=12)  # a tile would span pages
         assert (
             wrapper._can_use_kernel(
@@ -843,8 +805,7 @@ class TestMLAKernelRouting:
             is False
         )
 
-    def test_unsupported_dtype_rejects(self, monkeypatch) -> None:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    def test_unsupported_dtype_rejects(self) -> None:
         wrapper = _make_kernel_dims_wrapper(dtype=mx.float32)
         assert (
             wrapper._can_use_kernel(
@@ -853,9 +814,8 @@ class TestMLAKernelRouting:
             is False
         )
 
-    def test_multi_token_query_rejects(self, monkeypatch) -> None:
+    def test_multi_token_query_rejects(self) -> None:
         """A multi-token prefill stays on the prefill path."""
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
         wrapper = _make_kernel_dims_wrapper()
         prefill_ctx = SimpleNamespace(
             context_lens=[16],
@@ -877,8 +837,7 @@ class TestSharedStorageRuntime:
     def _make_backend(self) -> MLAPagedAttentionRuntime:
         return initialize_mla_runtime(6, num_layers=2)
 
-    def test_binds_dense_views_the_kernel_admits(self, monkeypatch) -> None:
-        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_MLA_KERNEL", True)
+    def test_binds_dense_views_the_kernel_admits(self) -> None:
         backend = self._make_backend()
         cache = backend._cache
 
@@ -1034,17 +993,13 @@ class TestMLAPerForwardMetadata:
 
         assert len(calls) == 2
         first, second = calls
-        for key in ("block_tables", "context_lens", "cu_seqlens_q"):
-            assert second[key] is first[key]
-        assert first["max_seq_len"] == 20
-        assert first["total_ctx_tokens"] == 5 + 18 + 19 + 20
+        assert second["block_tables"] is first["block_tables"]
+        assert second["plan"] is first["plan"]
         assert first["head_major_out"] is True
 
         block_tables = first["block_tables"]
         assert block_tables.dtype == mx.int32
         assert block_tables.tolist() == [[0, 0], [1, 2]]
-        assert first["context_lens"].dtype == mx.uint32
-        assert first["context_lens"].tolist() == [5, 20]
 
     def test_fresh_context_rebuilds(self) -> None:
         inner = _MinimalMLAInner()
