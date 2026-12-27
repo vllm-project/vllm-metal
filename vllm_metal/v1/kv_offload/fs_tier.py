@@ -18,8 +18,9 @@ import stat
 import time
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from vllm.config.utils import hash_factors, normalize_value
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
@@ -146,6 +147,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         checkpoint_dir: str | None = None,
         hybrid_layout: str = "",
         longrope_short: bool = False,
+        hf_overrides: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
         # kwargs carries the primary tier: primary_kv_view on vLLM 0.35,
@@ -154,6 +156,10 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         # The factory passes the class name; report "fs" like the CUDA path.
         tier_type = "fs"
         store_dir = prepare_root_dir(root_dir)
+        override_dir = ""
+        if hf_overrides:
+            factors = {k: normalize_value(v) for k, v in hf_overrides.items()}
+            override_dir = f"overrides-{hash_factors(factors)}"
         signature = layout_signature()
         if signature:
             store_dir = os.path.join(store_dir, signature)
@@ -171,6 +177,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             root_dir=os.path.join(
                 layout_dir,
                 "longrope-short" if longrope_short else "",
+                override_dir,
                 _weights_namespace(gguf_weights_path, checkpoint_dir),
             ),
             **kwargs,

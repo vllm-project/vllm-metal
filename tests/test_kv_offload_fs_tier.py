@@ -242,11 +242,18 @@ def test_restart_restores_only_the_loaded_weights(
     alias.symlink_to(q4)
     key = _key(b"same prompt")
 
-    def restart(weights: Path, expected: LookupResult) -> None:
+    def restart(
+        weights: Path,
+        expected: LookupResult,
+        *,
+        hf_overrides: dict[str, object] | None = None,
+    ) -> None:
         if checkpoint == "gguf":
-            source = {"gguf_weights_path": str(weights)}
+            source: dict[str, object] = {"gguf_weights_path": str(weights)}
         else:
             source = {"checkpoint_dir": str(weights.parent)}
+        if hf_overrides is not None:
+            source["hf_overrides"] = hf_overrides
         tier = _tier(tmp_path, **source)
         try:
             assert _lookup(tier, key, ReqContext(req_id="probe")) is expected
@@ -259,6 +266,16 @@ def test_restart_restores_only_the_loaded_weights(
         restart(weights, LookupResult.MISS)
     for weights in (alias, q8):
         restart(weights, LookupResult.HIT)
+    # Changing hf_overrides isolates disk blocks on the same weights;
+    # identical overrides (regardless of key order) restore them.
+    restart(
+        q8, LookupResult.MISS, hf_overrides={"rms_norm_eps": 0.5, "rope_theta": 50000}
+    )
+    restart(
+        q8, LookupResult.HIT, hf_overrides={"rope_theta": 50000, "rms_norm_eps": 0.5}
+    )
+    restart(q8, LookupResult.MISS, hf_overrides={"rms_norm_eps": 0.25})
+    restart(q8, LookupResult.HIT)
     q8.replace(q4)
     restart(alias, LookupResult.MISS)
     before = q4.stat()
@@ -534,8 +551,9 @@ def test_store_cap_seeds_from_a_previous_run(tmp_path: Path) -> None:
     [
         ({"hybrid_layout": "old-layout"}, {"hybrid_layout": "new-layout"}),
         ({}, {"longrope_short": True}),
+        ({}, {"hf_overrides": {"rms_norm_eps": 0.5}}),
     ],
-    ids=["hybrid", "longrope"],
+    ids=["hybrid", "longrope", "hf_overrides"],
 )
 def test_layout_change_keeps_previous_files_under_the_cap(
     tmp_path: Path, old: dict[str, object], new: dict[str, object]
