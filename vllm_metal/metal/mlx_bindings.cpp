@@ -494,13 +494,20 @@ NB_MODULE(_paged_ops, m) {
       "Diagnostic surface for routing tests; empty "
       "when diagnostics are disabled, cleared or before the first recorded eval.");
 
+  nb::class_<MlaDecodePlan>(m, "MlaDecodePlan")
+      .def_ro("num_heads", &MlaDecodePlan::num_heads)
+      .def_prop_ro("scratch_slots", [](const MlaDecodePlan& plan) {
+        return plan.split_tokens ? plan.split_tokens->shape(0) : 0;
+      });
+  m.def("mla_decode_plan", &mla_decode_plan,
+        nb::arg("context_lens"), nb::arg("cu_seqlens_q"),
+        nb::arg("num_heads"), nb::arg("num_kv_splits") = 0,
+        "Plan compact MLA splits from per-request host lengths and query offsets.");
   m.def("mla_paged_attention_primitive", &mla_paged_attention_primitive_fn,
-        nb::arg("q_nope"), nb::arg("q_pe"),
-        nb::arg("latent_cache"),
-        nb::arg("block_tables"), nb::arg("context_lens"),
-        nb::arg("cu_seqlens_q"),
-        nb::arg("block_size"), nb::arg("scale"),
-        nb::arg("heads_per_tg") = 1,
-        "Return a lazy MLA attention array.");
+        nb::arg("q_nope"), nb::arg("q_pe"), nb::arg("latent_cache"),
+        nb::arg("block_tables"), nb::arg("plan"), nb::arg("scale"),
+        nb::arg("head_major_out") = false,
+        nb::call_guard<nb::gil_scoped_release>(),
+        "Return a lazy head-tiled MLA paged decode attention array.");
 
 }

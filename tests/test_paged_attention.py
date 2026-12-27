@@ -310,11 +310,7 @@ class TestPrepare:
         assert ctx.max_decode_context_len == 10
 
     def test_prepare_unified_expands_window_when_merge_disabled(self):
-        # merge_verify_windows=False restores the expanded per-token layout
-        # for models the window path does not serve (MLA native decode,
-        # hybrid GDN layers, heads past PA_WINDOW_MAX_HEAD_SIZE): one
-        # single-token segment per window row, byte-for-byte the
-        # pre-window-mode metadata.
+        # Ineligible models still need one segment per verification token.
         prepare_unified(
             [([5, 6, 7], 7, 3)], [], block_size=4, merge_verify_windows=False
         )

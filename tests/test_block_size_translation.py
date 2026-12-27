@@ -9,7 +9,6 @@ kernel-compatible block sizes (8, 16, 32).
 from __future__ import annotations
 
 import re
-from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -22,7 +21,7 @@ from vllm_metal.attention.context import (
     prepare_unified,
 )
 from vllm_metal.attention.impls.sdpa import _kernel_metadata
-from vllm_metal.metal.constants import KERNEL_BLOCK_SIZES, MLA_KERNEL_BLOCK_SIZES
+from vllm_metal.metal.constants import KERNEL_BLOCK_SIZES
 
 
 class TestPickKernelBlockSize:
@@ -169,131 +168,6 @@ class TestKernelMetadataMemo:
         assert m1.block_tables.tolist() == [[77, 78]]
 
 
-class TestMLAKernelBlockSizes:
-    """MLA_KERNEL_BLOCK_SIZES is the Python-side copy of the block sizes the
-    mla.metal single-pass kernel is instantiated for — drift between them
-    means the admission check admits a block size with no compiled kernel
-    (or rejects one that exists).  Parse the instantiate_mla calls and keep
-    the two in lockstep."""
-
-    _MLA_METAL = (
-        Path(__file__).resolve().parent.parent
-        / "vllm_metal"
-        / "metal"
-        / "kernels_v2"
-        / "mla.metal"
-    )
-    _MLA_OPS = (
-        Path(__file__).resolve().parent.parent / "vllm_metal" / "metal" / "mla.cpp"
-    )
-    _PAGED_ATTENTION_OPS = _MLA_OPS.with_name("paged_attention.cpp")
-
-    def _instantiations(self) -> set[tuple[str, int, int, int, int, int, int]]:
-        """The full (type, kvr, pe, bs, g, nt, ps) tuple per call site.
-
-        ``instantiate_mla(type, kv_lora_rank, qk_rope_head_dim, block_size,
-        heads_per_tg, num_threads, partition_size)`` — a call at the start
-        of a line; the #define and comments are excluded by that anchor.
-        """
-        src = self._MLA_METAL.read_text()
-        rows = {
-            (m.group(1), *map(int, m.groups()[1:]))
-            for m in re.finditer(
-                r"^instantiate_mla\(\s*(\w+),\s*(\d+),\s*(\d+),\s*(\d+),"
-                r"\s*(\d+),\s*(\d+),\s*(\d+)\s*\)",
-                src,
-                re.M,
-            )
-        }
-        assert rows, "no instantiate_mla call sites found in mla.metal"
-        return rows
-
-    @staticmethod
-    def _fn_body(src: str, signature: str) -> str:
-        """One top-level C++ function body: signature to its column-0 ``}``."""
-        start = src.index(signature)
-        return src[start : src.index("\n}\n", start)]
-
-    def _gate_rows(self) -> list[tuple[int, int, int, int, int, int]]:
-        """The (kvr, pe, bs, g, nt, ps) rows of the shared spec table.
-
-        ``kMlaKernelSpecs`` in mla.cpp is the single source of truth
-        the dispatch gate validates against — one ``{kvr, pe, bs, g, nt,
-        ps}`` row per instantiated shape. A list (not a set) so duplicate
-        rows stay visible to the geometry-uniqueness check.
-        """
-        cpp = self._MLA_OPS.read_text()
-        table = cpp[cpp.index("kMlaKernelSpecs") :]
-        rows = [
-            tuple(int(v) for v in m.groups())
-            for m in re.finditer(
-                r"\{\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,"
-                r"\s*(\d+)\s*,\s*(\d+)\s*\}",
-                table[: table.index("};")],
-            )
-        ]
-        assert rows, "could not parse the kMlaKernelSpecs table"
-        return rows
-
-    def test_matches_mla_metal_instantiations(self):
-        instantiated = {bs for _, _, _, bs, _, _, _ in self._instantiations()}
-        assert instantiated == set(MLA_KERNEL_BLOCK_SIZES)
-
-    def test_instantiations_match_the_cpp_dispatch_gate(self):
-        """Every instantiated specialization must be dispatchable.
-
-        ``dispatch_mla_paged_attention`` admits only the
-        (kv_lora_rank, qk_rope_head_dim, block_size, heads_per_tg,
-        num_threads, partition_size) rows in ``kMlaKernelSpecs``; an
-        instantiation beyond the table compiles dead binary and a table
-        row without an instantiation throws at runtime. The call sites
-        must be exactly the table's admitted space.
-        """
-        cpp = self._MLA_OPS.read_text()
-
-        # mla_validate_t_dtypes admits only fp16/bf16 for the T buffers; map
-        # them through dtype_to_metal to the instantiated type names.
-        dtype_map = dict(
-            re.findall(
-                r'case (\w+):\s*return "(\w+)";',
-                self._fn_body(
-                    self._PAGED_ATTENTION_OPS.read_text(),
-                    "std::string dtype_to_metal",
-                ),
-            )
-        )
-        gate_dtypes = {
-            dtype_map[d]
-            for d in re.findall(
-                r"expected != (\w+)",
-                self._fn_body(cpp, "static void mla_validate_t_dtypes"),
-            )
-        }
-        assert gate_dtypes, "could not parse the C++ dtype gate"
-
-        expected = {(t, *row) for t in gate_dtypes for row in self._gate_rows()}
-        assert self._instantiations() == expected
-
-    def test_python_g_picker_stays_inside_the_gate(self):
-        """_pick_heads_per_tg may only return G values the gate maps."""
-        from vllm_metal.attention.impls.mla import MLAPagedAttentionWrapper
-
-        admitted = {g for _, _, _, g, _, _ in self._gate_rows()}
-        picked = {
-            MLAPagedAttentionWrapper._pick_heads_per_tg(num_heads, batch)
-            for num_heads in range(1, 65)
-            for batch in (1, 2, 8, 32)
-        }
-        assert picked <= admitted
-
-    def test_each_geometry_selects_one_table_row(self):
-        """dispatch_mla_paged_attention takes the first kMlaKernelSpecs row
-        whose (kv_lora_rank, qk_rope_head_dim, block_size, heads_per_tg)
-        matches; a second row with the same geometry could never dispatch."""
-        geometries = Counter(row[:4] for row in self._gate_rows())
-        assert geometries and max(geometries.values()) == 1, geometries
-
-
 class TestNaxKernelInstantiations:
     """The NAX prefill gate and its kernel instantiations cannot drift.
 
@@ -311,7 +185,13 @@ class TestNaxKernelInstantiations:
         / "kernels_v2"
         / "pagedattention_nax.metal"
     )
-    _PAGED_ATTENTION_OPS = TestMLAKernelBlockSizes._PAGED_ATTENTION_OPS
+    _PAGED_ATTENTION_OPS = _NAX_METAL.parents[1] / "paged_attention.cpp"
+
+    @staticmethod
+    def _fn_body(src: str, signature: str) -> str:
+        """One top-level C++ function body up to its closing brace."""
+        start = src.index(signature)
+        return src[start : src.index("\n}\n", start)]
 
     def _instantiations(self) -> set[tuple[str, int, int]]:
         """The (metal-type, head_size, block_size) rows the library compiles.
@@ -341,14 +221,14 @@ class TestNaxKernelInstantiations:
 
     def test_instantiations_match_the_cpp_gate(self) -> None:
         cpp = self._PAGED_ATTENTION_OPS.read_text()
-        gate = TestMLAKernelBlockSizes._fn_body(cpp, "static bool nax_eligible")
+        gate = self._fn_body(cpp, "static bool nax_eligible")
 
         head_sizes = {int(v) for v in re.findall(r"head_size == (\d+)", gate)}
         block_sizes = {int(v) for v in re.findall(r"block_size == (\d+)", gate)}
         dtype_map = dict(
             re.findall(
                 r'case (\w+):\s*return "(\w+)";',
-                TestMLAKernelBlockSizes._fn_body(cpp, "std::string dtype_to_metal"),
+                self._fn_body(cpp, "std::string dtype_to_metal"),
             )
         )
         gate_dtypes = {dtype_map[d] for d in re.findall(r"dtype == (\w+)", gate)}
