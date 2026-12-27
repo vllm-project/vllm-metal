@@ -120,40 +120,18 @@ fetch_release_vllm_tag() {
   printf '%s\n' "$metadata"
 }
 
-# Print the URL of vLLM's prebuilt macOS arm64 wheel from a GitHub release
-# payload on stdin. The wheel's Python tag differs between vLLM releases.
-extract_vllm_wheel_url() {
-  VLLM_VERSION="$1" python -c '
-import json
-import os
-import re
-import sys
-
-version = re.escape(os.environ["VLLM_VERSION"])
-pattern = re.compile(rf"vllm-{version}\+cpu-cp3\d+-abi3-macosx_\d+_\d+_arm64\.whl")
-for asset in json.load(sys.stdin).get("assets", []):
-    if pattern.fullmatch(asset.get("name") or ""):
-        print(asset.get("browser_download_url", ""))
-        break
-'
-}
-
 install_vllm() {
   local vllm_release_tag="$1"
   local vllm_version="${vllm_release_tag#v}"
-  local release_url="https://api.github.com/repos/vllm-project/vllm/releases/tags/${vllm_release_tag}"
-  local release_data vllm_wheel_url
+  local download_url="https://github.com/vllm-project/vllm/releases/download/${vllm_release_tag}"
+  local version_major version_minor _version_patch python_tag=cp311
 
-  if ! release_data=$(curl -fsSL "$release_url"); then
-    error "Failed to fetch vLLM ${vllm_release_tag} release information."
-    echo "Please check your internet connection and try again." >&2
-    exit 1
+  # vLLM 0.36 switched the macOS arm64 wheel from cp38 to cp311.
+  IFS=. read -r version_major version_minor _version_patch <<< "$vllm_version"
+  if (( 10#$version_major == 0 && 10#$version_minor < 36 )); then
+    python_tag=cp38
   fi
-  vllm_wheel_url=$(printf '%s' "$release_data" | extract_vllm_wheel_url "$vllm_version")
-  if [[ -z "$vllm_wheel_url" ]]; then
-    error "vLLM ${vllm_release_tag} has no prebuilt macOS arm64 wheel."
-    exit 1
-  fi
+  local vllm_wheel_url="${download_url}/vllm-${vllm_version}%2Bcpu-${python_tag}-abi3-macosx_11_0_arm64.whl"
 
   echo ""
   section "Installing vLLM core"
