@@ -34,8 +34,6 @@ def _scaling_type(c: FP8ScaledMMLinearLayerConfig) -> ScalingType | None:
 
 
 class MPSFp8LinearKernel(FP8ScaledMMLinearKernel):
-    """W8A8 E4M3 FP8 linear kernel backed by PyTorch MPS ``F.scaled_mm``."""
-
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -122,7 +120,6 @@ def _static_scaled_fp8_quant(
 
 
 def install() -> None:
-    """Register the MPS FP8 linear kernel and static FP8 quant op."""
     global _installed
     if _installed:
         return

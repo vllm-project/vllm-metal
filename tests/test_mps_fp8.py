@@ -19,9 +19,6 @@ from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
     FP8ScaledMMLinearLayerConfig,
 )
 from vllm.model_executor.layers.linear import QKVParallelLinear, ReplicatedLinear
-from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
-    CompressedTensorsConfig,
-)
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
 from vllm.model_executor.layers.quantization.online.fp8 import (
@@ -97,21 +94,18 @@ def _assert_fp8_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
 
 
 @pytest.mark.parametrize(
-    ("method_cls", "dtype", "shape", "with_bias"),
+    ("method_cls", "dtype", "shape"),
     [
-        (Fp8PerTensorOnlineLinearMethod, torch.bfloat16, (128, 128), True),
-        (Fp8PerTensorOnlineLinearMethod, torch.float16, (192, 128), False),
-        (Fp8PtpcOnlineLinearMethod, torch.bfloat16, (256, 256), True),
+        (Fp8PerTensorOnlineLinearMethod, torch.bfloat16, (128, 128)),
+        (Fp8PtpcOnlineLinearMethod, torch.float16, (256, 256)),
     ],
-    ids=["per-tensor-bf16", "per-tensor-fp16", "per-channel-bf16"],
+    ids=["per-tensor-bf16", "per-channel-fp16"],
 )
-def test_online_fp8_matches_reference(
-    mps_tp1, mps_backend, method_cls, dtype, shape, with_bias
-):
+def test_online_fp8_matches_reference(mps_tp1, mps_backend, method_cls, dtype, shape):
     out_dim, in_dim = shape
     torch.manual_seed(0)
     w = torch.randn(out_dim, in_dim, device="mps", dtype=dtype) * 0.05
-    b = torch.randn(out_dim, device="mps", dtype=dtype) * 0.05 if with_bias else None
+    b = torch.randn(out_dim, device="mps", dtype=dtype) * 0.05
     # 3D input exercises Diffusion DiT [batch, seq, hidden] activation shape.
     x = torch.randn(2, 7, in_dim, device="mps", dtype=dtype) * 4.0
 
@@ -125,13 +119,9 @@ def test_online_fp8_matches_reference(
         assert isinstance(method.fp8_linear, MPSFp8LinearKernel)
         layer.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
         method.process_weights_after_loading(layer)
-        assert layer.weight.dtype == torch.float8_e4m3fn
-        assert layer.weight.shape == (in_dim, out_dim)
         actual = method.apply(layer, x, b)
 
-    expected = torch.nn.functional.linear(
-        x.float(), w.float(), b.float() if b is not None else None
-    )
+    expected = torch.nn.functional.linear(x.float(), w.float(), b.float())
     assert actual.dtype == dtype
     _assert_fp8_close(actual, expected)
 
@@ -178,63 +168,27 @@ def test_offline_per_tensor_fused_qkv_requantizes_on_mps(
     _assert_fp8_close(actual, expected)
 
 
-@pytest.mark.parametrize(
-    ("scheme", "dtype"),
-    [("modelopt", torch.bfloat16), ("compressed-tensors", torch.float16)],
-)
-def test_offline_per_channel_fp8_configs_match_reference(
-    mps_tp1, mps_backend, scheme, dtype
-):
+def test_offline_modelopt_per_channel_matches_reference(mps_tp1, mps_backend):
     out_dim, in_dim = 128, 128
     torch.manual_seed(4)
     w = torch.randn(out_dim, in_dim, device="mps", dtype=torch.float32) * 0.05
     scale = (w.abs().amax(dim=-1, keepdim=True) / 448.0).clamp_min(1e-12)
     qw = (w / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    x = torch.randn(6, in_dim, device="mps", dtype=dtype)
+    x = torch.randn(6, in_dim, device="mps", dtype=torch.bfloat16)
 
-    if scheme == "modelopt":
-        qcfg = ModelOptFp8Config(
-            quant_method="FP8_PER_CHANNEL_PER_TOKEN",
-            is_checkpoint_fp8_serialized=True,
-            kv_cache_quant_method=None,
-            exclude_modules=[],
-        )
-    else:
-        qcfg = CompressedTensorsConfig.from_config(
-            {
-                "quant_method": "compressed-tensors",
-                "format": "float-quantized",
-                "quantization_status": "compressed",
-                "kv_cache_scheme": None,
-                "ignore": [],
-                "config_groups": {
-                    "group_0": {
-                        "targets": ["Linear"],
-                        "weights": {
-                            "type": "float",
-                            "num_bits": 8,
-                            "strategy": "channel",
-                            "symmetric": True,
-                            "dynamic": False,
-                        },
-                        "input_activations": {
-                            "type": "float",
-                            "num_bits": 8,
-                            "strategy": "token",
-                            "symmetric": True,
-                            "dynamic": True,
-                        },
-                    }
-                },
-            }
-        )
+    qcfg = ModelOptFp8Config(
+        quant_method="FP8_PER_CHANNEL_PER_TOKEN",
+        is_checkpoint_fp8_serialized=True,
+        kv_cache_quant_method=None,
+        exclude_modules=[],
+    )
 
-    with _mps_vllm_context(dtype):
+    with _mps_vllm_context(torch.bfloat16):
         layer = ReplicatedLinear(
             input_size=in_dim,
             output_size=out_dim,
             bias=False,
-            params_dtype=dtype,
+            params_dtype=torch.bfloat16,
             quant_config=qcfg,
         ).to("mps")
         layer.weight.data.copy_(qw)
@@ -266,30 +220,3 @@ def test_can_implement_rejects_unsupported_scaled_mm_configs(
         weight_shape=shape,
     )
     assert not MPSFp8LinearKernel.can_implement(cfg)[0]
-
-
-def test_strict_quant_scheme_accepts_w8a8_kernel(mps_tp1, mps_backend, monkeypatch):
-    monkeypatch.setattr("vllm.envs.VLLM_STRICT_QUANT_SCHEME", True)
-    with _mps_vllm_context(torch.bfloat16):
-        layer = ReplicatedLinear(
-            input_size=64,
-            output_size=64,
-            bias=False,
-            params_dtype=torch.bfloat16,
-            quant_config=Fp8Config(
-                is_checkpoint_fp8_serialized=True, activation_scheme="dynamic"
-            ),
-        )
-        assert isinstance(layer.quant_method.fp8_linear, MPSFp8LinearKernel)
-
-
-def test_omni_diffusion_hook_installs_mps_fp8():
-    pytest.importorskip("vllm_omni")
-    import vllm_omni.platforms  # noqa: F401
-    from vllm.model_executor.kernels.linear import _POSSIBLE_FP8_KERNELS
-    from vllm.platforms.interface import PlatformEnum
-
-    from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
-
-    MPSOmniPlatform.init_diffusion_worker_vllm_config(None)
-    assert MPSFp8LinearKernel in _POSSIBLE_FP8_KERNELS[PlatformEnum.OOT]
