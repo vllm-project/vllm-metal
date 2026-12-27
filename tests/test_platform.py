@@ -910,9 +910,7 @@ class TestMetalPlatform:
         )
 
     @pytest.mark.parametrize("backend", ["mlx", "mps"])
-    @pytest.mark.parametrize(
-        "flag", ["enable_trace_replay", "return_sampling_mask", "enable_prompt_embeds"]
-    )
+    @pytest.mark.parametrize("flag", ["enable_trace_replay", "return_sampling_mask"])
     def test_metal_rejects_unsupported_replay(
         self, monkeypatch: pytest.MonkeyPatch, backend: str, flag: str
     ) -> None:
@@ -921,6 +919,26 @@ class TestMetalPlatform:
 
         with pytest.raises(NotImplementedError, match=f"Metal does not support {flag}"):
             MetalPlatform.check_and_update_config(config)
+
+    @pytest.mark.parametrize(
+        "backend, supported", [(None, False), ("mlx", False), ("mps", True)]
+    )
+    def test_metal_prompt_embeds(self, monkeypatch, backend, supported):
+        if backend is None:
+            monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
+        if supported:
+            config = self._stt_mps_config(model="Qwen/Qwen3-0.6B", model_type="qwen3")
+            config.model_config.enable_prompt_embeds = True
+            MetalPlatform.check_and_update_config(config)
+            worker = "vllm_metal.pytorch_backend.worker.MPSWorker"
+            assert config.parallel_config.worker_cls == worker
+        else:
+            config = self._platform_config(SimpleNamespace(enable_prompt_embeds=True))
+            message = "Metal does not support enable_prompt_embeds"
+            with pytest.raises(NotImplementedError, match=message):
+                MetalPlatform.check_and_update_config(config)
 
     @pytest.mark.parametrize("backend", ["mlx", "mps"])
     def test_metal_rejects_watermarking(
