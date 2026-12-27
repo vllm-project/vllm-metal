@@ -262,6 +262,31 @@ class TestInstall:
         assert {k.replace("mlp.", "mlp.inner.") for k in before} == after
 
 
+class TestSleepTraces:
+    def test_drop_and_rebuild_traces(self, monkeypatch):
+        # Arrange
+        _require_metal()
+        host = _Host(_dense_mlp())
+        assert _install(monkeypatch, host) == 1
+        wrapper = host.mlp
+        x = mx.random.normal((1, 3, DIM)).astype(mx.float16)
+        reference = wrapper(x)
+
+        # Act — drop, verify the trace is gone, then rebuild from the inner.
+        assert CompiledMLPBlocks.drop_traces(host) == 1
+        assert wrapper._compiled is None
+        assert CompiledMLPBlocks.rebuild_traces(host) == 1
+        assert wrapper._compiled is not None
+        out = wrapper(x)
+
+        # Assert
+        mx.eval(reference, out)
+        np.testing.assert_array_equal(
+            np.array(reference.astype(mx.float32)),
+            np.array(out.astype(mx.float32)),
+        )
+
+
 class TestDispatch:
     @pytest.mark.parametrize("block", ["dense", "moe"])
     def test_decode_shaped_call_engages_and_is_bitwise_identical(
