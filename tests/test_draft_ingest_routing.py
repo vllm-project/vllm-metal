@@ -7,16 +7,9 @@ segment, routing the forward to the tiled prefill kernel, which reads the
 whole context regardless of query size (~70 ms vs ~11 ms per pass at 8k).
 """
 
-from types import SimpleNamespace
-from unittest.mock import Mock
-
 import mlx.core as mx
-import pytest
 
-from tests.stub_draft_model import StubDraftModel
 from vllm_metal.attention.context import get_context
-from vllm_metal.v1.spec_decode import SpeculativeDecodeController
-from vllm_metal.v1.spec_decode import draft_model_proposer as dmp
 from vllm_metal.v1.spec_decode.draft_model_proposer import (
     DraftModelProposer,
     _DraftPlan,
@@ -71,11 +64,10 @@ def test_steady_ingest_prepares_decode_rows() -> None:
 
     ctx = model.ctx
     assert ctx.num_decode_requests == 1
-    # One single-query segment per ingested token, like verify rows.
-    assert ctx.cu_seqlens == [0, 1, 2, 3, 4]
-    # Rows sit at the committed suffix positions with full-context lens.
-    assert ctx.offsets == [8192, 8193, 8194, 8195]
-    assert ctx.context_lens == [8193, 8194, 8195, 8196]
+    assert ctx.cu_seqlens == [0, 4]
+    assert ctx.verify_window_q == 4
+    assert ctx.offsets == [8192]
+    assert ctx.context_lens == [8196]
 
 
 def test_large_ingest_keeps_prefill_path() -> None:
@@ -99,7 +91,8 @@ def test_threshold_boundary_takes_decode_path() -> None:
     _proposer(model)._ingest_and_draft_first([plan], [])
 
     assert model.ctx.num_decode_requests == 1
-    assert len(model.ctx.cu_seqlens) == _DECODE_INGEST_MAX_TOKENS + 1
+    assert model.ctx.cu_seqlens == [0, _DECODE_INGEST_MAX_TOKENS]
+    assert model.ctx.verify_window_q == _DECODE_INGEST_MAX_TOKENS
 
 
 def test_mixed_plans_route_by_largest_ingest() -> None:
@@ -116,44 +109,16 @@ def test_mixed_plans_route_by_largest_ingest() -> None:
     assert len(ctx.cu_seqlens) == 3  # two prefill segments
 
 
-def test_ingest_window_merged_when_eligible() -> None:
-    # With an eligible draft, the K+1 ingest rides ONE merged window segment
-    # (K/V block loads shared across its rows).
-    model = _ContextCapture()
-    plan = _plan(n_ingest=4, draft_seq_len=8192)
-
-    _proposer(model, merge_ingest_windows=True)._ingest_and_draft_first([plan], [])
-
-    ctx = model.ctx
-    assert ctx.num_decode_requests == 1
-    assert ctx.cu_seqlens == [0, 4]
-    assert ctx.verify_window_q == 4
-    assert ctx.offsets == [8192]
-    assert ctx.context_lens == [8196]
-
-
-def test_ingest_window_stays_expanded_by_constructor_default() -> None:
-    # No kwarg on purpose: the constructor DEFAULT keeps the expanded layout;
-    # `build()` opts eligible drafts in via `merge_ingest_windows=True`.
-    model = _ContextCapture()
-    plan = _plan(n_ingest=4, draft_seq_len=8192)
-
-    _proposer(model)._ingest_and_draft_first([plan], [])
-
-    assert model.ctx.cu_seqlens == [0, 1, 2, 3, 4]
-    assert model.ctx.verify_window_q == 1
-
-
 def test_ingest_window_mixed_lengths() -> None:
-    # Per-plan acceptance varies, so ingest lengths vary: the merged
-    # layout keeps one segment per plan and hints the longest window.
+    # Per-plan acceptance varies, so ingest lengths vary: one merged segment
+    # per plan, hinting the longest window.
     model = _ContextCapture()
     plans = [
         _plan(n_ingest=4, draft_seq_len=8192),
         _plan(n_ingest=2, draft_seq_len=4096),
     ]
 
-    _proposer(model, merge_ingest_windows=True)._ingest_and_draft_first(plans, [])
+    _proposer(model)._ingest_and_draft_first(plans, [])
 
     ctx = model.ctx
     assert ctx.num_decode_requests == 2
@@ -161,51 +126,3 @@ def test_ingest_window_mixed_lengths() -> None:
     assert ctx.verify_window_q == 4
     assert ctx.offsets == [8192, 4096]
     assert ctx.context_lens == [8196, 4098]
-
-
-@pytest.mark.parametrize(
-    ("head_dim", "layout"),
-    [
-        (64, "the window layout"),
-        (
-            512,
-            "the expanded per-token layout "
-            "(the draft head size exceeds the window mode's 256)",
-        ),
-    ],
-    ids=["window", "head-size"],
-)
-def test_build_logs_the_ingest_layout(monkeypatch, head_dim, layout) -> None:
-    monkeypatch.setattr(
-        dmp,
-        "_load_draft_model",
-        lambda *_: (StubDraftModel(), dmp.DraftDims(1, 1, head_dim)),
-    )
-    info = Mock()
-    monkeypatch.setattr(dmp.logger, "info", info)
-
-    dmp.DraftModelProposer.build(
-        speculative_config=SimpleNamespace(
-            draft_model_config=SimpleNamespace(model="draft"),
-            num_speculative_tokens=3,
-            num_speculative_tokens_per_batch_size=None,
-        ),
-        parallel_config=None,
-        controller=SpeculativeDecodeController(),
-        model_adapter=SimpleNamespace(
-            supports_selective_logits=lambda model: False,
-            extract_logits=lambda value: value,
-        ),
-        max_model_len=4096,
-        max_num_seqs=4,
-        block_size=16,
-        allow_deferred_zero_k_ingest=False,
-    )
-
-    # The model-load line formats mocked runtime counts; read only this one.
-    lines = [
-        call.args[0] % call.args[1:]
-        for call in info.call_args_list
-        if call.args[0].startswith("Metal: draft-model")
-    ]
-    assert lines == [f"Metal: draft-model committed-token ingest uses {layout}"]

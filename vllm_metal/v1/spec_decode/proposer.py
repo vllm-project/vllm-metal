@@ -36,9 +36,7 @@ if TYPE_CHECKING:
     from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
 
-# Ingests at or below this size are submitted as expanded decode rows instead
-# of a prefill segment (see _ingest_and_draft_first). Keeps small steady-state
-# ingests on decode and full-prompt catch-up on the tiled prefill kernel.
+# Maximum committed tokens per request for decode-mode draft ingestion.
 _DECODE_INGEST_MAX_TOKENS = 16
 
 
