@@ -61,6 +61,40 @@ def admit_prefill_request(
     )
 
 
+def make_cache_groups(attention, layer_names, *, with_state):
+    """Build an attention group with optional Mamba layers sharing its pages."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec, ManagerConfig
+
+    groups = [
+        KVCacheGroup(
+            dict.fromkeys(layer_names, attention),
+            ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+            attention.block_size,
+        )
+    ]
+    if with_state:
+        state = MambaSpec(
+            block_size=attention.block_size,
+            shapes=((2, 4), (1, 4, 32)),
+            dtypes=(torch.float16, torch.float32),
+            page_size_padded=attention.page_size_bytes,
+        )
+        groups.append(
+            KVCacheGroup(
+                dict.fromkeys(["s0", "s1"], state),
+                ManagerConfig(
+                    MambaManager, MambaManager.Params(enable_prefix_caching=True)
+                ),
+                state.block_size,
+            )
+        )
+    return groups
+
+
 def initialize_hybrid_runtime(
     runtime,
     num_blocks,
