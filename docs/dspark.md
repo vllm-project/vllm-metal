@@ -1,7 +1,7 @@
 # DSpark experimental serving
 
 [DSpark](https://github.com/deepseek-ai/DeepSpec) drafts blocks of tokens that the
-target model verifies. vLLM Metal supports greedy serving with matched Qwen3
+target model verifies. vLLM Metal supports serving with matched Qwen3
 target/draft pairs on a single Apple Silicon device.
 
 This feature is experimental. Fresh target-only and speculative outputs can
@@ -42,11 +42,10 @@ See the [Speculators model card](https://huggingface.co/RedHatAI/Qwen3-4B-specul
 for the trained pair and evaluation. Other architectures and checkpoints that
 omit draft embeddings or output weights are not supported.
 
-Send requests with `temperature=0`. Sampling, penalties, grammar constraints and
-sample logprobs fall back to target-only generation. Asynchronous scheduling,
-LoRA, TurboQuant and KV offloading are not supported with DSpark. Leave draft
-cache precision unset; the target's activation precision must match the draft
-checkpoint.
+Requests with penalties, grammar constraints or sample logprobs fall back to
+target-only generation. Asynchronous scheduling, LoRA, TurboQuant and KV
+offloading are not supported with DSpark. Leave draft cache precision unset; the
+target's activation precision must match the draft checkpoint.
 
 ## Tune drafting
 

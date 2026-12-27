@@ -18,8 +18,13 @@ from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.multimodal import MultiModalFeatureSpec, PlaceholderRange
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLVisionEncodeResult
 from vllm_metal.v1.mm import EncoderCache
-from vllm_metal.v1.model_runner import PrefillRequest, RequestState
-from vllm_metal.v1.spec_decode import PagedDecodeSegment
+from vllm_metal.v1.model_runner import (
+    PrefillRequest,
+    RequestState,
+    _ExecutionBatch,
+    _PendingPrefillEntry,
+)
+from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 
 
 def _feature(identifier: str, *, offset: int, length: int) -> MultiModalFeatureSpec:
@@ -578,94 +583,68 @@ class TestMmDecodeSegmentPositions:
         # No visual mask positions on a decode token.
         assert call["visual_pos_masks"].tolist() == [[False]]
 
-    def test_spec_decode_for_mm_request_is_rejected(self) -> None:
-        # A multi-token verification window is one merged cu_seqlens
-        # segment now, but M-RoPE positions for a verify window have
-        # never been supplied or validated on the mm paged path.  Until
-        # that lands (RFC #319 follow-up), spec decode on the mm paged
-        # path must fail fast instead of running the window with
-        # unvalidated positions.
+    @pytest.mark.parametrize("drafted", ["mm", "text", "forced"])
+    def test_mm_step_neither_verifies_nor_proposes_drafts(self, drafted: str) -> None:
+        """The mm forward cannot verify a window, whoever owns the drafts."""
         adapter = _MmAdapter()
+        adapter.requires_explicit_positions = drafted == "forced"
         runner = _runner(adapter)
+        runner._spec_decode_controller = SpeculativeDecodeController()
+        runner._drafter = MagicMock()
         state = RequestState(
             token_ids=[1, 2, 3, 4, 5, 6],
             prompt_len=5,
-            sampling_params=SamplingParams(),
-            mrope_position_delta=-3,
+            sampling_params=SamplingParams(temperature=0.0),
+            mrope_position_delta=-3 if drafted == "mm" else None,
+            block_ids=[[0]],
         )
-        runner._request_states["req-mm"] = state
-        segment = PagedDecodeSegment(
-            req_id="req-mm",
-            input_token_ids=(6, 100, 101, 102),
-            start_row=0,
-            num_query_tokens=4,
-            draft_token_ids=(100, 101, 102),
-            cache_start_pos=5,
-            block_ids=((0,),),
-        )
-        runner._spec_decode_controller.build_decode_segments = MagicMock(
-            return_value=(segment,)
-        )
-
-        with pytest.raises(NotImplementedError, match="Speculative decode"):
-            runner._start_paged_forward(
-                batch=MagicMock(),
-                prefill_reqs=[],
-                decode_reqs=[("req-mm", state)],
-                scheduler_output=_scheduler_output(),
+        runner._request_states["req"] = state
+        prefill_reqs = []
+        if drafted == "text":
+            runner.encoder_cache.add_request(
+                "req-mm", [_feature("img-0", offset=0, length=2)]
             )
-        assert adapter.call_lm_calls == []
-
-    def test_text_spec_decode_alongside_mm_prefill_is_rejected(self) -> None:
-        # Mixed batch: an mm prefill forces the runner onto
-        # ``_run_mm_paged_forward``, and a text-only request with
-        # ``num_query_tokens > 1`` rides along.  The window is one merged
-        # segment, but the mm path has never supplied or validated M-RoPE
-        # positions for a multi-token verify window (RFC #319 follow-up),
-        # so the guard must trigger on the segment regardless of
-        # mm-vs-text origin.
-        adapter = _MmAdapter()
-        runner = _runner(adapter)
-        features = [_feature("img-0", offset=0, length=2)]
-        runner.encoder_cache.add_request("req-mm", features)
-        _put_encode(runner, "img-0", hidden_states=mx.ones((2, adapter.hidden_size)))
-
-        text_state = RequestState(
-            token_ids=[1, 2, 3, 4, 5],
-            prompt_len=4,
-            sampling_params=SamplingParams(),
-            mrope_position_delta=None,
-        )
-        runner._request_states["req-text"] = text_state
-        text_segment = PagedDecodeSegment(
-            req_id="req-text",
-            input_token_ids=(5, 100, 101),
-            start_row=0,
-            num_query_tokens=3,
-            draft_token_ids=(100, 101),
-            cache_start_pos=4,
-            block_ids=((0,),),
-        )
-        runner._spec_decode_controller.build_decode_segments = MagicMock(
-            return_value=(text_segment,)
-        )
-
-        mm_prefill = _mm_prefill(
-            "req-mm",
-            token_ids=[99, 99],
-            prompt_len=2,
-            start_pos=0,
-            full_prompt=[99, 99],
-        )
-
-        with pytest.raises(NotImplementedError, match="Speculative decode"):
-            runner._start_paged_forward(
-                batch=MagicMock(),
-                prefill_reqs=[mm_prefill],
-                decode_reqs=[("req-text", text_state)],
-                scheduler_output=_scheduler_output(),
+            _put_encode(
+                runner, "img-0", hidden_states=mx.ones((2, adapter.hidden_size))
             )
-        assert adapter.call_lm_calls == []
+            prefill_reqs = [
+                _mm_prefill(
+                    "req-mm", token_ids=[99, 99], prompt_len=2, full_prompt=[99, 99]
+                )
+            ]
+        scheduler_output = _scheduler_output()
+        scheduler_output.scheduled_spec_decode_tokens = {"req": [100, 101, 102]}
+        scheduler_output.num_scheduled_tokens = {"req": 4}
+        scheduler_output.num_spec_tokens_to_schedule = 3
+        scheduler_output.has_structured_output_requests = False
+        batch = _ExecutionBatch()
+        batch.paged_decode_reqs = [("req", state)]
+        for prefill in prefill_reqs:
+            admit_prefill_request(runner, prefill)
+            batch.paged_prefill_entries.append(
+                _PendingPrefillEntry(
+                    output_idx=batch.add_output(prefill.req_id, []),
+                    prefill=prefill,
+                    result_mode="final",
+                )
+            )
+
+        runner._start_paged_forward(
+            batch=batch,
+            prefill_reqs=prefill_reqs,
+            decode_reqs=[("req", state)],
+            scheduler_output=scheduler_output,
+        )
+
+        (segment,) = runner._execute_model_state.decode_segments
+        assert segment.draft_token_ids == ()
+        prompt = [99, 99] if prefill_reqs else []
+        assert adapter.call_lm_calls[0]["input_ids"].tolist() == [[6, *prompt]]
+
+        runner._sample_paged_batch()
+
+        assert len(state.token_ids) == 7
+        assert runner._drafter.propose.call_args.args[0].num_speculative_tokens == 0
 
 
 class TestMixedMmAndText:
