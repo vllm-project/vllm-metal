@@ -8,9 +8,9 @@ from collections.abc import Sequence
 import torch
 from torch.nn.functional import ScalingType, scaled_mm
 from vllm.model_executor.kernels.linear import register_linear_kernel
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    FP8ScaledMMLinearKernel,
-    FP8ScaledMMLinearLayerConfig,
+from vllm.model_executor.kernels.linear.fp8 import (
+    Fp8LinearKernel,
+    Fp8LinearLayerConfig,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.platforms.interface import PlatformEnum
@@ -23,7 +23,7 @@ _PER_CHANNEL_SHAPES = (GroupShape.PER_CHANNEL, GroupShape.PER_TOKEN)
 _installed = False
 
 
-def _scaling_type(c: FP8ScaledMMLinearLayerConfig) -> ScalingType | None:
+def _scaling_type(c: Fp8LinearLayerConfig) -> ScalingType | None:
     act_gs = c.activation_quant_key.scale.group_shape
     w_gs = c.weight_quant_key.scale.group_shape
     if act_gs == GroupShape.PER_TENSOR and w_gs == GroupShape.PER_TENSOR:
@@ -33,7 +33,7 @@ def _scaling_type(c: FP8ScaledMMLinearLayerConfig) -> ScalingType | None:
     return None
 
 
-class MPSFp8LinearKernel(FP8ScaledMMLinearKernel):
+class MPSFp8LinearKernel(Fp8LinearKernel):
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -46,7 +46,7 @@ class MPSFp8LinearKernel(FP8ScaledMMLinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         if _scaling_type(c) is None:
             return (
                 False,
@@ -61,7 +61,7 @@ class MPSFp8LinearKernel(FP8ScaledMMLinearKernel):
         return True, None
 
     def __init__(
-        self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
+        self, c: Fp8LinearLayerConfig, layer_param_names: Sequence[str]
     ) -> None:
         super().__init__(c, layer_param_names)
         recipe = _scaling_type(c)

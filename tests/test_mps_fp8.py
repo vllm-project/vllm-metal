@@ -15,9 +15,7 @@ from vllm.distributed import (
     init_distributed_environment,
     initialize_model_parallel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    FP8ScaledMMLinearLayerConfig,
-)
+from vllm.model_executor.kernels.linear.fp8 import Fp8LinearLayerConfig
 from vllm.model_executor.layers.linear import QKVParallelLinear, ReplicatedLinear
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
@@ -212,7 +210,7 @@ def test_offline_modelopt_per_channel_matches_reference(mps_tp1, mps_backend):
 def test_can_implement_rejects_unsupported_scaled_mm_configs(
     weight_key, act_key, shape
 ):
-    cfg = FP8ScaledMMLinearLayerConfig(
+    cfg = Fp8LinearLayerConfig(
         weight_quant_key=weight_key,
         activation_quant_key=act_key,
         input_dtype=torch.bfloat16,
