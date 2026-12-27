@@ -66,11 +66,3 @@ def test_counter_is_cumulative_after_cleanup_and_independent_of_log_level(caplog
 @pytest.mark.parametrize("drafter", [None, SimpleNamespace()])
 def test_other_decoding_methods_have_no_draft_model_stats(drafter):
     assert _worker(make_stub_runner(_drafter=drafter)).get_draft_model_stats() is None
-
-
-def test_non_generation_runner_has_no_draft_model_stats():
-    from vllm_metal.v1.stt_model_runner import STTModelRunner
-
-    assert (
-        _worker(STTModelRunner.__new__(STTModelRunner)).get_draft_model_stats() is None
-    )

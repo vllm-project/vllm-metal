@@ -23,8 +23,6 @@ from typing import TYPE_CHECKING, Any
 
 from mlx_lm.models.base import create_causal_mask
 
-from vllm_metal import envs
-
 if TYPE_CHECKING:
     from vllm_metal.attention.impls.mla import MLAForwardMetadata
     from vllm_metal.attention.impls.qsa_indexer import QSAStepPlan
@@ -154,16 +152,8 @@ class PagedAttentionContext:
     mla_metadata: MLAForwardMetadata | None = None
     # QSA indexer step plan memo (``impls.qsa_indexer.QSAStepPlan``); same lifetime.
     qsa_step_plan: QSAStepPlan | None = None
-    # Snapshot once per forward, rather than reading the environment in every
-    # layer. A subsequent forward sees updates to the operational kill switch.
-    gqa_disabled: bool = field(
-        default_factory=lambda: envs.VLLM_METAL_DISABLE_GQA_DECODE
-    )
     # Immutable native length statistics, shared by all KV groups/layers.
     gqa_length_plan: Any = None
-    # NAX tile counts keyed by (sliding window, first sequence), so whole
-    # batches and prefill subsets are shared only by matching layers.
-    nax_tile_work: Any = None
     # Per-row Llama 4 query scale memo keyed by (beta, original_max); every
     # scaled layer of this forward shares it (``impls.sdpa.llama4_query_scale``).
     llama4_query_scales: dict[tuple[float, int], Any] = field(default_factory=dict)
@@ -261,14 +251,12 @@ def prepare_grouped(
         block_sizes: tokens per KV cache block, ordered by scheduler group.
         merge_verify_windows: keep a multi-token decode request as ONE
             cu_seqlens segment (the window-mode layout).  Defaults to
-            False — the expanded per-token layout — because window mode
-            is opt-in runtime policy (the runner passes its
-            merge_verify_windows property); a caller must ask for the
-            merged shape explicitly.  Keep False for models the window
-            path does not serve: MLA native decode and the GDN layers of
-            hybrids admit only one-row decode segments, and heads past
-            PA_WINDOW_MAX_HEAD_SIZE would leave the decode kernel for
-            the tiled one.
+            False — the expanded per-token layout — so callers that
+            verify structural eligibility (the model runner and draft
+            proposer) ask for the merged shape explicitly.  Keep False
+            for models the window path does not serve: TurboQuant
+            compressed caches, MLA native decode, non-GDN hybrids, and
+            heads past PA_WINDOW_MAX_HEAD_SIZE.
         tq_prefill_workspace_bytes: allowance already reserved by the worker
             before KV allocation. Defaults to zero, disabling materialization.
         all_rows_consumed: the caller reads (prompt logprobs) or routes (LoRA)

@@ -37,8 +37,6 @@ def test_awq_e2e_paged_runner_smoke():
             assert len(outputs) == 1
             text = outputs[0].outputs[0].text
             assert text, "AWQ load produced empty output"
-            # Greedy first-token should be " Paris" (verified by the standalone
-            # parity scripts; reproduced here as a regression guard).
             assert "Paris" in text, (
                 f"expected 'Paris' in AWQ greedy continuation, got: {text!r}"
             )

@@ -15,6 +15,9 @@ class SpyTransferGroup:
     """
 
     supports_transfer_polling = False
+    # Read by vLLM 0.36's driver; False as on OffloadingConnector.
+    requires_kv_delivery = False
+    has_unordered_loads = False
 
     def __init__(self) -> None:
         self.events: list[str] = []

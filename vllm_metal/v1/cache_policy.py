@@ -55,7 +55,6 @@ from vllm_metal.config import (
     MetalConfig,
     get_config,
 )
-from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
 from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
@@ -997,10 +996,6 @@ class WorkerCachePlanner:
     def determine_available_memory(self) -> int:
         """Return scheduler-visible available cache memory."""
         mode = self._worker.model_runner.scheduler_memory_reporting_mode()
-
-        if mode == "stt_nominal":
-            logger.info("STT model: reporting nominal memory for scheduler")
-            return STT_SCHED_AVAILABLE_BYTES
 
         if mode == "paged_attention_layout_budget":
             overhead = self._worker.model_runner.profile_run()

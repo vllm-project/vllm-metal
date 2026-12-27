@@ -1,26 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Slow runtime-dtype coverage for the AWQ load path on the dense matrix.
+"""Dense AWQ checkpoints with and without Q/K/V biases.
 
-Three additional dense AWQ checkpoints beyond `test_awq_e2e_qwen25_15b.py`:
-Qwen2.5-7B-Instruct, Llama-3.1-8B-Instruct, Mistral-7B-Instruct-v0.3.
-Parametrized so future dense AWQ rows are one tuple line rather than a
-new file.
-
-* `test_awq_load_keeps_checkpoint_dtype` -- the model runs in the
-  checkpoint's fp16 when the runner resolves bfloat16. The rows cover
-  both projection shapes: Qwen2 has a regular `bias` on q/k/v, the
-  Llama-family architectures (Llama-3, Mistral) do not.
-
-No parametrized vLLM `LLM.generate` smoke test in this file, by design:
-`tests/e2e/test_awq_e2e_qwen25_15b.py` exercises the AWQ + Metal paged
-runner combination end-to-end on `Qwen/Qwen2.5-1.5B-Instruct-AWQ`. Adding the same smoke
-test for three more 7-8B models in the same pytest process leaks wired
-Metal allocations between LLM instances (mx.clear_cache releases the
-cache but not wired memory), so the second model load SIGABRTs in the
-MLX allocator. The 1.5B smoke is sufficient as a paged-runner regression
-guard; quantitative parity for these 3 models (cos/KL/top-1 vs bf16
-reference, plus AWQ-repack vs naive MLX 4bit) is in
-`tools/awq_parity.py`, run standalone -- numbers in the PR description.
+Only the Qwen 1.5B smoke test runs generation because repeated LLM
+instances can exhaust wired Metal memory.
 """
 
 from __future__ import annotations
@@ -36,6 +18,7 @@ from tests.stub_runner import make_stub_runner
 from vllm_metal.v1.model_lifecycle import ModelLifecycle
 
 _DENSE_AWQ_MATRIX = [
+    pytest.param("Qwen/Qwen2.5-1.5B-Instruct-AWQ", id="qwen2.5-1.5b"),
     pytest.param("Qwen/Qwen2.5-7B-Instruct-AWQ", id="qwen2.5-7b"),
     pytest.param(
         "hugging-quants/Meta-Llama-3.1-8B-Instruct-AWQ-INT4", id="llama-3.1-8b"

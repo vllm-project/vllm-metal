@@ -6,6 +6,7 @@ import os
 import torch
 from vllm.config.utils import getattr_iter
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.worker.workspace import init_workspace_manager
 
 from vllm_metal.pytorch_backend.attention import MPSAttentionBackend
 from vllm_metal.pytorch_backend.mps_ops import _load_mps_module
@@ -36,7 +37,6 @@ def configure_mps(config, *, omni=False):
         # MPS attention is causal only; prefix LMs attend bidirectionally
         # over image tokens.
         or model.is_mm_prefix_lm
-        or model.is_moe
         or (
             model.has_inner_state
             and state_layers
@@ -57,7 +57,7 @@ def configure_mps(config, *, omni=False):
         or config.additional_config.get("turboquant", False)
     ):
         raise NotImplementedError(
-            "Experimental MPS requires an unquantized dense autoregressive "
+            "Experimental MPS requires an unquantized autoregressive "
             "decoder or encoder-decoder model with a supported attention head "
             "size, optional ShortConv or Gated DeltaNet state, fp16/bf16, "
             "one GPU, and no LoRA/KV transfer."
@@ -117,6 +117,8 @@ class MPSWorker(MetalWorker):
             self.local_rank,
         )
         set_random_seed(self.model_config.seed)
+        # MoE layers take their scratch buffers from upstream's workspace manager.
+        init_workspace_manager(self.device)
         self.model_runner = self.model_runner_cls(self.vllm_config)
 
     def determine_available_memory(self):

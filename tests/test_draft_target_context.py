@@ -3,11 +3,14 @@
 
 import json
 
+import pytest
 from vllm.engine.arg_utils import EngineArgs
 
 from tests.tiny_configs import TINY_QWEN3_CONFIG
 from vllm_metal.config import reset_config
 from vllm_metal.patches.draft_context_limit import register
+
+pytestmark = pytest.mark.usefixtures("inspect_vllm_models_in_process")
 
 
 def test_shorter_draft_model_keeps_target_context(tmp_path) -> None:

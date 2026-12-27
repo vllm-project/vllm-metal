@@ -223,11 +223,12 @@ def serving(
                 raise TimeoutError(f"Server did not become healthy; see {log_path}")
             yield f"{base_url}/v1"
         finally:
-            with suppress(ProcessLookupError):
+            # macOS raises PermissionError if every process left is exiting or exited.
+            with suppress(ProcessLookupError, PermissionError):
                 os.killpg(server.pid, signal.SIGTERM)
             with suppress(subprocess.TimeoutExpired):
                 server.wait(timeout=10)
-            with suppress(ProcessLookupError):
+            with suppress(ProcessLookupError, PermissionError):
                 os.killpg(server.pid, signal.SIGKILL)
             server.wait()
 

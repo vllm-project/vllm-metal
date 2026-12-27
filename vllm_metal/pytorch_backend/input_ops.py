@@ -138,9 +138,11 @@ def expand_idx_mapping(mapping, total, cu_logits, max_expand_len):
     return mapping[rows], (offsets - cu_logits[rows]).to(torch.int32)
 
 
-def get_num_sampled_and_rejected(count, lengths, cu_logits, mapping, prefill):
+def get_num_sampled_and_rejected(
+    count, lengths, cu_logits, mapping, prefill, single_token=False
+):
     active = lengths[: mapping.numel()] >= prefill[mapping.long()]
-    count = torch.where(active, count, 0)
+    count = active.to(count.dtype) if single_token else torch.where(active, count, 0)
     return count, torch.where(active, cu_logits[1:] - cu_logits[:-1] - count, 0)
 
 

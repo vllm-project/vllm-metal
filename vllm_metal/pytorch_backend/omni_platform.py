@@ -158,10 +158,15 @@ class MPSOmniPlatform(OmniPlatform, MetalPlatform):
             reset(os.getpid())
 
     @classmethod
+    def get_device_total_memory(cls, device_id: int = 0) -> int:
+        return torch.accelerator.get_memory_info(device_id)[1]
+
+    @classmethod
     def get_free_memory(cls, device=None):
-        return psutil.virtual_memory().available
+        return cls.get_device_memory(device)[0]
 
     @classmethod
     def get_device_memory(cls, device=None):
-        memory = psutil.virtual_memory()
-        return memory.available, memory.total
+        # MPS reports the remaining working set for this process.
+        free, total = torch.accelerator.get_memory_info(device)
+        return min(free, psutil.virtual_memory().available), total

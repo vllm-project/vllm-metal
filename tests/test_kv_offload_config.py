@@ -99,10 +99,6 @@ def _offline_platform(monkeypatch: pytest.MonkeyPatch):
         "vllm_metal.utils.get_model_download_path",
         lambda model, *, revision: model,
     )
-    monkeypatch.setattr(
-        "vllm_metal.stt.detection.is_stt_model",
-        lambda _model, *, revision, hub: False,
-    )
     # Below the MLX_MAX_MB_PER_BUFFER threshold, so the hook leaves the
     # environment alone on any host.
     monkeypatch.setattr(

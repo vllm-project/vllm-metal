@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from vllm.config import VllmConfig
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR, ActiveKVConnector
+from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 
 import vllm_metal.v1.model_runner as mr
 from tests.stub_runner import make_stub_runner
@@ -45,8 +45,9 @@ def test_a_fresh_connector_runs_a_whole_step(spy_group):
     spy_group.step = "1"
     storage = object()
 
-    driver = ActiveKVConnector(VllmConfig(), storage)  # type: ignore[arg-type]
+    driver = mr._build_kv_connector_driver(VllmConfig(), None, storage)
 
+    mr._handle_kv_connector_preemptions(driver, scheduler_output)
     output = driver.no_forward(scheduler_output)
 
     assert spy_group.registered[-1] is storage
