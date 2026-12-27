@@ -107,10 +107,10 @@ class GDNLazyKernels:
         recurrent_decode_kernel: Any | None = None,
         recurrent_prefill_kernel: Any | None = None,
     ) -> None:
-        if conv_kernel is None and mx.metal.is_available():
+        if conv_kernel is None:
             conv_kernel = get_ops().gdn_conv1d_update
         self._conv_kernel = conv_kernel
-        if conv_prefill_kernel is None and mx.metal.is_available():
+        if conv_prefill_kernel is None:
             conv_prefill_kernel = packed_conv_kernel()
         self._conv_prefill_kernel = conv_prefill_kernel
         self._recurrent_decode_kernel = (
@@ -173,9 +173,7 @@ class GDNLazyKernels:
         input_names: list[str],
         output_names: list[str],
         source: str,
-    ) -> Any | None:
-        if not mx.metal.is_available():
-            return None
+    ) -> Any:
         kernel = mx.fast.metal_kernel(
             name=name,
             input_names=input_names,
@@ -207,7 +205,7 @@ class GDNLazyKernels:
         """Run the lazy GDN conv decode fast path, or return None."""
         num_requests = len(slot_ids)
         total_tokens = mixed_qkv.shape[1]
-        if not (self._conv_kernel is not None and total_tokens == num_requests):
+        if total_tokens != num_requests:
             return None
 
         conv_dim = state_cache.conv_dim
@@ -244,7 +242,7 @@ class GDNLazyKernels:
             and cu_seqlens[-1] == total_tokens
             and all(cu_seqlens[i + 1] > cu_seqlens[i] for i in range(num_requests))
         )
-        if not (self._conv_prefill_kernel is not None and prefill_batch):
+        if not prefill_batch:
             return None
 
         if state_cache.has_pending_conv_state(cache_idx):
@@ -272,11 +270,7 @@ class GDNLazyKernels:
         d_k = request.key_head_dim
         d_v = request.value_head_dim
         num_requests = len(request.slot_ids)
-        if not (
-            self._recurrent_decode_kernel is not None
-            and total_tokens == num_requests
-            and supports_recurrent_key_head_dim(d_k)
-        ):
+        if total_tokens != num_requests or not supports_recurrent_key_head_dim(d_k):
             return None
 
         state_cache = request.state_cache
@@ -349,11 +343,7 @@ class GDNLazyKernels:
                 for i in range(num_requests)
             )
         )
-        if not (
-            self._recurrent_prefill_kernel is not None
-            and prefill_batch
-            and supports_recurrent_key_head_dim(d_k)
-        ):
+        if not prefill_batch or not supports_recurrent_key_head_dim(d_k):
             return None
 
         state_cache = request.state_cache
