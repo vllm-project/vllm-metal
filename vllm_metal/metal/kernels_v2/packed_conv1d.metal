@@ -63,16 +63,15 @@ int seq_end = cu_seqlens[req_idx + 1];
 int seq_len = seq_end - seq_start;
 uint slot = (uint)slot_mapping[req_idx];
 int64_t state_base = slot * slot_stride + c * channel_stride;
-int state_out_base = (req_idx * state_len + state_pos) * CONV_DIM + c;
 
 int conv_pos = seq_len + (int)state_pos;
 if (conv_pos < state_len) {
-    conv_state_out[state_out_base] =
+    conv_state_out[state_tid] =
         conv_state_in[state_base + conv_pos * history_stride];
 } else {
     int input_t = seq_start + conv_pos - state_len;
     int idx = input_t * input_width + c;
     InT x = input[idx];
     if constexpr (Gated) x = InT(x * input[idx + 2 * CONV_DIM]);
-    conv_state_out[state_out_base] = static_cast<StT>(x);
+    conv_state_out[state_tid] = static_cast<StT>(x);
 }

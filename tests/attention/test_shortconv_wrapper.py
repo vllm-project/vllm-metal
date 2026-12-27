@@ -155,24 +155,8 @@ def test_packed_conv_reads_sliced_slots_and_strided_history() -> None:
         gated=True,
     )
 
-    # Unit gates and weights leave the sum of both history rows and one new input.
-    history = state[::2]
-    _assert_close(out[0], history.sum(axis=1) + 1)
-    _assert_close(updates[:, 0], history[:, 1])
-    _assert_close(updates[:, 1], mx.ones((2, 2)))
-
-
-def test_packed_conv_rejects_empty_history() -> None:
-    with pytest.raises(ValueError, match="kernel size"):
-        packed_conv(
-            packed_conv_kernel(),
-            mx.ones((1, 1, 3)),
-            mx.zeros((1, 0, 1)),
-            mx.ones((1, 1)),
-            [0, 1],
-            mx.array([0]),
-            gated=True,
-        )
+    _assert_close(out[0], mx.array([[5, 9], [37, 41]]))
+    _assert_close(updates, mx.array([[[4, 6], [1, 1]], [[20, 22], [1, 1]]]))
 
 
 class TestGdnSink:

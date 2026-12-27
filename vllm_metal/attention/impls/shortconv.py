@@ -89,13 +89,12 @@ class ShortConvPagedWrapper(nn.Module):
         slots = state_cache.step_slot_ids(ctx, cache_idx, len(boundaries) - 1)
         inner = self._inner
         projected = inner.in_proj(x)
-        pool = state_cache.conv_states[cache_idx]
         ids = mx.array(slots, dtype=mx.int32)
         if mx.default_device() == mx.gpu and "bias" not in inner.conv:
             gated_out, updates = packed_conv(
                 packed_conv_kernel(),
                 projected,
-                pool,
+                state_cache.conv_states[cache_idx],
                 inner.conv.weight,
                 boundaries,
                 ids,

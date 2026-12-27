@@ -43,11 +43,7 @@ def packed_conv(
     *,
     gated: bool,
 ) -> tuple[mx.array, mx.array]:
-    """Return packed outputs and one replacement history per active slot.
-
-    GDN supplies projected channels and applies SiLU. Gated ShortConv supplies
-    [B, C, X] and stores B * X before multiplying the convolution by C.
-    """
+    """Return packed outputs and one replacement history per active slot."""
     _, tail, channels = state.shape
     if tail < 1:
         raise ValueError("Packed convolution requires a kernel size of at least 2")
