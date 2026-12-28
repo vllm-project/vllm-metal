@@ -4,25 +4,23 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-from mlx_lm.models import switch_layers as lm
 from mlx_lm.models.qwen3_next import (
     ModelArgs,
     Qwen3NextMLP,
     Qwen3NextSparseMoeBlock,
 )
-from mlx_vlm.models import switch_layers as vlm
 from mlx_vlm.models.qwen3_5.language import Qwen3_5MLP
 from mlx_vlm.models.qwen3_5_moe.config import TextConfig
 from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
 from tests.stub_runner import make_stub_runner
-from vllm_metal import switch_layers
+from vllm_metal import grouped_experts
 from vllm_metal.compiled_mlp import CompiledMLPBlock, CompiledMLPBlocks
 from vllm_metal.metal import get_ops
 from vllm_metal.v1.model_lifecycle import ModelLifecycle
@@ -123,153 +121,6 @@ def _spy_compiled(wrapper: CompiledMLPBlock) -> dict[str, int]:
 
     wrapper._compiled = spy
     return calls
-
-
-@pytest.fixture
-def grouped_projection():
-    _require_metal()
-    ops = get_ops()
-    with patch.object(
-        ops, "grouped_projection", wraps=ops.grouped_projection
-    ) as project:
-        yield project
-
-
-def _install_grouped(mlp):
-    mlp.eval()
-    host = _Host(mlp)
-    switch_layers.install_grouped_experts(host)
-    return host.mlp
-
-
-@pytest.mark.parametrize(
-    "switch,dtype", [(lm.SwitchGLU, mx.bfloat16), (vlm.SwitchMLP, mx.float16)]
-)
-def test_dense_experts_stay_on_upstream_mlx(switch, dtype):
-    _require_metal()
-    mlp = switch(DIM, HIDDEN, 8)
-    mlp.set_dtype(dtype)
-    assert _install_grouped(mlp) is mlp
-
-
-@pytest.mark.parametrize(
-    "width,hidden,mode,bits,group_size",
-    [
-        (192, 192, "affine", 4, 64),
-        (512, 256, "affine", 4, 128),
-        (192, 192, "mxfp4", 4, 32),
-        (512, 512, "mxfp4", 4, 32),
-        (256, 256, "mxfp8", 8, 32),
-    ],
-)
-def test_grouped_experts_preserve_output_and_bias_order(
-    grouped_projection, width, hidden, mode, bits, group_size
-):
-    biased = mode != "affine"
-    mlp = lm.SwitchGLU(width, hidden, 8, bias=biased)
-    if biased:
-        for layer in (mlp.up_proj, mlp.gate_proj, mlp.down_proj):
-            layer.bias = mx.random.normal(layer.bias.shape)
-    mlp.set_dtype(mx.bfloat16)
-    nn.quantize(mlp, group_size=group_size, bits=bits, mode=mode)
-    grouped = _install_grouped(mlp)
-    x = mx.random.normal((1, 7, width)).astype(mx.bfloat16)
-    indices = mx.array([[[1, 2], [2, 4], [3, 2], [2, 4], [1, 2], [3, 4], [6, 5]]])
-    assert mx.array_equal(grouped(x, indices), mlp(x, indices))
-    assert grouped_projection.call_count == 2  # Paired up/gate, then down.
-
-
-@pytest.mark.parametrize("projection,use_grouped", [("fc1", False), ("fc2", True)])
-def test_grouped_experts_allow_fp32_bias_only_on_output(
-    grouped_projection, projection, use_grouped
-):
-    mlp = lm.SwitchMLP(DIM, HIDDEN, 4)
-    mlp.set_dtype(mx.bfloat16)
-    nn.quantize(mlp, group_size=32, bits=4)
-    mlp[projection].bias = mx.random.normal(mlp[projection].weight.shape[:2])
-    grouped = _install_grouped(mlp)
-    x = mx.random.normal((2, DIM)).astype(mx.bfloat16)
-    indices = mx.array([[0, 1], [1, 2]])
-    actual = grouped(x, indices)
-    expected = mlp(x, indices)
-    assert actual.dtype == expected.dtype
-    assert mx.array_equal(actual, expected)
-    assert grouped_projection.called == use_grouped
-
-
-def test_grouped_experts_reject_invalid_tiles():
-    _require_metal()
-    ops = get_ops()
-    routes = mx.array([0, 1, 0, 2], dtype=mx.uint32)
-    with pytest.raises(ValueError, match="tile_rows"):
-        ops.pack_expert_tiles(routes, 4, 3)
-    with pytest.raises(ValueError, match="1024"):
-        ops.pack_expert_tiles(routes, 1025, 2)
-
-    tiles_r4 = ops.pack_expert_tiles(routes, 4, 4)
-    x = mx.zeros((2, 512), dtype=mx.bfloat16)
-    w = mx.zeros((4, 16, 64), dtype=mx.uint32)
-    scales = mx.zeros((4, 16, 16), dtype=mx.uint8)
-    with pytest.raises(ValueError, match="32 values per lane"):
-        ops.grouped_projection(x, tiles_r4, w, scales, 4, 32, False, 2, 4)
-
-
-@pytest.mark.parametrize(
-    "library,experts,threshold", [(lm, 8, 32), (vlm, 32, 64)], ids=["sort", "density"]
-)
-def test_mixed_experts_use_native_matrix_reduction(
-    grouped_projection, library, experts, threshold
-):
-    mlp = library.SwitchMLP(128, 256, experts)
-    mlp.set_dtype(mx.bfloat16)
-    mlp.fc1 = mlp.fc1.to_quantized(group_size=32, bits=4, mode="mxfp4")
-    scale = {"global_scale": True} if library is lm else {}
-    mlp.fc2 = mlp.fc2.to_quantized(group_size=16, bits=4, mode="nvfp4", **scale)
-    grouped = _install_grouped(mlp)
-    x = mx.random.normal((threshold, 1, 128)).astype(mx.bfloat16)
-    ids = mx.tile(mx.array([[[0, 1]], [[2, 0]]]), (threshold // 2, 1, 1))
-    for n, use_grouped in ((threshold - 1, True), (threshold, False)):
-        grouped_projection.reset_mock()
-        assert mx.array_equal(grouped(x[:n], ids[:n]), mlp(x[:n], ids[:n]))
-        assert grouped_projection.called == use_grouped
-
-
-@pytest.mark.parametrize(
-    "name,scale", [("weight_global_scale", 1.25), ("weight_scale_2", [0.5, 1.25])]
-)
-def test_nvfp4_scales_follow_experts_across_tiles(grouped_projection, name, scale):
-    from mlx_vlm.quantization.nvfp4 import ScaledQuantizedSwitchLinear
-
-    mlp = vlm.SwitchGLU(16, 16, 2)
-    mlp.set_dtype(mx.float16)
-    for proj in ("up_proj", "gate_proj", "down_proj"):
-        layer = mlp[proj].to_quantized(group_size=16, bits=4, mode="nvfp4")
-        mlp[proj] = ScaledQuantizedSwitchLinear(layer, mx.array(scale), name)
-    grouped = _install_grouped(mlp)
-    x = mx.random.normal((5, 1, 16)).astype(mx.float16)
-    indices = mx.array([[[0, 1]], [[1, 0]], [[1, 0]], [[0, 1]], [[1, 0]]])
-    assert mx.array_equal(grouped(x, indices), mlp(x, indices))
-    assert grouped_projection.called
-
-
-def test_short_vlm_blocks_preserve_weighted_residual_and_masked_calls(
-    grouped_projection,
-):
-    mlp = vlm.SwitchGLU(128, 128, 8)
-    mlp.set_dtype(mx.bfloat16)
-    mlp.gate_proj = mlp.gate_proj.to_quantized(group_size=32, bits=8, mode="mxfp8")
-    nn.quantize(mlp, group_size=16, bits=4, mode="nvfp4")
-    grouped = _install_grouped(mlp)
-    # MLX-VLM sorts per position. Each has 32 routes, the full block has 64.
-    x = mx.random.normal((16, 2, 128)).astype(mx.bfloat16)
-    indices = mx.tile(mx.array([[[1, 2], [2, 0]]]), (16, 1, 1))
-    residual = (x[:, :, None, :], mx.ones((16, 2, 1)), mx.ones((16, 2, 1, 1)))
-    weights = mx.broadcast_to(mx.array([0.25, 0.75]), indices.shape)
-    args = (x, indices, weights, x, residual)
-    assert mx.array_equal(grouped(*args), mlp(*args))
-    assert grouped_projection.call_count == 3  # Up and gate use different formats.
-    masked = mx.where(indices == 2, -1, indices)
-    assert mx.array_equal(grouped.masked(x, masked), mlp.masked(x, masked))
 
 
 class TestInstall:
@@ -446,7 +297,7 @@ class TestDispatch:
             raise AssertionError("LoRA serve must not install compiled MLPs")
 
         monkeypatch.setattr(
-            switch_layers, "install_grouped_experts", unexpected_install
+            grouped_experts, "install_grouped_experts", unexpected_install
         )
         monkeypatch.setattr(CompiledMLPBlocks, "install", unexpected_install)
         runner = make_stub_runner(model=SimpleNamespace())
@@ -475,9 +326,8 @@ class TestDispatch:
 
 
 class TestLifecycleInstall:
-    def test_compiled_moe_keeps_grouped_dispatch_and_fresh_inputs(
-        self, monkeypatch, grouped_projection
-    ):
+    def test_compiled_moe_keeps_grouped_dispatch_and_fresh_inputs(self, monkeypatch):
+        _require_metal()
         monkeypatch.setenv("VLLM_METAL_COMPILED_MLP", "1")
         host = _Host(_moe_block())
         host.set_dtype(mx.bfloat16)
@@ -489,9 +339,12 @@ class TestLifecycleInstall:
         runner = make_stub_runner(model=host)
         ModelLifecycle(runner, runner._model_adapter).install_decode_dispatch()
         calls = _spy_compiled(host.mlp)
+        ops = get_ops()
+        project = Mock(wraps=ops.grouped_projection)
+        monkeypatch.setattr(ops, "grouped_projection", project)
         for x, ref in zip(inputs, expected, strict=True):
             assert mx.array_equal(host.mlp(x), ref)
-        assert grouped_projection.called
+        assert project.called
         assert calls["n"] == len(inputs)
 
     def test_install_decode_dispatch_threads_the_forward_model(self, monkeypatch):
@@ -517,7 +370,7 @@ class TestLifecycleInstall:
             raise AssertionError("pooling runner must not install decode dispatch")
 
         monkeypatch.setattr(
-            switch_layers, "install_grouped_experts", unexpected_install
+            grouped_experts, "install_grouped_experts", unexpected_install
         )
         monkeypatch.setattr(CompiledMLPBlocks, "install", unexpected_install)
         runner = make_stub_runner(

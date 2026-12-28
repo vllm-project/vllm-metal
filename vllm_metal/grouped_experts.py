@@ -163,7 +163,7 @@ class GroupedExperts(nn.Module):
             if "bias" in layer:
                 allowed.intersection_update({layer.bias.dtype})
         self._dtypes = frozenset(allowed)
-        self.train(mlp.training)
+        self.eval()
 
     def __getattr__(self, name):
         try:

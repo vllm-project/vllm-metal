@@ -250,7 +250,7 @@ class ModelLifecycle:
             # LoRA needs the original SwitchGLU to rebind projections.
             # Grouped weights and compiled traces assume fixed projections.
             return
-        from vllm_metal.switch_layers import install_grouped_experts
+        from vllm_metal.grouped_experts import install_grouped_experts
 
         install_grouped_experts(self._runner._forward_model)
         CompiledMLPBlocks.install(self._runner._forward_model)

@@ -274,7 +274,7 @@ def test_cache_specs_reject_unsupported_block_size_or_dtype():
 def test_only_supported_experts_group_packed_decode_rows(
     models, monkeypatch, verify, requests
 ):
-    from vllm_metal import switch_layers
+    from vllm_metal.grouped_experts import GroupedExperts, install_grouped_experts
 
     model, _, runtime = models
     # Just the first layer can group. The other layers must keep single rows.
@@ -289,11 +289,11 @@ def test_only_supported_experts_group_packed_decode_rows(
         ],
         axis=1,
     )
-    switch_layers.install_grouped_experts(model)
+    install_grouped_experts(model)
     runtime.patch_model(model)
     run_paged(model, runtime, [(ids[:2], 0, base) for ids, base in requests])
 
-    grouped = switch_layers.GroupedExperts._grouped
+    grouped = GroupedExperts._grouped
     calls = []
 
     def record(layer, x, indices):
@@ -302,7 +302,7 @@ def test_only_supported_experts_group_packed_decode_rows(
         assert mx.array_equal(out, layer.inner(x, indices))
         return out
 
-    monkeypatch.setattr(switch_layers.GroupedExperts, "_grouped", record)
+    monkeypatch.setattr(GroupedExperts, "_grouped", record)
     rows = [(ids[2:], 2, base) for ids, base in requests]
     actual = run_paged(
         model, runtime, rows, decode_count=len(rows), merge_verify_windows=verify
