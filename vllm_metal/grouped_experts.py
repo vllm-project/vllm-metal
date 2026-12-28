@@ -163,6 +163,12 @@ class GroupedExperts(nn.Module):
         self._dtypes = frozenset(allowed)
         self.eval()
 
+    def __getattr__(self, name: str):
+        # Muse Spark reads post_expert_norm from the switch layer after routing.
+        if name not in self and "inner" in self and name in self["inner"]:
+            return self["inner"][name]
+        return super().__getattr__(name)
+
     def _can_group(self, x: mx.array, indices: mx.array) -> bool:
         routes = indices.size
         if (
