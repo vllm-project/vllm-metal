@@ -87,6 +87,9 @@ for shared build parameters.
 
 MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
 
+- [grouped_projection.py](grouped_projection.py) uses `expert_tiles.metal` to
+  group tokens by expert and `grouped_projection.metal` to share quantized
+  weights across those tokens.
 - [packed_conv.py](../attention/impls/packed_conv.py) loads `packed_conv1d.metal`
   with `utils.metal` for GDN prefill (SiLU) and LFM ShortConv (B and C gates).
 - [gdn_lazy.py](../attention/impls/gdn_lazy.py) loads

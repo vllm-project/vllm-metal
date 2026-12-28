@@ -19,6 +19,7 @@ from mlx_vlm.models.qwen3_5_moe.config import TextConfig
 from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
 from tests.stub_runner import make_stub_runner
+from vllm_metal import switch_layers
 from vllm_metal.compiled_mlp import CompiledMLPBlock, CompiledMLPBlocks
 from vllm_metal.v1.model_lifecycle import ModelLifecycle
 
@@ -118,6 +119,109 @@ def _spy_compiled(wrapper: CompiledMLPBlock) -> dict[str, int]:
 
     wrapper._compiled = spy
     return calls
+
+
+@pytest.mark.parametrize(
+    "width,mode,bits",
+    [(192, "affine", 4), (512, "affine", 4), (192, "mxfp4", 4), (256, "mxfp8", 8)],
+)
+def test_grouped_experts_preserve_output_and_bias_order(width, mode, bits):
+    from mlx_lm.models.switch_layers import SwitchGLU
+
+    from vllm_metal.switch_layers import install_grouped_experts
+
+    _require_metal()
+    mx.random.seed(19)
+    biased = mode != "affine"
+    host = _Host(SwitchGLU(width, width, 8, bias=biased))
+    if biased:
+        for layer in (host.mlp.up_proj, host.mlp.gate_proj, host.mlp.down_proj):
+            layer.bias = mx.random.normal(layer.bias.shape)
+    host.set_dtype(mx.bfloat16)
+    nn.quantize(host, group_size=32 if biased else 64, bits=bits, mode=mode)
+    host.eval()
+    x = mx.random.normal((1, 7, width)).astype(mx.bfloat16)
+    indices = mx.array([[[1, 2], [2, 4], [3, 2], [2, 4], [1, 2], [3, 4], [6, 5]]])
+    expected = host.mlp(x, indices)
+    install_grouped_experts(host)
+    assert mx.array_equal(host.mlp(x, indices), expected)
+
+
+@pytest.mark.parametrize("library", ["lm", "vlm"])
+@pytest.mark.parametrize("gated", [False, True])
+def test_mixed_experts_share_across_sequences_until_sorted(library, gated, monkeypatch):
+    from mlx_lm.models import switch_layers as lm
+    from mlx_vlm.models import switch_layers as vlm
+
+    _require_metal()
+    layers = lm if library == "lm" else vlm
+    block = layers.SwitchGLU if gated else layers.SwitchMLP
+    host = _Host(block(128, 256, 8))
+    host.set_dtype(mx.bfloat16)
+    mlp = host.mlp
+    if gated:
+        mlp.gate_proj = mlp.gate_proj.to_quantized(group_size=32, bits=8, mode="mxfp8")
+    first, last = ("up_proj", "down_proj") if gated else ("fc1", "fc2")
+    mlp[first] = mlp[first].to_quantized(group_size=32, bits=4, mode="mxfp4")
+    scale = {"global_scale": True} if library == "lm" else {}
+    mlp[last] = mlp[last].to_quantized(group_size=16, bits=4, mode="nvfp4", **scale)
+    host.eval()
+    x = mx.random.normal((32, 1, 128)).astype(mx.bfloat16)
+    ids = mx.tile(mx.array([[[0, 1]], [[2, 0]]]), (16, 1, 1))
+    switch_layers.install_grouped_experts(host)
+    grouped = switch_layers.grouped_experts
+    calls = []
+
+    def record(layer, values, indices, weights):
+        calls.append(indices.size)
+        return grouped(layer, values, indices, weights)
+
+    monkeypatch.setattr(switch_layers, "grouped_experts", record)
+    # Both batches average at least four routes per expert. Only the second
+    # is sorted and must retain the native matrix reduction.
+    for n in (16, 32):
+        assert mx.array_equal(host.mlp(x[:n], ids[:n]), mlp(x[:n], ids[:n]))
+    assert calls == [32]
+
+
+def test_small_nvfp4_experts_accept_scalar_and_short_scale_buffers():
+    from mlx_vlm.models.switch_layers import SwitchGLU
+    from mlx_vlm.quantization.nvfp4 import ScaledQuantizedSwitchLinear
+
+    _require_metal()
+    mlp = SwitchGLU(16, 16, 2)
+    mlp.set_dtype(mx.float16)
+    for name in ("up_proj", "gate_proj", "down_proj"):
+        layer = mlp[name].to_quantized(group_size=16, bits=4, mode="nvfp4")
+        mlp[name] = ScaledQuantizedSwitchLinear(
+            layer, mx.array(1.25), "weight_global_scale"
+        )
+    mlp.eval()
+    host = _Host(mlp)
+    switch_layers.install_grouped_experts(host)
+    assert isinstance(host.mlp, switch_layers.GroupedExperts)
+    x = mx.random.normal((2, 1, 16)).astype(mx.float16)
+    indices = mx.array([[[0, 1]], [[1, 0]]])
+    assert mx.array_equal(host.mlp(x, indices), mlp(x, indices))
+
+
+def test_short_vlm_blocks_preserve_weighted_residual_and_masked_calls():
+    from mlx_vlm.models.switch_layers import SwitchGLU
+
+    _require_metal()
+    mlp = SwitchGLU(128, 128, 8)
+    mlp.set_dtype(mx.bfloat16)
+    nn.quantize(mlp, group_size=16, bits=4, mode="nvfp4")
+    mlp.eval()
+    host = _Host(mlp)
+    switch_layers.install_grouped_experts(host)
+    x = mx.random.normal((1, 2, 128)).astype(mx.bfloat16)
+    indices = mx.array([[[1, 2], [2, 0]]])
+    residual = (x[:, :, None, :], mx.ones((1, 2, 1)), mx.ones((1, 2, 1, 1)))
+    args = (x, indices, mx.full(indices.shape, 0.5), x, residual)
+    assert mx.array_equal(host.mlp(*args), mlp(*args))
+    masked = mx.where(indices == 2, -1, indices)
+    assert mx.array_equal(host.mlp.masked(x, masked), mlp.masked(x, masked))
 
 
 class TestInstall:
@@ -293,6 +397,9 @@ class TestDispatch:
         def unexpected_install(model):
             raise AssertionError("LoRA serve must not install compiled MLPs")
 
+        monkeypatch.setattr(
+            switch_layers, "install_grouped_experts", unexpected_install
+        )
         monkeypatch.setattr(CompiledMLPBlocks, "install", unexpected_install)
         runner = make_stub_runner(model=SimpleNamespace())
         runner.vllm_config.lora_config = object()
@@ -320,6 +427,27 @@ class TestDispatch:
 
 
 class TestLifecycleInstall:
+    def test_compiled_moe_keeps_grouped_dispatch_and_fresh_inputs(self, monkeypatch):
+        _require_metal()
+        monkeypatch.setenv("VLLM_METAL_COMPILED_MLP", "1")
+        host = _Host(_moe_block())
+        host.set_dtype(mx.bfloat16)
+        nn.quantize(host.mlp.switch_mlp, group_size=32, bits=4)
+        host.eval()
+        inputs = [mx.random.normal((1, n, DIM)).astype(mx.bfloat16) for n in (2, 4, 4)]
+        expected = [host.mlp(x) for x in inputs]
+        mx.eval(expected)
+        runner = make_stub_runner(model=host)
+        lifecycle = ModelLifecycle(runner, runner._model_adapter)
+        lifecycle.install_decode_dispatch()
+        lifecycle.install_decode_dispatch()
+        assert isinstance(host.mlp, CompiledMLPBlock)
+        assert isinstance(host.mlp.inner.switch_mlp, switch_layers.GroupedExperts)
+        calls = _spy_compiled(host.mlp)
+        for x, ref in zip(inputs, expected, strict=True):
+            assert mx.allclose(host.mlp(x), ref, atol=0.01, rtol=0.01)
+        assert calls["n"] == len(inputs)
+
     def test_install_decode_dispatch_threads_the_forward_model(self, monkeypatch):
         # Arrange — the lifecycle hook must hand the runner's forward model
         # (not some other object) to the installer.
@@ -342,6 +470,9 @@ class TestLifecycleInstall:
         def unexpected_install(model):
             raise AssertionError("pooling runner must not install decode dispatch")
 
+        monkeypatch.setattr(
+            switch_layers, "install_grouped_experts", unexpected_install
+        )
         monkeypatch.setattr(CompiledMLPBlocks, "install", unexpected_install)
         runner = make_stub_runner(
             model=SimpleNamespace(),

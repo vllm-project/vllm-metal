@@ -229,6 +229,40 @@ def test_selective_logits_keep_native_head_and_vocabulary(models):
     )
 
 
+@pytest.mark.parametrize(
+    "mode, bits, group, scale_name",
+    [
+        ("nvfp4", 4, 16, "weight_scale_2"),
+        ("nvfp4", 4, 16, "weight_global_scale"),
+        ("mxfp8", 8, 32, None),
+    ],
+)
+def test_repeated_expert_routes_preserve_router_order(
+    models, mode, bits, group, scale_name
+):
+    from mlx_vlm.quantization.nvfp4 import ScaledQuantizedSwitchLinear
+
+    from vllm_metal.switch_layers import install_grouped_experts
+
+    model, _, _ = models
+    mlp = model.model.layers[0].mlp.switch_mlp
+    for name in ("up_proj", "gate_proj", "down_proj"):
+        layer = mlp[name].to_quantized(group_size=group, bits=bits, mode=mode)
+        if scale_name:
+            shape = () if scale_name == "weight_global_scale" else (layer.num_experts,)
+            scale = mx.random.uniform(0.1, 2.0, shape)
+            layer = ScaledQuantizedSwitchLinear(layer, scale, scale_name)
+        mlp[name] = layer
+    mlp.eval()
+    x = mx.random.normal((1, 7, 192)).astype(mx.bfloat16)
+    # Expert 2 spans two tiles, with its slot switching between tokens.
+    routes = mx.array([[[2, 0], [1, 2], [2, 3], [0, 2], [2, 1], [1, 2], [2, 3]]])
+    expected = mlp(x.reshape(7, 1, 192), routes.reshape(7, 1, 2))
+    install_grouped_experts(model)
+    actual = model.model.layers[0].mlp.switch_mlp(x, routes)
+    assert mx.array_equal(actual, expected.reshape(1, 7, 2, 192))
+
+
 def test_copied_prefix_preserves_every_visit_and_convolution_stream(models):
     reference, paged, runtime = models
     prefix = [1, 2, 3, 4, 5]
@@ -267,8 +301,9 @@ def test_cache_specs_reject_unsupported_block_size_or_dtype():
         )
 
 
-def test_only_supported_experts_group_packed_verification_rows(models, monkeypatch):
-    from mlx_vlm.models.inkling2 import grouped_experts
+@pytest.mark.parametrize("verify", [False, True])
+def test_only_supported_experts_group_packed_decode_rows(models, monkeypatch, verify):
+    from vllm_metal import switch_layers
 
     model, _, runtime = models
     # Just the first layer can group. The other layers must keep single rows.
@@ -276,23 +311,41 @@ def test_only_supported_experts_group_packed_verification_rows(models, monkeypat
     for name in ("up_proj", "gate_proj", "down_proj"):
         mlp[name] = mlp[name].to_quantized(group_size=32, bits=8, mode="mxfp8")
     model.eval()
-    expected = model(mx.array([[1, 2, 3, 4]]), cache=model.make_cache()).logits
+    if verify:
+        rows = [([3, 4], 2, 1)]
+        histories = [[1, 2, 3, 4]]
+    else:
+        rows = [([3], 2, 1), ([4], 2, 40)]
+        histories = [[1, 2, 3], [5, 6, 4]]
+    expected = mx.concatenate(
+        [
+            model(mx.array([ids]), cache=model.make_cache()).logits[:, 2:]
+            for ids in histories
+        ],
+        axis=1,
+    )
+    switch_layers.install_grouped_experts(model)
     runtime.patch_model(model)
 
-    grouped = grouped_experts.grouped_expert_projections
+    grouped = switch_layers.grouped_experts
     calls = []
 
-    def record(layer, x, indices):
+    def record(layer, x, indices, weights):
         calls.append((layer is mlp, x.shape[:2]))
-        return grouped(layer, x, indices)
+        return grouped(layer, x, indices, weights)
 
-    monkeypatch.setattr(grouped_experts, "grouped_expert_projections", record)
-    run_paged(model, runtime, [([1, 2], 0, 1)])
-    actual = run_paged(
-        model, runtime, [([3, 4], 2, 1)], decode_count=1, merge_verify_windows=True
+    monkeypatch.setattr(switch_layers, "grouped_experts", record)
+    run_paged(
+        model,
+        runtime,
+        [(ids[:2], 0, row[2]) for ids, row in zip(histories, rows, strict=True)],
     )
-    _assert_logits_close(actual, expected[:, 2:])
-    assert calls == [(True, (1, 2))]
+    calls.clear()
+    actual = run_paged(
+        model, runtime, rows, decode_count=len(rows), merge_verify_windows=verify
+    )
+    _assert_logits_close(actual, expected)
+    assert calls == [(True, (2, 1))]
 
 
 @pytest.mark.parametrize("merge_verify_windows", [False, True])

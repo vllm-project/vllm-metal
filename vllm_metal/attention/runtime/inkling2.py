@@ -329,43 +329,16 @@ class _DynamicConvolution(_ConvolutionBase):
 
 
 class _TokenRowsMoE(nn.Module):
-    """Keep packed experts together only when MLX-VLM can group their weights."""
+    """Keep packed requests independent, including mixed prefill and decode."""
 
     def __init__(self, inner):
         super().__init__()
         self.inner = inner
-        self._groupable = self._supports_grouped_verify(inner)
-
-    @staticmethod
-    def _supports_grouped_verify(moe) -> bool:
-        from mlx_vlm.models.inkling2.grouped_experts import _supports_projection
-        from mlx_vlm.models.switch_layers import SwitchGLU
-
-        # Check the installed projections once. Trying the grouped path and
-        # missing it can run a full masked projection per verification token.
-        mlp = moe.switch_mlp
-        if type(mlp) is not SwitchGLU or moe.top_k >= 64:
-            return False
-        hidden = moe.gate_weight.shape[-1]
-        intermediate = getattr(mlp.up_proj, "output_dims", None)
-        return (
-            intermediate is not None
-            and _supports_projection(mlp.up_proj, mlp.num_experts, hidden, intermediate)
-            and _supports_projection(
-                mlp.gate_proj, mlp.num_experts, hidden, intermediate
-            )
-            and _supports_projection(
-                mlp.down_proj, mlp.num_experts, intermediate, hidden
-            )
-        )
 
     def __call__(self, x, *args, **kwargs):
-        if get_context() is None or (
-            kwargs.get("speculative_verify")
-            and self._groupable
-            and x.dtype == mx.bfloat16
-        ):
+        if get_context() is None:
             return self.inner(x, *args, **kwargs)
+        # The expert layer can share weights across these independent rows.
         out = self.inner(x.reshape(-1, 1, x.shape[-1]), *args, **kwargs)
         return out.reshape(x.shape)
 
