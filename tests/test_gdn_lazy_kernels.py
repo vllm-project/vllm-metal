@@ -1024,6 +1024,55 @@ class TestLazyRecurrentDecode:
         assert out is None
         assert cache.pending_recurrent_state(0, slot_ids) is None
 
+    @pytest.mark.parametrize("narrow_dtype", [mx.bfloat16, mx.float16])
+    def test_fp32_decode_inputs_take_narrower_beta_and_output(
+        self, narrow_dtype
+    ) -> None:
+        # Arrange: activations narrower than the conv state give fp32 q, k and
+        # v with beta and the output in the activation dtype.
+        _require_metal()
+        mx.random.seed(0)
+        slot_ids = [1, 0]
+        q = mx.random.normal((1, 2, 1, 32)) / 8
+        k = mx.random.normal((1, 2, 1, 32)) / 8
+        v = mx.random.normal((1, 2, 1, 4))
+        g = mx.random.uniform(0.9, 1.0, (1, 2, 1))
+        beta = mx.random.uniform(0.0, 1.0, (1, 2, 1)).astype(narrow_dtype)
+        initial = mx.random.normal((3, 1, 4, 32))
+        outputs, states = [], []
+
+        # Act: the mixed request, then the same step with every input fp32.
+        for step_beta, output_dtype in (
+            (beta, narrow_dtype),
+            (beta.astype(mx.float32), mx.float32),
+        ):
+            cache = _make_state_cache(value_head_dim=4, key_head_dim=32)
+            cache.recurrent_states[0] = mx.array(initial)
+            out = GDNLazyKernels().try_recurrent_decode(
+                _recurrent_request(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=step_beta,
+                    cache=cache,
+                    slot_ids=slot_ids,
+                    output_dtype=output_dtype,
+                )
+            )
+            assert out is not None
+            outputs.append(out)
+            states.append(cache.recurrent_states[0])
+        mx.eval(*outputs, *states)
+
+        # Assert: same state, and the same output rounded once.
+        assert outputs[0].dtype == narrow_dtype
+        np.testing.assert_array_equal(np.array(states[0]), np.array(states[1]))
+        np.testing.assert_array_equal(
+            np.array(outputs[0].astype(mx.float32)),
+            np.array(outputs[1].astype(narrow_dtype).astype(mx.float32)),
+        )
+
     def test_in_place_decode_lands_pending_prefill_state_first(self) -> None:
         # Arrange
         _require_metal()

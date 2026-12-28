@@ -93,16 +93,20 @@ class GDNRecurrentPrefillRequest(GDNRecurrentRequest):
 def _decode_dtypes_supported(request: GDNRecurrentDecodeRequest) -> bool:
     """Whether the decode kernel takes these inputs without a lossy cast.
 
-    It reads q, k, v and beta in one dtype and writes y in it. The decay gate
-    may stay fp32, since a half-precision gate can round a decay to one.
+    It reads q, k, v and beta in q's dtype and writes y in it. The decay gate
+    may stay fp32, since a half-precision gate can round a decay to one. An
+    fp32 q (activations narrower than the conv state) takes any beta and
+    output dtype: widening beta and rounding y once are both exact.
     """
     dtype = request.q.dtype
     return (
         request.k.dtype == dtype
         and request.v.dtype == dtype
-        and request.beta.dtype == dtype
-        and request.output_dtype == dtype
         and request.g.dtype in (dtype, mx.float32)
+        and (
+            dtype == mx.float32
+            or (request.beta.dtype == dtype and request.output_dtype == dtype)
+        )
     )
 
 
@@ -301,7 +305,7 @@ class GDNLazyKernels:
             request.k.reshape(num_requests, request.num_key_heads, -1),
             request.v.reshape(num_requests, request.num_value_heads, -1),
             request.g.reshape(num_requests, -1),
-            request.beta.reshape(num_requests, -1),
+            request.beta.reshape(num_requests, -1).astype(request.q.dtype),
             state,
             slots,
             request.threadgroup_dv,
@@ -314,7 +318,7 @@ class GDNLazyKernels:
             )
         else:
             state_cache.store_recurrent_state(request.cache_idx, state)
-        return y_out
+        return y_out.astype(request.output_dtype)
 
     def try_recurrent_prefill(
         self,
