@@ -169,7 +169,8 @@ array paged_attention_primitive_fn(
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
     int forced_gqa_partition_size = 0,
     const array* relative_bias = nullptr,
-    bool block_anchored_window = false);
+    bool block_anchored_window = false,
+    const kernels::NaxBatch& nax_batch = {});
 array turboquant_paged_attention_primitive_fn(
     const array& query,
     const array& key_cache, const array& value_cache,
