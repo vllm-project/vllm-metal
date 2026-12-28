@@ -122,10 +122,18 @@ def _spy_compiled(wrapper: CompiledMLPBlock) -> dict[str, int]:
 
 
 @pytest.mark.parametrize(
-    "width,mode,bits",
-    [(192, "affine", 4), (512, "affine", 4), (192, "mxfp4", 4), (256, "mxfp8", 8)],
+    "width,hidden,mode,bits,group_size",
+    [
+        (192, 192, "affine", 4, 64),
+        (512, 256, "affine", 4, 128),
+        (192, 192, "mxfp4", 4, 32),
+        (512, 512, "mxfp4", 4, 32),
+        (256, 256, "mxfp8", 8, 32),
+    ],
 )
-def test_grouped_experts_preserve_output_and_bias_order(width, mode, bits):
+def test_grouped_experts_preserve_output_and_bias_order(
+    width, hidden, mode, bits, group_size
+):
     from mlx_lm.models.switch_layers import SwitchGLU
 
     from vllm_metal.switch_layers import install_grouped_experts
@@ -133,18 +141,53 @@ def test_grouped_experts_preserve_output_and_bias_order(width, mode, bits):
     _require_metal()
     mx.random.seed(19)
     biased = mode != "affine"
-    host = _Host(SwitchGLU(width, width, 8, bias=biased))
+    host = _Host(SwitchGLU(width, hidden, 8, bias=biased))
     if biased:
         for layer in (host.mlp.up_proj, host.mlp.gate_proj, host.mlp.down_proj):
             layer.bias = mx.random.normal(layer.bias.shape)
     host.set_dtype(mx.bfloat16)
-    nn.quantize(host, group_size=32 if biased else 64, bits=bits, mode=mode)
+    nn.quantize(host, group_size=group_size, bits=bits, mode=mode)
     host.eval()
     x = mx.random.normal((1, 7, width)).astype(mx.bfloat16)
     indices = mx.array([[[1, 2], [2, 4], [3, 2], [2, 4], [1, 2], [3, 4], [6, 5]]])
     expected = host.mlp(x, indices)
     install_grouped_experts(host)
     assert mx.array_equal(host.mlp(x, indices), expected)
+
+
+def test_grouped_experts_primitive_validation_and_shared_metallib():
+    import torch
+
+    from vllm_metal.metal import get_ops
+    from vllm_metal.metal.build import prepare_metallib
+
+    _require_metal()
+    ops = get_ops()
+    routes = mx.array([0, 1, 0, 2], dtype=mx.uint32)
+    with pytest.raises(ValueError, match="tile_rows"):
+        ops.pack_expert_tiles(routes, 4, 3)
+    with pytest.raises(ValueError, match="1024"):
+        ops.pack_expert_tiles(routes, 1025, 2)
+
+    # Wide-lane 4-bit weights (k_packed % 64 == 0 => P=16) require tile_rows=2.
+    tiles_r4 = ops.pack_expert_tiles(routes, 4, 4)
+    x = mx.zeros((2, 512), dtype=mx.bfloat16)
+    w = mx.zeros((4, 16, 64), dtype=mx.uint32)
+    scales = mx.zeros((4, 16, 16), dtype=mx.uint8)
+    with pytest.raises(ValueError, match="32 values per lane"):
+        ops.grouped_projection(x, tiles_r4, w, scales, 4, 32, False, 2, 4)
+
+    # Precompiled metallib exports named kernels consumable by PyTorch MPS.
+    lib = torch.mps.load_metallib(prepare_metallib("grouped_experts_kern"))
+    for symbol in (
+        "pack_expert_tiles_r2_u32",
+        "pack_expert_tiles_r4_i32",
+        "grouped_projection_affine_g64_p16_bfloat16_t",
+        "grouped_projection_pair_mxfp4_p8_half",
+        "grouped_projection_nvfp4_p16_bfloat16_t",
+        "grouped_projection_mxfp8_p8_half",
+    ):
+        assert hasattr(lib, symbol)
 
 
 @pytest.mark.parametrize("library", ["lm", "vlm"])

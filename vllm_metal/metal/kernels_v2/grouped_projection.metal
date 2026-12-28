@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Rows selecting the same expert share weight reads. Each lane keeps its
 // slice of K and accumulates the products in the original vector order.
+#include <metal_stdlib>
+using namespace metal;
 
 // E4M3 values at bits 0 and 16. Half's exponent bias differs by eight.
 inline float2 e4m3_pair(uint pair) {
@@ -10,30 +12,34 @@ inline float2 e4m3_pair(uint pair) {
     return float2(as_type<half2>(bits)) * 256.f;
 }
 
-// Deduce the offsets pointer type. MLX binds short per-expert NVFP4
-// scale arrays in the constant address space.
 template <int ROWS, int P, int GS, int BITS, bool AFFINE,
-          typename T, typename Scale, typename Offsets, typename Order>
+          typename T, typename Scale, typename Offset>
 inline void grouped_dot(
     const device T* x, const device uint* w, const device Scale* scales,
-    Offsets offsets, device T* out, Order order,
-    int first, int expert, int channel, int lane, int k, int n, int rows_per_input) {
+    const device Offset* offsets, device T* out, const device uint* order,
+    int first, int expert, int channel, int lane, int k, int n,
+    int rows_per_input) {
     constexpr int pack = 32 / BITS;
-    w += size_t(expert) * n * (k / pack);
-    scales += size_t(expert) * n * (k / GS);
-    if constexpr (AFFINE) offsets += size_t(expert) * n * (k / GS);
+    w += size_t(expert) * size_t(n) * size_t(k / pack);
+    scales += size_t(expert) * size_t(n) * size_t(k / GS);
+    if constexpr (AFFINE) {
+        offsets += size_t(expert) * size_t(n) * size_t(k / GS);
+    } else if constexpr (!(BITS == 4 && GS == 16)) {
+        (void)offsets;
+    }
     float accum[ROWS][4] = {};
     int src[ROWS], dst[ROWS];
     #pragma unroll
     for (short r = 0; r < ROWS; ++r) {
-        const int route = order[first + r];
-        src[r] = route / rows_per_input;
-        dst[r] = route;
+        const uint route = order[first + r];
+        src[r] = int(rows_per_input == 1 ? route : route / uint(rows_per_input));
+        dst[r] = int(route);
     }
 
     #pragma clang loop unroll(disable)
     for (int col = lane * P; col < k; col += 32 * P) {
         float values[ROWS][P], sum[ROWS] = {};
+        if constexpr (!AFFINE) (void)sum;
         #pragma unroll
         for (short r = 0; r < ROWS; ++r) {
             #pragma unroll
@@ -54,16 +60,18 @@ inline void grouped_dot(
         }
         #pragma unroll
         for (short o = 0; o < 4; ++o) {
-            const uint row = channel + o;
-            const uint idx = row * (k / GS) + col / GS;
-            float scale, offset;
+            const uint row = uint(channel + o);
+            const uint idx = row * uint(k / GS) + uint(col / GS);
+            float scale, offset = 0.f;
             if constexpr (AFFINE) {
                 scale = float(scales[idx]);
                 offset = float(offsets[idx]);
             } else if constexpr (BITS == 4 && GS == 16) {
+                (void)offset;
                 // E2M1 as half bits below has an implicit factor of 2^-14.
                 scale = e4m3_pair(scales[idx]).x * 16384.f;
             } else {
+                (void)offset;
                 const uint e = scales[idx];
                 scale = as_type<float>(e == 0 ? 0x00400000u : (e == 255 ? 0x7fc00000u : e << 23));
             }
@@ -71,7 +79,7 @@ inline void grouped_dot(
             float decoded[P];
             #pragma unroll
             for (short i = 0; i < P / pack; ++i) {
-                const uint codes = w[row * (k / pack) + col / pack + i];
+                const uint codes = w[row * uint(k / pack) + uint(col / pack) + uint(i)];
                 if constexpr (AFFINE) {
                     #pragma unroll
                     for (short j = 0; j < pack; ++j) {
@@ -99,7 +107,7 @@ inline void grouped_dot(
             }
             #pragma unroll
             for (short r = 0; r < ROWS; ++r) {
-                float dot = 0;
+                float dot = 0.f;
                 if constexpr (BITS == 4) {
                     #pragma unroll
                     for (short i = 0; i < P; i += 4)
@@ -133,42 +141,130 @@ inline void grouped_dot(
 // Grid x selects an expert tile, z a block of eight output channels.
 // Two SIMD groups cover four channels each. Inputs are either one per
 // token (rows_per_input = top-k) or one per routed slot (rows_per_input = 1).
-template <int R, int P, int GS, int BITS, bool AFFINE,
-          typename T, typename Scale, typename Offsets, typename Tiles>
+template <int P, int GS, int BITS, bool AFFINE,
+          typename T, typename Scale, typename Offset>
 inline void project_expert_tile(
-    const device T* x, Tiles tiles, const device uint* w, const device Scale* scales,
-    Offsets offsets, device T* out, int k, int n, int rows_per_input,
+    const device T* x, const device uint* tiles, const device uint* w,
+    const device Scale* scales, const device Offset* offsets, device T* out,
+    int k, int n, int rows_per_input, int tile_rows,
     uint3 group, uint simd, uint lane) {
     if (group.x >= tiles[0]) return;
-    const int first = 2 + group.x * (R + 1);
+    const int first = 2 + int(group.x) * (tile_rows + 1);
     const uint desc = tiles[first - 1];
-    const int expert = desc / R;
-    const int channel = 8 * group.z + 4 * simd;
+    // tile_rows is 2 or 4; avoid an integer divide before entering the K loop.
+    const uint shift = (tile_rows == 4) ? 2u : 1u;
+    const int expert = int(desc >> shift);
+    const uint rows = (desc & (uint(tile_rows) - 1u)) + 1u;
+    const int channel = int(8u * group.z + 4u * simd);
     // Specialize by the live row count to avoid padding small groups.
+    // Cap compiled rows at 32 / P so wide-lane kernels stay within 32 values/lane.
 #define PROJECT(ROWS) grouped_dot<ROWS, P, GS, BITS, AFFINE>( \
-        x, w, scales, offsets, out, tiles, first, expert, channel, lane, k, n, rows_per_input)
-    switch (desc % R + 1) {
-        case 1: PROJECT(1); break;
-        case 2: PROJECT(2); break;
-        case 3: if constexpr (R >= 3) { PROJECT(3); } break;
-        case 4: if constexpr (R >= 4) { PROJECT(4); } break;
+        x, w, scales, offsets, out, tiles, first, expert, channel, int(lane), \
+        k, n, rows_per_input)
+    switch (rows) {
+        case 1u: PROJECT(1); break;
+        case 2u: PROJECT(2); break;
+        case 3u: if constexpr (32 / P >= 3) { PROJECT(3); } break;
+        case 4u: if constexpr (32 / P >= 4) { PROJECT(4); } break;
     }
 #undef PROJECT
 }
 
 // Interleave equal-shaped projections in one dispatch, keeping their
 // packed buffers separate so the loader never has to repack the weights.
-template <int R, int P, int GS, int BITS, bool AFFINE,
-          typename T, typename Scale, typename Offsets, typename Tiles>
+template <int P, int GS, int BITS, bool AFFINE,
+          typename T, typename Scale, typename Offset>
 inline void project_expert_pair(
-    const device T* x, Tiles tiles, const device uint* w, const device Scale* scales,
-    Offsets offsets, const device uint* w2, const device Scale* scales2,
-    Offsets offsets2, device T* out, device T* out2,
-    int k, int n, int top_k, uint3 group, uint simd, uint lane) {
-    const bool second = group.z & 1;
-    group.z /= 2;
-    project_expert_tile<R, P, GS, BITS, AFFINE>(
+    const device T* x, const device uint* tiles, const device uint* w,
+    const device Scale* scales, const device Offset* offsets,
+    const device uint* w2, const device Scale* scales2,
+    const device Offset* offsets2, device T* out, device T* out2,
+    int k, int n, int rows_per_input, int tile_rows,
+    uint3 group, uint simd, uint lane) {
+    const bool second = (group.z & 1u) != 0u;
+    group.z >>= 1u;
+    project_expert_tile<P, GS, BITS, AFFINE>(
         x, tiles, second ? w2 : w, second ? scales2 : scales,
         second ? offsets2 : offsets, second ? out2 : out,
-        k, n, top_k, group, simd, lane);
+        k, n, rows_per_input, tile_rows, group, simd, lane);
 }
+
+#define GROUPED_PROJ_ARGS(T, Scale, Offset) \
+    const device T* x [[buffer(0)]], \
+    const device uint* tiles [[buffer(1)]], \
+    const device uint* w [[buffer(2)]], \
+    const device Scale* scales [[buffer(3)]], \
+    const device Offset* offsets [[buffer(4)]], \
+    device T* out [[buffer(5)]], \
+    constant int& k [[buffer(6)]], \
+    constant int& n [[buffer(7)]], \
+    constant int& rows_per_input [[buffer(8)]], \
+    constant int& tile_rows [[buffer(9)]], \
+    uint3 group [[threadgroup_position_in_grid]], \
+    uint simd [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]
+
+#define GROUPED_PAIR_ARGS(T, Scale, Offset) \
+    const device T* x [[buffer(0)]], \
+    const device uint* tiles [[buffer(1)]], \
+    const device uint* w [[buffer(2)]], \
+    const device Scale* scales [[buffer(3)]], \
+    const device Offset* offsets [[buffer(4)]], \
+    const device uint* w2 [[buffer(5)]], \
+    const device Scale* scales2 [[buffer(6)]], \
+    const device Offset* offsets2 [[buffer(7)]], \
+    device T* out [[buffer(8)]], \
+    device T* out2 [[buffer(9)]], \
+    constant int& k [[buffer(10)]], \
+    constant int& n [[buffer(11)]], \
+    constant int& rows_per_input [[buffer(12)]], \
+    constant int& tile_rows [[buffer(13)]], \
+    uint3 group [[threadgroup_position_in_grid]], \
+    uint simd [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]
+
+template <int P, int GS, int BITS, bool AFFINE,
+          typename T, typename Scale, typename Offset>
+kernel void grouped_projection_kernel(GROUPED_PROJ_ARGS(T, Scale, Offset)) {
+    project_expert_tile<P, GS, BITS, AFFINE>(
+        x, tiles, w, scales, offsets, out, k, n, rows_per_input, tile_rows,
+        group, simd, lane);
+}
+
+template <int P, int GS, int BITS, bool AFFINE,
+          typename T, typename Scale, typename Offset>
+kernel void grouped_projection_pair_kernel(GROUPED_PAIR_ARGS(T, Scale, Offset)) {
+    project_expert_pair<P, GS, BITS, AFFINE>(
+        x, tiles, w, scales, offsets, w2, scales2, offsets2, out, out2,
+        k, n, rows_per_input, tile_rows, group, simd, lane);
+}
+
+#define INSTANTIATE_GROUPED_PROJ(FMT, P, GS, BITS, AFFINE, T, DT, Scale, Offset) \
+    template [[host_name("grouped_projection_" #FMT "_p" #P "_" #DT)]] \
+    kernel void grouped_projection_kernel<P, GS, BITS, AFFINE, T, Scale, Offset>( \
+        GROUPED_PROJ_ARGS(T, Scale, Offset)); \
+    template [[host_name("grouped_projection_pair_" #FMT "_p" #P "_" #DT)]] \
+    kernel void grouped_projection_pair_kernel<P, GS, BITS, AFFINE, T, Scale, Offset>( \
+        GROUPED_PAIR_ARGS(T, Scale, Offset));
+
+#define INSTANTIATE_FORMAT_T(T, DT) \
+    INSTANTIATE_GROUPED_PROJ(affine_g32, 8, 32, 4, true, T, DT, T, T) \
+    INSTANTIATE_GROUPED_PROJ(affine_g32, 16, 32, 4, true, T, DT, T, T) \
+    INSTANTIATE_GROUPED_PROJ(affine_g64, 8, 64, 4, true, T, DT, T, T) \
+    INSTANTIATE_GROUPED_PROJ(affine_g64, 16, 64, 4, true, T, DT, T, T) \
+    INSTANTIATE_GROUPED_PROJ(affine_g128, 8, 128, 4, true, T, DT, T, T) \
+    INSTANTIATE_GROUPED_PROJ(affine_g128, 16, 128, 4, true, T, DT, T, T) \
+    INSTANTIATE_GROUPED_PROJ(mxfp4, 8, 32, 4, false, T, DT, uchar, uchar) \
+    INSTANTIATE_GROUPED_PROJ(mxfp4, 16, 32, 4, false, T, DT, uchar, uchar) \
+    INSTANTIATE_GROUPED_PROJ(nvfp4, 8, 16, 4, false, T, DT, uchar, float) \
+    INSTANTIATE_GROUPED_PROJ(nvfp4, 16, 16, 4, false, T, DT, uchar, float) \
+    INSTANTIATE_GROUPED_PROJ(mxfp8, 4, 32, 8, false, T, DT, uchar, uchar) \
+    INSTANTIATE_GROUPED_PROJ(mxfp8, 8, 32, 8, false, T, DT, uchar, uchar)
+
+INSTANTIATE_FORMAT_T(half, half)
+INSTANTIATE_FORMAT_T(bfloat, bfloat16_t)
+
+#undef INSTANTIATE_FORMAT_T
+#undef INSTANTIATE_GROUPED_PROJ
+#undef GROUPED_PAIR_ARGS
+#undef GROUPED_PROJ_ARGS

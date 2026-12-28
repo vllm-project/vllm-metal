@@ -1,11 +1,88 @@
 # SPDX-License-Identifier: Apache-2.0
 """Adapt standard MLX-LM and MLX-VLM expert layers to grouped projections."""
 
+from typing import NamedTuple
+
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_unflatten
 
-from vllm_metal.metal.grouped_projection import ExpertTiles, PackedWeights
+from vllm_metal.metal import get_ops
+
+
+class PackedWeights(NamedTuple):
+    """[experts, outputs, packed inputs] with per-group scales."""
+
+    weight: mx.array
+    scales: mx.array
+    bits: int
+    group_size: int
+    biases: mx.array | None = None  # affine group offsets
+    global_scale: mx.array | None = None  # NVFP4 absmax per expert
+
+    @property
+    def lane_width(self) -> int:
+        # Match the vector kernel's reduction order for fully aligned rows.
+        pack = 32 // self.bits
+        return 2 * pack if self.weight.shape[-1] % 64 == 0 else pack
+
+    @property
+    def offsets(self) -> mx.array | None:
+        if self.group_size == 16 and self.global_scale is None:
+            raise ValueError("NVFP4 requires a scale per expert")
+        return self.biases if self.biases is not None else self.global_scale
+
+
+class ExpertTiles:
+    """Group unmasked expert IDs once for the input and output projections."""
+
+    @staticmethod
+    def supports(experts: int, routes: int) -> bool:
+        # The packer uses one thread per route or expert in a single group.
+        return 0 < routes <= 1024 and 0 < experts <= 1024
+
+    def __init__(self, indices: mx.array, *weights: PackedWeights) -> None:
+        experts = weights[0].weight.shape[0]
+        self.top_k = indices.shape[-1]
+        self.routes = indices.size
+        if not self.supports(experts, self.routes):
+            raise ValueError("Expert or route count exceeds the Metal packer capacity")
+        # Keep at most 32 activation values per lane for any projection.
+        self.rows = min(4, 32 // max(w.lane_width for w in weights))
+        self.tiles = get_ops().pack_expert_tiles(
+            indices.reshape(-1), experts, self.rows
+        )
+
+    def project(
+        self, x: mx.array, weights: PackedWeights, gate: PackedWeights | None = None
+    ) -> list[mx.array]:
+        """Return one output per route, in the original token and expert order."""
+        # A fused pair shares one unpacking format. Different formats can
+        # still reuse the same route tiles in separate dispatches.
+        if gate is not None and (
+            gate.weight.shape != weights.weight.shape
+            or (gate.biases is None) != (weights.biases is None)
+            or gate.bits != weights.bits
+            or gate.group_size != weights.group_size
+            or gate.scales.dtype != weights.scales.dtype
+        ):
+            return self.project(x, weights) + self.project(x, gate)
+        rows_per_input = 1 if x.shape[0] == self.routes else self.top_k
+        return get_ops().grouped_projection(
+            x,
+            self.tiles,
+            weights.weight,
+            weights.scales,
+            weights.bits,
+            weights.group_size,
+            weights.biases is not None,
+            rows_per_input,
+            self.rows,
+            offsets=weights.offsets,
+            w2=None if gate is None else gate.weight,
+            scales2=None if gate is None else gate.scales,
+            offsets2=None if gate is None else gate.offsets,
+        )
 
 
 def _supports(layer: nn.Module) -> bool:
