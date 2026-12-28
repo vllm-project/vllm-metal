@@ -296,22 +296,11 @@ class SpeculativeDecodeController:
                 first_row : first_row + segment.num_query_tokens
             ]
             first_row += segment.num_query_tokens
-            output_ids: list[int] = []
-            rejected = False
-
-            for draft_index, draft_token_id in enumerate(segment.draft_token_ids):
-                target_token_id = int(row_tokens[draft_index])
-                if target_token_id == draft_token_id:
-                    output_ids.append(draft_token_id)
-                    continue
-
-                output_ids.append(target_token_id)
-                rejected = True
-                break
-
-            if not rejected:
-                output_ids.append(int(row_tokens[len(segment.draft_token_ids)]))
-            sampled_token_ids.append(output_ids)
+            for i, draft in enumerate(segment.draft_token_ids):
+                if row_tokens[i] != draft:
+                    row_tokens = row_tokens[: i + 1]
+                    break
+            sampled_token_ids.append(row_tokens)
 
         return sampled_token_ids
 
