@@ -15,9 +15,15 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
 
 Release wheels include both native launchers and the shared Metal shaders;
 no compiler is needed. Source checkouts use the [development setup](CONTRIBUTING.md#development-setup).
-Use unquantized FP16/BF16 checkpoints.
+Use FP16/BF16 checkpoints, or dense FP8 models with per-tensor or per-channel
+scaling (`fp8`, `modelopt`, `compressed-tensors`, or online `--quantization
+fp8_per_tensor` / `fp8_per_channel`).
 MoE models with SiLU experts and softmax top-k routing run their experts in
 PyTorch operations; decode is slower than on MLX.
+The KV cache is split across Metal buffers at layer boundaries, so an explicit
+`--kv-cache-memory-bytes` may exceed one Metal buffer's limit when it fits the
+working set. One layer's full cache must still fit in a single buffer; startup
+reports the layer and size otherwise.
 Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,
 `allowed_token_ids`, `logit_bias`, `min_tokens`, `repetition_penalty`,
 `frequency_penalty`, and `presence_penalty` are supported. Structured outputs

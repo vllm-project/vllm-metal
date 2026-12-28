@@ -38,7 +38,7 @@ from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.distributed.pipeline import PipelineGroup
 from vllm_metal.v1.sampling import Sampler
-from vllm_metal.v1.spec_decode import PagedDecodeSegment
+from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer, PendingDraftTokens
@@ -311,6 +311,44 @@ class TestV1MetalModelRunnerGenerate:
             with pytest.raises(RuntimeError, match="native sampling is disabled"):
                 runner._next_native_sample_key()
             assert vars(runner) == initial_state
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_init_drafts_sampled_requests_only_with_native_sampling(
+        self, monkeypatch: pytest.MonkeyPatch, runner_config, enabled: bool
+    ) -> None:
+        monkeypatch.setattr(mr, "entry_points", lambda **_: ())
+        monkeypatch.setenv("VLLM_METAL_NATIVE_SAMPLING", str(int(enabled)))
+        controller = mr.MetalModelRunner(runner_config)._spec_decode_controller
+        state = SimpleNamespace(
+            sampling_params=SamplingParams(temperature=0.7), generated_tokens=1
+        )
+
+        assert controller.can_draft(state, [1]) is enabled
+
+    def test_each_verify_call_draws_from_its_own_engine_key(
+        self, monkeypatch: pytest.MonkeyPatch, runner_config
+    ) -> None:
+        monkeypatch.setattr(mr, "entry_points", lambda **_: ())
+        monkeypatch.setenv("VLLM_METAL_NATIVE_SAMPLING", "1")
+        runner = mr.MetalModelRunner(runner_config)
+        state = SimpleNamespace(
+            sampling_params=SamplingParams(temperature=0.7), generated_tokens=1
+        )
+        segment = mr.PagedDecodeSegment(
+            req_id="r0",
+            input_token_ids=(6, 7),
+            start_row=0,
+            num_query_tokens=2,
+            draft_token_ids=(7,),
+            cache_start_pos=1,
+            block_ids=((0,),),
+        )
+
+        for step in (1, 2):
+            runner._spec_decode_controller.verify(
+                mx.zeros((1, 2, 16)), [("r0", state)], (segment,)
+            )
+            assert runner._native_sampling_step == step
 
     def test_warm_up_propagates_dummy_forward_failure(self) -> None:
         runner = self._make_runner()
@@ -1557,10 +1595,18 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                     4 if blocker == "mixed_decode_fallback" else 7
                 ]
 
-    def test_structured_output_plain_spec_decode_request_is_allowed(self) -> None:
+    @pytest.mark.parametrize("draft_temperature", [0.0, 0.7])
+    def test_structured_output_plain_spec_decode_request_is_allowed(
+        self, draft_temperature: float
+    ) -> None:
         runner = self._make_runner()
+        runner._native_sampling_enabled = True
+        runner._spec_decode_controller = SpeculativeDecodeController(
+            runner._next_native_sample_key
+        )
         structured_state = self._make_state([1, 6])
-        draft_state = self._make_state([2, 3])
+        draft_state = self._make_state([2, 3], temperature=draft_temperature)
+        draft_state.sampling_params.top_k = 1 if draft_temperature else 0
         decode_reqs = [("structured", structured_state), ("draft", draft_state)]
         segments = (
             mr.PagedDecodeSegment(
@@ -1686,7 +1732,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert output.sampled_token_ids == [[7, 9]]
         assert req_state.token_ids == [1, 6, 7, 9]
 
-    def test_rejects_non_greedy_spec_decode_verification(self) -> None:
+    def test_rejects_sampled_drafts_without_native_sampling(self) -> None:
         runner = self._make_runner()
         req_state = self._make_state([1, 6], temperature=0.7)
         decode_reqs = [("r0", req_state)]
@@ -1711,7 +1757,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             scheduler_output,
         )
 
-        with pytest.raises(NotImplementedError, match="greedy sampling"):
+        with pytest.raises(NotImplementedError, match="with native sampling"):
             runner.sample_tokens(grammar_output=None)
 
         assert req_state.token_ids == [1, 6]
@@ -2722,9 +2768,14 @@ class TestMergeVerifyWindows:
         monkeypatch.setattr(mr.get_config(), "turboquant", True)
         assert make_stub_runner().merge_verify_windows is False
 
-    def test_false_for_mla(self) -> None:
-        runner = make_stub_runner(model_args={"kv_lora_rank": 512})
-        assert runner.merge_verify_windows is False
+    def test_mla_keeps_windows_packed_above_the_gqa_head_limit(self) -> None:
+        runner = make_stub_runner(
+            model_args={"kv_lora_rank": 512},
+            model_config=SimpleNamespace(
+                runner_type="generate", get_head_size=lambda: 576, is_hybrid=False
+            ),
+        )
+        assert runner.merge_verify_windows is True
 
     def test_false_for_hybrid_without_spec(self) -> None:
         runner = make_stub_runner(is_hybrid=True)
@@ -2765,11 +2816,6 @@ class TestVerifyLayoutLog:
             (True, {}, "window mode does not support TurboQuant KV caches"),
             (
                 False,
-                {"model_args": {"kv_lora_rank": 512}},
-                "window mode does not support MLA models",
-            ),
-            (
-                False,
                 {
                     "model_config": SimpleNamespace(
                         runner_type="generate",
@@ -2780,7 +2826,7 @@ class TestVerifyLayoutLog:
                 "head size 512 exceeds the window mode's 256",
             ),
         ],
-        ids=["turboquant", "mla", "head-size"],
+        ids=["turboquant", "head-size"],
     )
     def test_expanded_layout_names_the_reason(
         self, monkeypatch, turboquant, runner_kwargs, reason

@@ -39,7 +39,11 @@ from vllm_metal.v1.mlx_lm_paths import (
     mlx_lm_compatible_model_path as _mlx_lm_compatible_model_path,
 )
 from vllm_metal.v1.mm import EncoderCache
-from vllm_metal.v1.model_adapter import MLX_VLM_TEXT_ONLY_MODEL_TYPES, ModelAdapter
+from vllm_metal.v1.model_adapter import (
+    MLX_VLM_TEXT_ONLY_MODEL_TYPES,
+    ModelAdapter,
+    mlx_lm_overrides,
+)
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
 )
@@ -176,6 +180,7 @@ class ModelLifecycle:
         self._model_adapter = model_adapter
         # The checkpoint directory the loader read; ``None`` for GGUF loads.
         self._resolved_model_path: Path | None = None
+        self._loaded_overrides: dict[str, Any] = {}
 
     def load(self) -> None:
         """Load the configured model and install runner runtime state."""
@@ -212,6 +217,7 @@ class ModelLifecycle:
                     request.gguf_source.weights_path if request.gguf_source else None
                 )
                 tier["checkpoint_dir"] = str(checkpoint_dir) if checkpoint_dir else None
+                tier["hf_overrides"] = self._loaded_overrides
                 tier["longrope_short"] = bool(
                     self._model_adapter.longrope_overrides(request.model_config)
                 )
@@ -420,7 +426,13 @@ class ModelLifecycle:
             and getattr(model_config.hf_config, "model_type", None)
             in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
-        config_overrides = self._model_adapter.longrope_overrides(model_config)
+        self._loaded_overrides = (
+            {} if is_gguf or use_mlx_vlm else mlx_lm_overrides(model_config)
+        )
+        config_overrides = (
+            self._loaded_overrides
+            | self._model_adapter.longrope_overrides(model_config)
+        )
         if is_gguf:
             load_label = "GGUF model"
             model = self._load_gguf_text_model(

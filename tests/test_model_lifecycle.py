@@ -28,6 +28,7 @@ from tests.tiny_configs import (
     TINY_PHI3_CONFIG,
     TINY_PHI3_MODERN_CONFIG,
     TINY_PHIMOE_CONFIG,
+    TINY_QWEN3_CONFIG,
 )
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.config import reset_config
@@ -64,6 +65,7 @@ def _runner_model_config(**overrides: object) -> object:
         "model": "stub-model",
         "hf_config": None,
         "hf_text_config": None,
+        "hf_overrides": {},
         "multimodal_config": None,
         "is_multimodal_model": False,
         "trust_remote_code": False,
@@ -377,7 +379,11 @@ class TestModelLifecycle:
             )
         )
         # An earlier engine in this process may have used the same config.
-        tier = {"type": "fs", "gguf_weights_path": "earlier.gguf"}
+        tier = {
+            "type": "fs",
+            "gguf_weights_path": "earlier.gguf",
+            "hf_overrides": {"rms_norm_eps": 0.5},
+        }
         runner.vllm_config.kv_transfer_config = SimpleNamespace(
             kv_connector="MetalOffloadingConnector",
             kv_connector_extra_config={"secondary_tiers": [tier]},
@@ -387,6 +393,7 @@ class TestModelLifecycle:
 
         assert tier["gguf_weights_path"] is None
         assert tier["checkpoint_dir"] == str(tmp_path)
+        assert tier["hf_overrides"] == {}
 
     @pytest.mark.parametrize(
         "shard", ["layers-0.safetensors", "model-part.safetensors"]
@@ -2152,3 +2159,62 @@ class TestTextSidecarLifecycle:
 
         with pytest.raises(RuntimeError, match="attention sinks"):
             lifecycle.load()
+
+
+@pytest.mark.usefixtures("inspect_vllm_models_in_process")
+class TestHfOverridesLoading:
+    _qwen = TINY_QWEN3_CONFIG | {"tie_word_embeddings": False, "rms_norm_eps": 1e-6}
+    _legacy = _qwen | {"rope_theta": 10000.0}
+    _modern = _qwen | {
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}
+    }
+    _llama = _legacy | {"architectures": ["LlamaForCausalLM"], "model_type": "llama"}
+    _linear = {"rope_type": "linear", "factor": 4.0}
+    _scaled = {"rope_scaling": {"type": "linear", "factor": 4.0}}
+
+    @pytest.mark.parametrize(
+        ("config", "overrides", "expected"),
+        [
+            (_legacy, {"rms_norm_eps": 0.5}, {"rms_norm_eps": 0.5}),
+            (
+                _legacy,
+                {"rope_parameters": {"rope_type": "default", "rope_theta": 50000.0}},
+                {"rope_theta": 50000.0},
+            ),
+            (_modern, {"rope_parameters": _linear}, _scaled),
+            (_llama, {"rope_parameters": _linear | {"rope_theta": 10000.0}}, _scaled),
+        ],
+        ids=["norm", "theta", "keep-theta", "linear-scaling"],
+    )
+    def test_override_matches_native_checkpoint(
+        self,
+        tmp_path: Path,
+        config: dict[str, object],
+        overrides: dict[str, object],
+        expected: dict[str, object],
+    ) -> None:
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps(config))
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            model = AutoModelForCausalLM.from_config(
+                AutoConfig.from_pretrained(tmp_path)
+            )
+            model.save_pretrained(tmp_path)
+        # Transformers rewrites the legacy RoPE layout when saving.
+        config_path.write_text(json.dumps(config))
+        lifecycle, runner = _make_lifecycle(
+            model_config=ModelConfig(
+                model=str(tmp_path),
+                dtype="float32",
+                max_model_len=64,
+                hf_overrides=overrides,
+            )
+        )
+        lifecycle.load()
+        config_path.write_text(json.dumps(config | expected))
+        reference, _ = model_lifecycle.mlx_lm_load_model(tmp_path)
+        tokens = mx.arange(32)[None]
+        np.testing.assert_allclose(
+            np.array(runner.model(tokens)), np.array(reference(tokens)), atol=1e-5
+        )

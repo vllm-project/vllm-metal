@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     TransferJob,
 )
 from vllm.engine.arg_utils import EngineArgs
+from vllm.v1.kv_cache_interface import KVCacheStage
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LookupResult,
@@ -425,6 +426,21 @@ class TestConnectorHostPool:
         connector.restore_host_pool()
 
 
+def _scheduler_config(storage):
+    """Supply the single pipeline stage normally set during cache planning."""
+    config = storage.config
+    config.global_kv_cache_groups = tuple(config.kv_cache_groups)
+    config.pipeline_stages = (
+        KVCacheStage(
+            bytes_per_block=gpu_block_bytes(storage),
+            layers=frozenset(
+                name for g in config.kv_cache_groups for name in g.layer_names
+            ),
+        ),
+    )
+    return config
+
+
 def _offloading_engine_config(model_dir):
     """A real engine config with --kv-offloading-size, built offline."""
     (model_dir / "config.json").write_text(json.dumps(TINY_QWEN3_CONFIG))
@@ -481,7 +497,7 @@ class TestConnectorRegistration:
         storage = make_storage(num_kv_heads=2, head_dim=64, block_size=16)
         # Both roles share one process, as under the uni executor.
         scheduler = MetalOffloadingConnector(
-            vllm_config, KVConnectorRole.SCHEDULER, storage.config
+            vllm_config, KVConnectorRole.SCHEDULER, _scheduler_config(storage)
         )
         connector = MetalOffloadingConnector(
             vllm_config, KVConnectorRole.WORKER, storage.config
@@ -584,7 +600,7 @@ def test_hybrid_scheduler_warns_when_chunks_span_blocks(
     storage = make_hybrid_storage(num_blocks=8)
 
     scheduler = MetalOffloadingConnector(
-        vllm_config, KVConnectorRole.SCHEDULER, storage.config
+        vllm_config, KVConnectorRole.SCHEDULER, _scheduler_config(storage)
     )
     scheduler.shutdown()
 

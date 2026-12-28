@@ -8,9 +8,10 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
+from vllm_metal.v1.sampling_batch import SamplingBatch
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
@@ -69,6 +70,22 @@ def _gemma4_mtp_speculative_config() -> SimpleNamespace:
                 architectures=["Gemma4AssistantForCausalLM"],
             )
         ),
+    )
+
+
+def _engine_key() -> mx.array:
+    return mx.random.key(11)
+
+
+def _segment(req_id: str, start_row: int, drafts: list[int]) -> PagedDecodeSegment:
+    return PagedDecodeSegment(
+        req_id=req_id,
+        input_token_ids=(0, *drafts),
+        start_row=start_row,
+        num_query_tokens=len(drafts) + 1,
+        draft_token_ids=tuple(drafts),
+        cache_start_pos=1,
+        block_ids=((0,),),
     )
 
 
@@ -189,9 +206,7 @@ class TestSpecDecodePolicy:
         self, generated, max_tokens, eligible
     ) -> None:
         state = _request_state(generated_tokens=generated, max_tokens=max_tokens)
-        assert (
-            SpeculativeDecodeController().can_draft_greedy("r0", state, [1]) is eligible
-        )
+        assert SpeculativeDecodeController().can_draft(state, [1]) is eligible
 
     @pytest.mark.parametrize(
         "params",
@@ -205,15 +220,30 @@ class TestSpecDecodePolicy:
         self, params: SamplingParams
     ) -> None:
         state = SimpleNamespace(sampling_params=params, generated_tokens=1)
-        assert not SpeculativeDecodeController().can_draft_greedy("r0", state, [1])
+        assert not SpeculativeDecodeController().can_draft(state, [1])
+
+    @pytest.mark.parametrize("native_sampling", [False, True])
+    def test_sampled_requests_are_drafted_with_native_sampling(
+        self, native_sampling: bool
+    ) -> None:
+        controller = SpeculativeDecodeController(
+            _engine_key if native_sampling else None
+        )
+        params = SamplingParams(temperature=0.6, top_k=20, top_p=0.95)
+        state = SimpleNamespace(sampling_params=params, generated_tokens=1)
+        assert controller.can_draft(state, [1]) is native_sampling
+
+        # No native draw applies penalties, so these stay on the torch sampler.
+        params.repetition_penalty = 1.1
+        assert not controller.can_draft(state, [1])
 
     def test_min_tokens_request_is_drafted_once_reached(self) -> None:
         params = SamplingParams(temperature=0.0, min_tokens=2)
         controller = SpeculativeDecodeController()
         pending = SimpleNamespace(sampling_params=params, generated_tokens=1)
         reached = SimpleNamespace(sampling_params=params, generated_tokens=2)
-        assert not controller.can_draft_greedy("r0", pending, [1])
-        assert controller.can_draft_greedy("r0", reached, [1])
+        assert not controller.can_draft(pending, [1])
+        assert controller.can_draft(reached, [1])
 
     @pytest.mark.parametrize(
         "sampled,ignore_eos,stop_tokens,eligible",
@@ -242,32 +272,20 @@ class TestSpecDecodePolicy:
             temperature=0, ignore_eos=ignore_eos, stop_token_ids=stop_tokens
         )
         state.sampling_params.update_from_generation_config({}, eos_token_id=2)
-        assert (
-            SpeculativeDecodeController().can_draft_greedy("r0", state, sampled)
-            is eligible
-        )
-
-    @pytest.mark.parametrize(
-        "token_id,eligible", [(2, False), (8, True)], ids=["eos", "live"]
-    )
-    def test_prefill_eligibility_uses_current_token(self, token_id, eligible) -> None:
-        state = _request_state()
-        state.sampling_params.update_from_generation_config({}, eos_token_id=2)
-        result = SpeculativeDecodeController().draft_eligible_requests(
-            decode_reqs=[],
-            decode_token_ids=[],
-            prefill_reqs=[SimpleNamespace(req_id="r0")],
-            prefill_token_ids=[token_id],
-            prefill_result_modes=["final"],
-            request_states={"r0": state},
-        )
-        assert result == ([("r0", state)] if eligible else [])
+        assert SpeculativeDecodeController().can_draft(state, sampled) is eligible
 
     def test_empty_scheduled_tokens_are_supported(self) -> None:
         SpeculativeDecodeController().validate_supported(
             _scheduler_output(scheduled_spec_decode_tokens={}),
             (),
             is_hybrid=True,
+        )
+
+    def test_sampled_scheduled_tokens_are_accepted(self) -> None:
+        SpeculativeDecodeController(_engine_key).validate_supported(
+            _scheduler_output(scheduled_spec_decode_tokens={"r0": [7, 8]}),
+            [("r0", _request_state(0.7))],
+            is_hybrid=False,
         )
 
     def test_gemma4_mtp_rejects_async_scheduling(self) -> None:
@@ -460,7 +478,7 @@ class TestGemma4MTPDraftSeeds:
         )
 
 
-class TestVerifyGreedySpecDecode:
+class TestVerifySpecDecode:
     def test_specific_token_logprobs_are_not_draft_eligible(self) -> None:
         state = SimpleNamespace(
             sampling_params=SamplingParams(
@@ -470,7 +488,7 @@ class TestVerifyGreedySpecDecode:
             generated_tokens=1,
         )
 
-        assert not SpeculativeDecodeController().can_draft_greedy("r0", state, [1])
+        assert not SpeculativeDecodeController().can_draft(state, [1])
 
     def test_accepts_all_drafts_and_emits_bonus_token(self) -> None:
         segment = PagedDecodeSegment(
@@ -483,7 +501,7 @@ class TestVerifyGreedySpecDecode:
             block_ids=((0,),),
         )
 
-        output = SpeculativeDecodeController().verify_greedy(
+        output = SpeculativeDecodeController().verify(
             _logits([7, 8, 9]),
             [("r0", _request_state())],
             (segment,),
@@ -502,7 +520,7 @@ class TestVerifyGreedySpecDecode:
             block_ids=((0,),),
         )
 
-        output = SpeculativeDecodeController().verify_greedy(
+        output = SpeculativeDecodeController().verify(
             _logits([7, 5, 9]),
             [("r0", _request_state())],
             (segment,),
@@ -510,7 +528,81 @@ class TestVerifyGreedySpecDecode:
 
         assert output == [[7, 5]]
 
-    def test_rejects_non_greedy_sampling(self) -> None:
+    def test_sampled_drafts_keep_the_target_distribution(self) -> None:
+        requests = 4096
+        rows = mx.log(mx.array([[0.6, 0.3, 0.1], [0.2, 0.5, 0.3]]))
+        logits = mx.tile(rows, (requests, 1))[None]
+        segments = [_segment(f"r{i}", 2 * i, [0]) for i in range(requests)]
+
+        output = SpeculativeDecodeController(_engine_key).verify(
+            logits,
+            [(segment.req_id, _request_state(1.0)) for segment in segments],
+            segments,
+        )
+
+        # The draft (token 0) is kept as often as the target would sample it,
+        # and a kept draft must not bias the token after it.
+        first = [tokens[0] for tokens in output]
+        after_draft = [tokens[1] for tokens in output if len(tokens) == 2]
+        assert len(after_draft) == first.count(0)
+        for sampled, probs in (
+            (first, [0.6, 0.3, 0.1]),
+            (after_draft, [0.2, 0.5, 0.3]),
+        ):
+            for token, prob in enumerate(probs):
+                assert sampled.count(token) / len(sampled) == pytest.approx(
+                    prob, abs=0.04
+                )
+
+    @pytest.mark.parametrize("greedy_row", [0, 1], ids=["row-between", "row-before"])
+    def test_seeded_drafts_emit_the_tokens_of_undrafted_decode(
+        self, greedy_row: int
+    ) -> None:
+        params = SamplingParams(temperature=0.8, top_k=12, top_p=0.95, seed=7)
+        state = SimpleNamespace(sampling_params=params, generated_tokens=5)
+        logits = mx.random.normal((1, 7, 64), key=mx.random.key(3))
+        undrafted = [
+            SamplingBatch.native_sample_tokens(
+                logits[0, 3 + i : 4 + i],
+                [params],
+                next_native_rng_key=_engine_key,
+                output_lengths=[5 + i],
+            ).item()
+            for i in range(4)
+        ]
+        greedy = mx.argmax(logits[0, greedy_row : greedy_row + 2], axis=-1).tolist()
+        greedy_state = _request_state()
+        # Sampled requests are not drafted under a grammar, but greedy ones are.
+        greedy_state.sampling_params.structured_outputs = StructuredOutputsParams(
+            regex="a*"
+        )
+
+        # The remaining row belongs to an undrafted request.
+        output = SpeculativeDecodeController(_engine_key).verify(
+            logits,
+            [("greedy", greedy_state), ("seeded", state)],
+            [
+                _segment("greedy", greedy_row, [greedy[0]]),
+                _segment("seeded", 3, [*undrafted[:2], undrafted[2] ^ 1]),
+            ],
+        )
+
+        assert output == [greedy, undrafted[:3]]
+
+    def test_copies_only_the_window_rows(self) -> None:
+        # The same step can carry gigabytes of prefill logits.
+        logits = mx.zeros((1, 2048, 1024))
+        mx.eval(logits)
+        before = mx.get_active_memory()
+        mx.reset_peak_memory()
+
+        SpeculativeDecodeController().verify(
+            logits, [("r0", _request_state())], [_segment("r0", 0, [7, 8])]
+        )
+
+        assert mx.get_peak_memory() - before < logits.nbytes // 4
+
+    def test_rejects_sampling_without_native_sampling(self) -> None:
         segment = PagedDecodeSegment(
             req_id="r0",
             input_token_ids=(6, 7),
@@ -521,8 +613,8 @@ class TestVerifyGreedySpecDecode:
             block_ids=((0,),),
         )
 
-        with pytest.raises(NotImplementedError, match="greedy sampling"):
-            SpeculativeDecodeController().verify_greedy(
+        with pytest.raises(NotImplementedError, match="with native sampling"):
+            SpeculativeDecodeController().verify(
                 _logits([7, 9]),
                 [("r0", _request_state(temperature=0.7))],
                 (segment,),
