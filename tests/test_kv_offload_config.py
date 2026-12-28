@@ -726,3 +726,36 @@ def test_default_pool_follows_the_kv_cache_dtype(cache_dtype, expected) -> None:
     from vllm_metal.v1.kv_offload.config import _kv_dtype_bytes
 
     assert _kv_dtype_bytes(cache_dtype, torch.float16) == expected
+
+
+@pytest.mark.parametrize(
+    "extra_config",
+    [
+        {},
+        {"secondary_tiers": [{"type": "fs", "root_dir": "/tmp/kv"}]},
+    ],
+    ids=["cpu_only", "fs_tier"],
+)
+def test_auto_pool_extra_config_passes_upstream_validation(
+    extra_config: dict,
+) -> None:
+    """vLLM 0.36 validates kv_connector_extra_config against spec.extra_config_keys."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        validate_extra_config,
+    )
+
+    vllm_config = _base_config()
+    vllm_config.kv_transfer_config = _metal_connector_without_size()
+    vllm_config.kv_transfer_config.kv_connector_extra_config.update(extra_config)
+    _uniform_model(vllm_config, layers=2, kv_heads=2, head_size=64)
+
+    MetalPlatform.check_and_update_config(vllm_config)
+
+    extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+    assert extra[AUTO_POOL_KEY] is True
+    validate_extra_config(SimpleNamespace(extra_config=extra))
+
+    with pytest.raises(ValueError, match="Unexpected kv_connector_extra_config keys"):
+        validate_extra_config(
+            SimpleNamespace(extra_config={**extra, "unknown_key": True})
+        )
