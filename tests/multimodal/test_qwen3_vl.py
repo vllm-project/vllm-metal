@@ -4,14 +4,14 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import mlx.core as mx
 import numpy as np
 import pytest
 import torch
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
-from vllm.multimodal.video_prune import evs
+from vllm.multimodal.video_prune import evs, vidcom2
 
 from vllm_metal.multimodal import (
     MultiModalFeatureSpec,
@@ -1309,6 +1309,7 @@ def _pruning_video_feature(
     is_embed: torch.Tensor | None = None,
     grid_thw: tuple[int, int, int] = _PRUNE_GRID_THW,
     timestamps: tuple[float, ...] = _PRUNE_TIMESTAMPS,
+    identifier: str = "video-pruned",
 ) -> MultiModalFeatureSpec:
     field_config = MultiModalFieldConfig.batched("video", keep_on_cpu=True)
     data = MultiModalKwargsItem(
@@ -1327,25 +1328,42 @@ def _pruning_video_feature(
     return MultiModalFeatureSpec(
         data=data,
         modality="video",
-        identifier="video-pruned",
+        identifier=identifier,
         mm_position=PlaceholderRange(offset=offset, length=length, is_embed=is_embed),
     )
 
 
+def _id_embedding(ids: mx.array) -> mx.array:
+    return mx.broadcast_to(ids[..., None].astype(mx.float32), (*ids.shape, 8))
+
+
 def _pruning_adapter(
-    rate: float | None, hidden: mx.array | None = None, *, deepstack: bool = True
+    rate: float | None,
+    hidden: mx.array | None = None,
+    *,
+    deepstack: bool | Literal["empty"] = True,
+    method: str = "evs",
+    vision_tower: Any | None = None,
+    backbone: Any | None = None,
+    embed_tokens_fn: Any | None = None,
 ) -> Qwen3VLMultimodalAdapter:
     if hidden is None:
         hidden = _pruning_video_hidden()
+    deepstack_layers: list[mx.array] | None
+    if deepstack == "empty":
+        # Qwen3.5's tower returns no deepstack features.
+        deepstack_layers = []
+    else:
+        deepstack_layers = [hidden * 10] if deepstack else None
     return Qwen3VLMultimodalAdapter(
         spatial_merge_size=_SPATIAL_MERGE_SIZE,
-        vision_tower=_RecordingVisionTower(
+        vision_tower=vision_tower
+        or _RecordingVisionTower(
             hidden_factory=lambda _: hidden,
-            deepstack_factory=lambda _: [hidden * 10] if deepstack else None,
+            deepstack_factory=lambda _: deepstack_layers,
         ),
-        embed_tokens_fn=lambda ids: mx.broadcast_to(
-            ids[..., None].astype(mx.float32), (*ids.shape, 8)
-        ),
+        backbone=backbone,
+        embed_tokens_fn=embed_tokens_fn or _id_embedding,
         vision_token_ids=_VisionTokenIds(
             video_token_id=_PRUNE_VIDEO,
             vision_start_token_id=_PRUNE_START,
@@ -1355,7 +1373,7 @@ def _pruning_adapter(
             None
             if rate is None
             else Qwen3VLVideoPruning(
-                method="evs", rate=rate, tokenizer=_TimestampTokenizer()
+                method=method, rate=rate, tokenizer=_TimestampTokenizer()
             )
         ),
     )
@@ -1563,6 +1581,216 @@ class TestQwen3VLVideoPruning:
 
         assert result.hidden_states.shape == (4, 8)
         assert result.mrope_positions is None
+
+    @staticmethod
+    def _kept_positions(
+        full_tokens: list[int], features: list[MultiModalFeatureSpec], keep: np.ndarray
+    ) -> np.ndarray:
+        """Unpruned prompt positions without the video rows pruning drops."""
+        full_positions, _ = _pruning_adapter(None).get_mrope_input_positions(
+            full_tokens, features
+        )
+        kept = np.array(full_tokens) != _PRUNE_VIDEO
+        kept[~kept] = keep
+        return np.array(full_positions)[:, 0, kept]
+
+    def test_vidcom2_keeps_the_rows_vllm_vidcom2_keeps(self) -> None:
+        hidden = _pruning_video_hidden()
+        kept = vidcom2.compute_retained_tokens_count(
+            tokens_per_frame=4, num_frames=4, q=0.5
+        )
+        lumped = _video_layout([kept, 0, 0, 0])
+        tokens = [_PRUNE_TEXT] * 3 + lumped + [_PRUNE_TEXT] * 2
+        feature = _pruning_video_feature(offset=3, length=len(lumped))
+        adapter = _pruning_adapter(0.5, method="vidcom2")
+
+        (result,) = adapter.encode_multimodal([feature])
+        prompt_positions, _ = adapter.get_mrope_input_positions(tokens, [feature])
+        positions, _ = place_encoder_mrope_positions(
+            prompt_positions, [feature], {feature.identifier: result}
+        )
+
+        scored = torch.from_numpy(np.concatenate([np.array(hidden)] * 2, axis=-1))
+        scored[:, 8:] *= 10
+        keep = vidcom2.compute_retention_mask(
+            scored, _PRUNE_GRID_THW, spatial_merge_size=_SPATIAL_MERGE_SIZE, q=0.5
+        ).numpy()
+        assert keep.sum() == kept
+        layout = _video_layout(keep.reshape(4, 4).sum(axis=1).tolist())
+        is_video = np.array(layout) == _PRUNE_VIDEO
+        assert np.array(result.hidden_states)[is_video].tolist() == (
+            np.array(hidden)[keep].tolist()
+        )
+        full = _video_layout([4, 4, 4, 4])
+        full_tokens = [_PRUNE_TEXT] * 3 + full + [_PRUNE_TEXT] * 2
+        full_feature = _pruning_video_feature(
+            offset=3, length=len(full), is_embed=torch.tensor(full) == _PRUNE_VIDEO
+        )
+        np.testing.assert_array_equal(
+            np.array(positions)[:, 0, :],
+            self._kept_positions(full_tokens, [full_feature], keep),
+        )
+
+    def test_a_tower_without_deepstack_features_scores_the_merger_output(
+        self,
+    ) -> None:
+        """Qwen3.5's tower returns an empty deepstack list."""
+        hidden = _pruning_video_hidden()
+        _, feature = self._pruned_prompt()
+
+        (result,) = _pruning_adapter(0.5, deepstack="empty").encode_multimodal(
+            [feature]
+        )
+
+        keep = evs.compute_retention_mask(
+            torch.from_numpy(np.array(hidden)),
+            _PRUNE_GRID_THW,
+            spatial_merge_size=_SPATIAL_MERGE_SIZE,
+            q=0.5,
+        ).numpy()
+        layout = _video_layout(keep.reshape(4, 4).sum(axis=1).tolist())
+        is_video = np.array(layout) == _PRUNE_VIDEO
+        assert np.array(result.hidden_states)[is_video].tolist() == (
+            np.array(hidden)[keep].tolist()
+        )
+        assert result.deepstack_visual_embeds == []
+
+    def test_an_image_and_two_videos_each_keep_their_positions(self) -> None:
+        """Positions follow the unpruned prompt across several features, and a
+        video without a cached output (a prefix-cache hit, or a chunk that
+        already passed it) keeps the prompt layout."""
+        hidden = _pruning_video_hidden()
+        lumped = _video_layout([8, 0, 0, 0])
+        full = _video_layout([4, 4, 4, 4])
+        image_len = _IMAGE_TOKEN_COUNT_2X2
+
+        def prompt(video: list[int]) -> tuple[list[int], list[MultiModalFeatureSpec]]:
+            first = 2 + image_len + 1
+            second = first + len(video) + 2
+            tokens = (
+                [_PRUNE_TEXT] * 2
+                + [_PRUNE_TEXT] * image_len
+                + [_PRUNE_TEXT]
+                + video
+                + [_PRUNE_TEXT] * 2
+                + video
+                + [_PRUNE_TEXT] * 2
+            )
+            is_embed = torch.tensor(video) == _PRUNE_VIDEO if video == full else None
+            features = [
+                _vision_feature(offset=2),
+                _pruning_video_feature(
+                    offset=first,
+                    length=len(video),
+                    is_embed=is_embed,
+                    identifier="video-a",
+                ),
+                _pruning_video_feature(
+                    offset=second,
+                    length=len(video),
+                    is_embed=is_embed,
+                    identifier="video-b",
+                ),
+            ]
+            return tokens, features
+
+        full_tokens, full_features = prompt(full)
+        expected = self._kept_positions(
+            full_tokens, full_features, np.concatenate([_PRUNE_KEEP] * 2)
+        )
+
+        tokens, features = prompt(lumped)
+        tower = _RecordingVisionTower(
+            hidden_factory=lambda i: hidden if i else mx.ones((image_len, 8)),
+            deepstack_factory=lambda i: [hidden * 10] if i else None,
+        )
+        adapter = _pruning_adapter(0.5, vision_tower=tower)
+        outputs = dict(
+            zip(
+                (feature.identifier for feature in features),
+                adapter.encode_multimodal(features),
+                strict=True,
+            )
+        )
+        assert outputs["image-2"].mrope_positions is None
+        prompt_positions, _ = adapter.get_mrope_input_positions(tokens, features)
+
+        positions, delta = place_encoder_mrope_positions(
+            prompt_positions, features, outputs
+        )
+        np.testing.assert_array_equal(np.array(positions)[:, 0, :], expected)
+        assert delta == expected.max() + 1 - len(tokens)
+
+        # Only the second video's output is cached: the first keeps the prompt
+        # layout, and everything from the second video on is still exact.
+        del outputs["video-a"]
+        positions, _ = place_encoder_mrope_positions(
+            prompt_positions, features, outputs
+        )
+        start = features[2].mm_position.offset
+        np.testing.assert_array_equal(
+            np.array(positions)[:, 0, start:], expected[:, start:]
+        )
+
+    def test_marker_embeddings_skip_the_lora_wrapper(self) -> None:
+        """Encoder outputs are cached across requests and steps, so the
+        markers must not go through LoRA routing set up for another step."""
+        from mlx import nn
+
+        from vllm_metal.v1.lora.layers import MLXEmbeddingWithLoRA
+
+        class _StaleRouting:
+            no_lora = False
+
+            def add_lora_embedding(self, *args: Any, **kwargs: Any) -> Any:
+                raise AssertionError("marker embeddings used LoRA routing")
+
+        base = nn.Embedding(256, 8)
+        backbone = SimpleNamespace(
+            embed_tokens=MLXEmbeddingWithLoRA(
+                base,
+                max_loras=1,
+                max_lora_rank=2,
+                dtype=mx.float32,
+                punica_wrapper=_StaleRouting(),
+            )
+        )
+        _, feature = self._pruned_prompt()
+        adapter = _pruning_adapter(
+            0.5,
+            backbone=backbone,
+            embed_tokens_fn=lambda ids: backbone.embed_tokens(ids),
+        )
+
+        (result,) = adapter.encode_multimodal([feature])
+
+        layout = mx.array(_video_layout(_PRUNE_KEEP.reshape(4, 4).sum(axis=1).tolist()))
+        markers = np.array(layout) != _PRUNE_VIDEO
+        np.testing.assert_array_equal(
+            np.array(result.hidden_states)[markers], np.array(base(layout))[markers]
+        )
+
+    def test_rejects_an_unknown_pruning_method(self) -> None:
+        with pytest.raises(ValueError, match="Unknown video pruning method 'topk'"):
+            Qwen3VLVideoPruning(
+                method="topk", rate=0.5, tokenizer=_TimestampTokenizer()
+            )
+
+    def test_rejects_pruning_without_a_tokenizer(self) -> None:
+        with pytest.raises(ValueError, match="skip-tokenizer-init"):
+            Qwen3VLVideoPruning(method="evs", rate=0.5, tokenizer=None)
+
+    def test_rejects_a_placeholder_that_is_not_embedded_whole(self) -> None:
+        tokens, feature = self._pruned_prompt()
+        lumped = _video_layout([8, 0, 0, 0])
+        partial = _pruning_video_feature(
+            offset=3,
+            length=len(lumped),
+            is_embed=torch.tensor(lumped) == _PRUNE_VIDEO,
+        )
+
+        with pytest.raises(ValueError, match="embedded whole"):
+            _pruning_adapter(0.5).get_mrope_input_positions(tokens, [partial])
 
 
 _TINY_VOCAB = 64

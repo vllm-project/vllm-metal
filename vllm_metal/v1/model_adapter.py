@@ -8,7 +8,16 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Literal,
+    Protocol,
+    Self,
+    cast,
+    runtime_checkable,
+)
 
 import mlx.core as mx
 from vllm.logger import init_logger
@@ -161,13 +170,14 @@ class MultimodalEncodeResult(Protocol):
     positions from ``get_mrope_input_positions`` (video token pruning)."""
 
 
+@runtime_checkable
 class SupportsVideoPruning(Protocol):
     """A native multimodal adapter that serves ``--video-pruning-rate``.
 
     It reads the pruning settings from vLLM's model config, returns encode
     results that cover each pruned video's whole placeholder, and sets their
-    ``mrope_positions``.  ``DefaultModelAdapter.supports_video_pruning`` asks
-    the family's adapter class for this flag.
+    ``mrope_positions``.  ``DefaultModelAdapter.supports_video_pruning``
+    checks the family's adapter class against this protocol.
     """
 
     supports_video_pruning: ClassVar[Literal[True]]
@@ -325,6 +335,9 @@ class ModelAdapter(Protocol):
         Called early during platform setup so the engine sees a consistent
         view of the model before constructing input processors, etc.
         """
+
+    def supports_video_pruning(self, hf_config: Any) -> bool:
+        """Whether the native adapter for ``hf_config`` serves video pruning."""
 
     def resolve_max_head_dim(
         self, args: dict[str, Any], head_dim: int | None
@@ -666,7 +679,10 @@ class DefaultModelAdapter(ModelAdapter):
     def supports_video_pruning(self, hf_config: Any) -> bool:
         """Whether the native adapter for ``hf_config`` prunes video tokens."""
         adapter_cls = _native_adapter_class(self._native_multimodal_family(hf_config))
-        return getattr(adapter_cls, "supports_video_pruning", False) is True
+        return (
+            isinstance(adapter_cls, SupportsVideoPruning)
+            and adapter_cls.supports_video_pruning is True
+        )
 
     def _native_multimodal_family(
         self, hf_config: Any

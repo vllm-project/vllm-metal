@@ -1029,9 +1029,10 @@ class MetalPlatform(Platform):
                 )
                 # Pruning shrinks vLLM's video placeholders; only the native
                 # Qwen3-VL adapter returns matching embeddings and positions.
+                # Paths other than the MLX generate runner are refused above
+                # (``Mode.VIDEO_PRUNING``).
                 if (
                     model_config.multimodal_config.is_multimodal_pruning_enabled()
-                    and mode != "text_only"
                     and not (
                         backend == "mlx"
                         and mode == "native"

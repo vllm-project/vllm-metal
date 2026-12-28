@@ -33,12 +33,14 @@ def place_encoder_mrope_positions(
     Returns the positions and the new ``mrope_position_delta``, or ``None``
     for the delta when no placeholder changed.
     """
-    placed = np.array(positions[:, 0, :])
-    changed = False
+    placed: np.ndarray | None = None
     for feature in features:
         output = encoder_outputs.get(feature.identifier)
         if output is None or output.mrope_positions is None:
             continue
+        if placed is None:
+            # Unpruned features never reach here, so their prefill skips the copy.
+            placed = np.array(positions[:, 0, :])
         feature_positions = output.mrope_positions
         start = feature.mm_position.offset
         length = feature.mm_position.length
@@ -49,9 +51,8 @@ def place_encoder_mrope_positions(
             )
         base = int(placed[:, start - 1].max()) + 1 if start > 0 else 0
         placed[:, start : start + length] = np.array(feature_positions) + base
-        changed = True
 
-    if not changed:
+    if placed is None:
         return positions, None
     seq_len = placed.shape[1]
     delta = int(placed.max()) + 1 - seq_len
