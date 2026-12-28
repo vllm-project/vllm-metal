@@ -239,3 +239,21 @@ array gumbel_sample_primitive_fn(
 array sampling_filter_primitive_fn(
     const array& logits, const array& temperatures, const array& top_k,
     const array& top_p, const array& min_p);
+
+array pack_expert_tiles_primitive_fn(
+    const array& routes, int experts, int tile_rows);
+
+std::vector<array> grouped_projection_primitive_fn(
+    const array& x,
+    const array& tiles,
+    const array& w,
+    const array& scales,
+    int bits,
+    int group_size,
+    bool affine,
+    int rows_per_input,
+    int tile_rows,
+    const std::optional<array>& offsets,
+    const std::optional<array>& w2,
+    const std::optional<array>& scales2,
+    const std::optional<array>& offsets2);

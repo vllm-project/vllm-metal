@@ -97,6 +97,7 @@ for shared build parameters.
 | `rope_kern` | Q and K rotation | `rope.metal` |
 | `normalization_kern` | RMS normalization and residual addition | `normalization.metal` |
 | `sampling_kern` | Sampling and filtering | `sampling.metal`, `sampling_filter.metal` |
+| `grouped_experts_kern` | Quantized MoE route packing and grouped projections | `expert_tiles.metal`, `grouped_projection.metal` |
 
 MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
 

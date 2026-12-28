@@ -241,16 +241,18 @@ class ModelLifecycle:
         )
 
     def install_decode_dispatch(self) -> None:
-        """Install the compiled-MLP decode dispatch."""
+        """Install small-batch MLP dispatch before compiling any blocks."""
         if self._runner._is_pooling:
             # Pooling runners never decode; their backends may also wrap the
             # model in non-nn.Module shims the installer must not walk.
             return
         if getattr(self._runner.vllm_config, "lora_config", None) is not None:
-            # LoRA setup rebinds projection modules inside the blocks after
-            # install and swaps adapter state per batch; a compiled trace
-            # would freeze that state at first call. LoRA serves stay eager.
+            # LoRA needs the original SwitchGLU to rebind projections.
+            # Grouped weights and compiled traces assume fixed projections.
             return
+        from vllm_metal.grouped_experts import install_grouped_experts
+
+        install_grouped_experts(self._runner._forward_model)
         CompiledMLPBlocks.install(self._runner._forward_model)
 
     def resolve_model_dims(self) -> None:

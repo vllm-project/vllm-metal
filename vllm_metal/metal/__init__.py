@@ -124,6 +124,13 @@ def _build_normalization_source() -> str:
     return _read_v2_metal_source("normalization.metal")
 
 
+def _build_grouped_experts_source() -> str:
+    return "\n".join(
+        _read_v2_metal_source(name)
+        for name in ("expert_tiles.metal", "grouped_projection.metal")
+    )
+
+
 def _build_nax_source() -> str:
     """Build the optional NAX prefill library with shared sequence lookup."""
     return "\n".join(
