@@ -366,7 +366,6 @@ class SpeculativeDecodeController:
     ) -> list[tuple[str, RequestState]]:
         """Filter ``ctx`` to requests eligible for drafting this step."""
         eligible: list[tuple[str, RequestState]] = []
-        seen: set[str] = set()
 
         for (req_id, state), sampled_ids in zip(
             ctx.decode_reqs, ctx.decode_token_ids, strict=True
@@ -376,12 +375,11 @@ class SpeculativeDecodeController:
             if not self.can_draft_greedy(req_id, state, sampled_ids):
                 continue
             eligible.append((req_id, state))
-            seen.add(req_id)
 
         for i, (prefill, result_mode) in enumerate(
             zip(ctx.prefill_reqs, ctx.prefill_result_modes, strict=True)
         ):
-            if result_mode == "intermediate" or prefill.req_id in seen:
+            if result_mode == "intermediate":
                 continue
             state = ctx.request_states.get(prefill.req_id)
             if state is None or not self.can_draft_greedy(

@@ -260,17 +260,6 @@ class TestNgramProposer:
         assert drafts.req_ids == ["r0", "r2"]
         assert drafts.draft_token_ids == [[3], [9, 7, 8]]
 
-    def test_drops_prefill_already_seen_as_decode(self) -> None:
-        # A request present in both decode and prefill lists must draft once.
-        proposer = _proposer()
-        state = _request_state([1, 2, 3, 1, 2, 3, 1, 2])
-        ctx = _context(decode_reqs=[("r0", state)], prefill_reqs=[("r0", state)])
-
-        drafts = proposer.propose(ctx)
-
-        assert drafts is not None
-        assert drafts.req_ids == ["r0"]
-
 
 class TestNgramMissThrottle:
     def test_cooldown_skips_scans_and_restarts_on_a_failed_retry(self) -> None:

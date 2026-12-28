@@ -529,13 +529,9 @@ class DraftModelProposer(NoOwnKVProposer):
             if plan is not None:
                 plans.append(plan)
 
-        seen = {plan.req_id for plan in plans}
         for prefill_index, (prefill, result_mode) in enumerate(
             zip(ctx.prefill_reqs, ctx.prefill_result_modes, strict=True)
         ):
-            if prefill.req_id in seen:
-                continue
-            seen.add(prefill.req_id)
             if prefill.req_id in drafting_req_ids:
                 # Target prefill already committed its first output token.
                 # Ingest it so the first draft predicts the following token.
