@@ -1470,10 +1470,7 @@ class MetalModelRunner:
         Stashes all state needed by ``sample_tokens`` in
         ``_execute_model_state`` (mirrors upstream's pattern).
         """
-        # Fail fast on mm requests reaching the paged path without a
-        # forward-ready adapter: continuation chunks whose vision features
-        # were encoded earlier have no scheduled encoder input and would
-        # otherwise slip through to the text path.
+        # Continuation chunks can reuse vision features without new encoder input.
         has_mm_prefill = any(self._is_mm_request(pr.req_id) for pr in prefill_reqs)
         has_mm_decode = any(
             state.mrope_position_delta is not None for _, state in decode_reqs
@@ -1488,11 +1485,8 @@ class MetalModelRunner:
                 "let mm requests reach paged forward."
             )
 
-        # Some VLM LMs derive RoPE from model-level position state.  On the
-        # text path they would re-derive positions against zero-offset paged
-        # caches, corrupting decode/packed/chunked text batches.  Adapters flag
-        # ``requires_explicit_positions`` so text-only batches also run the mm
-        # forward, which always passes position_ids.
+        # Some VLMs need explicit positions even for text-only batches because
+        # they would otherwise derive positions from zero-offset paged caches.
         use_mm_forward = has_mm or self._mm_forward_forced(adapter)
 
         # The mm forward cannot verify a window. Drafts proposed before an image
@@ -1718,10 +1712,8 @@ class MetalModelRunner:
                 # theirs contributes a token, so the lm_head projection over
                 # the whole chunk (and the sampling sync) is pure waste. The
                 # adapter runs the model without the projection — the KV and
-                # GDN cache writes are the step's real output. Any installed
-                # drafter is excluded outright: propose() runs unconditional
-                # per-step bookkeeping (finished-id pruning, pending-draft
-                # resolution) that the no-logits short-circuit would skip.
+                # GDN cache writes are the step's real output. Drafters still
+                # need propose() for cache ingest and finished-request cleanup.
                 intermediate_only = (
                     not decode_reqs
                     and bool(prefill_reqs)

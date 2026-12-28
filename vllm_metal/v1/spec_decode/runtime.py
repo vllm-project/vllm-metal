@@ -115,9 +115,7 @@ class SpeculativeDecodeController:
         hybrid_family: str | None = None,
     ) -> None:
         """Fail fast for unsupported or inconsistent scheduler handoffs."""
-        # All three Metal proposers (draft-model, MTP, n-gram) hand drafts
-        # back to the scheduler synchronously via take_draft_token_ids(), so
-        # async scheduling is unsupported whenever SD is enabled.
+        # Metal proposers return drafts synchronously via take_draft_token_ids().
         if use_async_scheduling and speculative_config is not None:
             raise NotImplementedError(
                 "Speculative decoding on Metal requires synchronous scheduling "
