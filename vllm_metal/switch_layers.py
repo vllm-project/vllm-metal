@@ -19,40 +19,23 @@ def _supports(layer: nn.Module) -> bool:
     if (
         type(layer)
         not in (QuantizedSwitchLinear, VLMLinear, ScaledQuantizedSwitchLinear)
-        or layer.weight.dtype != mx.uint32
-        or layer.weight.ndim != 3
-        or layer.scales.ndim != 3
-        or layer.scales.shape[:2] != layer.weight.shape[:2]
-        or not layer.input_dims
-        or not layer.output_dims
         or layer.output_dims % 8
-        or layer.weight.shape[-1] * 32 != layer.input_dims * layer.bits
         or "pre_quant_scale" in layer
-        or getattr(layer, "_quantize_activations", False)
     ):
-        return False
-    if "bias" in layer and layer.bias.shape != layer.weight.shape[:2]:
         return False
     scale = getattr(layer, "global_scale", None)
     if scale is not None and (
         layer.mode != "nvfp4" or scale.size not in (1, layer.num_experts)
     ):
         return False
-    if layer.mode == "affine":
-        return (
-            layer.bits == 4
-            and layer.group_size in (32, 64, 128)
-            and layer.scales.dtype in (mx.bfloat16, mx.float16)
-            and layer.biases is not None
-            and layer.biases.dtype == layer.scales.dtype
-            and layer.biases.shape == layer.scales.shape
-        )
-    return (
-        (layer.mode, layer.bits, layer.group_size)
-        in (("mxfp4", 4, 32), ("mxfp8", 8, 32), ("nvfp4", 4, 16))
-        and layer.scales.dtype == mx.uint8
-        and layer.biases is None
-    )
+    return (layer.mode, layer.bits, layer.group_size) in {
+        ("affine", 4, 32),
+        ("affine", 4, 64),
+        ("affine", 4, 128),
+        ("mxfp4", 4, 32),
+        ("mxfp8", 8, 32),
+        ("nvfp4", 4, 16),
+    }
 
 
 def _offsets(linear: nn.Module) -> mx.array | None:
@@ -144,7 +127,7 @@ def _supported_projections(mlp: nn.Module) -> tuple[nn.Module, ...] | None:
 
 
 class GroupedExperts(nn.Module):
-    """Keep the original model's masking, training and matrix paths."""
+    """Keep the original model's masking and matrix paths."""
 
     def __init__(self, mlp: nn.Module, layers: tuple[nn.Module, ...]) -> None:
         super().__init__()
@@ -171,11 +154,12 @@ class GroupedExperts(nn.Module):
         self._up = _Projection(self._tile_rows, up, gate)
         self._down = _Projection(self._tile_rows, down)
 
-        # Affine scales and learned biases can promote the result.
         allowed = {mx.bfloat16, mx.float16}
         for layer in layers:
             if layer.mode == "affine":
                 allowed.intersection_update({layer.scales.dtype})
+        # The output bias is added after the last kernel and can promote its result.
+        for layer in layers[:-1]:
             if "bias" in layer:
                 allowed.intersection_update({layer.bias.dtype})
         self._dtypes = frozenset(allowed)
@@ -191,9 +175,7 @@ class GroupedExperts(nn.Module):
 
     def _can_group(self, x: mx.array, indices: mx.array) -> bool:
         if (
-            self.training
-            or x.dtype not in self._dtypes
-            or x.ndim < 2
+            x.dtype not in self._dtypes
             or x.shape[:-1] != indices.shape[:-1]
             or x.shape[-1] != self._inputs
             or indices.size <= indices.shape[-1]  # No reuse within a single token.
@@ -249,7 +231,7 @@ def install_grouped_experts(model: nn.Module) -> None:
     wrapped = {id(m.inner) for _, m in modules if isinstance(m, GroupedExperts)}
     replacements = []
     for name, module in modules:
-        if type(module) not in supported or id(module) in wrapped or module.training:
+        if type(module) not in supported or id(module) in wrapped:
             continue
         layers = _supported_projections(module)
         if layers is not None:

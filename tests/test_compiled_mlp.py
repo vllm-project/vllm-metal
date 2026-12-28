@@ -179,6 +179,24 @@ def test_grouped_experts_preserve_output_and_bias_order(
     assert grouped_projection.call_count == 2  # Paired up/gate, then down.
 
 
+@pytest.mark.parametrize("projection,use_grouped", [("fc1", False), ("fc2", True)])
+def test_grouped_experts_allow_fp32_bias_only_on_output(
+    grouped_projection, projection, use_grouped
+):
+    mlp = lm.SwitchMLP(DIM, HIDDEN, 4)
+    mlp.set_dtype(mx.bfloat16)
+    nn.quantize(mlp, group_size=32, bits=4)
+    mlp[projection].bias = mx.random.normal(mlp[projection].weight.shape[:2])
+    grouped = _install_grouped(mlp)
+    x = mx.random.normal((2, DIM)).astype(mx.bfloat16)
+    indices = mx.array([[0, 1], [1, 2]])
+    actual = grouped(x, indices)
+    expected = mlp(x, indices)
+    assert actual.dtype == expected.dtype
+    assert mx.array_equal(actual, expected)
+    assert grouped_projection.called == use_grouped
+
+
 def test_grouped_experts_reject_invalid_tiles():
     _require_metal()
     ops = get_ops()
