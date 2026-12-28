@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import mlx.core as mx
+from mlx_lm.models import granitemoehybrid
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.utils import parse_fine_tuned_lora_name
 from vllm.model_executor.models.utils import WeightsMapper
@@ -22,8 +24,19 @@ __all__ = [
     "LoRALayerWeightsMLX",
     "LoadedLoRA",
     "default_weights_mapper",
+    "has_split_shared_mlp",
     "load_peft_adapter",
+    "split_shared_mlp_targets",
+    "split_shared_mlp_weights",
 ]
+
+# mlx_lm's sanitize() for dense Granite 4.0 turns the checkpoint's
+# ``shared_mlp`` into ``mlp``: ``input_linear`` holds the gate rows, then the up
+# rows. PEFT adapters keep the checkpoint names.
+_SPLIT_SHARED_MLP = {
+    "input_linear": ("gate_proj", "up_proj"),
+    "output_linear": ("down_proj",),
+}
 
 
 def default_weights_mapper(model: Any) -> WeightsMapper:
@@ -51,6 +64,38 @@ class LoadedLoRA:
     lora_id: int
     rank: int
     weights: dict[str, LoRALayerWeightsMLX]
+
+
+def has_split_shared_mlp(model: Any) -> bool:
+    """Whether mlx_lm split this model's ``shared_mlp`` (dense Granite 4.0)."""
+    return isinstance(model, granitemoehybrid.Model) and not model.args.use_moe
+
+
+def _split_shared_mlp_names(name: str) -> list[str]:
+    """``<layer>.shared_mlp.<proj>`` or a bare ``<proj>`` -> its mlx_lm names."""
+    parent, dot, leaf = name.rpartition(".")
+    if leaf not in _SPLIT_SHARED_MLP or (dot and not parent.endswith("shared_mlp")):
+        return [name]
+    parent = parent.removesuffix("shared_mlp") + "mlp" if dot else ""
+    return [f"{parent}{dot}{proj}" for proj in _SPLIT_SHARED_MLP[leaf]]
+
+
+def split_shared_mlp_targets(target_modules: Iterable[str]) -> list[str]:
+    return [new for name in target_modules for new in _split_shared_mlp_names(name)]
+
+
+def split_shared_mlp_weights(adapter: LoadedLoRA) -> LoadedLoRA:
+    """Rename and split ``shared_mlp`` LoRA the way mlx_lm splits its weights.
+
+    The rows of ``B @ A`` are the rows of ``B`` times ``A``, so both halves keep
+    ``A`` and take their own rows of ``B``.
+    """
+    weights: dict[str, LoRALayerWeightsMLX] = {}
+    for name, w in adapter.weights.items():
+        names = _split_shared_mlp_names(name)
+        for new, lora_b in zip(names, mx.split(w.lora_b, len(names)), strict=True):
+            weights[new] = replace(w, module_name=new, lora_b=lora_b)
+    return replace(adapter, weights=weights)
 
 
 def load_peft_adapter(
