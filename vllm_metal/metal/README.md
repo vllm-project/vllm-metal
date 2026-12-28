@@ -79,7 +79,7 @@ for shared build parameters.
 | `paged_attention_v2_kern` | KV scatter, decode, verification windows and tiled prefill | `reshape_and_cache.metal`, `pagedattention.metal`, `pagedattention_tiled.metal` |
 | `paged_attention_nax_kern` | Optional packed prefill | `pagedattention_nax.metal` |
 | `turboquant_kern` | Quantized KV writes, attention and reduction | `turboquant.metal` |
-| `gdn_kern` | Convolution, recurrence, state updates and Inkling short convolution | `gdn_conv1d_update.metal`, `gdn_linear_attention.metal`, `gdn_state_scatter.metal`, `inkling_short_conv.metal` |
+| `gdn_kern` | Convolution, recurrence, state updates and Inkling short convolution | `gdn_conv1d_update.metal`, `gdn_linear_attention.metal`, `gdn_recurrent_decode_update.metal`, `gdn_state_scatter.metal`, `inkling_short_conv.metal` |
 | `paged_mla_kern` | Head-tiled paged MLA decode with optional split-KV reduction | `mla.metal` |
 | `rope_kern` | Q and K rotation | `rope.metal` |
 | `normalization_kern` | RMS normalization and residual addition | `normalization.metal` |
@@ -90,7 +90,7 @@ MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
 - [packed_conv.py](../attention/impls/packed_conv.py) loads `packed_conv1d.metal`
   with `utils.metal` for GDN prefill (SiLU) and LFM ShortConv (B and C gates).
 - [gdn_lazy.py](../attention/impls/gdn_lazy.py) loads
-  `gdn_recurrent_decode.metal` and `gdn_recurrent_prefill.metal`. Recurrent
+  `gdn_recurrent_prefill.metal`. Recurrent
   prefill packs eight value rows per SIMD group when the key dimension is
   128 and the value dimension is divisible by eight. Other shapes use one row.
 - [qsa.py](../attention/impls/qsa.py) uses `qsa_sparse_attention.metal` for
