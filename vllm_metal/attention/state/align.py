@@ -97,8 +97,8 @@ class AlignStateManager:
             )
         num_groups = len(state_block_ids[0]) if state_block_ids else 0
 
-        # Prefix caching materializes checkpoints. Without it, compact decode
-        # updates stay pending until a slot is copied, reset, or released.
+        # Prefix caching materializes checkpoints. Without it, deferred state
+        # updates stay pending until a slot is decoded, copied, reset, or released.
         if self._prefix_caching:
             for state_cache in self._state_caches:
                 state_cache.apply_pending_states()

@@ -967,6 +967,89 @@ class TestLazyRecurrentDecode:
         np.testing.assert_array_equal(in_place_pool[[1, 3]], initial_pool[[1, 3]])
         assert not np.array_equal(in_place_pool[slot_ids], initial_pool[slot_ids])
 
+    def test_chained_in_place_updates_alias_strided_pool_and_preserve_padding(
+        self,
+    ) -> None:
+        # Arrange: a pool view with a storage offset and padded page stride,
+        # like production pools carved from the shared backing allocation.
+        _require_metal()
+        ops = _get_native_ops_or_skip()
+        d_k, d_v = 32, 2
+        row = d_v * d_k
+        page = row + 8
+        offset = 5
+        initial = np.arange(5 * page, dtype=np.float32) / 100
+        backing = mx.array(initial)
+        pool = ops.as_strided(backing, (4, 1, d_v, d_k), (page, row, d_k, 1), offset)
+        live = [3, 1]
+        rng = np.random.default_rng(0)
+        expected = initial.copy()
+        rows = np.zeros(expected.shape, dtype=bool)
+        for slot in live:
+            rows[offset + slot * page : offset + slot * page + row] = True
+
+        # Act: two chained updates, with no evaluation in between.
+        results, references = [], []
+        for _ in range(2):
+            q, k = (rng.normal(size=(2, 1, d_k)).astype(np.float32) / 8 for _ in "qk")
+            v = rng.normal(size=(2, 1, d_v)).astype(np.float32)
+            g = rng.uniform(0.9, 1.0, size=(2, 1)).astype(np.float32)
+            beta = rng.uniform(0.0, 1.0, size=(2, 1)).astype(np.float32)
+            reference = []
+            for i, slot in enumerate(live):
+                start = offset + slot * page
+                state = expected[start : start + row].reshape(d_v, d_k) * g[i, 0]
+                delta = (v[i, 0] - state @ k[i, 0]) * beta[i, 0]
+                state = state + np.outer(delta, k[i, 0])
+                expected[start : start + row] = state.reshape(-1)
+                reference.append(state @ q[i, 0])
+            references.append(reference)
+            y, pool = ops.gdn_recurrent_decode_update(
+                *(mx.array(x) for x in (q, k, v, g, beta)),
+                pool,
+                mx.array(live, dtype=mx.int32),
+                4,
+            )
+            results.append(y)
+        mx.eval(*results, pool)
+
+        # Assert: the writes landed in the original backing allocation, and
+        # the padding, the offset prefix and the idle slots are untouched.
+        actual = np.array(backing)
+        np.testing.assert_allclose(
+            np.array(mx.stack(results))[:, :, 0], references, rtol=1e-4, atol=1e-5
+        )
+        np.testing.assert_allclose(actual[rows], expected[rows], rtol=1e-4, atol=1e-5)
+        np.testing.assert_array_equal(actual[~rows], initial[~rows])
+        assert not np.allclose(actual[rows], initial[rows])
+
+    def test_decode_keeps_the_compact_kernel_when_a_cast_would_lose_precision(
+        self,
+    ) -> None:
+        # Arrange: an fp32 beta with half-precision activations. The in-place
+        # kernel reads beta in the activation dtype, which would round it.
+        _require_metal()
+        slot_ids = [0]
+        cache = _make_state_cache(max_seqs=1, value_head_dim=4, key_head_dim=32)
+        zeros = mx.zeros((1, 1, 1, 32), dtype=mx.float16)
+        request = _recurrent_request(
+            q=zeros,
+            k=zeros,
+            v=mx.zeros((1, 1, 1, 4), dtype=mx.float16),
+            g=mx.ones((1, 1, 1)),
+            beta=mx.full((1, 1, 1), 0.9999),
+            cache=cache,
+            slot_ids=slot_ids,
+            output_dtype=mx.float16,
+        )
+
+        # Act
+        out = GDNLazyKernels().try_recurrent_decode(request)
+
+        # Assert: the compact kernel parks its update instead of writing the pool.
+        assert out is not None
+        assert cache.pending_recurrent_state(0, slot_ids) is not None
+
     def test_in_place_decode_lands_pending_prefill_state_first(self) -> None:
         # Arrange
         _require_metal()

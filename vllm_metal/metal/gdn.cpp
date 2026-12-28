@@ -247,6 +247,14 @@ std::tuple<array, array> gdn_recurrent_decode_update_primitive_fn(
     throw std::invalid_argument(
         "gdn_recurrent_decode_update: Dk must be a multiple of 32 up to 256, "
         "Hv a multiple of Hk, and the pool rows [Hv,Dv,Dk]");
+  // Only the slot stride reaches the kernel: a slot's [Hv,Dv,Dk] row is dense.
+  size_t inner_stride = 1;
+  for (int axis = 3; axis >= 1; --axis) {
+    if (pool.shape(axis) != 1 && pool.strides()[axis] != inner_stride)
+      throw std::invalid_argument(
+          "gdn_recurrent_decode_update: pool rows must be dense within a slot");
+    inner_stride *= pool.shape(axis);
+  }
   auto is_float = [](Dtype dt) {
     return dt == float32 || dt == float16 || dt == bfloat16;
   };

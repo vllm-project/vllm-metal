@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import functools
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any, ClassVar
@@ -36,12 +35,6 @@ def supports_recurrent_key_head_dim(key_head_dim: int) -> bool:
         0 < key_head_dim <= _RECURRENT_MAX_KEY_HEAD_DIM
         and key_head_dim % _RECURRENT_SIMDGROUP_WIDTH == 0
     )
-
-
-@functools.lru_cache(maxsize=64)
-def _slot_ids_array(slot_ids: tuple[int, ...]) -> mx.array:
-    # A steady decode batch reuses its slots; do not rebuild the array per step.
-    return mx.array(slot_ids, dtype=mx.int32)
 
 
 @dataclass(frozen=True)
@@ -96,6 +89,24 @@ class GDNRecurrentPrefillRequest(GDNRecurrentRequest):
     cu_seqlens: list[int]
     compute_dtype: mx.Dtype | None = None
     defer_state_scatter: bool = False
+
+
+def _decodes_in_place(request: GDNRecurrentDecodeRequest) -> bool:
+    """Whether the native kernel can take these inputs without a lossy cast.
+
+    It reads q, k, v and beta in one dtype and writes y in it. The decay gate
+    may stay fp32, since a half-precision gate can round a decay to one. Other
+    mixes keep the compact kernel, which types every input separately.
+    """
+    dtype = request.q.dtype
+    return (
+        not request.defer_state_update
+        and request.k.dtype == dtype
+        and request.v.dtype == dtype
+        and request.beta.dtype == dtype
+        and request.output_dtype == dtype
+        and request.g.dtype in (dtype, mx.float32)
+    )
 
 
 class GDNLazyKernels:
@@ -284,7 +295,7 @@ class GDNLazyKernels:
             return None
 
         state_cache = request.state_cache
-        if not request.defer_state_update:
+        if _decodes_in_place(request):
             return self._recurrent_decode_in_place(request)
         state_view = state_cache.recurrent_state_for_decode(
             request.cache_idx, request.slot_ids
@@ -319,9 +330,8 @@ class GDNLazyKernels:
             output_dtypes=[request.output_dtype, state_in.dtype],
         )
         # Park the compact update instead of scattering it into the stable
-        # pool.  A steady-state decode chain then reads and writes only
-        # ``num_requests`` slabs per step; without this each step also copies
-        # the update into the pool, doubling recurrent state traffic.
+        # pool: a spec-decode acceptance re-scan still needs the pool's
+        # depth-0 state.
         #
         # ``recurrent_state_for_decode`` above already drained any pending
         # update whose slot order did not match, so the only pending state
@@ -344,24 +354,24 @@ class GDNLazyKernels:
         """
         state_cache = request.state_cache
         num_requests = len(request.slot_ids)
+        # The kernel writes each slot from its own threads: slots must be
+        # distinct, which AlignStateManager.step_slot_ids guarantees.
         state_cache.require_allocated_slots(request.slot_ids)
         # A prefill or spec-decode step may have parked this layer's state.
         state_cache.apply_pending_recurrent_state(request.cache_idx)
         pool = state_cache.recurrent_states[request.cache_idx]
-        dtype = request.q.dtype
         y_out, pool = get_ops().gdn_recurrent_decode_update(
             request.q.reshape(num_requests, request.num_key_heads, -1),
             request.k.reshape(num_requests, request.num_key_heads, -1),
             request.v.reshape(num_requests, request.num_value_heads, -1),
-            # A half-precision gate can round a decay to one: keep g as given.
             request.g.reshape(num_requests, -1),
-            request.beta.reshape(num_requests, -1).astype(dtype),
+            request.beta.reshape(num_requests, -1),
             pool,
-            _slot_ids_array(tuple(request.slot_ids)),
+            mx.array(request.slot_ids, dtype=mx.int32),
             request.threadgroup_dv,
         )
         state_cache.store_recurrent_state(request.cache_idx, pool)
-        return y_out.astype(request.output_dtype)
+        return y_out
 
     def try_recurrent_prefill(
         self,
