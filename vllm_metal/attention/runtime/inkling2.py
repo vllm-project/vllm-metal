@@ -338,7 +338,6 @@ class _TokenRowsMoE(nn.Module):
     def __call__(self, x, *args, **kwargs):
         if get_context() is None:
             return self.inner(x, *args, **kwargs)
-        # The expert layer can share weights across these independent rows.
         out = self.inner(x.reshape(-1, 1, x.shape[-1]), *args, **kwargs)
         return out.reshape(x.shape)
 

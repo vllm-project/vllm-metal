@@ -229,40 +229,6 @@ def test_selective_logits_keep_native_head_and_vocabulary(models):
     )
 
 
-@pytest.mark.parametrize(
-    "mode, bits, group, scale_name",
-    [
-        ("nvfp4", 4, 16, "weight_scale_2"),
-        ("nvfp4", 4, 16, "weight_global_scale"),
-        ("mxfp8", 8, 32, None),
-    ],
-)
-def test_repeated_expert_routes_preserve_router_order(
-    models, mode, bits, group, scale_name
-):
-    from mlx_vlm.quantization.nvfp4 import ScaledQuantizedSwitchLinear
-
-    from vllm_metal.switch_layers import install_grouped_experts
-
-    model, _, _ = models
-    mlp = model.model.layers[0].mlp.switch_mlp
-    for name in ("up_proj", "gate_proj", "down_proj"):
-        layer = mlp[name].to_quantized(group_size=group, bits=bits, mode=mode)
-        if scale_name:
-            shape = () if scale_name == "weight_global_scale" else (layer.num_experts,)
-            scale = mx.random.uniform(0.1, 2.0, shape)
-            layer = ScaledQuantizedSwitchLinear(layer, scale, scale_name)
-        mlp[name] = layer
-    mlp.eval()
-    x = mx.random.normal((1, 7, 192)).astype(mx.bfloat16)
-    # Expert 2 spans two tiles, with its slot switching between tokens.
-    routes = mx.array([[[2, 0], [1, 2], [2, 3], [0, 2], [2, 1], [1, 2], [2, 3]]])
-    expected = mlp(x.reshape(7, 1, 192), routes.reshape(7, 1, 2))
-    install_grouped_experts(model)
-    actual = model.model.layers[0].mlp.switch_mlp(x, routes)
-    assert mx.array_equal(actual, expected.reshape(1, 7, 2, 192))
-
-
 def test_copied_prefix_preserves_every_visit_and_convolution_stream(models):
     reference, paged, runtime = models
     prefix = [1, 2, 3, 4, 5]
@@ -301,8 +267,13 @@ def test_cache_specs_reject_unsupported_block_size_or_dtype():
         )
 
 
-@pytest.mark.parametrize("verify", [False, True])
-def test_only_supported_experts_group_packed_decode_rows(models, monkeypatch, verify):
+@pytest.mark.parametrize(
+    "verify,requests",
+    [(True, [([1, 2, 3, 4], 1)]), (False, [([1, 2, 3], 1), ([5, 6, 4], 40)])],
+)
+def test_only_supported_experts_group_packed_decode_rows(
+    models, monkeypatch, verify, requests
+):
     from vllm_metal import switch_layers
 
     model, _, runtime = models
@@ -311,36 +282,28 @@ def test_only_supported_experts_group_packed_decode_rows(models, monkeypatch, ve
     for name in ("up_proj", "gate_proj", "down_proj"):
         mlp[name] = mlp[name].to_quantized(group_size=32, bits=8, mode="mxfp8")
     model.eval()
-    if verify:
-        rows = [([3, 4], 2, 1)]
-        histories = [[1, 2, 3, 4]]
-    else:
-        rows = [([3], 2, 1), ([4], 2, 40)]
-        histories = [[1, 2, 3], [5, 6, 4]]
     expected = mx.concatenate(
         [
             model(mx.array([ids]), cache=model.make_cache()).logits[:, 2:]
-            for ids in histories
+            for ids, _ in requests
         ],
         axis=1,
     )
     switch_layers.install_grouped_experts(model)
     runtime.patch_model(model)
+    run_paged(model, runtime, [(ids[:2], 0, base) for ids, base in requests])
 
     grouped = switch_layers.grouped_experts
     calls = []
 
     def record(layer, x, indices, weights):
         calls.append((layer is mlp, x.shape[:2]))
-        return grouped(layer, x, indices, weights)
+        out = grouped(layer, x, indices, weights)
+        assert mx.array_equal(out, layer(x, indices))
+        return out
 
     monkeypatch.setattr(switch_layers, "grouped_experts", record)
-    run_paged(
-        model,
-        runtime,
-        [(ids[:2], 0, row[2]) for ids, row in zip(histories, rows, strict=True)],
-    )
-    calls.clear()
+    rows = [(ids[2:], 2, base) for ids, base in requests]
     actual = run_paged(
         model, runtime, rows, decode_count=len(rows), merge_verify_windows=verify
     )

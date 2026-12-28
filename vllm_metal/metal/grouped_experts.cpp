@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// MLX graph adapters for grouped quantized MoE shaders shared with PyTorch MPS.
 #include "ops_internal.h"
 
 namespace {
@@ -85,10 +84,8 @@ class ExpertTilesPrimitive : public Primitive {
     enc.set_compute_pipeline_state(kernel);
     enc.set_input_array(routes, 0);
     enc.set_output_array(outputs[0], 1);
-    const uint32_t n_u32 = static_cast<uint32_t>(n);
-    const uint32_t experts_u32 = static_cast<uint32_t>(experts_);
-    enc.set_bytes(n_u32, 2);
-    enc.set_bytes(experts_u32, 3);
+    enc.set_bytes(static_cast<uint32_t>(n), 2);
+    enc.set_bytes(static_cast<uint32_t>(experts_), 3);
     enc.dispatch_threadgroups(
         MTL::Size::Make(1, 1, 1), MTL::Size::Make(threads, 1, 1));
   }
@@ -109,21 +106,13 @@ class GroupedProjectionPrimitive : public Primitive {
  public:
   GroupedProjectionPrimitive(
       Stream stream,
-      int bits,
-      int group_size,
-      bool affine,
-      int lane_width,
+      std::string kernel_prefix,
       int rows_per_input,
-      int tile_rows,
-      bool paired)
+      int tile_rows)
       : Primitive(stream),
-        bits_(bits),
-        group_size_(group_size),
-        affine_(affine),
-        lane_width_(lane_width),
+        kernel_prefix_(std::move(kernel_prefix)),
         rows_per_input_(rows_per_input),
-        tile_rows_(tile_rows),
-        paired_(paired) {}
+        tile_rows_(tile_rows) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("GroupedProjectionPrimitive only supports GPU");
@@ -142,10 +131,7 @@ class GroupedProjectionPrimitive : public Primitive {
     const int n = static_cast<int>(w.shape(1));
     const int capacity =
         (static_cast<int>(tiles.shape(0)) - 1) / (tile_rows_ + 1);
-    const std::string kname =
-        std::string(paired_ ? "grouped_projection_pair_" : "grouped_projection_") +
-        format_tag(bits_, group_size_, affine_) + "_p" +
-        std::to_string(lane_width_) + "_" + dtype_to_metal(x.dtype());
+    const std::string kname = kernel_prefix_ + dtype_to_metal(x.dtype());
 
     auto s = stream();
     auto& d = metal::device(s.device);
@@ -155,23 +141,14 @@ class GroupedProjectionPrimitive : public Primitive {
 
     auto& enc = metal::get_command_encoder(s);
     enc.set_compute_pipeline_state(kernel);
-    if (!paired_) {
-      for (int i = 0; i < 5; ++i) enc.set_input_array(inputs[i], i);
-      enc.set_output_array(outputs[0], 5);
-      enc.set_bytes(k, 6);
-      enc.set_bytes(n, 7);
-      enc.set_bytes(rows_per_input_, 8);
-      enc.set_bytes(tile_rows_, 9);
-    } else {
-      for (int i = 0; i < 8; ++i) enc.set_input_array(inputs[i], i);
-      enc.set_output_array(outputs[0], 8);
-      enc.set_output_array(outputs[1], 9);
-      enc.set_bytes(k, 10);
-      enc.set_bytes(n, 11);
-      enc.set_bytes(rows_per_input_, 12);
-      enc.set_bytes(tile_rows_, 13);
-    }
-    const int out_blocks = (paired_ ? 2 : 1) * (n / 8);
+    int slot = 0;
+    for (const auto& input : inputs) enc.set_input_array(input, slot++);
+    for (auto& out : outputs) enc.set_output_array(out, slot++);
+    enc.set_bytes(k, slot++);
+    enc.set_bytes(n, slot++);
+    enc.set_bytes(rows_per_input_, slot++);
+    enc.set_bytes(tile_rows_, slot);
+    const int out_blocks = outputs.size() * (n / 8);
     enc.dispatch_threadgroups(
         MTL::Size::Make(capacity, 1, out_blocks), MTL::Size::Make(32, 2, 1));
   }
@@ -180,20 +157,14 @@ class GroupedProjectionPrimitive : public Primitive {
 
   bool is_equivalent(const Primitive& other) const override {
     auto* rhs = dynamic_cast<const GroupedProjectionPrimitive*>(&other);
-    return rhs && rhs->bits_ == bits_ && rhs->group_size_ == group_size_ &&
-        rhs->affine_ == affine_ && rhs->lane_width_ == lane_width_ &&
-        rhs->rows_per_input_ == rows_per_input_ &&
-        rhs->tile_rows_ == tile_rows_ && rhs->paired_ == paired_;
+    return rhs && rhs->kernel_prefix_ == kernel_prefix_ &&
+        rhs->rows_per_input_ == rows_per_input_ && rhs->tile_rows_ == tile_rows_;
   }
 
  private:
-  int bits_;
-  int group_size_;
-  bool affine_;
-  int lane_width_;
+  std::string kernel_prefix_;
   int rows_per_input_;
   int tile_rows_;
-  bool paired_;
 };
 
 }  // namespace
@@ -261,14 +232,13 @@ std::vector<array> grouped_projection_primitive_fn(
         "grouped_projection: rows_per_input must be positive");
   }
   const int64_t routes64 = int64_t(x.shape(0)) * rows_per_input;
-  if (routes64 <= 0 || routes64 > kMaxTileExperts) {
+  if (routes64 > kMaxTileExperts) {
     throw std::invalid_argument(
         "grouped_projection: total routes must be in [1, 1024]");
   }
   const int routes = static_cast<int>(routes64);
 
-  // Validates (bits, group_size, affine).
-  (void)format_tag(bits, group_size, affine);
+  const auto format = format_tag(bits, group_size, affine);
 
   const int k = x.shape(1);
   if (w.ndim() != 3 || w.dtype() != uint32 || w.shape(0) <= 0 ||
@@ -315,28 +285,26 @@ std::vector<array> grouped_projection_primitive_fn(
   }
 
   auto s = default_stream(Device::gpu);
-  array cx = contiguous(x);
-  array ctiles = contiguous(tiles);
-  array cw = contiguous(w);
-  array cscales = contiguous(scales);
-  array coffsets = offsets ? contiguous(*offsets) : cscales;
+  const int count = paired ? 2 : 1;
+  std::vector<array> inputs;
+  inputs.reserve(2 + 3 * count);
+  inputs.push_back(contiguous(x));
+  inputs.push_back(contiguous(tiles));
+  auto add_weights = [&](const array& weight, const array& scale,
+                         const std::optional<array>& offset) {
+    inputs.push_back(contiguous(weight));
+    inputs.push_back(contiguous(scale));
+    // MXFP leaves the offset buffer unused.
+    inputs.push_back(offset ? contiguous(*offset) : inputs.back());
+  };
+  add_weights(w, scales, offsets);
+  if (paired) add_weights(*w2, *scales2, offsets2);
 
-  std::vector<array> prim_inputs = {cx, ctiles, cw, cscales, coffsets};
-  std::vector<Shape> out_shapes = {{routes, n}};
-  std::vector<Dtype> out_dtypes = {x.dtype()};
-  if (paired) {
-    array cw2 = contiguous(*w2);
-    array cscales2 = contiguous(*scales2);
-    array coffsets2 = offsets2 ? contiguous(*offsets2) : cscales2;
-    prim_inputs.push_back(std::move(cw2));
-    prim_inputs.push_back(std::move(cscales2));
-    prim_inputs.push_back(std::move(coffsets2));
-    out_shapes.push_back({routes, n});
-    out_dtypes.push_back(x.dtype());
-  }
-
+  auto prefix = (paired ? "grouped_projection_pair_" : "grouped_projection_") +
+      format + "_p" + std::to_string(lane_width) + "_";
   auto prim = std::make_shared<GroupedProjectionPrimitive>(
-      s, bits, group_size, affine, lane_width, rows_per_input, tile_rows, paired);
+      s, std::move(prefix), rows_per_input, tile_rows);
   return array::make_arrays(
-      out_shapes, out_dtypes, std::move(prim), std::move(prim_inputs));
+      std::vector<Shape>(count, {routes, n}), std::vector<Dtype>(count, x.dtype()),
+      std::move(prim), std::move(inputs));
 }

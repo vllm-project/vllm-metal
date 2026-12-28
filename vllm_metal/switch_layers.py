@@ -17,72 +17,14 @@ class PackedWeights(NamedTuple):
     scales: mx.array
     bits: int
     group_size: int
-    biases: mx.array | None = None  # affine group offsets
-    global_scale: mx.array | None = None  # NVFP4 absmax per expert
+    mode: str
+    offsets: mx.array | None  # Affine group biases or NVFP4 absmax per expert.
 
     @property
     def lane_width(self) -> int:
         # Match the vector kernel's reduction order for fully aligned rows.
         pack = 32 // self.bits
         return 2 * pack if self.weight.shape[-1] % 64 == 0 else pack
-
-    @property
-    def offsets(self) -> mx.array | None:
-        if self.group_size == 16 and self.global_scale is None:
-            raise ValueError("NVFP4 requires a scale per expert")
-        return self.biases if self.biases is not None else self.global_scale
-
-
-class ExpertTiles:
-    """Group unmasked expert IDs once for the input and output projections."""
-
-    @staticmethod
-    def supports(experts: int, routes: int) -> bool:
-        # The packer uses one thread per route or expert in a single group.
-        return 0 < routes <= 1024 and 0 < experts <= 1024
-
-    def __init__(self, indices: mx.array, *weights: PackedWeights) -> None:
-        experts = weights[0].weight.shape[0]
-        self.top_k = indices.shape[-1]
-        self.routes = indices.size
-        if not self.supports(experts, self.routes):
-            raise ValueError("Expert or route count exceeds the Metal packer capacity")
-        # Keep at most 32 activation values per lane for any projection.
-        self.rows = min(4, 32 // max(w.lane_width for w in weights))
-        self.tiles = get_ops().pack_expert_tiles(
-            indices.reshape(-1), experts, self.rows
-        )
-
-    def project(
-        self, x: mx.array, weights: PackedWeights, gate: PackedWeights | None = None
-    ) -> list[mx.array]:
-        """Return one output per route, in the original token and expert order."""
-        # A fused pair shares one unpacking format. Different formats can
-        # still reuse the same route tiles in separate dispatches.
-        if gate is not None and (
-            gate.weight.shape != weights.weight.shape
-            or (gate.biases is None) != (weights.biases is None)
-            or gate.bits != weights.bits
-            or gate.group_size != weights.group_size
-            or gate.scales.dtype != weights.scales.dtype
-        ):
-            return self.project(x, weights) + self.project(x, gate)
-        rows_per_input = 1 if x.shape[0] == self.routes else self.top_k
-        return get_ops().grouped_projection(
-            x,
-            self.tiles,
-            weights.weight,
-            weights.scales,
-            weights.bits,
-            weights.group_size,
-            weights.biases is not None,
-            rows_per_input,
-            self.rows,
-            offsets=weights.offsets,
-            w2=None if gate is None else gate.weight,
-            scales2=None if gate is None else gate.scales,
-            offsets2=None if gate is None else gate.offsets,
-        )
 
 
 def _supports(layer: nn.Module) -> bool:
@@ -130,7 +72,7 @@ def _supports(layer: nn.Module) -> bool:
 
 
 def _packed(linear: nn.Module) -> PackedWeights:
-    scale = None
+    offsets = linear.get("biases")
     if linear.mode == "nvfp4":
         # MLX-LM stores the expert absmax directly. MLX-VLM may instead
         # store a multiplier or divisor applied to the dequantized weight.
@@ -143,14 +85,16 @@ def _packed(linear: nn.Module) -> PackedWeights:
                 scale = 2688.0 / scale
             elif "weight_scale_2" in linear:
                 scale = 2688.0 * scale
-        scale = mx.contiguous(mx.broadcast_to(scale.reshape(-1), (linear.num_experts,)))
+        offsets = mx.contiguous(
+            mx.broadcast_to(scale.reshape(-1), (linear.num_experts,))
+        )
     return PackedWeights(
         linear.weight,
         linear.scales,
         linear.bits,
         linear.group_size,
-        linear.get("biases"),
-        scale,
+        linear.mode,
+        offsets,
     )
 
 
@@ -179,20 +123,48 @@ def grouped_experts(
     indices: mx.array,
     weights: tuple[PackedWeights, ...],
 ) -> mx.array:
-    """Restore the original route order before the model combines expert outputs."""
+    """Reuse one set of route tiles and return outputs in the original slot order."""
     layers = _projections(mlp)
-    tiles = ExpertTiles(indices, *weights)
-    x = x.reshape(-1, x.shape[-1])
+    ops = get_ops()
+    # All projections share tiles and must fit 32 activation values per lane.
+    rows = min(4, 32 // max(w.lane_width for w in weights))
+    up, down = weights[0], weights[-1]
+    gate = weights[1] if len(weights) == 3 else None
+    tiles = ops.pack_expert_tiles(indices.reshape(-1), up.weight.shape[0], rows)
+
+    def project(
+        x: mx.array, w: PackedWeights, gate: PackedWeights | None = None
+    ) -> list[mx.array]:
+        return ops.grouped_projection(
+            x,
+            tiles,
+            w.weight,
+            w.scales,
+            w.bits,
+            w.group_size,
+            w.mode == "affine",
+            1 if x.shape[0] == indices.size else indices.shape[-1],
+            rows,
+            offsets=w.offsets,
+            w2=None if gate is None else gate.weight,
+            scales2=None if gate is None else gate.scales,
+            offsets2=None if gate is None else gate.offsets,
+        )
 
     def add_bias(y: mx.array, layer: nn.Module) -> mx.array:
         # Round each product before adding the learned bias.
         return y + layer.bias[indices.flatten()] if "bias" in layer else y
 
-    projected = tiles.project(x, *weights[:-1])
+    x = x.reshape(-1, x.shape[-1])
+    # Gate and up have equal dimensions but can use different quantization.
+    if gate is not None and (gate.mode != up.mode or gate.group_size != up.group_size):
+        projected = project(x, up) + project(x, gate)
+    else:
+        projected = project(x, up, gate)
     hidden = mlp.activation(
         *(add_bias(y, layer) for y, layer in zip(projected, layers[:-1], strict=True))
     )
-    (out,) = tiles.project(hidden, weights[-1])
+    (out,) = project(hidden, down)
     return add_bias(out, layers[-1]).reshape(*indices.shape, out.shape[-1])
 
 
@@ -207,8 +179,7 @@ class GroupedExperts(nn.Module):
         self.inner = mlp
         self._decode_block_size = DECODE_BLOCK_SIZE if type(mlp) is VLMSwitchGLU else 1
         layers = _projections(mlp)
-        # Installation follows loading. Prepare NVFP4 scales once and keep
-        # the packed views out of the inner module's parameter tree.
+        # Keep packed views outside the module parameter tree.
         object.__setattr__(self, "_packed", tuple(map(_packed, layers)))
         self._experts = layers[0].num_experts
         self._inputs = layers[0].input_dims
@@ -249,8 +220,9 @@ class GroupedExperts(nn.Module):
             and x.ndim >= 2
             and x.shape[:-1] == indices.shape[:-1]
             and x.shape[-1] == self._inputs
-            and indices.size > indices.shape[-1]
-            and ExpertTiles.supports(self._experts, indices.size)
+            # One threadgroup needs a thread for each route or expert.
+            and indices.shape[-1] < indices.size <= 1024
+            and 0 < self._experts <= 1024
             and not self._uses_matrix(x, indices)
         ):
             routed = grouped_experts(self.inner, x, indices, self._packed)
@@ -263,7 +235,6 @@ class GroupedExperts(nn.Module):
 
 
 def install_grouped_experts(model: nn.Module) -> None:
-    """Only replace standard inference layers on Metal."""
     if (
         not isinstance(model, nn.Module)
         or mx.default_device() != mx.gpu

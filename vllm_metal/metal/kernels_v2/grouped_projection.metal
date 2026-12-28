@@ -156,8 +156,7 @@ inline void project_expert_tile(
     const int expert = int(desc >> shift);
     const uint rows = (desc & (uint(tile_rows) - 1u)) + 1u;
     const int channel = int(8u * group.z + 4u * simd);
-    // Specialize by the live row count to avoid padding small groups.
-    // Cap compiled rows at 32 / P so wide-lane kernels stay within 32 values/lane.
+    // Limit each lane to 32 activation values across all live rows.
 #define PROJECT(ROWS) grouped_dot<ROWS, P, GS, BITS, AFFINE>( \
         x, w, scales, offsets, out, tiles, first, expert, channel, int(lane), \
         k, n, rows_per_input)
@@ -168,25 +167,6 @@ inline void project_expert_tile(
         case 4u: if constexpr (32 / P >= 4) { PROJECT(4); } break;
     }
 #undef PROJECT
-}
-
-// Interleave equal-shaped projections in one dispatch, keeping their
-// packed buffers separate so the loader never has to repack the weights.
-template <int P, int GS, int BITS, bool AFFINE,
-          typename T, typename Scale, typename Offset>
-inline void project_expert_pair(
-    const device T* x, const device uint* tiles, const device uint* w,
-    const device Scale* scales, const device Offset* offsets,
-    const device uint* w2, const device Scale* scales2,
-    const device Offset* offsets2, device T* out, device T* out2,
-    int k, int n, int rows_per_input, int tile_rows,
-    uint3 group, uint simd, uint lane) {
-    const bool second = (group.z & 1u) != 0u;
-    group.z >>= 1u;
-    project_expert_tile<P, GS, BITS, AFFINE>(
-        x, tiles, second ? w2 : w, second ? scales2 : scales,
-        second ? offsets2 : offsets, second ? out2 : out,
-        k, n, rows_per_input, tile_rows, group, simd, lane);
 }
 
 #define GROUPED_PROJ_ARGS(T, Scale, Offset) \
@@ -234,8 +214,12 @@ kernel void grouped_projection_kernel(GROUPED_PROJ_ARGS(T, Scale, Offset)) {
 template <int P, int GS, int BITS, bool AFFINE,
           typename T, typename Scale, typename Offset>
 kernel void grouped_projection_pair_kernel(GROUPED_PAIR_ARGS(T, Scale, Offset)) {
-    project_expert_pair<P, GS, BITS, AFFINE>(
-        x, tiles, w, scales, offsets, w2, scales2, offsets2, out, out2,
+    // Adjacent z blocks alternate projections without repacking weights.
+    const bool second = (group.z & 1u) != 0u;
+    group.z >>= 1u;
+    project_expert_tile<P, GS, BITS, AFFINE>(
+        x, tiles, second ? w2 : w, second ? scales2 : scales,
+        second ? offsets2 : offsets, second ? out2 : out,
         k, n, rows_per_input, tile_rows, group, simd, lane);
 }
 

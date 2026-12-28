@@ -4,25 +4,21 @@ using namespace metal;
 
 constexpr constant uint kMaxTileExperts = 1024u;
 
-// One threadgroup counts routes per expert, then packs groups of R routes.
-// Only independent products share a tile. Routing weights are applied in
-// the original slot order after the down projection.
-struct ExpertScratch {
-    atomic_uint counts[kMaxTileExperts];
-    uint starts[kMaxTileExperts];
-    uint totals[32];
-};
+#define PACK_EXPERT_TILES_ARGS(Indices) \
+    const device Indices* routes [[buffer(0)]], \
+    device uint* tiles [[buffer(1)]], \
+    constant uint& n [[buffer(2)]], \
+    constant uint& experts [[buffer(3)]], \
+    uint tid [[thread_index_in_threadgroup]]
 
 // One thread per route or expert, rounded up to a full SIMD group.
-// Routes are unmasked, in [0, experts). The output stays on the GPU.
+// Routes must be unmasked expert IDs in [0, experts).
 template <uint R, typename Indices>
-inline void pack_expert_tiles(const device Indices* routes, device uint* tiles,
-                              uint n, uint experts,
-                              threadgroup ExpertScratch& scratch, uint tid) {
+kernel void pack_expert_tiles_kernel(PACK_EXPERT_TILES_ARGS(Indices)) {
+    threadgroup atomic_uint counts[kMaxTileExperts];
+    threadgroup uint starts[kMaxTileExperts];
+    threadgroup uint totals[32];
     const uint sid = tid / 32u;
-    threadgroup auto* counts = scratch.counts;
-    threadgroup auto* starts = scratch.starts;
-    threadgroup auto* totals = scratch.totals;
 
     if (tid < experts)
         atomic_store_explicit(counts + tid, 0u, memory_order_relaxed);
@@ -60,19 +56,6 @@ inline void pack_expert_tiles(const device Indices* routes, device uint* tiles,
         }
         tiles[offset + 1u + rank % R] = tid;
     }
-}
-
-#define PACK_EXPERT_TILES_ARGS(Indices) \
-    const device Indices* routes [[buffer(0)]], \
-    device uint* tiles [[buffer(1)]], \
-    constant uint& n [[buffer(2)]], \
-    constant uint& experts [[buffer(3)]], \
-    uint tid [[thread_index_in_threadgroup]]
-
-template <uint R, typename Indices>
-kernel void pack_expert_tiles_kernel(PACK_EXPERT_TILES_ARGS(Indices)) {
-    threadgroup ExpertScratch scratch;
-    pack_expert_tiles<R>(routes, tiles, n, experts, scratch, tid);
 }
 
 template [[host_name("pack_expert_tiles_r2_i32")]]
