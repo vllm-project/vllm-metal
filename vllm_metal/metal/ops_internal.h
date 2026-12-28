@@ -201,6 +201,10 @@ std::tuple<array, array> reshape_and_cache_primitive_fn(
     const array& slot_mapping);
 std::tuple<array, array> gdn_conv1d_update_primitive_fn(
     const array& x, const array& pool, const array& weight, const array& slots);
+std::tuple<array, array> gdn_recurrent_decode_update_primitive_fn(
+    const array& q, const array& k, const array& v, const array& g,
+    const array& beta, const array& pool, const array& slots,
+    int threadgroup_dv);
 array gdn_state_scatter_primitive_fn(
     const array& pool, const array& src, const array& dst_ids,
     bool zero = false, bool paged = false);

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any, ClassVar
@@ -35,6 +36,12 @@ def supports_recurrent_key_head_dim(key_head_dim: int) -> bool:
         0 < key_head_dim <= _RECURRENT_MAX_KEY_HEAD_DIM
         and key_head_dim % _RECURRENT_SIMDGROUP_WIDTH == 0
     )
+
+
+@functools.lru_cache(maxsize=64)
+def _slot_ids_array(slot_ids: tuple[int, ...]) -> mx.array:
+    # A steady decode batch reuses its slots; do not rebuild the array per step.
+    return mx.array(slot_ids, dtype=mx.int32)
 
 
 @dataclass(frozen=True)
@@ -77,6 +84,9 @@ class GDNRecurrentDecodeRequest(GDNRecurrentRequest):
     """Inputs for one lazy GDN recurrent decode attempt."""
 
     threadgroup_dv: int = 4
+    # Return the new state as a pending compact update and leave the pool
+    # untouched. Spec-decode acceptance re-scans need the pool's depth-0 state.
+    defer_state_update: bool = False
 
 
 @dataclass(frozen=True)
@@ -274,6 +284,8 @@ class GDNLazyKernels:
             return None
 
         state_cache = request.state_cache
+        if not request.defer_state_update:
+            return self._recurrent_decode_in_place(request)
         state_view = state_cache.recurrent_state_for_decode(
             request.cache_idx, request.slot_ids
         )
@@ -321,6 +333,35 @@ class GDNLazyKernels:
             request.cache_idx, request.slot_ids, state_updates
         )
         return y_out
+
+    def _recurrent_decode_in_place(
+        self, request: GDNRecurrentDecodeRequest
+    ) -> mx.array:
+        """Decode against the pool slots themselves, as upstream does on CUDA.
+
+        The pool is current after every step, so prefix-caching checkpoints
+        and KV connector saves need no per-step publish of this layer.
+        """
+        state_cache = request.state_cache
+        num_requests = len(request.slot_ids)
+        state_cache.require_allocated_slots(request.slot_ids)
+        # A prefill or spec-decode step may have parked this layer's state.
+        state_cache.apply_pending_recurrent_state(request.cache_idx)
+        pool = state_cache.recurrent_states[request.cache_idx]
+        dtype = request.q.dtype
+        y_out, pool = get_ops().gdn_recurrent_decode_update(
+            request.q.reshape(num_requests, request.num_key_heads, -1),
+            request.k.reshape(num_requests, request.num_key_heads, -1),
+            request.v.reshape(num_requests, request.num_value_heads, -1),
+            # A half-precision gate can round a decay to one: keep g as given.
+            request.g.reshape(num_requests, -1),
+            request.beta.reshape(num_requests, -1).astype(dtype),
+            pool,
+            _slot_ids_array(tuple(request.slot_ids)),
+            request.threadgroup_dv,
+        )
+        state_cache.store_recurrent_state(request.cache_idx, pool)
+        return y_out.astype(request.output_dtype)
 
     def try_recurrent_prefill(
         self,

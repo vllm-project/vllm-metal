@@ -161,6 +161,112 @@ array gdn_state_scatter_primitive_fn(
       {pool, contiguous_src, contiguous_ids})[0];
 }
 
+// ---------------------------------------------------------------------------
+// GDN recurrent decode — in-place paged state
+// ---------------------------------------------------------------------------
+
+// One token per request: read each slot's recurrent state, apply the delta
+// rule, and write it back to the same slot. Like the decode convolution, the
+// pool output aliases its input, so callers rebind it to order later reads.
+
+class GDNRecurrentDecodeUpdatePrimitive : public Primitive {
+ public:
+  GDNRecurrentDecodeUpdatePrimitive(Stream stream, int threadgroup_dv)
+      : Primitive(stream), threadgroup_dv_(threadgroup_dv) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("GDNRecurrentDecodeUpdatePrimitive only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    // inputs:  0=q, 1=k [B,Hk,Dk]; 2=v [B,Hv,Dv]; 3=g, 4=beta [B,Hv];
+    //          5=pool [slot,Hv,Dv,Dk], with physical page gaps; 6=slots [B].
+    //          g is fp32 or the q/k/v/beta dtype.
+    // outputs: 0=y [B,Hv,Dv]; 1=pool (aliases input 5)
+    const auto& q = inputs[0];
+    const auto& v = inputs[2];
+    const auto& pool = inputs[5];
+    outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
+    outputs[1].copy_shared_buffer(pool);
+    int num_requests = q.shape(0);
+    if (num_requests == 0) return;
+    int Hk = q.shape(1), Dk = q.shape(2), Hv = v.shape(1), Dv = v.shape(2);
+
+    auto name = "gdn_recurrent_decode_update_" + dtype_to_metal(q.dtype());
+    if (inputs[3].dtype() != q.dtype()) name += "_g_float";
+    name += "_state_" + dtype_to_metal(pool.dtype());
+    auto hash_name = name + "_" + std::to_string(Hk) + "_" + std::to_string(Hv)
+        + "_" + std::to_string(Dk) + "_" + std::to_string(Dv);
+    auto s = stream();
+    auto& device = metal::device(s.device);
+    // Head counts and widths are fixed per model: specialize the pipeline on them.
+    auto* kernel = device.get_kernel(
+        name, device.get_library("gdn_kern"), hash_name,
+        {{&Hk, MTL::DataType::DataTypeInt, 20},
+         {&Hv, MTL::DataType::DataTypeInt, 21},
+         {&Dk, MTL::DataType::DataTypeInt, 22},
+         {&Dv, MTL::DataType::DataTypeInt, 23}});
+    auto& enc = kv_cache_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    for (int i = 0; i < 5; ++i) enc.set_input_array(inputs[i], i);
+    enc.set_output_array(outputs[1], 5);
+    enc.set_input_array(inputs[6], 6);
+    enc.set_output_array(outputs[0], 7);
+    enc.set_bytes(num_requests, 8);
+    int64_t state_stride = pool.strides()[0];
+    enc.set_bytes(state_stride, 9);
+    enc.dispatch_threads(MTL::Size::Make(32, Dv, num_requests * Hv),
+                         MTL::Size::Make(32, threadgroup_dv_, 1));
+  }
+
+  const char* name() const override { return "GDNRecurrentDecodeUpdatePrimitive"; }
+  bool is_equivalent(const Primitive& other) const override {
+    auto* rhs = dynamic_cast<const GDNRecurrentDecodeUpdatePrimitive*>(&other);
+    return rhs && rhs->threadgroup_dv_ == threadgroup_dv_;
+  }
+
+ private:
+  int threadgroup_dv_;
+};
+
+std::tuple<array, array> gdn_recurrent_decode_update_primitive_fn(
+    const array& q, const array& k, const array& v, const array& g,
+    const array& beta, const array& pool, const array& slots,
+    int threadgroup_dv) {
+  if (q.ndim() != 3 || k.shape() != q.shape() || v.ndim() != 3 ||
+      v.shape(0) != q.shape(0) || pool.ndim() != 4 ||
+      g.shape() != Shape{v.shape(0), v.shape(1)} || beta.shape() != g.shape() ||
+      slots.ndim() != 1 || slots.shape(0) != q.shape(0) || slots.dtype() != int32)
+    throw std::invalid_argument(
+        "gdn_recurrent_decode_update: expected q/k [B,Hk,Dk], v [B,Hv,Dv], "
+        "g/beta [B,Hv], pool [slot,Hv,Dv,Dk] and int32 slots [B]");
+  int Hk = q.shape(1), Dk = q.shape(2), Hv = v.shape(1), Dv = v.shape(2);
+  if (Dk <= 0 || Dk > 256 || Dk % 32 != 0 || Hk <= 0 || Hv % Hk != 0 ||
+      pool.shape(1) != Hv || pool.shape(2) != Dv || pool.shape(3) != Dk ||
+      threadgroup_dv <= 0)
+    throw std::invalid_argument(
+        "gdn_recurrent_decode_update: Dk must be a multiple of 32 up to 256, "
+        "Hv a multiple of Hk, and the pool rows [Hv,Dv,Dk]");
+  auto is_float = [](Dtype dt) {
+    return dt == float32 || dt == float16 || dt == bfloat16;
+  };
+  if (k.dtype() != q.dtype() || v.dtype() != q.dtype() ||
+      beta.dtype() != q.dtype() || !is_float(q.dtype()) ||
+      !is_float(pool.dtype()) ||
+      (g.dtype() != q.dtype() && g.dtype() != float32))
+    throw std::invalid_argument(
+        "gdn_recurrent_decode_update: q/k/v/beta share fp32/fp16/bf16, g "
+        "matches them or is fp32, and the pool is fp32/fp16/bf16");
+  // Never materialize the pool: that would break shared cache storage.
+  auto prim = std::make_shared<GDNRecurrentDecodeUpdatePrimitive>(
+      default_stream(Device::gpu), threadgroup_dv);
+  auto outputs = array::make_arrays(
+      {v.shape(), pool.shape()}, {q.dtype(), pool.dtype()}, prim,
+      {contiguous(q), contiguous(k), contiguous(v), contiguous(g),
+       contiguous(beta), pool, contiguous(slots)});
+  return {std::move(outputs[0]), std::move(outputs[1])};
+}
+
 class GDNConv1dUpdatePrimitive : public Primitive {
  public:
   using Primitive::Primitive;

@@ -515,6 +515,7 @@ class TestAcceptanceFixup:
                 cache_idx=0,
                 slot_ids=slot_ids,
                 output_dtype=q.dtype,
+                defer_state_update=True,
             )
         )
         assert reference is not None

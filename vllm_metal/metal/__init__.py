@@ -94,6 +94,7 @@ def _build_gdn_source() -> str:
         _read_metal_source(_KERNELS_V2_DIR / "utils.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "gdn_conv1d_update.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "gdn_linear_attention.metal"),
+        _read_metal_source(_KERNELS_V2_DIR / "gdn_recurrent_decode_update.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "gdn_state_scatter.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "inkling_short_conv.metal"),
     ]
