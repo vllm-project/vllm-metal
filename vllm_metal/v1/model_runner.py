@@ -149,6 +149,12 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# MLX 0.32.5 can switch to thin NAX GEMM at <=64 rows or to vector
+# kernels for small quantized projections. The different reductions can
+# change prompt scores and ranks. Keep larger scoring batches above both
+# cutoffs and leave smaller ones at their original shape.
+_MIN_PROMPT_LOGITS_ROWS = 65
+
 
 SchedulerMemoryReportingMode: TypeAlias = Literal[
     "paged_attention_layout_budget",
@@ -242,6 +248,12 @@ class PrefillRequest(NamedTuple):
     full_prompt_token_ids: list[int] | None  # full prompt for sampling metadata
     lora_id: int | None = None  # None = no LoRA adapter for this request
     pooling_params: PoolingParams | None = None
+
+    @property
+    def num_prompt_logprob_rows(self) -> int:
+        """Trailing rows from the first score through the end of this chunk."""
+        first = max(self.start_pos, self.sampling_params.prompt_logprob_start or 0)
+        return max(0, self.start_pos + len(self.token_ids) - first)
 
 
 @dataclass
@@ -380,7 +392,7 @@ class _PagedForwardState(NamedTuple):
     decode_segments: tuple[PagedDecodeSegment, ...]
     num_decode_tokens: int
     # Boundaries in ``logits``; equals ``cu_seqlens`` unless the forward
-    # projected only the sampled rows.
+    # projected only the rows needed for sampling and prompt scoring.
     logits_cu_seqlens: list[int]
     # ``{req_id: mrope_position_delta}`` from paged mm prefill;
     # ``_sample_paged_batch`` stashes each onto ``RequestState``.
@@ -934,55 +946,63 @@ class MetalModelRunner:
         cu_seqlens: list[int],
         *,
         num_decode_segments: int,
+        prompt_logprob_rows: Sequence[int] = (),
     ) -> _PagedLogitsLayout:
-        """Pick the rows the sampler reads, and the boundaries they land on.
+        """Keep the decode/verify prefix and a suffix of each prefill.
 
-        The packed order is ``[decode/spec rows][prefill 0 rows]...``. Every
-        decode row is consumed (spec verification reads its whole span), but
-        prefill sampling only ever reads each segment's last row, so the head
-        need not project the rest.
-
-        No ``indices`` means every row is already needed — a pure-decode step,
-        or one whose prefill segments are all single-token — so those keep the
-        model's own ``__call__``, pay no gather, and keep the packed
-        boundaries.
+        Sampling and grammar masks address the last row of each segment.
+        Prompt scoring can also need a contiguous span leading up to it.
         """
-        decode_bounds = cu_seqlens[: num_decode_segments + 1]
-        # Boundaries past the decode prefix are the prefill segment ends; the
-        # row before each is the one prefill sampling reads.
+        bounds = cu_seqlens[: num_decode_segments + 1]
         prefill_ends = cu_seqlens[num_decode_segments + 1 :]
-        num_decode_rows = decode_bounds[-1]
-        num_selected = num_decode_rows + len(prefill_ends)
-        if not self._selective_logits_supported or num_selected == cu_seqlens[-1]:
+        num_decode_rows = bounds[-1]
+        sampling_rows = num_decode_rows + len(prefill_ends)
+        if not self._selective_logits_supported or sampling_rows == cu_seqlens[-1]:
             return _PagedLogitsLayout(None, cu_seqlens)
-        return _PagedLogitsLayout(
-            mx.array(
-                [*range(num_decode_rows), *(end - 1 for end in prefill_ends)],
-                dtype=mx.int32,
-            ),
-            # The decode/spec prefix keeps its boundaries; every prefill
-            # segment collapses to the single row that was projected.
-            [*decode_bounds, *range(num_decode_rows + 1, num_selected + 1)],
-        )
-
-    def _needs_prompt_logprob_rows(self, prefill_reqs: list[PrefillRequest]) -> bool:
-        """Whether a prompt-logprobs request needs every packed prompt row."""
-        needed = self._prompt_logprobs_tracker.wants_any(
-            pr.req_id for pr in prefill_reqs
-        )
-        if needed:
-            # The profiled activation allowance covers the rows the
-            # sampler reads (see _profile_logits_indices); this step
-            # projects every packed prompt position instead, so say so
-            # once rather than letting the KV budget look inclusive.
-            logger.warning_once(
-                "A step with prompt logprobs projects a logits row for every "
-                "packed prompt position — up to max_num_batched_tokens x vocab "
-                "— which the profiled activation allowance does not reserve. "
-                "Lower --gpu-memory-utilization if these requests share a "
-                "large KV cache."
+        if not prompt_logprob_rows:
+            return _PagedLogitsLayout(
+                mx.array(
+                    [*range(num_decode_rows), *(end - 1 for end in prefill_ends)],
+                    dtype=mx.int32,
+                ),
+                [*bounds, *range(num_decode_rows + 1, sampling_rows + 1)],
             )
-        return needed
+
+        counts = [max(1, rows) for rows in prompt_logprob_rows]
+        selected = num_decode_rows + sum(counts)
+        if cu_seqlens[-1] <= max(selected, _MIN_PROMPT_LOGITS_ROWS):
+            return _PagedLogitsLayout(None, cu_seqlens)
+
+        # Use real prefix rows to meet the minimum once per batch.
+        extra = max(0, _MIN_PROMPT_LOGITS_ROWS - selected)
+        indices = list(range(num_decode_rows))
+        for i, count in enumerate(counts, start=num_decode_segments):
+            start, end = cu_seqlens[i], cu_seqlens[i + 1]
+            keep = min(extra, end - start - count)
+            extra -= keep
+            indices.extend(range(end - count - keep, end))
+            bounds.append(len(indices))
+        return _PagedLogitsLayout(mx.array(indices, dtype=mx.int32), bounds)
+
+    def _prompt_logprob_rows(self, prefill_reqs: list[PrefillRequest]) -> list[int]:
+        """Return per-segment suffix lengths, or an empty list for sampling only.
+
+        An all-zero list means scoring starts in a later chunk. Keep the
+        YOCO guard, but an intermediate-only step can skip the head.
+        """
+        tracker = self._prompt_logprobs_tracker
+        if not tracker.wants_any(pr.req_id for pr in prefill_reqs):
+            return []
+        logger.warning_once(
+            "Prompt scoring can project extra logits rows, up to "
+            "max_num_batched_tokens x vocab, which the profiled activation "
+            "allowance does not reserve. Lower --gpu-memory-utilization "
+            "if these requests share a large KV cache."
+        )
+        return [
+            pr.num_prompt_logprob_rows if tracker.wants(pr.req_id) else 0
+            for pr in prefill_reqs
+        ]
 
     def _target_input_embeddings(self, input_ids: mx.array) -> mx.array:
         return self._model_adapter.target_input_embeddings(
@@ -1219,7 +1239,7 @@ class MetalModelRunner:
         return self._supports_mm_inputs or adapter.requires_explicit_positions
 
     def _mm_forward_selects_rows(self, adapter: MultimodalRuntimeAdapter) -> bool:
-        """Whether the mm forward projects only the rows the sampler reads."""
+        """Whether the mm forward can select hidden rows before projection."""
         return self._selective_logits_supported and callable(
             getattr(adapter, "call_lm_hidden_states", None)
         )
@@ -1280,11 +1300,10 @@ class MetalModelRunner:
     def _profile_logits_indices(self, input_ids: mx.array) -> mx.array | None:
         """Rows a maximal serving step projects logits for, or ``None`` for all.
 
-        The paged forward projects only the rows
-        :meth:`_paged_logits_layout` selects: every decode row (one per
-        request, ``1 + num_speculative_tokens`` when drafting) plus one row per
-        prompt that completes prefill in the step. Profiling the whole packed
-        batch instead reserves a vocabulary-sized tensor for every packed row —
+        For sampling alone, :meth:`_paged_logits_layout` selects every decode
+        row (one per request, ``1 + num_speculative_tokens`` when drafting)
+        plus one row per prompt that completes prefill in the step. Profiling
+        the whole batch reserves a vocabulary-sized tensor for every packed row —
         ``max_num_batched_tokens x vocab`` bf16 is ~2.5 GB at the 8192-token
         default — out of the KV budget, halving the capacity the engine can
         actually use.
@@ -1297,15 +1316,9 @@ class MetalModelRunner:
         forward-ready adapter keeps the full reserve when vLLM accepts
         multimodal inputs or the adapter requires explicit positions.
 
-        This is the *sampler's* worst case. A step whose batch carries a
-        prompt-logprobs request projects a logits row for every packed prompt
-        position instead — steps where :meth:`_needs_prompt_logprob_rows` holds
-        skip every pruning path — so those steps can exceed the profiled
-        allowance by up to ``max_num_batched_tokens x vocab x dtype size`` (the
-        whole-batch logits tensor). That path is opt-in per request and cannot
-        be disabled by configuration: vLLM caps ``prompt_logprobs`` at
-        ``max_logprobs``, but ``prompt_logprobs=0`` is still accepted.
-        :meth:`_needs_prompt_logprob_rows` warns once when a step first takes it.
+        This is the *sampler's* worst case. Prompt scoring also projects the
+        requested suffix, up to the whole packed batch for full scoring.
+        Even ``prompt_logprobs=0`` needs these rows, so warn at runtime.
         """
         adapter = self._multimodal_adapter
         if not self._selective_logits_supported or (
@@ -1563,7 +1576,7 @@ class MetalModelRunner:
             prefill_info.append((pr.block_ids, len(pr.token_ids), pr.start_pos))
 
         # ---- build cu_seqlens for logit extraction ----
-        # Before the forward: the sampled-row selection derives from these.
+        # Select the sampling and prompt-scoring rows before the forward.
         cu_seqlens: list[int] = [0]
         for segment in decode_segments:
             cu_seqlens.append(cu_seqlens[-1] + segment.num_query_tokens)
@@ -1582,8 +1595,7 @@ class MetalModelRunner:
         mm_prefill_deltas: dict[str, int] = {}
         # Lazy send op for the non-last pipeline stage (None otherwise).
         pp_send_handle: mx.array | None = None
-        # Prompt logprobs read every prompt row, so no forward path may prune rows.
-        needs_prompt_logprob_rows = self._needs_prompt_logprob_rows(prefill_reqs)
+        prompt_logprob_rows = self._prompt_logprob_rows(prefill_reqs)
 
         prepare_grouped(
             decode_info,
@@ -1591,10 +1603,10 @@ class MetalModelRunner:
             self._paged_group_block_sizes,
             merge_verify_windows=self.merge_verify_windows,
             tq_prefill_workspace_bytes=self.tq_prefill_workspace_bytes,
-            # LoRA routing covers every packed row, so pruning rows (Gemma 4
-            # YOCO) would leave the adapter layers with fewer rows than routes.
+            # YOCO keeps only segment ends inside the backbone. Prompt
+            # scoring can need earlier rows and LoRA routes every row.
             all_rows_consumed=(
-                needs_prompt_logprob_rows or self._lora.step_uses_adapter
+                bool(prompt_logprob_rows) or self._lora.step_uses_adapter
             ),
         )
         try:
@@ -1684,10 +1696,11 @@ class MetalModelRunner:
             elif use_mm_forward:
                 assert adapter is not None
                 selects = self._mm_forward_selects_rows(adapter)
-                if selects and not needs_prompt_logprob_rows:
+                if selects:
                     logits_layout = self._paged_logits_layout(
                         cu_seqlens,
                         num_decode_segments=len(decode_segments),
+                        prompt_logprob_rows=prompt_logprob_rows,
                     )
                 model_output, mm_prefill_deltas = self._run_mm_paged_forward(
                     input_ids,
@@ -1739,7 +1752,7 @@ class MetalModelRunner:
                 if (
                     intermediate_only
                     and self._intermediate_forward_supported
-                    and not needs_prompt_logprob_rows
+                    and not any(prompt_logprob_rows)
                 ):
                     intermediate_hidden = self._model_adapter.intermediate_forward(
                         self._forward_model, input_ids, cache=offset_caches
@@ -1747,11 +1760,11 @@ class MetalModelRunner:
                     logits = None
                     target_hidden_states = None
                 else:
-                    if not needs_prompt_logprob_rows:
-                        logits_layout = self._paged_logits_layout(
-                            cu_seqlens,
-                            num_decode_segments=len(decode_segments),
-                        )
+                    logits_layout = self._paged_logits_layout(
+                        cu_seqlens,
+                        num_decode_segments=len(decode_segments),
+                        prompt_logprob_rows=prompt_logprob_rows,
+                    )
                     target_output = self._target_forward(
                         input_ids,
                         cache=offset_caches,
@@ -2269,6 +2282,9 @@ class MetalModelRunner:
         for i, prefill in enumerate(prefill_reqs):
             if not self._prompt_logprobs_tracker.wants(prefill.req_id):
                 continue
+            needed = prefill.num_prompt_logprob_rows
+            if not needed:
+                continue
             if logits is None:
                 raise RuntimeError(
                     "Prompt logprobs requested but the forward produced no "
@@ -2283,19 +2299,21 @@ class MetalModelRunner:
                 )
             seg_start = logits_cu_seqlens[num_decode_segments + i]
             seg_end = logits_cu_seqlens[num_decode_segments + i + 1]
-            if seg_end - seg_start != len(prefill.token_ids):
+            # A compact segment starts later but ends at the same prompt position.
+            projected = seg_end - seg_start
+            num_tokens = len(prefill.token_ids)
+            if not needed <= projected <= num_tokens:
                 raise RuntimeError(
-                    "Prompt logprobs requested but the head projected only "
-                    f"{seg_end - seg_start} of {len(prefill.token_ids)} chunk "
-                    "rows — the selective-logits gate desynced."
+                    f"Expected {needed} to {num_tokens} prompt chunk rows, "
+                    f"got {projected} — the selective-logits gate desynced."
                 )
             state = self._request_states[prefill.req_id]
             prompt_token_ids = full_prompt[: state.prompt_len]
             tensors = self._prompt_logprobs_tracker.observe_chunk(
                 prefill.req_id,
                 prompt_token_ids=prompt_token_ids,
-                start_pos=prefill.start_pos,
-                num_tokens=len(prefill.token_ids),
+                start_pos=prefill.start_pos + num_tokens - projected,
+                num_tokens=projected,
                 chunk_logits=logits[0, seg_start:seg_end, :],
                 logprobs_mode=self.model_config.logprobs_mode,
             )

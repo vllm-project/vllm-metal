@@ -1038,27 +1038,38 @@ class _HiddenStatesAdapter(_MmAdapter):
 
 class TestMmSelectiveLogits:
     @pytest.mark.parametrize(
-        ("selective", "adapter_cls", "prompt_logprobs", "selects"),
+        ("selective", "adapter_cls", "score_start", "expected_rows"),
         [
-            (True, _HiddenStatesAdapter, False, True),
-            (False, _HiddenStatesAdapter, False, False),
-            (True, _MmAdapter, False, False),
-            (True, _HiddenStatesAdapter, True, False),
+            (True, _HiddenStatesAdapter, None, 1),
+            (False, _HiddenStatesAdapter, None, 80),
+            (True, _MmAdapter, None, 80),
+            (True, _HiddenStatesAdapter, 0, 80),
+            (True, _HiddenStatesAdapter, 12, 68),
+            (True, _MmAdapter, 12, 80),
         ],
-        ids=["selects", "selection_unsupported", "no_hidden_states", "prompt_logprobs"],
+        ids=["sample", "unsupported", "no_hidden", "full", "suffix", "suffix_fallback"],
     )
-    def test_mm_prefill_projects_only_the_sampled_row_when_allowed(
+    def test_mm_prefill_projects_required_rows_when_allowed(
         self,
         selective: bool,
         adapter_cls: type[_MmAdapter],
-        prompt_logprobs: bool,
-        selects: bool,
+        score_start: int | None,
+        expected_rows: int,
     ) -> None:
         adapter = adapter_cls()
         runner = _runner(adapter)
         runner._selective_logits_supported = selective
-        if prompt_logprobs:
-            runner._prompt_logprobs_tracker.register("req-0", 1)
+        tokens = [10, 99, 99] + [11] * 77
+        prefill = _mm_prefill(
+            "req-0", token_ids=tokens, prompt_len=len(tokens), full_prompt=tokens
+        )._replace(block_ids=[list(range(5))])
+        if score_start is not None:
+            prefill = prefill._replace(
+                sampling_params=SamplingParams(
+                    prompt_logprobs=1, prompt_logprob_start=score_start
+                )
+            )
+            admit_prefill_request(runner, prefill)
         runner.encoder_cache.add_request(
             "req-0", [_feature("img-0", offset=1, length=2)]
         )
@@ -1069,24 +1080,18 @@ class TestMmSelectiveLogits:
 
         runner._start_paged_forward(
             batch=MagicMock(),
-            prefill_reqs=[
-                _mm_prefill(
-                    "req-0",
-                    token_ids=[10, 99, 99, 11],
-                    prompt_len=4,
-                    full_prompt=[10, 99, 99, 11],
-                )
-            ],
+            prefill_reqs=[prefill],
             decode_reqs=[],
             scheduler_output=_scheduler_output(),
         )
 
         state = runner._execute_model_state
+        selects = expected_rows < len(tokens)
         assert len(getattr(adapter, "hidden_calls", [])) == int(selects)
         assert len(adapter.call_lm_calls) == int(not selects)
+        assert state.logits_cu_seqlens == [0, expected_rows]
+        assert state.logits.shape == (1, expected_rows, adapter.vocab_size)
         if selects:
-            assert state.logits_cu_seqlens == [0, 1]
-            assert state.logits[0, :, 0].tolist() == [3.0]
-        else:
-            assert state.logits_cu_seqlens == [0, 4]
-            assert state.logits.shape == (1, 4, adapter.vocab_size)
+            assert state.logits[0, :, 0].tolist() == list(
+                range(len(tokens) - expected_rows, len(tokens))
+            )
