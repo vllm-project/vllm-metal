@@ -143,6 +143,16 @@ def _install_grouped(mlp):
 
 
 @pytest.mark.parametrize(
+    "switch,dtype", [(lm.SwitchGLU, mx.bfloat16), (vlm.SwitchMLP, mx.float16)]
+)
+def test_dense_experts_stay_on_upstream_mlx(switch, dtype):
+    _require_metal()
+    mlp = switch(DIM, HIDDEN, 8)
+    mlp.set_dtype(dtype)
+    assert _install_grouped(mlp) is mlp
+
+
+@pytest.mark.parametrize(
     "width,hidden,mode,bits,group_size",
     [
         (192, 192, "affine", 4, 64),
@@ -166,7 +176,7 @@ def test_grouped_experts_preserve_output_and_bias_order(
     x = mx.random.normal((1, 7, width)).astype(mx.bfloat16)
     indices = mx.array([[[1, 2], [2, 4], [3, 2], [2, 4], [1, 2], [3, 4], [6, 5]]])
     assert mx.array_equal(grouped(x, indices), mlp(x, indices))
-    assert grouped_projection.called
+    assert grouped_projection.call_count == 2  # Paired up/gate, then down.
 
 
 def test_grouped_experts_reject_invalid_tiles():
@@ -239,7 +249,7 @@ def test_short_vlm_blocks_preserve_weighted_residual_and_masked_calls(
     weights = mx.broadcast_to(mx.array([0.25, 0.75]), indices.shape)
     args = (x, indices, weights, x, residual)
     assert mx.array_equal(grouped(*args), mlp(*args))
-    assert grouped_projection.called
+    assert grouped_projection.call_count == 3  # Up and gate use different formats.
     masked = mx.where(indices == 2, -1, indices)
     assert mx.array_equal(grouped.masked(x, masked), mlp.masked(x, masked))
 

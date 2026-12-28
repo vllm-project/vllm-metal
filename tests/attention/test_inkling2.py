@@ -293,16 +293,16 @@ def test_only_supported_experts_group_packed_decode_rows(
     runtime.patch_model(model)
     run_paged(model, runtime, [(ids[:2], 0, base) for ids, base in requests])
 
-    grouped = switch_layers.grouped_experts
+    grouped = switch_layers.GroupedExperts._grouped
     calls = []
 
-    def record(layer, x, indices, weights):
-        calls.append((layer is mlp, x.shape[:2]))
-        out = grouped(layer, x, indices, weights)
-        assert mx.array_equal(out, layer(x, indices))
+    def record(layer, x, indices):
+        calls.append((layer.inner is mlp, x.shape[:2]))
+        out = grouped(layer, x, indices)
+        assert mx.array_equal(out, layer.inner(x, indices))
         return out
 
-    monkeypatch.setattr(switch_layers, "grouped_experts", record)
+    monkeypatch.setattr(switch_layers.GroupedExperts, "_grouped", record)
     rows = [(ids[2:], 2, base) for ids, base in requests]
     actual = run_paged(
         model, runtime, rows, decode_count=len(rows), merge_verify_windows=verify
