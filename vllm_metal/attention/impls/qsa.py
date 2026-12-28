@@ -2,7 +2,7 @@
 """Qwen Sparse Attention (QSA) layers on paged K/V.
 
 With indexer keys in the attention pages, every row of a QSA layer attends
-its selected groups and open group through one sparse kernel launch; a query
+its selected groups and open group through the same head-tiled kernel; a query
 that sees at most ``block_topk`` complete groups selects all of them.
 """
 
@@ -13,6 +13,7 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from vllm.logger import init_logger
 
 from vllm_metal.attention.attention_contracts import attention_contract_for
@@ -26,14 +27,14 @@ from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 logger = init_logger(__name__)
 
+_REDUCE_SOURCE = _read_v2_metal_source("qsa_sparse_attention_reduce.metal")
 _SPARSE_ATTENTION_SOURCE = _read_v2_metal_source("qsa_sparse_attention.metal")
-_SPARSE_ATTENTION_MMA_SOURCE = _read_v2_metal_source("qsa_sparse_attention_mma.metal")
 _SIMD_SIZE = 32
 _MMA_BLOCK_H = 8
 _MMA_D_SPLIT = 4
-_MMA_MIN_GQA = 4
-_MMA_MIN_TGS = 64
 _MMA_MAX_SHMEM_BYTES = 32768
+_TARGET_THREADGROUPS = 64
+_MIN_TILES_PER_SPLIT = 4
 _MMA_HEADER = """#include <metal_simdgroup>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -50,9 +51,9 @@ QSA_KERNEL_HEAD_SIZES = (64, 96, 128, 192, 256, 512)
 
 
 @cache
-def _sparse_attention_kernel(mma: bool = False) -> Any:
+def _sparse_attention_kernel(split: bool) -> Any:
     return mx.fast.metal_kernel(
-        name="qsa_sparse_attention_mma" if mma else "qsa_sparse_attention",
+        name="qsa_sparse_attention_partial" if split else "qsa_sparse_attention",
         input_names=[
             "queries",
             "k_cache",
@@ -63,13 +64,21 @@ def _sparse_attention_kernel(mma: bool = False) -> Any:
             "query_ends",
             "scale",
         ],
+        output_names=["out", "stats"] if split else ["out"],
+        header=f"#define QSA_PARTIAL {int(split)}\n{_MMA_HEADER}",
+        source=_SPARSE_ATTENTION_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+@cache
+def _reduce_kernel() -> Any:
+    return mx.fast.metal_kernel(
+        name="qsa_sparse_attention_reduce",
+        input_names=["partials", "stats"],
         output_names=["out"],
-        header=(
-            _MMA_HEADER
-            if mma
-            else "#include <metal_simdgroup>\nusing namespace metal;\n"
-        ),
-        source=_SPARSE_ATTENTION_MMA_SOURCE if mma else _SPARSE_ATTENTION_SOURCE,
+        header="#include <metal_simdgroup>\nusing namespace metal;\n",
+        source=_REDUCE_SOURCE,
         ensure_row_contiguous=False,
     )
 
@@ -79,35 +88,41 @@ def _scale_array(scale: float) -> mx.array:
     return mx.array([scale], dtype=mx.float32)
 
 
-def _mma_tile_kv(head_dim: int) -> int:
-    """Largest KV tile (16 or 8) whose K/V staging and S exchange fit in 32 KiB."""
-    shmem_16 = 2 * 16 * (head_dim + 8) * 2 + _MMA_D_SPLIT * 2 * 256 + 16
+def _mma_tile_kv(head_dim: int, itemsize: int) -> int:
+    """Fit K, V, the score exchange and validity flags in threadgroup memory."""
+    shmem_16 = 2 * 16 * (head_dim + 8) * itemsize + _MMA_D_SPLIT * 2 * 256 + 16
     return 16 if shmem_16 <= _MMA_MAX_SHMEM_BYTES else 8
 
 
-def _use_mma_kernel(queries: mx.array, kv_heads: int) -> bool:
-    """Use the 8x8 MMA kernel once GQA fills half the tile and grid saturates GPUs."""
-    rows, q_heads, head_dim = queries.shape
-    gqa = q_heads // kv_heads
-    if (
-        queries.dtype not in (mx.float16, mx.bfloat16)
-        or gqa < _MMA_MIN_GQA
-        or head_dim % (_MMA_D_SPLIT * 8) != 0
-    ):
-        return False
-    tiles_per_row = kv_heads * ((gqa + _MMA_BLOCK_H - 1) // _MMA_BLOCK_H)
-    return rows * tiles_per_row >= _MMA_MIN_TGS
-
-
-def _pick_heads_per_tg(
-    query_shape: tuple[int, ...], kv_heads: int, num_decode_tokens: int
+@lru_cache(maxsize=1)
+def _select_splits(
+    query_ends: tuple[int, ...],
+    groups_per_row: int,
+    topk: int,
+    group_size: int,
+    tile_kv: int,
 ) -> int:
-    rows, q_heads, head_dim = query_shape
-    # TODO: Use split-KV to restore decode parallelism when pairing heads.
-    if num_decode_tokens == rows:
-        return 1
-    # Pair only within a KV head and cap the combined head size at 512.
-    return 2 if head_dim <= 256 and q_heads % (2 * kv_heads) == 0 else 1
+    """Fill a small grid without splitting short rows into mostly empty work."""
+    # Match the kernel's [start_tile, total_tiles). Unused group slots are
+    # left-padded, and the open group always starts after all top-k slots.
+    longest = total = 0
+    for end in query_ends:
+        complete, tail = divmod(end, group_size)
+        start = max(topk - complete, 0) * group_size // tile_kv
+        tiles = (topk * group_size + tail + tile_kv - 1) // tile_kv - start
+        longest = max(longest, tiles)
+        total += tiles
+
+    # Count short rows in proportion to their work. One SIMD group merges
+    # the partitions, so there can be at most one partition per lane.
+    splits = 1
+    while (
+        splits < _SIMD_SIZE
+        and longest >= 2 * splits * _MIN_TILES_PER_SPLIT
+        and total * groups_per_row * splits < _TARGET_THREADGROUPS * longest
+    ):
+        splits *= 2
+    return splits
 
 
 def paged_qsa_attention(
@@ -121,7 +136,7 @@ def paged_qsa_attention(
     *,
     scale: float,
     group_size: int,
-    num_decode_tokens: int,
+    host_query_ends: np.ndarray,
 ) -> mx.array:
     """Attend each query row to its selected groups plus its open group.
 
@@ -130,10 +145,20 @@ def paged_qsa_attention(
     ``block_tables`` holds each request's scheduler block ids. Row ``r``
     belongs to request ``row_requests[r]``, sees ``query_ends[r]`` tokens and
     attends the ascending ``selected_groups[r]`` (``-1`` marks unused slots).
+    The host copy of ``query_ends`` lets small grids split KV without a readback.
     """
     rows, q_heads, head_dim = queries.shape
     _, block_size, kv_heads, _ = k_cache.shape
     gqa = q_heads // kv_heads
+    tile_kv = _mma_tile_kv(head_dim, queries.itemsize)
+    groups_per_row = kv_heads * ((gqa + _MMA_BLOCK_H - 1) // _MMA_BLOCK_H)
+    topk = selected_groups.shape[-1]
+    num_splits = 1
+    if rows * groups_per_row < _TARGET_THREADGROUPS:
+        num_splits = _select_splits(
+            tuple(host_query_ends.tolist()), groups_per_row, topk, group_size, tile_kv
+        )
+
     inputs = [
         mx.contiguous(queries),
         k_cache,
@@ -148,39 +173,38 @@ def paged_qsa_attention(
         ("T", queries.dtype),
         ("D_SIZE", head_dim),
         ("NUM_Q_HEADS", q_heads),
-        ("NUM_KV_HEADS", kv_heads),
         ("GQA_FACTOR", gqa),
         ("GROUP", group_size),
         ("BLOCK_SIZE", block_size),
-        ("TOPK_GROUPS", selected_groups.shape[-1]),
+        ("TOPK_GROUPS", topk),
+        ("TILE_KV", tile_kv),
+        ("SPLITS", num_splits),
     ]
-    if num_decode_tokens != rows and _use_mma_kernel(queries, kv_heads):
-        tiles_per_row = kv_heads * ((gqa + _MMA_BLOCK_H - 1) // _MMA_BLOCK_H)
-        threads = _SIMD_SIZE * _MMA_D_SPLIT
-        return _sparse_attention_kernel(mma=True)(
-            inputs=inputs,
-            template=[*template, ("TILE_KV", _mma_tile_kv(head_dim))],
-            grid=(threads, rows, tiles_per_row),
-            threadgroup=(threads, 1, 1),
-            output_shapes=[queries.shape],
-            output_dtypes=[queries.dtype],
-        )[0]
+    split = num_splits > 1
+    threads = _SIMD_SIZE * _MMA_D_SPLIT
+    if not split:
+        output_shapes = [queries.shape]
+        output_dtypes = [queries.dtype]
+    else:
+        shape = (rows, q_heads, num_splits)
+        output_shapes = [(*shape, head_dim), (*shape, 2)]
+        output_dtypes = [mx.float32, mx.float32]
 
-    heads_per_tg = _pick_heads_per_tg(queries.shape, kv_heads, num_decode_tokens)
-    # Wide accumulators can lower the pipeline's thread limit below 1024.
-    # Use two logical KV stripes per SIMD group to preserve reduction order.
-    simdgroups = 16 if head_dim * heads_per_tg > 256 else 32
-    threads = _SIMD_SIZE * simdgroups
-    return _sparse_attention_kernel()(
+    results = _sparse_attention_kernel(split)(
         inputs=inputs,
-        template=[
-            *template,
-            ("HEADS_PER_TG", heads_per_tg),
-            ("SIMD_SIZE", _SIMD_SIZE),
-            ("NUM_SIMDGROUPS", simdgroups),
-        ],
-        grid=(threads, rows * (q_heads // heads_per_tg), 1),
+        template=template,
+        grid=(threads * num_splits, rows, groups_per_row),
         threadgroup=(threads, 1, 1),
+        output_shapes=output_shapes,
+        output_dtypes=output_dtypes,
+    )
+    if not split:
+        return results[0]
+    return _reduce_kernel()(
+        inputs=results,
+        template=[("T", queries.dtype), ("D_SIZE", head_dim), ("SPLITS", num_splits)],
+        grid=(_SIMD_SIZE, rows * q_heads, head_dim // _SIMD_SIZE),
+        threadgroup=(_SIMD_SIZE, 1, 1),
         output_shapes=[queries.shape],
         output_dtypes=[queries.dtype],
     )[0]
@@ -286,7 +310,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             plan.query_ends,
             scale=inner.scale,
             group_size=self._geometry.compress_ratio,
-            num_decode_tokens=ctx.num_decode_tokens,
+            host_query_ends=plan.host_query_ends,
         )
         output = output.reshape(1, output.shape[0], -1).astype(queries.dtype)
         return inner.o_proj(output * mx.sigmoid(gate))

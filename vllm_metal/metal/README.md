@@ -86,10 +86,12 @@ MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
   `gdn_recurrent_decode.metal` and `gdn_recurrent_prefill.metal`. Recurrent
   prefill packs eight value rows per SIMD group when the key dimension is
   128 and the value dimension is divisible by eight. Other shapes use one row.
-- [qsa.py](../attention/impls/qsa.py) keeps pure decode on
-  `qsa_sparse_attention.metal`. Eligible prefill and mixed batches use
-  `qsa_sparse_attention_mma.metal`, which stages misaligned K/V rows with
-  scalar loads. Its reduction order can change floating-point rounding.
+- [qsa.py](../attention/impls/qsa.py) uses the same head-tiled MMA kernel
+  (`qsa_sparse_attention.metal`) for prefill, mixed batches and decode.
+  Small grids with enough active KV tiles split the work across threadgroups.
+  Only these launches need `qsa_sparse_attention_reduce.metal` to merge FP32
+  partials. MMA and partitioning change the reduction order, so the tests
+  compare the result with FP64 attention using dtype-specific tolerances.
 - [raw_block.py](../gguf/raw_block.py) uses `gguf_raw_block.metal` for
   dequantization and matrix-vector products, including gathered experts.
 
