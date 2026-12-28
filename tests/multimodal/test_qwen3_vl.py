@@ -1736,35 +1736,34 @@ class TestQwen3VLVideoPruning:
         """Encoder outputs are cached across requests and steps, so the
         markers must not go through LoRA routing set up for another step."""
         from mlx import nn
+        from vllm.lora.layers import LoRAMapping
 
         from vllm_metal.v1.lora.layers import MLXEmbeddingWithLoRA
+        from vllm_metal.v1.lora.punica_wrapper import PunicaWrapperMLX
 
-        class _StaleRouting:
-            no_lora = False
-
-            def add_lora_embedding(self, *args: Any, **kwargs: Any) -> Any:
-                raise AssertionError("marker embeddings used LoRA routing")
-
-        base = nn.Embedding(256, 8)
-        backbone = SimpleNamespace(
-            embed_tokens=MLXEmbeddingWithLoRA(
-                base,
-                max_loras=1,
-                max_lora_rank=2,
-                dtype=mx.float32,
-                punica_wrapper=_StaleRouting(),
-            )
-        )
         _, feature = self._pruned_prompt()
-        adapter = _pruning_adapter(
-            0.5,
-            backbone=backbone,
-            embed_tokens_fn=lambda ids: backbone.embed_tokens(ids),
+        layout = mx.array(_video_layout(_PRUNE_KEEP.reshape(4, 4).sum(axis=1).tolist()))
+        base = nn.Embedding(256, 8)
+        punica = PunicaWrapperMLX(max_loras=1)
+        embed_tokens = MLXEmbeddingWithLoRA(
+            base,
+            max_loras=1,
+            max_lora_rank=2,
+            dtype=mx.float32,
+            punica_wrapper=punica,
         )
+        embed_tokens.set_lora(0, mx.ones((2, 256)), mx.ones((8, 2)))
+        # Routing left over from the previous step: every token on adapter 1.
+        stale_step = LoRAMapping(
+            index_mapping=(1,) * layout.shape[0], prompt_mapping=(1,)
+        )
+        punica.update_metadata(stale_step, lora_index_to_id=[1])
+        assert not punica.no_lora
+        backbone = SimpleNamespace(embed_tokens=embed_tokens)
+        adapter = _pruning_adapter(0.5, backbone=backbone, embed_tokens_fn=embed_tokens)
 
         (result,) = adapter.encode_multimodal([feature])
 
-        layout = mx.array(_video_layout(_PRUNE_KEEP.reshape(4, 4).sum(axis=1).tolist()))
         markers = np.array(layout) != _PRUNE_VIDEO
         np.testing.assert_array_equal(
             np.array(result.hidden_states)[markers], np.array(base(layout))[markers]
