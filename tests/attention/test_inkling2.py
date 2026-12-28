@@ -272,7 +272,7 @@ def test_cache_specs_reject_unsupported_block_size_or_dtype():
     [(True, [([1, 2, 3, 4], 1)]), (False, [([1, 2, 3], 1), ([5, 6, 4], 40)])],
 )
 def test_only_supported_experts_group_packed_decode_rows(
-    models, monkeypatch, verify, requests
+    models, monkeypatch, grouped_projection, verify, requests
 ):
     from vllm_metal.grouped_experts import GroupedExperts, install_grouped_experts
 
@@ -293,7 +293,8 @@ def test_only_supported_experts_group_packed_decode_rows(
     runtime.patch_model(model)
     run_paged(model, runtime, [(ids[:2], 0, base) for ids, base in requests])
 
-    grouped = GroupedExperts._grouped
+    grouped_projection.reset_mock()
+    grouped = GroupedExperts.__call__
     calls = []
 
     def record(layer, x, indices):
@@ -302,13 +303,14 @@ def test_only_supported_experts_group_packed_decode_rows(
         assert mx.array_equal(out, layer.inner(x, indices))
         return out
 
-    monkeypatch.setattr(GroupedExperts, "_grouped", record)
+    monkeypatch.setattr(GroupedExperts, "__call__", record)
     rows = [(ids[2:], 2, base) for ids, base in requests]
     actual = run_paged(
         model, runtime, rows, decode_count=len(rows), merge_verify_windows=verify
     )
     _assert_logits_close(actual, expected)
     assert calls == [(True, (2, 1))]
+    assert grouped_projection.called
 
 
 @pytest.mark.parametrize("merge_verify_windows", [False, True])

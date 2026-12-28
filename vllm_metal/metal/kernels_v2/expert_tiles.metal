@@ -4,17 +4,17 @@ using namespace metal;
 
 constexpr constant uint kMaxTileExperts = 1024u;
 
-#define PACK_EXPERT_TILES_ARGS(Indices) \
-    const device Indices* routes [[buffer(0)]], \
+#define PACK_EXPERT_TILES_ARGS \
+    const device uint* routes [[buffer(0)]], \
     device uint* tiles [[buffer(1)]], \
     constant uint& n [[buffer(2)]], \
     constant uint& experts [[buffer(3)]], \
     uint tid [[thread_index_in_threadgroup]]
 
 // One thread per route or expert, rounded up to a full SIMD group.
-// Routes must be unmasked expert IDs in [0, experts).
-template <uint R, typename Indices>
-kernel void pack_expert_tiles_kernel(PACK_EXPERT_TILES_ARGS(Indices)) {
+// Valid expert IDs in [0, experts) have the same bits in int32 and uint32.
+template <uint R>
+kernel void pack_expert_tiles_kernel(PACK_EXPERT_TILES_ARGS) {
     threadgroup atomic_uint counts[kMaxTileExperts];
     threadgroup uint starts[kMaxTileExperts];
     threadgroup uint totals[32];
@@ -26,7 +26,7 @@ kernel void pack_expert_tiles_kernel(PACK_EXPERT_TILES_ARGS(Indices)) {
 
     uint expert = 0u, rank = 0u;
     if (tid < n) {
-        expert = uint(routes[tid]);
+        expert = routes[tid];
         rank = atomic_fetch_add_explicit(counts + expert, 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -58,12 +58,8 @@ kernel void pack_expert_tiles_kernel(PACK_EXPERT_TILES_ARGS(Indices)) {
     }
 }
 
-template [[host_name("pack_expert_tiles_r2_i32")]]
-kernel void pack_expert_tiles_kernel<2u, int>(PACK_EXPERT_TILES_ARGS(int));
-template [[host_name("pack_expert_tiles_r2_u32")]]
-kernel void pack_expert_tiles_kernel<2u, uint>(PACK_EXPERT_TILES_ARGS(uint));
-template [[host_name("pack_expert_tiles_r4_i32")]]
-kernel void pack_expert_tiles_kernel<4u, int>(PACK_EXPERT_TILES_ARGS(int));
-template [[host_name("pack_expert_tiles_r4_u32")]]
-kernel void pack_expert_tiles_kernel<4u, uint>(PACK_EXPERT_TILES_ARGS(uint));
+template [[host_name("pack_expert_tiles_r2")]]
+kernel void pack_expert_tiles_kernel<2u>(PACK_EXPERT_TILES_ARGS);
+template [[host_name("pack_expert_tiles_r4")]]
+kernel void pack_expert_tiles_kernel<4u>(PACK_EXPERT_TILES_ARGS);
 #undef PACK_EXPERT_TILES_ARGS

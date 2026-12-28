@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -22,7 +21,6 @@ from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from tests.stub_runner import make_stub_runner
 from vllm_metal import grouped_experts
 from vllm_metal.compiled_mlp import CompiledMLPBlock, CompiledMLPBlocks
-from vllm_metal.metal import get_ops
 from vllm_metal.v1.model_lifecycle import ModelLifecycle
 
 DIM = 64
@@ -326,8 +324,9 @@ class TestDispatch:
 
 
 class TestLifecycleInstall:
-    def test_compiled_moe_keeps_grouped_dispatch_and_fresh_inputs(self, monkeypatch):
-        _require_metal()
+    def test_compiled_moe_keeps_grouped_dispatch_and_fresh_inputs(
+        self, monkeypatch, grouped_projection
+    ):
         monkeypatch.setenv("VLLM_METAL_COMPILED_MLP", "1")
         host = _Host(_moe_block())
         host.set_dtype(mx.bfloat16)
@@ -339,12 +338,9 @@ class TestLifecycleInstall:
         runner = make_stub_runner(model=host)
         ModelLifecycle(runner, runner._model_adapter).install_decode_dispatch()
         calls = _spy_compiled(host.mlp)
-        ops = get_ops()
-        project = Mock(wraps=ops.grouped_projection)
-        monkeypatch.setattr(ops, "grouped_projection", project)
         for x, ref in zip(inputs, expected, strict=True):
             assert mx.array_equal(host.mlp(x), ref)
-        assert project.called
+        assert grouped_projection.called
         assert calls["n"] == len(inputs)
 
     def test_install_decode_dispatch_threads_the_forward_model(self, monkeypatch):

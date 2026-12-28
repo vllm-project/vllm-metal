@@ -252,7 +252,7 @@ std::vector<array> grouped_projection_primitive_fn(
     bool affine,
     int rows_per_input,
     int tile_rows,
-    const std::optional<array>& offsets = std::nullopt,
-    const std::optional<array>& w2 = std::nullopt,
-    const std::optional<array>& scales2 = std::nullopt,
-    const std::optional<array>& offsets2 = std::nullopt);
+    const std::optional<array>& offsets,
+    const std::optional<array>& w2,
+    const std::optional<array>& scales2,
+    const std::optional<array>& offsets2);

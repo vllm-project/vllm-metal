@@ -127,8 +127,6 @@ def _supported_projections(mlp: nn.Module) -> tuple[nn.Module, ...] | None:
 
 
 class GroupedExperts(nn.Module):
-    """Keep the original model's masking and matrix paths."""
-
     def __init__(self, mlp: nn.Module, layers: tuple[nn.Module, ...]) -> None:
         super().__init__()
         from mlx_vlm.models.linear import DECODE_BLOCK_SIZE
@@ -165,31 +163,25 @@ class GroupedExperts(nn.Module):
         self._dtypes = frozenset(allowed)
         self.eval()
 
-    def __getattr__(self, name):
-        try:
-            return super().__getattr__(name)
-        except AttributeError:
-            if "inner" not in self:
-                raise
-            return getattr(self.inner, name)
-
     def _can_group(self, x: mx.array, indices: mx.array) -> bool:
+        routes = indices.size
         if (
             x.dtype not in self._dtypes
             or x.shape[:-1] != indices.shape[:-1]
             or x.shape[-1] != self._inputs
-            or indices.size <= indices.shape[-1]  # No reuse within a single token.
-            or indices.size > _MAX_PACK_THREADS
+            or routes <= indices.shape[-1]  # No reuse within a single token.
+            or routes > _MAX_PACK_THREADS
         ):
             return False
-        routes = indices.size
         if x.ndim == 3 and 1 < x.shape[1] <= self._decode_block_size:
             # MLX-VLM checks each position separately on short decode blocks.
             routes //= x.shape[1]
         return routes < self._matrix_routes
 
-    def _grouped(self, x: mx.array, indices: mx.array) -> mx.array:
-        """Reuse one set of tiles and return outputs in the original slot order."""
+    def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
+        if not self._can_group(x, indices):
+            return self.inner(x, indices)
+
         routes = indices.reshape(-1)
         tiles = get_ops().pack_expert_tiles(routes, self._experts, self._tile_rows)
         x = x.reshape(-1, self._inputs)
@@ -200,20 +192,6 @@ class GroupedExperts(nn.Module):
         hidden = self.inner.activation(*projected)
         (out,) = self._down(hidden, tiles, routes, 1)
         return out.reshape(*indices.shape, out.shape[-1])
-
-    def __call__(
-        self, x: mx.array, indices: mx.array, weights=None, shared=None, residual=None
-    ) -> mx.array:
-        combine = weights is not None or shared is not None or residual is not None
-        if not self._can_group(x, indices):
-            if combine:
-                return self.inner(x, indices, weights, shared, residual)
-            return self.inner(x, indices)
-
-        routed = self._grouped(x, indices)
-        if combine:
-            return self.inner._combine(routed, weights, shared, residual)
-        return routed
 
 
 def install_grouped_experts(model: nn.Module) -> None:

@@ -5,8 +5,6 @@ namespace {
 
 // Must match kMaxTileExperts in expert_tiles.metal.
 constexpr int kMaxTileExperts = 1024;
-// Two 32-lane SIMD groups per projection threadgroup.
-constexpr int kProjectionThreads = 64;
 
 std::string format_tag(int bits, int group_size, bool affine) {
   if (affine) {
@@ -30,10 +28,8 @@ void validate_offsets(
     const char* label,
     const std::optional<array>& offsets,
     const array& scales,
-    int experts,
-    int bits,
-    int group_size,
-    bool affine) {
+    bool affine,
+    bool nvfp4) {
   if (affine) {
     if (!offsets || offsets->shape() != scales.shape() ||
         offsets->dtype() != scales.dtype()) {
@@ -41,8 +37,8 @@ void validate_offsets(
           std::string("grouped_projection: affine ") + label +
           " must match scales shape and dtype");
     }
-  } else if (bits == 4 && group_size == 16) {
-    if (!offsets || offsets->ndim() != 1 || offsets->shape(0) != experts ||
+  } else if (nvfp4) {
+    if (!offsets || offsets->ndim() != 1 || offsets->shape(0) != scales.shape(0) ||
         offsets->dtype() != float32) {
       throw std::invalid_argument(
           std::string("grouped_projection: NVFP4 ") + label +
@@ -70,9 +66,7 @@ class ExpertTilesPrimitive : public Primitive {
     const array& routes = inputs[0];
     const int n = static_cast<int>(routes.shape(0));
     const int threads = ((std::max(experts_, n) + 31) / 32) * 32;
-    const std::string kname = "pack_expert_tiles_r" +
-        std::to_string(tile_rows_) +
-        (routes.dtype() == int32 ? "_i32" : "_u32");
+    const std::string kname = "pack_expert_tiles_r" + std::to_string(tile_rows_);
 
     auto s = stream();
     auto& d = metal::device(s.device);
@@ -137,7 +131,8 @@ class GroupedProjectionPrimitive : public Primitive {
     auto& d = metal::device(s.device);
     auto* lib = d.get_library("grouped_experts_kern");
     auto* kernel = d.get_kernel(kname, lib, kname, {});
-    check_threadgroup_size(kernel, kProjectionThreads, kname);
+    const auto threads = MTL::Size::Make(32, 2, 1);
+    check_threadgroup_size(kernel, threads.width * threads.height, kname);
 
     auto& enc = metal::get_command_encoder(s);
     enc.set_compute_pipeline_state(kernel);
@@ -149,8 +144,7 @@ class GroupedProjectionPrimitive : public Primitive {
     enc.set_bytes(rows_per_input_, slot++);
     enc.set_bytes(tile_rows_, slot);
     const int out_blocks = outputs.size() * (n / 8);
-    enc.dispatch_threadgroups(
-        MTL::Size::Make(capacity, 1, out_blocks), MTL::Size::Make(32, 2, 1));
+    enc.dispatch_threadgroups(MTL::Size::Make(capacity, 1, out_blocks), threads);
   }
 
   const char* name() const override { return "GroupedProjectionPrimitive"; }
@@ -265,23 +259,20 @@ std::vector<array> grouped_projection_primitive_fn(
         "grouped_projection: scales must match [experts, n, k / group_size] "
         "and format dtype");
   }
-  validate_offsets("offsets", offsets, scales, experts, bits, group_size, affine);
+  const bool nvfp4 = format == "nvfp4";
+  validate_offsets("offsets", offsets, scales, affine, nvfp4);
 
   const bool paired = w2.has_value();
-  if (!paired) {
-    if (scales2.has_value() || offsets2.has_value()) {
-      throw std::invalid_argument(
-          "grouped_projection: scales2/offsets2 require w2");
-    }
-  } else {
-    if (!scales2.has_value() || w2->shape() != w.shape() ||
+  if (paired) {
+    if (!scales2 || w2->shape() != w.shape() ||
         w2->dtype() != uint32 || scales2->shape() != scales.shape() ||
         scales2->dtype() != scales.dtype()) {
       throw std::invalid_argument(
           "grouped_projection: paired projection must match primary shape and dtype");
     }
-    validate_offsets(
-        "offsets2", offsets2, *scales2, experts, bits, group_size, affine);
+    validate_offsets("offsets2", offsets2, *scales2, affine, nvfp4);
+  } else if (scales2 || offsets2) {
+    throw std::invalid_argument("grouped_projection: scales2/offsets2 require w2");
   }
 
   auto s = default_stream(Device::gpu);
