@@ -495,14 +495,7 @@ class DraftModelProposer(NoOwnKVProposer):
         # greedy-only sampling); ingest itself runs for every active row
         # regardless -- see module docstring.
         drafting_req_ids: set[str] = set()
-        for req_id, state in self._controller.draft_eligible_requests(
-            ctx.decode_reqs,
-            ctx.decode_token_ids,
-            ctx.prefill_reqs,
-            ctx.prefill_token_ids,
-            ctx.prefill_result_modes,
-            ctx.request_states,
-        ):
+        for req_id, state in self._controller.draft_eligible_requests(ctx):
             if num_speculative_tokens <= 0:
                 continue
             # Apply upstream's input-fit bound per request: K positions beyond
@@ -536,13 +529,9 @@ class DraftModelProposer(NoOwnKVProposer):
             if plan is not None:
                 plans.append(plan)
 
-        seen = {plan.req_id for plan in plans}
         for prefill_index, (prefill, result_mode) in enumerate(
             zip(ctx.prefill_reqs, ctx.prefill_result_modes, strict=True)
         ):
-            if prefill.req_id in seen:
-                continue
-            seen.add(prefill.req_id)
             if prefill.req_id in drafting_req_ids:
                 # Target prefill already committed its first output token.
                 # Ingest it so the first draft predicts the following token.
