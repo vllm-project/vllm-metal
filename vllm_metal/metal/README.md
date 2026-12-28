@@ -13,6 +13,11 @@ binds its buffers.
 names and grid calculations. Keep both launchers in sync with the shader
 when changing buffer indices, function constants or tile sizes.
 
+For [MLA decode](kernels_v2/mla.metal), keep kernel geometry, function
+constant indices and split selection in the shared header. The MLX launcher
+in [mla.cpp](mla.cpp) supplies device limits and builds the per-query rows
+and compact workspace from exact context lengths. MLA runs on MLX only.
+
 ## Packed NAX prefill
 
 [pagedattention_nax.metal](kernels_v2/pagedattention_nax.metal) uses Metal
@@ -22,6 +27,14 @@ and 512, and kernel page sizes 8, 16 and 32. Before profiling MLX, check
 `nax_eligible` and `select_paged_attention_route` in the launcher. For
 example, MLX sends multimodal prefix ranges to tiled prefill.
 
+MLX NAX prefill accepts per-head or per-query sinks and a bounded
+`relative_bias[row, head, distance]`. Rows index the packed batch, including
+any leading decode rows. Distance counts tokens back from the query within
+its sequence. Bias is added after scaling, with zero bias beyond the
+supplied extent. Each sink contributes once to the softmax denominator.
+Prefills that combine attention softcap with per-query sinks or relative
+bias use tiled attention.
+
 ### How a query maps to the grid
 
 Let `G = query_heads / kv_heads` and `W = ceil(head_size / 128)`. Each
@@ -30,12 +43,12 @@ threadgroup handles one KV head (x) and one tile of `BQ = 64 / W` rows (y)
 `(token, local head)` pair. If `G` does not divide `BQ`, the heads of one token
 can span two tiles.
 
-The host's `nax_pair_blocks` and the shader's `first_q_block` in
-[utils.metal](kernels_v2/utils.metal) use the same formula. Sequence `i`
-starts at block `floor(cu_seqlens_q[i] * G / BQ) + i`. The extra block per
-sequence keeps partial tiles disjoint. The final boundary gives the grid
-height. The shader uses `find_seq_idx<BQ>` to map each block back to its
-sequence.
+For single-pass launches, the host's `nax_pair_blocks` and the shader's
+`first_q_block` in [utils.metal](kernels_v2/utils.metal) use the same formula.
+Sequence `i` starts at block `floor(cu_seqlens_q[i] * G / BQ) + i`.
+The extra block per sequence keeps partial tiles disjoint. The final
+boundary gives the grid height. The shader uses `find_seq_idx<BQ>` to map
+each block back to its sequence.
 
 When estimating parallelism, count only active tiles. When a sequence's
 pairs are an exact multiple of `BQ`, its trailing block exits before loading
@@ -53,6 +66,19 @@ Q or KV.
   256-dim halves). Each team exchanges FP32 scores in 4 KiB of threadgroup
   memory, computes QK once, and writes disjoint 128-column output slices.
 
+### Adaptive KV splitting
+
+MLX and MPS use `plan_nax_prefill` to choose a common KV chunk size from
+host length bounds. Each request gets its own partition count. The planner
+budgets four threadgroups per GPU core for split work, counting
+`ceil(query_tokens * G / BQ) * kv_heads` active threadgroups per partition.
+Single-pass requests write directly and consume none of this budget.
+
+The shader divides each query tile's visible KV range across its partitions.
+Only split requests write FP32 partials. The reducer rescales them to a
+shared softmax maximum before normalizing. With an unknown GPU core count
+or missing multi-request length metadata, the batch runs in one pass.
+
 ## Finding a shader
 
 The [source builders](./__init__.py) strip local includes and concatenate
@@ -67,14 +93,16 @@ for shared build parameters.
 | `paged_attention_nax_kern` | Optional packed prefill | `pagedattention_nax.metal` |
 | `turboquant_kern` | Quantized KV writes, attention and reduction | `turboquant.metal` |
 | `gdn_kern` | Convolution, recurrence, state updates and Inkling short convolution | `gdn_conv1d_update.metal`, `gdn_linear_attention.metal`, `gdn_state_scatter.metal`, `inkling_short_conv.metal` |
-| `paged_mla_kern` | Paged multi-head latent attention | `mla.metal` |
+| `paged_mla_kern` | Head-tiled paged MLA decode with optional split-KV reduction | `mla.metal` |
 | `rope_kern` | Q and K rotation | `rope.metal` |
 | `normalization_kern` | RMS normalization and residual addition | `normalization.metal` |
 | `sampling_kern` | Sampling and filtering | `sampling.metal`, `sampling_filter.metal` |
 
 MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
 
-- [gdn_lazy.py](../attention/impls/gdn_lazy.py) loads `gdn_conv1d_silu_prefill.metal`,
+- [packed_conv.py](../attention/impls/packed_conv.py) loads `packed_conv1d.metal`
+  with `utils.metal` for GDN prefill (SiLU) and LFM ShortConv (B and C gates).
+- [gdn_lazy.py](../attention/impls/gdn_lazy.py) loads
   `gdn_recurrent_decode.metal` and `gdn_recurrent_prefill.metal`. Recurrent
   prefill packs eight value rows per SIMD group when the key dimension is
   128 and the value dimension is divisible by eight. Other shapes use one row.

@@ -183,7 +183,7 @@ and refuses image, video and audio input.
 | Qwen3-Next | ✅ | | Hybrid SDPA + GDN linear | 🔵 | `mlx-community/Qwen3-Next-80B-A3B-Instruct-8bit` |
 | LFM2 / LFM2.5 | ✅ | 🔵 | Hybrid SDPA + ShortConv | ✅ | `LiquidAI/LFM2.5-1.2B-Instruct` |
 | LFM3 | 🔵 | | Hybrid full/sliding SDPA + ShortConv | ✅ | `LiquidAI/LFM3-1.7B-MLX-4bit` |
-| Inkling 2 Mini | 🔵 | | Looped relative-position GQA + short convolutions; GQA decode + tiled prefill | ✅ | `thinkingmachines/Inkling-2-Mini` |
+| Inkling 2 Mini | 🔵 | | Looped relative-position GQA + short convolutions, NAX or tiled prefill | ✅ | `thinkingmachines/Inkling-2-Mini` |
 | Qwen4 (35B-A3B) | 🔵 | | Hybrid QSA sparse attention (SDPA at `--max-model-len 2051` or less) + GDN linear (MoE) + per-layer n-gram embedding | ❌ | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` |
 | Nemotron-H (Nemotron 3.5 Lightning) | 🔵 | | Hybrid SDPA + Mamba-2 (MoE) | ❌ | `mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` |
 | Granite 4.0-h-micro | 🔵 | | Hybrid SDPA + Mamba-2 | ❌ | `mlx-community/granite-4.0-h-micro-4bit` |
@@ -204,10 +204,10 @@ and refuses image, video and audio input.
 | DeepSeek-R1-Distill-Qwen | ✅ | | GQA (paged) | ✅ | `mlx-community/DeepSeek-R1-Distill-Qwen-7B-3bit` |
 | Phi-4-mini | ✅ | | GQA packed qkv (paged) | ✅ | `microsoft/Phi-4-mini-instruct` |
 | Phi-3.5-mini | ✅ | | MHA packed qkv (paged) | ✅ | `mlx-community/Phi-3.5-mini-instruct-4bit` |
-| Qwen2.5 | ✅ | | GQA (paged) | ✅ | `mlx-community/Qwen2.5-7B-Instruct-4bit` |
+| Qwen2.5 | ✅ | 🔵 | GQA (paged) | ✅ | `mlx-community/Qwen2.5-7B-Instruct-4bit` |
 | Qwen2-7B | ✅ | | GQA (paged) | ✅ | `mlx-community/Qwen2-7B-Instruct-4bit` |
 | Yi-1.5-9B | ✅ | | GQA (paged, LlamaForCausalLM) | ✅ | `mlx-community/Yi-1.5-9B-Chat-4bit` |
-| SmolLM3-3B | ✅ | | GQA (paged) | ✅ | `mlx-community/SmolLM3-3B-4bit` |
+| SmolLM3-3B | ✅ | 🔵 | GQA (paged) | ✅ | `mlx-community/SmolLM3-3B-4bit` |
 | Granite 3.3 | 🔵 | | GQA (paged) | ✅ | `mlx-community/granite-3.3-8b-instruct-4bit` |
 | Granite 3.1 MoE | 🔵 | 🔵 | GQA (paged) | 🔵 | `ibm-granite/granite-3.1-1b-a400m-instruct` |
 | EXAONE 4.0 | 🔵 | | GQA (paged) | ✅ | `mlx-community/exaone-4.0-1.2b-4bit` |
@@ -220,7 +220,7 @@ and refuses image, video and audio input.
 | Muse Glimmer | 🔵 | | GQA + per-layer sliding window, gated attention with QK norm (paged) | ✅ | `meta-models/Muse-Glimmer-1.5-30B` |
 | Muse Spark | 🟡 | | GQA + per-layer sliding window, fused QKV and gate projection, gated attention with QK norm (paged) | Not verified | — |
 | Nanbeige 4.2 | 🔵 | | GQA, weight-tied looped decoder (paged) | ✅ | `mlx-community/Nanbeige4.2-3B-OptiQ-4bit` |
-| ERNIE 4.5 (dense) | ✅ | | GQA (paged) | ✅ | `baidu/ERNIE-4.5-0.3B-PT` |
+| ERNIE 4.5 (dense) | ✅ | 🔵 | GQA (paged) | ✅ | `baidu/ERNIE-4.5-0.3B-PT` |
 
 **Hunyuan on MPS:** use `--generation-config vllm` to override the checkpoint’s unsupported `repetition_penalty=1.05` default.
 
@@ -230,9 +230,9 @@ Omni and d1 variants require separate integrations.
 
 Inkling 2 Mini supports text generation from the official mixed NVFP4/MXFP8
 checkpoint through MLX-VLM. Each loop visit has separate KV and convolution
-history, including for chunked prefill and prefix reuse. Metal GQA decode and
-tiled prefill read KV pages directly and apply the learned distance bias and
-query-dependent sink. MLX-VLM supplies the model and weight loader. Cache block
+history, including for chunked prefill and prefix reuse. Metal GQA decode, NAX
+prefill, and tiled prefill read KV pages directly and apply the learned distance
+bias and query-dependent sink. MLX-VLM loads the model and weights. Cache block
 sizes 8, 16, and 32 with FP16 or BF16 KV caches are supported. Images,
 speculative decoding (including DSpark), LoRA, pipeline parallelism, KV
 transfer, and TurboQuant are unsupported.

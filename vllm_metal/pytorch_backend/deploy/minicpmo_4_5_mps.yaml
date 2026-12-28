@@ -18,6 +18,7 @@ connectors:
       codec_left_context_frames: 3
       cfm_drop_upstream_att_buffer: true
       token2wav_device_spk: true
+      token2wav_n_timesteps: 5
 stages:
 - stage_id: 0
   async_chunk: false
@@ -25,6 +26,7 @@ stages:
   devices: '0'
   enforce_eager: true
   async_scheduling: false
+  renderer_num_workers: 1
   max_num_seqs: 8
   max_model_len: 8192
   max_num_batched_tokens: 512

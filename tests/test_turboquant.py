@@ -584,7 +584,7 @@ def test_tq_group_preserves_uniform_layouts():
             for i, spec in enumerate(specs)
         }
     )
-    assert group.distinct_specs == (specs[0],)
+    assert set(group.kv_cache_specs.values()) == {specs[0]}
     assert group.page_size_bytes == 3 * specs[0].page_size_bytes
 
 

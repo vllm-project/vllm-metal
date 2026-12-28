@@ -223,11 +223,12 @@ def serving(
                 raise TimeoutError(f"Server did not become healthy; see {log_path}")
             yield f"{base_url}/v1"
         finally:
-            with suppress(ProcessLookupError):
+            # macOS raises PermissionError if every process left is exiting or exited.
+            with suppress(ProcessLookupError, PermissionError):
                 os.killpg(server.pid, signal.SIGTERM)
             with suppress(subprocess.TimeoutExpired):
                 server.wait(timeout=10)
-            with suppress(ProcessLookupError):
+            with suppress(ProcessLookupError, PermissionError):
                 os.killpg(server.pid, signal.SIGKILL)
             server.wait()
 
@@ -264,7 +265,6 @@ def check_parity(
     env["PYTHONPATH"] = os.pathsep.join(
         filter(None, [str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH")])
     )
-    env.setdefault("VLLM_METAL_MLA_KERNEL", "1")
     env.setdefault("GLOO_SOCKET_IFNAME", "lo0")
     reference_path = output_dir / "reference.json"
     reference_path.write_text(json.dumps(prompts))

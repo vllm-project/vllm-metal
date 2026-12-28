@@ -16,12 +16,12 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.tiering.base import TransferJob
 
 from tests.kv_offload_helpers import (
     device_ptrs,
     make_region,
     make_storage,
+    make_tier_job,
     make_turboquant_storage,
     make_worker,
     randomize,
@@ -310,9 +310,11 @@ def test_tiering_spec_builds_manager_through_upstream(tmp_path) -> None:
         )
     )
     manager = spec.get_manager()
-    assert manager is not None
-    (tier,) = manager.secondary_tiers
-    assert isinstance(tier, MetalFileSystemTierManager)
+    try:
+        (tier,) = manager.secondary_tiers
+        assert isinstance(tier, MetalFileSystemTierManager)
+    finally:
+        manager.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -423,22 +425,16 @@ def test_events_reach_the_manager_from_the_disk_tier(tmp_path) -> None:
         )
     )
     manager = spec.get_manager()
-    (tier,) = manager.secondary_tiers
-    assert tier.events is not None, "events not enabled on the tier"
-
-    key = hashlib.sha256(b"routed").digest() + (0).to_bytes(4, "big")
-    tier.submit_store(
-        TransferJob(
-            job_id=1,
-            keys=[key],
-            chunk_ids=[0],
-            req_context=ReqContext(req_id="r-route"),
-            is_promotion=False,
-        )
-    )
-    tier.drain_jobs()
-    list(tier.get_finished_jobs())
-
-    events = list(manager.take_events())
-    assert events, "no event reached the manager; a router would see nothing"
-    assert any(key in e.keys for e in events)
+    try:
+        (tier,) = manager.secondary_tiers
+        assert tier.events is not None, "events not enabled on the tier"
+        key = make_offload_key(hashlib.sha256(b"routed").digest(), 0)
+        ctx = ReqContext(req_id="r-route")
+        tier.submit_store(make_tier_job(1, [key], 0, ctx))
+        tier.drain_jobs()
+        list(tier.get_finished_jobs())
+        events = list(manager.take_events())
+        assert events, "no event reached the manager; a router would see nothing"
+        assert any(key in event.keys for event in events)
+    finally:
+        manager.shutdown()

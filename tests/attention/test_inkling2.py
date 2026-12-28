@@ -267,6 +267,34 @@ def test_cache_specs_reject_unsupported_block_size_or_dtype():
         )
 
 
+def test_only_supported_experts_group_packed_verification_rows(models, monkeypatch):
+    from mlx_vlm.models.inkling2 import grouped_experts
+
+    model, _, runtime = models
+    # Just the first layer can group. The other layers must keep single rows.
+    mlp = model.model.layers[0].mlp.switch_mlp
+    for name in ("up_proj", "gate_proj", "down_proj"):
+        mlp[name] = mlp[name].to_quantized(group_size=32, bits=8, mode="mxfp8")
+    model.eval()
+    expected = model(mx.array([[1, 2, 3, 4]]), cache=model.make_cache()).logits
+    runtime.patch_model(model)
+
+    grouped = grouped_experts.grouped_expert_projections
+    calls = []
+
+    def record(layer, x, indices):
+        calls.append((layer is mlp, x.shape[:2]))
+        return grouped(layer, x, indices)
+
+    monkeypatch.setattr(grouped_experts, "grouped_expert_projections", record)
+    run_paged(model, runtime, [([1, 2], 0, 1)])
+    actual = run_paged(
+        model, runtime, [([3, 4], 2, 1)], decode_count=1, merge_verify_windows=True
+    )
+    _assert_logits_close(actual, expected[:, 2:])
+    assert calls == [(True, (1, 2))]
+
+
 @pytest.mark.parametrize("merge_verify_windows", [False, True])
 def test_multi_token_speculative_verify_and_partial_acceptance(
     models, merge_verify_windows

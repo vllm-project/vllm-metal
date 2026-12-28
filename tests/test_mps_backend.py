@@ -10,8 +10,10 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.kv_cache_interface import KVCacheLayout
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.token_buffer import TokenBuffer
+from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.sample import sampler, states
 from vllm.v1.worker.gpu.states import RequestState
@@ -19,7 +21,10 @@ from vllm.v1.worker.gpu.states import RequestState
 from tests.mps_worker import MPSWorker
 from tests.test_native_sampling import _check_mps_sampler_against_upstream
 from vllm_metal.pytorch_backend.bindings import install, register_kernel_overrides
-from vllm_metal.pytorch_backend.input_ops import post_update
+from vllm_metal.pytorch_backend.input_ops import (
+    get_num_sampled_and_rejected,
+    post_update,
+)
 from vllm_metal.pytorch_backend.sampling import apply_top_k_top_p
 
 pytestmark = pytest.mark.skipif(
@@ -173,6 +178,25 @@ def test_post_update_stores_drafts_by_request_slot(state):
     assert drafts_out.tolist() == [[9, 10], [0, 0], [5, 6], [0, 0]]
 
 
+def test_single_token_sampling_counts_one_token_per_finished_prefill():
+    # vLLM's sampler passes single_token=True with an uninitialized count. A
+    # request still prefilling in chunks samples nothing.
+    def i32(values):
+        return torch.tensor(values, dtype=torch.int32, device="mps")
+
+    count, rejected = get_num_sampled_and_rejected(
+        i32([7, -3, 99]),
+        i32([10, 4, 8]),
+        i32([0, 1, 2, 3]),
+        i32([2, 0, 1]),
+        i32([5, 8, 6]),
+        single_token=True,
+    )
+
+    assert count.tolist() == [1, 0, 1]
+    assert rejected.tolist() == [0, 0, 0]
+
+
 @pytest.mark.parametrize("num_sampled", [0, 1, 3])
 def test_removed_request_writeback_at_capacity(state, num_sampled):
     # The second request disappears before writeback. Its -1 slot must not
@@ -247,19 +271,6 @@ def mps_memory(monkeypatch):
         override(-1)
 
 
-BUFFER_LIMITS = pytest.mark.parametrize(
-    ("limit", "largest"),
-    [
-        # PyTorch rounds the backing heap up to 2 MiB, so an unaligned limit
-        # still leaves only 1 GiB usable.
-        ((1 << 30) + (1 << 20), 1 << 30),
-        # PyTorch rejects size == maxBufferLength.
-        (1 << 30, (1 << 30) - (2 << 20)),
-    ],
-    ids=["unaligned", "aligned"],
-)
-
-
 @pytest.mark.parametrize(
     ("config_name", "fields", "width"),
     [
@@ -276,6 +287,7 @@ def test_cache_budget_handles_model_dimensions(mps_memory, config_name, fields, 
 
     from vllm_metal.pytorch_backend.worker import MPSWorker
 
+    mps_memory(1 << 30)  # Both budgets below exceed one Metal buffer.
     hf = getattr(transformers, config_name)(**fields)
     worker = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -293,42 +305,79 @@ def test_cache_budget_handles_model_dimensions(mps_memory, config_name, fields, 
         expected = (2 << 30) - (128 << 20) - (512 << 20) - 8 * (width * 2 + 64 * 8) * 4
         assert MPSWorker.determine_available_memory(worker) == expected
     # Explicit budgets bypass dimension introspection, including unknown layouts.
-    worker.cache_config.kv_cache_memory_bytes = 1234
+    worker.cache_config.kv_cache_memory_bytes = 2 << 30
     worker.model_config = None
-    assert MPSWorker.determine_available_memory(worker) == 1234
+    assert MPSWorker.determine_available_memory(worker) == 2 << 30
 
 
-@BUFFER_LIMITS
-def test_cache_budget_fits_one_metal_buffer(mps_memory, limit, largest):
-    """Upstream puts all KV layers in one buffer, so the budget must fit in it."""
-    import transformers
+_ATTENTION_LAYERS = ("a0", "a1", "a2")
 
-    from vllm_metal.pytorch_backend.worker import MPSWorker
 
-    hf = transformers.Qwen3Config(hidden_size=64, intermediate_size=192)
-    worker = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            kv_cache_memory_bytes=None, resolved_gpu_memory_utilization=0.9
-        ),
-        model_config=SimpleNamespace(hf_text_config=hf, get_hidden_size=lambda: 64),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+def _mps_cache_config(*, hybrid=False, num_blocks=64):
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    from tests.stub_runner import make_cache_config, make_cache_groups
+
+    # 64 blocks of 16 KiB give each attention layer 1 MiB.
+    attention = AttentionSpec(
+        block_size=32, num_kv_heads=2, head_size=64, dtype=torch.float16
     )
-    mps_memory(limit)
-    assert MPSWorker.determine_available_memory(worker) == largest
-
-
-@BUFFER_LIMITS
-def test_explicit_cache_budget_must_fit_one_metal_buffer(mps_memory, limit, largest):
-    from vllm_metal.pytorch_backend.worker import MPSWorker
-
-    worker = SimpleNamespace(
-        cache_config=SimpleNamespace(kv_cache_memory_bytes=largest),
+    groups = make_cache_groups(attention, _ATTENTION_LAYERS, with_state=hybrid)
+    config = SimpleNamespace(
+        cache_config=make_cache_config(block_size=32),
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
-    mps_memory(limit)
-    assert MPSWorker.determine_available_memory(worker) == largest
-    worker.cache_config.kv_cache_memory_bytes = largest + 1
-    with pytest.raises(ValueError, match=f"at most {largest} bytes"):
-        MPSWorker.determine_available_memory(worker)
+    return get_kv_cache_config_from_groups(config, groups, num_blocks)
+
+
+@pytest.mark.parametrize(
+    ("hybrid", "kernel_sizes", "limit_mib"),
+    [(False, [16], 3), (True, None, 4)],
+)
+def test_mps_kv_cache_matches_upstream(mps_memory, hybrid, kernel_sizes, limit_mib):
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.worker.utils import allocate_kv_cache, copy_kv_cache_blocks_inplace
+
+    install()
+    mps_memory(limit_mib << 20)
+    config = _mps_cache_config(hybrid=hybrid)
+    args = (config, torch.device("mps"), KVCacheLayout.LBNHC, kernel_sizes)
+    expected = allocate_kv_cache(*args)
+    actual = attn_utils.allocate_kv_cache(*args)
+    # Both limits allow at most 2 MiB after strict 2 MiB heap rounding.
+    storage = {v.untyped_storage() for v in actual.values()}
+    assert sorted(buf.nbytes() for buf in storage) == [1 << 20, 2 << 20]
+    torch.testing.assert_close(actual, expected, check_stride=True)
+    for views in (expected, actual):
+        # Write only attention layers. Overlaid state must reflect the same writes.
+        for i, name in enumerate(_ATTENTION_LAYERS, 1):
+            views[name][0].fill_(i)
+        copy_kv_cache_blocks_inplace(
+            list(views.values()), config.num_blocks, [KVCacheBlockCopy(0, 2)]
+        )
+    blocks = actual["a2"].unflatten(0, (config.num_blocks, -1))
+    assert torch.all(blocks[2][0] == 3)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_mps_kv_cache_rejects_oversize_layer(mps_memory):
+    install()
+    mps_memory(4 << 20)
+    config = _mps_cache_config(num_blocks=192)
+    with pytest.raises(ValueError, match=f"a0.*{3 << 20} bytes.*one Metal buffer"):
+        attn_utils.allocate_kv_cache(config, torch.device("mps"), KVCacheLayout.LBNHC)
+
+
+def test_mps_allocator_preserves_custom_cpu_allocation():
+    install()
+    config = _mps_cache_config(num_blocks=1)
+    backing = torch.zeros(config.kv_cache_tensors[0].size, dtype=torch.int8)
+    views = attn_utils.allocate_kv_cache(
+        config, torch.device("cpu"), KVCacheLayout.LBNHC, allocate=lambda size: backing
+    )
+    views["a0"].fill_(1)
+    assert backing.any()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
@@ -760,7 +809,11 @@ def _check_chunked_verification(logprobs):
     install()
     state = RequestState(4, 64, 16, 0, 64, torch.device("mps"))
     sampler = Sampler(
-        SimpleNamespace(reasoning_config=None), 4, 64, torch.device("mps"), state
+        SimpleNamespace(reasoning_config=None, speculative_config=None),
+        4,
+        64,
+        torch.device("mps"),
+        state,
     )
     state.prefill_len.np[:] = 10
     state.prefill_len.copy_to_uva()
@@ -1163,7 +1216,11 @@ def _check_mrv2_sampling_filters():
     state.prompt_len.np[:] = 10
     state.prompt_len.copy_to_uva()
     sampler = Sampler(
-        SimpleNamespace(reasoning_config=None), 4, 5, torch.device("mps"), state
+        SimpleNamespace(reasoning_config=None, speculative_config=None),
+        4,
+        5,
+        torch.device("mps"),
+        state,
     )
     params = [
         SamplingParams(temperature=0),
@@ -1399,6 +1456,45 @@ def test_mps_logit_bias_controls(state):
     assert torch.equal(out, expected)
 
 
+def test_mps_grammar_bitmask(mps_worker):
+    mps_worker.run(_check_grammar_bitmask)
+
+
+def _check_grammar_bitmask():
+    """Upstream StructuredOutputsWorker masks each grammar request's own rows."""
+    from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
+
+    register_kernel_overrides()
+    install()
+    device = torch.device("mps")
+    vocab_size = 70
+    # Speculation gives each request up to three rows; "b" uses one of them.
+    worker = StructuredOutputsWorker(vocab_size=vocab_size, mask_stride=3)
+    batch = SimpleNamespace(
+        req_ids=["a", "b", "c"],
+        cu_num_logits=torch.tensor([0, 3, 4, 7], dtype=torch.int32, device=device),
+    )
+    allowed = torch.zeros(6, vocab_size, dtype=torch.bool)
+    allowed[range(6), [0, 31, 32, 63, 64, 69]] = True
+    # Bit 31 is the sign bit of a packed word.
+    padded = np.pad(allowed.numpy(), ((0, 0), (0, 96 - vocab_size)))
+    bitmask = np.packbits(padded, axis=1, bitorder="little").view(np.int32).copy()
+    logits = torch.zeros(7, vocab_size, device=device)
+
+    # Queue enough GPU work that the bitmask upload is still pending below.
+    busy = torch.rand(2048, 2048, device=device)
+    for _ in range(20):
+        busy = (busy @ busy).tanh()
+    worker.apply_grammar_bitmask(logits, batch, ["c", "b"], bitmask)
+    # The scheduler refills its buffer for the next step without waiting.
+    bitmask[:] = 0
+
+    expected = torch.zeros(7, vocab_size)
+    expected[4:7].masked_fill_(~allowed[:3], -float("inf"))
+    expected[3].masked_fill_(~allowed[3], -float("inf"))
+    assert torch.equal(logits.cpu(), expected)
+
+
 def test_omni_platform_peak_memory_resets_per_interval():
     pytest.importorskip("vllm_omni")
     from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
@@ -1470,7 +1566,7 @@ def hybrid_state():
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
         cache_config=CacheConfig(enable_prefix_caching=True, mamba_block_size=4),
         compilation_config=SimpleNamespace(static_forward_context={}),
-        num_speculative_tokens=0,
+        num_spec_tokens_for_verification=0,
         use_replayssm_trackers=False,
     )
     return MambaHybridModelState(config, torch.nn.Module(), None, torch.device("mps"))
@@ -1478,10 +1574,16 @@ def hybrid_state():
 
 def test_hybrid_prefix_cache_uses_mps_aligned_indices(hybrid_state):
     from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 
-    spec = MambaSpec(block_size=4, shapes=((2, 2),), dtypes=(torch.float16,))
+    spec = MambaSpec(
+        block_size=4,
+        shapes=((2, 2),),
+        dtypes=(torch.float16,),
+        mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+    )
     hybrid_state.model.get_mamba_state_copy_funcs = lambda types: {
         spec.mamba_type: (get_temporal_copy_spec,)
     }
