@@ -4,8 +4,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 // Host-side descriptions of the shared shaders. Stream ownership, feature
 // eligibility and pipeline-cache keys remain in each framework's launcher.
@@ -170,6 +174,71 @@ inline bool gqa_kv_splits_cover(int kv_splits, int64_t visible_bound) {
   return visible_bound <= int64_t(kv_splits) * 128;
 }
 
+// One SIMD-group matrix kernel per dtype. Page size is a Metal function
+// constant so the cache keeps the scheduler's physical page boundaries.
+inline constexpr int kMlaRank = 512;
+inline constexpr int kMlaRopeDim = 64;
+inline constexpr int kMlaBlockH = 16;
+inline constexpr int kMlaTileKV = 8;
+inline constexpr int kMlaDSplit = 4;
+inline constexpr int kMlaTargetSgsPerCore = 16;
+inline constexpr int kMlaMinSplitLen = 4 * kMlaTileKV;
+inline constexpr int kMlaSplitAlign = 2 * kMlaTileKV;
+inline constexpr int kMlaSgsPerTg = (kMlaBlockH / 8) * kMlaDSplit;
+inline constexpr int kMlaThreads = kMlaSgsPerTg * 32;
+inline constexpr int kMlaReduceThreads = 128;
+
+// Match the function constants in kernels_v2/mla.metal.
+inline constexpr size_t kMlaUseSplitsIndex = 10;
+inline constexpr size_t kMlaAlignedVecIndex = 11;
+inline constexpr size_t kMlaBlockSizeIndex = 12;
+
+inline std::string mla_decode_name(const std::string& dtype) {
+  return "paged_mla_attention_" + dtype +
+      "_kvr" + std::to_string(kMlaRank) +
+      "_pe" + std::to_string(kMlaRopeDim) +
+      "_bh" + std::to_string(kMlaBlockH) +
+      "_tk" + std::to_string(kMlaTileKV) +
+      "_ds" + std::to_string(kMlaDSplit);
+}
+
+inline std::string mla_reduce_name(const std::string& dtype) {
+  return "paged_mla_reduce_" + dtype + "_kvr" + std::to_string(kMlaRank);
+}
+
+inline constexpr int mla_head_tiles(int num_heads) {
+  return (num_heads + kMlaBlockH - 1) / kMlaBlockH;
+}
+
+// A short request contributes only its share of the longest request's work.
+inline int select_mla_split_length(
+    int max_seq_len, int64_t total_ctx_tokens, int num_tokens,
+    int num_heads, int64_t max_slots, int num_kv_splits_override,
+    int gpu_cores, size_t max_shmem_bytes) {
+  const double b_eff = double(total_ctx_tokens) / max_seq_len;
+  // K_smem (16-bit, padded) and S_xchg (float2) in paged_mla_attention.
+  constexpr size_t shmem_bytes =
+      kMlaTileKV * (kMlaRank + kMlaRopeDim + 8) * 2 +
+      kMlaSgsPerTg * (kMlaTileKV / 8) * 32 * 8;
+  // Empty SIMD groups in a partial tile skip the matrix multiplies.
+  // Count useful heads for the work estimate, but launch whole threadgroups.
+  const double head_tiles = std::max(1.0, double(num_heads) / kMlaBlockH);
+  const int tgs_per_core = std::max(1, std::min(
+      kMlaTargetSgsPerCore / kMlaSgsPerTg, int(max_shmem_bytes / shmem_bytes)));
+  const int slots = gpu_cores * tgs_per_core;
+  const int occ_splits = std::max(1, int(slots / (b_eff * head_tiles)));
+  const int work_splits = max_seq_len / kMlaMinSplitLen;
+  // Keep the dense split limit so packing changes no reduction boundaries.
+  const int mem_splits = std::max(1, int(max_slots / num_tokens));
+  const int splits = num_kv_splits_override > 0 ? num_kv_splits_override
+      : std::min({occ_splits, work_splits, mem_splits});
+  if (splits == 1) return max_seq_len;
+
+  const int64_t raw = std::max<int64_t>(
+      (int64_t(max_seq_len) + splits - 1) / splits, kMlaMinSplitLen);
+  return int((raw + kMlaSplitAlign - 1) / kMlaSplitAlign * kMlaSplitAlign);
+}
+
 inline constexpr int kNaxBQ = 64;             // default (token, head) pairs per TG
 inline constexpr int kNaxMaxValueCols = 128;  // <= 64 FP32 accumulator regs/lane
 inline constexpr int kNaxThreads = 128;       // 4 simdgroups x 32 lanes
@@ -187,6 +256,125 @@ inline constexpr int nax_bq(int head_size) {
 inline int64_t nax_pair_blocks(
     int tokens, int group_size, int num_seqs, int head_size) {
   return int64_t(tokens) * group_size / nax_bq(head_size) + num_seqs;
+}
+
+// Host query boundaries are exact. KV lengths only size the work, since
+// an async runner can supply upper bounds. The shader reads the actual lengths.
+struct NaxBatch {
+  struct Lengths {
+    int start, end, kv;
+  };
+  std::shared_ptr<const std::vector<Lengths>> requests;
+
+  NaxBatch() = default;
+  NaxBatch(const std::vector<int>& cu, const std::vector<int>& kv) {
+    if (kv.empty() || cu.size() != kv.size() + 1 || cu.front() != 0)
+      throw std::invalid_argument("NAX needs one KV length per query segment");
+    auto rows = std::make_shared<std::vector<Lengths>>();
+    rows->reserve(kv.size());
+    for (size_t i = 0; i < kv.size(); ++i) {
+      if (cu[i + 1] < cu[i] || kv[i] < cu[i + 1] - cu[i])
+        throw std::invalid_argument("Invalid NAX query or KV length");
+      rows->push_back({cu[i], cu[i + 1], kv[i]});
+    }
+    requests = std::move(rows);
+  }
+};
+
+// Prefixes in producer tiles, reducer tokens and FP32 scratch tokens.
+// One record per prefill request, including direct writers (splits == 1).
+struct NaxSpan {
+  int first_tile, first_reduce, first_slot, splits, start, tokens;
+};
+static_assert(sizeof(NaxSpan) == 6 * sizeof(int32_t));
+
+struct NaxPlan {
+  std::vector<NaxSpan> spans;
+  int tiles = 0;
+  int reduce_tokens = 0;
+  int slots = 0;
+
+  bool split() const { return slots != 0; }
+};
+
+inline NaxPlan plan_nax_prefill(
+    int heads, int kv_heads, int dim, int tokens, int seqs,
+    int max_seq_len, int window, int cores, const NaxBatch& batch,
+    int skip_seqs = 0, int skip_tokens = 0) {
+  constexpr int groups_per_core = 4;
+  constexpr int tile_kv = 32;
+  constexpr int min_tiles = 128 / tile_kv;
+  constexpr int max_splits = 32;  // One SIMD lane per partial in the reducer.
+  const int n = seqs - skip_seqs;
+  // Both launchers bind the plan inline with setBytes.
+  if (cores <= 0 || n > int(4096 / sizeof(NaxSpan)) ||
+      (seqs > 1 && !batch.requests))
+    return {};
+  if (batch.requests &&
+      (int(batch.requests->size()) != seqs ||
+       batch.requests->back().end != tokens ||
+       (*batch.requests)[skip_seqs].start != skip_tokens))
+    throw std::invalid_argument("NAX batch does not match the prefill range");
+
+  const int group = heads / kv_heads;
+  const int64_t budget = int64_t(groups_per_core) * cores;
+  const int bq = nax_bq(dim);
+  auto request = [&](int i) {
+    return batch.requests ? (*batch.requests)[skip_seqs + i]
+                          : NaxBatch::Lengths{0, tokens, max_seq_len};
+  };
+  auto blocks = [&](NaxBatch::Lengths r) {
+    return (int64_t(r.end - r.start) * group + bq - 1) / bq;
+  };
+  auto visible = [&](NaxBatch::Lengths r) {
+    if (r.start == r.end) return 0;
+    const int length = window < 0 ? r.kv : std::min(r.kv, window);
+    return int((int64_t(length) + tile_kv - 1) / tile_kv);
+  };
+  auto pieces = [&](int length, int chunk) {
+    const int chunks = (length + chunk - 1) / chunk;
+    return std::max(1, std::min({max_splits, length / min_tiles, chunks}));
+  };
+
+  // Find the smallest common chunk that fits the split-work budget.
+  // Short direct writers finish early and must not hide long cached tails.
+  int longest = 0;
+  for (int i = 0; i < n; ++i)
+    longest = std::max(longest, visible(request(i)));
+  if (longest < 2 * min_tiles) return {};
+
+  int lo = min_tiles, hi = longest;
+  while (lo < hi) {
+    const int mid = (lo + hi) / 2;
+    int64_t work = 0;
+    for (int i = 0; i < n && work <= budget; ++i) {
+      const auto r = request(i);
+      const int s = pieces(visible(r), mid);
+      if (s > 1) work += blocks(r) * kv_heads * s;
+    }
+    if (work > budget) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo == longest) return {};
+
+  NaxPlan plan;
+  plan.spans.reserve(n);
+  for (int i = 0; i < n; ++i) {
+    const auto r = request(i);
+    const int s = pieces(visible(r), lo);
+    plan.spans.push_back({plan.tiles, plan.reduce_tokens, plan.slots, s,
+                          r.start, r.end - r.start});
+    plan.tiles += blocks(r) * s;
+    if (s > 1) {
+      plan.reduce_tokens += r.end - r.start;
+      plan.slots += (r.end - r.start) * s;
+    }
+  }
+  return plan;
+}
+
+inline std::string nax_split_reduce_name(const std::string& dtype) {
+  return "paged_attention_nax_split_reduce_" + dtype;
 }
 
 inline std::string tiled_name(

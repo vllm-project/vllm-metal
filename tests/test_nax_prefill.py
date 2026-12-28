@@ -143,6 +143,22 @@ def test_nax_score_terms(nax_prefill, head_size, query_sinks, extent, decode):
     _assert_close(out, ref, mx.bfloat16)
 
 
+def test_nax_split_kv_score_terms(nax_prefill):
+    """Split rows must use the packed bias row and count each sink only once."""
+    inputs = _mixed_inputs(
+        [64], prefill_kv=1025, geometry=(8, 2, 128, 16), dtype=mx.float16
+    )
+    # Keep both score terms significant against the long cached prefix.
+    inputs["sinks"] = mx.random.normal((3, 8)) + 7
+    inputs["relative_bias"] = (mx.random.normal((3, 8, 33)) + 4).astype(mx.float16)
+    batch = nax_prefill.NaxBatch([0, 1, 3], [64, 1025])
+    split = _mixed_call(inputs, nax_batch=batch)
+    assert nax_prefill.last_paged_dispatch() == "mixed_nax_prefill_decode"
+    # Without host lengths, multi-request batches use a single pass.
+    single = _mixed_call(inputs)
+    _assert_close(split[1:], single[1:], mx.float16)
+
+
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 @pytest.mark.parametrize("head_size", [64, 96, 128, 256, 512])
 @pytest.mark.parametrize("block_size", [8, 16, 32])

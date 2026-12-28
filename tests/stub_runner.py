@@ -9,7 +9,7 @@ from typing import Any
 
 import mlx.core as mx
 import torch
-from vllm.config import AttentionConfig, CacheConfig, DeviceConfig
+from vllm.config import AttentionConfig, CacheConfig, DeviceConfig, ParallelConfig
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import NewRequestData
 
@@ -59,6 +59,40 @@ def admit_prefill_request(
             lora_request=None,
         )
     )
+
+
+def make_cache_groups(attention, layer_names, *, with_state):
+    """Build an attention group with optional Mamba layers sharing its pages."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec, ManagerConfig
+
+    groups = [
+        KVCacheGroup(
+            dict.fromkeys(layer_names, attention),
+            ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+            attention.block_size,
+        )
+    ]
+    if with_state:
+        state = MambaSpec(
+            block_size=attention.block_size,
+            shapes=((2, 4), (1, 4, 32)),
+            dtypes=(torch.float16, torch.float32),
+            page_size_padded=attention.page_size_bytes,
+        )
+        groups.append(
+            KVCacheGroup(
+                dict.fromkeys(["s0", "s1"], state),
+                ManagerConfig(
+                    MambaManager, MambaManager.Params(enable_prefix_caching=True)
+                ),
+                state.block_size,
+            )
+        )
+    return groups
 
 
 def initialize_hybrid_runtime(
@@ -143,6 +177,10 @@ def initialize_hybrid_runtime(
     groups = get_kv_cache_groups(config, layers)
     cache = get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
     cache.kv_cache_layout = "LBNHC"
+    # plan_kv_cache resolves this; get_kv_cache_config_from_groups leaves it False.
+    cache.needs_kv_cache_zeroing = (
+        cache.has_mamba_layers or cache.has_mixed_precision_kv_cache
+    )
     runtime.initialize_from_config(cache)
     return cache
 
@@ -226,7 +264,7 @@ def make_stub_runner(
                 download_dir=None, ignore_patterns=[], load_format="auto"
             ),
             # The value MetalPlatform resolves for the in-process executor.
-            parallel_config=SimpleNamespace(distributed_executor_backend="uni"),
+            parallel_config=ParallelConfig(distributed_executor_backend="uni"),
         ),
         "cache_config": make_cache_config(
             mamba_block_size=2048,
@@ -241,6 +279,7 @@ def make_stub_runner(
             max_model_len=2048,
             is_hybrid=is_hybrid,
             seed=0,
+            hf_overrides={},
         ),
         "model": object(),
         "_is_vlm": False,
@@ -386,11 +425,7 @@ def make_gemma4_mixed_attention_runner(
             original_max_model_len=original_max_model_len,
             supports_kv_cache_grouping=False,
         ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-        ),
+        parallel_config=ParallelConfig(),
         scheduler_config=scheduler_config,
         cache_config=cache_config,
         kv_transfer_config=None,

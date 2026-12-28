@@ -425,7 +425,11 @@ def test_serving_leaves_unset_memory_utilization_to_vllm(monkeypatch, tmp_path):
             return 1
 
     monkeypatch.setattr("subprocess.Popen", Exited)
-    monkeypatch.setattr("os.killpg", lambda pid, sig: None)
+
+    def only_exited_processes(pid, sig):
+        raise PermissionError  # as macOS does; must not hide the startup error
+
+    monkeypatch.setattr("os.killpg", only_exited_processes)
     with (
         pytest.raises(RuntimeError, match="exited during startup"),
         serving("model", 64, 1, None, tmp_path / "log", {}),

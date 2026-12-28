@@ -2722,9 +2722,14 @@ class TestMergeVerifyWindows:
         monkeypatch.setattr(mr.get_config(), "turboquant", True)
         assert make_stub_runner().merge_verify_windows is False
 
-    def test_false_for_mla(self) -> None:
-        runner = make_stub_runner(model_args={"kv_lora_rank": 512})
-        assert runner.merge_verify_windows is False
+    def test_mla_keeps_windows_packed_above_the_gqa_head_limit(self) -> None:
+        runner = make_stub_runner(
+            model_args={"kv_lora_rank": 512},
+            model_config=SimpleNamespace(
+                runner_type="generate", get_head_size=lambda: 576, is_hybrid=False
+            ),
+        )
+        assert runner.merge_verify_windows is True
 
     def test_false_for_hybrid_without_spec(self) -> None:
         runner = make_stub_runner(is_hybrid=True)
@@ -2765,11 +2770,6 @@ class TestVerifyLayoutLog:
             (True, {}, "window mode does not support TurboQuant KV caches"),
             (
                 False,
-                {"model_args": {"kv_lora_rank": 512}},
-                "window mode does not support MLA models",
-            ),
-            (
-                False,
                 {
                     "model_config": SimpleNamespace(
                         runner_type="generate",
@@ -2780,7 +2780,7 @@ class TestVerifyLayoutLog:
                 "head size 512 exceeds the window mode's 256",
             ),
         ],
-        ids=["turboquant", "mla", "head-size"],
+        ids=["turboquant", "head-size"],
     )
     def test_expanded_layout_names_the_reason(
         self, monkeypatch, turboquant, runner_kwargs, reason

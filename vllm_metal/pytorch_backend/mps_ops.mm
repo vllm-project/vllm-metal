@@ -52,8 +52,9 @@ class PagedAttention {
   std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines_;
   int gpu_cores_;
 
-  id<MTLComputePipelineState> pipeline(const std::string& name) {
-    auto it = pipelines_.find(name);
+  id<MTLComputePipelineState> pipeline(const std::string& name, bool nax_split = false) {
+    const auto key = nax_split ? name + "_split" : name;
+    auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
     auto constants = [[MTLFunctionConstantValues alloc] init];
     bool no = false;
@@ -61,6 +62,7 @@ class PagedAttention {
       [constants setConstantValue:&no type:MTLDataTypeBool atIndex:i];
     int zero = 0;
     [constants setConstantValue:&zero type:MTLDataTypeInt atIndex:140];
+    [constants setConstantValue:&nax_split type:MTLDataTypeBool atIndex:42];
     auto lib = name.find("paged_attention_nax_") == 0 ? nax_library_ : library_;
     NSError* error = nil;
     auto fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]
@@ -72,7 +74,7 @@ class PagedAttention {
         newComputePipelineStateWithFunction:fn error:&error];
     [fn release];
     TORCH_CHECK(pso, "MPS attention pipeline: ", error.localizedDescription.UTF8String);
-    pipelines_[name] = pso;
+    pipelines_[key] = pso;
     return pso;
   }
 
@@ -177,7 +179,8 @@ class PagedAttention {
                const Tensor& vc, const Tensor& slots, const Tensor& blocks,
                const Tensor& lens, const Tensor& cu, const Tensor& out,
                int max_seq_len, double scale, int sliding_window,
-               double softcap, int window_seqlen_q) {
+               double softcap, int window_seqlen_q,
+               const kernels::NaxBatch* batch) {
     for (auto* t : {&q, &kc, &vc, &slots, &blocks, &lens, &cu, &out})
       TORCH_CHECK(t->is_mps(), "All paged attention buffers must be on MPS");
     const int head_size = q.dim() == 3 ? static_cast<int>(q.size(2)) : 0;
@@ -365,7 +368,20 @@ class PagedAttention {
 
     auto name = nax ? kernels::nax_name(dt, head_size, block_size)
                     : kernels::tiled_name(dt, head_size, block_size, cfg);
-    auto attn = pipeline(name);
+    const auto plan = nax ? kernels::plan_nax_prefill(
+        heads, kv_heads, head_size, tokens, seqs, max_seq_len, sliding_window,
+        hardware::detected_gpu_core_count(),
+        batch ? *batch : kernels::NaxBatch{}) : kernels::NaxPlan{};
+    const bool nax_split = plan.split();
+    auto attn = pipeline(name, nax_split);
+    id<MTLComputePipelineState> reduce = nil;
+    Tensor nax_partial, nax_stats;
+    if (nax_split) {
+      const auto fp32 = q.options().dtype(at::kFloat);
+      nax_partial = at::empty({plan.slots, heads, head_size}, fp32);
+      nax_stats = at::empty({plan.slots, heads, 2}, fp32);
+      reduce = pipeline(kernels::nax_split_reduce_name(dt));
+    }
     auto stream = at::mps::getCurrentMPSStream();
     at::mps::dispatch_sync_with_rethrow(stream->queue(), ^{
       @autoreleasepool {
@@ -398,19 +414,37 @@ class PagedAttention {
         scalar<int>(enc, 30, 0);  // q_block_offset: this launch covers every block.
         int grid_x = heads;
         int grid_y = tokens / cfg.BQ + seqs;
-        int grid_z = 1;
         int threads = cfg.NUM_THREADS;
         if (nax) {
           scalar<int>(enc, 7, group_size);
           grid_x = kv_heads;
-          grid_y = kernels::nax_pair_blocks(tokens, group_size, seqs, head_size);
+          grid_y = nax_split ? plan.tiles
+              : kernels::nax_pair_blocks(tokens, group_size, seqs, head_size);
           threads = kernels::kNaxThreads;
+          if (nax_split) {
+            buffer(enc, 23, nax_partial); buffer(enc, 24, nax_stats);
+            [enc setBytes:plan.spans.data()
+                length:plan.spans.size() * sizeof(kernels::NaxSpan) atIndex:25];
+            scalar<int>(enc, 26, 0);
+          }
         } else {
           [enc setThreadgroupMemoryLength:
               kernels::tiled_shared_bytes(cfg, head_size, q.element_size()) atIndex:0];
         }
-        [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
+        [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, 1)
             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        if (nax_split) {
+          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+          [enc setComputePipelineState:reduce];
+          buffer(enc, 0, out);
+          buffer(enc, 1, nax_partial); buffer(enc, 2, nax_stats);
+          [enc setBytes:plan.spans.data()
+              length:plan.spans.size() * sizeof(kernels::NaxSpan) atIndex:3];
+          scalar<int>(enc, 4, head_size);
+          scalar<int>(enc, 5, plan.spans.size());
+          [enc dispatchThreadgroups:MTLSizeMake(heads, plan.reduce_tokens, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
       }
     });
   }
@@ -425,7 +459,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("max_buffer_length", &max_buffer_length);
   m.def("_override_max_buffer_length_for_test",
         &override_max_buffer_length_for_test);
+  using pybind11::arg;
+  pybind11::class_<kernels::NaxBatch>(m, "NaxBatch")
+      .def(pybind11::init<const std::vector<int>&, const std::vector<int>&>());
   pybind11::class_<PagedAttention>(m, "PagedAttention")
       .def(pybind11::init<const std::string&, const std::string&, int>())
-      .def("forward", &PagedAttention::forward);
+      .def("forward", &PagedAttention::forward,
+           arg("q"), arg("k"), arg("v"), arg("kc"), arg("vc"), arg("slots"),
+           arg("blocks"), arg("lens"), arg("cu"), arg("out"), arg("max_seq_len"),
+           arg("scale"), arg("sliding_window"), arg("softcap"),
+           arg("window_seqlen_q"), arg("nax_batch") = nullptr);
 }

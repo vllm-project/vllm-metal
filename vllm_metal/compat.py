@@ -49,10 +49,6 @@ def register_model_compat() -> None:
     from transformers import AutoConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm.model_executor.models import ModelRegistry
-    from vllm.model_executor.models.config import (
-        Qwen4ExpForConditionalGenerationConfig,
-        register_model_config,
-    )
 
     from vllm_metal.patches.nanbeige_config import NanbeigeConfig
     from vllm_metal.patches.prism_hadamard_config import PrismHadamardQwen35Config
@@ -83,17 +79,6 @@ def register_model_compat() -> None:
 
     # SCAFFOLDING: remove once the pinned Transformers registers qwen4_moe.
     _register_qwen4_moe_config()
-
-    # SCAFFOLDING: remove when the vLLM pin includes vllm#71659, which maps
-    # qwen4_moe checkpoints onto vLLM's own Qwen4Exp model and config hook.
-    if "Qwen4MoeForConditionalGeneration" not in ModelRegistry.get_supported_archs():
-        ModelRegistry.register_model(
-            "Qwen4MoeForConditionalGeneration",
-            "vllm.models.qwen4_exp:Qwen4ExpForConditionalGeneration",
-        )
-        register_model_config(
-            "Qwen4MoeForConditionalGeneration", Qwen4ExpForConditionalGenerationConfig
-        )
 
     # SCAFFOLDING: remove once Transformers registers prism_hadamard_qwen35 and
     # the packs declare architectures.
