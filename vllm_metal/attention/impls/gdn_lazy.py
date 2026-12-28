@@ -90,32 +90,13 @@ class GDNRecurrentPrefillRequest(GDNRecurrentRequest):
     defer_state_scatter: bool = False
 
 
-def _decode_dtypes_supported(request: GDNRecurrentDecodeRequest) -> bool:
-    """Whether the decode kernel takes these inputs without a lossy cast.
-
-    It reads q, k, v and beta in q's dtype and writes y in it. The decay gate
-    may stay fp32, since a half-precision gate can round a decay to one. An
-    fp32 q (activations narrower than the conv state) takes any beta and
-    output dtype: widening beta and rounding y once are both exact.
-    """
-    dtype = request.q.dtype
-    return (
-        request.k.dtype == dtype
-        and request.v.dtype == dtype
-        and request.g.dtype in (dtype, mx.float32)
-        and (
-            dtype == mx.float32
-            or (request.beta.dtype == dtype and request.output_dtype == dtype)
-        )
-    )
-
-
 class GDNLazyKernels:
     """Owner for lazy GDN fast-path policy and kernels.
 
     Decode convolution uses the shared Metal shader through an in-place MLX
     Primitive. Deferred convolution history is flushed to its paged slot before
-    decoding. Prefill and recurrent operations retain their compact updates.
+    decoding. Recurrent decode also updates its paged slot in place. Prefill
+    retains its compact updates.
     """
 
     _shared: ClassVar[GDNLazyKernels | None] = None
@@ -271,15 +252,11 @@ class GDNLazyKernels:
     ) -> mx.array | None:
         """Run the lazy GDN recurrent decode fast path, or return None.
 
-        The kernel updates the state it is given in place. By default that is
-        the pool, as upstream does on CUDA, so prefix-caching checkpoints and
-        KV connector saves need no per-step publish of this layer.
+        The kernel updates the state it is given in place: by default the pool.
         """
         num_requests = len(request.slot_ids)
-        if (
-            request.total_tokens != num_requests
-            or not supports_recurrent_key_head_dim(request.key_head_dim)
-            or not _decode_dtypes_supported(request)
+        if request.total_tokens != num_requests or not supports_recurrent_key_head_dim(
+            request.key_head_dim
         ):
             return None
 

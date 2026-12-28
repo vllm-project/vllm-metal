@@ -181,7 +181,7 @@ class GDNRecurrentDecodeUpdatePrimitive : public Primitive {
   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
     // inputs:  0=q, 1=k [B,Hk,Dk]; 2=v [B,Hv,Dv]; 3=g, 4=beta [B,Hv];
     //          5=pool [slot,Hv,Dv,Dk], with physical page gaps; 6=slots [B].
-    //          g is fp32 or the q/k/v/beta dtype.
+    //          g is fp32.
     // outputs: 0=y [B,Hv,Dv]; 1=pool (aliases input 5)
     const auto& q = inputs[0];
     const auto& v = inputs[2];
@@ -192,9 +192,8 @@ class GDNRecurrentDecodeUpdatePrimitive : public Primitive {
     if (num_requests == 0) return;
     int Hk = q.shape(1), Dk = q.shape(2), Hv = v.shape(1), Dv = v.shape(2);
 
-    auto name = "gdn_recurrent_decode_update_" + dtype_to_metal(q.dtype());
-    if (inputs[3].dtype() != q.dtype()) name += "_g_float";
-    name += "_state_" + dtype_to_metal(pool.dtype());
+    auto name = "gdn_recurrent_decode_update_" + dtype_to_metal(q.dtype()) +
+        "_state_" + dtype_to_metal(pool.dtype());
     auto hash_name = name + "_" + std::to_string(Hk) + "_" + std::to_string(Hv)
         + "_" + std::to_string(Dk) + "_" + std::to_string(Dv);
     auto s = stream();
@@ -260,11 +259,10 @@ std::tuple<array, array> gdn_recurrent_decode_update_primitive_fn(
   };
   if (k.dtype() != q.dtype() || v.dtype() != q.dtype() ||
       beta.dtype() != q.dtype() || !is_float(q.dtype()) ||
-      !is_float(pool.dtype()) ||
-      (g.dtype() != q.dtype() && g.dtype() != float32))
+      !is_float(pool.dtype()) || g.dtype() != float32)
     throw std::invalid_argument(
         "gdn_recurrent_decode_update: q/k/v/beta share fp32/fp16/bf16, g "
-        "matches them or is fp32, and the pool is fp32/fp16/bf16");
+        "is fp32, and the pool is fp32/fp16/bf16");
   // Never materialize the pool: that would break shared cache storage.
   auto prim = std::make_shared<GDNRecurrentDecodeUpdatePrimitive>(
       default_stream(Device::gpu), threadgroup_dv);

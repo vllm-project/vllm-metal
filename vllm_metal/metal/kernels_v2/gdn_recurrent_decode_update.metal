@@ -9,11 +9,11 @@ constant int gdn_decode_hv [[function_constant(21)]];
 constant int gdn_decode_dk [[function_constant(22)]];
 constant int gdn_decode_dv [[function_constant(23)]];
 
-#define GDN_DECODE_UPDATE_ARGS(T, S, G) \
+#define GDN_DECODE_UPDATE_ARGS(T, S) \
     const device T *__restrict__ q [[buffer(0)]], \
     const device T *__restrict__ k [[buffer(1)]], \
     const device T *__restrict__ v [[buffer(2)]], \
-    const device G *__restrict__ g [[buffer(3)]], \
+    const device float *__restrict__ g [[buffer(3)]], \
     const device T *__restrict__ beta [[buffer(4)]], \
     device S *__restrict__ state_pool [[buffer(5)]], \
     const device int *__restrict__ slot_mapping [[buffer(6)]], \
@@ -23,9 +23,9 @@ constant int gdn_decode_dv [[function_constant(23)]];
     uint3 gid [[thread_position_in_grid]], \
     uint lane [[thread_index_in_simdgroup]]
 
-// G is the decay gate type: a half-precision gate can round a decay to one.
-template <typename T, typename S, typename G>
-[[kernel]] void gdn_recurrent_decode_update(GDN_DECODE_UPDATE_ARGS(T, S, G))
+// The decay gate stays fp32: a half-precision gate can round a decay to one.
+template <typename T, typename S>
+[[kernel]] void gdn_recurrent_decode_update(GDN_DECODE_UPDATE_ARGS(T, S))
 {
     const int Hk = gdn_decode_hk, Hv = gdn_decode_hv;
     const int Dk = gdn_decode_dk, Dv = gdn_decode_dv;
@@ -68,20 +68,18 @@ template <typename T, typename S, typename G>
     for (int i = 0; i < n_per_t; ++i) s[i] = S(state[i]);
 }
 
-#define GDN_DECODE_UPDATE_INSTANCE(name, T, S, G) \
+#define GDN_DECODE_UPDATE_INSTANCE(name, T, S) \
     template [[host_name("gdn_recurrent_decode_update_" #name)]] \
-    kernel void gdn_recurrent_decode_update<T, S, G>( \
-        GDN_DECODE_UPDATE_ARGS(T, S, G));
-#define GDN_DECODE_UPDATE_STATES(name, T, G) \
-    GDN_DECODE_UPDATE_INSTANCE(name##_state_float, T, float, G) \
-    GDN_DECODE_UPDATE_INSTANCE(name##_state_half, T, half, G) \
-    GDN_DECODE_UPDATE_INSTANCE(name##_state_bfloat16_t, T, bfloat, G)
+    kernel void gdn_recurrent_decode_update<T, S>( \
+        GDN_DECODE_UPDATE_ARGS(T, S));
+#define GDN_DECODE_UPDATE_STATES(name, T) \
+    GDN_DECODE_UPDATE_INSTANCE(name##_state_float, T, float) \
+    GDN_DECODE_UPDATE_INSTANCE(name##_state_half, T, half) \
+    GDN_DECODE_UPDATE_INSTANCE(name##_state_bfloat16_t, T, bfloat)
 
-GDN_DECODE_UPDATE_STATES(float, float, float)
-GDN_DECODE_UPDATE_STATES(half, half, half)
-GDN_DECODE_UPDATE_STATES(half_g_float, half, float)
-GDN_DECODE_UPDATE_STATES(bfloat16_t, bfloat, bfloat)
-GDN_DECODE_UPDATE_STATES(bfloat16_t_g_float, bfloat, float)
+GDN_DECODE_UPDATE_STATES(float, float)
+GDN_DECODE_UPDATE_STATES(half, half)
+GDN_DECODE_UPDATE_STATES(bfloat16_t, bfloat)
 #undef GDN_DECODE_UPDATE_STATES
 #undef GDN_DECODE_UPDATE_INSTANCE
 #undef GDN_DECODE_UPDATE_ARGS
