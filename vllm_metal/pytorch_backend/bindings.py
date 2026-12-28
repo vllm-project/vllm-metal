@@ -146,6 +146,8 @@ def install():
     buffer_utils.StagedWriteTensor.apply_write = runtime.staged_write
     buffer_utils.UvaBackedTensor.copy_to_uva = runtime.copy_changed_state
 
+    # vLLM's allocator callback returns a single tensor. Remove this patch
+    # once upstream supports multiple backing buffers.
     original = attn_utils.allocate_kv_cache
 
     def allocate_kv_cache(kv_cache_config, device, *args, **kwargs):
