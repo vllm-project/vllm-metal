@@ -460,7 +460,7 @@ def test_state_gathers_read_slots_past_32_bit_offsets():
         raw[slot, 64:96] = value + 1
 
     ids = mx.array([low, high], dtype=mx.int32)
-    arrays = StateSlotArraysCache(cache, 0, ids)
+    arrays = StateSlotArraysCache(cache, 0, ids, conv_widths=conv_row[1:])
     for component, rows in ((0, (5, 9)), (1, (6, 10))):
         expected = np.stack(
             [np.full(arrays[component].shape[1:], v, np.uint8) for v in rows]
