@@ -38,6 +38,32 @@ def test_features_without_encoder_positions_keep_the_prompt_layout() -> None:
     assert delta is None
 
 
+def test_prefill_without_encoder_positions_makes_no_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Images and unpruned videos carry no positions, so their prefill never
+    copies the prompt layout to host memory."""
+
+    def no_copy(*args: object, **kwargs: object) -> None:
+        raise AssertionError("copied positions with no placeholder to place")
+
+    monkeypatch.setattr("vllm_metal.multimodal.mrope.np.array", no_copy)
+    features = [
+        _feature("img-0", offset=1, length=2),
+        _feature("vid-0", offset=4, length=2),
+    ]
+    outputs = {
+        "img-0": SimpleNamespace(mrope_positions=None),
+        "vid-0": SimpleNamespace(mrope_positions=None),
+    }
+
+    placed, delta = place_encoder_mrope_positions(
+        _prompt_positions(7), features, outputs
+    )
+
+    assert delta is None
+
+
 def test_placeholder_at_the_prompt_start_counts_from_zero() -> None:
     feature = _feature("vid-0", offset=0, length=2)
     outputs = {"vid-0": SimpleNamespace(mrope_positions=mx.array([[0, 2]] * 3))}

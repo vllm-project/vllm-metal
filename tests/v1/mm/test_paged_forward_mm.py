@@ -912,6 +912,76 @@ class TestEncoderSuppliedPositions:
         assert state is not None
         assert state.mm_prefill_deltas == {"req-0": 6 - len(prompt)}
 
+    def test_a_pruned_video_split_across_two_chunks_keeps_its_positions(
+        self,
+    ) -> None:
+        """Chunked prefill: each chunk takes its slice of the placed positions
+        and of the kept rows, and both chunks report the same delta."""
+        adapter = _MmAdapter()
+        runner = _runner(adapter)
+        features = [_feature("vid-0", offset=1, length=4)]
+        runner.encoder_cache.add_request("req-0", features)
+        hidden = mx.array([[float(i + 10)] * adapter.hidden_size for i in range(4)])
+        runner.encoder_cache.encoder_outputs["vid-0"] = Qwen3VLVisionEncodeResult(
+            hidden_states=hidden,
+            deepstack_visual_embeds=None,
+            mrope_positions=mx.array([[0, 0, 4, 4], [0, 1, 0, 1], [0, 0, 1, 1]]),
+        )
+        runner._spec_decode_controller.build_decode_segments = MagicMock(
+            return_value=()
+        )
+        prompt = [10, 99, 99, 99, 99, 11, 12]
+        # The token before the video sits at 0, so the video counts from 1;
+        # the text after it keeps the prompt layout (5, 6).
+        expected = [
+            [0, 1, 1, 5, 5, 5, 6],
+            [0, 1, 2, 1, 2, 5, 6],
+            [0, 1, 1, 2, 2, 5, 6],
+        ]
+        expected_delta = 6 + 1 - len(prompt)
+
+        chunks = [(0, 3), (3, 4)]
+        deltas = []
+        for start, length in chunks:
+            runner._start_paged_forward(
+                batch=MagicMock(),
+                prefill_reqs=[
+                    _mm_prefill(
+                        "req-0",
+                        token_ids=prompt[start : start + length],
+                        prompt_len=len(prompt),
+                        start_pos=start,
+                        full_prompt=prompt,
+                    )
+                ],
+                decode_reqs=[],
+                scheduler_output=_scheduler_output(),
+            )
+            state = runner._execute_model_state
+            assert state is not None
+            deltas.append(state.mm_prefill_deltas["req-0"])
+
+        first, second = adapter.call_lm_calls
+        assert first["position_ids"][:, 0, :].tolist() == [row[:3] for row in expected]
+        assert second["position_ids"][:, 0, :].tolist() == [row[3:] for row in expected]
+        # Kept rows 0-1 land in the first chunk, rows 2-3 in the second.
+        assert first["visual_pos_masks"].tolist() == [[False, True, True]]
+        assert second["visual_pos_masks"].tolist() == [[True, True, False, False]]
+        for call, chunk_rows, feature_rows in (
+            (first, (1, 2), (0, 1)),
+            (second, (0, 1), (2, 3)),
+        ):
+            for chunk_row, feature_row in zip(chunk_rows, feature_rows, strict=True):
+                assert mx.allclose(
+                    call["inputs_embeds"][0, chunk_row],
+                    mx.full(
+                        (adapter.hidden_size,),
+                        float(feature_row + 10),
+                        dtype=mx.float32,
+                    ),
+                ).item()
+        assert deltas == [expected_delta, expected_delta]
+
 
 class TestMmPrefillFullPromptRequired:
     def test_raises_when_full_prompt_missing(self) -> None:

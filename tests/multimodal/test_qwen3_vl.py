@@ -1780,6 +1780,19 @@ class TestQwen3VLVideoPruning:
         with pytest.raises(ValueError, match="skip-tokenizer-init"):
             Qwen3VLVideoPruning(method="evs", rate=0.5, tokenizer=None)
 
+    def test_loading_with_skip_tokenizer_init_fails_up_front(self) -> None:
+        """``--skip-tokenizer-init`` leaves no tokenizer, so model load stops
+        instead of the first pruned video failing."""
+        from vllm.config import MultiModalConfig
+
+        model_config = SimpleNamespace(
+            multimodal_config=MultiModalConfig(video_pruning_rate=0.5),
+            skip_tokenizer_init=True,
+        )
+
+        with pytest.raises(ValueError, match="skip-tokenizer-init"):
+            Qwen3VLVideoPruning.from_model_config(model_config)
+
     def test_rejects_a_placeholder_that_is_not_embedded_whole(self) -> None:
         tokens, feature = self._pruned_prompt()
         lumped = _video_layout([8, 0, 0, 0])
