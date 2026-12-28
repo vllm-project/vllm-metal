@@ -1436,7 +1436,8 @@ class TestLazyRecurrentPrefill:
 
         # Assert
         assert result is not None
-        assert not contiguous_args
+        pool_shape = cache.recurrent_states[0].shape
+        assert pool_shape not in [array.shape for array in contiguous_args]
         assert not eval_args
         assert cache.pending_recurrent_state(0, slot_ids) is None
 
@@ -1917,10 +1918,7 @@ class TestGDNLazySharedOwner:
 
         # Assert
         assert first is second
-        assert calls == [
-            "gdn_recurrent_decode_v2",
-            "gdn_recurrent_prefill_v2",
-        ]
+        assert calls == ["gdn_recurrent_decode_v2"]
 
 
 class TestNativeGDNStateScatter:

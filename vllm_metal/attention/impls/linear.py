@@ -21,13 +21,13 @@ from vllm_metal.attention.impls.gdn_lazy import (
     GDNLazyKernels,
     GDNRecurrentDecodeRequest,
     GDNRecurrentPrefillRequest,
-    supports_recurrent_key_head_dim,
 )
 from vllm_metal.attention.impls.gdn_spec import (
     GDNSpecVerifyStep,
     is_spec_verify_batch,
     stash_spec_verify_layer,
 )
+from vllm_metal.attention.impls.recurrent_scan import supports_recurrent_key_head_dim
 
 _DEFAULT_RECURRENT_DECODE_THREADGROUP_DV = 4
 _EXPANDED_RECURRENT_DECODE_THREADGROUP_DV = 8

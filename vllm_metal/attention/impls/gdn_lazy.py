@@ -11,30 +11,15 @@ import mlx.core as mx
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.impls.packed_conv import packed_conv, packed_conv_kernel
+from vllm_metal.attention.impls.recurrent_scan import (
+    RECURRENT_SIMDGROUP_WIDTH,
+    recurrent_scan,
+    recurrent_scan_kernel,
+    supports_recurrent_key_head_dim,
+)
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 _GDN_RECURRENT_DECODE_V2_SOURCE = _read_v2_metal_source("gdn_recurrent_decode.metal")
-_GDN_RECURRENT_PREFILL_V2_SOURCE = _read_v2_metal_source("gdn_recurrent_prefill.metal")
-_RECURRENT_SIMDGROUP_WIDTH = 32
-_RECURRENT_MAX_KEY_HEAD_DIM = 256
-_RECURRENT_PREFILL_THREADGROUP_DV = 4
-_RECURRENT_PREFILL_PACKED_THREADGROUP_DV = 2
-# The packed prefill kernel gives each lane Dk/4 state elements and packs
-# 32/4 value rows per SIMD-group, so it needs Dk == 128 and Dv % 8 == 0.
-_RECURRENT_PREFILL_PACKED_KEY_HEAD_DIM = 128
-_RECURRENT_PREFILL_PACKED_ROWS_PER_SIMDGROUP = 8
-
-
-def supports_recurrent_key_head_dim(key_head_dim: int) -> bool:
-    """Return whether the recurrent kernels can run this key head size.
-
-    Each kernel spreads Dk across one SIMD group with a fixed-size per-thread
-    register array, so Dk must be a positive multiple of the SIMD width.
-    """
-    return (
-        0 < key_head_dim <= _RECURRENT_MAX_KEY_HEAD_DIM
-        and key_head_dim % _RECURRENT_SIMDGROUP_WIDTH == 0
-    )
 
 
 @dataclass(frozen=True)
@@ -132,26 +117,9 @@ class GDNLazyKernels:
                 _GDN_RECURRENT_DECODE_V2_SOURCE,
             )
         )
-        self._recurrent_prefill_kernel = (
-            recurrent_prefill_kernel
-            if recurrent_prefill_kernel is not None
-            else self._make_kernel(
-                "gdn_recurrent_prefill_v2",
-                [
-                    "q",
-                    "k",
-                    "v",
-                    "g",
-                    "beta",
-                    "state_in",
-                    "cu_seqlens",
-                    "slot_mapping",
-                    "num_requests",
-                ],
-                ["y", "state_out"],
-                _GDN_RECURRENT_PREFILL_V2_SOURCE,
-            )
-        )
+        if recurrent_prefill_kernel is None:
+            recurrent_prefill_kernel = recurrent_scan_kernel()
+        self._recurrent_prefill_kernel = recurrent_prefill_kernel
 
     @classmethod
     def shared(cls) -> GDNLazyKernels:
@@ -301,8 +269,8 @@ class GDNLazyKernels:
         y_out, state_updates = self._recurrent_decode_kernel(
             inputs=kernel_inputs,
             template=template,
-            grid=(_RECURRENT_SIMDGROUP_WIDTH, d_v, num_requests * n_hv),
-            threadgroup=(_RECURRENT_SIMDGROUP_WIDTH, request.threadgroup_dv, 1),
+            grid=(RECURRENT_SIMDGROUP_WIDTH, d_v, num_requests * n_hv),
+            threadgroup=(RECURRENT_SIMDGROUP_WIDTH, request.threadgroup_dv, 1),
             output_shapes=[(total_tokens, n_hv, d_v), (num_requests, n_hv, d_v, d_k)],
             output_dtypes=[request.output_dtype, state_in.dtype],
         )
@@ -351,59 +319,17 @@ class GDNLazyKernels:
             state_cache.apply_pending_recurrent_state(request.cache_idx)
         state_in = state_cache.recurrent_states[request.cache_idx]
         slot_ids_arr = mx.array(request.slot_ids, dtype=mx.int32)
-        cu_seqlens_arr = mx.array(request.cu_seqlens, dtype=mx.int32)
         kernel_dtype = request.compute_dtype or request.output_dtype
-        state_dtype = state_in.dtype
-
-        kernel_inputs = [
+        y_out, state_updates = recurrent_scan(
+            self._recurrent_prefill_kernel,
             request.q.reshape(total_tokens, n_hk, d_k).astype(kernel_dtype),
             request.k.reshape(total_tokens, n_hk, d_k).astype(kernel_dtype),
             request.v.reshape(total_tokens, n_hv, d_v).astype(kernel_dtype),
             request.g.reshape(total_tokens, n_hv),
             request.beta.reshape(total_tokens, n_hv).astype(kernel_dtype),
             state_in,
-            cu_seqlens_arr,
+            request.cu_seqlens,
             slot_ids_arr,
-            num_requests,
-        ]
-        use_packed_prefill = (
-            d_k == _RECURRENT_PREFILL_PACKED_KEY_HEAD_DIM
-            and d_v % _RECURRENT_PREFILL_PACKED_ROWS_PER_SIMDGROUP == 0
-        )
-        template = [
-            ("T", kernel_dtype),
-            ("StT", state_dtype),
-            ("Dk", d_k),
-            ("Dv", d_v),
-            ("Hk", n_hk),
-            ("Hv", n_hv),
-            ("Packed", use_packed_prefill),
-        ]
-        if use_packed_prefill:
-            grid = (
-                _RECURRENT_SIMDGROUP_WIDTH,
-                d_v // _RECURRENT_PREFILL_PACKED_ROWS_PER_SIMDGROUP,
-                num_requests * n_hv,
-            )
-            threadgroup = (
-                _RECURRENT_SIMDGROUP_WIDTH,
-                _RECURRENT_PREFILL_PACKED_THREADGROUP_DV,
-                1,
-            )
-        else:
-            grid = (_RECURRENT_SIMDGROUP_WIDTH, d_v, num_requests * n_hv)
-            threadgroup = (
-                _RECURRENT_SIMDGROUP_WIDTH,
-                _RECURRENT_PREFILL_THREADGROUP_DV,
-                1,
-            )
-        y_out, state_updates = self._recurrent_prefill_kernel(
-            inputs=kernel_inputs,
-            template=template,
-            grid=grid,
-            threadgroup=threadgroup,
-            output_shapes=[(total_tokens, n_hv, d_v), (num_requests, n_hv, d_v, d_k)],
-            output_dtypes=[kernel_dtype, state_dtype],
         )
         if request.defer_state_scatter:
             request.state_cache.set_pending_recurrent_state(

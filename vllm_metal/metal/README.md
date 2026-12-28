@@ -102,10 +102,11 @@ MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
 
 - [packed_conv.py](../attention/impls/packed_conv.py) loads `packed_conv1d.metal`
   with `utils.metal` for GDN prefill (SiLU) and LFM ShortConv (B and C gates).
+- [recurrent_scan.py](../attention/impls/recurrent_scan.py) loads `recurrent_scan.metal`
+  for GDN prefill. It packs eight value rows per SIMD group when the key dimension
+  is 128 and the value dimension is divisible by eight. Other shapes use one row.
 - [gdn_lazy.py](../attention/impls/gdn_lazy.py) loads
-  `gdn_recurrent_decode.metal` and `gdn_recurrent_prefill.metal`. Recurrent
-  prefill packs eight value rows per SIMD group when the key dimension is
-  128 and the value dimension is divisible by eight. Other shapes use one row.
+  `gdn_recurrent_decode.metal`.
 - [qsa.py](../attention/impls/qsa.py) uses `qsa_sparse_attention.metal` for
   attention over selected key groups.
 - [raw_block.py](../gguf/raw_block.py) uses `gguf_raw_block.metal` for
@@ -142,6 +143,6 @@ Inc.). `pagedattention.metal` also adapts portions of the
 `turboquant.metal`, `pagedattention_tiled.metal`, and `mla.metal` are
 vLLM-project Apache-2.0 sources. `pagedattention_nax.metal` adapts MLX's
 `steel_attention_nax` (MIT, © 2025 Apple Inc.).
-`gdn_recurrent_prefill.metal` adapts mlx-lm's packed recurrence layout
+`recurrent_scan.metal` adapts mlx-lm's packed recurrence layout
 (MIT, © 2025 Apple Inc.). `qsa_sparse_attention.metal` adapts mlx-vlm's indexed
 QSA kernel (MIT, © 2025 Prince Canuma).
