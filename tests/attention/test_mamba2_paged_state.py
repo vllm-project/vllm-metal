@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Mamba-2 wrapper contract: the unmodified mlx_lm mixer over paged state rows."""
+"""Mamba-2 wrapper contract: packed steps against the mlx_lm mixer."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from itertools import pairwise
 
 import mlx.core as mx
 import numpy as np
 import pytest
 from mlx_lm.models.cache import ArraysCache
 from mlx_lm.models.nemotron_h import ModelArgs, NemotronHMamba2Mixer
+from vllm.lora.layers import LoRAMapping
 
 from tests.stub_runner import NEMOTRON_H_TINY_ARGS, make_state_cache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
@@ -19,6 +21,8 @@ from vllm_metal.attention.context import (
     set_context,
 )
 from vllm_metal.attention.impls.mamba2 import Mamba2PagedStateWrapper
+from vllm_metal.v1.lora.layers import MLXLinearWithLoRA
+from vllm_metal.v1.lora.punica_wrapper import PunicaWrapperMLX
 
 _HIDDEN = 32
 
@@ -33,12 +37,19 @@ def _no_context() -> Iterator[None]:
 def _make_mixer(**overrides: object) -> NemotronHMamba2Mixer:
     mx.random.seed(0)
     mixer = NemotronHMamba2Mixer(ModelArgs(**{**NEMOTRON_H_TINY_ARGS, **overrides}))
+    # mlx_lm starts these as ones and zeros, which hides a wrong term or head.
+    mixer.D = 4 * mx.random.normal(mixer.D.shape)
+    if "bias" in mixer.conv1d:
+        mixer.conv1d.bias = mx.random.normal(mixer.conv1d.bias.shape)
     mx.eval(mixer.parameters())
     return mixer
 
 
 def _make_cache(
-    mixer: NemotronHMamba2Mixer, dtype: mx.Dtype, num_layers: int = 1
+    mixer: NemotronHMamba2Mixer,
+    dtype: mx.Dtype,
+    num_layers: int = 1,
+    state_dtype: mx.Dtype = mx.float32,
 ) -> PagedStateCache:
     return make_state_cache(
         num_layers=num_layers,
@@ -49,6 +60,7 @@ def _make_cache(
         value_head_dim=mixer.head_dim,
         key_head_dim=mixer.ssm_state_size,
         dtype=dtype,
+        recurrent_dtype=state_dtype,
     )
 
 
@@ -61,25 +73,25 @@ def _reference(
     return out, cache
 
 
-def _stacked(caches: list[ArraysCache]) -> ArraysCache:
-    """Batch per-request caches the way mlx_lm would run them together."""
-    batched = ArraysCache(size=2)
-    batched[0] = mx.concatenate([c[0] for c in caches], axis=0)
-    batched[1] = mx.concatenate([c[1] for c in caches], axis=0)
-    return batched
+def _assert_close(actual: mx.array, expected: mx.array, tol: float) -> None:
+    np.testing.assert_allclose(
+        np.array(actual.astype(mx.float32)),
+        np.array(expected.astype(mx.float32)),
+        rtol=tol,
+        atol=tol,
+    )
 
 
 def _tokens(num_tokens: int, dtype: mx.Dtype = mx.float32) -> mx.array:
     return mx.random.normal((1, num_tokens, _HIDDEN)).astype(dtype)
 
 
-def _set_step(cu_seqlens: list[int], slots: list[int], num_decode: int) -> None:
+def _set_step(cu_seqlens: list[int], slots: list[int]) -> None:
     set_context(
         PagedAttentionContext(
             slot_mapping=[0] * cu_seqlens[-1],
             cu_seqlens=cu_seqlens,
-            state_slot_mapping=slots,
-            num_decode_requests=num_decode,
+            state_group_slot_mappings=(slots,),
         )
     )
 
@@ -91,118 +103,112 @@ def _pool_rows(
 
 
 class TestMamba2PagedStateWrapper:
-    def test_prefill_runs_each_request_on_its_own_slot(self) -> None:
-        mixer = _make_mixer()
-        cache = _make_cache(mixer, mx.float32)
-        wrapper = Mamba2PagedStateWrapper(mixer, 0, 0, cache)
-        first, second = _tokens(5), _tokens(7)
-        ref_first, ref_first_cache = _reference(mixer, first)
-        ref_second, ref_second_cache = _reference(mixer, second)
-        _set_step([0, 5, 12], [2, 0], num_decode=0)
-
-        out = wrapper(mx.concatenate([first, second], axis=1))
-        mx.eval(out)
-
-        assert mx.array_equal(out[:, :5], ref_first)
-        assert mx.array_equal(out[:, 5:], ref_second)
-        conv, ssm = _pool_rows(cache, 2)
-        assert mx.array_equal(conv, ref_first_cache[0][0])
-        assert mx.array_equal(ssm, ref_first_cache[1][0])
-        conv, ssm = _pool_rows(cache, 0)
-        assert mx.array_equal(conv, ref_second_cache[0][0])
-        assert mx.array_equal(ssm, ref_second_cache[1][0])
-        untouched_conv, untouched_ssm = _pool_rows(cache, 1)
-        assert not np.any(np.array(untouched_conv))
-        assert not np.any(np.array(untouched_ssm))
-
     @pytest.mark.parametrize(
-        ("cu_seqlens", "slots", "expected_calls"),
+        ("state_size", "dtype", "state_dtype", "use_conv_bias"),
         [
-            ([0, 1, 2], [2, 0], [(2, 1, _HIDDEN)]),
-            ([0, 1, 2, 6], [2, 0, 1], [(2, 1, _HIDDEN), (1, 4, _HIDDEN)]),
+            (32, mx.float32, mx.float32, True),
+            (32, mx.float32, mx.float32, False),
+            (128, mx.float32, mx.float32, True),
+            (128, mx.bfloat16, mx.float32, True),
+            (128, mx.bfloat16, mx.bfloat16, True),
         ],
-        ids=["decode_only", "with_prefill"],
+        ids=["generic", "no_conv_bias", "packed", "packed_bf16", "packed_bf16_state"],
     )
-    def test_decode_runs_all_requests_as_one_batch(
+    def test_packed_steps_match_one_request_at_a_time(
         self,
-        monkeypatch: pytest.MonkeyPatch,
-        cu_seqlens: list[int],
-        slots: list[int],
-        expected_calls: list[tuple[int, ...]],
+        state_size: int,
+        dtype: mx.Dtype,
+        state_dtype: mx.Dtype,
+        use_conv_bias: bool,
     ) -> None:
-        mixer = _make_mixer()
+        mixer = _make_mixer(ssm_state_size=state_size, use_conv_bias=use_conv_bias)
+        mixer.set_dtype(dtype)
+        cache = _make_cache(mixer, dtype, state_dtype=state_dtype)
+        wrapper = Mamba2PagedStateWrapper(mixer, 0, 0, cache)
+        references = {slot: ArraysCache(size=2) for slot in range(3)}
+        steps = [
+            ([0, 5, 12], [2, 0]),  # two prompts
+            ([0, 1, 5, 7], [2, 0, 1]),  # decode, second chunk, new prompt
+            ([0, 1, 2, 3], [1, 2, 0]),  # decode only
+            ([0, 1, 2, 3], [1, 2, 0]),  # same requests: reads the pending rows
+        ]
+        inputs, expected, outputs = [], [], []
+        for cu_seqlens, slots in steps:
+            x = _tokens(cu_seqlens[-1], dtype)
+            inputs.append(x)
+            for slot, (start, end) in zip(slots, pairwise(cu_seqlens), strict=True):
+                expected.append(_reference(mixer, x[:, start:end], references[slot])[0])
+
+        for x, step in zip(inputs, steps, strict=True):
+            _set_step(*step)
+            outputs.append(wrapper(x))
+            mx.eval(outputs)
+        cache.apply_pending_states()
+
+        tol = 1e-5 if dtype == mx.float32 else 2e-2
+        _assert_close(
+            mx.concatenate(outputs, axis=1), mx.concatenate(expected, axis=1), tol
+        )
+        for slot, reference in references.items():
+            conv, ssm = _pool_rows(cache, slot)
+            _assert_close(conv, reference[0][0], tol)
+            _assert_close(ssm, reference[1][0], tol)
+
+    def test_bf16_model_keeps_decay_in_float32(self) -> None:
+        mixer = _make_mixer(ssm_state_size=128)
+        # A time step near 1e-3 gives a decay that bf16 rounds to one.
+        mixer.dt_bias = mx.full(mixer.dt_bias.shape, -7.0)
         mixer.set_dtype(mx.bfloat16)
         cache = _make_cache(mixer, mx.bfloat16)
         wrapper = Mamba2PagedStateWrapper(mixer, 0, 0, cache)
-        first, second = _tokens(5, mx.bfloat16), _tokens(7, mx.bfloat16)
-        _, ref_first_cache = _reference(mixer, first)
-        _, ref_second_cache = _reference(mixer, second)
-        _set_step([0, 5, 12], [2, 0], num_decode=0)
-        wrapper(mx.concatenate([first, second], axis=1))
-        x = _tokens(cu_seqlens[-1], mx.bfloat16)
-        # mlx_lm batches decode rows through one call, and MLX's batched GEMM
-        # rounds differently from single rows, so the reference is that batch.
-        ref_cache = _stacked([ref_first_cache, ref_second_cache])
-        ref_out, ref_cache = _reference(mixer, x[:, :2].swapaxes(0, 1), ref_cache)
-        _set_step(cu_seqlens, slots, num_decode=2)
-        calls: list[tuple[int, ...]] = []
-        real_call = NemotronHMamba2Mixer.__call__
+        prompt = _tokens(256, mx.bfloat16)
+        _, reference = _reference(mixer, prompt)
+        _set_step([0, 256], [0])
 
-        def spy(self, x, mask=None, cache=None):
-            calls.append(tuple(x.shape))
-            return real_call(self, x, mask=mask, cache=cache)
+        mx.eval(wrapper(prompt))
+        cache.apply_pending_states()
 
-        monkeypatch.setattr(NemotronHMamba2Mixer, "__call__", spy)
+        _, ssm = _pool_rows(cache, 0)
+        _assert_close(ssm, reference[1][0], 2e-2)
 
-        out = wrapper(x)
-        mx.eval(out)
-
-        assert calls == expected_calls
-        assert mx.array_equal(out[:, :2], ref_out.swapaxes(0, 1))
-        conv, ssm = _pool_rows(cache, 2)
-        assert mx.array_equal(conv, ref_cache[0][0])
-        assert mx.array_equal(ssm, ref_cache[1][0])
-        conv, ssm = _pool_rows(cache, 0)
-        assert mx.array_equal(conv, ref_cache[0][1])
-        assert mx.array_equal(ssm, ref_cache[1][1])
-
-    def test_mixed_step_keeps_packed_output_order(self) -> None:
+    def test_repeated_requests_do_not_write_the_pool(self) -> None:
         mixer = _make_mixer()
         cache = _make_cache(mixer, mx.float32)
         wrapper = Mamba2PagedStateWrapper(mixer, 0, 0, cache)
-        resident = _tokens(5)
-        _, ref_resident_cache = _reference(mixer, resident)
-        _set_step([0, 5], [2], num_decode=0)
-        wrapper(resident)
-        step, fresh = _tokens(1), _tokens(4)
-        ref_step, _ = _reference(mixer, step, ref_resident_cache)
-        ref_fresh, _ = _reference(mixer, fresh)
-        _set_step([0, 1, 5], [2, 1], num_decode=1)
+        _set_step([0, 1, 2], [2, 0])
 
-        out = wrapper(mx.concatenate([step, fresh], axis=1))
-        mx.eval(out)
+        for _ in range(2):
+            mx.eval(wrapper(_tokens(2)))
 
-        assert mx.array_equal(out[:, :1], ref_step)
-        assert mx.array_equal(out[:, 1:], ref_fresh)
+        assert cache.has_pending_recurrent_state(0)
+        assert not np.any(np.array(cache.recurrent_states[0]))
 
-    def test_chunked_prefill_resumes_from_pool_state(self) -> None:
-        mixer = _make_mixer()
-        cache = _make_cache(mixer, mx.float32)
-        wrapper = Mamba2PagedStateWrapper(mixer, 0, 0, cache)
-        prompt = _tokens(12)
-        ref_out, ref_cache = _reference(mixer, prompt)
+    def test_lora_projections_follow_each_request(self) -> None:
+        mixer, base, adapted = _make_mixer(), _make_mixer(), _make_mixer()
+        routing = PunicaWrapperMLX(max_loras=1)
+        for name in ("in_proj", "out_proj"):
+            layer = MLXLinearWithLoRA(
+                getattr(mixer, name), max_loras=1, max_lora_rank=2, dtype=mx.float32
+            )
+            lora_a = mx.random.normal((2, layer.input_size))
+            lora_b = 0.1 * mx.random.normal((layer.output_size, 2))
+            layer.set_lora(0, lora_a, lora_b)
+            layer.set_mapping(routing)
+            setattr(mixer, name, layer)
+            merged = getattr(adapted, name)
+            merged.weight = merged.weight + lora_b @ lora_a
+        routing.update_metadata(
+            LoRAMapping(index_mapping=(1,) * 5 + (0,) * 7, prompt_mapping=(1, 0)),
+            lora_index_to_id=[1],
+        )
+        wrapper = Mamba2PagedStateWrapper(mixer, 0, 0, _make_cache(mixer, mx.float32))
+        first, second = _tokens(5), _tokens(7)
+        expected = [_reference(adapted, first)[0], _reference(base, second)[0]]
+        _set_step([0, 5, 12], [2, 0])
 
-        _set_step([0, 7], [1], num_decode=0)
-        head = wrapper(prompt[:, :7])
-        _set_step([0, 5], [1], num_decode=0)
-        tail = wrapper(prompt[:, 7:])
-        out = mx.concatenate([head, tail], axis=1)
-        mx.eval(out)
+        out = wrapper(mx.concatenate([first, second], axis=1))
 
-        conv, ssm = _pool_rows(cache, 1)
-        assert mx.array_equal(conv, ref_cache[0][0])
-        assert np.allclose(np.array(ssm), np.array(ref_cache[1][0]), atol=1e-6)
-        assert np.allclose(np.array(out), np.array(ref_out), atol=1e-5)
+        _assert_close(out, mx.concatenate(expected, axis=1), 1e-5)
 
     def test_no_context_delegates_to_the_mixer_unchanged(self) -> None:
         mixer = _make_mixer()
@@ -218,19 +224,6 @@ class TestMamba2PagedStateWrapper:
         assert not np.any(np.array(cache.conv_states[0]))
         assert not np.any(np.array(cache.recurrent_states[0]))
 
-    def test_paged_path_never_forwards_the_model_mask(self) -> None:
-        mixer = _make_mixer()
-        cache = _make_cache(mixer, mx.float32)
-        wrapper = Mamba2PagedStateWrapper(mixer, 0, 0, cache)
-        prompt = _tokens(6)
-        ref_out, _ = _reference(mixer, prompt)
-        _set_step([0, 6], [0], num_decode=0)
-
-        out = wrapper(prompt, mask="causal")
-        mx.eval(out)
-
-        assert mx.array_equal(out, ref_out)
-
     def test_rebind_state_cache_repoints_the_pool_and_ordinal(self) -> None:
         mixer = _make_mixer()
         old_cache = _make_cache(mixer, mx.float32)
@@ -238,14 +231,16 @@ class TestMamba2PagedStateWrapper:
         wrapper = Mamba2PagedStateWrapper(mixer, 0, 0, old_cache)
         prompt = _tokens(3)
         _, ref_cache = _reference(mixer, prompt)
-        _set_step([0, 3], [1], num_decode=0)
+        _set_step([0, 3], [1])
 
         wrapper.rebind_state_cache(new_cache, cache_idx=1)
         mx.eval(wrapper(prompt))
+        for state_cache in (old_cache, new_cache):
+            state_cache.apply_pending_states()
 
         conv, ssm = _pool_rows(new_cache, 1, cache_idx=1)
-        assert mx.array_equal(conv, ref_cache[0][0])
-        assert mx.array_equal(ssm, ref_cache[1][0])
+        _assert_close(conv, ref_cache[0][0], 1e-5)
+        _assert_close(ssm, ref_cache[1][0], 1e-5)
         assert not np.any(np.array(new_cache.recurrent_states[0]))
         assert not np.any(np.array(old_cache.recurrent_states[0]))
 
@@ -253,8 +248,8 @@ class TestMamba2PagedStateWrapper:
         mixer = _make_mixer(ssm_state_size=48)
         cache = _make_cache(mixer, mx.float32)
         expected = (
-            "Mamba-2 paged decode at layer 3 requires ssm_state_size to be a "
-            "multiple of 32, got ssm_state_size=48."
+            "Mamba-2 ssm_state_size 48 at layer 3 is unsupported: the Metal "
+            "recurrent kernels need a positive multiple of 32, at most 256."
         )
 
         with pytest.raises(NotImplementedError) as excinfo:

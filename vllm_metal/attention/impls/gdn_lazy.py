@@ -330,6 +330,7 @@ class GDNLazyKernels:
             state_in,
             request.cu_seqlens,
             slot_ids_arr,
+            read_back=True,
         )
         if request.defer_state_scatter:
             request.state_cache.set_pending_recurrent_state(

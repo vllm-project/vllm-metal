@@ -40,6 +40,7 @@ if (tid < output_threads) {
     }
 
     T conv = static_cast<T>(acc);
+    if constexpr (Biased) conv += T(bias[c]);
     if constexpr (Gated) {
         output[tid] = conv * T(input[token_idx * input_width + CONV_DIM + c]);
     } else {

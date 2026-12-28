@@ -1,52 +1,51 @@
 # SPDX-License-Identifier: Apache-2.0
 """Mamba-2 mixers on paged recurrent state.
 
-The wrapper drives the unmodified mlx_lm mixer and hands it a per-step
-``ArraysCache`` stand-in whose reads and writes address rows of the shared
-state pools, so mlx_lm keeps owning the conv and SSM math.
+The projections and the norm are the mlx_lm mixer's own. The convolution and the
+state update run once per step over every request, whatever its length.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from functools import partial
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_lm.models.ssm import compute_dt
 
-from vllm_metal.attention.caches.state_cache import (
-    PagedStateCache,
-    StateSlotArraysCache,
+from vllm_metal.attention.caches.state_cache import PagedStateCache
+from vllm_metal.attention.context import get_context
+from vllm_metal.attention.impls.packed_conv import packed_conv, packed_conv_kernel
+from vllm_metal.attention.impls.recurrent_scan import (
+    recurrent_scan,
+    recurrent_scan_kernel,
+    supports_recurrent_key_head_dim,
 )
-from vllm_metal.attention.context import PagedAttentionContext, get_context
-
-# mlx_lm's single-token ssm_update kernel covers this many state columns per
-# thread; a state width off that grid is left unwritten.
-_SSM_KERNEL_STATE_COLUMNS = 32
 
 
 def is_mamba2_mixer(module: nn.Module) -> bool:
     """Return True for an mlx_lm Mamba-2 mixer.
 
-    Matches the surface the wrapper reads (``conv1d`` and ``ssm_state_size``),
-    which GDN modules do not carry.
+    Matches ``conv1d`` and ``ssm_state_size``, which GDN modules do not carry
+    together.
     """
     return hasattr(module, "conv1d") and hasattr(module, "ssm_state_size")
 
 
-@dataclass(frozen=True, slots=True)
-class _Mamba2Step:
-    cu_seqlens: list[int]
-    slot_ids: list[int]
-    num_requests: int
-    num_decode_requests: int
+@partial(mx.compile, shapeless=True)
+def _dt_and_decay(
+    dt: mx.array,
+    dt_bias: mx.array,
+    a_log: mx.array,
+    time_step_limit: tuple[float, float],
+) -> tuple[mx.array, mx.array]:
+    dt = compute_dt(dt, dt_bias, time_step_limit)
+    return dt, mx.exp(-mx.exp(a_log.astype(mx.float32)) * dt)
 
 
 class Mamba2PagedStateWrapper(nn.Module):
     """Runs an mlx_lm Mamba-2 mixer against per-request rows of the state pools.
 
-    Decode rows run as one batch gathered by slot; prefills run one request at a
-    time (the SSD path keeps one state per batch row and mlx_lm's Nemotron-H mixer
-    drops ``lengths`` before ``ssm_update``).
     Without a ``PagedAttentionContext`` the call delegates to the mixer as is.
     """
 
@@ -61,7 +60,6 @@ class Mamba2PagedStateWrapper(nn.Module):
         self._validate_ssm_state_size(inner, layer_idx)
         state_cache.require_mixer_dtype(inner.conv1d.weight.dtype, layer_idx=layer_idx)
         object.__setattr__(self, "_inner", inner)
-        object.__setattr__(self, "_mamba2_layer_idx", layer_idx)
         object.__setattr__(self, "_mamba2_cache_idx", cache_idx)
         object.__setattr__(self, "_mamba2_state_cache", state_cache)
 
@@ -81,59 +79,62 @@ class Mamba2PagedStateWrapper(nn.Module):
         ctx = get_context()
         if ctx is None:
             return self._inner(x, mask=mask, cache=cache)
-        step = self._prepare_step(ctx)
-        # Decode rows are packed first, one token each, so they run as one batch.
-        num_decode = step.num_decode_requests
-        outputs = []
-        if num_decode:
-            outputs.append(
-                self._run_decode(x[:, :num_decode], step.slot_ids[:num_decode])
-            )
-        for request_idx in range(num_decode, step.num_requests):
-            start, end = step.cu_seqlens[request_idx : request_idx + 2]
-            outputs.append(
-                self._run_prefill(x[:, start:end], step.slot_ids[request_idx])
-            )
-        return mx.concatenate(outputs, axis=1)
-
-    def _prepare_step(self, ctx: PagedAttentionContext) -> _Mamba2Step:
         cu_seqlens = ctx.cu_seqlens
         if cu_seqlens is None or len(cu_seqlens) < 2:
             raise RuntimeError("Mamba-2 wrapper requires cu_seqlens in context")
-        num_requests = len(cu_seqlens) - 1
-        slot_ids = self._mamba2_state_cache.step_slot_ids(
-            ctx, self._mamba2_cache_idx, num_requests
-        )
-        return _Mamba2Step(
-            cu_seqlens=cu_seqlens,
-            slot_ids=slot_ids,
-            num_requests=num_requests,
-            num_decode_requests=ctx.num_decode_requests,
-        )
+        inner = self._inner
+        state_cache, cache_idx = self._mamba2_state_cache, self._mamba2_cache_idx
+        slot_ids = state_cache.step_slot_ids(ctx, cache_idx, len(cu_seqlens) - 1)
+        slots = mx.array(slot_ids, dtype=mx.int32)
 
-    def _run_decode(self, x: mx.array, slot_ids: list[int]) -> mx.array:
-        cache = self._slot_cache(mx.array(slot_ids, dtype=mx.int32))
-        y = self._inner(x.swapaxes(0, 1), mask=None, cache=cache)
-        cache.flush()
-        return y.swapaxes(0, 1)
-
-    def _run_prefill(self, x: mx.array, slot_id: int) -> mx.array:
-        # The slice is one unpadded request, so the mixer needs no mask.
-        cache = self._slot_cache(mx.array([slot_id], dtype=mx.int32))
-        y = self._inner(x, mask=None, cache=cache)
-        cache.flush()
-        return y
-
-    def _slot_cache(self, slot_ids: mx.array) -> StateSlotArraysCache:
-        return StateSlotArraysCache(
-            self._mamba2_state_cache, self._mamba2_cache_idx, slot_ids
+        gate, conv_input, dt = mx.split(
+            inner.in_proj(x),
+            [inner.intermediate_size, inner.intermediate_size + inner.conv_dim],
+            axis=-1,
         )
+        conv_output, conv_rows = packed_conv(
+            packed_conv_kernel(),
+            conv_input,
+            state_cache.conv_states[cache_idx],
+            inner.conv1d.weight,
+            cu_seqlens,
+            slots,
+            gated=False,
+            bias=inner.conv1d.get("bias"),
+        )
+        state_cache.write_conv_rows(cache_idx, conv_rows, slots)
+        tokens, groups, state_size = x.shape[1], inner.n_groups, inner.ssm_state_size
+        value, b, c = mx.split(
+            conv_output,
+            [inner.intermediate_size, inner.intermediate_size + groups * state_size],
+            axis=-1,
+        )
+        dt, decay = _dt_and_decay(dt, inner.dt_bias, inner.A_log, inner.time_step_limit)
+        view = state_cache.recurrent_state_for_decode(cache_idx, slot_ids)
+        y, state_rows = recurrent_scan(
+            recurrent_scan_kernel(),
+            q=c.reshape(tokens, groups, state_size),
+            k=b.reshape(tokens, groups, state_size),
+            v=value.reshape(tokens, inner.num_heads, inner.head_dim),
+            g=decay[0],
+            beta=dt[0],
+            state=view.state,
+            boundaries=cu_seqlens,
+            slots=view.state_slot_ids,
+            read_back=False,
+            skip=inner.D,
+        )
+        # These rows supersede the ones just read. Drop those first, or the setter
+        # writes them to the pool.
+        state_cache.clear_pending_recurrent_state(cache_idx)
+        state_cache.set_pending_recurrent_state(cache_idx, slot_ids, state_rows)
+        return inner.out_proj(inner.norm(y.reshape(gate.shape), gate))
 
     @staticmethod
     def _validate_ssm_state_size(inner: nn.Module, layer_idx: int) -> None:
-        if inner.ssm_state_size % _SSM_KERNEL_STATE_COLUMNS != 0:
+        if not supports_recurrent_key_head_dim(inner.ssm_state_size):
             raise NotImplementedError(
-                f"Mamba-2 paged decode at layer {layer_idx} requires ssm_state_size "
-                f"to be a multiple of {_SSM_KERNEL_STATE_COLUMNS}, got "
-                f"ssm_state_size={inner.ssm_state_size}."
+                f"Mamba-2 ssm_state_size {inner.ssm_state_size} at layer {layer_idx} "
+                "is unsupported: the Metal recurrent kernels need a positive multiple "
+                "of 32, at most 256."
             )

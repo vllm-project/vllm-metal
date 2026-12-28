@@ -20,9 +20,15 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
+// Scan of a packed step, one per request and value head:
+//   state *= g;  state += beta * (v - state * k) * k;  y = state * q
+// Mamba-2 is the same scan (k = B, q = C, v = x, beta = dt) without the
+// state * k term (ReadBack) and with skip * v added to y (HasSkip).
+//
 // Template params: T (compute/output dtype), StT (state dtype), Dk, Dv, Hk,
-// Hv, Packed (eight value rows per SIMD-group instead of one).
-// Inputs: q, k, v, g, beta, state_in, cu_seqlens, slot_mapping, num_requests
+// Hv, Packed (eight value rows per SIMD-group instead of one), ReadBack, HasSkip.
+// Inputs: q, k, v, g, beta, state_in, cu_seqlens, slot_mapping, num_requests,
+// skip (read with HasSkip only)
 // Outputs: y, state_out
 // Generic grid: (32, Dv, num_requests * Hv), threadgroup: (32, 4, 1)
 // Packed grid: (32, Dv / 8, num_requests * Hv), threadgroup: (32, 2, 1)
@@ -99,7 +105,8 @@ for (int t = 0; t < seq_len; ++t) {
         }
         part[pb] = acc;
     }
-    float kv_mem = reduce_partials(part);
+    float kv_mem = 0.0f;
+    if constexpr (ReadBack) kv_mem = reduce_partials(part);
     float delta = (static_cast<float>(v_[dv_idx]) - kv_mem)
                   * static_cast<float>(beta_[hv_idx]);
 
@@ -113,6 +120,9 @@ for (int t = 0; t < seq_len; ++t) {
         part[pb] = acc;
     }
     float out = reduce_partials(part);
+    if constexpr (HasSkip) {
+        out += static_cast<float>(skip[hv_idx]) * static_cast<float>(v_[dv_idx]);
+    }
     if (lane_in_row == 0) {
         y_[dv_idx] = static_cast<T>(out);
     }

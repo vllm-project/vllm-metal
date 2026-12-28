@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Scan of recurrent state rows over a packed step, for GDN prefill."""
+"""Scan of recurrent state rows over a packed step, for GDN prefill and Mamba-2."""
 
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ def recurrent_scan_kernel() -> Any:
             "cu_seqlens",
             "slot_mapping",
             "num_requests",
+            "skip",
         ],
         output_names=["y", "state_out"],
         source=_read_v2_metal_source("recurrent_scan.metal"),
@@ -63,8 +64,15 @@ def recurrent_scan(
     state: mx.array,
     boundaries: list[int],
     slots: mx.array,
+    *,
+    read_back: bool,
+    skip: mx.array | None = None,
 ) -> tuple[mx.array, mx.array]:
-    """Return the outputs and one replacement state per active slot."""
+    """Return the outputs and one replacement state per active slot.
+
+    GDN subtracts what the state already holds for the key (``read_back``).
+    Mamba-2 does not, and adds ``skip * v`` to the output.
+    """
     _, key_heads, key_dim = q.shape
     _, value_heads, value_dim = v.shape
     count = slots.size
@@ -82,6 +90,7 @@ def recurrent_scan(
             mx.array(boundaries, dtype=mx.int32),
             mx.contiguous(slots),
             count,
+            beta if skip is None else skip,  # unread without a skip
         ],
         template=[
             ("T", v.dtype),
@@ -91,6 +100,8 @@ def recurrent_scan(
             ("Hk", key_heads),
             ("Hv", value_heads),
             ("Packed", packed),
+            ("ReadBack", read_back),
+            ("HasSkip", skip is not None),
         ],
         grid=(
             RECURRENT_SIMDGROUP_WIDTH,
