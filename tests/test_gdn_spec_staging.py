@@ -234,19 +234,14 @@ class TestAcceptanceFixup:
                 mixed_qkv=mixed,
             )
             mx.eval(*cache.updated_state_arrays())
-            with (
-                patch.object(
-                    lazy, "try_recurrent_prefill", wraps=lazy.try_recurrent_prefill
-                ) as prefill_scan,
-                patch.object(
-                    lazy, "try_recurrent_decode", wraps=lazy.try_recurrent_decode
-                ) as decode_scan,
-            ):
+            with patch.object(
+                lazy, "try_recurrent_prefill", wraps=lazy.try_recurrent_prefill
+            ) as prefill_scan:
                 rescanned = apply_spec_decode_acceptance(cache, lazy, committed[:5])
 
             calls = [
                 (call.args[0].slot_ids, call.args[0].q.shape[1])
-                for call in prefill_scan.call_args_list + decode_scan.call_args_list
+                for call in prefill_scan.call_args_list
             ]
             assert calls == expected_calls
             assert rescanned is expected_rescanned

@@ -157,15 +157,6 @@ class PagedStateCache:
         self.pending_conv_states[layer_idx] = state_updates
         self.pending_conv_slot_ids[layer_idx] = list(slot_ids)
 
-    def pending_conv_state(
-        self, layer_idx: int, slot_ids: list[int]
-    ) -> mx.array | None:
-        """Return pending compact conv state when it exactly matches *slot_ids*."""
-        pending_slots = self.pending_conv_slot_ids[layer_idx]
-        if pending_slots != slot_ids:
-            return None
-        return self.pending_conv_states[layer_idx]
-
     def clear_pending_conv_state(self, layer_idx: int) -> None:
         """Drop compact conv updates after they have been consumed."""
         self.pending_conv_states[layer_idx] = None
@@ -184,15 +175,6 @@ class PagedStateCache:
             self.apply_pending_recurrent_state(layer_idx)
         self.pending_recurrent_states[layer_idx] = state_updates
         self.pending_recurrent_slot_ids[layer_idx] = list(slot_ids)
-
-    def pending_recurrent_state(
-        self, layer_idx: int, slot_ids: list[int]
-    ) -> mx.array | None:
-        """Return pending compact state when it exactly matches *slot_ids*."""
-        pending_slots = self.pending_recurrent_slot_ids[layer_idx]
-        if pending_slots != slot_ids:
-            return None
-        return self.pending_recurrent_states[layer_idx]
 
     def clear_pending_recurrent_state(self, layer_idx: int) -> None:
         """Drop compact recurrent updates after they have been consumed."""
@@ -265,11 +247,6 @@ class PagedStateCache:
             layer_idx, pending_state, mx.array(pending_slots, dtype=mx.int32)
         )
         self.clear_pending_recurrent_state(layer_idx)
-
-    def apply_pending_recurrent_states(self) -> None:
-        """Scatter all deferred recurrent updates into stable state pools."""
-        for layer_idx in range(self.num_layers):
-            self.apply_pending_recurrent_state(layer_idx)
 
     def discard_pending_states(self) -> None:
         for pending in (

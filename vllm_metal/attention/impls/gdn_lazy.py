@@ -259,7 +259,7 @@ class GDNLazyKernels:
 
         state_cache = request.state_cache
         # The kernel writes each slot from its own threads: slots must be
-        # distinct, which AlignStateManager.step_slot_ids guarantees.
+        # distinct, which PagedStateCache.step_slot_ids guarantees.
         state_cache.require_allocated_slots(request.slot_ids)
         # A prefill or spec-decode step may have parked this layer's state.
         state_cache.apply_pending_recurrent_state(request.cache_idx)

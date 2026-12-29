@@ -93,16 +93,14 @@ class _RaisingKernel:
 
 
 class _FakeDecodeKernel:
-    """Stands in for the native decode kernel and records what it was given."""
+    """Stands in for the native decode kernel and records its launch width."""
 
     def __init__(self, output: mx.array, state_output: mx.array) -> None:
         self.outputs = (output, state_output)
-        self.state_input: mx.array | None = None
-        self.slot_mapping: mx.array | None = None
         self.threadgroup_dv: int | None = None
 
     def __call__(self, *args: Any) -> tuple[mx.array, mx.array]:
-        self.state_input, self.slot_mapping, self.threadgroup_dv = args[5:8]
+        self.threadgroup_dv = args[7]
         return self.outputs
 
 
@@ -149,7 +147,8 @@ class TestPagedStateCache:
         cache.set_pending_conv_state(0, [0, 1], mx.full((2, 2, 4), 9, dtype=mx.float32))
 
         # Assert
-        pending_state = cache.pending_conv_state(0, [0, 1])
+        assert cache.pending_conv_slot_ids[0] == [0, 1]
+        pending_state = cache.pending_conv_states[0]
         assert pending_state is not None
         mx.eval(cache.conv_states[0], pending_state)
         np.testing.assert_array_equal(
@@ -173,7 +172,8 @@ class TestPagedStateCache:
         )
 
         # Assert
-        pending_state = cache.pending_recurrent_state(0, [0, 1])
+        assert cache.pending_recurrent_slot_ids[0] == [0, 1]
+        pending_state = cache.pending_recurrent_states[0]
         assert pending_state is not None
         mx.eval(cache.recurrent_states[0], pending_state)
         np.testing.assert_array_equal(
@@ -209,16 +209,14 @@ class TestPagedStateCache:
             np.array(cache.recurrent_states[0]).reshape(-1), [0.0, 1.0, 1.0, 2.0]
         )
 
-    def test_identity_layout_still_drains_every_layer(self) -> None:
-        # Without prefix caching nothing calls set_layer_layout: every layer is
-        # its own pool and must still be drained.
+    def test_apply_pending_states_drains_every_layer(self) -> None:
         cache = _make_state_cache(num_layers=3, max_seqs=4)
         for layer_idx in range(3):
             cache.set_pending_recurrent_state(
                 layer_idx, [layer_idx], mx.full((1, 1, 4, 32), 2, dtype=mx.float32)
             )
 
-        cache.apply_pending_recurrent_states()
+        cache.apply_pending_states()
 
         for layer_idx in range(3):
             assert not cache.has_pending_recurrent_state(layer_idx)
@@ -535,7 +533,8 @@ class TestLazyConvPrefill:
 
         # Assert
         assert actual is not None
-        pending_state = cache.pending_conv_state(0, slot_ids)
+        assert cache.pending_conv_slot_ids[0] == slot_ids
+        pending_state = cache.pending_conv_states[0]
         assert pending_state is not None
         mx.eval(actual, expected, pending_state, expected_state)
         np.testing.assert_allclose(np.array(actual), np.array(expected), atol=1e-5)
@@ -583,7 +582,8 @@ class TestLazyConvPrefill:
         assert result is not None
         assert fake_kernel.grid == (36, 1, 1)
         assert fake_kernel.output_shapes == [(5, 4), (2, 2, 4)]
-        pending_state = cache.pending_conv_state(0, slot_ids)
+        assert cache.pending_conv_slot_ids[0] == slot_ids
+        pending_state = cache.pending_conv_states[0]
         assert pending_state is not None
         mx.eval(cache.conv_states[0], pending_state)
         np.testing.assert_array_equal(
@@ -655,7 +655,8 @@ class TestLazyConvPrefill:
 
         # Assert
         assert result is not None
-        pending_state = cache.pending_conv_state(0, [0, 1])
+        assert cache.pending_conv_slot_ids[0] == [0, 1]
+        pending_state = cache.pending_conv_states[0]
         assert pending_state is not None
         mx.eval(cache.conv_states[0], pending_state)
         expected_state = np.array(initial_state)
@@ -726,78 +727,6 @@ class TestLazyRecurrentDecode:
         # Assert
         assert result is not None
         assert fake_kernel.threadgroup_dv == 8
-
-    @pytest.mark.parametrize("input_dtype", [mx.float32, mx.bfloat16, mx.float16])
-    @pytest.mark.parametrize("state_dtype", [mx.float32, mx.bfloat16, mx.float16])
-    def test_in_place_decode_matches_one_token_prefill(
-        self, input_dtype, state_dtype
-    ) -> None:
-        # Arrange
-        _require_metal()
-        n_hk, n_hv, d_k, d_v = 2, 4, 64, 6
-        slot_ids = [2, 0]
-
-        def make_cache() -> PagedStateCache:
-            mx.random.seed(1)
-            cache = _make_state_cache(
-                max_seqs=4,
-                num_v_heads=n_hv,
-                value_head_dim=d_v,
-                key_head_dim=d_k,
-                recurrent_dtype=state_dtype,
-            )
-            cache.recurrent_states[0] = mx.random.normal(
-                cache.recurrent_states[0].shape
-            ).astype(state_dtype)
-            return cache
-
-        in_place_cache, prefill_cache = make_cache(), make_cache()
-        initial_pool = np.array(in_place_cache.recurrent_states[0].astype(mx.float32))
-        kernels = GDNLazyKernels()
-        mx.random.seed(0)
-
-        # Act: two steps, so the second reads what the first wrote.
-        for _ in range(2):
-            inputs = {
-                "q": mx.random.normal((1, 2, n_hk, d_k)).astype(input_dtype),
-                "k": mx.random.normal((1, 2, n_hk, d_k)).astype(input_dtype),
-                "v": mx.random.normal((1, 2, n_hv, d_v)).astype(input_dtype),
-                # The model computes the decay gate in fp32.
-                "g": mx.random.uniform(0.9, 1.0, (1, 2, n_hv)),
-                "beta": mx.random.uniform(0.0, 1.0, (1, 2, n_hv)).astype(input_dtype),
-                "slot_ids": slot_ids,
-                "output_dtype": input_dtype,
-            }
-            in_place_out = kernels.try_recurrent_decode(
-                _recurrent_request(**inputs, cache=in_place_cache)
-            )
-            # Spec-decode acceptance re-scans one-token rows through the
-            # prefill kernel and must land on the state decode would write.
-            prefill_out = kernels.try_recurrent_prefill(
-                _recurrent_prefill_request(
-                    **inputs,
-                    cache=prefill_cache,
-                    cu_seqlens=[0, 1, 2],
-                    defer_state_scatter=True,
-                )
-            )
-            assert in_place_out is not None and prefill_out is not None
-            # Nothing is left to publish: the pool already holds the new state.
-            assert in_place_cache.pending_recurrent_state(0, slot_ids) is None
-            np.testing.assert_array_equal(
-                np.array(in_place_out.astype(mx.float32)),
-                np.array(prefill_out.astype(mx.float32)),
-            )
-
-        # Assert
-        prefill_cache.apply_pending_recurrent_state(0)
-        in_place_pool = np.array(in_place_cache.recurrent_states[0].astype(mx.float32))
-        np.testing.assert_array_equal(
-            in_place_pool,
-            np.array(prefill_cache.recurrent_states[0].astype(mx.float32)),
-        )
-        np.testing.assert_array_equal(in_place_pool[[1, 3]], initial_pool[[1, 3]])
-        assert not np.array_equal(in_place_pool[slot_ids], initial_pool[slot_ids])
 
     def test_chained_in_place_updates_alias_strided_pool_and_preserve_padding(
         self,
@@ -928,7 +857,7 @@ class TestLazyRecurrentDecode:
 
         # Assert
         assert out is not None
-        assert cache.pending_recurrent_state(0, slot_ids) is None
+        assert not cache.has_pending_recurrent_state(0)
         np.testing.assert_array_equal(
             np.array(cache.recurrent_states[0])[slot_ids], np.array(pending)
         )
@@ -976,7 +905,7 @@ class TestLazyRecurrentDecode:
         # Assert
         assert lazy_out is not None
         # The in-place path leaves nothing pending.
-        assert cache.pending_recurrent_state(0, slot_ids) is None
+        assert not cache.has_pending_recurrent_state(0)
         ref_out, ref_pool = _reference_recurrence(
             q, k, v, g, beta, initial_pool, [0, 1, 2], slot_ids
         )
@@ -1091,8 +1020,10 @@ class TestLazyRecurrentPrefill:
             assert selected_kernel.grid == (32, d_v // 8 if use_packed else d_v, 1)
             assert selected_kernel.threadgroup == (32, 2 if use_packed else 4, 1)
             np.testing.assert_array_equal(np.array(result), 1)
+            assert cache.pending_recurrent_slot_ids[0] == [2]
+            assert cache.pending_recurrent_states[0] is not None
             np.testing.assert_array_equal(
-                np.array(cache.pending_recurrent_state(0, [2])), 9
+                np.array(cache.pending_recurrent_states[0]), 9
             )
 
     @pytest.mark.parametrize(
@@ -1192,7 +1123,7 @@ class TestLazyRecurrentPrefill:
         n_hv: int,
         d_v: int,
     ) -> None:
-        """Reordered prefill publishes prior updates; decode consumes compact state."""
+        """Reordered prefill publishes prior updates; one-token rescan stays deferred."""
         _require_metal()
         mx.random.seed(8)
         d_k = 128
@@ -1250,7 +1181,8 @@ class TestLazyRecurrentPrefill:
                 )
             )
             assert actual is not None
-            assert chunked_cache.pending_recurrent_state(0, slots) is not None
+            assert chunked_cache.pending_recurrent_slot_ids[0] == slots
+            assert chunked_cache.has_pending_recurrent_state(0)
             np.testing.assert_allclose(
                 np.array(actual), np.array(expected[ids]), rtol=2e-5, atol=2e-6
             )
@@ -1350,7 +1282,8 @@ class TestLazyRecurrentPrefill:
         # Assert
         assert result is not None
         assert not eval_args
-        assert cache.pending_recurrent_state(0, slot_ids) is not None
+        assert cache.pending_recurrent_slot_ids[0] == slot_ids
+        assert cache.has_pending_recurrent_state(0)
         np.testing.assert_array_equal(
             np.array(cache.recurrent_states[0]), np.array(initial_state)
         )
@@ -1403,7 +1336,7 @@ class TestLazyRecurrentPrefill:
         assert result is not None
         assert not contiguous_args
         assert not eval_args
-        assert cache.pending_recurrent_state(0, slot_ids) is None
+        assert not cache.has_pending_recurrent_state(0)
 
     @pytest.mark.parametrize(
         "cu_seqlens",

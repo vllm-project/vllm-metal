@@ -171,7 +171,8 @@ class TestGDNPagedAttentionWrapperLazyKernels:
             [0, 1, 1 + prefill_len],
             1,
         )
-        assert cache.pending_conv_state(0, [2, 0]) is not None
+        assert cache.pending_conv_slot_ids[0] == [2, 0]
+        assert cache.has_pending_conv_state(0)
         assert cache.has_pending_recurrent_state(0) is deferred
         cache.apply_pending_states()
         np.testing.assert_allclose(np.array(actual), np.array(expected), atol=1e-5)
@@ -249,8 +250,8 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         wrapper._run_conv(mx.ones((1, 4, inner.conv_dim), dtype=mx.float32), state)
 
         # Assert
-        pending_state = cache.pending_conv_state(0, [0, 1])
-        assert pending_state is not None
+        assert cache.pending_conv_slot_ids[0] == [0, 1]
+        assert cache.has_pending_conv_state(0)
         assert not eval_args
 
     def test_eager_conv_prefill_fallback_defers_compact_state(self) -> None:
@@ -279,7 +280,8 @@ class TestGDNPagedAttentionWrapperLazyKernels:
 
         # Assert
         assert result.shape[-1] == inner.conv_dim
-        pending_state = cache.pending_conv_state(0, [0, 1])
+        assert cache.pending_conv_slot_ids[0] == [0, 1]
+        pending_state = cache.pending_conv_states[0]
         assert pending_state is not None
         mx.eval(cache.conv_states[0], pending_state)
         np.testing.assert_array_equal(
