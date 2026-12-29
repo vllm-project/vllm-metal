@@ -1,0 +1,117 @@
+meta:
+  title: LFM3-Omni-2B
+  slug: lfm3-omni-2b
+  provider: Liquid AI
+  description: Run Liquid AI's 2.2B omnimodal LFM3-Omni-2B speech synthesis and multimodal chat model on Apple Silicon through vLLM-Omni.
+  date_added: "2026-12-28"
+  date_updated: "2026-12-28"
+  tasks:
+    - omni
+  hardware:
+    apple_16gb: supported
+    apple_32gb: supported
+    apple_64gb: supported
+    apple_128gb: supported
+
+model:
+  model_id: LiquidAI/LFM3-Omni-2B
+  min_vllm_version: "0.36.0"
+  architecture: dense
+  parameter_count: 2.2B
+  active_parameters: 2.2B
+  context_length: 32768
+  base_args:
+    - --omni
+    - --trust-remote-code
+    - --async-chunk
+    - --host
+    - "127.0.0.1"
+  base_env:
+    VLLM_METAL_BACKEND: mps
+    PYTORCH_ENABLE_MPS_FALLBACK: "0"
+  install:
+    pip:
+      note: >-
+        Requires Apple Silicon, macOS 15 or later, and full Xcode. Installs
+        vLLM Metal from source with the Omni extra.
+      command: |
+        git clone https://github.com/vllm-project/vllm-metal.git
+        cd vllm-metal
+        ./install.sh
+        source .venv-vllm-metal/bin/activate
+        VLLM_OMNI_TARGET_DEVICE=cpu uv pip install -e '.[omni]'
+    docker: false
+
+omni:
+  tasks:
+    - id: t2a
+      key: speech
+      label: "Text → Speech"
+      endpoint: "/v1/audio/speech"
+      description: "24 kHz speech synthesis via /v1/audio/speech"
+      curl: |
+        curl --fail --show-error http://127.0.0.1:8000/v1/audio/speech \
+          -H 'Content-Type: application/json' \
+          -d '{"input":"The quick brown fox jumps over the lazy dog.","response_format":"wav"}' \
+          --output speech.wav
+    - id: t2a
+      key: interleaved
+      label: "Interleaved Chat"
+      endpoint: "/v1/chat/completions"
+      description: "Interleaved text and 24 kHz speech replies via /v1/chat/completions"
+      curl: |
+        curl --fail --show-error http://127.0.0.1:8000/v1/chat/completions \
+          -H 'Content-Type: application/json' \
+          -d '{
+            "model": "LiquidAI/LFM3-Omni-2B",
+            "messages": [
+              {"role": "system", "content": "Respond with interleaved text and audio."},
+              {"role": "user", "content": "What is two plus three?"}
+            ],
+            "modalities": ["text", "audio"]
+          }'
+
+variants:
+  default:
+    label: Metal BF16
+    precision: bf16
+    # ceil(4,499,487,744 checkpoint bytes / 1e9 * 1.2), not a serving budget.
+    vram_minimum_gb: 6
+    description: Turn-based speech synthesis and multimodal chat on PyTorch MPS via vLLM-Omni's built-in profile.
+    supported_hardware: [apple_16gb, apple_32gb, apple_64gb, apple_128gb]
+    supported_frontends: [python]
+
+compatible_strategies: []
+
+notes:
+  - title: Serving on Metal
+    when:
+      hardware: [apple_16gb, apple_32gb, apple_64gb, apple_128gb]
+    body: |
+      - The first run downloads about 4.5 GB (BF16 weights and `audio_tokenizer/`).
+      - Uses vLLM-Omni's built-in `lfm3_omni.yaml` profile (single GPU, BF16,
+        eager execution, up to 4 active requests, 4K context, 1 GiB KV cache).
+      - Serves turn-based speech and multimodal chat (text, image, and 16 kHz
+        audio inputs). Full duplex and video soundtrack extraction are unsupported.
+      - For single-stage text-only serving, pass `--deploy-config` pointing to
+        vLLM-Omni's `lfm3_omni_text.yaml` and omit `--async-chunk`.
+
+guide: |
+  ## Overview
+
+  [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B) is a 2.2B
+  omnimodal model combining an LFM3 hybrid conv/attention temporal backbone,
+  vision and 16 kHz audio encoders, a MaskGIT depth head, and LiquidCodec for
+  24 kHz speech output. On Apple Silicon it runs through vLLM-Omni on the
+  PyTorch MPS backend using upstream's built-in profile.
+
+  ## Prerequisites
+
+  - Apple Silicon Mac with 16 GB or more unified memory, macOS 15 or later, and Xcode
+  - vLLM Metal installed from source with the `omni` extra (`vLLM >= 0.36.0`)
+
+  ## References
+
+  - [Model card](https://huggingface.co/LiquidAI/LFM3-Omni-2B)
+  - [Omni on Apple Silicon](https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#lfm3-omni)
+  - [vLLM-Omni LFM3-Omni-2B recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/LiquidAI/LFM3-Omni-2B.md)
