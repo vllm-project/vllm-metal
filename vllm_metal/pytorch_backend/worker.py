@@ -27,6 +27,18 @@ _SUPPORTED_MPS_QUANTIZATIONS = frozenset(
 )
 
 
+def _supports_quantization(model):
+    if model.quantization is None:
+        return True
+    if not getattr(model, "is_moe", False):
+        return model.quantization in _SUPPORTED_MPS_QUANTIZATIONS
+    if model.quantization != "compressed-tensors":
+        return False
+    # Only the packed expert method has a quantized MPS implementation.
+    quant_config = model.model_arch_config.quantization_config or {}
+    return quant_config.get("format") == "pack-quantized"
+
+
 def configure_mps(config, *, omni=False):
     from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
@@ -53,13 +65,7 @@ def configure_mps(config, *, omni=False):
             and config.cache_config.mamba_ssm_cache_dtype not in ("auto", "float32")
         )
         or model.use_mla
-        or (
-            model.quantization is not None
-            and (
-                getattr(model, "is_moe", False)
-                or model.quantization not in _SUPPORTED_MPS_QUANTIZATIONS
-            )
-        )
+        or not _supports_quantization(model)
         or (model.runner_type != "generate" and not omni)
         or model.dtype not in (torch.float16, torch.bfloat16)
         or config.parallel_config.world_size != 1
@@ -69,7 +75,7 @@ def configure_mps(config, *, omni=False):
         or config.additional_config.get("turboquant", False)
     ):
         raise NotImplementedError(
-            "Experimental MPS requires an unquantized or dense FP8 autoregressive "
+            "Experimental MPS requires an unquantized, dense FP8 or W4A16 MoE autoregressive "
             "decoder or encoder-decoder model with a supported attention head "
             "size, optional ShortConv or Gated DeltaNet state, fp16/bf16, "
             "one GPU, and no LoRA/KV transfer."
