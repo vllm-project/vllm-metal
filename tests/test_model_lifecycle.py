@@ -21,6 +21,7 @@ from mlx_lm.models.nemotron_h import ModelArgs as NemotronHModelArgs
 from transformers import AutoConfig, AutoModelForCausalLM, LlamaConfig
 from vllm.config import ModelConfig
 from vllm.engine.arg_utils import EngineArgs
+from vllm.model_executor.models import ModelRegistry
 
 import vllm_metal.envs as envs
 from tests.stub_runner import NEMOTRON_H_TINY_ARGS, make_stub_runner
