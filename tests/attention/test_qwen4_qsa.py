@@ -618,10 +618,11 @@ class TestQSASparseAttention:
             host_query_ends=ends,
         )
         # Equal counts of -1 and +1 give tanh(half the logit gap).
-        expected = np.tanh(2.0**-17)
-        rtol = 2**-10 if dtype == mx.float16 else 2**-7
+        # A one-ulp error in exp2 near 1 survives cancellation. At 2^-17,
+        # both subnormal FP16 and BF16 have an upward spacing of 2^-24.
+        expected = np.float32(np.tanh(2.0**-17))
         np.testing.assert_allclose(
-            np.asarray(out.astype(mx.float32)), expected, rtol=rtol, atol=0
+            np.asarray(out.astype(mx.float32)), expected, rtol=0, atol=2.0**-24
         )
 
 
