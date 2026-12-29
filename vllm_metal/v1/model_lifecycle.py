@@ -30,6 +30,10 @@ from vllm_metal.gguf.source import GGUFLoadSource
 from vllm_metal.hub import HubCache
 from vllm_metal.moe_offload import offload_experts
 from vllm_metal.multimodal.gemma4 import Gemma4VisionSidecar
+from vllm_metal.multimodal.qwen3_vl.fp8 import (
+    load_qwen_block_fp8,
+    qwen_fp8_loader,
+)
 from vllm_metal.quant.awq_loader import AWQQuantLoader
 from vllm_metal.safetensors_offload import find_expert_stacks
 from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE
@@ -95,13 +99,19 @@ class GenerationLoadRequest:
         # vLLM model_config shape varies across backends.
         hf_config = getattr(model_config, "hf_config", None)
         is_vlm = bool(getattr(model_config, "is_multimodal_model", False))
-        backbone_mode = model_adapter.multimodal_backbone_mode(
-            model_config,
-            speculative_config=runner.vllm_config.speculative_config,
+        # The frontend already disabled media for text-only deployments.
+        backbone_mode = (
+            model_adapter.multimodal_backbone_mode(
+                model_config,
+                speculative_config=runner.vllm_config.speculative_config,
+            )
+            if is_vlm
+            else "text_only"
         )
         if (
-            getattr(model_config, "multimodal_config", None) is not None
+            is_vlm
             and backbone_mode == "text_only"
+            and model_config.multimodal_config is not None
         ):
             raise RuntimeError(
                 "Metal: backbone mode drifted between the API process "
@@ -181,6 +191,7 @@ class ModelLifecycle:
         # The checkpoint directory the loader read; ``None`` for GGUF loads.
         self._resolved_model_path: Path | None = None
         self._loaded_overrides: dict[str, Any] = {}
+        self._weight_variant: str | None = None
 
     def load(self) -> None:
         """Load the configured model and install runner runtime state."""
@@ -218,6 +229,7 @@ class ModelLifecycle:
                 )
                 tier["checkpoint_dir"] = str(checkpoint_dir) if checkpoint_dir else None
                 tier["hf_overrides"] = self._loaded_overrides
+                tier["weight_variant"] = self._weight_variant
                 tier["longrope_short"] = bool(
                     self._model_adapter.longrope_overrides(request.model_config)
                 )
@@ -428,8 +440,17 @@ class ModelLifecycle:
             and getattr(model_config.hf_config, "model_type", None)
             in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
+        # The same FP8 shards can produce different weights and incompatible KV.
+        fp8_loader = qwen_fp8_loader(
+            model_config.hf_config,
+            mode=get_config().multimodal_mode if is_vlm else "text-only",
+        )
+        self._weight_variant = fp8_loader
+        qwen_bf16 = fp8_loader == "mlx-vlm-bf16"
         self._loaded_overrides = (
-            {} if is_gguf or use_mlx_vlm else mlx_lm_overrides(model_config)
+            {}
+            if is_gguf or (use_mlx_vlm and not qwen_bf16)
+            else mlx_lm_overrides(model_config)
         )
         config_overrides = (
             self._loaded_overrides
@@ -464,7 +485,14 @@ class ModelLifecycle:
                 ],
             )
             self._resolved_model_path = model_path
-            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or vlm_text_only)
+            if qwen_bf16:
+                model = load_qwen_block_fp8(
+                    model_path, lazy=lazy_weights, config_overrides=config_overrides
+                )
+            else:
+                model = mlx_vlm_load_model(
+                    model_path, lazy=lazy_weights or vlm_text_only
+                )
             if vlm_text_only:
                 model = model.language_model
                 if not lazy_weights:

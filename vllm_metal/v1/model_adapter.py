@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 import mlx.core as mx
 from vllm.logger import init_logger
 
+from vllm_metal.feature_support import Mode
 from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 
 if TYPE_CHECKING:
@@ -409,9 +410,6 @@ class ModelAdapter(Protocol):
 # Models/configs that vLLM flags as multimodal but auto mode serves text-only.
 # gemma4: mlx_vlm forward path produces garbled output vs mlx_lm.
 # muse_glimmer: no multimodal adapter, so image requests must stop at the frontend.
-# Qwen3.5/Qwen3.6 wrappers expose a multimodal config. FP8 stays on mlx_lm
-# because mlx-vlm does not sanitize `*_weight_scale_inv`; other wrappers stay
-# native only when an adapter supports them.
 _TEXT_BACKBONE_OVERRIDE_ARCHITECTURES: frozenset[str] = frozenset(
     {
         "Qwen3_5ForConditionalGeneration",
@@ -517,8 +515,11 @@ def _apply_mlx_rope_overrides(overrides: dict[str, Any], rope: dict[str, Any]) -
 class DefaultModelAdapter(ModelAdapter):
     """Default adapter implementation for known model quirks."""
 
-    def __init__(self, hub: HubCache = DEFAULT_HUB_CACHE) -> None:
+    def __init__(
+        self, hub: HubCache = DEFAULT_HUB_CACHE, *, modes: Collection[Mode] = ()
+    ) -> None:
         self._hub = hub
+        self._modes = modes
 
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
@@ -568,13 +569,8 @@ class DefaultModelAdapter(ModelAdapter):
         Muse Glimmer: no multimodal adapter yet. It serves the language model
         of mlx-vlm's composite (``MLX_VLM_TEXT_ONLY_MODEL_TYPES``).
 
-        Qwen3.5/Qwen3.6 conditional-generation wrappers: these configs are
-        marked multimodal even when served text-only, and the FP8 family fails
-        under mlx_vlm.load() on `*_weight_scale_inv` tensors, so it routes
-        through the mlx_lm text loader instead.  MLX affine checkpoints used to
-        need the same treatment because mlx_vlm left their mRoPE state unset;
-        the pinned mlx-vlm floor (>=0.6.8) drives them correctly, so they keep
-        the native multimodal path.
+        Qwen3.5/3.6 wrappers use native vision for supported block FP8 and
+        MLX affine checkpoints. Other FP8 formats keep the text loader.
         """
         if hf_config is None:
             return False
@@ -599,8 +595,18 @@ class DefaultModelAdapter(ModelAdapter):
         if not has_text_backbone_architecture:
             return False
 
-        if self._has_fp8_quantization_config(hf_config):
-            return True
+        from vllm_metal.multimodal.qwen3_vl.fp8 import qwen_fp8_loader
+
+        if loader := qwen_fp8_loader(hf_config, mode="auto"):
+            # These paths need the text backbone. Only generation serves Qwen media.
+            return (
+                loader == "mlx-lm"
+                or Mode.POOLING in self._modes
+                or Mode.DATA_PARALLEL in self._modes
+                or Mode.PIPELINE_PARALLEL in self._modes
+                or Mode.MOE_OFFLOAD in self._modes
+                or (Mode.LORA in self._modes and model_type_from_hf == "qwen3_5_moe")
+            )
 
         # MLX affine wrappers stay native only when their family has an adapter.
         return (
@@ -627,12 +633,6 @@ class DefaultModelAdapter(ModelAdapter):
             isinstance(mlx_quantization_from_hf, dict)
             and "bits" in mlx_quantization_from_hf
         )
-
-    def _has_fp8_quantization_config(self, hf_config: Any) -> bool:
-        quantization_config_from_hf = getattr(hf_config, "quantization_config", None)
-        if isinstance(quantization_config_from_hf, dict):
-            return quantization_config_from_hf.get("quant_method") == "fp8"
-        return getattr(quantization_config_from_hf, "quant_method", None) == "fp8"
 
     def should_force_text_backbone(self, hf_config: Any) -> bool:
         """Whether the current serve mode should use the text-only path.

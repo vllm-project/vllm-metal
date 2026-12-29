@@ -19,6 +19,7 @@ from vllm.config.multimodal import (
 import vllm_metal.envs as envs
 import vllm_metal.v1.model_adapter as model_adapter_module
 from vllm_metal.config import reset_config
+from vllm_metal.feature_support import Mode
 from vllm_metal.hub import HubCache
 from vllm_metal.multimodal.lfm2_vl import Lfm2VlMultimodalAdapter
 from vllm_metal.multimodal.lfm3_audio import Lfm3AudioMultimodalAdapter
@@ -57,7 +58,7 @@ class TestShouldForceTextBackbone:
             ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
         ],
     )
-    def test_qwen35_fp8_conditional_generation_uses_auto_override(
+    def test_qwen35_unrecognized_fp8_stays_text_only(
         self, model_type: str, architecture: str
     ) -> None:
         hf_config = SimpleNamespace(
@@ -779,20 +780,48 @@ class TestNormalizeModelConfig:
 
         assert model_config.multimodal_config is None
 
-    def test_clears_multimodal_config_for_qwen35_fp8_in_auto_mode(self) -> None:
+    @pytest.mark.parametrize(
+        ("model_type", "quantization", "modes", "native"),
+        [
+            ("qwen3_5", {}, (), True),
+            ("qwen3_5_moe", {"fmt": "e4m3"}, (), True),
+            ("qwen3_6", {}, (), False),
+            ("qwen3_5", {"scale_fmt": "ue8m0"}, (), False),
+            ("qwen3_5", {"weight_block_size": [32, 32]}, (), False),
+            ("qwen3_5", {}, (Mode.POOLING,), False),
+            ("qwen3_5", {}, (Mode.PIPELINE_PARALLEL,), False),
+            ("qwen3_5_moe", {}, (Mode.MOE_OFFLOAD,), False),
+            ("qwen3_5_moe", {}, (Mode.LORA,), False),
+            ("qwen3_5", {}, (Mode.LORA,), True),
+        ],
+    )
+    def test_auto_qwen_block_fp8_preserves_only_supported_media(
+        self,
+        model_type: str,
+        quantization: dict[str, Any],
+        modes: tuple[Mode, ...],
+        native: bool,
+    ) -> None:
+        arch = {
+            "qwen3_5": "Qwen3_5ForConditionalGeneration",
+            "qwen3_5_moe": "Qwen3_5MoeForConditionalGeneration",
+            "qwen3_6": "Qwen3_6ForConditionalGeneration",
+        }[model_type]
+        quant = {"quant_method": "fp8", "weight_block_size": [128, 128], **quantization}
+        mm = MultiModalConfig()
         model_config = SimpleNamespace(
             quantization=None,
-            multimodal_config=SimpleNamespace(language_model_only=False),
+            multimodal_config=mm,
             hf_config=SimpleNamespace(
-                model_type="qwen3_5",
-                architectures=["Qwen3_5ForConditionalGeneration"],
-                quantization_config={"quant_method": "fp8"},
+                model_type=model_type,
+                architectures=[arch],
+                text_config=SimpleNamespace(quantization_config=quant),
             ),
         )
 
-        DefaultModelAdapter().normalize_model_config(model_config)
+        DefaultModelAdapter(modes=modes).normalize_model_config(model_config)
 
-        assert model_config.multimodal_config is None
+        assert model_config.multimodal_config is (mm if native else None)
 
     def test_clears_multimodal_config_for_mistral3_in_auto_mode(self) -> None:
         # The frontend then rejects image input with a 400.

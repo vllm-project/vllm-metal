@@ -56,13 +56,19 @@ unsupported; leave `--video-pruning-rate` unset.
 | Model | MLX | PyTorch MPS | Runner | Scope | Example checkpoint |
 | --- | --- | --- | --- | --- | --- |
 | Qwen3-VL | 🔵 | | native multimodal paged generation | image and video input | `mlx-community/Qwen3-VL-4B-Instruct-4bit` |
-| Qwen3.5 / 3.6 (dense and MoE) | 🔵 | | native multimodal paged generation | image and video input; FP8 and GGUF checkpoints stay text-only | `mlx-community/Qwen3.5-4B-MLX-4bit` |
+| Qwen3.5 / 3.6 (dense and MoE) | 🔵 | | native multimodal paged generation | image and video input, including block-FP8 checkpoints. GGUF stays text-only | `mlx-community/Qwen3.5-4B-MLX-4bit` |
 | Ternary-Bonsai 2 / 2.5 (PrismML) | 🔵 | | native multimodal paged generation | image input; `--language-model-only` supported; MLX packs only | `prism-ml/Ternary-Bonsai-2-2B-mlx-2bit` |
 | PaddleOCR-VL | 🔵 | | native multimodal paged generation | image input, no video | `PaddlePaddle/PaddleOCR-VL-1.6` |
 | LFM2-VL / LFM2.5-VL | 🔵 | 🔵 | native multimodal paged generation on the ShortConv text tower | image input, no video; one tile grid plus thumbnail per image; needs a checkpoint packaged for Transformers, which the MLX conversions are not | `LiquidAI/LFM2.5-VL-1.6B` |
 | LFM3-VL | 🔵 | | native multimodal paged generation on the LFM3 text tower | image input, no video; the image processor comes from mlx-vlm | `LiquidAI/LFM3-VL-2B-MLX-4bit` |
 | LFM3-Audio | 🔵 | | native multimodal paged generation on the LFM3 text tower | audio input to text, clips up to 30 seconds; no speech output | `LiquidAI/LFM3-Audio-2B-MLX-4bit` |
 | Gemma 4 | 🔵 | | mlx_lm text backbone + mlx-vlm encoder sidecar, paged generation | image input; audio and video input on E2B/E4B; bidirectional attention inside image blocks on sliding-window layers | `mlx-community/unsloth-gemma-4-26B-A4B-it-qat-oQ4`, `mlx-community/gemma-4-e2b-it-4bit` (audio, video) |
+
+Qwen3.5 and 3.6 checkpoints with the `qwen3_5` or `qwen3_5_moe` architecture,
+128×128 E4M3 blocks and floating-point inverse scales accept text, images
+and video by default. Allow memory for BF16 weights and the vision tower.
+Pooling, data and pipeline parallelism, expert offload and MoE LoRA keep
+the text-only path where supported.
 
 Gemma 4 keeps its text path exactly as on the text-only table (mlx_lm model,
 selective logits, intermediate forward); only `vision_tower` and `embed_vision`

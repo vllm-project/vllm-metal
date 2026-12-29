@@ -1003,7 +1003,7 @@ class MetalPlatform(Platform):
         if model_config is not None:
             from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
-            adapter = DefaultModelAdapter(hub)
+            adapter = DefaultModelAdapter(hub, modes=modes)
             if backend == "mlx":
                 adapter.normalize_model_config(
                     model_config,

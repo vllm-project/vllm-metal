@@ -350,15 +350,44 @@ class TestModelLifecycle:
                 "resolved/model", revision=revision, **hub
             )
 
-    @pytest.mark.parametrize("backend", ["text", "vlm", "awq"])
+    @pytest.mark.parametrize(
+        ("backend", "mode", "variant"),
+        [
+            ("text", "auto", None),
+            ("vlm", "auto", None),
+            ("awq", "auto", None),
+            ("qwen-fp8", "text-only", "mlx-lm"),
+            ("qwen-fp8", "auto", "mlx-vlm-bf16"),
+            ("qwen-fp8", "multimodal-native", "mlx-vlm-mxfp8"),
+        ],
+    )
     def test_load_points_disk_tiers_at_the_loaded_checkpoint(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        backend: str,
+        mode: str,
+        variant: str | None,
     ) -> None:
-        is_vlm = backend == "vlm"
-        config = (
-            SimpleNamespace(text_config=_text_config()) if is_vlm else _text_config()
+        monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", mode)
+        reset_config()
+        is_vlm = backend == "vlm" or (backend == "qwen-fp8" and mode != "text-only")
+        hf_config = SimpleNamespace(model_type="phi3_v", architectures=[])
+        if backend == "qwen-fp8":
+            hf_config = SimpleNamespace(
+                model_type="qwen3_5",
+                architectures=["Qwen3_5ForConditionalGeneration"],
+                quantization_config={
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128],
+                },
+                **_QWEN35_FRAME_TOKEN_IDS,
+            )
+        model = (
+            _qwen35_vlm_model() if is_vlm else SimpleNamespace(config=_text_config())
         )
-        model = SimpleNamespace(config=config)
+        bf16_loader = Mock(return_value=model)
+        monkeypatch.setattr(model_lifecycle, "load_qwen_block_fp8", bf16_loader)
         loader = Mock(return_value=model)
         awq_loader = SimpleNamespace(load=loader) if backend == "awq" else None
         monkeypatch.setattr(
@@ -374,7 +403,7 @@ class TestModelLifecycle:
         lifecycle, runner = _make_lifecycle(
             model_config=_runner_model_config(
                 model="org/model",
-                hf_config=SimpleNamespace(model_type="phi3_v", architectures=[]),
+                hf_config=hf_config,
                 is_multimodal_model=is_vlm,
             )
         )
@@ -382,6 +411,7 @@ class TestModelLifecycle:
         tier = {
             "type": "fs",
             "gguf_weights_path": "earlier.gguf",
+            "weight_variant": "earlier",
             "hf_overrides": {"rms_norm_eps": 0.5},
         }
         runner.vllm_config.kv_transfer_config = SimpleNamespace(
@@ -392,6 +422,9 @@ class TestModelLifecycle:
         lifecycle.load()
 
         assert tier["gguf_weights_path"] is None
+        assert runner._is_vlm is is_vlm
+        assert bf16_loader.called is (variant == "mlx-vlm-bf16")
+        assert tier["weight_variant"] == variant
         assert tier["checkpoint_dir"] == str(tmp_path)
         assert tier["hf_overrides"] == {}
 
@@ -469,7 +502,10 @@ class TestModelLifecycle:
 
         assert runner._is_vlm is False
 
-    def test_model_load_request_resolves_effective_vlm_once(self) -> None:
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_model_load_request_resolves_effective_vlm_once(
+        self, enabled: bool
+    ) -> None:
         hf_config = SimpleNamespace(model_type="custom")
         calls: list[object] = []
 
@@ -483,7 +519,7 @@ class TestModelLifecycle:
         runner = make_stub_runner(
             model_config=_runner_model_config(
                 hf_config=hf_config,
-                is_multimodal_model=True,
+                is_multimodal_model=enabled,
                 trust_remote_code=True,
             ),
         )
@@ -494,7 +530,8 @@ class TestModelLifecycle:
         assert request.hf_config is hf_config
         assert request.is_vlm is False
         assert request.target_dtype is not None
-        assert calls == [runner.model_config]
+        assert request.backbone_mode == "text_only"
+        assert calls == ([runner.model_config] if enabled else [])
 
     def test_effective_multimodal_gguf_is_rejected(self) -> None:
         runner = make_stub_runner(
@@ -816,11 +853,7 @@ class TestModelLifecycle:
         if not Path(model_path).exists():
             pytest.skip(f"Model path does not exist: {model_path}")
 
-        from vllm_metal.compat import _patch_mlx_lm_qwen35_fp8_sanitize
-
         Gemma4MTPAssistantLoader.clear_cache()
-        _patch_mlx_lm_qwen35_fp8_sanitize()
-
         hf_config = AutoConfig.from_pretrained(model_path, trust_remote_code=False)
         lifecycle, runner = _make_lifecycle(
             model_config=_runner_model_config(
@@ -832,8 +865,8 @@ class TestModelLifecycle:
         try:
             lifecycle.load()
 
-            assert runner._is_vlm is False
-            assert runner.model is not None
+            assert runner._is_vlm is True
+            assert isinstance(runner._multimodal_adapter, Qwen3VLMultimodalAdapter)
             assert int(runner.model_args["vocab_size"]) > 0
         finally:
             Gemma4MTPAssistantLoader.clear_cache()
