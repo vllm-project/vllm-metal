@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
@@ -21,16 +20,6 @@ def _native_row_scatter() -> Callable[..., mx.array]:
     from vllm_metal.metal import get_ops
 
     return get_ops().gdn_state_scatter
-
-
-@dataclass(frozen=True)
-class GDNDecodeStateView:
-    """State array and slot mappings for one lazy decode kernel launch."""
-
-    state: mx.array
-    state_slot_ids: mx.array
-    cache_slot_ids: mx.array
-    uses_compact_state: bool
 
 
 class PagedStateCache:
@@ -168,15 +157,6 @@ class PagedStateCache:
         self.pending_conv_states[layer_idx] = state_updates
         self.pending_conv_slot_ids[layer_idx] = list(slot_ids)
 
-    def pending_conv_state(
-        self, layer_idx: int, slot_ids: list[int]
-    ) -> mx.array | None:
-        """Return pending compact conv state when it exactly matches *slot_ids*."""
-        pending_slots = self.pending_conv_slot_ids[layer_idx]
-        if pending_slots != slot_ids:
-            return None
-        return self.pending_conv_states[layer_idx]
-
     def clear_pending_conv_state(self, layer_idx: int) -> None:
         """Drop compact conv updates after they have been consumed."""
         self.pending_conv_states[layer_idx] = None
@@ -195,55 +175,6 @@ class PagedStateCache:
             self.apply_pending_recurrent_state(layer_idx)
         self.pending_recurrent_states[layer_idx] = state_updates
         self.pending_recurrent_slot_ids[layer_idx] = list(slot_ids)
-
-    def pending_recurrent_state(
-        self, layer_idx: int, slot_ids: list[int]
-    ) -> mx.array | None:
-        """Return pending compact state when it exactly matches *slot_ids*."""
-        pending_slots = self.pending_recurrent_slot_ids[layer_idx]
-        if pending_slots != slot_ids:
-            return None
-        return self.pending_recurrent_states[layer_idx]
-
-    def recurrent_state_for_decode(
-        self, layer_idx: int, slot_ids: list[int]
-    ) -> GDNDecodeStateView:
-        """Return authoritative recurrent state and slot ids for a decode kernel."""
-        self.require_allocated_slots(slot_ids)
-        if not self.has_pending_recurrent_state(layer_idx):
-            return self._decode_state_view(
-                self.recurrent_states[layer_idx], slot_ids, uses_compact_state=False
-            )
-        pending_state = self.pending_recurrent_state(layer_idx, slot_ids)
-        if pending_state is not None:
-            return self._decode_state_view(
-                pending_state, slot_ids, uses_compact_state=True
-            )
-        self.apply_pending_recurrent_state(layer_idx)
-        return self._decode_state_view(
-            self.recurrent_states[layer_idx], slot_ids, uses_compact_state=False
-        )
-
-    def _decode_state_view(
-        self,
-        state: mx.array,
-        slot_ids: list[int],
-        *,
-        uses_compact_state: bool,
-    ) -> GDNDecodeStateView:
-        cache_slot_ids = mx.array(slot_ids, dtype=mx.int32)
-        compact_order = list(range(len(slot_ids)))
-        state_slot_ids = (
-            mx.arange(len(slot_ids), dtype=mx.int32)
-            if uses_compact_state and slot_ids != compact_order
-            else cache_slot_ids
-        )
-        return GDNDecodeStateView(
-            state=state,
-            state_slot_ids=state_slot_ids,
-            cache_slot_ids=cache_slot_ids,
-            uses_compact_state=uses_compact_state,
-        )
 
     def clear_pending_recurrent_state(self, layer_idx: int) -> None:
         """Drop compact recurrent updates after they have been consumed."""
@@ -316,11 +247,6 @@ class PagedStateCache:
             layer_idx, pending_state, mx.array(pending_slots, dtype=mx.int32)
         )
         self.clear_pending_recurrent_state(layer_idx)
-
-    def apply_pending_recurrent_states(self) -> None:
-        """Scatter all deferred recurrent updates into stable state pools."""
-        for layer_idx in range(self.num_layers):
-            self.apply_pending_recurrent_state(layer_idx)
 
     def discard_pending_states(self) -> None:
         for pending in (
