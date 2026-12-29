@@ -12,7 +12,6 @@ import numpy as np
 import pytest
 import torch
 from mlx_vlm.models.qwen4_exp.language import QSAKVCache
-from mlx_vlm.models.qwen4_exp.qsa_kernel import qsa_sparse_attention
 from vllm.config import AttentionConfig, VllmConfig
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import (
@@ -20,7 +19,7 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_groups,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from tests.attention.test_qwen4_hybrid import (
     _PagedQwen4Steps,
@@ -39,6 +38,7 @@ from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
 from vllm_metal.attention.impls.qsa import (
     QSAPagedAttentionWrapper,
+    _select_splits,
     paged_qsa_attention,
 )
 from vllm_metal.attention.impls.qsa_indexer import PagedQSAIndexer, QSAStepPlan
@@ -46,6 +46,7 @@ from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.config import MetalConfig
 from vllm_metal.metal import get_ops
+from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 
 # The geometry of mlx-community/Qwen4-35B-A3B-oQ4e-mtp's text config.
 QWEN4_ARGS = {
@@ -463,18 +464,14 @@ class TestQSASelection:
 
 
 def _bind_kv_pages(dtype: torch.dtype, *, block_size: int, num_blocks: int):
-    """Bind one Qwen4-geometry attention layer's K/V on vLLM's placement.
-
-    Each page carries 268 rows of 128 values past its K/V, as QSA pages do.
-    """
-    item = torch.finfo(dtype).bits // 8
-    spec = AttentionSpec(
+    # Remapping a page must work even if its indexer padding breaks alignment.
+    spec = QSAAttentionSpec(
         block_size=block_size,
         num_kv_heads=2,
         head_size=256,
         dtype=dtype,
-        page_size_padded=block_size * 2 * 2 * 256 * item
-        + (block_size // 4 + 4) * 128 * item,
+        compress_ratio=4,
+        index_head_dim=129,
     )
     vllm_config = VllmConfig()
     record_kv_cache_layout(vllm_config.cache_config, KV_CACHE_LAYOUT)
@@ -485,23 +482,36 @@ def _bind_kv_pages(dtype: torch.dtype, *, block_size: int, num_blocks: int):
         vllm_config, [group], num_blocks=num_blocks
     )
     config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
-    return MetalPagedKVCache.from_upstream(
-        KVCacheStorage(config), ["layers.3.self_attn"]
+    storage = KVCacheStorage(config)
+    # Leave unused slots, pages and the indexer region filled with NaNs.
+    storage.scatter_rows(
+        [mx.full(page.shape, 0xFF, dtype=mx.uint8) for page in storage.pages],
+        list(range(num_blocks)),
     )
+    return MetalPagedKVCache.from_upstream(storage, ["layers.3.self_attn"])
 
 
 class TestQSASparseAttention:
     # (context length, scheduler blocks) for a decode request and a prefill one.
     REQUESTS = ((3001, [5, 2, 7]), (2202, [1, 8, 0]))
-    # Decode rows with tails 1, 0, 3, 2, then prefill rows across the bound.
-    ROWS = ((0, 3000), (0, 2999), (0, 2998), (0, 2997)) + tuple(
-        (1, p) for p in range(1600, 2202)
-    )
 
-    def _launch(self, dtype: mx.Dtype):
+    @pytest.mark.parametrize(
+        "dtype,atol", [(mx.float32, 2e-5), (mx.float16, 5e-4), (mx.bfloat16, 2e-3)]
+    )
+    @pytest.mark.parametrize("decode", [True, False], ids=["decode", "mixed"])
+    def test_paged_rows_match_fp64(
+        self, dtype: mx.Dtype, atol: float, decode: bool
+    ) -> None:
+        # Two decode rows split KV. Adding a chunk across the dense bound
+        # fills the grid without splitting and exercises all four tail sizes.
+        rows = (
+            [(0, 3001), (1, 2202)]
+            if decode
+            else [(0, 3001), *((1, end) for end in range(2033, 2064))]
+        )
         mx.random.seed(3)
         kv_cache = _bind_kv_pages(
-            {mx.bfloat16: torch.bfloat16, mx.float32: torch.float32}[dtype],
+            MLX_TO_TORCH_DTYPE[dtype],
             block_size=BLOCK_SIZE,
             num_blocks=9,
         )
@@ -521,72 +531,50 @@ class TestQSASparseAttention:
                 keys, values, keys_cache, values_cache, slots
             )
             contexts.append((keys, values))
-        complete = mx.array([(p + 1) // 4 for _, p in self.ROWS], dtype=mx.int32)
+        requests, ends = zip(*rows, strict=True)
+        query_ends = np.asarray(ends, dtype=np.int32)
+        complete = query_ends // 4
         picks = mx.stack(
             [
-                mx.random.permutation(max(int(c), 512))[:512].astype(mx.int32)
-                if c > 512
+                mx.random.permutation(int(count))[:512].astype(mx.int32)
+                if count > 512
                 else mx.arange(512, dtype=mx.int32)
-                for c in complete.tolist()
+                for count in complete
             ]
         )
-        selected = mx.sort(mx.where(picks < complete[:, None], picks, -1), axis=-1)
-        queries = mx.random.normal((len(self.ROWS), 16, 256)).astype(dtype)
-        query_ends = mx.array([p + 1 for _, p in self.ROWS], dtype=mx.int32)
-        row_requests = mx.array([r for r, _ in self.ROWS], dtype=mx.int32)
+        selected = mx.sort(mx.where(picks < mx.array(complete)[:, None], picks, -1))
+        queries = mx.random.normal((len(rows), 16, 256)).astype(dtype)
         out = paged_qsa_attention(
             queries,
             keys_cache,
             values_cache,
             mx.array([blocks for _, blocks in self.REQUESTS], dtype=mx.int32),
-            row_requests,
+            mx.array(requests, mx.int32),
             selected,
-            query_ends,
-            scale=256**-0.5,
+            mx.array(query_ends),
+            scale=1 / 16,
             group_size=4,
+            host_query_ends=query_ends,
         )
-        return out, contexts, queries, selected, query_ends, row_requests
 
-    def test_bf16_rows_equal_mlx_vlm_kernel_bit_for_bit(self) -> None:
-        out, contexts, queries, selected, query_ends, row_requests = self._launch(
-            mx.bfloat16
-        )
+        # MMA and the split reduction accumulate in a different order than
+        # mlx-vlm's vector kernel. Use the same rounded inputs for the reference.
+        def fp64(x: mx.array) -> np.ndarray:
+            return np.asarray(x.astype(mx.float32), dtype=np.float64)
+
+        kv = [(fp64(k), fp64(v)) for k, v in contexts]
         expected = []
-        for request, (keys, values) in enumerate(contexts):
-            rows = mx.array(np.flatnonzero(np.array(row_requests) == request))
-            expected.append(
-                qsa_sparse_attention(
-                    queries[rows].transpose(1, 0, 2)[None],
-                    keys.transpose(1, 0, 2)[None],
-                    values.transpose(1, 0, 2)[None],
-                    selected[rows][None],
-                    query_ends[rows][None],
-                    scale=256**-0.5,
-                    block_size=4,
-                    allow_sparse_decode=True,
-                )[0].transpose(1, 0, 2)
-            )
-
-        assert mx.array_equal(out, mx.concatenate(expected))
-
-    def test_f32_rows_match_float64_attention(self) -> None:
-        out, contexts, queries, selected, query_ends, row_requests = self._launch(
-            mx.float32
-        )
-        expected = []
-        for row, (request, end, groups) in enumerate(
-            zip(
-                np.array(row_requests),
-                np.array(query_ends),
-                np.array(selected),
-                strict=True,
-            )
+        for query, request, end, groups in zip(
+            fp64(queries).reshape(-1, 2, 8, 256),
+            requests,
+            ends,
+            np.asarray(selected),
+            strict=True,
         ):
-            keys, values = (np.array(t, dtype=np.float64) for t in contexts[request])
+            keys, values = kv[request]
             tail = np.arange(end // 4 * 4, end)
             picked = (groups[groups >= 0, None] * 4 + np.arange(4)).reshape(-1)
-            tokens = np.concatenate([picked[picked < end], tail])
-            query = np.array(queries[row], dtype=np.float64).reshape(2, 8, 256)
+            tokens = np.concatenate([picked, tail])
             scores = np.einsum("hgd,thd->hgt", query, keys[tokens]) / 16.0
             weights = np.exp(scores - scores.max(-1, keepdims=True))
             weights /= weights.sum(-1, keepdims=True)
@@ -594,7 +582,48 @@ class TestQSASparseAttention:
                 np.einsum("hgt,thd->hgd", weights, values[tokens]).reshape(16, 256)
             )
 
-        np.testing.assert_allclose(np.array(out), np.stack(expected), atol=2e-5)
+        np.testing.assert_allclose(fp64(out), np.stack(expected), rtol=0, atol=atol)
+
+    def test_split_budget_tracks_skew(self) -> None:
+        # A batch with two long rows shouldn't be scheduled like 16 long rows.
+        assert _select_splits((8192,) * 16, 2, 512, 4, 16) == 2
+        assert _select_splits((8192,) * 2 + (32,) * 14, 2, 512, 4, 16) == 16
+        assert _select_splits((32,) * 16, 2, 512, 4, 16) == 1
+
+    @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+    def test_small_logit_gap_across_splits(self, dtype: mx.Dtype) -> None:
+        # Four splits leave two empty on the short row. Alternate logits
+        # 16 and 16 + 2^-16 within a tile on one KV head and across splits on the other.
+        ends = np.array([32, 256], dtype=np.int32)
+        groups = mx.arange(64, dtype=mx.int32)
+        selected = mx.sort(mx.where(groups < mx.array(ends // 4)[:, None], groups, -1))
+        q = mx.ones((2, 16, 256), dtype)
+        pos = mx.arange(256)
+        high = mx.stack([pos % 2, pos // 16 % 2], axis=1)
+        k = mx.zeros((1, 256, 2, 256), dtype)
+        k[..., 0] = 256
+        k[..., 64] = high * 2**-12
+        values = (2 * high - 1).astype(dtype)
+        v = mx.contiguous(mx.broadcast_to(values[..., None], k.shape))
+        out = paged_qsa_attention(
+            q,
+            k,
+            v,
+            mx.zeros((1, 1), mx.int32),
+            mx.zeros((2,), mx.int32),
+            selected,
+            mx.array(ends),
+            scale=1 / 16,
+            group_size=4,
+            host_query_ends=ends,
+        )
+        # Equal counts of -1 and +1 give tanh(half the logit gap).
+        # A one-ulp error in exp2 near 1 survives cancellation. At 2^-17,
+        # both subnormal FP16 and BF16 have an upward spacing of 2^-24.
+        expected = np.float32(np.tanh(2.0**-17))
+        np.testing.assert_allclose(
+            np.asarray(out.astype(mx.float32)), expected, rtol=0, atol=2.0**-24
+        )
 
 
 class TestQSAPagedRuntime:

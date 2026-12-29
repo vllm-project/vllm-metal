@@ -11,8 +11,9 @@ After the [development setup](CONTRIBUTING.md#development-setup), install:
 VLLM_OMNI_TARGET_DEVICE=cpu uv pip install -e '.[omni]'
 ```
 
-Run the commands below from the repository root. Quantized models and
-distributed serving are not supported.
+Run the commands below from the repository root on a single Mac. Models run
+in FP16/BF16, or in per-tensor/per-channel FP8 (pre-quantized checkpoints, or
+online `--quantization fp8` / `fp8_per_channel`).
 
 ## Qwen3-TTS
 
@@ -160,3 +161,32 @@ asyncio.run(main())
 The model's bundled voice is used unless the client supplies reference audio.
 For continuous input, video, and playback acknowledgements, see
 [Omni's DuplexClient guide](https://github.com/vllm-project/vllm-omni/blob/main/docs/serving/realtime_duplex_api.md#using-duplexclient).
+
+## LFM3-Omni
+
+Serve turn-based speech and multimodal chat (text, image, and 16 kHz audio
+inputs; text and 24 kHz speech outputs) with vLLM-Omni's built-in profile.
+Add `--async-chunk` to stream audio frames as they are generated:
+
+```bash
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
+  LiquidAI/LFM3-Omni-2B --omni --trust-remote-code --async-chunk \
+  --host 127.0.0.1 --port 8091
+```
+
+Save synthesized speech to a 24 kHz WAV file:
+
+```bash
+curl http://127.0.0.1:8091/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"The quick brown fox jumps over the lazy dog.","response_format":"wav"}' \
+  --output speech.wav
+```
+
+For interleaved text and speech replies over `/v1/chat/completions`, include
+the system prompt `Respond with interleaved text and audio.` and pass
+`"modalities": ["text", "audio"]`. For single-stage text-only serving, pass
+`--deploy-config` pointing to vLLM-Omni's `lfm3_omni_text.yaml` and omit
+`--async-chunk`. See the
+[LFM3-Omni-2B recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/LiquidAI/LFM3-Omni-2B.md)
+for sampling options and input formats.

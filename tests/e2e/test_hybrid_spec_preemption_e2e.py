@@ -47,7 +47,7 @@ def _run_arm(case: str, enable_spec: bool, out_path: str, model: str):
 
     readmitted, records = [], []
     original_admit = MetalModelRunner._admit_request
-    original_verify = SpeculativeDecodeController.verify_greedy
+    original_verify = SpeculativeDecodeController.verify
 
     def admit(self, new_req):
         was_preempted = new_req.req_id in self._awaiting_readmission
@@ -65,7 +65,7 @@ def _run_arm(case: str, enable_spec: bool, out_path: str, model: str):
         return result
 
     MetalModelRunner._admit_request = admit
-    SpeculativeDecodeController.verify_greedy = verify
+    SpeculativeDecodeController.verify = verify
     llm = LLM(
         model=model,
         max_model_len=1024,

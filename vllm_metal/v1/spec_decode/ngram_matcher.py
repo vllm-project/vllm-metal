@@ -20,6 +20,8 @@ import numpy as np
 from numba import njit
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from vllm.config import VllmConfig
 
 
@@ -33,28 +35,23 @@ class NgramMatcher:
         self.max_n = spec.prompt_lookup_max
         self.max_model_len = vllm_config.model_config.max_model_len
         # Compile the kernel now so the first decode step does not pay for it.
-        self.propose(1, np.zeros(1, dtype=np.int32), np.zeros((1, 1), dtype=np.int32))
+        self.propose(1, [np.zeros(1, dtype=np.int32)])
 
     def propose(
         self,
         num_speculative_tokens: int,
-        num_tokens_no_spec: np.ndarray,
-        token_ids_cpu: np.ndarray,
+        token_ids_list: Sequence[Sequence[int] | np.ndarray],
     ) -> list[list[int]]:
-        """Return up to ``num_speculative_tokens`` draft tokens for each row.
-
-        Row ``i`` holds one request's committed history in
-        ``token_ids_cpu[i, : num_tokens_no_spec[i]]``.
-        """
+        """Return up to ``num_speculative_tokens`` draft tokens for each sequence."""
         return [
             _find_longest_matched_ngram_and_propose_tokens(
-                token_ids_cpu[i, :num_tokens],
+                np.asarray(token_ids, dtype=np.int32),
                 self.min_n,
                 self.max_n,
                 self.max_model_len,
                 num_speculative_tokens,
             ).tolist()
-            for i, num_tokens in enumerate(num_tokens_no_spec)
+            for token_ids in token_ids_list
         ]
 
 

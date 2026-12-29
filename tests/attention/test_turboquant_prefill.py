@@ -92,10 +92,9 @@ def materialized_lengths(monkeypatch):
     return lengths
 
 
-@pytest.fixture(params=[False, True], ids=["native-default", "tiled"])
+@pytest.fixture(params=["force_tiled_prefill", "nax_prefill"], ids=["tiled", "nax"])
 def prefill_backend(request):
-    if request.param:
-        request.getfixturevalue("force_tiled_prefill")
+    request.getfixturevalue(request.param)
 
 
 def assert_parity(case):

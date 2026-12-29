@@ -22,6 +22,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
@@ -124,11 +125,12 @@ def _pipelined_decode_step(runner, spy_group, tag: str, *, sync_loads=False):
 @pytest.fixture
 def polling_group(spy_group, monkeypatch):
     from vllm.config import VllmConfig
-    from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
     spy_group.supports_transfer_polling = True
     monkeypatch.setattr(
-        mr.MetalModelRunner, "_kv_connector_driver", ActiveKVConnector(VllmConfig(), {})
+        mr.MetalModelRunner,
+        "_kv_connector_driver",
+        mr._build_kv_connector_driver(VllmConfig(), None, {}),
     )
     return spy_group
 
@@ -198,6 +200,53 @@ def test_sync_load_completion_cannot_overtake_its_forward(polling_group):
     assert not output1.invalid_block_ids
     assert output2.finished_recving == {"r-2"}
     assert output2.invalid_block_ids == {7}
+
+
+def test_pipelined_decode_publishes_hybrid_state_before_next_offload(
+    spy_group, monkeypatch
+):
+    from tests.stub_runner import initialize_hybrid_runtime, make_gdn_hybrid_plan
+    from vllm_metal.attention.context import PagedAttentionContext
+    from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+
+    plan = make_gdn_hybrid_plan(
+        2,
+        [1],
+        conv_kernel_dim=2,
+        conv_dim=4,
+        num_v_heads=1,
+        value_head_dim=4,
+        key_head_dim=32,
+    )
+    runtime = HybridPagedAttentionRuntime(
+        hybrid_plan=plan, dtype=mx.float32, prefix_caching=True
+    )
+    initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
+    runtime.zero_blocks([3])
+    runtime.populate_step_context(
+        req_ids=["r0"],
+        ctx=PagedAttentionContext(slot_mapping=[]),
+        state_block_ids=[[[3]]],
+        step_positions=[(1, 1)],
+    )
+    cache = runtime.state_caches[0]
+    cache.set_pending_recurrent_state(
+        0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
+    )
+    runner = make_stub_runner(model=SimpleNamespace())
+    runner._paged_attention_runtime = runtime
+    _pipelined_decode_step(runner, spy_group, "current")
+
+    # The next step submits the previous step's queued stores here.
+    saved = []
+
+    def submit_store(metadata):
+        saved.append(np.array(cache.recurrent_states[0][3]))
+
+    monkeypatch.setattr(spy_group, "handle_preemptions", submit_store)
+    _pipelined_decode_step(runner, spy_group, "next")
+    (row,) = saved
+    np.testing.assert_array_equal(row, 9)
 
 
 def test_step_closes_before_the_next_step_handles_preemptions(spy_group):
@@ -391,7 +440,7 @@ def test_register_hands_the_runtime_storage_to_the_connector(
     spy_group, runtime_factory
 ):
     runtime = runtime_factory()
-    storage = object()
+    storage = SimpleNamespace(config=None)
     runtime._storage = storage
     runner = make_stub_runner(model=SimpleNamespace())
     runner._paged_attention_runtime = runtime

@@ -12,8 +12,7 @@ context budget are dropped, then a fixed number per category is sampled.
 Why a natural dataset: spec-decode acceptance rate — and therefore speedup — is
 much lower on synthetic sets like ``sonnet``/``random``, so they understate SD.
 
-Run it (writes ./spec_bench_sample.jsonl), then benchmark with greedy sampling
-(required for drafting to engage):
+Run it (writes ./spec_bench_sample.jsonl), then benchmark:
 
     python tools/build_spec_bench_dataset.py
 

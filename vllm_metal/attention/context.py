@@ -255,7 +255,7 @@ def prepare_grouped(
             verify structural eligibility (the model runner and draft
             proposer) ask for the merged shape explicitly.  Keep False
             for models the window path does not serve: TurboQuant
-            compressed caches, MLA native decode, non-GDN hybrids, and
+            compressed caches, non-GDN hybrids, and standard attention
             heads past PA_WINDOW_MAX_HEAD_SIZE.
         tq_prefill_workspace_bytes: allowance already reserved by the worker
             before KV allocation. Defaults to zero, disabling materialization.

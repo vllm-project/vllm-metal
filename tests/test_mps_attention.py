@@ -113,6 +113,7 @@ torch.mps.synchronize()
     "force_tiled,counts,starts,prefilling",
     [
         (False, [39, 1], [17, 700], [True, False]),
+        (False, [33, 7, 65], [0, 1024, 0], [True, True, True]),
         (True, [39, 1], [17, 700], [True, False]),
         (False, [1, 1], [17, 700], None),
         (False, [1, 1], [17, 40], [False, False]),
@@ -208,6 +209,9 @@ def test_mps_paged_attention(
             [s + c for s, c in zip(starts, counts, strict=True)],
             dtype=torch.int32,
             device="mps",
+        ),
+        seq_lens_cpu_upper_bound=torch.tensor(
+            [s + c for s, c in zip(starts, counts, strict=True)], dtype=torch.int32
         ),
         max_seq_len=max(s + c for s, c in zip(starts, counts, strict=True)),
         block_table_tensor=torch.tensor(table, dtype=torch.int32, device="mps"),

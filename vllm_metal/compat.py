@@ -49,10 +49,6 @@ def register_model_compat() -> None:
     from transformers import AutoConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm.model_executor.models import ModelRegistry
-    from vllm.model_executor.models.config import (
-        Qwen4ExpForConditionalGenerationConfig,
-        register_model_config,
-    )
 
     from vllm_metal.patches.nanbeige_config import NanbeigeConfig
     from vllm_metal.patches.prism_hadamard_config import PrismHadamardQwen35Config
@@ -69,6 +65,13 @@ def register_model_compat() -> None:
         "vllm_metal.patches.inkling2_registry:Inkling2DSparkModel",
     )
 
+    # SCAFFOLDING: remove once vLLM registers XLMRobertaForMaskedLM. Unregistered,
+    # it runs as a decoder and the engine fails to start.
+    ModelRegistry.register_model(
+        "XLMRobertaForMaskedLM",
+        "vllm.model_executor.models.roberta:RobertaEmbeddingModel",
+    )
+
     # SCAFFOLDING: remove once the pinned Transformers registers nanbeige.
     # Without it, Nanbeige 4.2 checkpoints load only with --trust-remote-code.
     if "nanbeige" not in CONFIG_MAPPING:
@@ -76,17 +79,6 @@ def register_model_compat() -> None:
 
     # SCAFFOLDING: remove once the pinned Transformers registers qwen4_moe.
     _register_qwen4_moe_config()
-
-    # SCAFFOLDING: remove when the vLLM pin includes vllm#71659, which maps
-    # qwen4_moe checkpoints onto vLLM's own Qwen4Exp model and config hook.
-    if "Qwen4MoeForConditionalGeneration" not in ModelRegistry.get_supported_archs():
-        ModelRegistry.register_model(
-            "Qwen4MoeForConditionalGeneration",
-            "vllm.models.qwen4_exp:Qwen4ExpForConditionalGeneration",
-        )
-        register_model_config(
-            "Qwen4MoeForConditionalGeneration", Qwen4ExpForConditionalGenerationConfig
-        )
 
     # SCAFFOLDING: remove once Transformers registers prism_hadamard_qwen35 and
     # the packs declare architectures.
@@ -131,6 +123,7 @@ def apply_compat_patches() -> None:
     _patch_mlx_lm_minicpm4_model_type()
     _patch_mlx_lm_qwen35_text_model_type()
     _patch_transformers_exaone4_config()
+    _patch_transformers_roberta_position_embedding_type()
 
 
 def _patch_torch_mps_empty_host_cache() -> None:
@@ -224,6 +217,21 @@ def _patch_transformers_exaone4_config() -> None:
     config_cls.__post_init__ = _patched_post_init
     config_cls._vllm_metal_exaone4_patched = True
     logger.debug("Installed Exaone4 config compatibility patch")
+
+
+def _patch_transformers_roberta_position_embedding_type() -> None:
+    """Restore the ``position_embedding_type`` default Transformers 5 dropped.
+
+    Without it vLLM ignores the tokenizer's length limit, and longer inputs read
+    past RoBERTa's position table without an error.
+
+    TODO: remove once vLLM handles configs without the field.
+    """
+    from transformers import RobertaConfig, XLMRobertaConfig
+
+    config_cls: Any
+    for config_cls in (RobertaConfig, XLMRobertaConfig):
+        config_cls.position_embedding_type = "absolute"
 
 
 def _metal_ray_local_gpu_ids(
@@ -701,23 +709,11 @@ def _dequantize_qwen35_fp8_weights(
 def _stack_qwen36_moe_per_expert_weights(
     weights: Mapping[str, Any], mx: Any
 ) -> Mapping[str, Any]:
-    """Combine per-expert MoE tensors into the stacked layout mlx_lm expects.
+    """Stack Qwen per-expert weights directly into MLX-LM's switch_mlp layout.
 
-    ``Qwen/Qwen3.6-35B-A3B-FP8`` ships expert MLPs as one tensor per expert
-    per projection: ``...mlp.experts.{E}.{gate,up,down}_proj.weight``. The
-    bf16 master ``Qwen/Qwen3.6-35B-A3B`` is already pre-stacked and falls
-    through to the existing combined-format branch in
-    ``mlx_lm.qwen3_5_moe.sanitize`` unchanged. ``mlx_lm.qwen3_5_moe``'s
-    ``sanitize`` expects experts concatenated as
-    ``...mlp.experts.gate_up_proj`` (gate then up along the intermediate axis)
-    and ``...mlp.experts.down_proj``, both stacked along axis 0 over experts.
-
-    Mirrors the (scan -> validate -> walk) structure of upstream
-    ml-explore/mlx-lm#1224. Removable once vllm-metal's mlx-lm pin bumps
-    past that merge.
-
-    No-op when no per-expert keys are present (dense Qwen3.5/3.6 or already-
-    stacked MoE checkpoints).
+    The pinned loader splits combined gate/up weights but cannot load the
+    separate experts in Qwen3.6-35B-A3B-FP8. Remove this helper once the pin
+    includes mlx_lm/models/qwen3_5/checkpoint.py::_stack_experts.
     """
     experts_marker = ".mlp.experts."
     proj_suffixes = (".gate_proj.weight", ".up_proj.weight", ".down_proj.weight")
@@ -779,17 +775,16 @@ def _stack_qwen36_moe_per_expert_weights(
                     f"mismatched {proj} indices vs gate_proj: "
                     f"missing={missing}, unexpected={extra}."
                 )
-        # Walk: pop per-expert tensors in order, stack, and emit the combined
-        # form upstream sanitize already handles.
-        gates, ups, downs = [], [], []
-        for e in range(len(gate_indices)):
-            gates.append(new_weights.pop(f"{prefix}.{e}.gate_proj.weight"))
-            ups.append(new_weights.pop(f"{prefix}.{e}.up_proj.weight"))
-            downs.append(new_weights.pop(f"{prefix}.{e}.down_proj.weight"))
-        new_weights[f"{prefix}.gate_up_proj"] = mx.concatenate(
-            [mx.stack(gates), mx.stack(ups)], axis=-2
-        )
-        new_weights[f"{prefix}.down_proj"] = mx.stack(downs)
+        # Per-expert weights take precedence if both layouts are present.
+        new_weights.pop(f"{prefix}.gate_up_proj", None)
+        new_weights.pop(f"{prefix}.down_proj", None)
+        mlp_prefix = prefix.removesuffix(".experts")
+        for proj in required_projs:
+            experts = [
+                new_weights.pop(f"{prefix}.{i}.{proj}.weight")
+                for i in range(len(gate_indices))
+            ]
+            new_weights[f"{mlp_prefix}.switch_mlp.{proj}.weight"] = mx.stack(experts)
     return new_weights
 
 
@@ -844,14 +839,9 @@ def _patch_mlx_lm_qwen35_fp8_sanitize() -> None:
     def _transform_dense(_self, weights):
         return _dequantize_qwen35_fp8_weights(weights, mx)
 
-    # qwen3_5_moe (Qwen-org Qwen3.6-MoE FP8) needs FP8 dequant followed by
-    # per-expert stacking. The stacking step is the temporary downstream
-    # complement to ml-explore/mlx-lm#1224 and short-circuits when no
-    # per-expert keys are present.
     def _transform_moe(_self, weights):
         weights = _dequantize_qwen35_fp8_weights(weights, mx)
-        weights = _stack_qwen36_moe_per_expert_weights(weights, mx)
-        return weights
+        return _stack_qwen36_moe_per_expert_weights(weights, mx)
 
     transforms_by_module: dict[str, Any] = {
         "mlx_lm.models.qwen3_5": _transform_dense,

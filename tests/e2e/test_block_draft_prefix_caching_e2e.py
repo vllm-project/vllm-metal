@@ -87,7 +87,7 @@ def _serve(pair, caching, path):
     first_windows = []
     reject_next = False
     propose = proposer.propose
-    verify = runner._spec_decode_controller.verify_greedy
+    verify = runner._spec_decode_controller.verify
 
     def record_propose(ctx):
         nonlocal reject_next
@@ -142,7 +142,7 @@ def _serve(pair, caching, path):
         return result
 
     proposer.propose = record_propose
-    runner._spec_decode_controller.verify_greedy = record_verify
+    runner._spec_decode_controller.verify = record_verify
     track_preemptions_and_resumptions(scheduler, stats, resumption_key="resumed")
     records = {}
 

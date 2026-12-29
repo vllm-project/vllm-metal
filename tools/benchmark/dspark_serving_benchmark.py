@@ -262,14 +262,15 @@ def machine_state() -> dict:
 
 def stop_server(server) -> None:
     # Signal the group even if the API parent has already exited, so no worker
-    # from a failed arm can consume memory during the next arm.
-    with contextlib.suppress(ProcessLookupError):
+    # from a failed arm can consume memory during the next arm. macOS raises
+    # PermissionError if every process left is exiting or exited.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(server.pid, signal.SIGTERM)
     try:
         server.wait(timeout=20)
     except subprocess.TimeoutExpired:
         pass
-    with contextlib.suppress(ProcessLookupError):
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(server.pid, signal.SIGKILL)
     server.wait(timeout=10)
 

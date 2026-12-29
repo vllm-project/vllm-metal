@@ -91,6 +91,22 @@ def _get_test_seed() -> int:
 
 
 @pytest.fixture
+def grouped_projection():
+    """Check that a parity test actually ran the grouped Metal kernel."""
+    from unittest.mock import patch
+
+    import mlx.core as mx
+
+    from vllm_metal.metal import get_ops
+
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    ops = get_ops()
+    with patch.object(ops, "grouped_projection", wraps=ops.grouped_projection) as spy:
+        yield spy
+
+
+@pytest.fixture
 def force_tiled_prefill():
     """Keep prefill batches on the tiled kernel for the duration of a test.
 
@@ -188,6 +204,6 @@ def spy_group(monkeypatch) -> SpyTransferGroup:
     monkeypatch.setattr(
         mr.MetalModelRunner,
         "_kv_connector_driver",
-        upstream.ActiveKVConnector(VllmConfig(), {}),
+        mr._build_kv_connector_driver(VllmConfig(), None, {}),
     )
     return group

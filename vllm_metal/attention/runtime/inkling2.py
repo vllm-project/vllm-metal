@@ -329,7 +329,7 @@ class _DynamicConvolution(_ConvolutionBase):
 
 
 class _TokenRowsMoE(nn.Module):
-    """Give the MoE vLLM's packed tokens as independent one-token rows."""
+    """Keep packed requests independent, including mixed prefill and decode."""
 
     def __init__(self, inner):
         super().__init__()
@@ -338,9 +338,6 @@ class _TokenRowsMoE(nn.Module):
     def __call__(self, x, *args, **kwargs):
         if get_context() is None:
             return self.inner(x, *args, **kwargs)
-        # A packed step is one sequence [1, T, D]. Routing and experts are
-        # per token, so [T, 1, D] is the same computation while keeping
-        # mlx-vlm off its 2-8 token speculative-verify MoE branches.
         out = self.inner(x.reshape(-1, 1, x.shape[-1]), *args, **kwargs)
         return out.reshape(x.shape)
 
@@ -366,8 +363,11 @@ class _Backbone(nn.Module):
             return getattr(self["inner"], name)
 
     def __call__(self, *args, cache=None, **kwargs):
-        if get_context() is not None:
+        ctx = get_context()
+        if ctx is not None:
             cache = self._visit_caches
+            # Only a pure decode step can have a multi-token verify window.
+            kwargs["speculative_verify"] = ctx.verify_window_q > 1
         return self.inner(*args, cache=cache, **kwargs)
 
 
