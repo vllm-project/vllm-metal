@@ -25,7 +25,6 @@ import mlx.core as mx
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.impls.gdn_lazy import (
     GDNLazyKernels,
-    GDNRecurrentDecodeRequest,
     GDNRecurrentPrefillRequest,
 )
 
@@ -40,7 +39,6 @@ class GDNSpecVerifyStash:
     cu_seqlens: list[int]
     span_lengths: tuple[int, ...]
     compute_dtype: mx.Dtype | None
-    decode_threadgroup_dv: int
     q: mx.array
     k: mx.array
     v: mx.array
@@ -67,7 +65,6 @@ def stash_spec_verify_layer(
     cu_seqlens: list[int],
     num_decode_requests: int,
     compute_dtype: mx.Dtype | None,
-    decode_threadgroup_dv: int,
     q: mx.array,
     k: mx.array,
     v: mx.array,
@@ -108,7 +105,6 @@ def stash_spec_verify_layer(
             cu_seqlens=compact_cu,
             span_lengths=lengths,
             compute_dtype=compute_dtype,
-            decode_threadgroup_dv=decode_threadgroup_dv,
             q=_stash_rows(q),
             k=_stash_rows(k),
             v=_stash_rows(v),
@@ -207,7 +203,6 @@ def _rescan_layer_to_accepted(
     cu = [0]
     for length in committed_rows:
         cu.append(cu[-1] + length)
-    total = cu[-1]
 
     # Truncated rows are sliced out of the ORIGINAL packed layout: request
     # i's kept prefix starts at its original span start, not at the
@@ -221,29 +216,10 @@ def _rescan_layer_to_accepted(
         ]
         return mx.concatenate(rows, axis=0)[None]
 
-    num_requests = len(committed_rows)
-    if total > num_requests:
-        request: GDNRecurrentPrefillRequest | GDNRecurrentDecodeRequest = (
-            GDNRecurrentPrefillRequest(
-                q=slice_span(layer_stash.q),
-                k=slice_span(layer_stash.k),
-                v=slice_span(layer_stash.v),
-                g=slice_span(layer_stash.g),
-                beta=slice_span(layer_stash.beta),
-                state_cache=state_cache,
-                cache_idx=layer_stash.cache_idx,
-                slot_ids=slot_ids,
-                output_dtype=layer_stash.q.dtype,
-                cu_seqlens=cu,
-                compute_dtype=layer_stash.compute_dtype,
-                defer_state_scatter=True,
-            )
-        )
-        rescan = lazy.try_recurrent_prefill(request)
-    else:
-        # Every request rejected its first draft: the accepted state is one
-        # row per request, which is exactly the T=1 decode-kernel batch shape.
-        request = GDNRecurrentDecodeRequest(
+    # One-token rows go through the prefill kernel too: it reads the pool's
+    # depth-0 state and returns the accepted state as a pending update.
+    rescan = lazy.try_recurrent_prefill(
+        GDNRecurrentPrefillRequest(
             q=slice_span(layer_stash.q),
             k=slice_span(layer_stash.k),
             v=slice_span(layer_stash.v),
@@ -253,10 +229,11 @@ def _rescan_layer_to_accepted(
             cache_idx=layer_stash.cache_idx,
             slot_ids=slot_ids,
             output_dtype=layer_stash.q.dtype,
-            threadgroup_dv=layer_stash.decode_threadgroup_dv,
-            defer_state_update=True,
+            cu_seqlens=cu,
+            compute_dtype=layer_stash.compute_dtype,
+            defer_state_scatter=True,
         )
-        rescan = lazy.try_recurrent_decode(request)
+    )
     if rescan is None:
         raise RuntimeError(
             "spec-decode GDN acceptance re-scan was ineligible; the verify "

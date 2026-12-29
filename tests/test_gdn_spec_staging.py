@@ -102,7 +102,6 @@ class TestVerifyStash:
             cu_seqlens=[0, 1, 5, 7, 8, 11, 18],
             num_decode_requests=5,
             compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=arrays[0],
             k=arrays[1],
             v=arrays[2],
@@ -136,7 +135,6 @@ class TestVerifyStash:
             cu_seqlens=[0, 3, 6],
             num_decode_requests=2,
             compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=arrays[0],
             k=arrays[1],
             v=arrays[2],
@@ -228,7 +226,6 @@ class TestAcceptanceFixup:
                 cu_seqlens=cu,
                 num_decode_requests=5,
                 compute_dtype=None,
-                decode_threadgroup_dv=4,
                 q=arrays[0],
                 k=arrays[1],
                 v=arrays[2],
@@ -329,7 +326,6 @@ class TestAcceptanceFixup:
             cu_seqlens=cu,
             num_decode_requests=2,
             compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=q,
             k=k,
             v=v,
@@ -374,7 +370,6 @@ class TestAcceptanceFixup:
             cu_seqlens=cu,
             num_decode_requests=1,
             compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=q,
             k=k,
             v=v,
@@ -411,7 +406,6 @@ class TestAcceptanceFixup:
             cu_seqlens=cu,
             num_decode_requests=1,
             compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=q,
             k=k,
             v=v,
@@ -470,7 +464,6 @@ class TestAcceptanceFixup:
             cu_seqlens=cu,
             num_decode_requests=2,
             compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=q,
             k=k,
             v=v,
@@ -482,7 +475,7 @@ class TestAcceptanceFixup:
         got = cache.pending_recurrent_states[0]
         np.testing.assert_allclose(np.array(got), np.array(expected), atol=1e-4)
 
-    def test_all_first_reject_rescans_via_decode_kernel(self) -> None:
+    def test_all_first_reject_rescan_matches_decode_kernel(self) -> None:
         _require_metal()
         mx.random.seed(4)
         lazy = GDNLazyKernels()
@@ -496,13 +489,12 @@ class TestAcceptanceFixup:
         _scan(lazy, cache, slot_ids, cu, q, k, v, g, beta)
 
         # Every request rejected its first draft: the accepted state is one
-        # row per request, which routes the fixup to the T=1 decode kernel
-        # (the prefill scan requires total > num_requests). Reference: a
-        # direct decode scan over each request's kept first span row (rows 0
-        # and span) from the same untouched base state.
+        # row per request, re-scanned by the prefill kernel. Reference: an
+        # in-place decode over each request's kept first span row (rows 0 and
+        # span) on a copy of the same base state.
         cache2 = _state_cache()
         cache2.conv_states[0] = cache.conv_states[0]
-        cache2.recurrent_states[0] = cache.recurrent_states[0]
+        cache2.recurrent_states[0] = mx.array(np.array(cache.recurrent_states[0]))
         kept = [0, span]
         reference = lazy.try_recurrent_decode(
             GDNRecurrentDecodeRequest(
@@ -515,12 +507,10 @@ class TestAcceptanceFixup:
                 cache_idx=0,
                 slot_ids=slot_ids,
                 output_dtype=q.dtype,
-                defer_state_update=True,
             )
         )
         assert reference is not None
-        expected = cache2.pending_recurrent_states[0]
-        assert expected is not None
+        expected = cache2.recurrent_states[0][mx.array(slot_ids)]
 
         stash = GDNSpecVerifyStep()
         cache.spec_verify_stash = stash
@@ -531,7 +521,6 @@ class TestAcceptanceFixup:
             cu_seqlens=cu,
             num_decode_requests=2,
             compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=q,
             k=k,
             v=v,

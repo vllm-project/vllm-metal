@@ -186,42 +186,6 @@ class TestPagedStateCache:
             np.array(pending_state), np.full((2, 1, 4, 32), 9)
         )
 
-    def test_recurrent_decode_view_drains_mismatched_pending_state(self) -> None:
-        # Arrange
-        cache = _make_state_cache(max_seqs=4)
-        initial_state = mx.arange(4 * 1 * 4 * 32, dtype=mx.float32).reshape(4, 1, 4, 32)
-        cache.recurrent_states[0] = mx.array(initial_state)
-        cache.set_pending_recurrent_state(
-            0, [3, 1], mx.full((2, 1, 4, 32), 7, dtype=mx.float32)
-        )
-
-        # Act
-        view = cache.recurrent_state_for_decode(0, [0, 2])
-
-        # Assert
-        assert not view.uses_compact_state
-        assert not cache.has_pending_recurrent_state(0)
-        mx.eval(view.state, view.state_slot_ids)
-        expected_state = np.array(initial_state)
-        expected_state[[3, 1]] = 7
-        np.testing.assert_array_equal(np.array(view.state), expected_state)
-        np.testing.assert_array_equal(np.array(view.state_slot_ids), [0, 2])
-
-    def test_recurrent_decode_state_view_owns_compact_slot_mapping(self) -> None:
-        # Arrange
-        cache = _make_state_cache(max_seqs=4, conv_kernel_dim=3, conv_dim=4)
-        pending = mx.full((2, 1, 4, 32), 9, dtype=mx.float32)
-        cache.set_pending_recurrent_state(0, [3, 1], pending)
-
-        # Act
-        view = cache.recurrent_state_for_decode(0, [3, 1])
-
-        # Assert
-        assert view.state is pending
-        assert view.uses_compact_state
-        np.testing.assert_array_equal(np.array(view.cache_slot_ids), [3, 1])
-        np.testing.assert_array_equal(np.array(view.state_slot_ids), [0, 1])
-
     def test_copy_slots_gathers_overlapping_sources_before_writing(self) -> None:
         cache = _make_state_cache(
             max_seqs=4,
@@ -321,7 +285,6 @@ def _recurrent_request(
     slot_ids: list[int],
     output_dtype: mx.Dtype = mx.float32,
     threadgroup_dv: int = 4,
-    defer_state_update: bool = False,
 ) -> GDNRecurrentDecodeRequest:
     return GDNRecurrentDecodeRequest(
         q=q,
@@ -334,7 +297,6 @@ def _recurrent_request(
         slot_ids=slot_ids,
         output_dtype=output_dtype,
         threadgroup_dv=threadgroup_dv,
-        defer_state_update=defer_state_update,
     )
 
 
@@ -732,114 +694,6 @@ class TestLazyConvPrefill:
 
 
 class TestLazyRecurrentDecode:
-    def test_updates_only_active_recurrent_slots(self) -> None:
-        # Arrange
-        fake_kernel = _FakeDecodeKernel(
-            mx.ones((2, 2, 3), dtype=mx.float32),
-            mx.full((2, 2, 3, 32), 9, dtype=mx.float32),
-        )
-        cache = _make_state_cache(
-            max_seqs=4,
-            num_v_heads=2,
-            value_head_dim=3,
-            key_head_dim=32,
-        )
-        initial_state = mx.arange(4 * 2 * 3 * 32, dtype=mx.float32).reshape(4, 2, 3, 32)
-        cache.recurrent_states[0] = mx.array(initial_state)
-        slot_ids = [3, 1]
-        request = _recurrent_request(
-            q=mx.zeros((1, 2, 1, 32), dtype=mx.float32),
-            k=mx.zeros((1, 2, 1, 32), dtype=mx.float32),
-            v=mx.zeros((1, 2, 2, 3), dtype=mx.float32),
-            g=mx.zeros((1, 2, 2), dtype=mx.float32),
-            beta=mx.zeros((1, 2, 2), dtype=mx.float32),
-            cache=cache,
-            slot_ids=slot_ids,
-            defer_state_update=True,
-        )
-
-        # Act
-        result = GDNLazyKernels(
-            conv_kernel=_RaisingKernel(),
-            recurrent_decode_kernel=fake_kernel,
-        ).try_recurrent_decode(request)
-
-        # Assert
-        assert result is not None
-        assert fake_kernel.threadgroup_dv == 4
-        # The kernel got a gathered copy of the two active slots, not the pool.
-        assert fake_kernel.state_input is not None
-        assert fake_kernel.state_input.shape == (2, 2, 3, 32)
-        # Decode defers its compact update; draining it must land the new state
-        # on the active slots and leave every other slot untouched.
-        assert cache.pending_recurrent_state(0, slot_ids) is not None
-        cache.apply_pending_recurrent_state(0)
-        mx.eval(cache.recurrent_states[0])
-        expected_state = np.array(initial_state)
-        expected_state[slot_ids] = 9
-        np.testing.assert_array_equal(
-            np.array(cache.recurrent_states[0]), expected_state
-        )
-
-    def test_consecutive_decodes_never_touch_the_stable_pool(self) -> None:
-        # Arrange
-        decode_kernel = _FakeDecodeKernel(
-            mx.ones((2, 2, 3), dtype=mx.float32),
-            mx.full((2, 2, 3, 32), 7, dtype=mx.float32),
-        )
-        cache = _make_state_cache(
-            max_seqs=4,
-            num_v_heads=2,
-            value_head_dim=3,
-            key_head_dim=32,
-        )
-        initial_state = mx.arange(4 * 2 * 3 * 32, dtype=mx.float32).reshape(4, 2, 3, 32)
-        cache.recurrent_states[0] = mx.array(initial_state)
-        slot_ids = [3, 1]
-        kernels = GDNLazyKernels(
-            conv_kernel=_RaisingKernel(),
-            recurrent_decode_kernel=decode_kernel,
-        )
-        request = _recurrent_request(
-            q=mx.zeros((1, 2, 1, 32), dtype=mx.float32),
-            k=mx.zeros((1, 2, 1, 32), dtype=mx.float32),
-            v=mx.zeros((1, 2, 2, 3), dtype=mx.float32),
-            g=mx.zeros((1, 2, 2), dtype=mx.float32),
-            beta=mx.zeros((1, 2, 2), dtype=mx.float32),
-            cache=cache,
-            slot_ids=slot_ids,
-            defer_state_update=True,
-        )
-
-        # Act
-        for _ in range(2):
-            assert kernels.try_recurrent_decode(request) is not None
-
-        # Assert: each step fed the previous step's compact update straight
-        # back into the kernel, so the pool still holds its pre-decode bytes.
-        assert decode_kernel.state_input is not None
-        assert decode_kernel.state_input.shape == (2, 2, 3, 32)
-        mx.eval(
-            cache.recurrent_states[0],
-            decode_kernel.state_input,
-            decode_kernel.slot_mapping,
-        )
-        np.testing.assert_array_equal(
-            np.array(decode_kernel.state_input), np.full((2, 2, 3, 32), 7)
-        )
-        np.testing.assert_array_equal(np.array(decode_kernel.slot_mapping), [0, 1])
-        np.testing.assert_array_equal(
-            np.array(cache.recurrent_states[0]), np.array(initial_state)
-        )
-        # Draining once publishes the latest update to the active slots.
-        cache.apply_pending_recurrent_state(0)
-        mx.eval(cache.recurrent_states[0])
-        expected_state = np.array(initial_state)
-        expected_state[slot_ids] = 7
-        np.testing.assert_array_equal(
-            np.array(cache.recurrent_states[0]), expected_state
-        )
-
     def test_uses_requested_decode_threadgroup_dv(self) -> None:
         # Arrange
         fake_kernel = _FakeDecodeKernel(
@@ -861,7 +715,6 @@ class TestLazyRecurrentDecode:
             cache=cache,
             slot_ids=[0, 1],
             threadgroup_dv=8,
-            defer_state_update=True,
         )
 
         # Act
@@ -873,6 +726,78 @@ class TestLazyRecurrentDecode:
         # Assert
         assert result is not None
         assert fake_kernel.threadgroup_dv == 8
+
+    @pytest.mark.parametrize("input_dtype", [mx.float32, mx.bfloat16, mx.float16])
+    @pytest.mark.parametrize("state_dtype", [mx.float32, mx.bfloat16, mx.float16])
+    def test_in_place_decode_matches_one_token_prefill(
+        self, input_dtype, state_dtype
+    ) -> None:
+        # Arrange
+        _require_metal()
+        n_hk, n_hv, d_k, d_v = 2, 4, 64, 6
+        slot_ids = [2, 0]
+
+        def make_cache() -> PagedStateCache:
+            mx.random.seed(1)
+            cache = _make_state_cache(
+                max_seqs=4,
+                num_v_heads=n_hv,
+                value_head_dim=d_v,
+                key_head_dim=d_k,
+                recurrent_dtype=state_dtype,
+            )
+            cache.recurrent_states[0] = mx.random.normal(
+                cache.recurrent_states[0].shape
+            ).astype(state_dtype)
+            return cache
+
+        in_place_cache, prefill_cache = make_cache(), make_cache()
+        initial_pool = np.array(in_place_cache.recurrent_states[0].astype(mx.float32))
+        kernels = GDNLazyKernels()
+        mx.random.seed(0)
+
+        # Act: two steps, so the second reads what the first wrote.
+        for _ in range(2):
+            inputs = {
+                "q": mx.random.normal((1, 2, n_hk, d_k)).astype(input_dtype),
+                "k": mx.random.normal((1, 2, n_hk, d_k)).astype(input_dtype),
+                "v": mx.random.normal((1, 2, n_hv, d_v)).astype(input_dtype),
+                # The model computes the decay gate in fp32.
+                "g": mx.random.uniform(0.9, 1.0, (1, 2, n_hv)),
+                "beta": mx.random.uniform(0.0, 1.0, (1, 2, n_hv)).astype(input_dtype),
+                "slot_ids": slot_ids,
+                "output_dtype": input_dtype,
+            }
+            in_place_out = kernels.try_recurrent_decode(
+                _recurrent_request(**inputs, cache=in_place_cache)
+            )
+            # Spec-decode acceptance re-scans one-token rows through the
+            # prefill kernel and must land on the state decode would write.
+            prefill_out = kernels.try_recurrent_prefill(
+                _recurrent_prefill_request(
+                    **inputs,
+                    cache=prefill_cache,
+                    cu_seqlens=[0, 1, 2],
+                    defer_state_scatter=True,
+                )
+            )
+            assert in_place_out is not None and prefill_out is not None
+            # Nothing is left to publish: the pool already holds the new state.
+            assert in_place_cache.pending_recurrent_state(0, slot_ids) is None
+            np.testing.assert_array_equal(
+                np.array(in_place_out.astype(mx.float32)),
+                np.array(prefill_out.astype(mx.float32)),
+            )
+
+        # Assert
+        prefill_cache.apply_pending_recurrent_state(0)
+        in_place_pool = np.array(in_place_cache.recurrent_states[0].astype(mx.float32))
+        np.testing.assert_array_equal(
+            in_place_pool,
+            np.array(prefill_cache.recurrent_states[0].astype(mx.float32)),
+        )
+        np.testing.assert_array_equal(in_place_pool[[1, 3]], initial_pool[[1, 3]])
+        assert not np.array_equal(in_place_pool[slot_ids], initial_pool[slot_ids])
 
     def test_chained_in_place_updates_alias_strided_pool_and_preserve_padding(
         self,
@@ -1261,7 +1186,7 @@ class TestLazyRecurrentPrefill:
         ("n_hk", "n_hv", "d_v"),
         [(1, 2, 24), pytest.param(2, 6, 128, id="gqa3-fp32")],
     )
-    def test_packed_prefill_continuation_and_deferred_decode_match_full_sequence(
+    def test_packed_prefill_continuation_and_one_token_rescan_match_full_sequence(
         self,
         n_hk: int,
         n_hv: int,
@@ -1307,7 +1232,7 @@ class TestLazyRecurrentPrefill:
         for indices, slots, lengths in (
             ([0, 1, 7, 8], [3, 1], [0, 2, 4]),
             ([9, 10, 2, 3, 4, 5], [1, 3], [0, 2, 6]),
-            ([11, 6], [1, 3], None),
+            ([11, 6], [1, 3], [0, 1, 2]),
         ):
             ids = mx.array(indices, dtype=mx.int32)
             inputs = {
@@ -1319,16 +1244,11 @@ class TestLazyRecurrentPrefill:
                 "cache": chunked_cache,
                 "slot_ids": slots,
             }
-            if lengths is not None:
-                actual = kernels.try_recurrent_prefill(
-                    _recurrent_prefill_request(
-                        **inputs, cu_seqlens=lengths, defer_state_scatter=True
-                    )
+            actual = kernels.try_recurrent_prefill(
+                _recurrent_prefill_request(
+                    **inputs, cu_seqlens=lengths, defer_state_scatter=True
                 )
-            else:
-                actual = kernels.try_recurrent_decode(
-                    _recurrent_request(**inputs, defer_state_update=True)
-                )
+            )
             assert actual is not None
             assert chunked_cache.pending_recurrent_state(0, slots) is not None
             np.testing.assert_allclose(
@@ -1384,76 +1304,6 @@ class TestLazyRecurrentPrefill:
         mx.eval(cache.recurrent_states[0])
         expected_state = np.zeros_like(np.array(initial_state))
         expected_state[slot_ids] = 9
-        np.testing.assert_array_equal(
-            np.array(cache.recurrent_states[0]), expected_state
-        )
-
-    def test_deferred_prefill_state_is_consumed_by_next_decode(self) -> None:
-        # Arrange
-        prefill_kernel = _ConstantKernel(
-            mx.ones((5, 2, 3), dtype=mx.float32),
-            mx.full((2, 2, 3, 32), 9, dtype=mx.float32),
-        )
-        decode_kernel = _FakeDecodeKernel(
-            mx.ones((2, 2, 3), dtype=mx.float32),
-            mx.full((2, 2, 3, 32), 7, dtype=mx.float32),
-        )
-        cache = _make_state_cache(
-            max_seqs=4,
-            num_v_heads=2,
-            value_head_dim=3,
-            key_head_dim=32,
-        )
-        initial_state = mx.arange(4 * 2 * 3 * 32, dtype=mx.float32).reshape(4, 2, 3, 32)
-        cache.recurrent_states[0] = mx.array(initial_state)
-        slot_ids = [3, 1]
-        kernels = GDNLazyKernels(
-            conv_kernel=_RaisingKernel(),
-            recurrent_decode_kernel=decode_kernel,
-            recurrent_prefill_kernel=prefill_kernel,
-        )
-        prefill_request = _recurrent_prefill_request(
-            q=mx.zeros((1, 5, 1, 32), dtype=mx.float32),
-            k=mx.zeros((1, 5, 1, 32), dtype=mx.float32),
-            v=mx.zeros((1, 5, 2, 3), dtype=mx.float32),
-            g=mx.zeros((1, 5, 2), dtype=mx.float32),
-            beta=mx.zeros((1, 5, 2), dtype=mx.float32),
-            cache=cache,
-            slot_ids=slot_ids,
-            cu_seqlens=[0, 2, 5],
-            defer_state_scatter=True,
-        )
-        decode_request = _recurrent_request(
-            q=mx.zeros((1, 2, 1, 32), dtype=mx.float32),
-            k=mx.zeros((1, 2, 1, 32), dtype=mx.float32),
-            v=mx.zeros((1, 2, 2, 3), dtype=mx.float32),
-            g=mx.zeros((1, 2, 2), dtype=mx.float32),
-            beta=mx.zeros((1, 2, 2), dtype=mx.float32),
-            cache=cache,
-            slot_ids=slot_ids,
-            defer_state_update=True,
-        )
-
-        # Act
-        prefill_out = kernels.try_recurrent_prefill(prefill_request)
-        decode_out = kernels.try_recurrent_decode(decode_request)
-
-        # Assert
-        assert prefill_out is not None
-        assert decode_out is not None
-        # Decode consumed the prefill's compact update in place of the pool and
-        # replaced it with its own, so the pool is never touched in between.
-        pending = cache.pending_recurrent_state(0, slot_ids)
-        assert pending is not None
-        mx.eval(pending)
-        np.testing.assert_array_equal(np.array(pending), np.full((2, 2, 3, 32), 7))
-        assert decode_kernel.state_input is not None
-        assert decode_kernel.state_input.shape == (2, 2, 3, 32)
-        cache.apply_pending_recurrent_state(0)
-        mx.eval(cache.recurrent_states[0], decode_kernel.slot_mapping)
-        np.testing.assert_array_equal(np.array(decode_kernel.slot_mapping), [0, 1])
-        expected_state = np.array(initial_state)
-        expected_state[slot_ids] = 7
         np.testing.assert_array_equal(
             np.array(cache.recurrent_states[0]), expected_state
         )

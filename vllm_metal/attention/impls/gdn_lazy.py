@@ -76,9 +76,6 @@ class GDNRecurrentDecodeRequest(GDNRecurrentRequest):
     """Inputs for one lazy GDN recurrent decode attempt."""
 
     threadgroup_dv: int = 4
-    # Return the new state as a pending compact update and leave the pool
-    # untouched. Spec-decode acceptance re-scans need the pool's depth-0 state.
-    defer_state_update: bool = False
 
 
 @dataclass(frozen=True)
@@ -252,7 +249,7 @@ class GDNLazyKernels:
     ) -> mx.array | None:
         """Run the lazy GDN recurrent decode fast path, or return None.
 
-        The kernel updates the state it is given in place: by default the pool.
+        The kernel updates the pool in place.
         """
         num_requests = len(request.slot_ids)
         if request.total_tokens != num_requests or not supports_recurrent_key_head_dim(
@@ -261,40 +258,22 @@ class GDNLazyKernels:
             return None
 
         state_cache = request.state_cache
-        if request.defer_state_update:
-            # A spec-decode acceptance re-scan still needs the pool's depth-0
-            # state: update a gathered copy and park it.
-            view = state_cache.recurrent_state_for_decode(
-                request.cache_idx, request.slot_ids
-            )
-            state = view.state[view.state_slot_ids]
-            slots = mx.arange(num_requests, dtype=mx.int32)
-        else:
-            # The kernel writes each slot from its own threads: slots must be
-            # distinct, which AlignStateManager.step_slot_ids guarantees.
-            state_cache.require_allocated_slots(request.slot_ids)
-            # A prefill or spec-decode step may have parked this layer's state.
-            state_cache.apply_pending_recurrent_state(request.cache_idx)
-            state = state_cache.recurrent_states[request.cache_idx]
-            slots = mx.array(request.slot_ids, dtype=mx.int32)
+        # The kernel writes each slot from its own threads: slots must be
+        # distinct, which AlignStateManager.step_slot_ids guarantees.
+        state_cache.require_allocated_slots(request.slot_ids)
+        # A prefill or spec-decode step may have parked this layer's state.
+        state_cache.apply_pending_recurrent_state(request.cache_idx)
         y_out, state = self._recurrent_decode_kernel(
             request.q.reshape(num_requests, request.num_key_heads, -1),
             request.k.reshape(num_requests, request.num_key_heads, -1),
             request.v.reshape(num_requests, request.num_value_heads, -1),
             request.g.reshape(num_requests, -1),
             request.beta.reshape(num_requests, -1).astype(request.q.dtype),
-            state,
-            slots,
+            state_cache.recurrent_states[request.cache_idx],
+            mx.array(request.slot_ids, dtype=mx.int32),
             request.threadgroup_dv,
         )
-        if request.defer_state_update:
-            # The parked update supersedes any pending state read above.
-            state_cache.clear_pending_recurrent_state(request.cache_idx)
-            state_cache.set_pending_recurrent_state(
-                request.cache_idx, request.slot_ids, state
-            )
-        else:
-            state_cache.store_recurrent_state(request.cache_idx, state)
+        state_cache.store_recurrent_state(request.cache_idx, state)
         return y_out.astype(request.output_dtype)
 
     def try_recurrent_prefill(
