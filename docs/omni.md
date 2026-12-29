@@ -13,7 +13,8 @@ VLLM_OMNI_TARGET_DEVICE=cpu uv pip install -e '.[omni]'
 
 Run the commands below from the repository root on a single Mac. Models run
 in FP16/BF16, or in per-tensor/per-channel FP8 (pre-quantized checkpoints, or
-online `--quantization fp8` / `fp8_per_channel`).
+online `--quantization fp8` / `fp8_per_channel`). For 4-bit MiniCPM-o 5.5,
+follow the [separate setup](#minicpm-o-55-experimental).
 
 ## Qwen3-TTS
 
@@ -164,33 +165,68 @@ For continuous input, video, and playback acknowledgements, see
 
 ## MiniCPM-o 5.5 (experimental)
 
-The [MPS profile](../vllm_metal/pytorch_backend/deploy/minicpmo_5_5_mps.yaml)
-runs two duplex sessions with an 8K Thinker context on a 64 GB Mac.
-Use a checkpoint with [packed W4A16 routed experts](pytorch-mps.md#try-the-backend).
-The original BF16 weights alone exceed 64 GB.
+Run a full-duplex voice conversation on a 64 GB Apple Silicon Mac. The
+[three-stage profile](../vllm_metal/pytorch_backend/deploy/minicpmo_5_5_mps.yaml)
+keeps the [expert weights in 4 bits](pytorch-mps.md#try-the-backend) so the
+model and speech decoder fit together. It supports two sessions with an 8K
+context. Use one session for smoother playback.
 
-This profile requires newer dependencies than the versions pinned here.
-Use a vLLM build with [MiniCPMO5_5](https://github.com/vllm-project/vllm/pull/76852),
-a vLLM-Omni build with the [5.5 speech pipeline](https://github.com/vllm-project/vllm-omni/pull/12930),
-and an MPS-compatible `minicpmo-utils` speech decoder. The decoder runs
-its flow model on MPS and its float64 vocoder on CPU.
+### Prerequisites
 
-Set `MODEL_PATH` to a local 5.5 directory with the duplex tokenizer, processor,
-reference audio and causal vocoder from the [base model](https://huggingface.co/openbmb/MiniCPM-o-5_5).
-The [AWQ snapshot](https://huggingface.co/openbmb/MiniCPM-o-5_5-AWQ/tree/18f05f3c37521a3d2af5448de8817ee3884c5f68)
-requires these assets, the base model's vision tensor names and a
-`compressed-tensors` configuration targeting only the routed experts.
+Start with the [Omni setup](#setup) in a separate environment. The versions
+pinned in this repository predate 5.5. Use a macOS vLLM build containing
+[the 5.5 model](https://github.com/vllm-project/vllm/pull/76852) and
+[vLLM-Omni](https://github.com/vllm-project/vllm-omni/tree/1588450c5eb89ad5d6827d4c22f6a9ae36e339a9)
+with [the duplex pipeline](https://github.com/vllm-project/vllm-omni/pull/12930).
+Check both before downloading weights.
 
 ```bash
-VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
-  "$MODEL_PATH" --omni --trust-remote-code --served-model-name minicpmo55 \
-  --deploy-config vllm_metal/pytorch_backend/deploy/minicpmo_5_5_mps.yaml \
-  --host 127.0.0.1 --port 8097
+python -c "from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
+python -c "from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import CausalVocoder"
 ```
 
-Use the [4.5 client](#minicpm-o-45) with `model="minicpmo55"`.
-For video, pair each frame with a second of 16 kHz mono PCM16 audio.
-The server streams mono 24 kHz speech. Playback can have gaps.
+### Prepare the checkpoint and speech decoder
+
+Run from the repository root. Choose a new output directory. Use
+`--quantization GPTQ` for the [other supported 4-bit checkpoint](https://huggingface.co/openbmb/MiniCPM-o-5_5-GPTQ).
+
+```bash
+export MINICPM_DIR="$HOME/models/minicpmo-5.5"
+python tools/minicpmo_5_5/prepare.py "$MINICPM_DIR"
+```
+
+The [helper](../tools/minicpmo_5_5/prepare.py) downloads the
+[AWQ weights](https://huggingface.co/openbmb/MiniCPM-o-5_5-AWQ) by default and
+takes the tokenizer, processor, reference voice and speech assets from the
+[base model](https://huggingface.co/openbmb/MiniCPM-o-5_5). It adjusts the
+vision weight names and limits quantization to the routed experts. Keep the
+Hugging Face cache available because the prepared directory links to the
+unchanged shards and speech assets.
+
+The helper uses the same StepAudio2 decoder as the
+[upstream recipe](https://github.com/vllm-project/vllm-omni/blob/1588450c5eb89ad5d6827d4c22f6a9ae36e339a9/recipes/models/openbmb/MiniCPM-o-5_5.yaml#L58-L68).
+It verifies the archive hash for `minicpmo-utils==2.0.2` and applies an
+[MPS patch](../tools/minicpmo_5_5/stepaudio2-mps.patch) to a private copy.
+The audio tokenizer and flow model run on MPS. The vocoder uses the CPU for
+double precision. Only the server below sees the patched decoder. Other
+models keep their installed packages.
+
+### Start a conversation
+
+```bash
+PYTHONPATH="$MINICPM_DIR/decoder${PYTHONPATH:+:$PYTHONPATH}" \
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
+vllm-omni serve "$MINICPM_DIR/model" --omni --trust-remote-code \
+  --served-model-name minicpmo55 \
+  --deploy-config vllm_metal/pytorch_backend/deploy/minicpmo_5_5_mps.yaml \
+  --host 127.0.0.1 --port 8097 --stage-init-timeout 600 --init-timeout 780
+```
+
+Use the [4.5 client](#minicpm-o-45) with `model="minicpmo55"`. For a live
+conversation, keep sending one second of mono 16 kHz PCM16 audio at a time,
+including silence while the assistant speaks. Ending input early can leave
+a long reply unfinished. For video, pair each frame with one second of audio.
+The server returns mono 24 kHz speech.
 
 ## LFM3-Omni
 
