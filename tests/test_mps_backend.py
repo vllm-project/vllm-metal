@@ -1529,7 +1529,6 @@ def test_omni_platform_diffusion_defaults():
 
 
 def test_omni_platform_worker_classes_validate():
-    """Guard against upstream vllm-omni worker module renames breaking Omni startup."""
     pytest.importorskip("vllm_omni")
     from vllm_omni.worker.omni_connector_validation import (
         validate_worker_omni_connector,

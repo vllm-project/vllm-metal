@@ -166,8 +166,7 @@ For continuous input, video, and playback acknowledgements, see
 
 Serve turn-based speech and multimodal chat (text, image, and 16 kHz audio
 inputs; text and 24 kHz speech outputs) with vLLM-Omni's built-in profile.
-Add `--async-chunk` to stream audio frames to LiquidCodec as they are
-generated:
+Add `--async-chunk` to stream audio frames as they are generated:
 
 ```bash
 VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
@@ -188,6 +187,6 @@ For interleaved text and speech replies over `/v1/chat/completions`, include
 the system prompt `Respond with interleaved text and audio.` and pass
 `"modalities": ["text", "audio"]`. For single-stage text-only serving, pass
 `--deploy-config` pointing to vLLM-Omni's `lfm3_omni_text.yaml` and omit
-`--async-chunk`. See upstream's
+`--async-chunk`. See the
 [LFM3-Omni-2B recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/LiquidAI/LFM3-Omni-2B.md)
 for sampling options and input formats.

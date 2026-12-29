@@ -1,8 +1,7 @@
 name: Omni
 
-# The Omni tests import vllm_omni lazily, so they keep passing when the `omni`
-# extra pins an Omni commit that cannot import against the current vLLM
-# (#1565). Install the extra and load the Omni CLI whenever either pin moves.
+# CLI help checks vLLM compatibility (#1565). Omni only resolves the MPS
+# worker paths when it validates connectors during server startup.
 on:
   pull_request:
     branches: [ main ]
@@ -10,6 +9,8 @@ on:
       - pyproject.toml
       - .github/vllm-release-tag.commit
       - .github/workflows/omni.yml
+      - vllm_metal/pytorch_backend/omni.py
+      - vllm_metal/pytorch_backend/omni_platform.py
   workflow_dispatch:
 
 permissions:
@@ -31,18 +32,27 @@ jobs:
         source .venv-vllm-metal/bin/activate
         uv pip install -e ".[omni]"
 
-    - name: Load the Omni CLI and MPS worker classes
+    - name: Load the Omni CLI
       run: |
         source .venv-vllm-metal/bin/activate
         vllm-omni serve --help > /dev/null
-        VLLM_METAL_BACKEND=mps python - <<'PY'
+
+    - name: Validate MPS Omni workers
+      env:
+        VLLM_METAL_BACKEND: mps
+        PYTORCH_ENABLE_MPS_FALLBACK: "0"
+      run: |
+        source .venv-vllm-metal/bin/activate
+        python - <<'PY'
+        from vllm_omni.platforms import current_omni_platform as platform
         from vllm_omni.worker.omni_connector_validation import (
             validate_worker_omni_connector,
         )
-        from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
 
-        validate_worker_omni_connector(MPSOmniPlatform.get_omni_ar_worker_cls(), True)
         validate_worker_omni_connector(
-            MPSOmniPlatform.get_omni_generation_worker_cls(), True
+            platform.get_omni_ar_worker_cls(), required=True
+        )
+        validate_worker_omni_connector(
+            platform.get_omni_generation_worker_cls(), required=True
         )
         PY
