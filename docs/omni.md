@@ -162,29 +162,32 @@ The model's bundled voice is used unless the client supplies reference audio.
 For continuous input, video, and playback acknowledgements, see
 [Omni's DuplexClient guide](https://github.com/vllm-project/vllm-omni/blob/main/docs/serving/realtime_duplex_api.md#using-duplexclient).
 
-## LFM3-Omni-2B development profile
+## LFM3-Omni
 
-This single-request profile connects the upstream LFM3 temporal model and
-LiquidCodec on one Apple GPU. It targets turn-based speech. The pinned Omni
-model still expects Model Runner V1 request metadata. End-to-end serving
-requires the [upstream V2 port](https://github.com/vllm-project/vllm-omni/pull/10675).
-Duplex input streaming needs separate upstream model support.
-
-To exercise the speech endpoint once the V2 port is available, set
-`LFM3_OMNI_TEST_MODEL` to a local copy of `LiquidAI/LFM3-Omni-2B`, including
-the `audio_tokenizer/` subdirectory. The following test starts the server,
-requests speech, and checks the returned 24 kHz WAV:
+Serve turn-based speech and multimodal chat (text, image, and 16 kHz audio
+inputs; text and 24 kHz speech outputs) with vLLM-Omni's built-in profile.
+Add `--async-chunk` to stream audio frames to LiquidCodec as they are
+generated:
 
 ```bash
-PYTORCH_ENABLE_MPS_FALLBACK=0 VLLM_METAL_BACKEND=mps \
-  python -m pytest -q tests/e2e/test_mps_omni_serving.py -k lfm3
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
+  LiquidAI/LFM3-Omni-2B --omni --trust-remote-code --async-chunk \
+  --host 127.0.0.1 --port 8091
 ```
 
-To test just the codec on a smaller Mac, the same variable can point to a
-local directory with the checkpoint's Python files and `audio_tokenizer/`.
-This check compares a streamed waveform with a single decode of the same codes:
+Save synthesized speech to a 24 kHz WAV file:
 
 ```bash
-PYTORCH_ENABLE_MPS_FALLBACK=0 VLLM_METAL_BACKEND=mps \
-  python -m pytest -q tests/test_mps_backend.py -k lfm3_streaming_codec
+curl http://127.0.0.1:8091/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"The quick brown fox jumps over the lazy dog.","response_format":"wav"}' \
+  --output speech.wav
 ```
+
+For interleaved text and speech replies over `/v1/chat/completions`, include
+the system prompt `Respond with interleaved text and audio.` and pass
+`"modalities": ["text", "audio"]`. For single-stage text-only serving, pass
+`--deploy-config` pointing to vLLM-Omni's `lfm3_omni_text.yaml` and omit
+`--async-chunk`. See upstream's
+[LFM3-Omni-2B recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/LiquidAI/LFM3-Omni-2B.md)
+for sampling options and input formats.

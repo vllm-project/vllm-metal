@@ -31,7 +31,18 @@ jobs:
         source .venv-vllm-metal/bin/activate
         uv pip install -e ".[omni]"
 
-    - name: Load the Omni CLI
+    - name: Load the Omni CLI and MPS worker classes
       run: |
         source .venv-vllm-metal/bin/activate
         vllm-omni serve --help > /dev/null
+        VLLM_METAL_BACKEND=mps python - <<'PY'
+        from vllm_omni.worker.omni_connector_validation import (
+            validate_worker_omni_connector,
+        )
+        from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
+
+        validate_worker_omni_connector(MPSOmniPlatform.get_omni_ar_worker_cls(), True)
+        validate_worker_omni_connector(
+            MPSOmniPlatform.get_omni_generation_worker_cls(), True
+        )
+        PY
