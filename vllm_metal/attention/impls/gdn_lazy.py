@@ -10,10 +10,9 @@ from typing import Any, ClassVar
 import mlx.core as mx
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
+from vllm_metal.attention.impls.packed_conv import packed_conv, packed_conv_kernel
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
-_GDN_CONV1D_PREFILL_V2_SOURCE = _read_v2_metal_source("gdn_conv1d_silu_prefill.metal")
-_GDN_RECURRENT_DECODE_V2_SOURCE = _read_v2_metal_source("gdn_recurrent_decode.metal")
 _GDN_RECURRENT_PREFILL_V2_SOURCE = _read_v2_metal_source("gdn_recurrent_prefill.metal")
 _RECURRENT_SIMDGROUP_WIDTH = 32
 _RECURRENT_MAX_KEY_HEAD_DIM = 256
@@ -77,6 +76,9 @@ class GDNRecurrentDecodeRequest(GDNRecurrentRequest):
     """Inputs for one lazy GDN recurrent decode attempt."""
 
     threadgroup_dv: int = 4
+    # Return the new state as a pending compact update and leave the pool
+    # untouched. Spec-decode acceptance re-scans need the pool's depth-0 state.
+    defer_state_update: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,7 +95,8 @@ class GDNLazyKernels:
 
     Decode convolution uses the shared Metal shader through an in-place MLX
     Primitive. Deferred convolution history is flushed to its paged slot before
-    decoding. Prefill and recurrent operations retain their compact updates.
+    decoding. Recurrent decode also updates its paged slot in place. Prefill
+    retains its compact updates.
     """
 
     _shared: ClassVar[GDNLazyKernels | None] = None
@@ -107,46 +110,15 @@ class GDNLazyKernels:
         recurrent_decode_kernel: Any | None = None,
         recurrent_prefill_kernel: Any | None = None,
     ) -> None:
-        if conv_kernel is None and mx.metal.is_available():
+        if conv_kernel is None:
             conv_kernel = get_ops().gdn_conv1d_update
         self._conv_kernel = conv_kernel
-        self._conv_prefill_kernel = (
-            conv_prefill_kernel
-            if conv_prefill_kernel is not None
-            else self._make_kernel(
-                "gdn_conv1d_silu_prefill_v2",
-                [
-                    "input",
-                    "conv_state_in",
-                    "weights",
-                    "cu_seqlens",
-                    "slot_mapping",
-                    "num_requests",
-                    "total_tokens",
-                ],
-                ["output", "conv_state_out"],
-                _GDN_CONV1D_PREFILL_V2_SOURCE,
-            )
-        )
-        self._recurrent_decode_kernel = (
-            recurrent_decode_kernel
-            if recurrent_decode_kernel is not None
-            else self._make_kernel(
-                "gdn_recurrent_decode_v2",
-                [
-                    "q",
-                    "k",
-                    "v",
-                    "g",
-                    "beta",
-                    "state_in",
-                    "slot_mapping",
-                    "num_requests",
-                ],
-                ["y", "state_out"],
-                _GDN_RECURRENT_DECODE_V2_SOURCE,
-            )
-        )
+        if conv_prefill_kernel is None:
+            conv_prefill_kernel = packed_conv_kernel()
+        self._conv_prefill_kernel = conv_prefill_kernel
+        if recurrent_decode_kernel is None:
+            recurrent_decode_kernel = get_ops().gdn_recurrent_decode_update
+        self._recurrent_decode_kernel = recurrent_decode_kernel
         self._recurrent_prefill_kernel = (
             recurrent_prefill_kernel
             if recurrent_prefill_kernel is not None
@@ -188,9 +160,7 @@ class GDNLazyKernels:
         input_names: list[str],
         output_names: list[str],
         source: str,
-    ) -> Any | None:
-        if not mx.metal.is_available():
-            return None
+    ) -> Any:
         kernel = mx.fast.metal_kernel(
             name=name,
             input_names=input_names,
@@ -222,7 +192,7 @@ class GDNLazyKernels:
         """Run the lazy GDN conv decode fast path, or return None."""
         num_requests = len(slot_ids)
         total_tokens = mixed_qkv.shape[1]
-        if not (self._conv_kernel is not None and total_tokens == num_requests):
+        if total_tokens != num_requests:
             return None
 
         conv_dim = state_cache.conv_dim
@@ -259,113 +229,73 @@ class GDNLazyKernels:
             and cu_seqlens[-1] == total_tokens
             and all(cu_seqlens[i + 1] > cu_seqlens[i] for i in range(num_requests))
         )
-        if not (self._conv_prefill_kernel is not None and prefill_batch):
+        if not prefill_batch:
             return None
 
-        conv_dim = state_cache.conv_dim
-        kernel_size = inner.conv_kernel_size
-        state_len = kernel_size - 1
         if state_cache.has_pending_conv_state(cache_idx):
             state_cache.apply_pending_conv_state(cache_idx)
-        conv_state_in = state_cache.conv_states[cache_idx]
-        output_dtype = mx.result_type(mixed_qkv, conv_state_in, inner.conv1d.weight)
-        mixed_qkv_2d = mixed_qkv.reshape(total_tokens, conv_dim)
-        slot_ids_arr = mx.array(slot_ids, dtype=mx.int32)
-        cu_seqlens_arr = mx.array(cu_seqlens, dtype=mx.int32)
-
-        state_updates_shape = (num_requests, state_len, conv_dim)
-        grid_size = (total_tokens + num_requests * state_len) * conv_dim
-        tg_size = min(256, grid_size)
-        conv_out, conv_state_updates = self._conv_prefill_kernel(
-            inputs=[
-                mixed_qkv_2d,
-                conv_state_in,
-                inner.conv1d.weight,
-                cu_seqlens_arr,
-                slot_ids_arr,
-                num_requests,
-                total_tokens,
-            ],
-            template=[
-                ("T", output_dtype),
-                ("StT", conv_state_in.dtype),
-                ("CONV_DIM", conv_dim),
-                ("KERNEL_SIZE", kernel_size),
-            ],
-            grid=(grid_size, 1, 1),
-            threadgroup=(tg_size, 1, 1),
-            output_shapes=[(total_tokens, conv_dim), state_updates_shape],
-            output_dtypes=[output_dtype, conv_state_in.dtype],
+        conv_out, updates = packed_conv(
+            self._conv_prefill_kernel,
+            mixed_qkv,
+            state_cache.conv_states[cache_idx],
+            inner.conv1d.weight,
+            cu_seqlens,
+            mx.array(slot_ids, dtype=mx.int32),
+            gated=False,
         )
-        state_cache.set_pending_conv_state(cache_idx, slot_ids, conv_state_updates)
-        return conv_out.reshape(1, total_tokens, conv_dim)
+        state_cache.set_pending_conv_state(cache_idx, slot_ids, updates)
+        return conv_out
 
     def try_recurrent_decode(
         self,
         request: GDNRecurrentDecodeRequest,
     ) -> mx.array | None:
-        """Run the lazy GDN recurrent decode fast path, or return None."""
-        total_tokens = request.total_tokens
-        n_hk = request.num_key_heads
-        n_hv = request.num_value_heads
-        d_k = request.key_head_dim
-        d_v = request.value_head_dim
+        """Run the lazy GDN recurrent decode fast path, or return None.
+
+        The kernel updates the state it is given in place: by default the pool.
+        """
         num_requests = len(request.slot_ids)
-        if not (
-            self._recurrent_decode_kernel is not None
-            and total_tokens == num_requests
-            and supports_recurrent_key_head_dim(d_k)
+        if request.total_tokens != num_requests or not supports_recurrent_key_head_dim(
+            request.key_head_dim
         ):
             return None
 
         state_cache = request.state_cache
-        state_view = state_cache.recurrent_state_for_decode(
-            request.cache_idx, request.slot_ids
+        if request.defer_state_update:
+            # A spec-decode acceptance re-scan still needs the pool's depth-0
+            # state: update a gathered copy and park it.
+            view = state_cache.recurrent_state_for_decode(
+                request.cache_idx, request.slot_ids
+            )
+            state = view.state[view.state_slot_ids]
+            slots = mx.arange(num_requests, dtype=mx.int32)
+        else:
+            # The kernel writes each slot from its own threads: slots must be
+            # distinct, which AlignStateManager.step_slot_ids guarantees.
+            state_cache.require_allocated_slots(request.slot_ids)
+            # A prefill or spec-decode step may have parked this layer's state.
+            state_cache.apply_pending_recurrent_state(request.cache_idx)
+            state = state_cache.recurrent_states[request.cache_idx]
+            slots = mx.array(request.slot_ids, dtype=mx.int32)
+        y_out, state = self._recurrent_decode_kernel(
+            request.q.reshape(num_requests, request.num_key_heads, -1),
+            request.k.reshape(num_requests, request.num_key_heads, -1),
+            request.v.reshape(num_requests, request.num_value_heads, -1),
+            request.g.reshape(num_requests, -1),
+            request.beta.reshape(num_requests, -1).astype(request.q.dtype),
+            state,
+            slots,
+            request.threadgroup_dv,
         )
-        state_in = state_view.state
-        state_slot_ids_arr = state_view.state_slot_ids
-
-        kernel_inputs = [
-            request.q.reshape(total_tokens, n_hk, d_k),
-            request.k.reshape(total_tokens, n_hk, d_k),
-            request.v.reshape(total_tokens, n_hv, d_v),
-            request.g.reshape(total_tokens, n_hv),
-            request.beta.reshape(total_tokens, n_hv),
-            state_in,
-            state_slot_ids_arr,
-            num_requests,
-        ]
-        template = [
-            ("T", request.output_dtype),
-            ("StT", state_in.dtype),
-            ("Dk", d_k),
-            ("Dv", d_v),
-            ("Hk", n_hk),
-            ("Hv", n_hv),
-        ]
-        y_out, state_updates = self._recurrent_decode_kernel(
-            inputs=kernel_inputs,
-            template=template,
-            grid=(_RECURRENT_SIMDGROUP_WIDTH, d_v, num_requests * n_hv),
-            threadgroup=(_RECURRENT_SIMDGROUP_WIDTH, request.threadgroup_dv, 1),
-            output_shapes=[(total_tokens, n_hv, d_v), (num_requests, n_hv, d_v, d_k)],
-            output_dtypes=[request.output_dtype, state_in.dtype],
-        )
-        # Park the compact update instead of scattering it into the stable
-        # pool.  A steady-state decode chain then reads and writes only
-        # ``num_requests`` slabs per step; without this each step also copies
-        # the update into the pool, doubling recurrent state traffic.
-        #
-        # ``recurrent_state_for_decode`` above already drained any pending
-        # update whose slot order did not match, so the only pending state
-        # that can still be live here is this layer's own previous step —
-        # which ``state_updates`` supersedes.  Clear it rather than letting
-        # ``set_pending_recurrent_state`` scatter that stale slab first.
-        state_cache.clear_pending_recurrent_state(request.cache_idx)
-        state_cache.set_pending_recurrent_state(
-            request.cache_idx, request.slot_ids, state_updates
-        )
-        return y_out
+        if request.defer_state_update:
+            # The parked update supersedes any pending state read above.
+            state_cache.clear_pending_recurrent_state(request.cache_idx)
+            state_cache.set_pending_recurrent_state(
+                request.cache_idx, request.slot_ids, state
+            )
+        else:
+            state_cache.store_recurrent_state(request.cache_idx, state)
+        return y_out.astype(request.output_dtype)
 
     def try_recurrent_prefill(
         self,
@@ -388,11 +318,7 @@ class GDNLazyKernels:
                 for i in range(num_requests)
             )
         )
-        if not (
-            self._recurrent_prefill_kernel is not None
-            and prefill_batch
-            and supports_recurrent_key_head_dim(d_k)
-        ):
+        if not prefill_batch or not supports_recurrent_key_head_dim(d_k):
             return None
 
         state_cache = request.state_cache

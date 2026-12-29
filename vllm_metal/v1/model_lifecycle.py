@@ -44,6 +44,7 @@ from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import (
     MLX_VLM_TEXT_ONLY_MODEL_TYPES,
     ModelAdapter,
+    mlx_lm_overrides,
     validate_dummy_model_config,
 )
 from vllm_metal.v1.pooling.backends.decoder.factory import (
@@ -196,6 +197,7 @@ class ModelLifecycle:
         self._model_adapter = model_adapter
         # The checkpoint directory the loader read; ``None`` for GGUF loads.
         self._resolved_model_path: Path | None = None
+        self._loaded_overrides: dict[str, Any] = {}
 
     def load(self) -> None:
         """Load the configured model and install runner runtime state."""
@@ -232,6 +234,10 @@ class ModelLifecycle:
                     request.gguf_source.weights_path if request.gguf_source else None
                 )
                 tier["checkpoint_dir"] = str(checkpoint_dir) if checkpoint_dir else None
+                tier["hf_overrides"] = self._loaded_overrides
+                tier["longrope_short"] = bool(
+                    self._model_adapter.longrope_overrides(request.model_config)
+                )
 
         self._install_generation_model(loaded_model, request)
 
@@ -252,16 +258,18 @@ class ModelLifecycle:
         )
 
     def install_decode_dispatch(self) -> None:
-        """Install the compiled-MLP decode dispatch."""
+        """Install small-batch MLP dispatch before compiling any blocks."""
         if self._runner._is_pooling:
             # Pooling runners never decode; their backends may also wrap the
             # model in non-nn.Module shims the installer must not walk.
             return
         if getattr(self._runner.vllm_config, "lora_config", None) is not None:
-            # LoRA setup rebinds projection modules inside the blocks after
-            # install and swaps adapter state per batch; a compiled trace
-            # would freeze that state at first call. LoRA serves stay eager.
+            # LoRA needs the original SwitchGLU to rebind projections.
+            # Grouped weights and compiled traces assume fixed projections.
             return
+        from vllm_metal.grouped_experts import install_grouped_experts
+
+        install_grouped_experts(self._runner._forward_model)
         CompiledMLPBlocks.install(self._runner._forward_model)
 
     def resolve_model_dims(self) -> None:
@@ -440,6 +448,13 @@ class ModelLifecycle:
             and getattr(model_config.hf_config, "model_type", None)
             in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
+        self._loaded_overrides = (
+            {} if is_gguf or use_mlx_vlm else mlx_lm_overrides(model_config)
+        )
+        config_overrides = (
+            self._loaded_overrides
+            | self._model_adapter.longrope_overrides(model_config)
+        )
         if is_gguf:
             load_label = "GGUF model"
             model = self._load_gguf_text_model(
@@ -489,6 +504,7 @@ class ModelLifecycle:
                 revision=revision,
                 token=hub.token,
                 cache_dir=hub.cache_dir,
+                config_overrides=config_overrides,
             )
 
         else:
@@ -499,6 +515,7 @@ class ModelLifecycle:
                 token=hub.token,
                 cache_dir=hub.cache_dir,
                 revision=revision,
+                config_overrides=config_overrides,
             )
             if expert_cache_bytes:
                 model_dir = self._resolved_model_path
@@ -556,6 +573,7 @@ class ModelLifecycle:
         revision: str | None = None,
         token: str | bool | None = None,
         cache_dir: str | None = None,
+        config_overrides: Mapping[str, Any] | None = None,
     ) -> Any:
         model_path = resolve_mlx_lm_model_path(
             model_name, revision=revision, token=token, cache_dir=cache_dir
@@ -567,6 +585,7 @@ class ModelLifecycle:
                 revision=revision,
                 token=token,
                 cache_dir=cache_dir,
+                config_overrides=config_overrides,
             )
 
     def _load_dummy_text_model(self, request: GenerationLoadRequest) -> Any:
@@ -603,6 +622,7 @@ class ModelLifecycle:
         revision: str | None = None,
         token: str | bool | None = None,
         cache_dir: str | None = None,
+        config_overrides: Mapping[str, Any] | None = None,
     ) -> Any:
         model_path = resolve_mlx_lm_model_path(
             model_name, revision=revision, token=token, cache_dir=cache_dir
@@ -613,7 +633,9 @@ class ModelLifecycle:
         # snapshot that is missing a file the loader never asked for.
         self._resolved_model_path = model_path
         with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
-            model, _ = mlx_lm_load_model(compatible_model_name, lazy=lazy)
+            model, _ = mlx_lm_load_model(
+                compatible_model_name, lazy=lazy, model_config=config_overrides
+            )
         return model
 
     def _install_generation_model(

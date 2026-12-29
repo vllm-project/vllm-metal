@@ -17,6 +17,10 @@ def register_kernel_overrides():
         {
             f"{sample_module}.gumbel._temperature_kernel": sampling.temperature,
             f"{sample_module}.min_p._min_p_kernel": sampling.min_p,
+            f"{sample_module}.logprob._ranks_kernel": sampling.ranks,
+            "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel": (
+                sampling.apply_grammar_bitmask
+            ),
             f"{module}._gather_draft_sampled_kernel": speculative_ops.gather_draft_sampled,
             f"{module}._flatten_sampled_kernel": speculative_ops.flatten_sampled,
             f"{draft_module}._prepare_decode_inputs_kernel": (
@@ -65,9 +69,8 @@ def _install_speculative_ops():
     from vllm.v1.worker.gpu.spec_decode import rejection_sampler
     from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator
 
-    from vllm_metal.pytorch_backend import input_ops, runtime, speculative_ops
+    from vllm_metal.pytorch_backend import input_ops, speculative_ops
 
-    rejection_sampler.compute_topk_scores = runtime.compute_topk_scores
     speculator.prepare_prefill_inputs = speculative_ops.prepare_prefill_inputs
     speculator.update_draft_inputs = speculative_ops.update_draft_inputs
     rejection_sampler.rejection_sample = speculative_ops.rejection_sample
@@ -87,9 +90,10 @@ def install_omni():
 def install():
     from vllm.model_executor.layers.mamba.short_conv import ShortConv
     from vllm.v1.attention.ops import vit_attn_wrappers
-    from vllm.v1.worker.gpu import buffer_utils, model_runner
+    from vllm.v1.worker.gpu import attn_utils, buffer_utils, model_runner
     from vllm.v1.worker.gpu.sample import (
         logit_bias,
+        logprob,
         penalties,
         prompt_logprob,
         sampler,
@@ -97,6 +101,7 @@ def install():
     )
 
     from vllm_metal.pytorch_backend import runtime, sampling
+    from vllm_metal.pytorch_backend.kv_cache import allocate_kv_cache_split
     from vllm_metal.pytorch_backend.models.qwen3_5 import install as install_qwen3_5
 
     if getattr(buffer_utils, "_metal_installed", False):
@@ -118,13 +123,14 @@ def install():
     import vllm._custom_ops as custom_ops
     from vllm.model_executor.layers.fused_moe.runner import moe_runner
 
-    from vllm_metal.pytorch_backend import moe
+    from vllm_metal.pytorch_backend import fp8, moe
 
     custom_ops.topk_softmax = moe.topk_softmax
     torch.library.impl("vllm::moe_forward", "MPS")(moe_runner._moe_forward)
     torch.library.impl("vllm::moe_forward_shared", "MPS")(
         moe_runner._moe_forward_shared
     )
+    fp8.install()
 
     # MRV2 uses these CUDA names even with an MPS device. Use native
     # PyTorch objects; partial avoids duplicate Dynamo handler registration.
@@ -132,12 +138,21 @@ def install():
     torch.cuda.Event = partial(torch.Event, device="mps")
     torch.cuda.current_stream = partial(torch.accelerator.current_stream)
     torch.cuda.set_stream = partial(torch.accelerator.set_stream)
+    # A torch.Stream is its own context manager.
+    torch.cuda.stream = lambda stream: stream  # type: ignore[return-value]
     # Explicit vLLM bindings for the supported single-device path.
     buffer_utils.NonUvaBuffer = runtime.MPSStagingBuffer
     model_runner.async_tensor_h2d = runtime.copy_to_device
     buffer_utils.StagedWriteTensor.apply_write = runtime.staged_write
     buffer_utils.UvaBackedTensor.copy_to_uva = runtime.copy_changed_state
 
+    original = attn_utils.allocate_kv_cache
+
+    def allocate_kv_cache(kv_cache_config, device, *args, **kwargs):
+        allocator = allocate_kv_cache_split if device.type == "mps" else original
+        return allocator(kv_cache_config, device, *args, **kwargs)
+
+    attn_utils.allocate_kv_cache = allocate_kv_cache
     _install_input_ops()
     _install_speculative_ops()
     sampler.gumbel_sample = sampling.gumbel_sample
@@ -146,9 +161,9 @@ def install():
     logit_bias.apply_logit_bias = sampling.apply_logit_bias
     penalties.bincount = sampling.bincount
     penalties.apply_penalties = sampling.apply_penalties
-    sampler.compute_topk_scores = runtime.compute_topk_scores
-    prompt_logprob.compute_topk_scores = runtime.compute_topk_scores
-    # Unlike upstream's Triton kernels, this scorer materializes fp32 logprobs:
-    # 1024 rows of a 248k vocab is 1 GB.
+    logprob.compute_token_logprobs = sampling.compute_token_logprobs
+    prompt_logprob.compute_token_logprobs = sampling.compute_token_logprobs
+    # MPS topk over a chunk's logits peaks at about 6x their size: 3 GB for
+    # upstream's 1024 rows of a 248k vocab.
     prompt_logprob.CHUNK_SIZE = 128
     buffer_utils._metal_installed = True

@@ -18,7 +18,14 @@ from vllm_metal.v1.pooling.contract import LoadedEncoderBackend
 from vllm_metal.v1.pooling.validation import PoolingConfigView
 
 _MODEL_TYPES = frozenset({"xlm-roberta", "roberta"})
-_ARCHITECTURES = frozenset({"XLMRobertaModel", "RobertaModel"})
+_ARCHITECTURES = frozenset(
+    {
+        "XLMRobertaModel",
+        "RobertaModel",
+        "XLMRobertaForMaskedLM",
+        "RobertaForMaskedLM",
+    }
+)
 
 
 def supports_xlm_roberta_encoder(model_config: Any) -> bool:

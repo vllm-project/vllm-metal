@@ -267,6 +267,52 @@ def test_cache_specs_reject_unsupported_block_size_or_dtype():
         )
 
 
+@pytest.mark.parametrize(
+    "verify,requests",
+    [(True, [([1, 2, 3, 4], 1)]), (False, [([1, 2, 3], 1), ([5, 6, 4], 40)])],
+)
+def test_only_supported_experts_group_packed_decode_rows(
+    models, monkeypatch, grouped_projection, verify, requests
+):
+    from vllm_metal.grouped_experts import GroupedExperts, install_grouped_experts
+
+    model, _, runtime = models
+    # Just the first layer can group. The other layers must keep single rows.
+    mlp = model.model.layers[0].mlp.switch_mlp
+    for name in ("up_proj", "gate_proj", "down_proj"):
+        mlp[name] = mlp[name].to_quantized(group_size=32, bits=8, mode="mxfp8")
+    model.eval()
+    expected = mx.concatenate(
+        [
+            model(mx.array([ids]), cache=model.make_cache()).logits[:, 2:]
+            for ids, _ in requests
+        ],
+        axis=1,
+    )
+    install_grouped_experts(model)
+    runtime.patch_model(model)
+    run_paged(model, runtime, [(ids[:2], 0, base) for ids, base in requests])
+
+    grouped_projection.reset_mock()
+    grouped = GroupedExperts.__call__
+    calls = []
+
+    def record(layer, x, indices):
+        calls.append((layer.inner is mlp, x.shape[:2]))
+        out = grouped(layer, x, indices)
+        assert mx.array_equal(out, layer.inner(x, indices))
+        return out
+
+    monkeypatch.setattr(GroupedExperts, "__call__", record)
+    rows = [(ids[2:], 2, base) for ids, base in requests]
+    actual = run_paged(
+        model, runtime, rows, decode_count=len(rows), merge_verify_windows=verify
+    )
+    _assert_logits_close(actual, expected)
+    assert calls == [(True, (2, 1))]
+    assert grouped_projection.called
+
+
 @pytest.mark.parametrize("merge_verify_windows", [False, True])
 def test_multi_token_speculative_verify_and_partial_acceptance(
     models, merge_verify_windows

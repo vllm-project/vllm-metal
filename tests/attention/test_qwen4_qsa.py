@@ -39,6 +39,7 @@ from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
 from vllm_metal.attention.impls.qsa import (
     QSAPagedAttentionWrapper,
+    _pick_heads_per_tg,
     paged_qsa_attention,
 )
 from vllm_metal.attention.impls.qsa_indexer import PagedQSAIndexer, QSAStepPlan
@@ -46,6 +47,7 @@ from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.config import MetalConfig
 from vllm_metal.metal import get_ops
+from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 
 # The geometry of mlx-community/Qwen4-35B-A3B-oQ4e-mtp's text config.
 QWEN4_ARGS = {
@@ -501,7 +503,7 @@ class TestQSASparseAttention:
     def _launch(self, dtype: mx.Dtype):
         mx.random.seed(3)
         kv_cache = _bind_kv_pages(
-            {mx.bfloat16: torch.bfloat16, mx.float32: torch.float32}[dtype],
+            MLX_TO_TORCH_DTYPE[dtype],
             block_size=BLOCK_SIZE,
             num_blocks=9,
         )
@@ -544,13 +546,20 @@ class TestQSASparseAttention:
             query_ends,
             scale=256**-0.5,
             group_size=4,
+            num_decode_tokens=4,
         )
         return out, contexts, queries, selected, query_ends, row_requests
 
-    def test_bf16_rows_equal_mlx_vlm_kernel_bit_for_bit(self) -> None:
-        out, contexts, queries, selected, query_ends, row_requests = self._launch(
-            mx.bfloat16
-        )
+    def test_head_pairing(self) -> None:
+        assert _pick_heads_per_tg((3, 16, 256), kv_heads=2, num_decode_tokens=0) == 2
+        assert _pick_heads_per_tg((3, 16, 256), kv_heads=2, num_decode_tokens=1) == 2
+        assert _pick_heads_per_tg((3, 16, 256), kv_heads=2, num_decode_tokens=3) == 1
+        assert _pick_heads_per_tg((3, 6, 256), kv_heads=2, num_decode_tokens=0) == 1
+        assert _pick_heads_per_tg((3, 16, 512), kv_heads=2, num_decode_tokens=0) == 1
+
+    @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+    def test_rows_equal_mlx_vlm_kernel_bit_for_bit(self, dtype: mx.Dtype) -> None:
+        out, contexts, queries, selected, query_ends, row_requests = self._launch(dtype)
         expected = []
         for request, (keys, values) in enumerate(contexts):
             rows = mx.array(np.flatnonzero(np.array(row_requests) == request))

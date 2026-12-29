@@ -174,7 +174,7 @@ def _serve(mode, baseline_path, draft_quantization=None, draft_checkpoint=None):
             return result
 
         proposer.propose = check_propose
-        verify = runner._spec_decode_controller.verify_greedy
+        verify = runner._spec_decode_controller.verify
 
         def record_verify(logits, requests, segments):
             result = verify(logits, requests, segments)
@@ -188,7 +188,7 @@ def _serve(mode, baseline_path, draft_quantization=None, draft_checkpoint=None):
                 stats["rejected"] += len(segment.draft_token_ids) - len(tokens) + 1
             return result
 
-        runner._spec_decode_controller.verify_greedy = record_verify
+        runner._spec_decode_controller.verify = record_verify
         track_preemptions_and_resumptions(scheduler, stats, resumption_key="resumed")
         # The prefill's first output can finish the request by itself.
         assert (

@@ -13,7 +13,7 @@ from vllm.v1.attention.backend import (
 )
 
 from vllm_metal.metal.constants import KERNEL_HEAD_SIZES
-from vllm_metal.pytorch_backend.mps_ops import get_mps_ops
+from vllm_metal.pytorch_backend.mps_ops import _load_mps_module, get_mps_ops
 
 
 @dataclass
@@ -24,6 +24,7 @@ class MPSAttentionMetadata(AttentionMetadata):
     cu_seqlens: torch.Tensor
     max_seq_len: int
     window_seqlen_q: int = 1
+    nax_batch: object | None = None
 
 
 class MPSAttentionBackend(AttentionBackend):
@@ -97,6 +98,19 @@ class MPSAttentionMetadataBuilder(AttentionMetadataBuilder[MPSAttentionMetadata]
             and not m.is_prefilling.any()
         ):
             window_seqlen_q = m.max_query_len
+        nax_batch = None
+        if (
+            m.causal is not False
+            and m.num_reqs > 1
+            and m.max_query_len > 1
+            and window_seqlen_q == 1
+            and m.seq_lens_cpu_upper_bound is not None
+            and m.seq_lens_cpu_upper_bound.device.type == "cpu"
+            and m.query_start_loc_cpu.device.type == "cpu"
+        ):
+            nax_batch = _load_mps_module().NaxBatch(
+                m.query_start_loc_cpu.tolist(), m.seq_lens_cpu_upper_bound.tolist()
+            )
         return MPSAttentionMetadata(
             m.slot_mapping,
             block_tables,
@@ -104,6 +118,7 @@ class MPSAttentionMetadataBuilder(AttentionMetadataBuilder[MPSAttentionMetadata]
             cu_seqlens,
             m.max_seq_len,
             window_seqlen_q,
+            nax_batch,
         )
 
 
@@ -176,5 +191,6 @@ class MPSAttentionImpl(AttentionImpl[MPSAttentionMetadata]):
             self.sliding_window,
             self.logits_soft_cap,
             m.window_seqlen_q,
+            m.nax_batch,
         )
         return output

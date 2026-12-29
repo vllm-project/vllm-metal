@@ -123,7 +123,9 @@ def test_model_load_preserves_processor_pixels_in_requested_format(
     monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", lambda *_, **__: model)
     runner = make_stub_runner(
         model_config=SimpleNamespace(
-            revision=None, hf_config=SimpleNamespace(model_type=model_type)
+            revision=None,
+            hf_config=SimpleNamespace(model_type=model_type),
+            hf_text_config=None,
         )
     )
     lifecycle = model_lifecycle.ModelLifecycle(runner, DefaultModelAdapter())

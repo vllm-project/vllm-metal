@@ -274,6 +274,14 @@ class ModelAdapter(Protocol):
     ) -> Literal["mlx-lm", "mlx-vlm"]:
         """Choose model definitions independently of accepted input modalities."""
 
+    def longrope_overrides(self, model_config: ModelConfig) -> dict[str, Any]:
+        """Return the mlx-lm config that loads LongRoPE's short factors.
+
+        Empty above the original context length, or when both lists are the same.
+        ``max_model_len`` decides once, as in upstream vLLM, because cached KV keeps
+        the rotation it was written with.
+        """
+
     def multimodal_backbone_mode(
         self, model_config: ModelConfig, *, speculative_config: Any | None = None
     ) -> BackboneMode:
@@ -498,6 +506,43 @@ _NATIVE_MM_RULES: dict[
 }
 
 
+def mlx_lm_overrides(model_config: ModelConfig) -> dict[str, Any]:
+    """Select requested settings without replacing MLX checkpoint metadata."""
+    requested = model_config.hf_overrides
+    if not requested:
+        return {}
+    if callable(requested):
+        raise NotImplementedError("Callable hf_overrides are not supported by MLX-LM")
+
+    hf = model_config.hf_config
+    # MLX-LM shallowly updates config.json, so a partial subconfig would erase siblings.
+    if requested.keys() & hf.sub_configs.keys():
+        raise NotImplementedError("MLX-LM only supports top-level hf_overrides")
+
+    resolved = hf.to_dict()
+    overrides = {key: resolved.get(key, value) for key, value in requested.items()}
+    rope = resolved.get("rope_parameters")
+    if rope and requested.keys() & {"rope_parameters", "rope_scaling", "rope_theta"}:
+        _apply_mlx_rope_overrides(overrides, rope)
+    return overrides
+
+
+def _apply_mlx_rope_overrides(overrides: dict[str, Any], rope: dict[str, Any]) -> None:
+    """Llama reads legacy fields and Qwen3 prefers them over rope_parameters."""
+    # A scaling-only override must leave the checkpoint's theta in place.
+    theta = overrides.get("rope_theta", rope.get("rope_theta"))
+    if theta is not None:
+        overrides["rope_theta"] = theta
+        overrides["rope_parameters"] = {**rope, "rope_theta": theta}
+    if "rope_type" in rope:
+        if theta is None:
+            overrides.pop("rope_parameters", None)
+        kind = rope["rope_type"]
+        overrides["rope_scaling"] = (
+            None if kind == "default" else {**rope, "type": kind}
+        )
+
+
 class DefaultModelAdapter(ModelAdapter):
     """Default adapter implementation for known model quirks."""
 
@@ -515,6 +560,25 @@ class DefaultModelAdapter(ModelAdapter):
         ):
             return "mlx-vlm"
         return "mlx-lm"
+
+    def longrope_overrides(self, model_config: ModelConfig) -> dict[str, Any]:
+        rope = getattr(model_config.hf_text_config, "rope_parameters", None) or {}
+        if (
+            rope.get("rope_type") != "longrope"
+            or rope["short_factor"] == rope["long_factor"]
+            or model_config.max_model_len > rope["original_max_position_embeddings"]
+        ):
+            return {}
+        # SCAFFOLDING: remove the swap once the pinned mlx-lm has use_short_factor
+        # (ml-explore/mlx-lm#2208); until then it only reads long_factor.
+        return {
+            "rope_scaling": {
+                **rope,
+                "type": rope["rope_type"],
+                "long_factor": rope["short_factor"],
+                "long_mscale": rope.get("short_mscale"),
+            }
+        }
 
     def _multimodal_mode(self) -> str:
         from vllm_metal.config import get_config

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-metal"
-version = "0.35.0"
+version = "0.36.0"
 description = "vLLM hardware plugin for Apple Silicon - unifies MLX and PyTorch under a single lowering path"
 readme = "README.md"
 license = "Apache-2.0"
@@ -38,27 +38,28 @@ dependencies = [
     "llguidance>=1.7.0,<1.8.0; platform_machine == 'x86_64' or platform_machine == 'arm64' or platform_machine == 'aarch64' or platform_machine == 'ppc64le'",
     "mlx-vlm==0.8.5; platform_system == 'Darwin' and platform_machine == 'arm64'",
     # Model loading and weights
-    # Keep aligned with vLLM 0.35.0's Transformers bounds, in upstream's own form.
+    # Keep aligned with the pinned vLLM's Transformers bounds, in upstream's own
+    # form.
     # vLLM caps transformers in requirements/common.txt since vllm#59614 (5.18.0
     # broke a processor, vllm#59562) and moves the cap per release.
     # TODO: move or drop the cap with the vLLM release that moves or drops it.
-    "transformers>=5.16.1,<5.26.0",
+    "transformers>=5.18.0,<5.28.0",
     "accelerate>=0.26.0",
     "safetensors>=0.4.0",
     "gguf>=0.19.0",
     # Speech-to-text audio processing.
     "librosa>=0.10.2",
     "numba>=0.59.0",
-    # Imported directly (model download/cache paths); keep aligned with vLLM
-    # 0.35.0's lower bound rather than relying on vLLM's transitive install.
+    # Imported directly (model download/cache paths); keep aligned with the
+    # pinned vLLM's lower bound rather than relying on vLLM's transitive install.
     # Unbounded like upstream's own form: vLLM's requirements/common.txt pins
     # the effective range in every release and we re-derive it on each bump.
-    "huggingface_hub>=2.0.0",
+    "huggingface_hub>=2.6.0",
     # Core utilities
     "numpy>=1.24.0",
     "psutil>=5.9.0",
-    # Keep aligned with vLLM 0.35.0's FastAPI/Starlette bounds. vLLM caps fastapi
-    # itself (requirements/common.txt): 0.133.0 is the first release supporting
+    # Keep aligned with the pinned vLLM's FastAPI/Starlette bounds. vLLM caps
+    # fastapi itself (requirements/common.txt): 0.133.0 is the first release supporting
     # Starlette 1.0, and <0.137.0 avoids the FastAPI 0.137 route-tree change that
     # breaks its handler overrides. The earlier prometheus crash (vllm#45597) is
     # already fixed by vllm#45629, but the cap outlived it for that second reason.
@@ -70,7 +71,7 @@ dependencies = [
 [project.optional-dependencies]
 omni = [
     "step-audio2==1.0.0",
-    "vllm-omni @ git+https://github.com/vllm-project/vllm-omni@3c25397fae0dad53c8c6fbadc8b569dfaf830af4",
+    "vllm-omni @ git+https://github.com/vllm-project/vllm-omni@41a7bb9b387121555e34ec764d1bdcc6474eab35",
 ]
 build = [
     # Native Metal extension source builds
