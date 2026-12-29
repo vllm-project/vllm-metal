@@ -7,7 +7,7 @@ for method behavior and configuration details.
 | | MTP | Draft model | N-gram |
 |---|---|---|---|
 | `--speculative-config` method | `mtp` | `draft_model` | `ngram` |
-| Target models | Gemma4; Qwen3.5 / 3.6 / 3.8 | Non-hybrid paged-attention models | Non-hybrid paged-attention models and hybrid GDN targets |
+| Target models | Gemma4; Qwen3.5 / 3.6 / 3.8 with a compatible MTP head | Non-hybrid paged-attention models | Non-hybrid paged-attention models and hybrid GDN targets |
 | Draft source | Gemma4 assistant checkpoint; Qwen3.5 MTP head | Separate smaller model | Prompt and output token history |
 | `num_speculative_tokens` | Configurable (3 typical) | Configurable (3–5 typical) | Configurable (3–5 typical) |
 | Additional model weights | Assistant checkpoint or MTP head | Draft model | None |
@@ -74,10 +74,19 @@ Other speculative methods and hybrid state families are rejected at startup.
 
 ## Qwen3.5 MTP
 
-Qwen3.5, 3.6 and 3.8 checkpoints carry a one-layer multi-token-prediction head.
-Enable it with vLLM's `mtp` method. When the target checkpoint keeps its `mtp.*`
-tensors, omit `model`; MLX conversions usually drop them, so pass the matching
-split drafter checkpoint instead:
+Match the MTP weights to the exact target checkpoint. Qwen3.8-27B uses
+the Qwen3.5 MTP architecture with its own weights. Qwen3.8-Flash-Next
+uses a different architecture.
+
+If the target includes `mtp.*` weights, as in `Qwen/Qwen3.5-0.8B`, omit
+`model` from `--speculative-config`. The following MLX recipes enable MTP
+with three draft tokens by default. Each downloads a separate head.
+
+| Target | MTP `model` |
+| --- | --- |
+| `mlx-community/Qwen3.5-4B-4bit` | `mlx-community/Qwen3.5-4B-MTP-4bit` |
+| `mlx-community/Qwen3.5-9B-MLX-4bit` | `mlx-community/Qwen3.5-9B-MTP-4bit` |
+| `mlx-community/Qwen3.8-27B-4bit` | `mlx-community/Qwen3.8-27B-MTP-4bit` |
 
 ```bash
 vllm serve mlx-community/Qwen3.8-27B-4bit \
