@@ -68,6 +68,12 @@ def run_engine(args):
         async_scheduling=False,
         speculative_config=spec,
         additional_config=additional_config,
+        **(
+            {"language_model_only": True}
+            if args.method == "mtp"
+            and getattr(args, "reference_backend", "mlx-lm") == "mlx-lm"
+            else {}
+        ),
     )
     runner = llm.llm_engine.model_executor.driver_worker.model_runner
     sample = runner._sample_paged_batch
@@ -218,6 +224,8 @@ def validate_args(args, parser):
                 "dflash": "z-lab/Qwen3-4B-DFlash-b16",
                 "dspark": "deepseek-ai/dspark_qwen3_4b_block7",
                 "draft_model": "Qwen/Qwen3-0.6B",
+                # Qwen3.5 MTP drafts with the target's own mtp.* layer.
+                "mtp": args.target,
             }[args.method]
     if args.worker not in (None, "native", "target", args.method, "replay"):
         parser.error("Draft worker must match --method")

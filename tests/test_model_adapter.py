@@ -1959,6 +1959,38 @@ class TestMultimodalBackboneMode:
         )
         assert DefaultModelAdapter().multimodal_backbone_mode(config) == "text_only"
 
+    def test_qwen_mtp_forces_text_only_and_rejects_multimodal_native(
+        self, monkeypatch
+    ) -> None:
+        config = SimpleNamespace(
+            model="x",
+            revision=None,
+            trust_remote_code=False,
+            mm_processor_kwargs=None,
+            quantization=None,
+            multimodal_config=SimpleNamespace(
+                language_model_only=False, limit_per_prompt={}
+            ),
+            hf_config=SimpleNamespace(
+                model_type="qwen3_5",
+                architectures=["Qwen3_5ForConditionalGeneration"],
+            ),
+        )
+        qwen_mtp_spec = SimpleNamespace(
+            method="mtp",
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
+            ),
+        )
+        adapter = DefaultModelAdapter()
+        assert (
+            adapter.multimodal_backbone_mode(config, speculative_config=qwen_mtp_spec)
+            == "text_only"
+        )
+        monkeypatch.setattr(adapter, "_multimodal_mode", lambda: "multimodal-native")
+        with pytest.raises(NotImplementedError, match="text-only"):
+            adapter.multimodal_backbone_mode(config, speculative_config=qwen_mtp_spec)
+
     def test_should_force_text_backbone_still_true_for_gemma4(self) -> None:
         assert (
             DefaultModelAdapter().should_force_text_backbone(

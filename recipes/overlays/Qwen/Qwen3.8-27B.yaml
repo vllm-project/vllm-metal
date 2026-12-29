@@ -1,0 +1,78 @@
+meta:
+  date_updated: "2026-12-29"
+  hardware:
+    apple_32gb: supported
+    apple_64gb: supported
+    apple_96gb: supported
+    apple_128gb: verified
+
+features:
+  tool_calling:
+    hardware_overrides:
+      metal:
+        args: [--enable-auto-tool-choice, --tool-call-parser, qwen3_coder]
+  reasoning:
+    hardware_overrides:
+      metal:
+        args: [--reasoning-parser, qwen3]
+  spec_decoding:
+    modes:
+      mtp:
+        hardware_overrides:
+          metal:
+            args:
+              - --mamba-ssm-cache-dtype
+              - float32
+              - --speculative-config
+              - '{"method":"mtp","model":"mlx-community/Qwen3.8-27B-MTP-4bit","num_speculative_tokens":3}'
+      qwen3_5_mtp:
+        hardware:
+          metal: unsupported
+      dflash:
+        hardware:
+          metal: unsupported
+      dspark:
+        hardware:
+          metal: unsupported
+
+variants:
+  mlx_int4:
+    label: MLX 4-bit
+    model_id: mlx-community/Qwen3.8-27B-4bit
+    description: |-
+      Qwen3.8-27B text generation from the 4-bit MLX checkpoint, with optional
+      native MTP speculative decoding via the split 4-bit MTP drafter.
+    precision: int4
+    # ceil(16,054,541,349 checkpoint bytes / 1e9 * 1.2), not a serving budget.
+    vram_minimum_gb: 20
+    supported_hardware: [apple_32gb, apple_64gb, apple_96gb, apple_128gb]
+    min_vllm_version: "0.36.0"
+    install:
+      pip:
+        note: Requires Apple Silicon and macOS 15 or later. Install vLLM Metal.
+        command: |
+          curl -fsSL https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh | bash
+          source ~/.venv-vllm-metal/bin/activate
+      docker: false
+    supported_frontends: [python]
+    supported_features: [tool_calling, reasoning]
+    base_args:
+      - --host
+      - "127.0.0.1"
+      - --max-model-len
+      - "32768"
+      - --max-num-batched-tokens
+      - "1024"
+
+notes:
+  - title: Memory settings and MTP speculative decoding
+    when:
+      hardware: [apple_32gb, apple_64gb, apple_96gb, apple_128gb]
+      variants: [mlx_int4]
+    body: |
+      - The first run downloads 16 GB.
+      - `--max-num-batched-tokens 1024` reads long text in smaller steps so the
+        model fits on 32 GB Macs.
+      - For faster text decoding with Qwen3.8's native MTP head, add
+        `--mamba-ssm-cache-dtype float32 --speculative-config '{"method":"mtp","model":"mlx-community/Qwen3.8-27B-MTP-4bit","num_speculative_tokens":3}'`
+        (downloads an additional 239 MB and serves text-only).

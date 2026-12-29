@@ -768,7 +768,11 @@ class ModelCachePolicy:
             runtime.initialize_from_config(kv_cache_config)
             runtime.patch_model(self._runner.model)
             self._runner.install_paged_attention_runtime(runtime)
-            self._runner.install_drafter()
+            self._bind_and_install_drafter(
+                runtime.storage,
+                kv_cache_config,
+                block_size=runtime.kv_group_block_sizes()[0],
+            )
             return
         model_layer_names = self._attention_layer_names()
         runtime = (

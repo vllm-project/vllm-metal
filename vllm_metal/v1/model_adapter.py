@@ -660,6 +660,16 @@ class DefaultModelAdapter(ModelAdapter):
             and model_config.runner_type == "pooling"
         ):
             return "pooling_multimodal"
+        from vllm_metal.v1.spec_decode.qwen_mtp import is_qwen_mtp
+
+        if is_qwen_mtp(speculative_config):
+            if mode_env == "multimodal-native":
+                raise NotImplementedError(
+                    "Qwen3.5 MTP speculative decoding is text-only on Metal "
+                    "and does not support "
+                    "VLLM_METAL_MULTIMODAL_MODE=multimodal-native."
+                )
+            return "text_only"
         if mode_env == "multimodal-native":
             return "native"
         # A .gguf carries only the text model; mmproj weights ship as their own file.

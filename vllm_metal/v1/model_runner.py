@@ -138,6 +138,8 @@ from vllm_metal.v1.spec_decode.proposer import (
     PendingDraftTokens,
     ProposeContext,
 )
+from vllm_metal.v1.spec_decode.qwen_mtp import build_qwen_mtp_proposer, is_qwen_mtp
+from vllm_metal.v1.spec_decode.target_dependent_ar import TargetDependentARProposer
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 if TYPE_CHECKING:
@@ -593,14 +595,15 @@ class MetalModelRunner:
             # unrecoverable from cu_seqlens). Other hybrid state families have
             # no span staging.
             family = (
-                self.hybrid_runtime_plan.family.label
+                self.hybrid_runtime_plan.family
                 if self.hybrid_runtime_plan is not None
                 else None
             )
-            if family != "gdn":
+            if family is None or not family.supports_spec_decode:
+                label = family.label if family is not None else None
                 return (
                     "window mode does not support non-GDN hybrid state "
-                    f"families (this target is {family!r})"
+                    f"families (this target is {label!r})"
                 )
         else:
             if get_config().turboquant:
@@ -742,6 +745,10 @@ class MetalModelRunner:
             # same device budget. Cache views bind after scheduler planning.
             self._drafter = BlockDraftProposer.build(self)
             self._aux_capture = self._drafter.target_capture(self._forward_model)
+        elif is_qwen_mtp(spec):
+            # Load before memory profiling so the MTP weights count against
+            # the device budget; its paged KV binds after scheduler planning.
+            self._drafter = build_qwen_mtp_proposer(self)
         elif spec is not None and spec.method == "draft_model":
             self._drafter = DraftModelProposer.build(
                 hub=HubCache.from_config(self.vllm_config, draft=True),
@@ -1362,6 +1369,11 @@ class MetalModelRunner:
             return
         if Gemma4MTPAssistantSource.is_gemma4_mtp(spec):
             self._drafter = Gemma4MTPProposer(self)
+        elif is_qwen_mtp(spec):
+            # Built in load_model() and bound to scheduler KV immediately
+            # before this call.
+            if not isinstance(self._drafter, TargetDependentARProposer):
+                raise RuntimeError("Qwen MTP was not loaded before cache planning")
         elif spec.method in ("dflash", "dspark"):
             from vllm_metal.v1.spec_decode.block_draft_proposer import (
                 BlockDraftProposer,
@@ -1388,7 +1400,8 @@ class MetalModelRunner:
         else:
             raise NotImplementedError(
                 f"Speculative method {spec.method!r} is not supported on Metal "
-                "(supported: Gemma4 MTP, draft_model, ngram, dflash, dspark)."
+                "(supported: Gemma4 MTP, Qwen3.5 MTP, draft_model, ngram, "
+                "dflash, dspark)."
             )
 
     def get_draft_model_stats(self) -> dict[str, int] | None:
@@ -1973,14 +1986,9 @@ class MetalModelRunner:
                 )
             return batch, scheduler_output
 
-        # ---- wait for MLX forward to complete ----
-        # Only force logits here when something before sampling consumes them
-        # eagerly: the Gemma4 MTP drafter (target_hidden_states). Otherwise the
-        # sampler's own eval pulls the forward through, so a separate wait here
-        # is a redundant per-step sync.
-        if target_hidden_states is not None:
-            mx.eval(logits, target_hidden_states)
-
+        # ---- sampling / verification ----
+        # _start_paged_forward already submitted logits and target_hidden_states
+        # via async_eval; the sampler/verifier pulls them through in one sync.
         logits = self._mask_sampling_logits(logits)
 
         # ---- apply structured output bitmask if present ----
@@ -2386,6 +2394,11 @@ class MetalModelRunner:
             speculative_config=self.vllm_config.speculative_config,
             hybrid_family=(
                 self.hybrid_runtime_plan.family.label
+                if self.hybrid_runtime_plan is not None
+                else None
+            ),
+            hybrid_supports_spec_decode=(
+                self.hybrid_runtime_plan.family.supports_spec_decode
                 if self.hybrid_runtime_plan is not None
                 else None
             ),

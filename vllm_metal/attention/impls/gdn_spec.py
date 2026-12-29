@@ -156,8 +156,19 @@ def apply_spec_decode_acceptance(
             for i, length in zip(first.request_indices, first.span_lengths, strict=True)
         ):
             return False
+        pending_evals: list[mx.array] = []
         for layer_stash in stash.layers:
             _rescan_layer_to_accepted(state_cache, lazy, layer_stash, committed_rows)
+            rec = state_cache.pending_recurrent_states[layer_stash.cache_idx]
+            conv = state_cache.pending_conv_states[layer_stash.cache_idx]
+            if rec is not None:
+                pending_evals.append(rec)
+            if conv is not None:
+                pending_evals.append(conv)
+        # Submit all layers in one batch so the re-scan overlaps proposer work
+        # and releases the verify stash once the batch completes.
+        if pending_evals:
+            mx.async_eval(*pending_evals)
         return True
     finally:
         state_cache.spec_verify_stash = None
@@ -210,6 +221,9 @@ def _rescan_layer_to_accepted(
     original_starts = [layer_stash.cu_seqlens[i] for i in partial]
 
     def slice_span(arr: mx.array) -> mx.array:
+        if len(original_starts) == 1:
+            start = original_starts[0]
+            return arr[:, start : start + committed_rows[0]]
         rows = [
             arr[0, start : start + length]
             for start, length in zip(original_starts, committed_rows, strict=True)
@@ -243,16 +257,17 @@ def _rescan_layer_to_accepted(
 
     if recurrent is not None:
         assert recurrent_slots is not None
-        recurrent = _merge_state_rows(
-            recurrent,
-            recurrent_slots,
-            state_cache.pending_recurrent_states[layer_stash.cache_idx],
-            slot_ids,
-        )
-        state_cache.clear_pending_recurrent_state(layer_stash.cache_idx)
-        state_cache.set_pending_recurrent_state(
-            layer_stash.cache_idx, recurrent_slots, recurrent
-        )
+        if slot_ids != recurrent_slots:
+            recurrent = _merge_state_rows(
+                recurrent,
+                recurrent_slots,
+                state_cache.pending_recurrent_states[layer_stash.cache_idx],
+                slot_ids,
+            )
+            state_cache.clear_pending_recurrent_state(layer_stash.cache_idx)
+            state_cache.set_pending_recurrent_state(
+                layer_stash.cache_idx, recurrent_slots, recurrent
+            )
 
     # The conv tail at the accepted depth is the last (kernel - 1) rows of
     # (depth-0 conv state + accepted span prefix) — pure slicing, no kernel.
@@ -268,10 +283,7 @@ def _rescan_layer_to_accepted(
     updated_conv = mx.stack(tails, axis=0).astype(conv_state.dtype)
     if conv is not None:
         assert conv_slots is not None
-        updated_conv = _merge_state_rows(conv, conv_slots, updated_conv, slot_ids)
-        slot_ids = conv_slots
+        if slot_ids != conv_slots:
+            updated_conv = _merge_state_rows(conv, conv_slots, updated_conv, slot_ids)
+            slot_ids = conv_slots
     state_cache.set_pending_conv_state(layer_stash.cache_idx, slot_ids, updated_conv)
-    mx.eval(
-        state_cache.pending_recurrent_states[layer_stash.cache_idx],
-        state_cache.pending_conv_states[layer_stash.cache_idx],
-    )

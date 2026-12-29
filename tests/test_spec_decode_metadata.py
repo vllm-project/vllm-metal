@@ -298,20 +298,30 @@ class TestSpecDecodePolicy:
                 speculative_config=_gemma4_mtp_speculative_config(),
             )
 
-    def test_hybrid_scheduled_tokens_are_accepted(self) -> None:
-        # Hybrid GDN targets verify n-gram drafts through packed decode spans
-        # with a post-verify state fixup (gdn_spec), so the handoff validates.
+    @pytest.mark.parametrize(
+        "speculative_config",
+        [
+            SimpleNamespace(method="ngram"),
+            SimpleNamespace(
+                method="mtp",
+                draft_model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
+                ),
+            ),
+        ],
+        ids=["ngram", "qwen3_5_mtp"],
+    )
+    def test_hybrid_scheduled_tokens_are_accepted(self, speculative_config) -> None:
         SpeculativeDecodeController().validate_supported(
             _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
             [("r0", _request_state())],
             is_hybrid=True,
-            speculative_config=SimpleNamespace(method="ngram"),
+            speculative_config=speculative_config,
             hybrid_family="gdn",
+            hybrid_supports_spec_decode=True,
         )
 
     def test_hybrid_rejects_non_gdn_state_family(self) -> None:
-        # The verify-span staging and acceptance rollback live in the GDN
-        # state wrapper only; other hybrid families have no rollback.
         with pytest.raises(NotImplementedError, match="GDN state family only"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
@@ -319,15 +329,24 @@ class TestSpecDecodePolicy:
                 is_hybrid=True,
                 speculative_config=SimpleNamespace(method="ngram"),
                 hybrid_family="mamba2",
+                hybrid_supports_spec_decode=False,
             )
 
-    def test_hybrid_rejects_non_ngram_speculator(self) -> None:
-        with pytest.raises(NotImplementedError, match="ngram method only"):
+    @pytest.mark.parametrize(
+        "speculative_config",
+        [
+            SimpleNamespace(method="draft_model"),
+            _gemma4_mtp_speculative_config(),
+        ],
+        ids=["draft_model", "gemma4_mtp"],
+    )
+    def test_hybrid_rejects_unsupported_speculator(self, speculative_config) -> None:
+        with pytest.raises(NotImplementedError, match="ngram method and Qwen3.5 MTP"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
                 [("r0", _request_state())],
                 is_hybrid=True,
-                speculative_config=SimpleNamespace(method="draft_model"),
+                speculative_config=speculative_config,
             )
 
     def test_hybrid_rejects_invalid_draft_token_sentinel(self) -> None:
