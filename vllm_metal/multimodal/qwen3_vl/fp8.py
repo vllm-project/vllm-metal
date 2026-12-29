@@ -102,7 +102,11 @@ def load_qwen_block_fp8(
     arch, _ = vlm.get_model_and_args(config=config, model_path=model_path)
     model = arch.Model(arch.ModelConfig.from_dict(config))
     weights = prepare_qwen35_weights(
-        _read_weights(model_path), mx, is_moe=config["model_type"] == "qwen3_5_moe"
+        _read_weights(model_path),
+        mx,
+        num_experts=model.config.text_config.num_experts
+        if config["model_type"] == "qwen3_5_moe"
+        else 0,
     )
     weights = model.vision_tower.sanitize(model.sanitize(weights))
     # MLX-VLM 0.8.5 evaluates one layer at a time only with a progress observer.

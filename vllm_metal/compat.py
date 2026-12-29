@@ -10,10 +10,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import lru_cache, partial, wraps
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,9 @@ _HEADLESS_LOAD_SCOPE: ContextVar[bool] = ContextVar(
     "vllm_metal_headless_load_scope", default=False
 )
 _QWEN35_FP8_BLOCK_SIZE = 128
+_QWEN_EXPERT_WEIGHT = re.compile(
+    r"(.+\.mlp)\.experts\.(0|[1-9][0-9]*)\.(gate_proj|up_proj|down_proj)\.weight"
+)
 _QWEN3_BACKBONE_ROOTS = frozenset({"embed_tokens", "layers", "norm", "lm_head"})
 _EXAONE4_LAYER_TYPE = {"L": "sliding_attention", "G": "full_attention"}
 
@@ -706,95 +710,42 @@ def _dequantize_qwen35_fp8_weights(
     return new_weights
 
 
-def _stack_qwen36_moe_per_expert_weights(
-    weights: Mapping[str, Any], mx: Any
+def prepare_qwen35_weights(
+    weights: Mapping[str, Any], mx: Any, *, num_experts: int
 ) -> Mapping[str, Any]:
-    """Stack Qwen per-expert weights directly into MLX-LM's switch_mlp layout.
-
-    The pinned loader splits combined gate/up weights but cannot load the
-    separate experts in Qwen3.6-35B-A3B-FP8. Remove this helper once the pin
-    includes mlx_lm/models/qwen3_5/checkpoint.py::_stack_experts.
-    """
-    experts_marker = ".mlp.experts."
-    proj_suffixes = (".gate_proj.weight", ".up_proj.weight", ".down_proj.weight")
-    # Scan: discover per-layer experts prefixes and per-projection index sets
-    # for all three projection families, so a checkpoint missing one family
-    # (or with a mismatched index set across families) fails validation
-    # cleanly instead of leaking a KeyError during the walk.
-    layer_proj_indices: dict[str, dict[str, set[int]]] = {}
-    for key in weights:
-        marker_pos = key.find(experts_marker)
-        if marker_pos == -1:
-            continue
-        suffix = next((s for s in proj_suffixes if key.endswith(s)), None)
-        if suffix is None:
-            continue
-        index_start = marker_pos + len(experts_marker)
-        index_end = len(key) - len(suffix)
-        tail = key[index_start:index_end]
-        if not tail.isdigit():
-            continue
-        prefix = key[: marker_pos + len(".mlp.experts")]
-        proj = suffix[1 : -len(".weight")]  # ".gate_proj.weight" -> "gate_proj"
-        layer_proj_indices.setdefault(prefix, {}).setdefault(proj, set()).add(int(tail))
-
-    if not layer_proj_indices:
+    """Restore block FP8 before arranging Qwen experts in router order."""
+    weights = _dequantize_qwen35_fp8_weights(weights, mx)
+    if not num_experts:
         return weights
 
-    logger.debug(
-        "Stacking per-expert MoE tensors at %d prefixes",
-        len(layer_proj_indices),
-    )
-    required_projs = ("gate_proj", "up_proj", "down_proj")
-    new_weights = dict(weights)
-    for prefix, proj_to_indices in layer_proj_indices.items():
-        # Validate: every prefix must have all three projection families, and
-        # all three must share the same contiguous {0..N-1} index set.
-        missing_projs = [p for p in required_projs if p not in proj_to_indices]
-        if missing_projs:
-            raise ValueError(
-                f"Per-expert MoE weights at {prefix!r} are missing "
-                f"projection families: {missing_projs}."
-            )
-        gate_indices = proj_to_indices["gate_proj"]
-        expected = set(range(len(gate_indices)))
-        if gate_indices != expected:
-            missing = sorted(expected - gate_indices)
-            extra = sorted(gate_indices - expected)
-            raise ValueError(
-                f"Per-expert MoE weights at {prefix!r} have "
-                f"non-contiguous gate_proj indices: missing={missing}, "
-                f"unexpected={extra}."
-            )
-        for proj in ("up_proj", "down_proj"):
-            if proj_to_indices[proj] != gate_indices:
-                missing = sorted(gate_indices - proj_to_indices[proj])
-                extra = sorted(proj_to_indices[proj] - gate_indices)
-                raise ValueError(
-                    f"Per-expert MoE weights at {prefix!r} have "
-                    f"mismatched {proj} indices vs gate_proj: "
-                    f"missing={missing}, unexpected={extra}."
-                )
-        # Per-expert weights take precedence if both layouts are present.
+    # The MLX-LM pin predates mlx-lm#2082. MLX-VLM prefers fused tensors
+    # when both layouts exist. Use the same individual experts in both loaders.
+    layers: dict[str, dict[str, dict[int, Any]]] = {}
+    prepared = {}
+    for key, value in weights.items():
+        if match := _QWEN_EXPERT_WEIGHT.fullmatch(key):
+            mlp, index, proj = match.groups()
+            layers.setdefault(mlp, {}).setdefault(proj, {})[int(index)] = value
+        else:
+            prepared[key] = value
+
+    expected = set(range(num_experts))
+    for mlp, projections in layers.items():
         for name in ("gate_up_proj", "down_proj"):
-            new_weights.pop(f"{prefix}.{name}", None)
-            new_weights.pop(f"{prefix}.{name}.weight", None)
-        mlp_prefix = prefix.removesuffix(".experts")
-        for proj in required_projs:
-            experts = [
-                new_weights.pop(f"{prefix}.{i}.{proj}.weight")
-                for i in range(len(gate_indices))
-            ]
-            new_weights[f"{mlp_prefix}.switch_mlp.{proj}.weight"] = mx.stack(experts)
-    return new_weights
-
-
-def prepare_qwen35_weights(
-    weights: Mapping[str, Any], mx: Any, *, is_moe: bool
-) -> Mapping[str, Any]:
-    """Restore FP8 before stacking experts for both MLX-LM and MLX-VLM."""
-    weights = _dequantize_qwen35_fp8_weights(weights, mx)
-    return _stack_qwen36_moe_per_expert_weights(weights, mx) if is_moe else weights
+            prepared.pop(f"{mlp}.experts.{name}", None)
+            prepared.pop(f"{mlp}.experts.{name}.weight", None)
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            experts = projections.get(proj, {})
+            if experts.keys() != expected:
+                raise ValueError(
+                    f"Invalid {mlp}.experts {proj} indices: "
+                    f"missing={sorted(expected - experts.keys())}, "
+                    f"unexpected={sorted(experts.keys() - expected)}"
+                )
+            prepared[f"{mlp}.switch_mlp.{proj}.weight"] = mx.stack(
+                [experts[i] for i in range(num_experts)]
+            )
+    return prepared
 
 
 def _patch_mlx_lm_qwen35_fp8_sanitize() -> None:
@@ -823,13 +774,13 @@ def _patch_mlx_lm_qwen35_fp8_sanitize() -> None:
         )
         return
 
-    def transform(
-        _model: Any, weights: Mapping[str, Any], *, is_moe: bool
-    ) -> Mapping[str, Any]:
-        return prepare_qwen35_weights(weights, mx, is_moe=is_moe)
+    def transform(model: Any, weights: Mapping[str, Any]) -> Mapping[str, Any]:
+        return prepare_qwen35_weights(
+            weights, mx, num_experts=model.language_model.args.num_experts
+        )
 
     found_module = False
-    for name, is_moe in (("qwen3_5", False), ("qwen3_5_moe", True)):
+    for name in ("qwen3_5", "qwen3_5_moe"):
         module_name = f"mlx_lm.models.{name}"
         if find_spec(module_name) is None:
             continue
@@ -847,9 +798,7 @@ def _patch_mlx_lm_qwen35_fp8_sanitize() -> None:
                 "Cannot patch Qwen FP8 loading: %s has no Model", module_name
             )
             continue
-        _wrap_model_sanitize(
-            model_cls, "_vllm_metal_qwen35_fp8_patch", partial(transform, is_moe=is_moe)
-        )
+        _wrap_model_sanitize(model_cls, "_vllm_metal_qwen35_fp8_patch", transform)
     if not found_module:
         logger.warning("Cannot patch Qwen FP8 loading: no Qwen3.5 model modules found.")
 
