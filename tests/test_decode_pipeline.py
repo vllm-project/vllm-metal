@@ -42,7 +42,6 @@ _CLEAN_STEP_KWARGS = {
     "has_encoder_inputs": False,
     "has_spec_tokens": False,
     "has_structured_output": False,
-    "has_mm_decode": False,
     "decode_req_ids": (),
 }
 
@@ -198,7 +197,6 @@ class TestGate:
             ("has_encoder_inputs", True, "encoder inputs scheduled"),
             ("has_spec_tokens", True, "speculative decode"),
             ("has_structured_output", True, "structured output"),
-            ("has_mm_decode", True, "multimodal decode state"),
         ],
     )
     def test_each_step_blocker_rejects_with_its_reason(self, flag, value, reason):
