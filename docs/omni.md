@@ -162,6 +162,36 @@ The model's bundled voice is used unless the client supplies reference audio.
 For continuous input, video, and playback acknowledgements, see
 [Omni's DuplexClient guide](https://github.com/vllm-project/vllm-omni/blob/main/docs/serving/realtime_duplex_api.md#using-duplexclient).
 
+## MiniCPM-o 5.5 (experimental)
+
+The [MPS profile](../vllm_metal/pytorch_backend/deploy/minicpmo_5_5_mps.yaml)
+runs two duplex sessions with an 8K Thinker context on a 64 GB Mac.
+Use a checkpoint with [packed W4A16 routed experts](pytorch-mps.md#try-the-backend).
+The original BF16 weights alone exceed 64 GB.
+
+This profile requires newer dependencies than the versions pinned here.
+Use a vLLM build with [MiniCPMO5_5](https://github.com/vllm-project/vllm/pull/76852),
+a vLLM-Omni build with the [5.5 speech pipeline](https://github.com/vllm-project/vllm-omni/pull/12930),
+and an MPS-compatible `minicpmo-utils` speech decoder. The decoder runs
+its flow model on MPS and its float64 vocoder on CPU.
+
+Set `MODEL_PATH` to a local 5.5 directory with the duplex tokenizer, processor,
+reference audio and causal vocoder from the [base model](https://huggingface.co/openbmb/MiniCPM-o-5_5).
+The [AWQ snapshot](https://huggingface.co/openbmb/MiniCPM-o-5_5-AWQ/tree/18f05f3c37521a3d2af5448de8817ee3884c5f68)
+requires these assets, the base model's vision tensor names and a
+`compressed-tensors` configuration targeting only the routed experts.
+
+```bash
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 vllm-omni serve \
+  "$MODEL_PATH" --omni --trust-remote-code --served-model-name minicpmo55 \
+  --deploy-config vllm_metal/pytorch_backend/deploy/minicpmo_5_5_mps.yaml \
+  --host 127.0.0.1 --port 8097
+```
+
+Use the [4.5 client](#minicpm-o-45) with `model="minicpmo55"`.
+For video, pair each frame with a second of 16 kHz mono PCM16 audio.
+The server streams mono 24 kHz speech. Playback can have gaps.
+
 ## LFM3-Omni
 
 Serve turn-based speech and multimodal chat (text, image, and 16 kHz audio
