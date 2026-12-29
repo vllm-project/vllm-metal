@@ -42,6 +42,7 @@ model:
     docker: false
 
 omni:
+  port: 8097
   tasks:
     - id: t2a
       label: "Duplex Audio/Video"
@@ -49,7 +50,7 @@ omni:
       description: "Realtime full-duplex speech over WebSocket using vLLM-Omni's DuplexClient"
       curl: |
         # Stream 16 kHz mono PCM16 WAV input and save the 24 kHz reply over WebSocket:
-        # ws://127.0.0.1:8000/v1/realtime?duplex=1
+        # ws://127.0.0.1:8097/v1/realtime?duplex=1
         # See https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#minicpm-o-45
         python client.py
 
