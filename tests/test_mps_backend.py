@@ -1501,6 +1501,20 @@ def test_omni_platform_diffusion_defaults():
     )
 
 
+def test_omni_platform_worker_classes_validate():
+    pytest.importorskip("vllm_omni")
+    from vllm_omni.worker.omni_connector_validation import (
+        validate_worker_omni_connector,
+    )
+
+    from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
+
+    validate_worker_omni_connector(MPSOmniPlatform.get_omni_ar_worker_cls(), True)
+    validate_worker_omni_connector(
+        MPSOmniPlatform.get_omni_generation_worker_cls(), True
+    )
+
+
 @pytest.mark.parametrize("separate_copy_stream", [False, True])
 def test_omni_platform_event_syncs_streams(separate_copy_stream):
     """Diffusion offload records platform events on copy streams and waits on

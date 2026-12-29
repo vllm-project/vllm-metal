@@ -3,8 +3,8 @@
 
 import torch
 from vllm_omni.worker.mixins import OmniWorkerMixin
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
-from vllm_omni.worker_v2.omni_generation_model_runner import OmniGenerationModelRunner
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_generation_model_runner import OmniGenerationModelRunner
 
 from vllm_metal.pytorch_backend.bindings import install_omni
 from vllm_metal.pytorch_backend.runner import MPSModelRunner
