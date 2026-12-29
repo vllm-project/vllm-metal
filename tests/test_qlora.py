@@ -7,6 +7,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import mlx.core as mx
+import mlx.nn as nn
+import mlx.utils as mlx_utils
 import numpy as np
 import pytest
 
@@ -20,13 +23,6 @@ from vllm_metal.v1.lora import (
 )
 from vllm_metal.v1.lora import peft_loader as peft_loader_mod
 from vllm_metal.v1.lora.layers import MLXLinearWithLoRA
-
-mx = pytest.importorskip("mlx.core")
-nn = pytest.importorskip("mlx.nn")
-mlx_utils = pytest.importorskip("mlx.utils")
-pytest.importorskip("vllm.lora.peft_helper")
-pytest.importorskip("vllm.lora.utils")
-pytest.importorskip("safetensors")
 
 
 def _make_quantized_linear(
@@ -54,6 +50,7 @@ def _lora_config_stub(
         max_lora_rank=max_lora_rank,
         max_cpu_loras=max_cpu_loras,
         target_modules=target_modules,
+        enable_embedding_modules=False,
     )
 
 
@@ -219,7 +216,7 @@ def test_qlora_wrapper_call_with_active_adapter_adds_delta() -> None:
     ql = _make_quantized_linear(128, 64, group_size=64)
     w = MLXQuantizedLinearWithLoRA(ql, max_loras=1, max_lora_rank=2, dtype=mx.float16)
 
-    punica = PunicaWrapperMLX(max_num_batched_tokens=4, max_batches=1, max_loras=1)
+    punica = PunicaWrapperMLX(max_loras=1)
     w.set_mapping(punica)
 
     # Rank-2 adapter — stored in float16 by the wrapper
@@ -258,7 +255,7 @@ def test_qlora_wrapper_no_lora_passthrough_with_punica() -> None:
     ql = _make_quantized_linear(128, 64)
     w = MLXQuantizedLinearWithLoRA(ql, max_loras=1, max_lora_rank=2, dtype=mx.float32)
 
-    punica = PunicaWrapperMLX(max_num_batched_tokens=2, max_batches=1, max_loras=1)
+    punica = PunicaWrapperMLX(max_loras=1)
     w.set_mapping(punica)
 
     # no_lora=True because no adapter id maps to a resident slot.
@@ -279,7 +276,7 @@ def test_qlora_punica_two_adapters_in_one_batch() -> None:
     ql = _make_quantized_linear(64, 32, group_size=64)
     w = MLXQuantizedLinearWithLoRA(ql, max_loras=2, max_lora_rank=1, dtype=mx.float32)
 
-    punica = PunicaWrapperMLX(max_num_batched_tokens=4, max_batches=2, max_loras=2)
+    punica = PunicaWrapperMLX(max_loras=2)
     w.set_mapping(punica)
 
     rng = np.random.default_rng(99)
@@ -315,7 +312,7 @@ def test_qlora_mixed_batch_base_model_tokens_unaffected() -> None:
     ql = _make_quantized_linear(64, 32, group_size=64)
     w = MLXQuantizedLinearWithLoRA(ql, max_loras=1, max_lora_rank=1, dtype=mx.float32)
 
-    punica = PunicaWrapperMLX(max_num_batched_tokens=3, max_batches=3, max_loras=1)
+    punica = PunicaWrapperMLX(max_loras=1)
     w.set_mapping(punica)
 
     rng = np.random.default_rng(7)
@@ -360,8 +357,6 @@ def test_manager_wraps_quantized_modules_as_qlora_wrapper() -> None:
     manager = MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=4),
-        max_num_seqs=2,
-        max_num_batched_tokens=4,
         dtype=mx.float32,
     )
     # q_proj is quantized -> MLXQuantizedLinearWithLoRA
@@ -388,8 +383,6 @@ def test_manager_only_quantized_model_wraps_all_as_qlora() -> None:
     manager = MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=4),
-        max_num_seqs=1,
-        max_num_batched_tokens=4,
         dtype=mx.float16,
     )
     assert len(manager.modules) == 2
@@ -405,8 +398,6 @@ def test_manager_target_modules_filter_on_quantized_model() -> None:
         lora_config=_lora_config_stub(
             max_loras=1, max_lora_rank=4, target_modules=["q_proj"]
         ),
-        max_num_seqs=1,
-        max_num_batched_tokens=4,
         dtype=mx.float16,
     )
     assert set(manager.modules) == {"q_proj"}
@@ -435,8 +426,6 @@ def test_qlora_end_to_end_forward_applies_delta_to_quantized_output() -> None:
     manager = MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=2),
-        max_num_seqs=1,
-        max_num_batched_tokens=4,
         dtype=mx.float32,
     )
 
@@ -492,8 +481,6 @@ def test_qlora_mixed_model_forward_plain_module_unaffected_by_qlora_adapter() ->
     manager = MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=2),
-        max_num_seqs=1,
-        max_num_batched_tokens=4,
         dtype=mx.float32,
     )
 
@@ -559,7 +546,6 @@ def _write_peft_adapter(tmp_path: Path) -> Path:
 
 def test_peft_loader_qlora_and_manager_round_trip(tmp_path: Path) -> None:
     """Load a PEFT adapter from disk, activate it on a quantized model."""
-    pytest.importorskip("safetensors.numpy")
     adapter_dir = _write_peft_adapter(tmp_path)
     loaded = peft_loader_mod.load_peft_adapter(adapter_dir, lora_id=1)
 
@@ -567,8 +553,6 @@ def test_peft_loader_qlora_and_manager_round_trip(tmp_path: Path) -> None:
     manager = MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=4),
-        max_num_seqs=1,
-        max_num_batched_tokens=4,
         dtype=mx.float32,
     )
     manager.add_adapter(loaded)
@@ -591,7 +575,7 @@ def test_qlora_adapter_dtype_float16_on_quantized_base() -> None:
     ql = _make_quantized_linear(128, 64, group_size=64)
 
     w = MLXQuantizedLinearWithLoRA(ql, max_loras=1, max_lora_rank=2, dtype=mx.float16)
-    punica = PunicaWrapperMLX(max_num_batched_tokens=1, max_batches=1, max_loras=1)
+    punica = PunicaWrapperMLX(max_loras=1)
     w.set_mapping(punica)
 
     rng = np.random.default_rng(5)
@@ -616,7 +600,7 @@ def test_qlora_adapter_dtype_bfloat16_on_quantized_base() -> None:
     """Same as above but adapter dtype is bfloat16."""
     ql = _make_quantized_linear(128, 64, group_size=64)
     w = MLXQuantizedLinearWithLoRA(ql, max_loras=1, max_lora_rank=2, dtype=mx.bfloat16)
-    punica = PunicaWrapperMLX(max_num_batched_tokens=1, max_batches=1, max_loras=1)
+    punica = PunicaWrapperMLX(max_loras=1)
     w.set_mapping(punica)
 
     rng = np.random.default_rng(6)

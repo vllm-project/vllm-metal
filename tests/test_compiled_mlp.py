@@ -15,14 +15,12 @@ from mlx_lm.models.qwen3_next import (
     Qwen3NextSparseMoeBlock,
 )
 from mlx_vlm.models.qwen3_5.language import Qwen3_5MLP
+from mlx_vlm.models.qwen3_5_moe.config import TextConfig
+from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
-import vllm_metal.envs as envs
 from tests.stub_runner import make_stub_runner
-from vllm_metal.compiled_mlp import (
-    CompiledMLPBlock,
-    CompiledMLPBlocks,
-    CompiledTargetVerifyMLPBlock,
-)
+from vllm_metal import grouped_experts
+from vllm_metal.compiled_mlp import CompiledMLPBlock, CompiledMLPBlocks
 from vllm_metal.v1.model_lifecycle import ModelLifecycle
 
 DIM = 64
@@ -52,42 +50,54 @@ class _Host(nn.Module):
         self.mlp = mlp
 
 
-def _dense_mlp() -> Qwen3NextMLP:
+def _dense_mlp(*, vlm: bool = False) -> Qwen3NextMLP | Qwen3_5MLP:
     mx.random.seed(11)
-    mlp = Qwen3NextMLP(DIM, HIDDEN)
+    cls = Qwen3_5MLP if vlm else Qwen3NextMLP
+    mlp = cls(DIM, HIDDEN)
     mlp.eval()  # mirror serve state: mlx_lm load puts models in eval mode
     mx.eval(mlp.parameters())
     return mlp
 
 
-def _moe_block() -> Qwen3NextSparseMoeBlock:
+def _moe_block(
+    *, vlm: bool = False
+) -> Qwen3NextSparseMoeBlock | Qwen3_5MoeSparseMoeBlock:
     mx.random.seed(12)
-    args = ModelArgs(
-        model_type="qwen3_next",
-        hidden_size=DIM,
-        num_hidden_layers=1,
-        intermediate_size=HIDDEN,
-        num_attention_heads=4,
-        linear_num_value_heads=4,
-        linear_num_key_heads=2,
-        linear_key_head_dim=16,
-        linear_value_head_dim=16,
-        linear_conv_kernel_dim=4,
-        num_experts=8,
-        num_experts_per_tok=2,
-        decoder_sparse_step=1,
-        shared_expert_intermediate_size=HIDDEN,
-        mlp_only_layers=[],
-        moe_intermediate_size=HIDDEN,
-        rms_norm_eps=1e-6,
-        vocab_size=128,
-        num_key_value_heads=2,
-        rope_theta=10000.0,
-        partial_rotary_factor=0.25,
-        max_position_embeddings=2048,
-        head_dim=16,
-    )
-    block = Qwen3NextSparseMoeBlock(args)
+    dims = {
+        "hidden_size": DIM,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "linear_num_value_heads": 4,
+        "linear_num_key_heads": 2,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_conv_kernel_dim": 4,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "shared_expert_intermediate_size": HIDDEN,
+        "moe_intermediate_size": HIDDEN,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": 128,
+        "num_key_value_heads": 2,
+        "max_position_embeddings": 2048,
+        "head_dim": 16,
+    }
+    if vlm:
+        block = Qwen3_5MoeSparseMoeBlock(
+            TextConfig(model_type="qwen3_5_moe_text", **dims)
+        )
+    else:
+        block = Qwen3NextSparseMoeBlock(
+            ModelArgs(
+                model_type="qwen3_next",
+                intermediate_size=HIDDEN,
+                decoder_sparse_step=1,
+                mlp_only_layers=[],
+                rope_theta=10000.0,
+                partial_rotary_factor=0.25,
+                **dims,
+            )
+        )
     block.eval()
     mx.eval(block.parameters())
     return block
@@ -111,21 +121,7 @@ def _spy_compiled(wrapper: CompiledMLPBlock) -> dict[str, int]:
     return calls
 
 
-class _UnaryMLPContract(nn.Module):
-    def __call__(self, x: mx.array) -> mx.array:
-        return x
-
-
-class _TargetVerifyMLPContract(nn.Module):
-    def __call__(self, x: mx.array, target_verify: bool = False) -> mx.array:
-        return x
-
-
 class TestInstall:
-    def test_flag_defaults_off(self):
-        # Assert — opt-in while the dispatch gathers serve mileage.
-        assert envs.VLLM_METAL_COMPILED_MLP is False
-
     def test_kill_switch_leaves_modules_untouched(self, monkeypatch):
         # Arrange
         _require_metal()
@@ -182,20 +178,6 @@ class TestInstall:
         assert all(isinstance(h.mlp, CompiledMLPBlock) for h in deep.layers)
         assert isinstance(deep.head.mlp, CompiledMLPBlock)
 
-    @pytest.mark.parametrize(
-        ("target", "expected_wrapper"),
-        [
-            (_UnaryMLPContract, CompiledMLPBlock),
-            (_TargetVerifyMLPContract, CompiledTargetVerifyMLPBlock),
-        ],
-    )
-    def test_wrapper_matches_released_vlm_call_contract(
-        self,
-        target: type[nn.Module],
-        expected_wrapper: type[CompiledMLPBlock],
-    ):
-        assert CompiledMLPBlocks.wrapper_for_target(target) is expected_wrapper
-
     def test_install_is_idempotent(self, monkeypatch):
         # Arrange — the MoE block nests another target (its shared-expert
         # MLP); a re-install must not wrap anything beneath the existing
@@ -213,37 +195,6 @@ class TestInstall:
         assert second == 0
         assert host.mlp is wrapper
         assert not isinstance(wrapper.inner.shared_expert, CompiledMLPBlock)
-
-    def test_vlm_moe_family_is_registered(self, monkeypatch):
-        _require_metal()
-        from mlx_vlm.models.qwen3_5_moe.language import (
-            Qwen3_5MoeMLP,
-            Qwen3_5MoeSparseMoeBlock,
-        )
-
-        policies = CompiledMLPBlocks._target_policies()
-        assert policies[
-            Qwen3_5MoeSparseMoeBlock
-        ] is CompiledMLPBlocks.wrapper_for_target(Qwen3_5MoeSparseMoeBlock)
-        mx.random.seed(15)
-        inner = Qwen3_5MoeMLP(DIM, HIDDEN)
-        inner.eval()
-        mx.eval(inner.parameters())
-        host = _Host(inner)
-        x = mx.random.normal((1, 2, DIM)).astype(mx.float16)
-        reference = inner(x)
-
-        assert _install(monkeypatch, host) == 1
-        calls = _spy_compiled(host.mlp)
-        out = host.mlp(x)
-
-        assert type(host.mlp) is CompiledMLPBlocks.wrapper_for_target(Qwen3_5MoeMLP)
-        assert calls["n"] == 1
-        mx.eval(reference, out)
-        np.testing.assert_array_equal(
-            np.array(reference.astype(mx.float32)),
-            np.array(out.astype(mx.float32)),
-        )
 
     def test_non_module_install_target_fails_fast(self, monkeypatch):
         # Arrange / Act / Assert
@@ -268,19 +219,20 @@ class TestInstall:
 
 
 class TestDispatch:
+    @pytest.mark.parametrize("vlm", [False, True], ids=["qwen3_next", "qwen3_5"])
     @pytest.mark.parametrize("block", ["dense", "moe"])
     def test_decode_shaped_call_engages_and_is_bitwise_identical(
-        self, monkeypatch, block
+        self, monkeypatch, block: str, vlm: bool
     ):
         # Arrange — quantized blocks, mirroring serve checkpoints: the
         # quantized path is bitwise-stable under compile, while unquantized
         # fp16 fusion may reorder accumulation at the 1e-9 ulp level.
         _require_metal()
         if block == "dense":
-            inner = _dense_mlp()
+            inner = _dense_mlp(vlm=vlm)
             nn.quantize(inner, group_size=64, bits=4)
         else:
-            inner = _moe_block()
+            inner = _moe_block(vlm=vlm)
             nn.quantize(inner.switch_mlp, group_size=64, bits=4)
             nn.quantize(inner.shared_expert, group_size=64, bits=4)
         mx.eval(inner.parameters())
@@ -320,46 +272,6 @@ class TestDispatch:
         assert engaged_at_cap == 1
         assert calls["n"] == 1  # over-cap call stayed eager
 
-    def test_target_verify_wrapper_keeps_verify_eager(self):
-        _require_metal()
-        inner = _TargetVerifyMLPContract()
-        inner.eval()
-        wrapper_cls = CompiledMLPBlocks.wrapper_for_target(_TargetVerifyMLPContract)
-        assert wrapper_cls is CompiledTargetVerifyMLPBlock
-        wrapper = wrapper_cls(inner)
-        calls = _spy_compiled(wrapper)
-        x = mx.random.normal((1, 2, DIM)).astype(mx.float16)
-
-        wrapper(x)
-        wrapper(x, target_verify=False)
-        wrapper(x, True)
-        with pytest.raises(TypeError):
-            wrapper(x, False, target_verify=False)
-
-        assert calls["n"] == 2
-
-    def test_vlm_mlp_uses_signature_matched_wrapper(self, monkeypatch):
-        _require_metal()
-        mx.random.seed(13)
-        inner = Qwen3_5MLP(DIM, HIDDEN)
-        inner.eval()
-        mx.eval(inner.parameters())
-        host = _Host(inner)
-        x = mx.random.normal((1, 2, DIM)).astype(mx.float16)
-        reference = inner(x)
-        assert _install(monkeypatch, host) == 1
-        calls = _spy_compiled(host.mlp)
-
-        expected_wrapper = CompiledMLPBlocks.wrapper_for_target(Qwen3_5MLP)
-        assert type(host.mlp) is expected_wrapper
-        out_plain = host.mlp(x)
-        assert calls["n"] == 1
-        mx.eval(reference, out_plain)
-        np.testing.assert_array_equal(
-            np.array(reference.astype(mx.float32)),
-            np.array(out_plain.astype(mx.float32)),
-        )
-
     def test_mlx_lm_target_rejects_stray_positional_flag(self, monkeypatch):
         # Arrange — the mlx_lm blocks take no extra arguments, so a stray
         # positional False must NOT be treated as the plain call; it
@@ -382,6 +294,9 @@ class TestDispatch:
         def unexpected_install(model):
             raise AssertionError("LoRA serve must not install compiled MLPs")
 
+        monkeypatch.setattr(
+            grouped_experts, "install_grouped_experts", unexpected_install
+        )
         monkeypatch.setattr(CompiledMLPBlocks, "install", unexpected_install)
         runner = make_stub_runner(model=SimpleNamespace())
         runner.vllm_config.lora_config = object()
@@ -409,6 +324,25 @@ class TestDispatch:
 
 
 class TestLifecycleInstall:
+    def test_compiled_moe_keeps_grouped_dispatch_and_fresh_inputs(
+        self, monkeypatch, grouped_projection
+    ):
+        monkeypatch.setenv("VLLM_METAL_COMPILED_MLP", "1")
+        host = _Host(_moe_block())
+        host.set_dtype(mx.bfloat16)
+        nn.quantize(host.mlp.switch_mlp, group_size=32, bits=4)
+        host.eval()
+        inputs = [mx.random.normal((1, n, DIM)).astype(mx.bfloat16) for n in (2, 4, 4)]
+        expected = [host.mlp(x) for x in inputs]
+        mx.eval(expected)
+        runner = make_stub_runner(model=host)
+        ModelLifecycle(runner, runner._model_adapter).install_decode_dispatch()
+        calls = _spy_compiled(host.mlp)
+        for x, ref in zip(inputs, expected, strict=True):
+            assert mx.array_equal(host.mlp(x), ref)
+        assert grouped_projection.called
+        assert calls["n"] == len(inputs)
+
     def test_install_decode_dispatch_threads_the_forward_model(self, monkeypatch):
         # Arrange — the lifecycle hook must hand the runner's forward model
         # (not some other object) to the installer.
@@ -431,6 +365,9 @@ class TestLifecycleInstall:
         def unexpected_install(model):
             raise AssertionError("pooling runner must not install decode dispatch")
 
+        monkeypatch.setattr(
+            grouped_experts, "install_grouped_experts", unexpected_install
+        )
         monkeypatch.setattr(CompiledMLPBlocks, "install", unexpected_install)
         runner = make_stub_runner(
             model=SimpleNamespace(),

@@ -8,10 +8,7 @@ from importlib.metadata import version
 import pytest
 
 from tests.e2e.test_block_draft_serving_e2e import _block_draft_llm, _spawn_env
-from tests.scheduler_helpers import (
-    assert_v2_model_runner,
-    track_preemptions_and_resumptions,
-)
+from tests.scheduler_helpers import track_preemptions_and_resumptions
 
 # Use the same checkpoint revisions as the serving/continuation qualification.
 CHECKPOINTS = {
@@ -43,8 +40,8 @@ def _first_window_decisions(case):
     )
 
 
-def _serve(pair, verify_window, caching, path):
-    _spawn_env(verify_window)
+def _serve(pair, caching, path):
+    _spawn_env()
     from vllm import SamplingParams
 
     target, revision, draft, draft_revision = CHECKPOINTS[pair]
@@ -90,7 +87,7 @@ def _serve(pair, verify_window, caching, path):
     first_windows = []
     reject_next = False
     propose = proposer.propose
-    verify = runner._spec_decode_controller.verify_greedy
+    verify = runner._spec_decode_controller.verify
 
     def record_propose(ctx):
         nonlocal reject_next
@@ -145,8 +142,7 @@ def _serve(pair, verify_window, caching, path):
         return result
 
     proposer.propose = record_propose
-    runner._spec_decode_controller.verify_greedy = record_verify
-    assert_v2_model_runner(llm)
+    runner._spec_decode_controller.verify = record_verify
     track_preemptions_and_resumptions(scheduler, stats, resumption_key="resumed")
     records = {}
 
@@ -252,7 +248,6 @@ def _serve(pair, verify_window, caching, path):
                 {
                     "checkpoints": CHECKPOINTS[pair],
                     "prefix_caching": caching,
-                    "verify_window": verify_window,
                     "speculative_config": spec,
                     "versions": {
                         name: version(name) for name in ("vllm", "mlx", "mlx-lm")
@@ -266,16 +261,12 @@ def _serve(pair, verify_window, caching, path):
 
 @pytest.mark.slow
 @pytest.mark.parametrize("pair", CHECKPOINTS)
-@pytest.mark.parametrize("verify_window", [False, True])
-def test_block_draft_prefix_caching(
-    tmp_path, run_in_spawn_process, pair, verify_window
-):
+def test_block_draft_prefix_caching(tmp_path, run_in_spawn_process, pair):
     cold, warm = tmp_path / "disabled.json", tmp_path / "enabled.json"
     for enabled, path in ((False, cold), (True, warm)):
         run_in_spawn_process(
             _serve,
             pair,
-            verify_window,
             enabled,
             path,
             timeout=600,

@@ -24,11 +24,6 @@ documented paged output fallback (GOLDEN_PAGED_FALLBACK) for the output check.
 from __future__ import annotations
 
 import math
-import os
-
-# Run this gate through spec-verify window mode (opt-in); the ngram e2e gate
-# keeps the default expanded route, so both verify routes stay covered.
-os.environ.setdefault("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
 
 import mlx.core as mx
 import pytest
@@ -123,7 +118,7 @@ def sd_engine():
 
     vllm_config = llm.llm_engine.vllm_config
     spec_cfg = vllm_config.speculative_config
-    assert spec_cfg is not None and spec_cfg.uses_draft_model(), (
+    assert spec_cfg is not None and spec_cfg.method == "draft_model", (
         "expected vLLM to resolve method=draft_model for a Qwen3 draft"
     )
     assert vllm_config.scheduler_config.async_scheduling is False, (
@@ -131,7 +126,7 @@ def sd_engine():
     )
 
     runner = llm.llm_engine.model_executor.driver_worker.model_runner
-    from vllm_metal.v1.draft_model_proposer import DraftModelProposer
+    from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 
     assert isinstance(runner._drafter, DraftModelProposer), (
         f"expected DraftModelProposer drafter, got {type(runner._drafter)!r}"
@@ -157,7 +152,7 @@ class TestDraftModelSpecDecode:
         """
         runner = sd_engine.llm_engine.model_executor.driver_worker.model_runner
         controller = runner._spec_decode_controller
-        original_verify = controller.verify_greedy
+        original_verify = controller.verify
         stats = {"drafted": 0, "accepted": 0}
         # Rejections that are not a numerical tie (a real mismatch).  Recorded
         # here and asserted after generate() so the check runs in test scope,
@@ -188,7 +183,7 @@ class TestDraftModelSpecDecode:
             return result
 
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(controller, "verify_greedy", tie_checking_verify)
+            mp.setattr(controller, "verify", tie_checking_verify)
             token_ids = _greedy(sd_engine, [prompt])[prompt]
 
         # (a) lossless vs greedy goldens (two prompts sit on a documented ULP tie)

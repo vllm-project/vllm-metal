@@ -15,10 +15,20 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
 
 Release wheels include both native launchers and the shared Metal shaders;
 no compiler is needed. Source checkouts use the [development setup](CONTRIBUTING.md#development-setup).
-Selecting MPS defaults to MRv2. Use unquantized FP16/BF16 checkpoints.
-Greedy decoding and seeded sampling with temperature, top-k, top-p, and min-p
-are supported. Output-token and prompt logprobs are supported; explicit token-ID
-scoring is not yet supported.
+Use FP16/BF16 checkpoints, or dense FP8 models with per-tensor or per-channel
+scaling (`fp8`, `modelopt`, `compressed-tensors`, or online `--quantization
+fp8_per_tensor` / `fp8_per_channel`).
+MoE models with SiLU experts and softmax top-k routing run their experts in
+PyTorch operations; decode is slower than on MLX.
+The KV cache is split across Metal buffers at layer boundaries, so an explicit
+`--kv-cache-memory-bytes` may exceed one Metal buffer's limit when it fits the
+working set. One layer's full cache must still fit in a single buffer; startup
+reports the layer and size otherwise.
+Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,
+`allowed_token_ids`, `logit_bias`, `min_tokens`, `repetition_penalty`,
+`frequency_penalty`, and `presence_penalty` are supported. Structured outputs
+(JSON schema, regex, and choice) are supported. Output-token and prompt logprobs
+are supported; explicit token-ID scoring is not yet supported.
 
 For speech and image generation and duplex conversations, see [Omni](omni.md).
 
@@ -32,9 +42,14 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
   --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"use_local_argmax_reduction":true}'
 ```
 
-Output logprobs are supported. Parallel drafting, probabilistic sampling, and
-hybrid recurrent targets are not supported. Measure draft length on your workload;
-more draft tokens do not always improve throughput.
+Output logprobs and structured outputs are supported. Parallel drafting,
+probabilistic sampling, and hybrid recurrent targets are not supported. Measure
+draft length on your workload; more draft tokens do not always improve throughput.
+
+## Speech-to-text (Whisper and Qwen3-ASR)
+
+Set `VLLM_METAL_BACKEND=mps` to serve speech-to-text models.
+See [STT](stt.md) for commands and endpoint options.
 
 ## Models
 
@@ -57,7 +72,13 @@ stride directly. Fresh sequences initialize their state inside the kernel;
 resumed sequences keep it, and PAD/empty rows leave state and output untouched.
 Normalization, log-gate conversion to decay, and recurrence remain FP32. The
 kernel writes output directly in the model dtype without an FP32 output scratch
-or copy back. Convolution still uses upstream Torch.
+or copy back.
+
+Single-token decode runs the depthwise convolution and SiLU in one dispatch
+of the decode kernel MLX also uses. It reads the paged history in place in any
+conv cache dtype, rounds the convolution to the model dtype, applies SiLU in
+FP32, and shifts the newest input into the history. PAD rows leave history and
+output untouched. Prefill convolution uses upstream Torch.
 
 ## Adding Omni models
 

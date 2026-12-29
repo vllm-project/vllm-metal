@@ -19,18 +19,23 @@ vLLM's batch-size-based draft schedule, including K=0 pause/resume.
 
 Experimental [DSpark serving](dspark.md) uses the same scheduler-owned cache
 lifecycle with DSpark's own embeddings and Markov prediction head. It supports
-scheduler-owned prefix reuse and verifies greedy proposals on the target.
+scheduler-owned prefix reuse and verifies its proposals on the target.
+
+Requests that sample (temperature, top-k, top-p, min-p) are drafted like greedy
+ones. The target samples every drafted position and keeps the drafts it matches,
+so speculation does not change the output distribution beyond floating-point
+rounding. Higher temperatures accept fewer drafts.
 
 These methods currently have these Metal-specific constraints:
 
-- Only plain greedy requests (`temperature=0`, without penalties, token
-  constraints, or sample logprobs) are drafted. Other requests run without
-  speculation.
+- Requests with penalties, token constraints or sample logprobs run without
+  speculation. So do sampled requests with structured output, and all sampled
+  requests with `VLLM_METAL_NATIVE_SAMPLING=0`.
 - Scheduling must be synchronous. The Metal platform disables async scheduling
   when speculative decoding is configured.
 - Pipeline parallelism is not supported with speculative decoding.
-- Multi-token verification is not supported on the multimodal paged path,
-  including text speculative decode sharing a batch with multimodal prefill.
+- Steps that run the multimodal paged path do not use drafts, including those of
+  text requests sharing the step. PaddleOCR-VL runs every step there.
 - Heterogeneous draft vocabularies are not supported.
 - `long_prefill_token_threshold`, when set, must be at least
   `1 + num_speculative_tokens`.
@@ -49,9 +54,6 @@ N-gram speculation supports the text-only execution path on hybrid GDN targets
   request in the batch fully accepts its span, no acceptance re-scan runs.
   A partial acceptance currently re-scans all requests in that batch,
   including any prefill spans.
-- Hybrid verification requires the lazy GDN kernels
-  (`VLLM_METAL_GDN_LAZY_KERNELS`, on by default); disabling them is rejected
-  at startup.
 - The resolved recurrent-state dtype must be `float32`. Set
   `--mamba-ssm-cache-dtype float32` if `auto` resolves to a lower precision.
   Low precision recurrent state is rejected with hybrid speculation because

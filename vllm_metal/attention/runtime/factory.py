@@ -29,6 +29,11 @@ from vllm_metal.attention.runtime.families.nemotron_h import (
     NEMOTRON_H_MODEL_TYPES,
     build_nemotron_h_hybrid_plan,
 )
+from vllm_metal.attention.runtime.families.qwen4 import (
+    QWEN4_FAMILY,
+    QWEN4_MODEL_TYPES,
+    build_qwen4_hybrid_plan,
+)
 from vllm_metal.attention.runtime.families.shortconv import (
     SHORTCONV_FAMILY,
     SHORTCONV_MODEL_TYPES,
@@ -73,6 +78,11 @@ _STATE_FAMILY_PLAN_BUILDERS = (
         model_types=SHORTCONV_MODEL_TYPES,
         family=SHORTCONV_FAMILY,
         build=build_shortconv_hybrid_plan,
+    ),
+    StateFamilyPlanBuilder(
+        model_types=QWEN4_MODEL_TYPES,
+        family=QWEN4_FAMILY,
+        build=build_qwen4_hybrid_plan,
     ),
 )
 

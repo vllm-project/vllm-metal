@@ -25,6 +25,8 @@ TurboQuant is controlled via vLLM's `--additional-config` JSON, not a separate e
 | `k_quant` | `"q8_0"` | Key quantization type (see table below) |
 | `v_quant` | `"q3_0"` | Value quantization type (Lloyd-Max) |
 
+`turboquant` must be a JSON boolean. `k_quant` and `v_quant` are rejected at startup unless `turboquant` is `true`.
+
 ### Supported Key Quant Types
 
 K uses per-block affine quantization without a Walsh–Hadamard rotation.

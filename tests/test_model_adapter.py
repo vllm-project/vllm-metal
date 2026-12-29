@@ -19,6 +19,7 @@ from vllm.config.multimodal import (
 import vllm_metal.envs as envs
 import vllm_metal.v1.model_adapter as model_adapter_module
 from vllm_metal.config import reset_config
+from vllm_metal.hub import HubCache
 from vllm_metal.multimodal.lfm2_vl import Lfm2VlMultimodalAdapter
 from vllm_metal.multimodal.lfm3_audio import Lfm3AudioMultimodalAdapter
 from vllm_metal.multimodal.lfm3_vl import Lfm3VlMultimodalAdapter
@@ -131,9 +132,9 @@ class TestShouldForceTextBackbone:
         )
         assert DefaultModelAdapter().should_force_text_backbone(hf_config) is True
 
-    def test_unquantized_muse_glimmer_keeps_text_backbone(self) -> None:
-        # No multimodal adapter, so mlx_lm serves the text whatever the
-        # quantization.
+    def test_muse_glimmer_serves_text_on_mlx_vlm(self) -> None:
+        # No multimodal adapter, so auto mode serves text only, from the same
+        # library that builds the model with its vision tower.
         hf_config = SimpleNamespace(
             model_type="muse_glimmer",
             architectures=["MuseGlimmerForConditionalGeneration"],
@@ -141,6 +142,10 @@ class TestShouldForceTextBackbone:
         adapter = DefaultModelAdapter()
         assert adapter.should_force_text_backbone(hf_config) is True
         assert adapter.build_multimodal_adapter(object(), hf_config) is None
+        assert (
+            adapter.generation_model_provider(hf_config, is_multimodal=False)
+            == "mlx-vlm"
+        )
 
     @pytest.mark.parametrize(
         ("text_type", "expected"),
@@ -739,6 +744,30 @@ class TestTargetForwardEmbeddings:
 
 class TestNormalizeModelConfig:
     """Tests for normalize_model_config()."""
+
+    def test_embedding_gemma2_pooling_preserves_supported_modalities(self) -> None:
+        multimodal = MultiModalConfig()
+        model_config = SimpleNamespace(
+            quantization=None,
+            runner_type="pooling",
+            multimodal_config=multimodal,
+            hf_config=SimpleNamespace(
+                model_type="embedding_gemma2",
+                architectures=["EmbeddingGemma2Model"],
+                vision_config=object(),
+                audio_config=object(),
+            ),
+        )
+
+        adapter = DefaultModelAdapter()
+        assert adapter.multimodal_backbone_mode(model_config) == "pooling_multimodal"
+        adapter.normalize_model_config(model_config)
+
+        assert model_config.multimodal_config is multimodal
+        assert all(
+            multimodal.get_limit_per_prompt(modality) > 0
+            for modality in ("image", "audio", "video")
+        )
 
     def test_clears_multimodal_config_for_gemma4(self) -> None:
         """A gemma4 checkpoint whose ``model`` is not a local path fails the
@@ -1617,6 +1646,41 @@ class TestBuildSlidingWindowPerLayer:
 
         assert result == expected
 
+    def test_mlx_vlm_cache_factory_drives_windows(self) -> None:
+        """mlx-vlm builds its own cache classes, not subclasses of mlx-lm's."""
+        from mlx_vlm.models import cache as vlm_cache
+        from mlx_vlm.models.gemma3 import language
+        from mlx_vlm.models.gemma3.config import TextConfig
+
+        config = TextConfig(
+            model_type="gemma3_text",
+            hidden_size=8,
+            num_hidden_layers=12,
+            intermediate_size=16,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=4,
+            vocab_size=32,
+            sliding_window=512,
+            sliding_window_pattern=6,
+        )
+        # The VLM wrapper's text sub-model owns the cache factory.
+        model = SimpleNamespace(language_model=language.LanguageModel(config))
+        caches = model.language_model.make_cache()
+        assert {type(c) for c in caches} == {
+            vlm_cache.RotatingKVCache,
+            vlm_cache.KVCache,
+        }
+        assert not isinstance(caches[0], RotatingKVCache)
+
+        result = DefaultModelAdapter().build_sliding_window_per_layer(
+            {"sliding_window": 512, "sliding_window_pattern": 6},
+            num_layers=12,
+            model=model,
+        )
+
+        assert result == [512] * 5 + [-1] + [512] * 5 + [-1]
+
     @pytest.mark.parametrize(
         "caches",
         [
@@ -1903,34 +1967,27 @@ class TestMultimodalBackboneMode:
             is True
         )
 
-    def test_repo_id_activates_sidecar_via_cached_snapshot(
-        self, tmp_path: Path, _sidecar_ready, monkeypatch
+    def test_sidecar_uses_the_configured_cache_for_mode_and_weights(
+        self, tmp_path: Path, monkeypatch
     ) -> None:
-        # A Hugging Face repo id is not a local directory, so
-        # `get_model_download_path` returns it unchanged; the mode must still
-        # resolve to text_sidecar when a fully cached snapshot exists.
-        monkeypatch.setattr(
-            model_adapter_module, "_resolve_cached_snapshot", lambda _: tmp_path
+        monkeypatch.setattr(model_adapter_module, "_probe_processor", lambda _: None)
+        config = _gemma4_model_config(tmp_path, model="org/gemma-4-repo")
+        config.revision = "a" * 40
+        cache = tmp_path / "custom"
+        snapshot = cache / "models--org--gemma-4-repo" / "snapshots" / config.revision
+        snapshot.mkdir(parents=True)
+        mx.save_safetensors(
+            str(snapshot / "model.safetensors"), {"vision_tower.weight": mx.zeros((1,))}
         )
-        config = _gemma4_model_config(tmp_path, model="mlx-community/gemma-4-repo")
-
-        mode = DefaultModelAdapter().multimodal_backbone_mode(config)
-
-        assert mode == "text_sidecar"
-
-    def test_repo_id_without_a_cached_snapshot_falls_back(
-        self, tmp_path: Path, monkeypatch, caplog
-    ) -> None:
         monkeypatch.setattr(
-            model_adapter_module, "_resolve_cached_snapshot", lambda _: None
+            "httpx.Client.send",
+            lambda *a, **kw: pytest.fail("cache probe made an HTTP request"),
         )
-        config = _gemma4_model_config(tmp_path, model="mlx-community/not-cached")
-
-        with caplog.at_level("WARNING"):
-            mode = DefaultModelAdapter().multimodal_backbone_mode(config)
-
-        assert mode == "text_only"
-        assert "fully cached Hugging Face repo" in caplog.text
+        empty = DefaultModelAdapter(HubCache(str(tmp_path / "empty")))
+        custom = DefaultModelAdapter(HubCache(str(cache)))
+        assert empty.multimodal_backbone_mode(config) == "text_only"
+        assert custom.multimodal_backbone_mode(config) == "text_sidecar"
+        assert custom.sidecar_checkpoint_dir(config) == snapshot
 
 
 class TestNormalizeModelConfigSidecar:

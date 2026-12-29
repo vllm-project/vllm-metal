@@ -76,13 +76,13 @@ def test_granite_plan_matches_mlx_lm_state_and_upstream_spec() -> None:
     )
     assert plan.layers.attention_indices == (1, 3)
     assert plan.layers.state_indices == (0, 2)
-    assert plan.geometry.state_shapes == expected_shapes
+    assert plan.state_kinds[0].geometry.state_shapes == expected_shapes
     for layer_idx in plan.layers.state_indices:
-        assert plan.geometry.state_shapes == tuple(
+        assert plan.state_kinds[0].geometry.state_shapes == tuple(
             state.shape[1:] for state in reference_cache[layer_idx].cache
         )
-    spec = plan.state_cache_spec(
-        mamba_block_size=16, page_size_padded=None, mamba_cache_mode="none"
+    spec = plan.state_kinds[0].state_cache_spec(
+        mamba_block_size=16, page_size_padded=None
     )
     assert spec.shapes == expected_shapes
     assert spec.dtypes == dtypes

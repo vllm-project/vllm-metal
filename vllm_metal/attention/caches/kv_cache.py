@@ -12,6 +12,7 @@ from collections.abc import Sequence
 
 import mlx.core as mx
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 from vllm_metal.attention.caches.turboquant import (
     BLOCK_SIZE,
@@ -20,6 +21,7 @@ from vllm_metal.attention.caches.turboquant import (
     V_QUANT_PARAMS,
     packed_dim,
 )
+from vllm_metal.metal.constants import KERNEL_HEAD_SIZES
 
 
 class MetalPagedKVCache:
@@ -43,9 +45,6 @@ class MetalPagedKVCache:
         )
         cache.kv_heads_per_layer = [s.num_kv_heads for s in specs]
         cache.head_dim_per_layer = [s.head_size for s in specs]
-        cache.sliding_window_per_layer = [
-            getattr(s, "sliding_window", None) or -1 for s in specs
-        ]
         groups = [
             group
             for group in storage.config.kv_cache_groups
@@ -55,9 +54,26 @@ class MetalPagedKVCache:
             next(i for i, group in enumerate(groups) if name in group.layer_names)
             for name in names
         ]
+        cache.sliding_window_per_layer = []
+        for group_index in cache._upstream_group_indices:
+            params = groups[group_index].manager_config.params
+            cache.sliding_window_per_layer.append(
+                params.sliding_window
+                if isinstance(params, SlidingWindowManager.Params)
+                else -1
+            )
         cache._upstream_block_sizes = [spec.block_size for spec in specs]
         keys, values, key_scales, value_scales, zeros = [], [], [], [], []
         for name, spec in zip(names, specs, strict=True):
+            # Without a compiled kernel, the first request would fail to load
+            # one and take down EngineCore.
+            if spec.head_size not in KERNEL_HEAD_SIZES:
+                supported = ", ".join(str(size) for size in KERNEL_HEAD_SIZES)
+                raise NotImplementedError(
+                    "Metal paged attention does not support "
+                    f"head_dim={spec.head_size} (layer {name!r}); "
+                    f"supported head_dim values: {supported}."
+                )
             kv = storage.tensors[name].transpose(1, 2)
             if turboquant:
                 # K, V and all scales occupy the upstream content dimension.

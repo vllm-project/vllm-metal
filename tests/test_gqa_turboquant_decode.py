@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Numerical coverage for the TurboQuant GQA decode producers.
+"""Numerical coverage for the standalone TurboQuant GQA decode kernel.
 
-Default routing admits TurboQuant decode under the GQA work budget at P256
-(test_gqa_decode_routing.py). These tests force each producer through the
-private test entry and compare it with the established TurboQuant kernels,
-reached with GQA disabled, and with an FP32 reference over the dequantized
-cache.
+These tests force the P256 producer through the private test entry and compare
+it with production routing of the same kernel, which picks its own partition
+size, and with an FP32 reference over the dequantized cache.
 """
 
 from __future__ import annotations
@@ -15,6 +13,7 @@ import numpy as np
 import pytest
 
 from tests.gqa_test_utils import (
+    GQA_PARTITION_SIZE,
     _assert_close,
     _dispatch_family,
     _grouped_paged_reference,
@@ -28,9 +27,20 @@ from vllm_metal.attention.caches.turboquant import (
 from vllm_metal.metal import get_ops
 
 GQA_CONFIG = get_ops()._gqa_decode_config_for_test()
-GQA_GEOMETRIES = tuple(tuple(row) for row in GQA_CONFIG["geometries"])
-GQA_PARTITIONS = tuple(sorted(GQA_CONFIG["partitions"]))
-assert GQA_GEOMETRIES and GQA_PARTITIONS
+GQA_GEOMETRIES = (
+    (32, 8, 128, 16),
+    (24, 8, 128, 16),
+    (24, 4, 256, 16),
+    (24, 4, 256, 32),
+    (16, 2, 128, 16),
+    (16, 2, 256, 16),
+    (16, 2, 256, 32),
+    (8, 4, 256, 16),
+    (8, 2, 256, 16),
+    (16, 8, 256, 16),
+    (32, 16, 128, 16),
+)
+assert set(GQA_CONFIG["block_sizes"]) == {8, 16, 32}
 
 # Signed int8, unsigned uint8, and packed 4-, 5- (byte-straddling) and 2-bit K.
 K_QUANTS = ("q8_0", "uint8", "q4_0", "q5_0", "int2")
@@ -52,14 +62,13 @@ def _run(
     *,
     kv_lens: list[int],
     geometry: tuple[int, int, int, int],
-    partition: int,
     dtype: mx.Dtype,
     k_quant: str = "q8_0",
     v_bits: int = 3,
     seed: int = 0,
     length_plan: bool = False,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Return (GQA producer, established TurboQuant kernel, FP32 reference)."""
+    """Return (forced P256 output, production-routed output, FP32 reference)."""
     query_heads, kv_heads, head_size, block_size = geometry
     mx.random.seed(seed)
     pages_per_seq = -(-max(kv_lens) // block_size)
@@ -107,15 +116,14 @@ def _run(
         lengths,
         block_size,
         max(kv_lens),
-        partition,
-        plan,
+        gqa_length_plan=plan,
     )
     mx.eval(out)
-    assert _dispatch_family() == "gqa_decode"
-    assert ops.last_gqa_partition_size() == partition
+    assert _dispatch_family() == "turboquant_decode"
+    assert ops.last_gqa_partition_size() == GQA_PARTITION_SIZE
 
     batch = len(kv_lens)
-    established = ops.paged_attention_primitive(
+    production = ops.turboquant_paged_attention_primitive(
         query,
         k_cache,
         v_cache,
@@ -128,20 +136,19 @@ def _run(
         block_size,
         max(kv_lens),
         -1,
-        key_scale_cache=k_scale,
-        value_scale_cache=v_scale,
-        key_zero_cache=k_zero,
-        v_centroids=centroids,
-        use_turboquant=True,
-        quant_type=k_quant,
+        k_scale,
+        v_scale,
+        k_zero,
+        centroids,
+        k_quant,
         v_bits=v_bits,
         num_decode_requests=batch,
         num_decode_tokens=batch,
         max_decode_context_len=max(kv_lens),
-        gqa_disabled=True,
+        gqa_length_plan=plan,
     )
-    mx.eval(established)
-    assert _dispatch_family() in {"per_token_ps0", "per_token_ps512"}
+    mx.eval(production)
+    assert _dispatch_family() == "turboquant_decode"
 
     reference = _grouped_paged_reference(
         query=query,
@@ -153,63 +160,65 @@ def _run(
         scale=scale,
     )
     mx.eval(reference)
-    return out, established, reference
+    return out, production, reference
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-@pytest.mark.parametrize("partition", GQA_PARTITIONS)
-@pytest.mark.parametrize("geometry", GQA_GEOMETRIES)
-def test_matches_established_turboquant_kernel(geometry, partition, dtype) -> None:
-    """Every shipped geometry and partition, with a partial final partition."""
-    out, established, reference = _run(
-        kv_lens=[2 * partition + 37],
+@pytest.mark.parametrize(
+    "geometry",
+    (
+        *GQA_GEOMETRIES,
+        (8, 2, 64, 8),
+        (8, 2, 512, 16),
+        (64, 1, 128, 16),
+    ),
+)
+def test_matches_production_routing(geometry, dtype) -> None:
+    """Every shipped geometry plus 64/512 head dims and GQA ratio > 32."""
+    out, production, reference = _run(
+        kv_lens=[2 * GQA_PARTITION_SIZE + 37],
         geometry=geometry,
-        partition=partition,
         dtype=dtype,
     )
-    _assert_close(out, established, dtype)
+    _assert_close(out, production, dtype)
     _assert_close(out, reference, dtype)
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 @pytest.mark.parametrize("k_quant", K_QUANTS)
 def test_key_quant_types(k_quant, dtype) -> None:
-    out, established, reference = _run(
+    out, production, reference = _run(
         kv_lens=[1300],
         geometry=(32, 8, 128, 16),
-        partition=256,
         dtype=dtype,
         k_quant=k_quant,
     )
-    _assert_close(out, established, dtype)
+    _assert_close(out, production, dtype)
     _assert_close(out, reference, dtype)
 
 
 @pytest.mark.parametrize("v_bits", V_BITS)
 def test_value_bit_widths(v_bits) -> None:
-    out, established, reference = _run(
+    out, production, reference = _run(
         kv_lens=[1100],
         geometry=(16, 2, 256, 32),
-        partition=256,
         dtype=mx.float16,
         v_bits=v_bits,
     )
-    _assert_close(out, established, mx.float16)
+    _assert_close(out, production, mx.float16)
     _assert_close(out, reference, mx.float16)
 
 
 @pytest.mark.parametrize("length_plan", [False, True])
-@pytest.mark.parametrize("partition", GQA_PARTITIONS)
-def test_uneven_batch(partition, length_plan) -> None:
+def test_uneven_batch(length_plan) -> None:
     """Rectangular and compact scratch with rows ending in different partitions."""
-    out, established, reference = _run(
-        kv_lens=[3 * partition + 5, 17, partition, 2 * partition - 1],
+    out, production, reference = _run(
+        kv_lens=[773, 17, 256, 511],
         geometry=(24, 4, 256, 16),
-        partition=partition,
         dtype=mx.bfloat16,
         length_plan=length_plan,
     )
-    _assert_close(out, established, mx.bfloat16)
+    _assert_close(out, production, mx.bfloat16)
     _assert_close(out, reference, mx.bfloat16)
 
 
@@ -233,5 +242,4 @@ def test_rejects_non_turboquant_cache() -> None:
             mx.array([64], dtype=mx.int32),
             16,
             64,
-            256,
         )

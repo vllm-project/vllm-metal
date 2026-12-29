@@ -3,7 +3,6 @@
 """MPS request mapping, cache sizing and normalization parity."""
 
 import mmap
-import os
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -11,11 +10,22 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.kv_cache_interface import KVCacheLayout
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+from vllm.v1.token_buffer import TokenBuffer
+from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.sample import sampler, states
 from vllm.v1.worker.gpu.states import RequestState
 
-from vllm_metal.pytorch_backend.bindings import install
-from vllm_metal.pytorch_backend.input_ops import post_update
+from tests.mps_worker import MPSWorker
+from tests.test_native_sampling import _check_mps_sampler_against_upstream
+from vllm_metal.pytorch_backend.bindings import install, register_kernel_overrides
+from vllm_metal.pytorch_backend.input_ops import (
+    get_num_sampled_and_rejected,
+    post_update,
+)
+from vllm_metal.pytorch_backend.sampling import apply_top_k_top_p
 
 pytestmark = pytest.mark.skipif(
     not torch.backends.mps.is_available(), reason="MPS required"
@@ -26,6 +36,16 @@ pytestmark = pytest.mark.skipif(
 def state():
     install()
     return RequestState(4, 64, 16, 0, 64, torch.device("mps"))
+
+
+@pytest.fixture(scope="module")
+def mps_worker():
+    """Share one fresh MPS worker across the integration checks in this module."""
+    worker = MPSWorker()
+    try:
+        yield worker
+    finally:
+        worker.close()
 
 
 @pytest.mark.parametrize("num_groups", [1, 2])
@@ -122,6 +142,19 @@ def test_gather_clears_rows_left_by_larger_batch():
     assert tables.input_block_tables[0][1:].count_nonzero().item() == 0
 
 
+def test_token_buffer_prompts_reach_request_state(state):
+    # The scheduler admits prompts as TokenBuffers, which vLLM stages by reference.
+    state.add_request("a", 3, TokenBuffer([5, 6, 7]), 1, 4)
+    state.add_request("b", 2, TokenBuffer([8, 9]), 0, 4)
+    slots = [state.req_id_to_index[req_id] for req_id in ("a", "b")]
+
+    state.apply_staged_writes()
+
+    assert state.all_token_ids.gpu[slots, :3].tolist() == [[5, 6, 7], [8, 9, 0]]
+    assert state.total_len.gpu[slots].tolist() == [3, 2]
+    assert state.num_computed_tokens.gpu[slots].tolist() == [1, 0]
+
+
 def test_post_update_stores_drafts_by_request_slot(state):
     # The last PP rank's drafts land in the request-slot rows, as in vLLM
     # v0.33.0's _post_update_kernel; a removed (-1) row writes nothing.
@@ -143,6 +176,25 @@ def test_post_update_stores_drafts_by_request_slot(state):
     )
 
     assert drafts_out.tolist() == [[9, 10], [0, 0], [5, 6], [0, 0]]
+
+
+def test_single_token_sampling_counts_one_token_per_finished_prefill():
+    # vLLM's sampler passes single_token=True with an uninitialized count. A
+    # request still prefilling in chunks samples nothing.
+    def i32(values):
+        return torch.tensor(values, dtype=torch.int32, device="mps")
+
+    count, rejected = get_num_sampled_and_rejected(
+        i32([7, -3, 99]),
+        i32([10, 4, 8]),
+        i32([0, 1, 2, 3]),
+        i32([2, 0, 1]),
+        i32([5, 8, 6]),
+        single_token=True,
+    )
+
+    assert count.tolist() == [1, 0, 1]
+    assert rejected.tolist() == [0, 0, 0]
 
 
 @pytest.mark.parametrize("num_sampled", [0, 1, 3])
@@ -219,19 +271,6 @@ def mps_memory(monkeypatch):
         override(-1)
 
 
-BUFFER_LIMITS = pytest.mark.parametrize(
-    ("limit", "largest"),
-    [
-        # PyTorch rounds the backing heap up to 2 MiB, so an unaligned limit
-        # still leaves only 1 GiB usable.
-        ((1 << 30) + (1 << 20), 1 << 30),
-        # PyTorch rejects size == maxBufferLength.
-        (1 << 30, (1 << 30) - (2 << 20)),
-    ],
-    ids=["unaligned", "aligned"],
-)
-
-
 @pytest.mark.parametrize(
     ("config_name", "fields", "width"),
     [
@@ -239,6 +278,7 @@ BUFFER_LIMITS = pytest.mark.parametrize(
         ("OPTConfig", {"hidden_size": 64, "ffn_dim": 192}, 192),
         ("GPT2Config", {"n_embd": 64, "n_inner": 192}, 192),
         ("GPT2Config", {"n_embd": 64}, 256),
+        ("WhisperConfig", {"d_model": 64, "decoder_ffn_dim": 192}, 192),
         ("PretrainedConfig", {"hidden_size": 64}, None),
     ],
 )
@@ -247,10 +287,11 @@ def test_cache_budget_handles_model_dimensions(mps_memory, config_name, fields, 
 
     from vllm_metal.pytorch_backend.worker import MPSWorker
 
+    mps_memory(1 << 30)  # Both budgets below exceed one Metal buffer.
     hf = getattr(transformers, config_name)(**fields)
     worker = SimpleNamespace(
         cache_config=SimpleNamespace(
-            kv_cache_memory_bytes=None, gpu_memory_utilization=0.5
+            kv_cache_memory_bytes=None, resolved_gpu_memory_utilization=0.5
         ),
         model_config=SimpleNamespace(
             hf_text_config=hf, get_hidden_size=lambda: hf.hidden_size
@@ -264,57 +305,108 @@ def test_cache_budget_handles_model_dimensions(mps_memory, config_name, fields, 
         expected = (2 << 30) - (128 << 20) - (512 << 20) - 8 * (width * 2 + 64 * 8) * 4
         assert MPSWorker.determine_available_memory(worker) == expected
     # Explicit budgets bypass dimension introspection, including unknown layouts.
-    worker.cache_config.kv_cache_memory_bytes = 1234
+    worker.cache_config.kv_cache_memory_bytes = 2 << 30
     worker.model_config = None
-    assert MPSWorker.determine_available_memory(worker) == 1234
+    assert MPSWorker.determine_available_memory(worker) == 2 << 30
 
 
-@BUFFER_LIMITS
-def test_cache_budget_fits_one_metal_buffer(mps_memory, limit, largest):
-    """Upstream puts all KV layers in one buffer, so the budget must fit in it."""
-    import transformers
+_ATTENTION_LAYERS = ("a0", "a1", "a2")
 
-    from vllm_metal.pytorch_backend.worker import MPSWorker
 
-    hf = transformers.Qwen3Config(hidden_size=64, intermediate_size=192)
-    worker = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            kv_cache_memory_bytes=None, gpu_memory_utilization=0.9
-        ),
-        model_config=SimpleNamespace(hf_text_config=hf, get_hidden_size=lambda: 64),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+def _mps_cache_config(*, hybrid=False, num_blocks=64):
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    from tests.stub_runner import make_cache_config, make_cache_groups
+
+    # 64 blocks of 16 KiB give each attention layer 1 MiB.
+    attention = AttentionSpec(
+        block_size=32, num_kv_heads=2, head_size=64, dtype=torch.float16
     )
-    mps_memory(limit)
-    assert MPSWorker.determine_available_memory(worker) == largest
-
-
-@BUFFER_LIMITS
-def test_explicit_cache_budget_must_fit_one_metal_buffer(mps_memory, limit, largest):
-    from vllm_metal.pytorch_backend.worker import MPSWorker
-
-    worker = SimpleNamespace(
-        cache_config=SimpleNamespace(kv_cache_memory_bytes=largest),
+    groups = make_cache_groups(attention, _ATTENTION_LAYERS, with_state=hybrid)
+    config = SimpleNamespace(
+        cache_config=make_cache_config(block_size=32),
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
-    mps_memory(limit)
-    assert MPSWorker.determine_available_memory(worker) == largest
-    worker.cache_config.kv_cache_memory_bytes = largest + 1
-    with pytest.raises(ValueError, match=f"at most {largest} bytes"):
-        MPSWorker.determine_available_memory(worker)
+    return get_kv_cache_config_from_groups(config, groups, num_blocks)
+
+
+@pytest.mark.parametrize(
+    ("hybrid", "kernel_sizes", "limit_mib"),
+    [(False, [16], 3), (True, None, 4)],
+)
+def test_mps_kv_cache_matches_upstream(mps_memory, hybrid, kernel_sizes, limit_mib):
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.worker.utils import allocate_kv_cache, copy_kv_cache_blocks_inplace
+
+    install()
+    mps_memory(limit_mib << 20)
+    config = _mps_cache_config(hybrid=hybrid)
+    args = (config, torch.device("mps"), KVCacheLayout.LBNHC, kernel_sizes)
+    expected = allocate_kv_cache(*args)
+    actual = attn_utils.allocate_kv_cache(*args)
+    # Both limits allow at most 2 MiB after strict 2 MiB heap rounding.
+    storage = {v.untyped_storage() for v in actual.values()}
+    assert sorted(buf.nbytes() for buf in storage) == [1 << 20, 2 << 20]
+    torch.testing.assert_close(actual, expected, check_stride=True)
+    for views in (expected, actual):
+        # Write only attention layers. Overlaid state must reflect the same writes.
+        for i, name in enumerate(_ATTENTION_LAYERS, 1):
+            views[name][0].fill_(i)
+        copy_kv_cache_blocks_inplace(
+            list(views.values()), config.num_blocks, [KVCacheBlockCopy(0, 2)]
+        )
+    blocks = actual["a2"].unflatten(0, (config.num_blocks, -1))
+    assert torch.all(blocks[2][0] == 3)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_mps_kv_cache_rejects_oversize_layer(mps_memory):
+    install()
+    mps_memory(4 << 20)
+    config = _mps_cache_config(num_blocks=192)
+    with pytest.raises(ValueError, match=f"a0.*{3 << 20} bytes.*one Metal buffer"):
+        attn_utils.allocate_kv_cache(config, torch.device("mps"), KVCacheLayout.LBNHC)
+
+
+def test_mps_allocator_preserves_custom_cpu_allocation():
+    install()
+    config = _mps_cache_config(num_blocks=1)
+    backing = torch.zeros(config.kv_cache_tensors[0].size, dtype=torch.int8)
+    views = attn_utils.allocate_kv_cache(
+        config, torch.device("cpu"), KVCacheLayout.LBNHC, allocate=lambda size: backing
+    )
+    views["a0"].fill_(1)
+    assert backing.any()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize(
-    ("fused", "num_tokens", "hidden_size"),
+    ("fused", "num_tokens", "hidden_size", "float_weight"),
     [
-        (False, 4, 128),
-        (True, 4, 128),
-        (True, 1, 1024),
-        (True, 4, 1024),
-        (True, 3, 1028),
+        (False, 4, 128, False),
+        (True, 4, 128, False),
+        (True, 1, 1024, False),
+        (True, 4, 1024, False),
+        (True, 3, 1028, False),
+        (False, 1, 5120, True),
+        (True, 1, 5120, True),
+        (False, 3, 1028, True),
+        (True, 3, 1028, True),
     ],
-    ids=["plain", "residual", "decode", "batched-decode", "tail"],
+    ids=[
+        "plain",
+        "residual",
+        "decode",
+        "batched-decode",
+        "tail",
+        "qwen38-float-weight",
+        "qwen38-float-weight-residual",
+        "float-weight-tail",
+        "float-weight-residual-tail",
+    ],
 )
-def test_rms_norm_parity(dtype, fused, num_tokens, hidden_size):
+def test_rms_norm_parity(dtype, fused, num_tokens, hidden_size, float_weight):
     from vllm import ir
 
     import vllm_metal.pytorch_backend.normalization  # noqa: F401
@@ -326,6 +418,9 @@ def test_rms_norm_parity(dtype, fused, num_tokens, hidden_size):
     args[-2].copy_(
         torch.tensor([1.25, 1.75, 0.75, 1.5], dtype=dtype).repeat(hidden_size // 4)
     )
+    if float_weight:
+        args = list(args)
+        args[-2] = args[-2].float() + 0.00390625
     if fused:
         # This row distinguishes FP32 accumulation and cast-before-weight from
         # rounding the sum early or applying the learned weight before casting.
@@ -352,13 +447,51 @@ def test_rms_norm_parity(dtype, fused, num_tokens, hidden_size):
     torch.testing.assert_close(actual.cpu(), expected, **op.get_tolerance(dtype))
 
 
-@pytest.mark.parametrize("strided_arg", [0, 1, 2], ids=["input", "residual", "weight"])
-def test_residual_rms_norm_falls_back_for_noncontiguous_inputs(strided_arg):
+def test_rms_norm_direct_fp32_preserves_pytorch_path():
     from vllm import ir
 
     from vllm_metal.pytorch_backend import normalization
 
-    op = ir.ops.fused_add_rms_norm
+    op = ir.ops.rms_norm
+    args = op.generate_inputs(
+        num_tokens=2, hidden_size=8, dtype=torch.float32, device="cpu"
+    )
+    with op.set_priority(["native"]):
+        expected = op(*args)
+    gpu_args = tuple(x.to("mps") if isinstance(x, torch.Tensor) else x for x in args)
+    with patch.object(
+        normalization,
+        "_normalization_library",
+        side_effect=AssertionError("FP32 direct calls must stay on the PyTorch path"),
+    ) as kernel_loader:
+        # Match Omni's direct call, without the IR registry's supports_args check.
+        actual = normalization.rms_norm(*gpu_args)
+        kernel_loader.assert_not_called()
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(
+        actual.cpu(), expected, **op.get_tolerance(torch.float32)
+    )
+    for original, gpu_arg in zip(args[:-1], gpu_args[:-1], strict=True):
+        torch.testing.assert_close(gpu_arg.cpu(), original, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("fused", "strided_arg", "float_weight"),
+    [
+        (True, 0, False),
+        (True, 1, False),
+        (True, 2, False),
+        (False, 1, True),
+        (True, 0, True),
+    ],
+    ids=["input", "residual", "weight", "plain-float-weight", "residual-float-weight"],
+)
+def test_rms_norm_falls_back_for_noncontiguous_inputs(fused, strided_arg, float_weight):
+    from vllm import ir
+
+    from vllm_metal.pytorch_backend import normalization
+
+    op = ir.ops.fused_add_rms_norm if fused else ir.ops.rms_norm
     args = list(
         op.generate_inputs(
             num_tokens=4,
@@ -368,6 +501,8 @@ def test_residual_rms_norm_falls_back_for_noncontiguous_inputs(strided_arg):
             device="mps",
         )
     )
+    if float_weight:
+        args[-2] = args[-2].float() + 0.00390625
     source = args[strided_arg]
     storage = torch.empty(
         (*source.shape[:-1], source.shape[-1] * 2), device="mps", dtype=source.dtype
@@ -382,18 +517,20 @@ def test_residual_rms_norm_falls_back_for_noncontiguous_inputs(strided_arg):
         op.set_priority(["torch_mps", "native"]),
         patch.object(
             normalization,
-            "_add_rms_norm_kernel",
+            "_add_rms_norm_kernel" if fused else "_normalization_library",
             side_effect=AssertionError(
-                "Noncontiguous inputs must bypass the fused kernel"
+                "Noncontiguous inputs must bypass the Metal kernel"
             ),
         ) as kernel_loader,
     ):
         assert op.dispatch(*args).provider == "torch_mps"
         actual = op(*args)
         kernel_loader.assert_not_called()
-    for result, reference in zip(actual, expected, strict=True):
+    actual_rows = actual if fused else (actual,)
+    expected_rows = expected if fused else (expected,)
+    for result, reference in zip(actual_rows, expected_rows, strict=True):
         torch.testing.assert_close(
-            result.cpu(), reference, **op.get_tolerance(source.dtype)
+            result.cpu(), reference, **op.get_tolerance(args[0].dtype)
         )
     for arg, original in zip(args[:-1], before[:-1], strict=True):
         torch.testing.assert_close(arg.cpu(), original, atol=0, rtol=0)
@@ -432,7 +569,7 @@ def test_residual_rms_norm_retains_native_fallback(case):
         )
 
 
-def test_shortconv_checkpoint_survives_resume():
+def test_shortconv_checkpoint_survives_resume(hybrid_state):
     from vllm_metal.pytorch_backend.input_ops import preprocess_state
     from vllm_metal.pytorch_backend.runner import MPSKVBlockZeroer
 
@@ -440,17 +577,14 @@ def test_shortconv_checkpoint_survives_resume():
     cache = torch.arange(12, dtype=torch.float16, device=device).reshape(3, 2, 2)
     checkpoint = cache[2].clone()
     zeroer = MPSKVBlockZeroer([cache.flatten()], num_blocks=3)
-    spec = SimpleNamespace(block_size=4)
     config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["conv"])])
     context = SimpleNamespace(
         static_forward_context={"conv": SimpleNamespace(kv_cache=[cache])}
     )
-    state = SimpleNamespace(
-        _align_mode=True,
-        _mamba_state_idx_gpu=torch.tensor([-1, 0], device=device, dtype=torch.int32),
-        _get_mamba_group_info=lambda _: ([0], spec),
-        vllm_config=SimpleNamespace(compilation_config=context),
-    )
+    state = hybrid_state
+    state._mamba_state_idx_gpu.copy_(torch.tensor([-1, 0], device=device))
+    state._mamba_ctx = SimpleNamespace(mamba_group_ids=[0], block_size=4)
+    state.vllm_config.compilation_config = context
     batch = SimpleNamespace(
         num_reqs=1,
         idx_mapping=torch.tensor([1], device=device, dtype=torch.int32),
@@ -482,32 +616,65 @@ def test_shortconv_checkpoint_survives_resume():
     assert torch.equal(cache[2], checkpoint)
 
 
+@pytest.mark.parametrize("logits_mode", [False, True])
 @pytest.mark.parametrize("num_logprobs", [0, 2])
-def test_mps_logprobs(num_logprobs):
-    from vllm_metal.pytorch_backend.runtime import compute_topk_scores
+def test_mps_logprobs(mps_worker, num_logprobs, logits_mode):
+    mps_worker.run(_check_logprobs, num_logprobs, logits_mode)
 
-    logits = torch.tensor([[3.0, 3.0, 1.0, -2.0], [1.0, 5.0, 2.0, 0.0]], device="mps")
+
+def _check_logprobs(num_logprobs, logits_mode):
     # Include the selected token even outside top-k, with correct tie ranks.
+    logits = torch.tensor([[3.0, 3.0, 1.0, -2.0], [1.0, 5.0, 2.0, 0.0]])
+    _assert_logprobs_match_fp64(logits, [2, 1], num_logprobs, logits_mode)
+
+
+def test_chunked_logprobs_match_fp64_reference(mps_worker):
+    mps_worker.run(_check_chunked_logprobs)
+
+
+def _check_chunked_logprobs():
+    from vllm_metal.pytorch_backend.sampling import _MAX_LOGPROB_CHUNK_ELEMENTS
+
+    # bf16 rows as wide as Qwen3.5's vocabulary check the fp32 normalizer, and
+    # they fill one scoring chunk and part of a second.
+    vocab_size = 248320
+    num_rows = _MAX_LOGPROB_CHUNK_ELEMENTS // vocab_size + 7
+    torch.manual_seed(0)
+    logits = (torch.randn(num_rows, vocab_size) * 4).bfloat16()
+    _assert_logprobs_match_fp64(logits, logits.argmin(-1).tolist(), num_logprobs=2)
+
+
+def _assert_logprobs_match_fp64(logits, sampled, num_logprobs, logits_mode=False):
+    from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+
+    from vllm_metal.platform import MetalPlatform
+
+    MetalPlatform.register_triton_kernel_overrides()
+    install()
     actual = compute_topk_scores(
-        logits, num_logprobs, torch.tensor([2, 1], device="mps")
+        logits.to("mps"),
+        num_logprobs,
+        torch.tensor(sampled, device="mps"),
+        logits_mode=logits_mode,
     )
-    expected = logits.cpu().log_softmax(-1)
+    # CPU fp32 log_softmax drifts by 1e-4 at a 248k vocabulary; fp64 does not.
+    expected = logits.double() if logits_mode else logits.double().log_softmax(-1)
+    expected = expected.float()
+    selected = logits.gather(-1, torch.tensor(sampled)[:, None])
     assert actual.logprobs.device.type == "mps"
-    assert actual.logprob_token_ids[:, 0].tolist() == [2, 1]
-    assert actual.selected_token_ranks.tolist() == [3, 1]
+    assert actual.logprob_token_ids[:, 0].tolist() == sampled
+    ranks = (logits >= selected).sum(-1)
+    assert actual.selected_token_ranks.tolist() == ranks.tolist()
     torch.testing.assert_close(
-        actual.logprobs.cpu(),
-        expected.gather(-1, actual.logprob_token_ids.cpu().long()),
+        actual.logprobs.cpu(), expected.gather(-1, actual.logprob_token_ids.cpu())
     )
     torch.testing.assert_close(
         actual.logprobs[:, 1:].cpu(), expected.topk(num_logprobs, -1).values
     )
 
 
-def test_prompt_logprobs_match_cpu_reference(run_in_spawn_process, monkeypatch):
-    monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
-    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "0")
-    run_in_spawn_process(_check_prompt_logprobs)
+def test_prompt_logprobs_match_cpu_reference(mps_worker):
+    mps_worker.run(_check_prompt_logprobs)
 
 
 def _check_prompt_logprobs():
@@ -626,13 +793,9 @@ def test_vision_encoder_attention_runs_on_mps():
 
 
 @pytest.mark.parametrize("logprobs", [None, 5])
-def test_chunked_verification_matches_full_batch(
-    run_in_spawn_process, monkeypatch, logprobs
-):
-    """Verify fixed logits in a fresh worker, before other kernels are loaded."""
-    monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
-    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "0")
-    run_in_spawn_process(_check_chunked_verification, logprobs)
+def test_chunked_verification_matches_full_batch(mps_worker, logprobs):
+    """Verify fixed logits in a fresh worker."""
+    mps_worker.run(_check_chunked_verification, logprobs)
 
 
 def _check_chunked_verification(logprobs):
@@ -646,7 +809,11 @@ def _check_chunked_verification(logprobs):
     install()
     state = RequestState(4, 64, 16, 0, 64, torch.device("mps"))
     sampler = Sampler(
-        SimpleNamespace(reasoning_config=None), 4, 64, torch.device("mps"), state
+        SimpleNamespace(reasoning_config=None, speculative_config=None),
+        4,
+        64,
+        torch.device("mps"),
+        state,
     )
     state.prefill_len.np[:] = 10
     state.prefill_len.copy_to_uva()
@@ -713,9 +880,7 @@ def _check_chunked_verification(logprobs):
         chunked_scores = chunked.logprobs_tensors
         assert scores is not None and chunked_scores is not None
         kept = torch.tensor([0, 1, 2, 3, 4, 5, 8], device="mps")
-        torch.testing.assert_close(
-            scores.logprob_token_ids[kept, 0], winners[kept].int()
-        )
+        torch.testing.assert_close(scores.logprob_token_ids[kept, 0], winners[kept])
         expected = logits.log_softmax(-1).gather(1, winners[:, None])[:, 0]
         torch.testing.assert_close(scores.logprobs[kept, 0], expected[kept])
         assert scores.cu_num_generated_tokens == cu_np.tolist()
@@ -725,6 +890,53 @@ def _check_chunked_verification(logprobs):
             chunked_scores.selected_token_ranks, scores.selected_token_ranks
         )
         assert chunked_scores.cu_num_generated_tokens == scores.cu_num_generated_tokens
+
+
+def test_eagle3_draft_decode_inputs_run_on_mps(mps_worker):
+    mps_worker.run(_check_eagle3_draft_decode_inputs)
+
+
+def _check_eagle3_draft_decode_inputs():
+    from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
+
+    from vllm_metal.pytorch_backend.bindings import register_kernel_overrides
+
+    register_kernel_overrides()
+    device = torch.device("mps")
+    buffers = SimpleNamespace(
+        input_ids=torch.zeros(4, dtype=torch.int32, device=device),
+        positions=torch.tensor([5, 9, 7, 7], device=device),
+        query_start_loc=torch.full((5,), 7, dtype=torch.int32, device=device),
+        seq_lens=torch.full((4,), 7, dtype=torch.int32, device=device),
+    )
+    speculator = SimpleNamespace(
+        draft_tokens=torch.tensor([[11, 0], [12, 0], [0, 0], [0, 0]], device=device),
+        input_buffers=buffers,
+        sample_src_positions=torch.tensor([3, 4, 0, 0], device=device),
+        max_model_len=10,
+        max_num_reqs=4,
+        advance_draft_positions=True,
+    )
+    batch = SimpleNamespace(
+        seq_lens=torch.tensor([6, 10, 0, 0], dtype=torch.int32, device=device)
+    )
+    num_rejected = torch.tensor([1, 0], dtype=torch.int32, device=device)
+
+    EagleSpeculator._prepare_decode_inputs(
+        speculator,
+        batch,
+        num_rejected,
+        num_reqs=2,
+        skip_attn=False,
+        batch_desc=None,
+    )
+
+    assert buffers.input_ids.tolist() == [11, 12, 0, 0]
+    # The second request is at max_model_len, so its position and length clamp.
+    assert buffers.positions.tolist() == [6, 9, 7, 7]
+    assert buffers.seq_lens.tolist() == [6, 10, 0, 0]
+    assert buffers.query_start_loc.tolist() == [0, 1, 2, 2, 2]
+    assert speculator.sample_src_positions.tolist() == [4, 5, 0, 0]
 
 
 def test_mrope_positions_preserve_ragged_prefill_and_decode():
@@ -744,7 +956,7 @@ def test_mrope_positions_preserve_ragged_prefill_and_decode():
         torch.tensor([3, 1], device="mps"),
         torch.tensor([0, 2, 5], device="mps"),
         torch.tensor([0, 4, 0, 3], device="mps"),
-        torch.tensor([0, 4, 0, 1], device="mps"),
+        torch.tensor([1, 2, 4, 5, 6, 999], device="mps"),
     )
     assert state.positions.cpu().tolist() == [
         [73, 74, 11, 12, 13, 0, -1],
@@ -753,85 +965,66 @@ def test_mrope_positions_preserve_ragged_prefill_and_decode():
     ]
 
 
-@pytest.mark.slow
-def test_lfm3_streaming_codec_flushes_complete_waveform():
-    pytest.importorskip("vllm_omni")
-    from vllm_omni.model_executor.models.lfm3_omni.code2wav import Lfm3OmniCode2Wav
-
-    checkpoint = os.environ.get("LFM3_OMNI_TEST_MODEL")
-    if not checkpoint:
-        pytest.skip("Requires local LFM3-Omni checkpoint code and audio_tokenizer/")
-
-    config = SimpleNamespace(
-        model=checkpoint,
-        trust_remote_code=True,
-        revision=None,
-        code_revision=None,
-        async_chunk=False,
-    )
-    with torch.inference_mode(), torch.device("mps"):
-        stage = Lfm3OmniCode2Wav(vllm_config=SimpleNamespace(model_config=config))
-        codes = torch.arange(stage.codec.config.n_q * 12).reshape(1, -1, 12)
-
-        def decode(chunk, finished):
-            payload = {
-                "req_id": "speech",
-                "codes": {"audio": chunk},
-                "meta": {"stream_finished": finished},
-            }
-            return stage(runtime_additional_information=[payload]).multimodal_outputs[
-                "model_outputs"
-            ][0]
-
-        reference = decode(codes, True)
-        config.async_chunk = True
-        streamed = torch.cat(
-            [decode(codes[..., :6], False), decode(codes[..., 6:], True)]
-        )
-        assert (
-            streamed.shape
-            == reference.shape
-            == (12 * stage.codec.config.frame_samples,)
-        )
-        assert torch.nn.functional.cosine_similarity(streamed, reference, dim=0) > 0.99
-
-
-def test_omni_repetition_penalty_matches_upstream_torch():
-    """Sampler row order may differ from request-slot order."""
+def test_mps_penalties_match_upstream():
+    """Verify repetition, frequency, presence penalties and draft-window counts."""
     from vllm.model_executor.layers.utils import apply_penalties as reference
 
-    from vllm_metal.pytorch_backend.omni_logits import apply_penalties, bincount
+    from vllm_metal.pytorch_backend.sampling import apply_penalties, bincount
 
-    logits = torch.tensor([[2.0, -3.0, 4.0, -5.0], [-1.0, 2.0, -3.0, 4.0]])
-    prompts = torch.tensor([[0, 1], [2, 3]])
-    outputs = torch.tensor([[1, 1], [0, 3]])
-    rep, freq, pres = (
-        torch.tensor([1.2, 1.5]),
-        torch.zeros(2),
-        torch.zeros(2),
+    vocab_size = 36
+    torch.manual_seed(11)
+    logits = torch.randn(5, vocab_size, dtype=torch.float32) * 3.0
+    logits[2, 5] = -float("inf")
+    # Include token 31 to verify signed int32 sign-bit packing/unpacking.
+    prompts = torch.tensor([[0, 31], [2, 3], [5, 6]])
+    outputs = torch.tensor([[1, 1], [0, 3], [5, 7]])
+    rep = torch.tensor([1.2, 1.5, 1.0])
+    freq = torch.tensor([0.3, 0.5, 0.0])
+    pres = torch.tensor([0.2, 0.4, 0.0])
+    # Slot 1 drafts token 3. Slot 0's prefill placeholder must leave counts unchanged.
+    slots = [1, 1, 2, 0, 0]
+    row_prompts = prompts[slots]
+    row_outputs = torch.tensor(
+        [[0, 3, -1], [0, 3, 3], [5, 7, -1], [1, 1, -1], [1, 1, -1]]
     )
+    row_outputs_ref = torch.where(row_outputs >= 0, row_outputs, vocab_size)
     with torch.compiler.set_stance("force_eager"):
         expected = reference(
-            logits.clone(), prompts.flip(0), outputs.flip(0), pres, freq, rep.flip(0)
+            logits.clone(),
+            row_prompts,
+            row_outputs_ref,
+            pres[slots],
+            freq[slots],
+            rep[slots],
         )
+
     ids = torch.cat([prompts, outputs], dim=1).to("mps")
-    mask = torch.zeros(2, 1, dtype=torch.int32, device="mps")
-    counts = torch.zeros(2, 4, dtype=torch.int32, device="mps")
-    mapping = torch.tensor([1, 0], device="mps")
-    bincount(mapping, ids, torch.tensor([2, 2]), torch.tensor([4, 4]), mask, counts, 4)
+    # Pre-fill with stale non-zero values to confirm bincount clears reused slots.
+    mask = torch.full((3, 2), -1, dtype=torch.int32, device="mps")
+    counts = torch.full((3, vocab_size), 99, dtype=torch.int32, device="mps")
+    init_slots = torch.tensor([0, 1, 2], device="mps")
+    bincount(
+        init_slots,
+        ids,
+        torch.tensor([2, 2, 2], device="mps"),
+        torch.tensor([4, 4, 4], device="mps"),
+        mask,
+        counts,
+        4,
+    )
     actual = logits.to("mps")
     apply_penalties(
         actual,
-        mapping,
-        None,
-        None,
+        torch.tensor(slots, dtype=torch.int32, device="mps"),
+        torch.tensor([0, 3, 7, 1, -1], dtype=torch.int32, device="mps"),
+        torch.tensor([0, 1, 0, 0, 1], dtype=torch.int32, device="mps"),
         rep.to("mps"),
         freq.to("mps"),
         pres.to("mps"),
         mask,
         counts,
     )
-    torch.testing.assert_close(actual.cpu(), expected)
+    torch.testing.assert_close(actual.cpu(), expected, atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.parametrize("with_metadata", [False, True])
@@ -904,10 +1097,11 @@ def test_gdn_state_carries_across_chunked_prefill_and_decode(pooled):
             start += t.numel()
     untouched = [t[2].clone() for t in layer.kv_cache]
     qkv = torch.randn(76, channels, device="mps")
-    b, a = torch.randn(2, 76, v_heads, device="mps")
+    ba = torch.randn(76, 2 * v_heads, device="mps")
+    b, a = ba.chunk(2, dim=-1)
 
     def step(lo, hi, decode, resumed):
-        # A padded decode row rides along with every prefill; it must stay zero.
+        # A padded decode row rides along with every prefill; it must stay untouched.
         x = torch.cat([qkv[:1] * 0, qkv[lo:hi]])
         md = SimpleNamespace(
             num_decodes=2 if decode else 1,
@@ -918,16 +1112,11 @@ def test_gdn_state_carries_across_chunked_prefill_and_decode(pooled):
             non_spec_query_start_loc=torch.tensor([0, 1, 1 + hi - lo], device="mps"),
             has_initial_state=torch.tensor([False, resumed], device="mps"),
         )
-        out = torch.zeros(len(x), v_heads, v_dim, device="mps")
-        _gdn_core(
-            layer,
-            x,
-            torch.cat([b[:1], b[lo:hi]]),
-            torch.cat([a[:1], a[lo:hi]]),
-            out,
-            md,
-        )
-        assert torch.equal(out[0], torch.zeros_like(out[0]))
+        # vLLM's GDN forward passes strided b/a views and an uninitialized output.
+        step_b, step_a = torch.cat([ba[:1], ba[lo:hi]]).chunk(2, dim=-1)
+        out = torch.full((len(x), v_heads, v_dim), float("nan"), device="mps")
+        _gdn_core(layer, x, step_b, step_a, out, md)
+        assert out[0].isnan().all()
         return out[1:].cpu()
 
     got = torch.cat(
@@ -971,19 +1160,19 @@ def test_gdn_state_carries_across_chunked_prefill_and_decode(pooled):
     )
 
 
-def test_seeded_sampling_preserves_distribution_and_batch_isolation(
-    run_in_spawn_process,
-):
+def test_seeded_sampling_preserves_distribution_and_batch_isolation(mps_worker):
     # vLLM registers overrides at worker startup, before optional libraries load.
-    run_in_spawn_process(_check_seeded_sampling)
+    mps_worker.run(_check_seeded_sampling)
 
 
 def _check_seeded_sampling():
-    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+    from vllm.v1.worker.gpu.sample import sampler
 
     from vllm_metal.pytorch_backend.bindings import register_kernel_overrides
 
     register_kernel_overrides()
+    install()
+    gumbel_sample = sampler.gumbel_sample
     rows = 8192
     # Cross a reduction-block boundary, including a partial final block.
     token_ids = torch.tensor([0, 1023, 1024])
@@ -1009,22 +1198,10 @@ def _check_seeded_sampling():
         logits, mapping, temperature * 0, seed, positions, False, False
     )
     assert greedy.eq(1024).all()
-    with pytest.raises(NotImplementedError, match="probabilistic draft sampling"):
-        gumbel_sample(
-            logits[:1],
-            mapping[:1],
-            temperature,
-            seed,
-            positions[:1],
-            apply_temperature=True,
-            is_drafting=True,
-            logits_cache=logits[:1, None, :],
-            logits_cache_col=positions[:1],
-        )
 
 
-def test_mrv2_sampling_filters_preserve_request_mapping(run_in_spawn_process):
-    run_in_spawn_process(_check_mrv2_sampling_filters)
+def test_mrv2_sampling_filters_preserve_request_mapping(mps_worker):
+    mps_worker.run(_check_mrv2_sampling_filters)
 
 
 def _check_mrv2_sampling_filters():
@@ -1039,7 +1216,11 @@ def _check_mrv2_sampling_filters():
     state.prompt_len.np[:] = 10
     state.prompt_len.copy_to_uva()
     sampler = Sampler(
-        SimpleNamespace(reasoning_config=None), 4, 5, torch.device("mps"), state
+        SimpleNamespace(reasoning_config=None, speculative_config=None),
+        4,
+        5,
+        torch.device("mps"),
+        state,
     )
     params = [
         SamplingParams(temperature=0),
@@ -1088,6 +1269,232 @@ def _check_mrv2_sampling_filters():
     assert torch.equal(sample(10)[0], first)
 
 
+@pytest.mark.parametrize(
+    "filters",
+    [
+        pytest.param({"k": [20, 2048, 7, 1]}, id="top-k"),
+        pytest.param({"p": [1.0, 0.9, 0.5, 0.75]}, id="top-p"),
+        pytest.param(
+            {"k": [20, 2048, 7, 1], "p": [1.0, 0.9, 0.5, 0.75]}, id="top-k-and-p"
+        ),
+    ],
+)
+@pytest.mark.parametrize("sampling_module", ["sampler", "states"])
+def test_mps_sampling_filter_matches_upstream_on_padded_rows_without_sort(
+    mps_worker, filters, sampling_module
+):
+    mps_worker.run(_check_mps_sampling_filter_on_padded_rows, filters, sampling_module)
+
+
+def test_mps_sampler_matches_upstream_with_padding(mps_worker):
+    """Padded MPS rows preserve upstream draws and token-ID ties."""
+    mps_worker.run(_check_mps_sampler_against_upstream)
+
+
+def _check_mps_sampling_filter_on_padded_rows(filters, sampling_module):
+    register_kernel_overrides()
+    install()
+    filter_logits = {
+        "sampler": sampler.apply_top_k_top_p,
+        "states": states.apply_top_k_top_p,
+    }[sampling_module]
+    logits = torch.randn((4, 2048), generator=torch.Generator().manual_seed(123)) * 2.5
+    cpu_filters = {
+        "k": None,
+        "p": None,
+        **{name: torch.tensor(values) for name, values in filters.items()},
+    }
+    mps_filters = {
+        "k": None,
+        "p": None,
+        **{
+            name: torch.tensor(values, device="mps") for name, values in filters.items()
+        },
+    }
+    expected = apply_top_k_top_p_pytorch(logits.clone(), **cpu_filters)
+    padded = torch.nn.functional.pad(logits.to("mps"), (1, 2), value=1000.0)
+    sliced = padded[:, 1:-2]
+
+    with patch.object(
+        torch.Tensor, "sort", side_effect=AssertionError("Unexpected sort")
+    ):
+        actual = filter_logits(sliced, **mps_filters)
+
+    assert torch.equal(actual.cpu(), expected)
+    assert actual.data_ptr() == sliced.data_ptr()
+    assert padded[:, 0].eq(1000.0).all()
+    assert padded[:, -2:].eq(1000.0).all()
+
+
+def test_mps_top_k_top_p_matches_upstream_with_one_dominant_token():
+    logits = torch.tensor(
+        [[0.0] + [tail] * 999 + [-40.0] * 3096 for tail in (-14.0, -15.9)]
+    )
+    top_k = torch.tensor([1000, 1000], dtype=torch.int32)
+    top_p = torch.full((2,), 0.999999)
+    expected = apply_top_k_top_p_pytorch(logits.clone(), top_k, top_p)
+
+    actual = apply_top_k_top_p(logits.to("mps"), top_k.to("mps"), top_p.to("mps")).cpu()
+
+    # Equal-score tokens can have different IDs across sort implementations.
+    assert torch.equal(actual.sort(dim=-1).values, expected.sort(dim=-1).values)
+
+
+def test_mps_top_p_keeps_half_the_candidates_when_all_logits_tie():
+    logits = torch.full((1, 2000), 1.5, device="mps")
+    expected = torch.tensor([[-torch.inf] * 1000 + [1.5] * 1000])
+
+    actual = apply_top_k_top_p(logits, None, torch.tensor([0.5], device="mps"))
+
+    assert torch.equal(actual.cpu().sort(dim=-1).values, expected)
+
+
+@pytest.mark.parametrize("row_stride", [0, 2], ids=["broadcast", "overlap"])
+def test_mps_sampling_filter_does_not_write_overlapping_rows(row_stride):
+    storage = torch.arange(6.0, 0.0, -1.0, device="mps")
+    logits = storage.as_strided((2, 4), (row_stride, 1))
+    top_k = torch.tensor([1, 3], dtype=torch.int32)
+    expected = apply_top_k_top_p_pytorch(logits.cpu().clone(), top_k, None)
+
+    actual = apply_top_k_top_p(logits, top_k.to("mps"), None)
+
+    assert torch.equal(actual.cpu(), expected)
+    assert storage.tolist() == [6.0, 5.0, 4.0, 3.0, 2.0, 1.0]
+
+
+def test_mps_top_p_preserves_top_k_for_positive_infinity():
+    logits = torch.tensor([[float("inf"), 3.0, 2.0, 1.0]])
+    top_k = torch.tensor([2], dtype=torch.int32)
+    top_p = torch.tensor([0.9])
+    expected = apply_top_k_top_p_pytorch(logits.clone(), top_k, top_p)
+
+    actual = apply_top_k_top_p(logits.to("mps"), top_k.to("mps"), top_p.to("mps"))
+
+    assert torch.equal(actual.cpu(), expected)
+
+
+def test_mps_logit_bias_controls(state):
+    """Upstream LogitBiasState drives allowed_token_ids, logit_bias, and min_tokens.
+
+    Covers ragged list lengths, interaction order (bias after allowed-token
+    masking), min_tokens release at min_len, and all-masked stop restoration.
+    """
+    from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+    from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
+    from vllm.v1.worker.gpu.sample.logits_processor.interface import (
+        LogitsContext,
+        LogitsProcRequestState,
+    )
+
+    device = torch.device("mps")
+    state.prompt_len.np[:] = 4
+    state.prompt_len.copy_to_uva()
+    lb = LogitBiasState(None, LogitsProcRequestState.from_request_state(state))
+    lb.add_request(
+        0,
+        SamplingParams(
+            temperature=0.0, allowed_token_ids=[0, 4], logit_bias={0: 1.5, 1: 3.0}
+        ),
+    )
+    lb.add_request(1, SamplingParams(temperature=0.0))
+    lb.add_request(
+        2,
+        SamplingParams(
+            temperature=0.0,
+            logit_bias={3: -1.0},
+            min_tokens=2,
+            stop_token_ids=[2, 4],
+        ),
+    )
+    lb.add_request(
+        3,
+        SamplingParams(
+            temperature=0.0,
+            allowed_token_ids=[2],
+            min_tokens=2,
+            stop_token_ids=[2],
+            structured_outputs=StructuredOutputsParams(choice=["a"]),
+        ),
+    )
+    lb.apply_staged_writes()
+
+    slots_np = np.array([2, 2, 1, 0, 3])
+    mapping = torch.tensor(slots_np, dtype=torch.int32, device=device)
+    logits = torch.tensor(
+        [
+            [1.0, 2.0, 9.0, 3.0, 8.0],
+            [1.0, 2.0, 9.0, 3.0, 8.0],
+            [1.0, 2.0, 3.0, 4.0, 5.0],
+            [0.5, 9.0, 8.0, 7.0, 2.5],
+            [9.0, 8.0, 1.5, 7.0, 6.0],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    zeros = torch.zeros(5, dtype=torch.int32, device=device)
+    ctx = LogitsContext(
+        expanded_idx_mapping=mapping,
+        idx_mapping=mapping,
+        idx_mapping_np=slots_np,
+        expanded_local_pos=zeros,
+        input_ids=zeros,
+        pos=torch.tensor([4, 5, 4, 4, 4], dtype=torch.int64, device=device),
+        seq_lens_upper_bound_np=np.full(5, 5, dtype=np.int32),
+    )
+    out = lb.apply(logits, ctx).cpu()
+    inf = float("inf")
+    expected = torch.tensor(
+        [
+            [1.0, 2.0, -inf, 2.0, -inf],
+            [1.0, 2.0, 9.0, 2.0, 8.0],
+            [1.0, 2.0, 3.0, 4.0, 5.0],
+            [2.0, -inf, -inf, -inf, 2.5],
+            [-inf, -inf, 1.5, -inf, -inf],
+        ],
+        dtype=torch.float32,
+    )
+    assert torch.equal(out, expected)
+
+
+def test_mps_grammar_bitmask(mps_worker):
+    mps_worker.run(_check_grammar_bitmask)
+
+
+def _check_grammar_bitmask():
+    """Upstream StructuredOutputsWorker masks each grammar request's own rows."""
+    from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
+
+    register_kernel_overrides()
+    install()
+    device = torch.device("mps")
+    vocab_size = 70
+    # Speculation gives each request up to three rows; "b" uses one of them.
+    worker = StructuredOutputsWorker(vocab_size=vocab_size, mask_stride=3)
+    batch = SimpleNamespace(
+        req_ids=["a", "b", "c"],
+        cu_num_logits=torch.tensor([0, 3, 4, 7], dtype=torch.int32, device=device),
+    )
+    allowed = torch.zeros(6, vocab_size, dtype=torch.bool)
+    allowed[range(6), [0, 31, 32, 63, 64, 69]] = True
+    # Bit 31 is the sign bit of a packed word.
+    padded = np.pad(allowed.numpy(), ((0, 0), (0, 96 - vocab_size)))
+    bitmask = np.packbits(padded, axis=1, bitorder="little").view(np.int32).copy()
+    logits = torch.zeros(7, vocab_size, device=device)
+
+    # Queue enough GPU work that the bitmask upload is still pending below.
+    busy = torch.rand(2048, 2048, device=device)
+    for _ in range(20):
+        busy = (busy @ busy).tanh()
+    worker.apply_grammar_bitmask(logits, batch, ["c", "b"], bitmask)
+    # The scheduler refills its buffer for the next step without waiting.
+    bitmask[:] = 0
+
+    expected = torch.zeros(7, vocab_size)
+    expected[4:7].masked_fill_(~allowed[:3], -float("inf"))
+    expected[3].masked_fill_(~allowed[3], -float("inf"))
+    assert torch.equal(logits.cpu(), expected)
+
+
 def test_omni_platform_peak_memory_resets_per_interval():
     pytest.importorskip("vllm_omni")
     from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
@@ -1119,3 +1526,152 @@ def test_omni_platform_diffusion_defaults():
         MPSOmniPlatform.get_diffusion_attn_backend_cls(None, 64)
         == DiffusionAttentionBackendEnum.TORCH_SDPA.get_path()
     )
+
+
+@pytest.mark.parametrize("separate_copy_stream", [False, True])
+def test_omni_platform_event_syncs_streams(separate_copy_stream):
+    """Diffusion offload records platform events on copy streams and waits on
+    them from the compute stream (vllm-omni layerwise/DLO backends)."""
+    pytest.importorskip("vllm_omni")
+    from vllm_omni.platforms import current_omni_platform as platform
+
+    compute = platform.current_stream()
+    copy_stream = torch.mps.Stream() if separate_copy_stream else compute
+    src = torch.arange(1 << 20, dtype=torch.float32)
+    event = platform.Event()
+    with platform.stream(copy_stream):
+        dst = src.to("mps", non_blocking=True)
+        event.record(copy_stream)
+    compute.wait_event(event)
+
+    assert torch.equal(dst.cpu(), src)
+
+
+@pytest.fixture
+def hybrid_state():
+    """Use the upstream constructor so deleted state fields cannot be faked."""
+    from vllm.config import CacheConfig
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    install()
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            get_inputs_embeds_size=lambda: 4,
+            dtype=torch.float16,
+            enable_prompt_embeds=False,
+            uses_mrope=False,
+            supports_multimodal_inputs=False,
+            max_model_len=16,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
+        cache_config=CacheConfig(enable_prefix_caching=True, mamba_block_size=4),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        num_spec_tokens_for_verification=0,
+        use_replayssm_trackers=False,
+    )
+    return MambaHybridModelState(config, torch.nn.Module(), None, torch.device("mps"))
+
+
+def test_hybrid_prefix_cache_uses_mps_aligned_indices(hybrid_state):
+    from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+
+    spec = MambaSpec(
+        block_size=4,
+        shapes=((2, 2),),
+        dtypes=(torch.float16,),
+        mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+    )
+    hybrid_state.model.get_mamba_state_copy_funcs = lambda types: {
+        spec.mamba_type: (get_temporal_copy_spec,)
+    }
+    context = hybrid_state.vllm_config.compilation_config.static_forward_context
+    context["conv"] = SimpleNamespace(kv_cache=[torch.zeros((6, 2, 2), device="mps")])
+    config = KVCacheConfig(
+        num_blocks=6,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {"conv": MambaManager.layer_config(spec, enable_prefix_caching=True)}
+            )
+        ],
+    )
+    tables = BlockTables([4], 2, 8, [4], torch.device("mps"))
+    tables.append_block_ids(0, ([1, 2, 3, 4],), True)
+    tables.append_block_ids(1, ([4, 3, 2, 1],), True)
+    tables.apply_staged_writes()
+    tables.gather_block_tables(torch.tensor([1, 0], device="mps"), 2)
+    hybrid_state.initialize_kv_cache(config, tables)
+    indices = hybrid_state._mamba_ctx.compute_aligned_state_indices(
+        torch.tensor([5, 4], device="mps"), 2
+    )
+    assert indices.tolist() == [[[3], [1]]]
+    tables.gather_block_tables(torch.tensor([0], device="mps"), 1)
+    assert hybrid_state._mamba_ctx.compute_aligned_state_indices(
+        torch.tensor([9], device="mps"), 1
+    ).tolist() == [[[3]]]
+    assert hybrid_state._mamba_ctx.compute_aligned_state_indices(
+        torch.empty(0, device="mps"), 0
+    ).shape == (1, 0, 1)
+
+
+@pytest.mark.parametrize("mapping", [[0, 1], [1, 0]])
+def test_mrope_decode_positions_follow_token_order(mapping):
+    from vllm.v1.worker.gpu.mm.rope import RopeState
+
+    install()
+    state = RopeState(3, 2, 4, 32, torch.device("mps"))
+    state.prefill_delta.gpu.copy_(torch.tensor([3, 7], device="mps"))
+    state.prepare_positions(
+        torch.tensor(mapping, device="mps"),
+        torch.tensor([0, 1, 2], device="mps"),
+        torch.tensor([4, 4], device="mps"),
+        torch.tensor([20, 10], device="mps"),
+    )
+    expected = [20 + [3, 7][mapping[0]], 10 + [3, 7][mapping[1]]]
+    assert state.get_positions(2).tolist() == [expected] * 3
+
+
+@pytest.mark.parametrize("num_tokens", [1, 33], ids=["decode", "prefill"])
+def test_moe_experts_match_per_token_reference(num_tokens):
+    """Routing and the per-expert GEMMs equal running each token's experts."""
+    from torch.nn.functional import silu
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+    )
+
+    from vllm_metal.pytorch_backend.moe import MPSExperts, topk_softmax
+
+    torch.manual_seed(0)
+    num_experts, topk, hidden, intermediate = 6, 4, 16, 8
+    w1 = torch.randn(num_experts, 2 * intermediate, hidden)
+    w2 = torch.randn(num_experts, hidden, intermediate)
+    x = torch.randn(num_tokens, hidden)
+    logits = torch.randn(num_tokens, num_experts)
+    weights = torch.empty(num_tokens, topk)
+    ids = torch.empty(num_tokens, topk, dtype=torch.int32)
+    topk_softmax(weights, ids, None, logits, renormalize=True)
+
+    expected = torch.zeros(num_tokens, hidden)
+    for token, top in enumerate(logits.topk(topk).indices):
+        for expert, weight in zip(top, logits[token, top].softmax(-1), strict=True):
+            gate, up = (w1[expert] @ x[token]).chunk(2)
+            expected[token] += weight * (w2[expert] @ (silu(gate) * up))
+
+    experts = MPSExperts.__new__(MPSExperts)
+    experts.quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
+    out = torch.empty(num_tokens, hidden, device="mps")
+    args = [t.to("mps") for t in (x, w1, w2, weights, ids)]
+    rest = (MoEActivation.SILU, num_experts, *[None] * 6, False)
+    experts.apply(out, *args, *rest)
+    torch.testing.assert_close(out.cpu(), expected, rtol=1e-4, atol=1e-4)
+
+    # BF16 sums depend on their order, so a token's rows need a fixed one.
+    args[:3] = [t.to(torch.bfloat16) for t in args[:3]]
+    repeats = [out.to(torch.bfloat16).clone() for _ in range(8)]
+    for repeat in repeats:
+        experts.apply(repeat, *args, *rest)
+    assert all(torch.equal(repeat, repeats[0]) for repeat in repeats)

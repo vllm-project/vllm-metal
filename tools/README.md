@@ -88,7 +88,7 @@ the constants at the top of the script.
 # Build the eval set -> spec_bench_sample.jsonl
 python tools/build_spec_bench_dataset.py
 
-# Benchmark speculative decoding (greedy is required for drafting to engage)
+# Benchmark speculative decoding
 vllm bench serve --backend vllm --base-url http://127.0.0.1:8000 \
   --model Qwen/Qwen3-8B --endpoint /v1/completions \
   --dataset-name spec_bench --dataset-path spec_bench_sample.jsonl --spec-bench-output-len 128 \

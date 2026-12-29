@@ -12,21 +12,17 @@ from tests.e2e.test_block_draft_serving_e2e import (
     _serve,
     _spawn_env,
 )
-from tests.scheduler_helpers import (
-    assert_v2_model_runner,
-    track_preemptions_and_resumptions,
-)
+from tests.scheduler_helpers import track_preemptions_and_resumptions
 
 
 def _serve_scheduled(
     baseline_path,
-    verify_window,
     method,
     pressure=False,
     draft_topk=None,
     draft_quantization=None,
 ):
-    _spawn_env(verify_window)
+    _spawn_env()
     from vllm import SamplingParams
 
     max_width = DRAFT_WIDTHS[method]
@@ -53,7 +49,7 @@ def _serve_scheduled(
     runner = engine.model_executor.driver_worker.model_runner
     proposer = runner._drafter
     if draft_topk is not None:
-        assert proposer.draft_topk == draft_topk
+        assert proposer.spec.head.draft_topk == draft_topk
     tokenizer = llm.get_tokenizer()
     prompts = [
         tokenizer.encode("Explain how a computer works. " * 20)[:n] for n in (13, 63)
@@ -70,7 +66,7 @@ def _serve_scheduled(
         "injected_rejection": 0,
     }
     propose = proposer.propose
-    verify = runner._spec_decode_controller.verify_greedy
+    verify = runner._spec_decode_controller.verify
 
     def record_propose(ctx):
         result = propose(ctx)
@@ -97,7 +93,7 @@ def _serve_scheduled(
                 correct = reference[reference_index][output_index]
                 result.draft_token_ids[0][0] = (
                     correct + 1
-                ) % proposer.model.config.vocab_size
+                ) % proposer.spec.geometry.vocab_size
                 stats["injected_rejection"] += 1
         return result
 
@@ -109,9 +105,8 @@ def _serve_scheduled(
         return result
 
     proposer.propose = record_propose
-    assert_v2_model_runner(llm)
     track_preemptions_and_resumptions(scheduler, stats)
-    runner._spec_decode_controller.verify_greedy = record_verify
+    runner._spec_decode_controller.verify = record_verify
 
     def step_until(predicate):
         outputs = {}
@@ -197,21 +192,18 @@ def _serve_scheduled(
         ("dspark", 64, "q4"),
     ],
 )
-@pytest.mark.parametrize("verify_window", [False, True])
 def test_block_draft_scheduler_width_transitions(
     tmp_path,
     run_in_spawn_process,
-    verify_window,
     method,
     draft_topk,
     draft_quantization,
 ):
     baseline = tmp_path / "target.json"
-    run_in_spawn_process(_serve, "target", baseline, verify_window, label="target")
+    run_in_spawn_process(_serve, "target", baseline, label="target")
     run_in_spawn_process(
         _serve_scheduled,
         baseline,
-        verify_window,
         method,
         False,
         draft_topk,
@@ -221,7 +213,6 @@ def test_block_draft_scheduler_width_transitions(
     run_in_spawn_process(
         _serve_scheduled,
         baseline,
-        verify_window,
         method,
         True,
         draft_topk,

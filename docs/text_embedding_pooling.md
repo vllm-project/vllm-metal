@@ -33,8 +33,8 @@ Current scope is intentionally narrow:
 - BGE-M3 dense embeddings from the CLS hidden state, L2-normalized
 - unquantized XLM-R/RoBERTa encoder embeddings with CLS, LAST, or MEAN
   pooling and L2 normalization, including `intfloat/multilingual-e5-base`
-- unquantized EmbeddingGemma 2 text embeddings with MEAN pooling and L2
-  normalization, using `--language-model-only`
+- unquantized EmbeddingGemma 2 text, image, audio, and video embeddings with
+  MEAN pooling and L2 normalization
 - BGE-M3 sparse lexical weights through `/pooling` with
   `pooler_config.task="token_classify"`
 
@@ -47,7 +47,7 @@ The Metal runner rejects these cases with diagnostic errors:
   `STEP`)
 - generic token-level pooling outside the BGE-M3 `token_classify` path
 - chunked long-input embedding aggregation (`enable_chunked_processing`)
-- multimodal embeddings and scheduled encoder inputs
+- multimodal embeddings and scheduled encoder inputs outside EmbeddingGemma 2
 - prompt embeddings
 - unsafe dimension requests
 - MLX Community BGE-M3 checkpoints that do not ship the sparse sidecar required
@@ -192,12 +192,15 @@ curl http://localhost:8000/v1/embeddings \
   -d '{"model":"intfloat/multilingual-e5-base","input":["query: what is semantic search?","passage: Semantic search retrieves documents by meaning."]}'
 ```
 
-### EmbeddingGemma 2 Text Embeddings
+### EmbeddingGemma 2 Embeddings
 
 [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2)
-returns 768-dimensional, L2-normalized text embeddings. The encoder uses
+returns 768-dimensional, L2-normalized embeddings for text, images, audio,
+video, and combinations of these. The encoder uses
 bidirectional attention, including the model's sliding-window layers, and
 applies its learned embedding projection before MEAN pooling.
+
+For text-only serving, omit the vision and audio towers:
 
 ```bash
 VLLM_ENABLE_V1_MULTIPROCESSING=0 \
@@ -215,8 +218,69 @@ curl http://localhost:8000/v1/embeddings \
   -d '{"model":"google/embeddinggemma-2","input":["task: search result | query: what is semantic search?","title: none | text: Semantic search retrieves documents by meaning."]}'
 ```
 
-This path loads only the text backbone. Image, audio, video, and quantized
-checkpoints are not supported yet.
+For multimodal inputs, omit `--language-model-only`. For example, using the
+offline API:
+
+```python
+import numpy as np
+from PIL import Image
+from vllm import LLM
+
+llm = LLM(
+    model="google/embeddinggemma-2",
+    runner="pooling",
+    max_model_len=2048,
+    limit_mm_per_prompt={
+        "image": 1,
+        "audio": 1,
+        "video": 1,
+    },
+)
+image = Image.open("image.jpg").convert("RGB")
+audio = np.zeros(16000, dtype=np.float32)  # Mono waveform at 16 kHz.
+frames = np.zeros((2, 64, 64, 3), dtype=np.uint8)  # RGB video frames.
+metadata = {
+    "fps": 1.0,
+    "duration": 2.0,
+    "total_num_frames": 2,
+    "frames_indices": [0, 1],
+    "video_backend": "opencv",
+    "do_sample_frames": False,
+}
+outputs = llm.embed(
+    [
+        {"prompt": "<|image|>", "multi_modal_data": {"image": image}},
+        {"prompt": "<|audio|>", "multi_modal_data": {"audio": (audio, 16000)}},
+        {"prompt": "<|video|>", "multi_modal_data": {"video": (frames, metadata)}},
+    ]
+)
+print([len(output.outputs.embedding) for output in outputs])  # [768, 768, 768]
+```
+
+Supply one placeholder per media item; text and modalities can be combined in
+one prompt. Choose `max_model_len` and modality limits to fit the expanded
+media tokens. Quantized checkpoints and precomputed media embeddings are not
+supported.
+
+For the HTTP API, start without `--language-model-only`:
+
+```bash
+vllm serve google/embeddinggemma-2 --runner pooling --max-model-len 2048 \
+  --limit-mm-per-prompt '{"image":1,"audio":1,"video":1}'
+```
+
+Send media as chat content to `/v1/embeddings`. For example:
+
+```bash
+IMAGE_BASE64=$(base64 < image.png | tr -d '\n')
+curl http://localhost:8000/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d "{\"model\":\"google/embeddinggemma-2\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$IMAGE_BASE64\"}}]}]}"
+```
+
+For audio, use a content item with `type: "input_audio"` and
+`input_audio: {"data": "<base64 WAV>", "format": "wav"}`. For video, use
+`type: "video_url"` and `video_url: {"url": "data:video/mp4;base64,<base64 MP4>"}`.
 
 ### BGE-M3 Dense Embeddings
 

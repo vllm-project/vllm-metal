@@ -56,12 +56,6 @@ def apply_precomputed_mrope(
     """
     cos, sin = position_embeddings
 
-    rotary_emb = getattr(attn_module, "rotary_emb", None)
-    if rotary_emb is not None and getattr(rotary_emb, "style", None) == "interleaved":
-        from mlx_vlm.models.qwen3_5.language import apply_multimodal_rotary_pos_emb
-
-        return apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
-
     rope_parameters = getattr(attn_module, "rope_parameters", None)
     if rope_parameters is not None and "mrope_section" in rope_parameters:
         from mlx_vlm.models.paddleocr_vl.language import (
@@ -76,16 +70,9 @@ def apply_precomputed_mrope(
             rope_parameters["mrope_section"],
         )
 
-    if rotary_emb is not None:
-        raise NotImplementedError(
-            f"Attention module {type(attn_module).__name__} received "
-            "precomputed M-RoPE embeddings but its rotary_emb style "
-            f"{getattr(rotary_emb, 'style', None)!r} is not supported."
-        )
     raise NotImplementedError(
         f"Attention module {type(attn_module).__name__} received precomputed "
-        "M-RoPE embeddings but does not expose a supported `rotary_emb` or "
-        "rope_parameters['mrope_section']."
+        "M-RoPE embeddings but does not expose rope_parameters['mrope_section']."
     )
 
 
@@ -103,12 +90,16 @@ def apply_attention_rope(
 ) -> tuple[mx.array, mx.array]:
     """Apply the attention module's RoPE contract to packed Q/K tensors.
 
-    Without caller-precomputed embeddings, modules that explicitly set
-    ``use_rope`` to ``False``, or whose attention contract disables RoPE,
-    keep Q/K unchanged. A missing rotary implementation without that
-    opt-out remains an error.
+    Caller-precomputed embeddings apply only to modules without their own
+    ``rotary_emb``; a module that has one rotates at the paged positions.
+    Otherwise, modules that explicitly set ``use_rope`` to ``False``, or whose
+    attention contract disables RoPE, keep Q/K unchanged. A missing rotary
+    implementation without that opt-out remains an error.
     """
-    if position_embeddings is not None:
+    if (
+        position_embeddings is not None
+        and getattr(attn_module, "rotary_emb", None) is None
+    ):
         rotated_q, rotated_k = apply_precomputed_mrope(
             attn_module, queries, keys, position_embeddings
         )

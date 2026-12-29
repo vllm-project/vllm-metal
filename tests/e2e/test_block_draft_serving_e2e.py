@@ -10,10 +10,7 @@ import os
 
 import pytest
 
-from tests.scheduler_helpers import (
-    assert_v2_model_runner,
-    track_preemptions_and_resumptions,
-)
+from tests.scheduler_helpers import track_preemptions_and_resumptions
 
 DRAFT_MODELS = {
     "dflash": "z-lab/Qwen3-4B-DFlash-b16",
@@ -22,9 +19,8 @@ DRAFT_MODELS = {
 DRAFT_WIDTHS = {"dflash": 3, "dspark": 7}
 
 
-def _spawn_env(verify_window):
+def _spawn_env():
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-    os.environ["VLLM_METAL_SPEC_VERIFY_WINDOW"] = "1" if verify_window else "0"
 
 
 def _block_draft_llm(**overrides):
@@ -47,10 +43,8 @@ def _block_draft_llm(**overrides):
     )
 
 
-def _serve(
-    mode, baseline_path, verify_window, draft_quantization=None, draft_checkpoint=None
-):
-    _spawn_env(verify_window)
+def _serve(mode, baseline_path, draft_quantization=None, draft_checkpoint=None):
+    _spawn_env()
     from vllm import SamplingParams
     from vllm.sampling_params import StructuredOutputsParams
 
@@ -140,7 +134,7 @@ def _serve(
         if draft_quantization is not None:
             import mlx.nn as nn
 
-            assert isinstance(proposer.draft_model.lm_head, nn.QuantizedLinear)
+            assert isinstance(proposer.spec.head.model.lm_head, nn.QuantizedLinear)
         assert proposer.cache.storage is runner.paged_attention_runtime.storage
         stats = {
             "drafted": 0,
@@ -174,13 +168,13 @@ def _serve(
                 correct = baseline[prompt_index][state.generated_tokens]
                 result.draft_token_ids[0][0] = (
                     correct + 1
-                ) % proposer.model.config.vocab_size
+                ) % proposer.spec.geometry.vocab_size
                 inject_rejection = False
                 stats["injected_rejection"] += 1
             return result
 
         proposer.propose = check_propose
-        verify = runner._spec_decode_controller.verify_greedy
+        verify = runner._spec_decode_controller.verify
 
         def record_verify(logits, requests, segments):
             result = verify(logits, requests, segments)
@@ -194,8 +188,7 @@ def _serve(
                 stats["rejected"] += len(segment.draft_token_ids) - len(tokens) + 1
             return result
 
-        runner._spec_decode_controller.verify_greedy = record_verify
-        assert_v2_model_runner(llm)
+        runner._spec_decode_controller.verify = record_verify
         track_preemptions_and_resumptions(scheduler, stats, resumption_key="resumed")
         # The prefill's first output can finish the request by itself.
         assert (
@@ -392,22 +385,19 @@ def _serve(
         ),
     ],
 )
-@pytest.mark.parametrize("verify_window", [False, True])
 def test_block_draft_serving_parity_and_lifecycle(
     tmp_path,
     run_in_spawn_process,
-    verify_window,
     method,
     draft_quantization,
     draft_checkpoint,
 ):
     baseline = tmp_path / "target.json"
-    run_in_spawn_process(_serve, "target", baseline, verify_window, label="target")
+    run_in_spawn_process(_serve, "target", baseline, label="target")
     run_in_spawn_process(
         _serve,
         method,
         baseline,
-        verify_window,
         draft_quantization,
         draft_checkpoint,
         label=method,

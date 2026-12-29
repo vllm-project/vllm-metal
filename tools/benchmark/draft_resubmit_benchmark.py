@@ -71,7 +71,7 @@ os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
 from vllm import LLM, SamplingParams  # noqa: E402
 
-from vllm_metal.v1 import draft_model_proposer as dmp  # noqa: E402
+from vllm_metal.v1.spec_decode import draft_model_proposer as dmp  # noqa: E402
 
 DURS: list[float] = []
 PLANS: list[tuple[int, int]] = []  # (draft_seq_len, n_ingest) per plan

@@ -13,14 +13,23 @@ from unittest.mock import Mock
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 import torch
 from mlx_lm.models.nemotron_h import Model as NemotronHModel
 from mlx_lm.models.nemotron_h import ModelArgs as NemotronHModelArgs
+from transformers import AutoConfig, AutoModelForCausalLM
+from vllm.config import ModelConfig
 from vllm.model_executor.models import ModelRegistry
 
 import vllm_metal.envs as envs
 from tests.stub_runner import NEMOTRON_H_TINY_ARGS, make_stub_runner
+from tests.tiny_configs import (
+    TINY_PHI3_CONFIG,
+    TINY_PHI3_MODERN_CONFIG,
+    TINY_PHIMOE_CONFIG,
+    TINY_QWEN3_CONFIG,
+)
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.config import reset_config
 from vllm_metal.distributed.pipeline import PipelineGroup
@@ -28,10 +37,10 @@ from vllm_metal.multimodal.gemma4 import Gemma4MultimodalAdapter, Gemma4VisionSi
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 from vllm_metal.v1 import model_adapter as model_adapter_module
 from vllm_metal.v1 import model_lifecycle
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPAssistantLoader
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 from vllm_metal.v1.model_lifecycle import GenerationLoadRequest, ModelLifecycle
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantLoader
 
 _TEXT_MODEL_ARGS = {
     "vocab_size": 32000,
@@ -55,6 +64,8 @@ def _runner_model_config(**overrides: object) -> object:
     values = {
         "model": "stub-model",
         "hf_config": None,
+        "hf_text_config": None,
+        "hf_overrides": {},
         "multimodal_config": None,
         "is_multimodal_model": False,
         "trust_remote_code": False,
@@ -246,7 +257,7 @@ class TestModelLifecycle:
     def test_generation_loads_only_weights_at_requested_revision(
         self, monkeypatch: pytest.MonkeyPatch, revision: str | None, backend: str
     ) -> None:
-        model = object()
+        model = SimpleNamespace(parameters=Mock(return_value={}))
         loader = Mock(return_value=model)
         weights_loader = Mock(return_value=(model, {}))
         download = Mock(return_value=Path("cached-model"))
@@ -257,10 +268,15 @@ class TestModelLifecycle:
         monkeypatch.setattr(model_lifecycle, "mlx_lm_load_model", weights_loader)
         monkeypatch.setattr(model_lifecycle, "resolve_mlx_lm_model_path", download)
         monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", loader)
-        monkeypatch.setattr(model_lifecycle, "mlx_vlm_model_path", download)
+        monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+        overrides = {"rope_scaling": {"type": "longrope"}}
+        monkeypatch.setattr(
+            DefaultModelAdapter, "longrope_overrides", lambda *_: overrides
+        )
         lifecycle, runner = _make_lifecycle(
             model_config=_runner_model_config(
                 model="org/model",
+                hf_token="test-token",
                 revision=revision,
                 is_multimodal_model=backend == "vlm",
                 hf_config=SimpleNamespace(model_type="lfm3")
@@ -268,19 +284,23 @@ class TestModelLifecycle:
                 else None,
             )
         )
+        runner.vllm_config.load_config.download_dir = "/model-cache"
+        hub = {"token": "test-token", "cache_dir": "/model-cache"}
         runner._is_pooling = backend == "pooling"
         resolve_path = Mock(return_value="resolved/model")
         monkeypatch.setattr(model_lifecycle, "get_model_download_path", resolve_path)
         request = GenerationLoadRequest.from_runner(runner, _mode_adapter("native"))
         assert request.is_vlm is (backend == "vlm")
         if backend == "offload":
-            monkeypatch.setattr(
-                model_lifecycle,
-                "get_config",
-                lambda: SimpleNamespace(moe_expert_cache_bytes=4096),
-            )
+            runner.vllm_config.additional_config = {
+                "moe_expert_offload": {"cache_gb": 4096 / 2**30}
+            }
+            find_stacks = Mock(return_value={})
             install_experts = Mock(return_value=object())
-            monkeypatch.setattr(model_lifecycle.ExpertStore, "install", install_experts)
+            evaluate = Mock()
+            monkeypatch.setattr(model_lifecycle, "find_expert_stacks", find_stacks)
+            monkeypatch.setattr(model_lifecycle, "offload_experts", install_experts)
+            monkeypatch.setattr(model_lifecycle, "mx", SimpleNamespace(eval=evaluate))
         assert (
             lifecycle._load_generation_model(
                 request.model_name,
@@ -293,30 +313,104 @@ class TestModelLifecycle:
         )
         resolve_path.assert_called_once_with("org/model", revision=revision)
         if backend == "awq":
-            loader.assert_called_once_with("resolved/model", revision=revision)
-        else:
-            download.assert_called_once_with("resolved/model", revision=revision)
-            selected_loader = loader if backend in {"vlm", "lfm3"} else weights_loader
-            selected_loader.assert_called_once_with(
-                Path("cached-model"), lazy=backend == "offload"
+            download.assert_called_once_with("resolved/model", revision=revision, **hub)
+            loader.assert_called_once_with(
+                "cached-model", revision=revision, config_overrides=overrides, **hub
             )
+        else:
+            if backend in {"vlm", "lfm3"}:
+                download.assert_called_once()
+                options = download.call_args.kwargs
+                assert options["repo_id"] == "resolved/model"
+                assert options["revision"] == revision
+                assert options["cache_dir"] == hub["cache_dir"]
+                assert options["token"] == hub["token"]
+                assert "*.safetensors" in options["allow_patterns"]
+            else:
+                download.assert_called_once_with(
+                    "resolved/model", revision=revision, **hub
+                )
+            if backend in {"vlm", "lfm3"}:
+                loader.assert_called_once_with(Path("cached-model"), lazy=False)
+            else:
+                weights_loader.assert_called_once_with(
+                    Path("cached-model"),
+                    lazy=backend == "offload",
+                    model_config=overrides,
+                )
         if backend == "offload":
+            find_stacks.assert_called_once_with(model, Path("cached-model"))
             install_experts.assert_called_once_with(
-                model, "resolved/model", revision, 4096
+                model, find_stacks.return_value, 4096
             )
             assert runner._expert_store is install_experts.return_value
+            evaluate.assert_called_once_with(model.parameters.return_value)
         if backend not in {"vlm", "lfm3"}:
-            detect_awq.assert_called_once_with("resolved/model", revision=revision)
+            detect_awq.assert_called_once_with(
+                "resolved/model", revision=revision, **hub
+            )
 
+    @pytest.mark.parametrize("backend", ["text", "vlm", "awq"])
+    def test_load_points_disk_tiers_at_the_loaded_checkpoint(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str
+    ) -> None:
+        is_vlm = backend == "vlm"
+        config = (
+            SimpleNamespace(text_config=_text_config()) if is_vlm else _text_config()
+        )
+        model = SimpleNamespace(config=config)
+        loader = Mock(return_value=model)
+        awq_loader = SimpleNamespace(load=loader) if backend == "awq" else None
+        monkeypatch.setattr(
+            model_lifecycle.AWQQuantLoader, "for_model", Mock(return_value=awq_loader)
+        )
+        monkeypatch.setattr(
+            model_lifecycle, "mlx_lm_load_model", Mock(return_value=(model, {}))
+        )
+        monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", loader)
+        download = Mock(return_value=tmp_path)
+        monkeypatch.setattr(model_lifecycle, "resolve_mlx_lm_model_path", download)
+        monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+        lifecycle, runner = _make_lifecycle(
+            model_config=_runner_model_config(
+                model="org/model",
+                hf_config=SimpleNamespace(model_type="phi3_v", architectures=[]),
+                is_multimodal_model=is_vlm,
+            )
+        )
+        # An earlier engine in this process may have used the same config.
+        tier = {
+            "type": "fs",
+            "gguf_weights_path": "earlier.gguf",
+            "hf_overrides": {"rms_norm_eps": 0.5},
+        }
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(
+            kv_connector="MetalOffloadingConnector",
+            kv_connector_extra_config={"secondary_tiers": [tier]},
+        )
+
+        lifecycle.load()
+
+        assert tier["gguf_weights_path"] is None
+        assert tier["checkpoint_dir"] == str(tmp_path)
+        assert tier["hf_overrides"] == {}
+
+    @pytest.mark.parametrize(
+        "shard", ["layers-0.safetensors", "model-part.safetensors"]
+    )
     def test_private_mlx_lm_compatible_model_path_adapts_indexed_custom_shards(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shard: str
     ) -> None:
         model_dir = tmp_path / "model"
         model_dir.mkdir()
         for name in ("config.json", "tokenizer.json", "tokenizer_config.json"):
             (model_dir / name).write_text("{}", encoding="utf-8")
 
-        for name in ("layers-0.safetensors", "outside.safetensors", "mtp.safetensors"):
+        for name in (
+            shard,
+            "outside.safetensors",
+            "mtp.safetensors",
+        ):
             (model_dir / name).write_text("", encoding="utf-8")
 
         (model_dir / "model.safetensors.index.json").write_text(
@@ -324,7 +418,7 @@ class TestModelLifecycle:
                 {
                     "weight_map": {
                         "a": "outside.safetensors",
-                        "b": "layers-0.safetensors",
+                        "b": shard,
                         "c": "mtp.safetensors",
                     }
                 }
@@ -332,15 +426,17 @@ class TestModelLifecycle:
             encoding="utf-8",
         )
 
-        with model_lifecycle._mlx_lm_compatible_model_path(str(model_dir)) as compat:
+        monkeypatch.chdir(tmp_path)
+        with model_lifecycle._mlx_lm_compatible_model_path("model") as compat:
             compat_path = Path(compat)
 
             assert compat_path != model_dir
-            assert (compat_path / "config.json").is_symlink()
+            assert (compat_path / "config.json").read_text() == "{}"
             assert (compat_path / "tokenizer.json").is_symlink()
             compat_shards = sorted(
                 p.name for p in compat_path.glob("model*.safetensors")
             )
+            assert all((compat_path / name).is_file() for name in compat_shards)
             assert compat_shards == [
                 "model-00001-of-00003.safetensors",
                 "model-00002-of-00003.safetensors",
@@ -450,7 +546,7 @@ class TestModelLifecycle:
             path: str,
             *,
             lazy: bool,
-            revision: str | None = None,
+            model_config: object = None,
         ) -> tuple[object, object]:
             captured["lazy"] = lazy
             return object(), object()
@@ -646,13 +742,14 @@ class TestModelLifecycle:
 
         class _StubAWQLoader:
             @classmethod
-            def for_model(cls, _model_name: str, *, revision: str | None) -> None:
+            def for_model(cls, _model_name: str, **_kwargs: object) -> None:
                 return None
 
         def _load_text(
             _model_name: str,
             *,
             lazy: bool,
+            model_config: object,
         ) -> tuple[object, object]:
             return text_model, {}
 
@@ -686,7 +783,7 @@ class TestModelLifecycle:
 
         monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", _load_vlm)
         monkeypatch.setattr(
-            model_lifecycle, "mlx_vlm_model_path", lambda name, **_: Path(name)
+            "huggingface_hub.snapshot_download", lambda repo_id, **_: str(repo_id)
         )
         monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", "multimodal-native")
         reset_config()
@@ -718,8 +815,6 @@ class TestModelLifecycle:
             pytest.skip("VLLM_METAL_QWEN_FP8_COMPAT_MODEL_PATH not set")
         if not Path(model_path).exists():
             pytest.skip(f"Model path does not exist: {model_path}")
-
-        from transformers import AutoConfig
 
         from vllm_metal.compat import _patch_mlx_lm_qwen35_fp8_sanitize
 
@@ -757,7 +852,8 @@ class TestModelLifecycle:
 
         assert runner.model is fake_model
         assert runner.model_args["vocab_size"] == 32000
-        assert runner.hidden_size == 4096
+        assert runner.num_layers == 32
+        assert runner.head_dim == 128
         assert runner.kv_cache_dtype is not None
 
     def test_load_wires_gemma4_mtp_assistant_after_target_dims(
@@ -770,7 +866,7 @@ class TestModelLifecycle:
 
         class _StubGemma4MTPAssistantLoader:
             def load_if_needed(self, **kwargs: object) -> object:
-                call_time_dims.append((runner.hidden_size, runner.head_dim))
+                call_time_dims.append((runner.num_layers, runner.head_dim))
                 calls.append(kwargs)
                 return runtime
 
@@ -782,7 +878,9 @@ class TestModelLifecycle:
         )
         speculative_config = SimpleNamespace(
             method="mtp",
+            draft_load_config=None,
             draft_model_config=SimpleNamespace(
+                hf_token=None,
                 model="assistant",
                 revision=None,
                 hf_config=SimpleNamespace(model_type="gemma4_mtp"),
@@ -800,8 +898,8 @@ class TestModelLifecycle:
         call = calls[0]
         assert call["speculative_config"] is speculative_config
         assert call["target_model_args"] == runner.model_args
-        assert call_time_dims == [(4096, 128)]
-        assert runner.hidden_size == 4096
+        assert call_time_dims == [(32, 128)]
+        assert runner.num_layers == 32
 
     def test_load_clears_stale_gemma4_mtp_assistant_before_reload(
         self,
@@ -819,7 +917,9 @@ class TestModelLifecycle:
         )
         speculative_config = SimpleNamespace(
             method="mtp",
+            draft_load_config=None,
             draft_model_config=SimpleNamespace(
+                hf_token=None,
                 model="assistant",
                 revision=None,
                 hf_config=SimpleNamespace(model_type="gemma4_mtp"),
@@ -946,7 +1046,6 @@ class TestModelLifecycle:
         assert runner.model is fake_model
         assert runner.num_layers == _TEXT_MODEL_ARGS["num_hidden_layers"]
         assert runner.num_kv_heads == _TEXT_MODEL_ARGS["num_key_value_heads"]
-        assert runner.hidden_size == _TEXT_MODEL_ARGS["hidden_size"]
         assert runner.head_dim == (
             _TEXT_MODEL_ARGS["hidden_size"] // _TEXT_MODEL_ARGS["num_attention_heads"]
         )
@@ -1012,27 +1111,6 @@ class TestModelLifecycle:
         assert runner.model_args["model_type"] == "qwen3_5_text"
         assert runner.hybrid_runtime_plan.family.label == "gdn"
 
-    def test_load_stt_model_loads_model(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        fake_model = SimpleNamespace(
-            create_runtime_adapter=lambda model_name: (object(), model_name)
-        )
-        calls: list[tuple[str, mx.Dtype]] = []
-
-        def _load_model(model_name: str, dtype: mx.Dtype) -> object:
-            calls.append((model_name, dtype))
-            return fake_model
-
-        monkeypatch.setitem(
-            sys.modules,
-            "vllm_metal.stt.loader",
-            SimpleNamespace(load_model=_load_model),
-        )
-
-        assert (
-            model_lifecycle.load_stt_model("stub-model", torch.bfloat16) is fake_model
-        )
-        assert calls == [("stub-model", mx.bfloat16)]
-
     @pytest.mark.parametrize(
         "is_awq", [True, False], ids=["awq-checkpoint", "non-awq-checkpoint"]
     )
@@ -1049,11 +1127,11 @@ class TestModelLifecycle:
         class _StubAWQLoader:
             @classmethod
             def for_model(
-                cls, _model_name: str, *, revision: str | None
+                cls, _model_name: str, **_kwargs: object
             ) -> _StubAWQLoader | None:
                 return cls() if is_awq else None
 
-            def load(self, model_path: str, *, revision: str | None) -> object:
+            def load(self, model_path: str, **_kwargs: object) -> object:
                 awq_load_calls.append({"model_path": model_path})
                 return fake_model
 
@@ -1087,11 +1165,10 @@ class TestModelLifecycle:
                 "AWQQuantLoader.load must NOT be called for a non-AWQ checkpoint"
             )
             assert len(mlx_lm_load_calls) == 1
-            # The generic path must NOT pass ``model_config`` (which is
-            # reserved for the AWQ owner's normalized quant config kwargs).
+            # The normalized quant config is the AWQ owner's to pass.
             kwargs = mlx_lm_load_calls[0]["kwargs"]
             assert isinstance(kwargs, dict)
-            assert "model_config" not in kwargs
+            assert kwargs["model_config"] == {}
 
     def test_awq_load_keeps_float16_under_bfloat16_runner(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -1131,8 +1208,8 @@ class TestModelLifecycle:
         .gguf) delegates the whole load to ``GGUFModelLoader`` (lazily imported)
         and never calls generic ``mlx_lm.load`` — detection-routed like the AWQ
         branch, no env flag. The lifecycle threads the ``.gguf`` path from
-        ``model_config.model_weights``, the config directory, and derived dtype
-        to the owner. The frontend's tokenizer is not a model-loader input.
+        ``model_config.model_weights``, the config directory, derived dtype and
+        the mlx-vlm choice to the owner. The frontend's tokenizer is not a model-loader input.
         """
         fake_model = SimpleNamespace(config=_text_config())
         loader_calls: list[dict[str, object]] = []
@@ -1145,12 +1222,16 @@ class TestModelLifecycle:
                 *,
                 config_dir: str,
                 target_dtype: object,
+                expert_cache_bytes: int,
+                use_mlx_vlm: bool,
             ) -> None:
+                self.expert_store = None
                 loader_calls.append(
                     {
                         "gguf_path": gguf_path,
                         "config_dir": config_dir,
                         "target_dtype": target_dtype,
+                        "use_mlx_vlm": use_mlx_vlm,
                     }
                 )
 
@@ -1193,10 +1274,101 @@ class TestModelLifecycle:
         call = loader_calls[0]
         assert call["gguf_path"] == "stub-model.gguf"
         assert call["config_dir"] == str(config_dir)
+        assert call["use_mlx_vlm"] is False
         assert call["target_dtype"] is not None, (
             "lifecycle must derive target_dtype from runner.model_config.dtype "
             "and thread it to the owner"
         )
+
+    def test_inkling_gguf_serves_its_language_model(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The GGUF loader builds the whole mlx-vlm model. The runner holds its
+        language model, as for the checkpoint, so Inkling's load checks run."""
+        text_model = SimpleNamespace(
+            config=_text_config(model_type="inkling2_loop_text")
+        )
+        model = SimpleNamespace(
+            config=_text_config(model_type="inkling2_loop"), language_model=text_model
+        )
+        loader_use_mlx_vlm: list[bool] = []
+
+        class _StubGGUFLoader:
+            def __init__(
+                self,
+                gguf_path: str,
+                *,
+                config_dir: str,
+                target_dtype: object,
+                expert_cache_bytes: int,
+                use_mlx_vlm: bool,
+            ) -> None:
+                self.expert_store = None
+                loader_use_mlx_vlm.append(use_mlx_vlm)
+
+            def load(self) -> object:
+                return model
+
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm_metal.gguf.loader",
+            SimpleNamespace(GGUFModelLoader=_StubGGUFLoader),
+        )
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        lifecycle, runner = _make_lifecycle(
+            model_config=_runner_model_config(
+                model=str(config_dir),
+                quantization="gguf",
+                model_weights="stub-model.gguf",
+                hf_config=SimpleNamespace(model_type="inkling2_loop"),
+            )
+        )
+        runner.vllm_config.speculative_config = SimpleNamespace(
+            method="ngram", draft_load_config=None, draft_model_config=None
+        )
+
+        with pytest.raises(
+            NotImplementedError,
+            match="Inkling Mini currently requires single-GPU text generation",
+        ):
+            lifecycle.load()
+
+        assert runner.model is text_model
+        assert loader_use_mlx_vlm == [True]
+
+    def test_muse_glimmer_text_only_load_keeps_the_language_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Text-only Glimmer loads mlx-vlm's composite lazily and serves its
+        language model, so the vision tower's weights are never read."""
+        language_model = SimpleNamespace(
+            model=SimpleNamespace(layers=[]), parameters=dict
+        )
+        composite = SimpleNamespace(
+            language_model=language_model, vision_tower=object()
+        )
+        lazy_loads: list[bool] = []
+
+        def _load_vlm(_model_path: Path, *, lazy: bool) -> object:
+            lazy_loads.append(lazy)
+            return composite
+
+        monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", _load_vlm)
+        monkeypatch.setattr(
+            "huggingface_hub.snapshot_download", lambda repo_id, **_: str(repo_id)
+        )
+        model_config = _runner_model_config(
+            hf_config=SimpleNamespace(model_type="muse_glimmer")
+        )
+        lifecycle, _ = _make_lifecycle(model_config=model_config)
+
+        model = lifecycle._load_generation_model(
+            "stub-model", False, model_config=model_config
+        )
+
+        assert model is language_model
+        assert lazy_loads == [True]
 
     def test_non_gguf_model_does_not_route_or_import_gguf(
         self,
@@ -1212,7 +1384,7 @@ class TestModelLifecycle:
 
         class _StubAWQLoader:
             @classmethod
-            def for_model(cls, _model_name: str, *, revision: str | None) -> None:
+            def for_model(cls, _model_name: str, **_kwargs: object) -> None:
                 return None
 
         monkeypatch.setitem(sys.modules, "gguf", None)
@@ -1236,6 +1408,72 @@ class TestModelLifecycle:
         assert runner.model_args["vocab_size"] == 32000
 
 
+@pytest.mark.usefixtures("inspect_vllm_models_in_process")
+class TestLongRopeFactors:
+    _rope = TINY_PHI3_CONFIG["rope_scaling"]
+    _same_factors = _rope | {"long_factor": _rope["short_factor"]}
+
+    @pytest.mark.parametrize(
+        ("config", "max_model_len", "short_override"),
+        [
+            pytest.param(TINY_PHI3_CONFIG, 16, True, id="short"),
+            pytest.param(TINY_PHI3_MODERN_CONFIG, 16, True, id="rope-parameters"),
+            pytest.param(TINY_PHI3_CONFIG, 32, False, id="long"),
+            pytest.param(
+                TINY_PHI3_CONFIG | {"rope_scaling": None}, 16, False, id="plain"
+            ),
+            # MiniCPM3 and MiniCPM4 ship the same list twice.
+            pytest.param(
+                TINY_PHI3_CONFIG | {"rope_scaling": _same_factors},
+                16,
+                False,
+                id="same-list",
+            ),
+            # Transformers' PhiMoE uses the short factors at any length.
+            pytest.param(TINY_PHIMOE_CONFIG, 16, True, id="short-mscale"),
+        ],
+    )
+    def test_loaded_model_matches_transformers(
+        self,
+        tmp_path: Path,
+        config: dict[str, object],
+        max_model_len: int,
+        short_override: bool,
+    ) -> None:
+        """Transformers picks by prompt length, so the prompt fills max_model_len."""
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps(config))
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            reference = AutoModelForCausalLM.from_config(
+                AutoConfig.from_pretrained(tmp_path)
+            ).eval()
+        reference.save_pretrained(tmp_path)
+        # Published checkpoints use the legacy key that save_pretrained renames.
+        if "rope_scaling" in config:
+            config_path.write_text(json.dumps(config))
+
+        tokens = [list(range(max_model_len))]
+        with torch.no_grad():
+            expected = reference(torch.tensor(tokens)).logits.numpy()
+        lifecycle, runner = _make_lifecycle(
+            model_config=ModelConfig(
+                model=str(tmp_path), dtype="float32", max_model_len=max_model_len
+            )
+        )
+        tier = {"type": "fs"}
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(
+            kv_connector="MetalOffloadingConnector",
+            kv_connector_extra_config={"secondary_tiers": [tier]},
+        )
+
+        lifecycle.load()
+        logits = np.array(runner.model(mx.array(tokens)))
+
+        np.testing.assert_allclose(logits, expected, atol=1e-3)
+        assert tier["longrope_short"] is short_override
+
+
 class TestResolveModelDims:
     def _resolve(self, args: dict[str, object], *, is_hybrid: bool = False) -> object:
         lifecycle, runner = _make_lifecycle(
@@ -1254,7 +1492,7 @@ class TestResolveModelDims:
 
         assert runner.hybrid_runtime_plan.family.label == "gdn"
         assert runner.hybrid_runtime_plan.layers.attention_indices == (3, 7)
-        assert runner.hybrid_runtime_plan.state_dtypes == (
+        assert runner.hybrid_runtime_plan.state_kinds[0].state_dtypes == (
             torch.bfloat16,
             torch.bfloat16,
         )
@@ -1274,7 +1512,7 @@ class TestResolveModelDims:
 
         lifecycle.resolve_model_dims()
 
-        assert runner.hybrid_runtime_plan.state_dtypes == state_dtypes
+        assert runner.hybrid_runtime_plan.state_kinds[0].state_dtypes == state_dtypes
 
     @pytest.mark.parametrize(
         ("model_dtype", "conv_dtype", "ssm_dtype", "supported"),
@@ -1330,7 +1568,10 @@ class TestResolveModelDims:
 
         if supported:
             lifecycle.resolve_model_dims()
-            assert runner.hybrid_runtime_plan.state_dtypes[1] == torch.float32
+            assert (
+                runner.hybrid_runtime_plan.state_kinds[0].state_dtypes[1]
+                == torch.float32
+            )
         else:
             with pytest.raises(
                 NotImplementedError, match="--mamba-ssm-cache-dtype float32"
@@ -1360,7 +1601,7 @@ class TestResolveModelDims:
         lifecycle.resolve_model_dims()
 
         assert runner.cache_config.mamba_ssm_cache_dtype == "auto"
-        assert runner.hybrid_runtime_plan.state_dtypes == (
+        assert runner.hybrid_runtime_plan.state_kinds[0].state_dtypes == (
             torch.bfloat16,
             torch.float32,
         )
@@ -1496,7 +1737,6 @@ class TestResolveModelDims:
 
         assert runner.num_kv_heads == 1
         assert runner.head_dim == expected_head_dim
-        assert runner.mla_latent_dim == expected_head_dim
 
     def test_missing_dims_raise(self) -> None:
         lifecycle, _ = _make_lifecycle(model_args={"num_hidden_layers": 32})
@@ -1674,7 +1914,7 @@ class TestTextSidecarLifecycle:
         monkeypatch.setattr(
             model_adapter_module,
             "_resolve_cached_snapshot",
-            lambda model_config: _CACHED_SNAPSHOT,
+            lambda model_config, hub: _CACHED_SNAPSHOT,
         )
 
     def test_text_sidecar_loads_mlx_lm_backbone_and_sidecar(
@@ -1787,7 +2027,9 @@ class TestTextSidecarLifecycle:
         # process loads, the snapshot no longer resolves (cache cleared).
         self._force_mode(monkeypatch, "text_sidecar")
         monkeypatch.setattr(
-            model_adapter_module, "_resolve_cached_snapshot", lambda model_config: None
+            model_adapter_module,
+            "_resolve_cached_snapshot",
+            lambda model_config, hub: None,
         )
         runner = make_stub_runner(model_config=_gemma4_runner_config())
 
@@ -1917,3 +2159,62 @@ class TestTextSidecarLifecycle:
 
         with pytest.raises(RuntimeError, match="attention sinks"):
             lifecycle.load()
+
+
+@pytest.mark.usefixtures("inspect_vllm_models_in_process")
+class TestHfOverridesLoading:
+    _qwen = TINY_QWEN3_CONFIG | {"tie_word_embeddings": False, "rms_norm_eps": 1e-6}
+    _legacy = _qwen | {"rope_theta": 10000.0}
+    _modern = _qwen | {
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}
+    }
+    _llama = _legacy | {"architectures": ["LlamaForCausalLM"], "model_type": "llama"}
+    _linear = {"rope_type": "linear", "factor": 4.0}
+    _scaled = {"rope_scaling": {"type": "linear", "factor": 4.0}}
+
+    @pytest.mark.parametrize(
+        ("config", "overrides", "expected"),
+        [
+            (_legacy, {"rms_norm_eps": 0.5}, {"rms_norm_eps": 0.5}),
+            (
+                _legacy,
+                {"rope_parameters": {"rope_type": "default", "rope_theta": 50000.0}},
+                {"rope_theta": 50000.0},
+            ),
+            (_modern, {"rope_parameters": _linear}, _scaled),
+            (_llama, {"rope_parameters": _linear | {"rope_theta": 10000.0}}, _scaled),
+        ],
+        ids=["norm", "theta", "keep-theta", "linear-scaling"],
+    )
+    def test_override_matches_native_checkpoint(
+        self,
+        tmp_path: Path,
+        config: dict[str, object],
+        overrides: dict[str, object],
+        expected: dict[str, object],
+    ) -> None:
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps(config))
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            model = AutoModelForCausalLM.from_config(
+                AutoConfig.from_pretrained(tmp_path)
+            )
+            model.save_pretrained(tmp_path)
+        # Transformers rewrites the legacy RoPE layout when saving.
+        config_path.write_text(json.dumps(config))
+        lifecycle, runner = _make_lifecycle(
+            model_config=ModelConfig(
+                model=str(tmp_path),
+                dtype="float32",
+                max_model_len=64,
+                hf_overrides=overrides,
+            )
+        )
+        lifecycle.load()
+        config_path.write_text(json.dumps(config | expected))
+        reference, _ = model_lifecycle.mlx_lm_load_model(tmp_path)
+        tokens = mx.arange(32)[None]
+        np.testing.assert_allclose(
+            np.array(runner.model(tokens)), np.array(reference(tokens)), atol=1e-5
+        )

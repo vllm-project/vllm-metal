@@ -46,7 +46,7 @@ def test_counter_is_cumulative_after_cleanup_and_independent_of_log_level(caplog
     proposer = _proposer(StubDraftModel(), max_model_len=32, min_speculative_tokens=3)
     runner = make_stub_runner(_drafter=proposer)
     worker = _worker(runner)
-    caplog.set_level("ERROR", logger="vllm_metal.v1.draft_model_proposer")
+    caplog.set_level("ERROR", logger="vllm_metal.v1.spec_decode.draft_model_proposer")
     for expected_count in (1, 2):
         state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(31)))
         runner._request_states["r"] = state
@@ -66,11 +66,3 @@ def test_counter_is_cumulative_after_cleanup_and_independent_of_log_level(caplog
 @pytest.mark.parametrize("drafter", [None, SimpleNamespace()])
 def test_other_decoding_methods_have_no_draft_model_stats(drafter):
     assert _worker(make_stub_runner(_drafter=drafter)).get_draft_model_stats() is None
-
-
-def test_non_generation_runner_has_no_draft_model_stats():
-    from vllm_metal.v1.stt_model_runner import STTModelRunner
-
-    assert (
-        _worker(STTModelRunner.__new__(STTModelRunner)).get_draft_model_stats() is None
-    )

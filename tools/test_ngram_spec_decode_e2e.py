@@ -119,7 +119,7 @@ def sd_engine():
     )
 
     runner = llm.llm_engine.model_executor.driver_worker.model_runner
-    from vllm_metal.v1.ngram_proposer import NgramProposer
+    from vllm_metal.v1.spec_decode.ngram_proposer import NgramProposer
 
     assert isinstance(runner._drafter, NgramProposer), (
         f"expected NgramProposer drafter, got {type(runner._drafter)!r}"
@@ -136,7 +136,7 @@ def _generate_with_acceptance_counting(llm: LLM, prompt: str, max_tokens: int):
     """Run greedy decode while counting drafted vs accepted draft tokens."""
     runner = llm.llm_engine.model_executor.driver_worker.model_runner
     controller = runner._spec_decode_controller
-    original_verify = controller.verify_greedy
+    original_verify = controller.verify
     counts = {"accepted": 0, "drafted": 0}
 
     def counting_verify(logits, decode_reqs, decode_segments):
@@ -149,7 +149,7 @@ def _generate_with_acceptance_counting(llm: LLM, prompt: str, max_tokens: int):
         return result
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(controller, "verify_greedy", counting_verify)
+        mp.setattr(controller, "verify", counting_verify)
         token_ids = _greedy(llm, [prompt], max_tokens)[prompt]
 
     return token_ids, counts

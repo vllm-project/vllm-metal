@@ -22,6 +22,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
@@ -38,10 +39,8 @@ def _scheduler_output(req_ids: list[str]) -> SchedulerOutput:
         total_num_scheduled_tokens=len(req_ids),
         scheduled_spec_decode_tokens={},
         scheduled_encoder_inputs={},
-        num_common_prefix_blocks=[],
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
-        num_invalid_spec_tokens=None,
         num_spec_tokens_to_schedule=0,
     )
     scheduler_output.kv_connector_metadata = SimpleNamespace()
@@ -86,10 +85,11 @@ def test_zero_token_step_still_handles_preemptions(spy_group):
     assert not spy_group.metadata_bound
 
 
-def _pipelined_decode_step(runner, spy_group, tag: str) -> None:
+def _pipelined_decode_step(runner, spy_group, tag: str, *, sync_loads=False):
     """One pipeline-eligible decode step, in execute_model's own order."""
     spy_group.step = tag
     scheduler_output = _scheduler_output(["r0"])
+    scheduler_output.has_sync_kv_loads = sync_loads
 
     # As execute_model: the step start handles preemptions, then opens.
     runner._kv_connector_start_step(scheduler_output)
@@ -119,7 +119,134 @@ def _pipelined_decode_step(runner, spy_group, tag: str) -> None:
     runner._decode_pipeline.begin_step(
         mr.PipelineGateDecision(eligible=True, reason="eligible")
     )
-    runner.sample_tokens(grammar_output=None)
+    return runner.sample_tokens(grammar_output=None)
+
+
+@pytest.fixture
+def polling_group(spy_group, monkeypatch):
+    from vllm.config import VllmConfig
+
+    spy_group.supports_transfer_polling = True
+    monkeypatch.setattr(
+        mr.MetalModelRunner,
+        "_kv_connector_driver",
+        mr._build_kv_connector_driver(VllmConfig(), None, {}),
+    )
+    return spy_group
+
+
+@pytest.mark.parametrize("pipelined", [False, True])
+def test_polling_restores_complete_without_an_idle_step(polling_group, pipelined):
+    """Busy decode must deliver held completions, once, after output resolves."""
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    runner = make_stub_runner(model=SimpleNamespace())
+    spy_group = polling_group
+    for tag in ("1", "2", "3"):
+        spy_group.finished_recving = {f"restored-{tag}"}
+        if pipelined:
+            deferred = _pipelined_decode_step(runner, spy_group, tag)
+            assert deferred.get_kv_connector_output().finished_recving is None
+            output = deferred.get_output()
+        else:
+            spy_group.step = tag
+            runner._kv_connector_start_step(_scheduler_output(["r0"]))
+            output = runner._attach_kv_connector_output(
+                ModelRunnerOutput(
+                    req_ids=["r0"],
+                    sampled_token_ids=[[1]],
+                    logprobs=None,
+                    prompt_logprobs_dict={},
+                )
+            )
+        assert output.kv_connector_output.finished_recving == {f"restored-{tag}"}
+        assert not runner._kv_connector()._held_results
+
+
+def test_pipelined_polling_preserves_completion_metadata_and_step_order(
+    polling_group,
+    monkeypatch,
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingWorkerMetadata,
+    )
+
+    runner = make_stub_runner(model=SimpleNamespace())
+    meta = OffloadingWorkerMetadata(completed_jobs={1: 1})
+    monkeypatch.setattr(polling_group, "build_connector_worker_meta", lambda: meta)
+    first = _pipelined_decode_step(runner, polling_group, "1")
+    # A zero-token step drains the previous pipeline output before proceeding.
+    polling_group.step = "idle"
+    monkeypatch.setattr(polling_group, "build_connector_worker_meta", lambda: None)
+    idle = runner.execute_model(_scheduler_output([]))
+    assert idle.kv_connector_output.finished_recving == {"r-idle"}
+    output1 = first.get_output().kv_connector_output
+    second = _pipelined_decode_step(runner, polling_group, "2")
+    output2 = second.get_output().kv_connector_output
+    assert output1.finished_recving == {"r-1"}
+    assert output1.kv_connector_worker_meta.completed_jobs == {1: 1}
+    assert output2.finished_recving == {"r-2"}
+    assert output2.kv_connector_worker_meta is None
+
+
+def test_sync_load_completion_cannot_overtake_its_forward(polling_group):
+    runner = make_stub_runner(model=SimpleNamespace())
+    first = _pipelined_decode_step(runner, polling_group, "1")
+    polling_group.invalid_block_ids = {7}
+    second = _pipelined_decode_step(runner, polling_group, "2", sync_loads=True)
+    output1 = first.get_output().kv_connector_output
+    output2 = second.get_output().kv_connector_output
+    assert output1.finished_recving == {"r-1"}
+    assert not output1.invalid_block_ids
+    assert output2.finished_recving == {"r-2"}
+    assert output2.invalid_block_ids == {7}
+
+
+def test_pipelined_decode_publishes_hybrid_state_before_next_offload(
+    spy_group, monkeypatch
+):
+    from tests.stub_runner import initialize_hybrid_runtime, make_gdn_hybrid_plan
+    from vllm_metal.attention.context import PagedAttentionContext
+    from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+
+    plan = make_gdn_hybrid_plan(
+        2,
+        [1],
+        conv_kernel_dim=2,
+        conv_dim=4,
+        num_v_heads=1,
+        value_head_dim=4,
+        key_head_dim=32,
+    )
+    runtime = HybridPagedAttentionRuntime(
+        hybrid_plan=plan, dtype=mx.float32, prefix_caching=True
+    )
+    initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
+    runtime.zero_blocks([3])
+    runtime.populate_step_context(
+        req_ids=["r0"],
+        ctx=PagedAttentionContext(slot_mapping=[]),
+        state_block_ids=[[[3]]],
+        step_positions=[(1, 1)],
+    )
+    cache = runtime.state_caches[0]
+    cache.set_pending_recurrent_state(
+        0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
+    )
+    runner = make_stub_runner(model=SimpleNamespace())
+    runner._paged_attention_runtime = runtime
+    _pipelined_decode_step(runner, spy_group, "current")
+
+    # The next step submits the previous step's queued stores here.
+    saved = []
+
+    def submit_store(metadata):
+        saved.append(np.array(cache.recurrent_states[0][3]))
+
+    monkeypatch.setattr(spy_group, "handle_preemptions", submit_store)
+    _pipelined_decode_step(runner, spy_group, "next")
+    (row,) = saved
+    np.testing.assert_array_equal(row, 9)
 
 
 def test_step_closes_before_the_next_step_handles_preemptions(spy_group):
@@ -297,12 +424,23 @@ def _mla_runtime():
     return MLAPagedAttentionRuntime()
 
 
-@pytest.mark.parametrize("runtime_factory", [_sdpa_runtime, _mla_runtime])
+def _hybrid_runtime():
+    from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+
+    # Skips building a hybrid plan; only the storage binding matters here.
+    runtime = HybridPagedAttentionRuntime.__new__(HybridPagedAttentionRuntime)
+    runtime._storage = None
+    return runtime
+
+
+@pytest.mark.parametrize(
+    "runtime_factory", [_sdpa_runtime, _mla_runtime, _hybrid_runtime]
+)
 def test_register_hands_the_runtime_storage_to_the_connector(
     spy_group, runtime_factory
 ):
     runtime = runtime_factory()
-    storage = object()
+    storage = SimpleNamespace(config=None)
     runtime._storage = storage
     runner = make_stub_runner(model=SimpleNamespace())
     runner._paged_attention_runtime = runtime
@@ -321,6 +459,7 @@ def test_register_hands_the_runtime_storage_to_the_connector(
         # Count-initialized (draft-model) caches never bind storage.
         pytest.param(_sdpa_runtime, id="sdpa-without-storage"),
         pytest.param(_mla_runtime, id="mla-without-storage"),
+        pytest.param(_hybrid_runtime, id="hybrid-without-storage"),
     ],
 )
 def test_register_rejects_runtimes_without_storage(monkeypatch, runtime_factory):

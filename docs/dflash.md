@@ -21,10 +21,10 @@ vllm serve mlx-community/Qwen3-4B-4bit \
     --speculative-config '{"method":"dflash","model":"z-lab/Qwen3-4B-DFlash-b16","num_speculative_tokens":3}'
 ```
 
-Use `temperature=0` without penalties, token constraints, or sample logprobs to
-exercise drafting. Other requests use ordinary target sampling. The current
-serving path requires a single-device Qwen3 text target, matching FP16 or BF16
-target/draft activation precision, and a native cache block size (8, 16, or 32).
+Requests with penalties, token constraints, or sample logprobs are not drafted
+and use ordinary target sampling. The current serving path requires a
+single-device Qwen3 text target, matching FP16 or BF16 target/draft activation
+precision, and a native cache block size (8, 16, or 32).
 LoRA, TurboQuant, and KV offloading fail explicitly. Remove
 `--kv-offloading-size` and any offloading connector from `--kv-transfer-config`;
 the Metal offloader does not support restoring the target and draft cache groups.
@@ -88,9 +88,9 @@ read-only; temporary draft slots and partial tails are not reusable prefixes.
 The upstream speculative-decoding policy conservatively drops the last matched
 block, so a hit can be shorter than the shared prompt.
 
-All active requests populate committed draft KV, including sampled, constrained,
-and zero-width fallback requests. Their prefixes can therefore serve later
-greedy requests. All context writes in a batch finish before drafting from shared
+All active requests populate committed draft KV, including constrained and
+zero-width fallback requests. Their prefixes can therefore serve later drafted
+requests. All context writes in a batch finish before drafting from shared
 pages. Reused request IDs adopt their new scheduler boundary after cleanup;
 eviction and cache reset remain owned by the scheduler. A prefix beyond the
 effective draft context limit continues with target-only decoding.
@@ -168,6 +168,13 @@ this experimental mode in a deployment.
   uniform FP32, FP16, or BF16 weights, full attention, and default RoPE.
   Incompatible tensor names, shapes, precision, non-finite weights, and
   unsupported checkpoint semantics fail explicitly.
+- Speculators checkpoints (`speculators_model_type: "dflash"`, for example
+  [RedHatAI/Qwen3-8B-speculator.dflash](https://huggingface.co/RedHatAI/Qwen3-8B-speculator.dflash))
+  are also accepted. Their `aux_hidden_state_layer_ids` are hidden-state
+  indices, so ID `i` is target layer `i - 1` above. A sliding layer attends to
+  the `sliding_window` context positions before the block and to its own block,
+  causally unless `sliding_window_non_causal` is true. The stored
+  `embed_tokens` and `lm_head` are copies of the target's and are not loaded.
 - Target geometry checks establish structural compatibility. Use the target
   named by the checkpoint's model card; equal geometry alone does not establish
   tokenizer identity or training compatibility. `load_dflash` requires the

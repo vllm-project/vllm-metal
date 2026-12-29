@@ -3,14 +3,19 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 import torch
+from mlx_lm.models.switch_layers import SwitchGLU
 from vllm.lora.layers import LoRAMapping
+from vllm.lora.request import LoRARequest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import NewRequestData
 
@@ -23,34 +28,24 @@ from vllm_metal.v1.lora import punica_wrapper as punica_mod
 from vllm_metal.v1.lora import runtime as runtime_mod
 from vllm_metal.v1.lora import worker_manager as worker_manager_mod
 
-mx = pytest.importorskip("mlx.core")
-nn = pytest.importorskip("mlx.nn")
-pytest.importorskip("vllm.lora.peft_helper")
-pytest.importorskip("vllm.lora.utils")
-pytest.importorskip("safetensors")
-
 
 # PunicaWrapperMLX.add_lora_linear
 def test_punica_add_lora_linear_no_lora_is_a_passthrough() -> None:
-    wrapper = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=4, max_batches=2, max_loras=1
-    )
+    wrapper = punica_mod.PunicaWrapperMLX(max_loras=1)
     mapping = LoRAMapping(index_mapping=(0, 0), prompt_mapping=(0,))
     wrapper.update_metadata(mapping, lora_index_to_id=[None])
 
     x = mx.array(np.ones((2, 3), dtype=np.float32))
     y = mx.array(np.full((2, 4), 5.0, dtype=np.float32))
-    a_stacked = mx.array(np.ones((2, 1, 3), dtype=np.float32))
-    b_stacked = mx.array(np.ones((2, 4, 1), dtype=np.float32))
+    a_stacked = mx.array(np.ones((1, 1, 3), dtype=np.float32))
+    b_stacked = mx.array(np.ones((1, 4, 1), dtype=np.float32))
 
     out = wrapper.add_lora_linear(y, x, a_stacked, b_stacked, scale=1.0)
     np.testing.assert_array_equal(np.array(out), np.array(y))
 
 
 def test_punica_contiguous_run_uses_actual_adapter_rank() -> None:
-    wrapper = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=1, max_batches=1, max_loras=1
-    )
+    wrapper = punica_mod.PunicaWrapperMLX(max_loras=1)
     wrapper.update_metadata(
         LoRAMapping(index_mapping=(7,), prompt_mapping=(7,), is_prefill=True),
         lora_index_to_id=[7],
@@ -73,9 +68,7 @@ def test_punica_contiguous_run_uses_actual_adapter_rank() -> None:
 
 
 def test_punica_contiguous_prefill_rank_zero_is_passthrough() -> None:
-    wrapper = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=2, max_batches=1, max_loras=1
-    )
+    wrapper = punica_mod.PunicaWrapperMLX(max_loras=1)
     wrapper.update_metadata(
         LoRAMapping(index_mapping=(7, 7), prompt_mapping=(7,), is_prefill=True),
         lora_index_to_id=[7],
@@ -95,9 +88,7 @@ def test_punica_contiguous_prefill_rank_zero_is_passthrough() -> None:
 
 
 def test_punica_handles_fragmented_routing() -> None:
-    wrapper = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=80, max_batches=80, max_loras=2
-    )
+    wrapper = punica_mod.PunicaWrapperMLX(max_loras=2)
     index_mapping = tuple(11 if i % 2 == 0 else 22 for i in range(80))
     wrapper.update_metadata(
         LoRAMapping(
@@ -124,9 +115,7 @@ def test_punica_decode_batch_does_not_gather_weights_per_row(monkeypatch) -> Non
     per row: per-row gathers cost rows x (in + out) x rank on every wrapped
     layer and made LoRA decode at 48 requests 83% slower than the base model.
     """
-    wrapper = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=4, max_batches=4, max_loras=2
-    )
+    wrapper = punica_mod.PunicaWrapperMLX(max_loras=2)
     wrapper.update_metadata(
         LoRAMapping(
             index_mapping=(11, 11, 22, 11),
@@ -164,9 +153,7 @@ def test_punica_mixed_decode_prefill_does_not_gather_weights_per_row(
     64 a few 2k-token image prompts beside one decode asked Metal for a 180 GB
     buffer and killed the engine.
     """
-    wrapper = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=5, max_batches=2, max_loras=2
-    )
+    wrapper = punica_mod.PunicaWrapperMLX(max_loras=2)
     wrapper.update_metadata(
         LoRAMapping(
             index_mapping=(11, 22, 22, 22, 22),
@@ -207,11 +194,7 @@ def test_punica_output_dtype_matches_base_for_all_routing_paths() -> None:
         b_stacked = mx.array(np.array([[[3.0]], [[4.0]]], dtype=weight_dtype))
         x = mx.ones((len(index_mapping), 1), dtype=mx.float16)
         y = mx.zeros((len(index_mapping), 1), dtype=mx.float16)
-        wrapper = punica_mod.PunicaWrapperMLX(
-            max_num_batched_tokens=len(index_mapping),
-            max_batches=len(index_mapping),
-            max_loras=2,
-        )
+        wrapper = punica_mod.PunicaWrapperMLX(max_loras=2)
         wrapper.update_metadata(
             LoRAMapping(
                 index_mapping=index_mapping,
@@ -227,9 +210,7 @@ def test_punica_output_dtype_matches_base_for_all_routing_paths() -> None:
 
 
 def test_punica_rejects_routing_row_count_mismatch() -> None:
-    wrapper = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=2, max_batches=2, max_loras=1
-    )
+    wrapper = punica_mod.PunicaWrapperMLX(max_loras=1)
     wrapper.update_metadata(
         LoRAMapping(index_mapping=(7, 7), prompt_mapping=(7,)),
         lora_index_to_id=[7],
@@ -243,6 +224,37 @@ def test_punica_rejects_routing_row_count_mismatch() -> None:
             mx.ones((1, 1, 1), dtype=mx.float32),
             scale=1.0,
         )
+
+
+@pytest.mark.parametrize(
+    "index_mapping",
+    [(11, 11, 22, 0), (11, 22, 11, 0)],
+    ids=["contiguous", "fragmented"],
+)
+def test_punica_add_lora_embedding_looks_up_each_tokens_adapter(
+    index_mapping: tuple[int, ...],
+) -> None:
+    """Each token adds column ``id`` of its own adapter's A, then that adapter's B."""
+    rng = np.random.default_rng(0)
+    a = rng.standard_normal((2, 2, 5)).astype(np.float32)  # (slots, rank, vocab)
+    b = rng.standard_normal((2, 3, 2)).astype(np.float32)  # (slots, hidden, rank)
+    token_ids = np.array([4, 1, 1, 3], dtype=np.int32)
+    wrapper = punica_mod.PunicaWrapperMLX(max_loras=2)
+    wrapper.update_metadata(
+        LoRAMapping(index_mapping=index_mapping, prompt_mapping=index_mapping),
+        lora_index_to_id=[11, 22],
+    )
+
+    out = wrapper.add_lora_embedding(
+        mx.zeros((4, 3)), mx.array(token_ids), mx.array(a), mx.array(b)
+    )
+
+    slot_of = {11: 0, 22: 1}
+    expected = [
+        a[slot_of[lid], :, tid] @ b[slot_of[lid]].T if lid else np.zeros(3)
+        for lid, tid in zip(index_mapping, token_ids, strict=True)
+    ]
+    np.testing.assert_allclose(np.array(out), np.stack(expected), rtol=1e-5)
 
 
 # MLXLinearWithLoRA wrapper
@@ -263,6 +275,8 @@ def test_linear_wrapper_set_lora_writes_into_correct_slot() -> None:
 
     a_stacked = np.array(wrapper.lora_a_stacked)
     b_stacked = np.array(wrapper.lora_b_stacked)
+    assert a_stacked.shape == (2, 4, 3)
+    assert b_stacked.shape == (2, 4, 4)
     assert not a_stacked[0].any()
     np.testing.assert_array_equal(a_stacked[1, :2, :], np.ones((2, 3)))
     np.testing.assert_array_equal(a_stacked[1, 2:, :], np.zeros((2, 3)))
@@ -311,9 +325,7 @@ def test_linear_wrapper_call_with_active_lora_changes_output() -> None:
     wrapper = layers_mod.MLXLinearWithLoRA(
         base_layer=base, max_loras=1, max_lora_rank=1, dtype=mx.float32
     )
-    punica = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=2, max_batches=1, max_loras=1
-    )
+    punica = punica_mod.PunicaWrapperMLX(max_loras=1)
     wrapper.set_mapping(punica)
     wrapper.set_lora(
         slot=0,
@@ -457,7 +469,6 @@ def test_peft_loader_rejects_unsupported_configs(
     err_match: str,
 ) -> None:
     """When called with a LoRAConfig, the loader must surface PEFTHelper's validation."""
-    pytest.importorskip("safetensors.numpy")
     adapter_dir = _write_peft_adapter(tmp_path)
     # Patch the adapter_config.json with the unsupported feature.
     cfg_path = adapter_dir / "adapter_config.json"
@@ -477,8 +488,6 @@ def test_peft_loader_rejects_unsupported_configs(
 def test_peft_loader_rejects_partial_adapter(tmp_path: Path) -> None:
     """Adapter file with only lora_A (or only lora_B) for a module must fail Explicitly."""
     from safetensors.numpy import save_file
-
-    pytest.importorskip("safetensors.numpy")
 
     config = {
         "peft_type": "LORA",
@@ -501,7 +510,6 @@ def test_peft_loader_rejects_partial_adapter(tmp_path: Path) -> None:
 
 def test_peft_loader_without_lora_config_skips_validation(tmp_path: Path) -> None:
     """Backwards-compat: loader without a config still loads even oversized ranks."""
-    pytest.importorskip("safetensors.numpy")
     adapter_dir = _write_peft_adapter(tmp_path)
     cfg_path = adapter_dir / "adapter_config.json"
     cfg = json.loads(cfg_path.read_text())
@@ -511,6 +519,41 @@ def test_peft_loader_without_lora_config_skips_validation(tmp_path: Path) -> Non
     # No lora_config -> loader does not run validate_legal, so this succeeds.
     loaded = peft_loader_mod.load_peft_adapter(adapter_dir, lora_id=1)
     assert loaded.lora_id == 1
+
+
+def test_peft_loader_reads_embedding_lora_and_skips_base_weight(
+    tmp_path: Path,
+) -> None:
+    """PEFT names embedding LoRA ``lora_embedding_A/B`` and saves the base
+    embedding next to it; only the LoRA pair is loaded, with its scaling."""
+    from safetensors.torch import save_file
+
+    config = {
+        "peft_type": "LORA",
+        "r": 2,
+        "lora_alpha": 8,
+        "target_modules": ["embed_tokens"],
+    }
+    (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+    a = torch.arange(10, dtype=torch.float32).reshape(2, 5)  # (rank, vocab)
+    b = torch.arange(6, dtype=torch.float32).reshape(3, 2)  # (hidden, rank)
+    prefix = "base_model.model.model.embed_tokens"
+    save_file(
+        {
+            f"{prefix}.base_layer.weight": torch.zeros(5, 3),
+            f"{prefix}.lora_embedding_A": a,
+            f"{prefix}.lora_embedding_B": b,
+        },
+        str(tmp_path / "adapter_model.safetensors"),
+    )
+
+    loaded = peft_loader_mod.load_peft_adapter(tmp_path, lora_id=1)
+
+    assert set(loaded.weights) == {"model.embed_tokens"}
+    weights = loaded.weights["model.embed_tokens"]
+    np.testing.assert_array_equal(np.array(weights.lora_a), a.numpy())
+    np.testing.assert_array_equal(np.array(weights.lora_b), b.numpy())
+    assert weights.scaling == pytest.approx(4.0)
 
 
 # Module-name resolver used by the model manager
@@ -550,9 +593,7 @@ def _stack_adapters(*per_slot_a: np.ndarray) -> tuple[mx.array, int, int]:
 
 def test_punica_routes_two_adapters_in_one_batch() -> None:
     """Token i gets adapter[idx[i]]'s delta — the whole point of punica."""
-    wrapper = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=4, max_batches=2, max_loras=2
-    )
+    wrapper = punica_mod.PunicaWrapperMLX(max_loras=2)
     # Tokens: [adapter 11, adapter 22, adapter 11, adapter 22].
     mapping = LoRAMapping(index_mapping=(11, 22, 11, 22), prompt_mapping=(11, 22))
     wrapper.update_metadata(mapping, lora_index_to_id=[11, 22])
@@ -581,9 +622,7 @@ def test_punica_routes_two_adapters_in_one_batch() -> None:
 
 def test_punica_three_adapters_with_no_lora_token() -> None:
     """Mixed batch: 3 adapters + one base-model token."""
-    wrapper = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=4, max_batches=4, max_loras=3
-    )
+    wrapper = punica_mod.PunicaWrapperMLX(max_loras=3)
     mapping = LoRAMapping(index_mapping=(7, 8, 0, 9), prompt_mapping=(7, 8, 0, 9))
     wrapper.update_metadata(mapping, lora_index_to_id=[7, 8, 9])
 
@@ -643,9 +682,7 @@ def test_punica_batched_matches_per_token_single_adapter_runs() -> None:
     for i, aid in enumerate(assigned):
         expected[i] += b_ref[aid] @ a_ref[aid] @ x_np[i]
 
-    wrapper = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=4, max_batches=4, max_loras=2
-    )
+    wrapper = punica_mod.PunicaWrapperMLX(max_loras=2)
     wrapper.update_metadata(
         LoRAMapping(index_mapping=tuple(assigned), prompt_mapping=(33, 44)),
         lora_index_to_id=[33, 44],
@@ -659,9 +696,7 @@ def test_punica_batched_matches_per_token_single_adapter_runs() -> None:
 def test_punica_update_metadata_reroutes_after_slot_churn() -> None:
     """If the manager moves an active adapter to a different slot between steps,
     the next add_lora_linear must use the new slot — no stale token→slot map."""
-    wrapper = punica_mod.PunicaWrapperMLX(
-        max_num_batched_tokens=2, max_batches=2, max_loras=2
-    )
+    wrapper = punica_mod.PunicaWrapperMLX(max_loras=2)
 
     # Adapter 11 picks dim 0 (=> output 1), adapter 22 picks dim 1 (=> output 10).
     a0 = np.array([[1.0, 0.0]], dtype=np.float32)
@@ -718,6 +753,7 @@ def _lora_config_stub(
     max_cpu_loras: int | None = None,
     target_modules: list[str] | None = None,
     lora_dtype: torch.dtype = torch.float32,
+    enable_embedding_modules: bool = False,
 ) -> SimpleNamespace:
     """Stand-in for ``vllm.config.lora.LoRAConfig`` — only the fields the manager reads."""
     return SimpleNamespace(
@@ -726,6 +762,7 @@ def _lora_config_stub(
         max_cpu_loras=max_cpu_loras,
         target_modules=target_modules,
         lora_dtype=lora_dtype,
+        enable_embedding_modules=enable_embedding_modules,
     )
 
 
@@ -772,8 +809,6 @@ def test_manager_rejects_cpu_capacity_below_resident_slots() -> None:
                 max_lora_rank=1,
                 max_cpu_loras=1,
             ),
-            max_num_seqs=1,
-            max_num_batched_tokens=2,
             dtype=mx.float32,
         )
 
@@ -784,8 +819,6 @@ def test_manager_wraps_linears_then_activate_applies_delta() -> None:
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=2, max_lora_rank=2),
-        max_num_seqs=2,
-        max_num_batched_tokens=4,
         dtype=mx.float32,
     )
 
@@ -824,8 +857,6 @@ def test_manager_two_adapters_mixed_batch_through_full_forward() -> None:
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=2, max_lora_rank=1, max_cpu_loras=2),
-        max_num_seqs=2,
-        max_num_batched_tokens=4,
         dtype=mx.float32,
     )
 
@@ -863,8 +894,6 @@ def test_manager_slot_is_reused_after_swap() -> None:
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1, max_cpu_loras=2),
-        max_num_seqs=1,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
     a = _make_adapter(
@@ -894,8 +923,6 @@ def test_manager_set_adapter_mapping_caches_identical_mapping(monkeypatch) -> No
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1),
-        max_num_seqs=1,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
 
@@ -922,8 +949,6 @@ def test_manager_activate_invalidates_mapping_cache(monkeypatch) -> None:
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=2, max_lora_rank=1),
-        max_num_seqs=1,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
     adapter = _make_adapter(
@@ -948,8 +973,6 @@ def test_manager_activation_evicts_lru_slot() -> None:
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1, max_cpu_loras=4),
-        max_num_seqs=1,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
     a = _make_adapter(
@@ -977,8 +1000,6 @@ def test_manager_add_adapter_evicts_lru_registered_adapter() -> None:
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1, max_cpu_loras=1),
-        max_num_seqs=1,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
     a = _make_adapter(
@@ -1002,8 +1023,6 @@ def test_manager_pin_prevents_lru_eviction() -> None:
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=2, max_lora_rank=1, max_cpu_loras=2),
-        max_num_seqs=1,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
     adapter = _make_adapter(
@@ -1039,8 +1058,6 @@ def test_manager_all_pinned_cache_rejects_eviction_without_mutation() -> None:
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=2, max_lora_rank=1, max_cpu_loras=2),
-        max_num_seqs=2,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
     for lora_id in (1, 2):
@@ -1071,8 +1088,6 @@ def test_manager_remove_all_adapters_clears_slots_and_registry() -> None:
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=2, max_lora_rank=1, max_cpu_loras=2),
-        max_num_seqs=2,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
     for lora_id in (1, 2):
@@ -1099,8 +1114,6 @@ def test_manager_target_modules_filter_excludes_unmatched() -> None:
         lora_config=_lora_config_stub(
             max_loras=1, max_lora_rank=1, target_modules=["fc1"]
         ),
-        max_num_seqs=1,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
     assert set(manager.modules) == {"fc1"}
@@ -1116,8 +1129,6 @@ def test_manager_rejects_zero_wrapped_modules() -> None:
             lora_config=_lora_config_stub(
                 max_loras=1, max_lora_rank=1, target_modules=["missing"]
             ),
-            max_num_seqs=1,
-            max_num_batched_tokens=2,
             dtype=mx.float32,
         )
     assert "quantized layers" not in str(exc_info.value)
@@ -1141,8 +1152,6 @@ def test_manager_set_adapter_mapping_rejects_missing_active_lora_id(
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1, max_cpu_loras=2),
-        max_num_seqs=1,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
     for lora_id in registered_ids:
@@ -1204,6 +1213,7 @@ def test_handle_new_request_registers_lora_before_paged_prefill() -> None:
         req_id="req-lora",
         pooling_params=None,
         prompt_token_ids=[1, 2, 3],
+        prefill_token_ids=[1, 2, 3],
         mm_features=[],
         sampling_params=SamplingParams(temperature=0, max_tokens=1),
         block_ids=([4],),
@@ -1226,10 +1236,7 @@ def _runtime_setup_kwargs(**overrides: object) -> dict:
     kwargs: dict = {
         "model": object(),
         "lora_config": _lora_config_stub(max_loras=1, max_lora_rank=8),
-        "is_stt": False,
         "speculative_decode_enabled": False,
-        "max_num_seqs": 1,
-        "max_num_batched_tokens": 8,
         "max_position_embeddings": None,
     }
     kwargs.update(overrides)
@@ -1240,12 +1247,6 @@ def test_runtime_rejects_lora_with_speculative_decode() -> None:
     rt = runtime_mod.MetalLoRARuntime()
     with pytest.raises(NotImplementedError, match="speculative decode"):
         rt.setup(**_runtime_setup_kwargs(speculative_decode_enabled=True))
-    assert rt.enabled is False
-
-
-def test_runtime_stt_disables_lora_without_raising() -> None:
-    rt = runtime_mod.MetalLoRARuntime()
-    rt.setup(**_runtime_setup_kwargs(is_stt=True))
     assert rt.enabled is False
 
 
@@ -1318,8 +1319,6 @@ def test_worker_manager_supports_cpu_cache_larger_than_resident_slots() -> None:
     manager = worker_manager_mod.MetalWorkerLoRAManager(
         model=_TwoLinearModel(),
         lora_config=_lora_config_stub(max_loras=2, max_lora_rank=8, max_cpu_loras=4),
-        max_num_seqs=1,
-        max_num_batched_tokens=8,
         dtype=mx.float32,
     )
 
@@ -1332,8 +1331,6 @@ def test_add_adapter_rejects_zero_module_match_before_cache_mutation() -> None:
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=2),
-        max_num_seqs=1,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
     # Adapter targets a module the model does not expose under LoRA.
@@ -1356,14 +1353,383 @@ def test_add_adapter_rejects_zero_module_match_before_cache_mutation() -> None:
     assert all(sid is None for sid in manager.lora_index_to_id)
 
 
+def _adapter_with_extra_module(extra: str) -> peft_loader_mod.LoadedLoRA:
+    adapter = _make_adapter(
+        lora_id=1,
+        fc1_a=np.zeros((1, 2), dtype=np.float32),
+        fc1_b=np.zeros((2, 1), dtype=np.float32),
+    )
+    adapter.weights[extra] = dataclasses.replace(
+        adapter.weights["fc1"], module_name=extra
+    )
+    return adapter
+
+
+@pytest.mark.parametrize("extra", ["lm_head", "model.embed_tokens"])
+def test_add_adapter_rejects_embedding_lora_metal_cannot_apply(extra: str) -> None:
+    """Serving the adapter without its lm_head / embed_tokens deltas would
+    return wrong outputs with no error, so the load must fail instead."""
+    manager = model_manager_mod.MLXLoRAModelManager(
+        model=_TwoLinearModel(),
+        lora_config=_lora_config_stub(
+            max_loras=1, max_lora_rank=1, enable_embedding_modules=True
+        ),
+        dtype=mx.float32,
+    )
+    with pytest.raises(ValueError, match=rf"\['{extra}'\].*cannot apply"):
+        manager.add_adapter(_adapter_with_extra_module(extra))
+    assert manager.list_adapters() == set()
+
+
+def test_add_adapter_rejects_moe_expert_lora_metal_cannot_apply() -> None:
+    """A model without SwitchGLU experts cannot apply expert LoRA, so the
+    adapter would serve without those deltas; the load must fail instead."""
+    adapter = _adapter_with_extra_module("model.layers.0.mlp.experts.0.gate_proj")
+    for name in (
+        "model.layers.0.mlp.experts.1.gate_proj",
+        "model.layers.1.mlp.experts.0.gate_proj",
+    ):
+        adapter.weights[name] = dataclasses.replace(
+            adapter.weights["fc1"], module_name=name
+        )
+    manager = model_manager_mod.MLXLoRAModelManager(
+        model=_TwoLinearModel(),
+        lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1),
+        dtype=mx.float32,
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"\['model\.layers\.\*\.mlp\.experts\.\*\.gate_proj'\].*cannot apply",
+    ):
+        manager.add_adapter(adapter)
+    assert manager.list_adapters() == set()
+
+
+# MoE expert LoRA on mlx_lm SwitchGLU
+
+_EXPERTS, _TOP_K, _MOE_DIM = 4, 2, 64
+
+
+class _SwitchGLUModel(nn.Module):
+    """An mlx_lm ``SwitchGLU`` at ``mlp.switch_mlp``, run on given experts."""
+
+    def __init__(self, *, quantized: bool = False) -> None:
+        super().__init__()
+        self.mlp = nn.Module()
+        self.mlp.switch_mlp = SwitchGLU(_MOE_DIM, _MOE_DIM, _EXPERTS)
+        self.o_proj = nn.Linear(_MOE_DIM, _MOE_DIM, bias=False)
+        if quantized:
+            for name in layers_mod.SWITCH_GLU_PROJECTIONS:
+                proj = getattr(self.mlp.switch_mlp, name)
+                setattr(self.mlp.switch_mlp, name, proj.to_quantized(64, 4))
+
+    def __call__(self, x: mx.array, experts: mx.array) -> mx.array:
+        return self.mlp.switch_mlp(x[None], experts[None])[0]
+
+
+def _expert_adapter(
+    lora_id: int, rng: np.random.Generator, names: dict[str, str]
+) -> tuple[peft_loader_mod.LoadedLoRA, dict[str, np.ndarray]]:
+    """PEFT per-expert adapter plus its merged deltas, ``(E, out, in)`` each."""
+    weights, deltas = {}, {}
+    for proj in layers_mod.SWITCH_GLU_PROJECTIONS:
+        a = rng.normal(size=(_EXPERTS, 2, _MOE_DIM)).astype(np.float32) * 0.3
+        b = rng.normal(size=(_EXPERTS, _MOE_DIM, 2)).astype(np.float32) * 0.3
+        deltas[proj] = 0.5 * b.astype(np.float64) @ a.astype(np.float64)
+        for e in range(_EXPERTS):
+            name = f"mlp.experts.{e}.{names[proj]}"
+            weights[name] = peft_loader_mod.LoRALayerWeightsMLX(
+                module_name=name,
+                rank=2,
+                lora_a=mx.array(a[e]),
+                lora_b=mx.array(b[e]),
+                scaling=0.5,
+            )
+    return peft_loader_mod.LoadedLoRA(lora_id, 2, weights), deltas
+
+
+def _expert_weights(glu: SwitchGLU) -> dict[str, np.ndarray]:
+    """Each projection's (dequantized) expert weights, ``(E, out, in)``."""
+    weights = {}
+    for name in layers_mod.SWITCH_GLU_PROJECTIONS:
+        proj = getattr(glu, name)
+        w = proj.weight
+        if hasattr(proj, "scales"):
+            w = mx.dequantize(w, proj.scales, proj.biases, 64, 4)
+        weights[name] = np.array(w, dtype=np.float64)
+    return weights
+
+
+def _switch_glu_reference(
+    base: dict[str, np.ndarray],
+    x: np.ndarray,
+    experts: np.ndarray,
+    deltas: list[dict[str, np.ndarray] | None],
+) -> np.ndarray:
+    out = np.zeros((*experts.shape, _MOE_DIM))
+    for t, token_experts in enumerate(experts):
+        w = {p: base[p] + (deltas[t] or {}).get(p, 0.0) for p in base}
+        for j, e in enumerate(token_experts):
+            gate, up = w["gate_proj"][e] @ x[t], w["up_proj"][e] @ x[t]
+            out[t, j] = w["down_proj"][e] @ (gate / (1 + np.exp(-gate)) * up)
+    return out
+
+
+@pytest.mark.parametrize("names", ["gate_up_down", "mixtral_w123"])
+@pytest.mark.parametrize("quantized", [False, True], ids=["plain", "quantized"])
+@pytest.mark.parametrize("num_tokens", [3, 40], ids=["unsorted", "sorted"])
+@pytest.mark.parametrize("max_loras", [1, 2])
+def test_switch_glu_lora_applies_each_tokens_expert_deltas(
+    max_loras: int, num_tokens: int, quantized: bool, names: str
+) -> None:
+    """Adapters in every slot and base tokens in one batch match per-expert
+    merged weights, on both SwitchGLU layouts (fewer and at least 64 routed
+    rows)."""
+    proj_names = {
+        "gate_up_down": {p: p for p in layers_mod.SWITCH_GLU_PROJECTIONS},
+        "mixtral_w123": {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"},
+    }[names]
+    rng = np.random.default_rng(0)
+    model = _SwitchGLUModel(quantized=quantized)
+    base = _expert_weights(model.mlp.switch_mlp)
+    manager = model_manager_mod.MLXLoRAModelManager(
+        model=model,
+        lora_config=_lora_config_stub(max_loras=max_loras, max_lora_rank=4),
+        dtype=mx.float32,
+    )
+    adapters = {i: _expert_adapter(i, rng, proj_names) for i in range(1, max_loras + 1)}
+    for adapter, _ in adapters.values():
+        manager.add_adapter(adapter)
+        manager.activate_adapter(adapter.lora_id)
+    token_ids = tuple((*adapters, 0)[t % (max_loras + 1)] for t in range(num_tokens))
+    manager.set_adapter_mapping(LoRAMapping(token_ids, token_ids))
+
+    x = rng.normal(size=(num_tokens, _MOE_DIM)).astype(np.float32)
+    experts = np.stack(
+        [rng.permutation(_EXPERTS)[:_TOP_K] for _ in range(num_tokens)]
+    ).astype(np.uint32)
+    out = np.array(model(mx.array(x), mx.array(experts)))
+
+    expected = _switch_glu_reference(
+        base,
+        x.astype(np.float64),
+        experts,
+        [adapters[i][1] if i else None for i in token_ids],
+    )
+    # MLX's sorted gather_mm is itself ~1.5e-3 from float64 here.
+    np.testing.assert_allclose(out, expected, rtol=0, atol=5e-3)
+
+
+@pytest.mark.parametrize(
+    "target_modules",
+    [
+        None,  # an untied head is a wrapped linear, so its LoRA applies
+        ["fc1"],  # head excluded at deployment; upstream drops it too
+    ],
+)
+def test_add_adapter_accepts_lm_head_lora_it_places_or_is_told_to_skip(
+    target_modules: list[str] | None,
+) -> None:
+    model = _TwoLinearModel()
+    model.lm_head = nn.Linear(2, 2, bias=False)
+    manager = model_manager_mod.MLXLoRAModelManager(
+        model=model,
+        lora_config=_lora_config_stub(
+            max_loras=1,
+            max_lora_rank=1,
+            target_modules=target_modules,
+            enable_embedding_modules=True,
+        ),
+        dtype=mx.float32,
+    )
+    assert manager.add_adapter(_adapter_with_extra_module("lm_head"))
+
+
+_VOCAB, _HIDDEN, _RANK = 6, 32, 2
+
+
+class _EmbeddingModel(nn.Module):
+    """mlx_lm-shaped decoder: ``model.embed_tokens`` -> ``model.fc`` -> tied head
+    through ``embed_tokens.as_linear``."""
+
+    def __init__(self, *, quantized: bool = False, vocab: int = _VOCAB) -> None:
+        super().__init__()
+        rng = np.random.default_rng(1)
+        embed_tokens = nn.Embedding(vocab, _HIDDEN)
+        embed_tokens.weight = mx.array(
+            rng.standard_normal((vocab, _HIDDEN)).astype(np.float32)
+        )
+        self.model = nn.Module()
+        self.model.embed_tokens = (
+            nn.QuantizedEmbedding.from_embedding(embed_tokens, group_size=32, bits=8)
+            if quantized
+            else embed_tokens
+        )
+        self.model.fc = nn.Linear(_HIDDEN, _HIDDEN, bias=False)
+        self.model.fc.weight = mx.zeros((_HIDDEN, _HIDDEN))
+
+    def __call__(self, ids: mx.array) -> mx.array:
+        h = self.model.embed_tokens(ids)
+        h = h + self.model.fc(h)
+        return self.model.embed_tokens.as_linear(h)
+
+    def embedding_table(self) -> np.ndarray:
+        """Dequantized ``(vocab, hidden)`` table, read before LoRA wraps it."""
+        e = self.model.embed_tokens
+        if isinstance(e, nn.QuantizedEmbedding):
+            return np.array(
+                mx.dequantize(
+                    e.weight, e.scales, e.biases, group_size=e.group_size, bits=e.bits
+                )
+            )
+        return np.array(e.weight)
+
+
+def _embedding_adapter(
+    lora_id: int, *, vocab: int = _VOCAB
+) -> tuple[peft_loader_mod.LoadedLoRA, np.ndarray]:
+    """In-memory embedding LoRA and its scaled ``(vocab, hidden)`` delta table."""
+    rng = np.random.default_rng(lora_id)
+    a = rng.standard_normal((_RANK, vocab)).astype(np.float32)
+    b = rng.standard_normal((_HIDDEN, _RANK)).astype(np.float32)
+    scaling = 2.0
+    weights = peft_loader_mod.LoRALayerWeightsMLX(
+        module_name="model.embed_tokens",
+        rank=_RANK,
+        lora_a=mx.array(a),
+        lora_b=mx.array(b),
+        scaling=scaling,
+    )
+    adapter = peft_loader_mod.LoadedLoRA(
+        lora_id=lora_id, rank=_RANK, weights={"model.embed_tokens": weights}
+    )
+    return adapter, scaling * a.T @ b.T
+
+
+def _embedding_manager(model: nn.Module) -> model_manager_mod.MLXLoRAModelManager:
+    return model_manager_mod.MLXLoRAModelManager(
+        model=model,
+        lora_config=_lora_config_stub(
+            max_loras=2, max_lora_rank=_RANK, enable_embedding_modules=True
+        ),
+        dtype=mx.float32,
+    )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("explicit_targets", [False, True])
+def test_embedding_modules_require_opt_in(enabled, explicit_targets):
+    from vllm.config import LoRAConfig
+
+    model = _EmbeddingModel()
+    model.lm_head = nn.Linear(_HIDDEN, _VOCAB, bias=False)
+    base_embedding = model.model.embed_tokens
+    base_head = model.lm_head
+    manager = model_manager_mod.MLXLoRAModelManager(
+        model=model,
+        lora_config=LoRAConfig(
+            max_loras=1,
+            max_lora_rank=8,
+            enable_embedding_modules=enabled,
+            target_modules=["fc", "embed_tokens", "lm_head"]
+            if explicit_targets
+            else None,
+        ),
+        dtype=mx.float32,
+    )
+    if enabled or explicit_targets:
+        assert model.model.embed_tokens is not base_embedding
+        assert model.lm_head is not base_head
+        assert {"model.embed_tokens", "lm_head"} <= manager.modules.keys()
+    else:
+        assert model.model.embed_tokens is base_embedding
+        assert model.lm_head is base_head
+        assert set(manager.modules) == {"model.fc"}
+
+
+@pytest.mark.parametrize("quantized", [False, True], ids=["plain", "quantized"])
+def test_embedding_lora_applies_each_tokens_adapter(quantized: bool) -> None:
+    """The manager finds ``embed_tokens`` (MLX checkpoints quantize it), and each
+    token gets its own adapter's delta; the tied head stays the base projection."""
+    model = _EmbeddingModel(quantized=quantized)
+    table = model.embedding_table()
+    manager = _embedding_manager(model)
+    deltas = {}
+    for lora_id in (1, 2):
+        adapter, deltas[lora_id] = _embedding_adapter(lora_id)
+        manager.add_adapter(adapter)
+        manager.activate_adapter(lora_id)
+    token_ids = [5, 0, 3, 5]
+    index_mapping = (1, 1, 2, 0)
+    manager.set_adapter_mapping(
+        LoRAMapping(index_mapping=index_mapping, prompt_mapping=index_mapping)
+    )
+
+    logits = np.array(model(mx.array([token_ids])))[0]
+
+    h = table[token_ids] + np.stack(
+        [
+            deltas[lora_id][tid] if lora_id else np.zeros(_HIDDEN)
+            for tid, lora_id in zip(token_ids, index_mapping, strict=True)
+        ]
+    )
+    np.testing.assert_allclose(logits, h @ table.T, rtol=1e-4, atol=1e-3)
+
+
+def test_embedding_wrapper_exposes_the_base_weight_read_only() -> None:
+    """Some mlx_lm heads (e.g. llama4_text) read ``embed_tokens.weight``."""
+    model = _EmbeddingModel()
+    base = model.model.embed_tokens
+    _embedding_manager(model)
+    wrapper = model.model.embed_tokens
+
+    assert wrapper.weight is base.weight
+    assert type(wrapper).weight.fset is None
+
+
+def test_add_adapter_rejects_embedding_lora_for_a_different_vocab() -> None:
+    """Upstream refuses embedding LoRA sized for a resized vocabulary."""
+    manager = _embedding_manager(_EmbeddingModel())
+    adapter, _ = _embedding_adapter(1, vocab=_VOCAB + 2)
+
+    with pytest.raises(ValueError, match="Embedding LoRA weight shape mismatch"):
+        manager.add_adapter(adapter)
+    assert manager.list_adapters() == set()
+
+
+def test_manager_allocates_slots_before_the_first_activation() -> None:
+    """KV cache sizing reads the memory in use after LoRA setup, so the first
+    activation, even of a linear-only adapter, must not allocate the slots."""
+    vocab = 1 << 18
+    model = _EmbeddingModel(vocab=vocab)
+    mx.eval(model.parameters())
+    manager = _embedding_manager(model)
+    mx.synchronize()
+    after_setup = mx.get_active_memory()
+    fc = peft_loader_mod.LoRALayerWeightsMLX(
+        module_name="model.fc",
+        rank=_RANK,
+        lora_a=mx.ones((_RANK, _HIDDEN)),
+        lora_b=mx.ones((_HIDDEN, _RANK)),
+        scaling=1.0,
+    )
+    adapter = peft_loader_mod.LoadedLoRA(
+        lora_id=1, rank=_RANK, weights={"model.fc": fc}
+    )
+    manager.add_adapter(adapter)
+    manager.activate_adapter(1)
+    mx.synchronize()
+
+    embedding_slot_bytes = manager.lora_slots * _RANK * vocab * 4
+    assert mx.get_active_memory() - after_setup < embedding_slot_bytes // 4
+
+
 def test_add_adapter_rejects_ambiguous_suffix_match_before_cache_mutation() -> None:
     """If two adapter keys both suffix-match a wrapped module, fail loudly."""
     model = _TwoLinearModel()
     manager = model_manager_mod.MLXLoRAModelManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1),
-        max_num_seqs=1,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
 
@@ -1408,8 +1774,6 @@ def _make_worker_manager() -> worker_manager_mod.MetalWorkerLoRAManager:
     return worker_manager_mod.MetalWorkerLoRAManager(
         model=_TwoLinearModel(),
         lora_config=_lora_config_stub(max_loras=2, max_lora_rank=1),
-        max_num_seqs=2,
-        max_num_batched_tokens=4,
         dtype=mx.float32,
     )
 
@@ -1435,6 +1799,41 @@ def _active_fc1_lora_b(
 ) -> np.ndarray:
     slot = manager._mm.lora_index_to_id.index(lora_id)
     return np.array(manager._mm.modules["fc1"].lora_b_stacked[slot])[:, 0]
+
+
+@pytest.mark.parametrize("load_inplace", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_disabled_embedding_lora_weights_are_ignored_with_a_warning(
+    monkeypatch, caplog, enabled: bool, load_inplace: bool
+) -> None:
+    manager = worker_manager_mod.MetalWorkerLoRAManager(
+        model=_EmbeddingModel(),
+        lora_config=_lora_config_stub(
+            max_loras=1, max_lora_rank=_RANK, enable_embedding_modules=enabled
+        ),
+        dtype=mx.float32,
+    )
+    adapter, _ = _embedding_adapter(1)
+    adapter.weights["model.fc"] = peft_loader_mod.LoRALayerWeightsMLX(
+        module_name="model.fc",
+        rank=_RANK,
+        lora_a=mx.ones((_RANK, _HIDDEN)),
+        lora_b=mx.ones((_HIDDEN, _RANK)),
+        scaling=1.0,
+    )
+    _patch_loader(monkeypatch, {1: adapter})
+    if load_inplace:
+        manager.add_adapter(_stub_lora_request(1))
+    warned = (
+        "Ignoring weights for disabled embedding modules in LoRA adapter ID 1: "
+        "embed_tokens. Enable them with --enable-lora-embedding-modules."
+    )
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger=model_manager_mod.__name__):
+        assert manager.add_adapter(_stub_lora_request(1, load_inplace=load_inplace))
+
+    assert (warned in caplog.messages) is not enabled
 
 
 def test_worker_manager_empty_batch_deactivates_stale_adapters(monkeypatch) -> None:
@@ -1484,8 +1883,6 @@ def test_worker_manager_evicts_between_sequential_adapters(monkeypatch) -> None:
     manager = worker_manager_mod.MetalWorkerLoRAManager(
         model=_TwoLinearModel(),
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1, max_cpu_loras=1),
-        max_num_seqs=1,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
     adapters = {
@@ -1513,8 +1910,6 @@ def test_worker_manager_reloads_requested_adapter_after_cache_eviction(
     manager = worker_manager_mod.MetalWorkerLoRAManager(
         model=_TwoLinearModel(),
         lora_config=_lora_config_stub(max_loras=2, max_lora_rank=1, max_cpu_loras=2),
-        max_num_seqs=2,
-        max_num_batched_tokens=4,
         dtype=mx.float32,
     )
     adapters = {
@@ -1575,14 +1970,43 @@ def test_worker_manager_add_adapter_load_inplace_replaces_weights(
     np.testing.assert_array_equal(_active_fc1_lora_b(manager, 7), [5.0, 0.0])
 
 
-def test_worker_manager_failed_reload_preserves_inactive_adapter(monkeypatch) -> None:
+def test_runtime_prepare_step_does_not_reload_load_inplace_adapter(
+    monkeypatch,
+) -> None:
+    """load_inplace reloads once at add time; later steps must not re-read disk."""
+    rt = runtime_mod.MetalLoRARuntime()
+    rt._manager = _make_worker_manager()
+    fc1_a = np.array([[1.0, 0.0]], dtype=np.float32)
+    state = {
+        7: _make_adapter(
+            7, fc1_a=fc1_a, fc1_b=np.array([[3.0], [0.0]], dtype=np.float32)
+        )
+    }
+    _patch_loader(monkeypatch, state)
+    req = LoRARequest(
+        lora_name="a", lora_int_id=7, lora_path="/fake/adapter-7", load_inplace=True
+    )
+    assert rt.add_adapter(req) is True
+
+    # New weights on disk that nobody asked to load.
+    state[7] = _make_adapter(
+        7, fc1_a=fc1_a, fc1_b=np.array([[5.0], [0.0]], dtype=np.float32)
+    )
+    rt.prepare_step([(7, 1)])
+
+    np.testing.assert_array_equal(_active_fc1_lora_b(rt._manager, 7), [3.0, 0.0])
+    assert req.load_inplace is True
+
+
+@pytest.mark.parametrize("request_id", [7, 8], ids=["reload", "new-adapter"])
+def test_worker_manager_failed_activation_preserves_inactive_adapter(
+    monkeypatch, request_id: int
+) -> None:
     """Rejected activation must not replace a cached adapter's working weights."""
     model = _TwoLinearModel()
     manager = worker_manager_mod.MetalWorkerLoRAManager(
         model=model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1, max_cpu_loras=2),
-        max_num_seqs=1,
-        max_num_batched_tokens=2,
         dtype=mx.float32,
     )
     state = {
@@ -1597,14 +2021,17 @@ def test_worker_manager_failed_reload_preserves_inactive_adapter(monkeypatch) ->
     manager.add_adapter(_stub_lora_request(7))
     manager.add_adapter(_stub_lora_request(1))
     manager.pin_adapter(1)
-    state[7] = _make_adapter(
-        7,
+    state[request_id] = _make_adapter(
+        request_id,
         fc1_a=np.array([[1.0, 0.0]], dtype=np.float32),
         fc1_b=np.array([[5.0], [0.0]], dtype=np.float32),
     )
 
     with pytest.raises(RuntimeError, match="All resident LoRA slots are pinned"):
-        manager.add_adapter(_stub_lora_request(7, load_inplace=True))
+        manager.add_adapter(
+            _stub_lora_request(request_id, load_inplace=request_id == 7)
+        )
+    assert manager.list_adapters() == {1, 7}
 
     manager.remove_adapter(1)
     manager.set_active_adapters(
@@ -1813,8 +2240,6 @@ def test_hf_vlm_adapter_loads_on_text_backbone(
         lora_config=_lora_config_stub(
             max_loras=1, max_lora_rank=2, target_modules=["q_proj"]
         ),
-        max_num_seqs=1,
-        max_num_batched_tokens=4,
         dtype=mx.float32,
     )
 
@@ -1832,8 +2257,6 @@ def _make_encoder_manager() -> tuple[
     manager = model_manager_mod.MLXLoRAModelManager(
         model=language_model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1),
-        max_num_seqs=1,
-        max_num_batched_tokens=4,
         dtype=mx.float32,
         encoder=model_manager_mod.EncoderLoRATarget(module=encoder, prefix="visual."),
     )
@@ -1877,12 +2300,20 @@ def test_adapter_churn_does_not_accumulate_buffers_in_idle_encoder() -> None:
     alive, until Metal's live-buffer limit fails an allocation."""
     import gc
 
+    def live_bytes() -> int:
+        gc.collect()
+        mx.synchronize()
+        mx.clear_cache()
+        return mx.get_active_memory()
+
+    # Empty MLX's buffer cache before warmup so slot allocations do not borrow
+    # oversized cached buffers from earlier tests and later shrink to exact size.
+    live_bytes()
+
     language_model, encoder = _TwoLinearModel(), _TwoLinearModel()
     manager = model_manager_mod.MLXLoRAModelManager(
         model=language_model,
         lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1, max_cpu_loras=2),
-        max_num_seqs=1,
-        max_num_batched_tokens=4,
         dtype=mx.float32,
         encoder=model_manager_mod.EncoderLoRATarget(module=encoder, prefix="visual."),
     )
@@ -1903,17 +2334,11 @@ def test_adapter_churn_does_not_accumulate_buffers_in_idle_encoder() -> None:
                 )
                 mx.eval(language_model(x))  # text-only step: encoder idle
 
-    def live_bytes() -> int:
-        gc.collect()
-        mx.synchronize()
-        mx.clear_cache()
-        return mx.get_active_memory()
-
     churn(5)
     before = live_bytes()
     churn(100)
 
-    assert live_bytes() == before
+    assert live_bytes() <= before
 
 
 def test_manager_deactivation_clears_encoder_routing() -> None:
@@ -1989,9 +2414,41 @@ def test_runner_text_only_vlm_tower_connector_flag_has_no_effect(
     manager = model_manager_mod.MLXLoRAModelManager(
         model=_TwoLinearModel(),
         lora_config=lora_config,
-        max_num_seqs=1,
-        max_num_batched_tokens=4,
         dtype=mx.float32,
         encoder=encoder,
     )
     assert set(manager.modules) == {"fc1", "fc2"}
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_health_probe_after_lora_batch_preserves_adapter_routing(monkeypatch, fails):
+    from tests.stub_runner import make_stub_runner
+
+    model = _EmbeddingModel()
+    manager = worker_manager_mod.MetalWorkerLoRAManager(
+        model=model,
+        lora_config=_lora_config_stub(
+            max_loras=2, max_lora_rank=_RANK, enable_embedding_modules=True
+        ),
+        dtype=mx.float32,
+    )
+    adapter, _ = _embedding_adapter(1)
+    manager._add_and_activate(adapter)
+    mapping = LoRAMapping(index_mapping=(1, 1), prompt_mapping=(1, 1))
+    manager._mm.set_adapter_mapping(mapping)
+    ids = mx.array([[1, 2]])
+    expected = np.array(model(ids))
+    runner = make_stub_runner(model=model)
+    runner._lora._manager = manager
+    if fails:
+
+        def fail(_):
+            raise RuntimeError("probe failed")
+
+        monkeypatch.setattr(runner, "_dummy_forward_outputs", fail)
+        with pytest.raises(RuntimeError, match="probe failed"):
+            runner.probe_forward()
+    else:
+        runner.probe_forward()
+    np.testing.assert_array_equal(np.array(model(ids)), expected)
+    assert manager._mm._last_mapping == mapping

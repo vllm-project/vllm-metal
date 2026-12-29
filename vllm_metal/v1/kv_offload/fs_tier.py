@@ -10,13 +10,17 @@ list. Blocks sit under a ``.noindex`` directory so Spotlight skips them.
 from __future__ import annotations
 
 import collections
+import hashlib
+import json
 import os
 import shutil
 import stat
 import time
 from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
+from vllm.config.utils import hash_factors, normalize_value
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
@@ -34,7 +38,11 @@ from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 from vllm_metal.config import get_config
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
+    from vllm.v1.kv_offload.tiering.base import (
+        JobResult,
+        ParentContext,
+        TransferJob,
+    )
 
 logger = init_logger(__name__)
 
@@ -97,6 +105,32 @@ def layout_signature() -> str:
     return f"tq-{cfg.k_quant}-{cfg.v_quant}"
 
 
+def _weights_namespace(
+    gguf_weights_path: str | None, checkpoint_dir: str | None
+) -> str:
+    """Separate weights that upstream's mapper sees as the same model."""
+    if gguf_weights_path is None:
+        assert checkpoint_dir is not None  # set by ModelLifecycle.load
+        shards = []
+        for shard in Path(checkpoint_dir).glob("*.safetensors"):
+            try:
+                path = os.path.realpath(shard, strict=True)
+                st = os.stat(path)
+            except OSError as exc:
+                logger.warning("Skipping unreadable weight entry %s: %s", shard, exc)
+                continue
+            # No st_dev: macOS can renumber the same disk after a reboot.
+            shards.append((path, st.st_ino, st.st_size, st.st_ctime_ns))
+        identity = json.dumps(sorted(shards)).encode()
+        return "native-" + hashlib.sha256(identity).hexdigest()
+    path = os.path.realpath(gguf_weights_path, strict=True)
+    st = os.stat(path)
+    identity = json.dumps(
+        [path, st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns]
+    ).encode()
+    return "gguf-" + hashlib.sha256(identity).hexdigest()
+
+
 class MetalFileSystemTierManager(FileSystemTierManager):
     """``FileSystemTierManager`` with a store cap and LRU eviction.
 
@@ -109,23 +143,47 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     def __init__(
         self,
         offloading_spec,
-        primary_kv_view: memoryview,
+        parent_ctx: ParentContext,
         tier_type: str,
         root_dir: str,
         max_size_gib: float | None = None,
+        *,
+        gguf_weights_path: str | None = None,
+        checkpoint_dir: str | None = None,
+        hybrid_layout: str = "",
+        longrope_short: bool = False,
+        hf_overrides: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
         # The factory passes the class name; report "fs" like the CUDA path.
         tier_type = "fs"
         store_dir = prepare_root_dir(root_dir)
+        override_dir = ""
+        if hf_overrides:
+            factors = {k: normalize_value(v) for k, v in hf_overrides.items()}
+            override_dir = f"overrides-{hash_factors(factors)}"
         signature = layout_signature()
         if signature:
             store_dir = os.path.join(store_dir, signature)
-        _make_private_dir(store_dir)
-        if store_dir != root_dir:
-            logger.info("KV store blocks live under %s (Spotlight-excluded)", store_dir)
+        layout_dir = (
+            os.path.join(store_dir, hybrid_layout) if hybrid_layout else store_dir
+        )
+        _make_private_dir(layout_dir)
+        if layout_dir != root_dir:
+            logger.info(
+                "KV store blocks live under %s (Spotlight-excluded)", layout_dir
+            )
         super().__init__(
-            offloading_spec, primary_kv_view, tier_type, store_dir, **kwargs
+            offloading_spec,
+            parent_ctx,
+            tier_type=tier_type,
+            root_dir=os.path.join(
+                layout_dir,
+                "longrope-short" if longrope_short else "",
+                override_dir,
+                _weights_namespace(gguf_weights_path, checkpoint_dir),
+            ),
+            **kwargs,
         )
         # Scheduler-thread bookkeeping. Paths of in-flight jobs pin their files.
         # path -> (size, key); key is None if the path does not map back to one.
@@ -344,32 +402,41 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 continue
             # Upstream keeps the blocks loaded before a failure
             # (successful_keys); the rest are a miss.
-            n_loaded = len(load_paths)
             if not result.success:
-                n_loaded = len(result.successful_keys or ())
+                loaded = {
+                    self.file_mapper.get_file_name(key)
+                    for key in result.successful_keys or ()
+                }
                 # Upstream deletes a short-read file; stop counting it.
                 removed: list[OffloadKey] = []
-                for path in load_paths[n_loaded:]:
+                for path in load_paths:
                     if path in self._store_index and not os.path.exists(path):
                         size, key = self._store_index.pop(path)
                         self._store_bytes -= size
                         if key is not None:
                             removed.append(key)
                 self._on_removed(removed)
-            self._on_loaded(load_paths[:n_loaded])
+                load_paths = [path for path in load_paths if path in loaded]
+            self._on_loaded(load_paths)
         return results
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         paths = {self.file_mapper.get_file_name(key): key for key in job_metadata.keys}
         self._store_job_paths[job_metadata.job_id] = paths
-        # Make room first so the store never crosses the cap. Deduped files
-        # over-reserve by their size for one step.
         if self._max_store_bytes:
-            self._evict_to(self._max_store_bytes - len(paths) * self._block_size)
+            reserved_blocks = sum(
+                path not in self._store_index
+                for job_paths in self._store_job_paths.values()
+                for path in job_paths
+            )
+            self._evict_to(self._max_store_bytes - reserved_blocks * self._block_size)
         super().submit_store(job_metadata)
 
     def submit_load(self, job_metadata: TransferJob) -> None:
+        # vLLM claims a promotion's chunks on the load thread, so its keys
+        # are known only then. Pin every requested key until the job finishes;
+        # a key the claim drops only gets an LRU touch.
         self._load_job_paths[job_metadata.job_id] = [
-            self.file_mapper.get_file_name(key) for key in job_metadata.keys
+            self.file_mapper.get_file_name(key) for key in job_metadata.requested_keys
         ]
         super().submit_load(job_metadata)

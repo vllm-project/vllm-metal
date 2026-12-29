@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Live serve smoke for request sampling on the one-shot STT decode.
+"""Check Whisper sampling on a local PyTorch MPS server.
 
 Starts ``vllm serve <whisper-model>``, verifies /health and the served model,
 then transcribes one speech clip under several sampling params and one
@@ -15,7 +15,8 @@ engine and needs a local checkpoint.
 
 Run one vLLM process at a time:
 
-    python tools/stt_sampling_serve_smoke.py --audio /path/speech.wav
+    VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \\
+        python tools/stt_sampling_serve_smoke.py --audio /path/speech.wav
 """
 
 from __future__ import annotations

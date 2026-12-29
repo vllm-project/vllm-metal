@@ -10,7 +10,8 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheGroup, ManagerConfig
 
 from vllm_metal.attention.block_tables import build_block_tables
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
@@ -62,7 +63,7 @@ class AttentionCase:
         def kernel_view(array):
             return array.reshape(-1, kb, c.num_kv_heads, array.shape[-1])
 
-        out = get_ops().paged_attention_primitive(
+        out = get_ops().turboquant_paged_attention_primitive(
             q,
             kernel_view(c.key_caches[0]),
             kernel_view(c.value_caches[0]),
@@ -75,13 +76,12 @@ class AttentionCase:
             kb,
             max(self.ctx.context_lens),
             c.sliding_window_per_layer[0],
-            use_turboquant=True,
-            quant_type=c.k_quant,
+            kernel_view(c.key_scale_caches[0]),
+            kernel_view(c.value_scale_caches[0]),
+            kernel_view(c.key_zero_caches[0]),
+            get_v_centroids(c.v_bits),
+            c.k_quant,
             v_bits=c.v_bits,
-            key_scale_cache=kernel_view(c.key_scale_caches[0]),
-            value_scale_cache=kernel_view(c.value_scale_caches[0]),
-            key_zero_cache=kernel_view(c.key_zero_caches[0]),
-            v_centroids=get_v_centroids(c.v_bits),
             window_seqlen_q=self.ctx.verify_window_q,
             sinks=getattr(self.inner, "sinks", None),
         )
@@ -145,8 +145,16 @@ def build_case(
     record_kv_cache_layout(config.cache_config, KV_CACHE_LAYOUT)
     layout = get_kv_cache_config_from_groups(
         config,
-        [KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=spec)],
-        spec.page_size_bytes * pool_blocks,
+        [
+            KVCacheGroup(
+                kv_cache_specs=dict.fromkeys(["attn"], spec),
+                manager_config=ManagerConfig(
+                    FullAttentionManager, FullAttentionManager.Params()
+                ),
+                block_size=spec.block_size,
+            )
+        ],
+        num_blocks=pool_blocks,
     )
     layout.kv_cache_layout = config.cache_config.kv_cache_layout
     storage = KVCacheStorage(layout)

@@ -9,10 +9,7 @@ import os
 
 import pytest
 
-from tests.scheduler_helpers import (
-    assert_v2_model_runner,
-    track_preemptions_and_resumptions,
-)
+from tests.scheduler_helpers import track_preemptions_and_resumptions
 
 
 def _run_lookahead_lifecycle(prefix_caching, target_model="Qwen/Qwen3-0.6B"):
@@ -41,7 +38,7 @@ def _run_lookahead_lifecycle(prefix_caching, target_model="Qwen/Qwen3-0.6B"):
     proposer = runner._drafter
     stats = {"preemptions": 0, "resumptions": 0, "drafted": 0, "accepted": 0}
     released = set()
-    original_verify = runner._spec_decode_controller.verify_greedy
+    original_verify = runner._spec_decode_controller.verify
     original_release = proposer.release_requests
 
     def verify(logits, requests, segments):
@@ -83,9 +80,8 @@ def _run_lookahead_lifecycle(prefix_caching, target_model="Qwen/Qwen3-0.6B"):
         assert llm.reset_prefix_cache()
         free_before = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
 
-        assert_v2_model_runner(llm)
         track_preemptions_and_resumptions(scheduler, stats)
-        runner._spec_decode_controller.verify_greedy = verify
+        runner._spec_decode_controller.verify = verify
         proposer.release_requests = release
         for i, prompt in enumerate(prompts):
             engine.add_request(f"pressure-{i}", {"prompt_token_ids": prompt}, sampling)

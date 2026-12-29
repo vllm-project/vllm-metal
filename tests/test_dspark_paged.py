@@ -7,19 +7,20 @@ import mlx.core as mx
 import numpy as np
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheTensor,
-    UniformTypeKVCacheSpecs,
+    ManagerConfig,
 )
 
 from tests.test_dflash import _config, _torch_forward
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.v1.dflash_paged import DFlashPagedCache
-from vllm_metal.v1.dspark import DSparkConfig, DSparkModel
-from vllm_metal.v1.dspark_paged import DSparkPagedCache
+from vllm_metal.v1.spec_decode.block_draft_paged import BlockDraftPagedCache
+from vllm_metal.v1.spec_decode.dflash import dflash_spec
+from vllm_metal.v1.spec_decode.dspark import DSparkConfig, DSparkModel, dspark_spec
 
 
 def make_cache(
@@ -60,7 +61,7 @@ def make_cache(
     model.set_dtype(dtype)
     if quantized:
         model.quantize_draft_linears()
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=2,
         head_size=64,
@@ -73,7 +74,13 @@ def make_cache(
         KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_groups=[
-                KVCacheGroupSpec(layer_names=list(names), kv_cache_spec=spec)
+                KVCacheGroup(
+                    kv_cache_specs=dict.fromkeys(list(names), spec),
+                    manager_config=ManagerConfig(
+                        FullAttentionManager, FullAttentionManager.Params()
+                    ),
+                    block_size=spec.block_size,
+                )
             ],
             kv_cache_tensors=[
                 KVCacheTensor(
@@ -89,8 +96,8 @@ def make_cache(
     storage.tensors["target"].fill_(7)
     for name in names[1:]:
         storage.tensors[name].fill_(float("nan"))
-    return model, DSparkPagedCache(
-        model, storage, names[1:], max_model_len=max_model_len
+    return model, BlockDraftPagedCache(
+        dspark_spec(model), storage, names[1:], max_model_len=max_model_len
     )
 
 
@@ -141,8 +148,8 @@ def test_single_request_with_head_major_projections(
     table, anchor = [5, 2, 7, 1], mx.array([11])
     for length in (7, 17, 41):
         features = [mx.random.normal((1, length, 64)).astype(dtype) for _ in range(3)]
-        cache.write_context([f[0] for f in features], [(table, 0, length)])
-        actual = draft(anchor, [(table, length)])
+        cache.write_context([f[0] for f in features], [((table,), 0, length)])
+        actual = draft(anchor, [((table,), length)])
         hidden = _torch_forward(
             reference.backbone, reference.block_embeddings(anchor, width), features
         )
@@ -211,7 +218,7 @@ def _check_ragged_proposals(
                     for n in lengths
                 ]
             tails = features
-            spans = [(t, 0, n) for t, n in zip(tables, lengths, strict=True)]
+            spans = [((t,), 0, n) for t, n in zip(tables, lengths, strict=True)]
         else:
             # Only the anchor + accepted target rows become committed features.
             counts = [1, min(width + 1, 3)]
@@ -220,7 +227,7 @@ def _check_ragged_proposals(
                 for n in counts
             ]
             spans = [
-                (t, start, n)
+                ((t,), start, n)
                 for t, start, n in zip(tables, lengths, counts, strict=True)
             ]
             features = [
@@ -235,7 +242,9 @@ def _check_ragged_proposals(
             [mx.concatenate([f[i][0] for f in tails]) for i in range(3)], spans
         )
         anchors = mx.array([11 + step, 21 + step])
-        actual = draft(anchors, list(zip(tables, lengths, strict=True)))
+        actual = draft(
+            anchors, [((t,), n) for t, n in zip(tables, lengths, strict=True)]
+        )
         mx.eval(actual, *cache.storage.buffers)
         for row, feature in enumerate(features):
             anchor = anchors[row : row + 1]
@@ -307,10 +316,13 @@ def test_ragged_proposals_without_corrected_logits(draft_topk):
 def test_one_token_proposal_uses_one_lookahead_slot_at_page_boundary():
     model, cache = make_cache()
     features = [mx.random.normal((1, 15, 64)).astype(mx.float16) for _ in range(3)]
-    cache.write_context([f[0] for f in features], [([2], 0, 15)])
-    actual = cache.compile_draft(num_draft_tokens=1)(mx.array([4]), [([2], 15)])
+    cache.write_context([f[0] for f in features], [(([2],), 0, 15)])
+    actual = cache.compile_draft(num_draft_tokens=1)(mx.array([4]), [(([2],), 15)])
     mx.eval(actual, *cache.storage.buffers)
-    expected = model.draft(mx.array([4]), features, num_draft_tokens=1)
+    hidden = _torch_forward(
+        model.backbone, model.block_embeddings(mx.array([4]), 1), features
+    )
+    expected = model.greedy_proposal(mx.array(hidden).astype(mx.float16), mx.array([4]))
     np.testing.assert_allclose(
         np.array(actual[1].astype(mx.float32)),
         np.array(expected[1].astype(mx.float32)),
@@ -333,7 +345,9 @@ def test_one_token_proposal_uses_one_lookahead_slot_at_page_boundary():
 def test_invalid_lookahead_rejected_before_writing(width, blocks, length):
     _, cache = make_cache()
     with pytest.raises((ValueError, RuntimeError)):
-        cache.compile_draft(num_draft_tokens=width)(mx.array([4]), [(blocks, length)])
+        cache.compile_draft(num_draft_tokens=width)(
+            mx.array([4]), [((blocks,), length)]
+        )
     assert torch.all(cache.storage.tensors["target"] == 7)
     for name in ("dspark_layers.0.self_attn", "dspark_layers.1.self_attn"):
         assert torch.all(torch.isnan(cache.storage.tensors[name]))
@@ -342,7 +356,7 @@ def test_invalid_lookahead_rejected_before_writing(width, blocks, length):
 @pytest.mark.parametrize("width", [0, 8, True, 1.5])
 def test_invalid_width_rejected_before_compilation(width):
     _, cache = make_cache()
-    with pytest.raises(ValueError, match="width"):
+    with pytest.raises(ValueError, match="trained block_size"):
         cache.compile_draft(num_draft_tokens=width)
 
 
@@ -358,7 +372,7 @@ def test_invalid_candidate_limit_rejected_before_compilation(draft_topk):
 def test_feature_precision_rejected_before_any_cache_write():
     _, cache = make_cache()
     with pytest.raises(ValueError, match="precision"):
-        cache.write_context([mx.zeros((1, 64), dtype=mx.float32)] * 3, [([2], 0, 1)])
+        cache.write_context([mx.zeros((1, 64), dtype=mx.float32)] * 3, [(([2],), 0, 1)])
     for name in ("dspark_layers.0.self_attn", "dspark_layers.1.self_attn"):
         assert torch.all(torch.isnan(cache.storage.tensors[name]))
 
@@ -385,11 +399,18 @@ def test_compiled_block_replays_without_retracing_as_context_grows(
         features = [
             mx.random.normal((1, length, 64)).astype(mx.float16) for _ in range(3)
         ]
-        cache.write_context([f[0] for f in features], [(tables, 0, length)])
+        cache.write_context([f[0] for f in features], [((tables,), 0, length)])
         anchor = mx.array([step + 4])
-        result = draft(anchor, [(tables, length)])
+        result = draft(anchor, [((tables,), length)])
         mx.eval(result, *cache.storage.buffers)
-        expected = model.draft(anchor, features, num_draft_tokens=7)
+        hidden = _torch_forward(
+            model.backbone,
+            model.block_embeddings(anchor, 7),
+            features,
+            context_windows=windows or None,
+            causal_blocks=bool(windows),
+        )
+        expected = model.greedy_proposal(mx.array(hidden).astype(mx.float16), anchor)
         np.testing.assert_array_equal(np.array(result[0]), np.array(expected[0]))
         np.testing.assert_allclose(
             np.array(result[1].astype(mx.float32)),
@@ -400,14 +421,14 @@ def test_compiled_block_replays_without_retracing_as_context_grows(
     assert len(traces) == 1
 
 
-@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-@pytest.mark.parametrize("width", [1, 7])
 @pytest.mark.parametrize("windows", [(2048, 2048), (8, 2048), (None, 2048)])
 @pytest.mark.parametrize("causal", [False, True])
-def test_window_buckets_preserve_ragged_attention_during_growth_and_reuse(
-    monkeypatch, dtype, width, windows, causal
+def test_block_anchored_windows_preserve_ragged_attention_during_growth_and_reuse(
+    windows, causal
 ):
-    from vllm_metal.v1 import block_draft_paged
+    from vllm_metal.metal import get_ops
+
+    dtype, width = mx.float16, 7
 
     model, cache = make_cache(
         dtype,
@@ -417,62 +438,57 @@ def test_window_buckets_preserve_ragged_attention_during_growth_and_reuse(
     )
     tables = [list(range(1 + row, cache.cache.num_blocks, 2)) for row in range(2)]
     tables[1].reverse()
-    gathered_rows = []
-    gather = block_draft_paged.gather_kv
-
-    def record_gather(values, slots, *args):
-        gathered_rows.append(slots.size)
-        return gather(values, slots, *args)
-
-    monkeypatch.setattr(block_draft_paged, "gather_kv", record_gather)
+    ops = get_ops()
+    prev = ops._set_paged_dispatch_diagnostics(True)
     draft = cache.compile_draft(num_draft_tokens=width)
-    # Cross shape/reduction boundaries, then rewind into reused, poisoned pages.
-    for step, span in enumerate(
-        (24, 256, 257, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 2112, 24)
-    ):
-        lengths = (span - width, 17)
-        for name, tensor in cache.storage.tensors.items():
-            if name != "target":
-                tensor.fill_(float("nan"))
-        features = [
-            [mx.random.normal((1, length, 64)).astype(dtype) for _ in range(3)]
-            for length in lengths
-        ]
-        cache.write_context(
-            [mx.concatenate([row[i][0] for row in features]) for i in range(3)],
-            [(table, 0, n) for table, n in zip(tables, lengths, strict=True)],
-        )
-        anchors = mx.array([11, 12])
-        actual = draft(anchors, list(zip(tables, lengths, strict=True)))
-        mx.eval(actual, *cache.storage.buffers)
-        for row, feature in enumerate(features):
-            hidden = _torch_forward(
-                model.backbone,
-                model.block_embeddings(anchors[row : row + 1], width),
-                feature,
-                context_windows=windows,
-                causal_blocks=causal,
+    try:
+        # Cross the W=2048 window boundary, then rewind into reused, poisoned pages.
+        for span in (24, 2047, 2048, 2049, 2112, 24):
+            lengths = (span - width, 17)
+            for name, tensor in cache.storage.tensors.items():
+                if name != "target":
+                    tensor.fill_(float("nan"))
+            features = [
+                [mx.random.normal((1, length, 64)).astype(dtype) for _ in range(3)]
+                for length in lengths
+            ]
+            cache.write_context(
+                [mx.concatenate([row[i][0] for row in features]) for i in range(3)],
+                [((table,), 0, n) for table, n in zip(tables, lengths, strict=True)],
             )
-            expected = model.greedy_proposal(
-                mx.array(hidden).astype(dtype), anchors[row : row + 1]
+            anchors = mx.array([11, 12])
+            actual = draft(
+                anchors,
+                [((table,), n) for table, n in zip(tables, lengths, strict=True)],
             )
-            mx.eval(expected)
-            np.testing.assert_array_equal(
-                np.array(actual[0][row : row + 1]), np.array(expected[0])
-            )
-            tolerance = 0.04 if dtype == mx.bfloat16 else 0.006
-            for observed, wanted in zip(actual[1:], expected[1:], strict=True):
-                np.testing.assert_allclose(
-                    np.array(observed[row : row + 1].astype(mx.float32)),
-                    np.array(wanted.astype(mx.float32)),
-                    atol=tolerance,
-                    rtol=tolerance,
+            mx.eval(actual, *cache.storage.buffers)
+            for row, feature in enumerate(features):
+                hidden = _torch_forward(
+                    model.backbone,
+                    model.block_embeddings(anchors[row : row + 1], width),
+                    feature,
+                    context_windows=windows,
+                    causal_blocks=causal,
                 )
-        if step == 0:
-            # Short requests must not gather the entire trained 2K window.
-            assert gathered_rows and max(gathered_rows) <= 2 * 256
-        gathered_rows.clear()
-        assert torch.all(cache.storage.tensors["target"] == 7)
+                expected = model.greedy_proposal(
+                    mx.array(hidden).astype(dtype), anchors[row : row + 1]
+                )
+                mx.eval(expected)
+                np.testing.assert_array_equal(
+                    np.array(actual[0][row : row + 1]), np.array(expected[0])
+                )
+                tolerance = 0.04 if dtype == mx.bfloat16 else 0.006
+                for observed, wanted in zip(actual[1:], expected[1:], strict=True):
+                    np.testing.assert_allclose(
+                        np.array(observed[row : row + 1].astype(mx.float32)),
+                        np.array(wanted.astype(mx.float32)),
+                        atol=tolerance,
+                        rtol=tolerance,
+                    )
+            assert ops.last_paged_dispatch() == "tiled_prefill"
+            assert torch.all(cache.storage.tensors["target"] == 7)
+    finally:
+        ops._set_paged_dispatch_diagnostics(prev)
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
@@ -507,20 +523,24 @@ def test_binding_rejects_layers_that_cannot_share_one_block_table(drafter, layou
         layer_bytes = 12 * spec.page_size_bytes
         if layout == "separate_groups":
             groups = [
-                KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)
+                KVCacheGroup(
+                    kv_cache_specs=dict.fromkeys([name], spec),
+                    manager_config=ManagerConfig(
+                        FullAttentionManager, FullAttentionManager.Params()
+                    ),
+                    block_size=spec.block_size,
+                )
                 for name in names
             ]
         else:
             groups = [
-                KVCacheGroupSpec(
-                    layer_names=list(names),
-                    kv_cache_spec=UniformTypeKVCacheSpecs(
-                        block_size=16,
-                        kv_cache_specs={
-                            names[0]: spec,
-                            names[1]: replace(spec, dtype=torch.bfloat16),
-                        },
-                    ),
+                KVCacheGroup(
+                    kv_cache_specs={
+                        names[0]: spec,
+                        names[1]: replace(spec, dtype=torch.bfloat16),
+                    },
+                    manager_config=FullAttentionManager.config(),
+                    block_size=16,
                 )
             ]
         storage = KVCacheStorage(
@@ -547,7 +567,19 @@ def test_binding_rejects_layers_that_cannot_share_one_block_table(drafter, layou
                 storage.tensors[names[0]].data_ptr()
                 == storage.tensors[names[1]].data_ptr()
             )
-    binding = DSparkPagedCache if drafter == "dspark" else DFlashPagedCache
-    backbone = model if drafter == "dspark" else model.backbone
-    with pytest.raises(ValueError):
-        binding(backbone, storage, names, max_model_len=64)
+    draft_spec = (
+        dspark_spec(model) if drafter == "dspark" else dflash_spec(model.backbone)
+    )
+    if layout == "separate_groups":
+        from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+        from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
+
+        proposer = BlockDraftProposer(
+            draft_spec, num_draft_tokens=3, controller=SpeculativeDecodeController()
+        )
+        proposer.layer_names = names
+        with pytest.raises(ValueError, match="group_index count"):
+            proposer.bind_cache(storage, group_index=0, max_model_len=64)
+    else:
+        with pytest.raises(ValueError):
+            BlockDraftPagedCache(draft_spec, storage, names, max_model_len=64)

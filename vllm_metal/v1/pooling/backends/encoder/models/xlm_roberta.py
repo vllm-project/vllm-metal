@@ -8,6 +8,7 @@ from typing import Any
 
 from mlx_vlm.models.xlm_roberta import Model, ModelConfig
 
+from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.v1.pooling.backends.encoder.models.adapter import MLXVLMEncoderAdapter
 from vllm_metal.v1.pooling.backends.encoder.models.loading import (
     load_encoder_checkpoint,
@@ -17,7 +18,14 @@ from vllm_metal.v1.pooling.contract import LoadedEncoderBackend
 from vllm_metal.v1.pooling.validation import PoolingConfigView
 
 _MODEL_TYPES = frozenset({"xlm-roberta", "roberta"})
-_ARCHITECTURES = frozenset({"XLMRobertaModel", "RobertaModel"})
+_ARCHITECTURES = frozenset(
+    {
+        "XLMRobertaModel",
+        "RobertaModel",
+        "XLMRobertaForMaskedLM",
+        "RobertaForMaskedLM",
+    }
+)
 
 
 def supports_xlm_roberta_encoder(model_config: Any) -> bool:
@@ -31,6 +39,7 @@ def supports_xlm_roberta_encoder(model_config: Any) -> bool:
 
 def load_xlm_roberta_backend(
     model_config: Any,
+    hub: HubCache = DEFAULT_HUB_CACHE,
 ) -> LoadedEncoderBackend:
     hf_config = model_config.hf_config
     config = hf_config.to_dict()
@@ -49,7 +58,7 @@ def load_xlm_roberta_backend(
 
     args = ModelConfig.from_dict(config)
     model = Model(args)
-    load_encoder_checkpoint(model, model_config)
+    load_encoder_checkpoint(model, model_config, hub)
 
     encoder = MLXVLMEncoderAdapter(model)
     pooling_backend = MetalEncoderPoolingBackend(

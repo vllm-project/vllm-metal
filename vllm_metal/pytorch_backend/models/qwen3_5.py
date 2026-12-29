@@ -5,14 +5,10 @@ from functools import cache
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
-    causal_conv1d_fn_cpu,
-    causal_conv1d_update_torch,
-)
+from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import causal_conv1d_fn_cpu
 from vllm.utils.torch_utils import _resolve_layer_name
-from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_metal.pytorch_backend.mps_ops import gdn_linear_attention
+from vllm_metal.pytorch_backend.mps_ops import gdn_conv1d_update, gdn_linear_attention
 
 
 def _gating(a_log, dt_bias, a, b):
@@ -36,6 +32,9 @@ def _split_qkv(layer, qkv):
 
 
 def _gdn_core(layer, mixed_qkv, b, a, out, md):
+    # Prefill honors both, but the decode kernel computes a bias-free SiLU conv.
+    if layer.conv1d.bias is not None or layer.activation not in ("silu", "swish"):
+        raise RuntimeError("MPS GDN supports a bias-free SiLU convolution only")
     conv = layer.kv_cache[0]
     if not is_conv_state_dim_first():
         conv = conv.transpose(-1, -2)
@@ -50,19 +49,11 @@ def _gdn_core(layer, mixed_qkv, b, a, out, md):
     # their Q/K/V or touching output/state, so they cannot affect live rows.
     x = torch.empty_like(mixed_qkv[:num_tokens])
 
+    device_slots = (
+        slots[:num_requests].to(device=x.device, dtype=torch.int32).contiguous()
+    )
     if nd > 0:
-        idx = slots[:nd].long()
-        live = idx != PAD_SLOT_ID
-        idx = idx[live]
-        conv_state = conv[idx]
-        x[:ndt][live] = causal_conv1d_update_torch(
-            mixed_qkv[:ndt][live][..., None],
-            conv_state,
-            weight,
-            layer.conv1d.bias,
-            layer.activation,
-        )[..., 0]
-        conv[idx] = conv_state
+        gdn_conv1d_update(mixed_qkv[:ndt], conv, weight, device_slots[:nd], x[:ndt])
 
     if npf > 0:
         lo, hi = ndt, ndt + npt
@@ -97,7 +88,7 @@ def _gdn_core(layer, mixed_qkv, b, a, out, md):
         beta,
         ssm,
         loc[: num_requests + 1].to(device=x.device, dtype=torch.int32),
-        slots[:num_requests].to(device=x.device, dtype=torch.int32),
+        device_slots,
         out[:num_tokens],
         initial,
     )

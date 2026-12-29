@@ -280,6 +280,8 @@ def test_cli_requires_both_audits_and_preserves_the_report(
             "--draft",
             "test/draft" if hub_models else str(draft),
             "--audit-continuations",
+            "--additional-config",
+            '{"turboquant": true}',
             "--output-dir",
             str(output),
         ],
@@ -389,6 +391,7 @@ def test_cli_requires_both_audits_and_preserves_the_report(
     metadata = json.loads((output / "metadata.json").read_text())
     assert metadata["target"] == str(target)
     assert metadata["draft"] == str(draft)
+    assert metadata["additional_config"] == {"turboquant": True}
 
 
 def test_cli_rejects_duplicate_batch_sizes_before_starting_workers(
@@ -415,7 +418,17 @@ def test_cli_rejects_duplicate_batch_sizes_before_starting_workers(
     assert not (tmp_path / "results").exists()
 
 
-def test_cli_rejects_q4_for_other_drafting_methods(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "option",
+    [
+        ["--dspark-draft-quantization", "q4"],
+        ["--additional-config", '{"dspark_draft_quantization": "q4"}'],
+        ["--additional-config", "[]"],
+    ],
+)
+def test_cli_rejects_invalid_dflash_options_before_launch(
+    monkeypatch, tmp_path, option
+):
     from tools import check_parity as cli
 
     monkeypatch.setattr(
@@ -426,8 +439,7 @@ def test_cli_rejects_q4_for_other_drafting_methods(monkeypatch, tmp_path):
             "test/target",
             "--method",
             "dflash",
-            "--dspark-draft-quantization",
-            "q4",
+            *option,
             "--output-dir",
             str(tmp_path / "results"),
         ],
@@ -454,6 +466,7 @@ def test_q4_parity_option_only_applies_to_draft_worker(monkeypatch, tmp_path, wo
         draft_schedule=None,
         dspark_draft_topk=64,
         dspark_draft_quantization="q4",
+        additional_config={"turboquant": True},
         batch_size=[1, 4],
         output_dir=tmp_path,
         gpu_memory_utilization=0.25,
@@ -463,9 +476,10 @@ def test_q4_parity_option_only_applies_to_draft_worker(monkeypatch, tmp_path, wo
         pass
 
     def llm(**kwargs):
-        assert kwargs["additional_config"] == (
-            {"dspark_draft_quantization": "q4"} if worker == "dspark" else {}
-        )
+        expected = {"turboquant": True}
+        if worker == "dspark":
+            expected["dspark_draft_quantization"] = "q4"
+        assert kwargs["additional_config"] == expected
         raise ConfigCapturedError
 
     monkeypatch.setattr(vllm, "LLM", llm)
@@ -557,6 +571,7 @@ def test_duplicate_prompts_keep_their_own_internal_verification_rows(
             gpu_memory_utilization=0.25,
             dspark_draft_topk=None,
             dspark_draft_quantization=None,
+            additional_config={},
             audit_continuations=False,
         )
     )

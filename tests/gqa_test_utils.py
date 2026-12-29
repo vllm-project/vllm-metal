@@ -7,9 +7,11 @@ import mlx.core as mx
 import numpy as np
 
 from tools.attention_bench_utils import attention_tolerances
+from vllm_metal.attention.block_tables import build_block_tables
 from vllm_metal.metal import get_ops
 
 NUM_QUERY_HEADS, NUM_KV_HEADS, HEAD_SIZE, BLOCK_SIZE = 32, 8, 128, 16
+GQA_PARTITION_SIZE = 256
 
 
 def _primitive(
@@ -22,7 +24,6 @@ def _primitive(
     maximum,
     host_lengths,
     *,
-    gqa_disabled=False,
     max_decode_context_len=None,
 ):
     """Build an ordinary decode node without evaluating its lazy output."""
@@ -47,7 +48,6 @@ def _primitive(
         max_decode_context_len=(
             maximum if max_decode_context_len is None else max_decode_context_len
         ),
-        gqa_disabled=gqa_disabled,
         **routing,
     )
     return out
@@ -56,6 +56,61 @@ def _primitive(
 def _interleaved_table(n_blocks: int) -> list[int]:
     """Non-contiguous logical pages within a compact physical allocation."""
     return np.random.default_rng(715).permutation(n_blocks).tolist()
+
+
+def _mixed_inputs(
+    decode_lengths,
+    prefill_kv=2,
+    *,
+    geometry=(32, 8, 128, 16),
+    dtype=mx.bfloat16,
+    cache_block=None,
+):
+    """Decode rows followed by two prefill rows, with disjoint shuffled pages."""
+    q_heads, kv_heads, head, block = geometry
+    page_size = cache_block or block
+    lengths = [*decode_lengths, prefill_kv]
+    counts = [-(-n // page_size) for n in lengths]
+    order = _interleaved_table(sum(counts))
+    pages, offset = [], 0
+    for count in counts:
+        pages.append(order[offset : offset + count])
+        offset += count
+    tables, kernel_block = build_block_tables(pages, page_size)
+    assert kernel_block == block
+    shape = (sum(counts), page_size, kv_heads, head)
+    if cache_block is None:
+        key = mx.random.normal(shape).astype(dtype)
+        value = mx.random.normal(shape).astype(dtype)
+    else:
+        raw = mx.random.normal((*shape[:-1], 2 * head)).astype(dtype)
+        strides = (page_size * kv_heads * 2 * head, kv_heads * 2 * head, 2 * head, 1)
+        key = get_ops().as_strided(raw, shape, strides, 0)
+        value = get_ops().as_strided(raw, shape, strides, head)
+    rows = len(decode_lengths)
+    return {
+        "query": mx.random.normal((rows + 2, q_heads, head)).astype(dtype),
+        "key_cache": key,
+        "value_cache": value,
+        "num_kv_heads": kv_heads,
+        "scale": head**-0.5,
+        "softcap": 0.0,
+        "block_tables": tables,
+        "seq_lens": mx.array(lengths, mx.int32),
+        "cu_seqlens_q": mx.array([*range(rows + 1), rows + 2], mx.int32),
+        "block_size": block,
+        "max_seq_len": max(lengths),
+        "sliding_window": -1,
+        "num_decode_requests": rows,
+        "num_decode_tokens": rows,
+        "max_decode_context_len": max(decode_lengths),
+    }
+
+
+def _mixed_call(inputs, **overrides):
+    out = get_ops().paged_attention_primitive(**(inputs | overrides))
+    mx.eval(out)
+    return out
 
 
 def _assert_close(out: mx.array, ref: mx.array, dtype: mx.Dtype) -> None:
@@ -85,11 +140,6 @@ def _dispatch_family() -> str:
     return get_ops().last_paged_dispatch()
 
 
-def _assert_fallback() -> None:
-    # Existing occupancy routing chooses ps0 or ps512 depending on the GPU.
-    assert _dispatch_family() in {"per_token_ps0", "per_token_ps512"}
-
-
 def _grouped_paged_reference(
     *,
     query: mx.array,
@@ -101,6 +151,8 @@ def _grouped_paged_reference(
     scale: float,
     sliding_window: int | None = None,
     soft_cap: float = 0.0,
+    sinks: mx.array | None = None,
+    relative_bias: mx.array | None = None,
 ) -> mx.array:
     """FP32 attention without repeating K/V for each grouped query head.
 
@@ -150,13 +202,46 @@ def _grouped_paged_reference(
                 scores = soft_cap * mx.tanh(scores / soft_cap)
             query_positions = (kv_len - query_len + mx.arange(query_len))[:, None]
             key_positions = mx.arange(kv_len)[None, :]
+            if relative_bias is not None:
+                extent = relative_bias.shape[2]
+                distance = query_positions - key_positions
+                seq_bias = relative_bias[offset : offset + query_len].astype(mx.float32)
+                gathered = mx.take_along_axis(
+                    seq_bias,
+                    mx.broadcast_to(
+                        mx.clip(distance, 0, extent - 1)[:, None, :],
+                        (query_len, query_heads, kv_len),
+                    ),
+                    axis=2,
+                )
+                bias_term = mx.where(
+                    ((distance >= 0) & (distance < extent))[:, None, :], gathered, 0.0
+                )
+                scores = scores + bias_term.reshape(
+                    query_len, kv_heads, group, kv_len
+                ).transpose(1, 0, 2, 3)
             allowed = key_positions <= query_positions
             if sliding_window is not None:
                 allowed = allowed & (key_positions > query_positions - sliding_window)
             scores = mx.where(allowed[None, :, None, :], scores, float("-inf"))
-            probabilities = mx.softmax(scores, axis=-1).reshape(
-                kv_heads, query_len * group, kv_len
-            )
+            if sinks is not None:
+                seq_sinks = (
+                    mx.broadcast_to(
+                        sinks.astype(mx.float32)[None, :], (query_len, query_heads)
+                    )
+                    if sinks.ndim == 1
+                    else sinks[offset : offset + query_len].astype(mx.float32)
+                )
+                sink_col = seq_sinks.reshape(query_len, kv_heads, group, 1).transpose(
+                    1, 0, 2, 3
+                )
+                probabilities = mx.softmax(
+                    mx.concatenate([scores, sink_col], axis=-1), axis=-1
+                )[..., :kv_len].reshape(kv_heads, query_len * group, kv_len)
+            else:
+                probabilities = mx.softmax(scores, axis=-1).reshape(
+                    kv_heads, query_len * group, kv_len
+                )
             result = mx.einsum("krn,knd->krd", probabilities, values)
             outputs.append(
                 result.reshape(kv_heads, query_len, group, head_size)
@@ -178,7 +263,6 @@ def _run_primitive(
     num_decode_requests: int = -1,
     num_decode_tokens: int = 0,
     max_decode_context_len: int = 0,
-    gqa_disabled: bool = False,
     num_query_heads: int = NUM_QUERY_HEADS,
     num_kv_heads: int = NUM_KV_HEADS,
     head_size: int = HEAD_SIZE,
@@ -186,9 +270,11 @@ def _run_primitive(
     softcap: float = 0.0,
     sliding_window: int = -1,
     sink_value: float | None = None,
+    query_sinks: bool = False,
+    bias_extent: int = 0,
     turboquant: bool = False,
     native_reference: bool = False,
-    test_partition: int | None = None,
+    force_gqa: bool = False,
     gqa_lengths: list[int] | None = None,
 ) -> tuple[mx.array, mx.array]:
     mx.random.seed(seed)
@@ -221,17 +307,33 @@ def _run_primitive(
     for qlen in query_lens:
         cu.append(cu[-1] + qlen)
     cu_seqlens_q = mx.array(cu, dtype=mx.int32)
-    sinks = (
-        None
-        if sink_value is None
-        else mx.full((num_query_heads,), sink_value, dtype=mx.float32)
+    if query_sinks:
+        sinks = (
+            mx.random.normal((sum(query_lens), num_query_heads)).astype(mx.float32)
+            * 1.5
+        )
+    else:
+        sinks = (
+            None
+            if sink_value is None
+            else mx.full((num_query_heads,), sink_value, dtype=mx.float32)
+        )
+    relative_bias = (
+        (
+            mx.random.normal((sum(query_lens), num_query_heads, bias_extent)) * 0.5
+        ).astype(dtype)
+        if bias_extent > 0
+        else None
     )
     mx.eval(key_cache, value_cache, query, block_tables, kv_lens_arr, cu_seqlens_q)
 
     key_ref, value_ref = key_cache, value_cache
+    length_plan = (
+        get_ops().gqa_decode_length_plan(gqa_lengths)
+        if gqa_lengths is not None
+        else None
+    )
     quant_kwargs = {}
-    if gqa_lengths is not None:
-        quant_kwargs["gqa_length_plan"] = get_ops().gqa_decode_length_plan(gqa_lengths)
     if turboquant:
         from vllm_metal.attention.caches.turboquant import (
             get_v_centroids,
@@ -254,14 +356,13 @@ def _run_primitive(
                 "value_scale_cache": v_scale,
                 "key_zero_cache": k_zero,
                 "v_centroids": get_v_centroids(3),
-                "use_turboquant": True,
                 "quant_type": "q8_0",
                 "v_bits": 3,
             }
         )
         mx.eval(key_cache, value_cache, k_scale, k_zero, v_scale, key_ref, value_ref)
 
-    if test_partition is not None:
+    if force_gqa:
         out = get_ops()._gqa_paged_attention_for_test(
             query,
             key_cache,
@@ -271,7 +372,32 @@ def _run_primitive(
             kv_lens_arr,
             block_size,
             max_kv_len,
-            test_partition,
+            gqa_length_plan=length_plan,
+            sliding_window=sliding_window,
+            sinks=sinks,
+            relative_bias=relative_bias,
+            softcap=softcap,
+        )
+    elif turboquant:
+        out = get_ops().turboquant_paged_attention_primitive(
+            query,
+            key_cache,
+            value_cache,
+            num_kv_heads,
+            scale,
+            softcap,
+            block_tables,
+            kv_lens_arr,
+            cu_seqlens_q,
+            block_size,
+            max_kv_len,
+            sliding_window,
+            window_seqlen_q=window_seqlen_q,
+            num_decode_requests=num_decode_requests,
+            num_decode_tokens=num_decode_tokens,
+            max_decode_context_len=max_decode_context_len,
+            gqa_length_plan=length_plan,
+            sinks=sinks,
             **quant_kwargs,
         )
     else:
@@ -292,12 +418,12 @@ def _run_primitive(
             num_decode_requests=num_decode_requests,
             num_decode_tokens=num_decode_tokens,
             max_decode_context_len=max_decode_context_len,
-            gqa_disabled=gqa_disabled,
+            gqa_length_plan=length_plan,
             sinks=sinks,
-            **quant_kwargs,
+            relative_bias=relative_bias,
         )
     mx.eval(out)
-    if sinks is None and not native_reference:
+    if not native_reference:
         ref = _grouped_paged_reference(
             query=query,
             key_cache=key_ref,
@@ -308,9 +434,17 @@ def _run_primitive(
             scale=scale,
             sliding_window=None if sliding_window < 0 else sliding_window,
             soft_cap=softcap,
+            sinks=sinks,
+            relative_bias=relative_bias,
         )
     else:
-        assert query_lens == [1] and softcap == 0 and sliding_window < 0
+        assert (
+            query_lens == [1]
+            and softcap == 0
+            and sliding_window < 0
+            and relative_bias is None
+            and not query_sinks
+        )
         flat_k = key_cache[block_tables[0]].reshape(-1, num_kv_heads, head_size)
         flat_v = value_cache[block_tables[0]].reshape(-1, num_kv_heads, head_size)
         ref = mx.fast.scaled_dot_product_attention(

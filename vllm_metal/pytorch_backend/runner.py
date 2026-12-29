@@ -20,9 +20,11 @@ class MPSKVBlockZeroer:
     def zero_block_ids(self, block_ids):
         if not block_ids or not self.pages:
             return
-        indices = torch.tensor(block_ids, device="mps", dtype=torch.int64)
+        # MPS index_fill_ requires 32-bit offsets across the entire strided view.
+        unique_ids = dict.fromkeys(block_ids)
         for pages in self.pages:
-            pages.index_fill_(0, indices, 0)
+            for block_id in unique_ids:
+                pages[block_id].zero_()
 
 
 class MPSModelRunner(GPUModelRunner):
@@ -46,5 +48,17 @@ class MPSModelRunner(GPUModelRunner):
             self._dummy_run(min(16, self.max_num_tokens))
         torch.mps.synchronize()
 
+    def probe_forward(self):
+        try:
+            with set_current_vllm_config(self.vllm_config):
+                self._dummy_run(
+                    self.decode_query_len, uniform_decode=True, num_active_loras=0
+                )
+        finally:
+            self.kv_connector.set_disabled(False)
+
     def get_cache_block_size_bytes(self):
-        return sum(spec.page_size_bytes for spec in self.get_kv_cache_spec().values())
+        return sum(
+            layer.spec.page_size_bytes
+            for layer in self.get_kv_cache_layer_configs().values()
+        )

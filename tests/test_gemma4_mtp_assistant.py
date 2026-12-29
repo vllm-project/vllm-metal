@@ -11,7 +11,8 @@ from typing import Any
 
 import pytest
 
-from vllm_metal.v1.gemma4_mtp import (
+from vllm_metal.hub import HubCache
+from vllm_metal.v1.spec_decode.gemma4_mtp import (
     GEMMA4_MTP_DRAFT_ARCHITECTURES,
     GEMMA4_MTP_DRAFT_MODEL_TYPES,
     Gemma4MTPAssistantLoader,
@@ -513,6 +514,7 @@ def test_loader_wraps_local_custom_shards_for_mlx_lm(
     loader.load_if_needed(
         speculative_config=_speculative_config(),
         target_model_args=_target_args(),
+        hub=HubCache("/assistant-cache", "test-token"),
     )
 
     assert len(load_model_paths) == 1
@@ -554,13 +556,19 @@ def test_default_loader_downloads_custom_named_safetensors_shards(
     loader.load_if_needed(
         speculative_config=spec_config,
         target_model_args=_target_args(),
+        hub=HubCache("/assistant-cache", "test-token"),
     )
 
     assert len(load_model_paths) == 1
     assert snapshot_calls == [
         {
-            "args": ("google/gemma-4-assistant",),
+            "args": (),
             "kwargs": {
+                "repo_id": "google/gemma-4-assistant",
+                "cache_dir": "/assistant-cache",
+                "token": "test-token",
+                "local_files_only": False,
+                "ignore_patterns": None,
                 "revision": None,
                 "allow_patterns": [
                     "config.json",
@@ -761,7 +769,7 @@ def test_loader_passes_revision_and_keeps_cache_keys_separate() -> None:
 
 
 def test_model_args_preserve_text_config_vocab_size() -> None:
-    from vllm_metal.spec_decode.gemma4.model import Gemma4MTPAssistantModelArgs
+    from vllm_metal.v1.spec_decode.gemma4.model import Gemma4MTPAssistantModelArgs
 
     args = Gemma4MTPAssistantModelArgs(
         vocab_size=262144,
@@ -774,7 +782,7 @@ def test_model_args_preserve_text_config_vocab_size() -> None:
 
 
 def test_model_args_do_not_mutate_source_text_config() -> None:
-    from vllm_metal.spec_decode.gemma4.model import Gemma4MTPAssistantModelArgs
+    from vllm_metal.v1.spec_decode.gemma4.model import Gemma4MTPAssistantModelArgs
 
     text_config: dict[str, object] = {"hidden_size": 256}
 
@@ -790,7 +798,7 @@ def test_model_args_do_not_mutate_source_text_config() -> None:
 
 
 def test_model_rejects_missing_num_hidden_layers() -> None:
-    from vllm_metal.spec_decode.gemma4.model import (
+    from vllm_metal.v1.spec_decode.gemma4.model import (
         Gemma4MTPAssistantModel,
         Gemma4MTPAssistantModelArgs,
     )
@@ -805,7 +813,7 @@ def test_model_rejects_missing_num_hidden_layers() -> None:
 
 
 def test_model_rejects_conflicting_num_kv_shared_layers() -> None:
-    from vllm_metal.spec_decode.gemma4.model import (
+    from vllm_metal.v1.spec_decode.gemma4.model import (
         Gemma4MTPAssistantModel,
         Gemma4MTPAssistantModelArgs,
     )
@@ -823,7 +831,7 @@ def test_model_rejects_conflicting_num_kv_shared_layers() -> None:
 
 
 def test_model_normalizes_missing_per_layer_input_fields() -> None:
-    from vllm_metal.spec_decode.gemma4.model import (
+    from vllm_metal.v1.spec_decode.gemma4.model import (
         Gemma4MTPAssistantModel,
         Gemma4MTPAssistantModelArgs,
     )
@@ -853,7 +861,7 @@ def test_model_rejects_nonzero_per_layer_input_fields(
     field: str,
     value: int,
 ) -> None:
-    from vllm_metal.spec_decode.gemma4.model import (
+    from vllm_metal.v1.spec_decode.gemma4.model import (
         Gemma4MTPAssistantModel,
         Gemma4MTPAssistantModelArgs,
     )
@@ -873,7 +881,7 @@ def test_model_rejects_nonzero_per_layer_input_fields(
 def test_masked_embedding_returns_sparse_top_tokens() -> None:
     import mlx.core as mx
 
-    from vllm_metal.spec_decode.gemma4.model import Gemma4MTPMaskedEmbedding
+    from vllm_metal.v1.spec_decode.gemma4.model import Gemma4MTPMaskedEmbedding
 
     masked = Gemma4MTPMaskedEmbedding(
         hidden_size=2,
@@ -903,7 +911,7 @@ def test_masked_embedding_returns_sparse_top_tokens() -> None:
 def test_masked_embedding_uses_untied_lm_head_weight() -> None:
     import mlx.core as mx
 
-    from vllm_metal.spec_decode.gemma4.model import (
+    from vllm_metal.v1.spec_decode.gemma4.model import (
         Gemma4MTPAssistantModel,
         Gemma4MTPAssistantModelArgs,
     )

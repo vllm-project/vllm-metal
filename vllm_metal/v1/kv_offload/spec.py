@@ -64,6 +64,7 @@ def _metal_shared_region() -> Iterator[None]:
 class MetalTieringOffloadingSpec(TieringOffloadingSpec):
     """Host pool plus optional ``fs`` disk tiers, on Metal."""
 
+    _storage: KVCacheStorage | None = None
     _metal_worker: MetalKVOffloadWorker | None = None
 
     def __init__(self, config: OffloadingConfig):
@@ -81,27 +82,33 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
             cpu_page_size=self.cpu_page_size_per_worker,
         )
 
-    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
-        raise NotImplementedError(
-            "Metal builds its worker from KVCacheStorage via "
-            "MetalOffloadingConnector.register_kv_caches"
-        )
+    def bind_storage(self, storage: KVCacheStorage) -> None:
+        """Bind the storage the worker copies, before its tensors register."""
+        if self._storage is not None and self._storage is not storage:
+            raise RuntimeError("KV offloading worker is bound to another KV storage")
+        self._storage = storage
 
-    def get_metal_worker(self, storage: KVCacheStorage) -> MetalKVOffloadWorker:
+    @override
+    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+        """The bound storage's worker, resolving pointers in ``kv_caches``."""
+        if self._storage is None:
+            raise NotImplementedError(
+                "Metal builds its worker from KVCacheStorage via "
+                "MetalOffloadingConnector.register_kv_caches"
+            )
         if self._metal_worker is None:
             # Imported here so the scheduler side never imports mlx.
             from vllm_metal.v1.kv_offload.worker import MetalKVOffloadWorker
 
             self._metal_worker = MetalKVOffloadWorker(
-                storage,
+                self._storage,
+                kv_caches,
                 blocks_per_chunk=self.blocks_per_chunk,
                 num_cpu_chunks=self.num_chunks,
                 # One process, one worker rank (uni executor).
                 region=self._make_region(rank=0),
                 kv_bytes_per_chunk=self.kv_bytes_per_chunk,
             )
-        elif self._metal_worker.storage is not storage:
-            raise RuntimeError("KV offloading worker is bound to another KV storage")
         return self._metal_worker
 
     @override
@@ -120,8 +127,13 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
         """
         if self.num_chunks <= 0:
             return
-        tokens_per_chunk = self.tokens_per_block[0] * self.blocks_per_chunk
-        request_chunks = self.config.model.max_model_len // tokens_per_chunk
+        request_chunks = 0
+        for group in self.config.groups:
+            tokens_per_chunk = group.tokens_per_block * self.blocks_per_chunk
+            chunks = self.config.model.max_model_len // tokens_per_chunk
+            if group.sliding_window_size_in_chunks is not None:
+                chunks = min(chunks, group.sliding_window_size_in_chunks)
+            request_chunks += chunks
         if self.num_chunks >= request_chunks:
             return
         # Hundredths of a GiB, rounded up.

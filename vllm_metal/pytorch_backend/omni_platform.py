@@ -3,6 +3,7 @@
 
 import ctypes
 import os
+from functools import partial
 
 import psutil
 import torch
@@ -71,6 +72,9 @@ class MPSOmniPlatform(OmniPlatform, MetalPlatform):
     device_type = "mps"
     device_name = "mps"
     dist_backend = "gloo"
+    # Unknown names fall through to torch.mps, whose legacy Event class
+    # torch.Stream.wait_event rejects ("Unknown device").
+    Event = staticmethod(partial(torch.Event, device="mps"))
 
     @classmethod
     def get_omni_ar_worker_cls(cls):
@@ -115,6 +119,13 @@ class MPSOmniPlatform(OmniPlatform, MetalPlatform):
         torch.mps.synchronize()
 
     @classmethod
+    def init_diffusion_worker_vllm_config(cls, vllm_config):
+        from vllm_metal.pytorch_backend import fp8
+
+        del vllm_config
+        fp8.install()
+
+    @classmethod
     def get_diffusion_attn_backend_cls(
         cls, selected_backend, head_size, allow_trtllm_default=False
     ):
@@ -154,10 +165,15 @@ class MPSOmniPlatform(OmniPlatform, MetalPlatform):
             reset(os.getpid())
 
     @classmethod
+    def get_device_total_memory(cls, device_id: int = 0) -> int:
+        return torch.accelerator.get_memory_info(device_id)[1]
+
+    @classmethod
     def get_free_memory(cls, device=None):
-        return psutil.virtual_memory().available
+        return cls.get_device_memory(device)[0]
 
     @classmethod
     def get_device_memory(cls, device=None):
-        memory = psutil.virtual_memory()
-        return memory.available, memory.total
+        # MPS reports the remaining working set for this process.
+        free, total = torch.accelerator.get_memory_info(device)
+        return min(free, psutil.virtual_memory().available), total

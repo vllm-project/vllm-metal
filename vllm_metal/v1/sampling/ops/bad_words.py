@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Vendored verbatim from vllm b46907cce0f7 (== v0.33.0), Apache-2.0:
+# Vendored from vllm b46907cce0f7 (== v0.33.0), Apache-2.0:
 # vllm/v1/sample/ops/bad_words.py,
-# which vllm-project/vllm#63373 removes. No local modifications.
+# which vllm-project/vllm#63373 removes. Local change: drop unused
+# apply_bad_words_with_drafts.
 
 import torch
 
@@ -37,25 +38,3 @@ def apply_bad_words(
 ) -> None:
     for i, bad_words_ids in bad_words_token_ids.items():
         _apply_bad_words_single_batch(logits[i], bad_words_ids, past_tokens_ids[i])
-
-
-def apply_bad_words_with_drafts(
-    logits: torch.Tensor,
-    bad_words_token_ids: dict[int, list[list[int]]],
-    past_tokens_ids: list[list[int]],
-    num_draft_tokens: list[int],
-) -> None:
-    start_idx = 0
-    remaining = len(bad_words_token_ids)
-    for i, n in enumerate(num_draft_tokens):
-        if (bad_words_ids := bad_words_token_ids.get(i)) is not None:
-            for draft_idx in range(start_idx, start_idx + n):
-                _apply_bad_words_single_batch(
-                    logits[draft_idx],
-                    bad_words_ids,
-                    past_tokens_ids[draft_idx],
-                )
-            remaining -= 1
-            if not remaining:
-                break
-        start_idx += n

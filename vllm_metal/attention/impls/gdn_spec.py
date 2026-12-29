@@ -254,6 +254,7 @@ def _rescan_layer_to_accepted(
             slot_ids=slot_ids,
             output_dtype=layer_stash.q.dtype,
             threadgroup_dv=layer_stash.decode_threadgroup_dv,
+            defer_state_update=True,
         )
         rescan = lazy.try_recurrent_decode(request)
     if rescan is None:

@@ -158,6 +158,3 @@ vllm_metal/pytorch_backend/*.sha256
 *.bin
 *.safetensors
 *.gguf
-
-# Docs assets fetched at build time
-docs/assets/logos/
