@@ -33,6 +33,38 @@ if TYPE_CHECKING:
     from vllm_metal.v1.kv_offload.worker import MetalKVOffloadWorker
 
 
+def _preserve_fs_backpressure_defaults(tier: dict[str, Any]) -> None:
+    """Seed ``fs`` backpressure defaults before rewriting ``type``."""
+    bp_config = tier.get("backpressure")
+    if not isinstance(bp_config, dict):
+        return
+    bp_cls_name = bp_config.get("backpressure_cls")
+    if not bp_cls_name:
+        return
+
+    from vllm.v1.kv_offload.base import Locality
+    from vllm.v1.kv_offload.tiering.factory import _import_class
+
+    locality = tier.get("locality")
+    if locality is not None:
+        try:
+            locality = Locality(locality)
+        except ValueError:
+            # Let SecondaryTierFactory raise on invalid locality values.
+            return
+    try:
+        detector_cls = _import_class(bp_cls_name)
+    except (ImportError, AttributeError, ValueError):
+        # Let SecondaryTierFactory report invalid detector classes.
+        return
+    defaults = detector_cls.default_config("fs", locality=locality)
+    if defaults:
+        merged = bp_config.copy()
+        for key, value in defaults.items():
+            merged.setdefault(key, value)
+        tier["backpressure"] = merged
+
+
 def route_fs_tiers_to_metal(extra_config: dict[str, Any]) -> None:
     """Point ``fs`` tier configs at the Metal subclass, in place.
 
@@ -40,6 +72,7 @@ def route_fs_tiers_to_metal(extra_config: dict[str, Any]) -> None:
     """
     for tier in extra_config.get("secondary_tiers") or []:
         if isinstance(tier, dict) and tier.get("type") == "fs":
+            _preserve_fs_backpressure_defaults(tier)
             tier["type"] = "MetalFileSystemTierManager"
             tier["module_path"] = "vllm_metal.v1.kv_offload.fs_tier"
 

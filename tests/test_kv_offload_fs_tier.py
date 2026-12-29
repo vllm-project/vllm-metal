@@ -176,6 +176,51 @@ def test_fs_tier_config_routes_to_metal_class() -> None:
     assert "MetalFileSystemTierManager" not in SecondaryTierFactory._registry
 
 
+def test_fs_tier_routing_preserves_backpressure_defaults() -> None:
+    from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
+
+    default_bp = {"backpressure_cls": "EMABackpressureDetector"}
+    override_bp = {
+        "backpressure_cls": "EMABackpressureDetector",
+        "failure_threshold": 5,
+    }
+    disabled_bp = {
+        "backpressure_cls": "EMABackpressureDetector",
+        "failure_threshold": None,
+    }
+    extra = {
+        "secondary_tiers": [
+            {"type": "fs", "root_dir": "/tmp/unused", "backpressure": default_bp},
+            {"type": "fs", "root_dir": "/tmp/unused", "backpressure": override_bp},
+            {"type": "fs", "root_dir": "/tmp/unused", "backpressure": disabled_bp},
+            {
+                "type": "fs",
+                "root_dir": "/tmp/unused",
+                "locality": "remote",
+                "backpressure": {"backpressure_cls": "EMABackpressureDetector"},
+            },
+        ]
+    }
+    route_fs_tiers_to_metal(extra)
+    t_default, t_override, t_disabled, t_remote = extra["secondary_tiers"]
+    assert (
+        t_default["backpressure"]["failure_threshold"]
+        == EMABackpressureDetector.DEFAULT_FAILURE_THRESHOLD
+    )
+    assert t_default["backpressure"] is not default_bp
+    assert "failure_threshold" not in default_bp
+    assert t_override["backpressure"]["failure_threshold"] == 5
+    assert t_disabled["backpressure"]["failure_threshold"] is None
+    assert (
+        t_remote["backpressure"]["high_water_s"]
+        == EMABackpressureDetector.NETWORK_HIGH_WATER_S
+    )
+    assert (
+        t_remote["backpressure"]["failure_threshold"]
+        == EMABackpressureDetector.DEFAULT_FAILURE_THRESHOLD
+    )
+
+
 def test_metal_region_swapped_only_within_scope() -> None:
     original = tiering_spec_module.SharedOffloadRegion
     assert original is not MetalSharedOffloadRegion
