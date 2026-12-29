@@ -2,6 +2,7 @@
 """Tests for the Metal fs secondary tier (vllm_metal/v1/kv_offload/fs_tier.py)."""
 
 import hashlib
+import json
 import os
 import stat
 import threading
@@ -235,6 +236,23 @@ def test_blocks_round_trip_through_disk(tmp_path: Path) -> None:
         np.testing.assert_array_equal(pool[1], pool[0])
     finally:
         tier.shutdown()
+
+
+def test_restart_invalidates_changed_indexed_shard(tmp_path: Path) -> None:
+    shard = tmp_path / "parts" / "model.safetensors"
+    shard.parent.mkdir()
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"weight": "parts/model.safetensors"}})
+    )
+    key = _key(b"same prompt")
+    for weights in (b"first", b"second"):
+        shard.write_bytes(weights)
+        tier = _tier(tmp_path, weight_variant="mlx-vlm-bf16")
+        try:
+            assert _lookup(tier, key, ReqContext(req_id="probe")) is LookupResult.MISS
+            _store_keys(tier, [key])
+        finally:
+            tier.shutdown()
 
 
 @pytest.mark.parametrize("checkpoint", ["gguf", "safetensors"])
@@ -580,8 +598,9 @@ def test_store_cap_seeds_from_a_previous_run(tmp_path: Path) -> None:
         ({"hybrid_layout": "old-layout"}, {"hybrid_layout": "new-layout"}),
         ({}, {"longrope_short": True}),
         ({}, {"hf_overrides": {"rms_norm_eps": 0.5}}),
+        ({"weight_variant": "mlx-vlm-bf16"}, {"weight_variant": "mlx-vlm-mxfp8"}),
     ],
-    ids=["hybrid", "longrope", "hf_overrides"],
+    ids=["hybrid", "longrope", "hf_overrides", "weight_variant"],
 )
 def test_layout_change_keeps_previous_files_under_the_cap(
     tmp_path: Path, old: dict[str, object], new: dict[str, object]

@@ -36,6 +36,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 
 from vllm_metal.config import get_config
+from vllm_metal.utils import indexed_shard_names
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.tiering.base import (
@@ -106,13 +107,23 @@ def layout_signature() -> str:
 
 
 def _weights_namespace(
-    gguf_weights_path: str | None, checkpoint_dir: str | None
+    gguf_weights_path: str | None,
+    checkpoint_dir: str | None,
+    weight_variant: str | None = None,
 ) -> str:
     """Separate weights that upstream's mapper sees as the same model."""
     if gguf_weights_path is None:
         assert checkpoint_dir is not None  # set by ModelLifecycle.load
+        root = Path(checkpoint_dir)
+        files = set(root.glob("*.safetensors"))
+        index = root / "model.safetensors.index.json"
+        # Preserve existing cache paths for loaders without a weight variant.
+        # The index can select nested shards or change the active subset.
+        if weight_variant is not None and index.is_file():
+            files.add(index)
+            files.update(root / name for name in indexed_shard_names(index))
         shards = []
-        for shard in Path(checkpoint_dir).glob("*.safetensors"):
+        for shard in files:
             try:
                 path = os.path.realpath(shard, strict=True)
                 st = os.stat(path)
@@ -121,7 +132,10 @@ def _weights_namespace(
                 continue
             # No st_dev: macOS can renumber the same disk after a reboot.
             shards.append((path, st.st_ino, st.st_size, st.st_ctime_ns))
-        identity = json.dumps(sorted(shards)).encode()
+        shards.sort()
+        identity = json.dumps(
+            shards if weight_variant is None else [weight_variant, shards]
+        ).encode()
         return "native-" + hashlib.sha256(identity).hexdigest()
     path = os.path.realpath(gguf_weights_path, strict=True)
     st = os.stat(path)
@@ -150,6 +164,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         *,
         gguf_weights_path: str | None = None,
         checkpoint_dir: str | None = None,
+        weight_variant: str | None = None,
         hybrid_layout: str = "",
         longrope_short: bool = False,
         hf_overrides: dict[str, Any] | None = None,
@@ -181,7 +196,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 layout_dir,
                 "longrope-short" if longrope_short else "",
                 override_dir,
-                _weights_namespace(gguf_weights_path, checkpoint_dir),
+                _weights_namespace(gguf_weights_path, checkpoint_dir, weight_variant),
             ),
             **kwargs,
         )
