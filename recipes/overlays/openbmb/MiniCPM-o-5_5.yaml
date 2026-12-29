@@ -1,0 +1,78 @@
+meta:
+  date_updated: "2026-12-29"
+  hardware:
+    apple_64gb: supported
+  default_variant:
+    apple_64gb: metal_awq
+  supported_variants:
+    apple_64gb: [metal_awq, metal_gptq]
+
+variants:
+  metal_awq: &metal
+    label: Metal AWQ (4-bit)
+    model_id: openbmb/MiniCPM-o-5_5-AWQ
+    precision: awq
+    description: Full-duplex speech on one 64 GB Mac with 4-bit experts and an 8K context.
+    # 22.42 GiB of weights plus 20% headroom, rounded up in decimal GB.
+    vram_minimum_gb: 29
+    supported_hardware: [apple_64gb]
+    supported_frontends: [python]
+    supported_features: []
+    install:
+      docker: false
+      pip:
+        note: &prerequisites >-
+          Start in the vllm-metal repository root with an active Omni environment
+          on Apple Silicon. The default versions predate 5.5. Use a macOS vLLM
+          build with PR #76852 and vLLM-Omni with PR #12930. Run setup once
+          and start the server from the resulting directory.
+        command: |
+          python tools/minicpmo_5_5/prepare.py .cache/minicpmo-5.5-awq --quantization AWQ &&
+          cd .cache/minicpmo-5.5-awq &&
+          mkdir openbmb && ln -s ../model openbmb/MiniCPM-o-5_5-AWQ
+    base_args:
+      - --served-model-name
+      - minicpmo55
+      - --deploy-config
+      - ../../vllm_metal/pytorch_backend/deploy/minicpmo_5_5_mps.yaml
+      - --host
+      - "127.0.0.1"
+      - --stage-init-timeout
+      - "600"
+      - --init-timeout
+      - "780"
+    extra_env:
+      VLLM_METAL_BACKEND: mps
+      PYTORCH_ENABLE_MPS_FALLBACK: "0"
+      PYTHONPATH: "$PWD/decoder:$PYTHONPATH"
+  metal_gptq:
+    <<: *metal
+    label: Metal GPTQ (4-bit)
+    model_id: openbmb/MiniCPM-o-5_5-GPTQ
+    precision: gptq
+    install:
+      docker: false
+      pip:
+        note: *prerequisites
+        command: |
+          python tools/minicpmo_5_5/prepare.py .cache/minicpmo-5.5-gptq --quantization GPTQ &&
+          cd .cache/minicpmo-5.5-gptq &&
+          mkdir openbmb && ln -s ../model openbmb/MiniCPM-o-5_5-GPTQ
+
+notes:
+  - title: Full-duplex speech on Apple Silicon
+    when:
+      hardware: [apple_64gb]
+      variants: [metal_awq, metal_gptq]
+    body: |
+      - Follow the [Metal setup guide](https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#minicpm-o-55-experimental)
+        to check both prerequisites. Setup prepares the 4-bit weights and a private
+        copy of the speech decoder. Keep the Hugging Face cache available.
+      - On restart, return to `.cache/minicpmo-5.5-awq` or `.cache/minicpmo-5.5-gptq`
+        under the repository root. The local model link makes the server load
+        the prepared checkpoint instead of downloading the original export.
+      - Use the [Metal duplex client](https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#minicpm-o-45)
+        with port `8099` and model `minicpmo55`. For live conversations, keep
+        sending audio, including silence, while the assistant speaks.
+      - Two clients can connect at once. Use one active conversation for
+        smoother playback.
