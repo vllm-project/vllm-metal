@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -16,24 +17,19 @@ from mlx_vlm.speculative.drafters.qwen3_5_mtp.qwen3_5_mtp import (
     Qwen3_5MTPDraftModel,
 )
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheConfig,
-    KVCacheGroup,
-    KVCacheTensor,
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_config_from_groups,
+    get_kv_cache_groups,
 )
 
+from tests.stub_runner import _grouping_config, make_gdn_hybrid_plan, make_stub_runner
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.v1.cache_policy import ModelCachePolicy
-from vllm_metal.v1.spec_decode import (
-    PagedDecodeSegment,
-    SpeculativeDecodeController,
-)
+from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+from vllm_metal.v1.spec_decode import PagedDecodeSegment
 from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 from vllm_metal.v1.spec_decode.qwen_mtp import (
     QwenMTPAdapter,
-    _validate_target_dims,
+    build_qwen_mtp_proposer,
 )
 from vllm_metal.v1.spec_decode.target_dependent_ar import TargetDependentARProposer
 
@@ -92,86 +88,76 @@ def _drafter() -> Qwen3_5MTPDraftModel:
     return drafter
 
 
-def _storage(
-    layer_names: Sequence[str] = ("layers.3.self_attn", "mtp_layers.0.self_attn"),
-) -> KVCacheStorage:
-    spec = AttentionSpec(
-        block_size=BLOCK_SIZE,
-        num_kv_heads=NUM_KV_HEADS,
-        head_size=HEAD_DIM,
-        dtype=TORCH_DTYPE,
-    )
-    names = list(layer_names)
-    page_bytes = spec.page_size_bytes
-    layer_bytes = NUM_BLOCKS * page_bytes
-    config = KVCacheConfig(
-        num_blocks=NUM_BLOCKS,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=len(names) * layer_bytes,
-                layers=names,
-                block_stride=page_bytes,
-                layer_stride=layer_bytes,
-            )
-        ],
-        kv_cache_groups=[
-            KVCacheGroup.from_layers(
-                {name: FullAttentionManager.layer_config(spec) for name in names}
-            )
-        ],
-        kv_cache_layout="LBNHC",
-    )
-    return KVCacheStorage(config)
-
-
-def _proposer(
-    *,
-    merge_verify_windows: bool = True,
-    runner_groups: tuple[int, ...] = (0,),
-    ineligible: set[str] | None = None,
-) -> tuple[TargetDependentARProposer, Qwen3_5MTPDraftModel, KVCacheStorage]:
+def _proposer() -> tuple[
+    TargetDependentARProposer, Qwen3_5MTPDraftModel, KVCacheStorage
+]:
     drafter = _drafter()
-    storage = _storage()
-    runner = SimpleNamespace(
-        kv_cache_dtype=DTYPE,
-        cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
-        _paged_scheduler_group_indices=runner_groups,
-        merge_verify_windows=merge_verify_windows,
+    config = _grouping_config(BLOCK_SIZE, NUM_BLOCKS)
+    config.cache_config.enable_prefix_caching = False
+    config.cache_config.mamba_block_size = MAX_MODEL_LEN
+    config.cache_config.mamba_page_size_padded = (
+        2 * BLOCK_SIZE * NUM_KV_HEADS * HEAD_DIM * TORCH_DTYPE.itemsize
     )
-    blocked = ineligible if ineligible is not None else set()
-
-    class _Controller(SpeculativeDecodeController):
-        def can_draft(self, request_state, sampled_ids) -> bool:
-            if getattr(request_state, "_req_id", None) in blocked:
-                return False
-            return super().can_draft(request_state, sampled_ids)
-
+    runner = make_stub_runner(
+        is_hybrid=True,
+        num_layers=4,
+        num_kv_heads=NUM_KV_HEADS,
+        head_dim=HEAD_DIM,
+        kv_cache_dtype=DTYPE,
+        cache_config=config.cache_config,
+        hybrid_runtime_plan=make_gdn_hybrid_plan(
+            4,
+            [3],
+            conv_kernel_dim=4,
+            conv_dim=128,
+            num_v_heads=4,
+            value_head_dim=16,
+            key_head_dim=16,
+            state_dtypes=(TORCH_DTYPE, torch.float32),
+        ),
+    )
+    runner.model_config.max_model_len = MAX_MODEL_LEN
+    runner.vllm_config.speculative_config = SimpleNamespace(
+        method="mtp",
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
+        ),
+    )
     proposer = TargetDependentARProposer(
         adapter=QwenMTPAdapter(drafter),
-        runner=runner,  # type: ignore[arg-type]
-        controller=_Controller(),
+        runner=runner,
+        controller=runner._spec_decode_controller,
     )
-    proposer.bind_cache(storage, group_index=(0,), max_model_len=MAX_MODEL_LEN)
-    return proposer, drafter, storage
+    runner._drafter = proposer
+    layers = runner.get_kv_cache_layer_configs()
+    assert layers["mtp_layers.0.self_attn"].is_draft
+    assert layers["mtp_layers.0.self_attn"].spec == layers["layers.3.self_attn"].spec
+    groups = get_kv_cache_groups(config, layers)
+    cache = get_kv_cache_config_from_groups(config, groups, num_blocks=NUM_BLOCKS)
+    cache.kv_cache_layout = "LBNHC"
+    # The target is a stub. Bind the real MTP layer through the hybrid cache path.
+    with patch.object(HybridPagedAttentionRuntime, "patch_model", return_value=0):
+        runner.initialize_kv_cache(cache)
+    return proposer, drafter, runner.paged_attention_runtime.storage
 
 
 def _request(
-    req_id: str,
     token_ids: Sequence[int],
     blocks: Sequence[int],
     *,
+    min_tokens: int = 0,
     max_tokens: int | None = None,
     generated_tokens: int = 1,
     structured: bool = False,
 ) -> SimpleNamespace:
     return SimpleNamespace(
-        _req_id=req_id,
         token_ids=list(token_ids),
         block_ids=[list(blocks)],
         generated_tokens=generated_tokens,
         sampling_params=SamplingParams(
             temperature=0.0,
             max_tokens=max_tokens,
+            min_tokens=min_tokens,
             structured_outputs=(
                 StructuredOutputsParams(json={"type": "object"}) if structured else None
             ),
@@ -185,7 +171,6 @@ def _ctx(
     requests: dict[str, SimpleNamespace],
     decode: Sequence[tuple[str, int, Sequence[int], Sequence[int]]] = (),
     prefill: Sequence[tuple[str, int, Sequence[int], str, int]] = (),
-    k: int = K,
     draft_caps: dict[str, int] | None = None,
 ) -> ProposeContext:
     decode_reqs: list[tuple[str, SimpleNamespace]] = []
@@ -238,7 +223,7 @@ def _ctx(
         request_states=requests,  # type: ignore[arg-type]
         cu_seqlens=cu_seqlens,
         num_decode_segments=len(decode_segments),
-        num_speculative_tokens=k,
+        num_speculative_tokens=K,
         finished_req_ids=set(),
         draft_caps=draft_caps,
     )
@@ -321,18 +306,13 @@ def _hidden(num_positions: int, seed: int) -> mx.array:
     ).astype(DTYPE)
 
 
-@pytest.mark.parametrize("merge_verify_windows", [True, False])
-def test_chunked_prefill_and_verify_match_dense_reference(
-    merge_verify_windows: bool,
-) -> None:
-    """Chunked prefill, partial accept, full accept, and zero accept match dense AR."""
-    proposer, drafter, storage = _proposer(merge_verify_windows=merge_verify_windows)
+def test_chunked_prefill_and_verify_match_dense_reference() -> None:
+    proposer, drafter, storage = _proposer()
     prompt = [5, 11, 23, 7, 19, 3, 29, 13, 17, 2]
     all_hidden = _hidden(24, seed=1)
     blocks = [0, 1, 2]
 
-    # Intermediate chunk [0:6] writes shifted KV and returns None.
-    req = _request("r0", prompt, blocks, generated_tokens=0)
+    req = _request(prompt, blocks, generated_tokens=0)
     assert (
         proposer.propose(
             _ctx(
@@ -344,7 +324,6 @@ def test_chunked_prefill_and_verify_match_dense_reference(
         is None
     )
 
-    # Final chunk [6:10] samples token 31 -> drafts K tokens.
     req.token_ids.append(31)
     req.generated_tokens = 1
     out = proposer.propose(
@@ -359,52 +338,24 @@ def test_chunked_prefill_and_verify_match_dense_reference(
     assert drafts == ref_drafts
     _assert_entries(storage, blocks, ref_k, ref_v)
 
-    # Partial accept (1 draft accepted + bonus 41; rejected drafts overwritten).
-    req.token_ids.extend([drafts[0], 41])
-    req.generated_tokens += 2
-    out = proposer.propose(
-        _ctx(
-            hidden=all_hidden[10:14],
-            requests={"r0": req},
-            decode=[("r0", 10, drafts, [drafts[0], 41])],
+    for accepted, bonus in [(1, 41), (K, 43), (0, 47)]:
+        start = len(req.token_ids) - 1
+        sampled = [*drafts[:accepted], bonus]
+        req.token_ids.extend(sampled)
+        req.generated_tokens += len(sampled)
+        out = proposer.propose(
+            _ctx(
+                hidden=all_hidden[start : start + K + 1],
+                requests={"r0": req},
+                decode=[("r0", start, drafts, sampled)],
+            )
         )
-    )
-    drafts = _drafts_of(out)["r0"]
-    ref_drafts, ref_k, ref_v = _reference(drafter, req.token_ids, all_hidden[:12])
-    assert drafts == ref_drafts
-    _assert_entries(storage, blocks, ref_k, ref_v)
-
-    # Full accept (all K drafts + bonus 43).
-    req.token_ids.extend([*drafts, 43])
-    req.generated_tokens += K + 1
-    out = proposer.propose(
-        _ctx(
-            hidden=all_hidden[12 : 12 + K + 1],
-            requests={"r0": req},
-            decode=[("r0", 12, drafts, [*drafts, 43])],
+        drafts = _drafts_of(out)["r0"]
+        ref_drafts, ref_k, ref_v = _reference(
+            drafter, req.token_ids, all_hidden[: len(req.token_ids) - 1]
         )
-    )
-    drafts = _drafts_of(out)["r0"]
-    ref_drafts, ref_k, ref_v = _reference(
-        drafter, req.token_ids, all_hidden[: 12 + K + 1]
-    )
-    assert drafts == ref_drafts
-    _assert_entries(storage, blocks, ref_k, ref_v)
-
-    # Zero accept (0 drafts accepted, correction token 47).
-    pos = 12 + K + 1
-    req.token_ids.append(47)
-    req.generated_tokens += 1
-    out = proposer.propose(
-        _ctx(
-            hidden=all_hidden[pos : pos + K + 1],
-            requests={"r0": req},
-            decode=[("r0", pos, drafts, [47])],
-        )
-    )
-    ref_drafts, ref_k, ref_v = _reference(drafter, req.token_ids, all_hidden[: pos + 1])
-    assert _drafts_of(out)["r0"] == ref_drafts
-    _assert_entries(storage, blocks, ref_k, ref_v)
+        assert drafts == ref_drafts
+        _assert_entries(storage, blocks, ref_k, ref_v)
 
 
 def test_batched_mixed_and_ragged_caps_match_standalone() -> None:
@@ -415,16 +366,15 @@ def test_batched_mixed_and_ragged_caps_match_standalone() -> None:
     h0 = _hidden(10, seed=2)
     h1 = _hidden(8, seed=3)
 
-    r0 = _request("r0", [*p0, 25], [0, 1])
+    r0 = _request([*p0, 25], [0, 1])
     out0 = proposer.propose(
         _ctx(hidden=h0[:5], requests={"r0": r0}, prefill=[("r0", 0, p0, "final", 25)])
     )
     d0 = _drafts_of(out0)["r0"]
 
-    # Step 2 mixes r0 decode (partial accept, capped to 1) with r1 prefill (k=3).
     r0.token_ids.extend([d0[0], 33])
     r0.generated_tokens += 2
-    r1 = _request("r1", [*p1, 44], [2, 3])
+    r1 = _request([*p1, 44], [2, 3])
     packed_hidden = mx.concatenate([h0[5:9], h1[:4]], axis=0)
     out = proposer.propose(
         _ctx(
@@ -446,8 +396,7 @@ def test_batched_mixed_and_ragged_caps_match_standalone() -> None:
 
 def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     """A prefix hit reuses cached MTP blocks; an ineligible request still commits KV."""
-    blocked = {"r0"}
-    proposer, drafter, storage = _proposer(ineligible=blocked)
+    proposer, drafter, storage = _proposer()
     shared = list(range(1, BLOCK_SIZE + 1))
     tail_a = [21, 22, 23]
     # vLLM's one-token MTP hash lookahead requires matching token at BLOCK_SIZE.
@@ -456,8 +405,7 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     h_a = _hidden(len(tail_a) + 1, seed=6)
     h_b = _hidden(len(tail_b), seed=7)
 
-    # r0 is initially ineligible (e.g. min_tokens): ingests all rows, drafts none.
-    r0 = _request("r0", [*shared, *tail_a, 50], [0, 1])
+    r0 = _request([*shared, *tail_a, 50], [0, 1], min_tokens=2)
     assert (
         proposer.propose(
             _ctx(
@@ -469,8 +417,7 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
         is None
     )
 
-    # r1 reuses block 0 (prefix hit starting at BLOCK_SIZE) and drafts immediately.
-    r1 = _request("r1", [*shared, *tail_b, 55], [0, 2])
+    r1 = _request([*shared, *tail_b, 55], [0, 2])
     out = proposer.propose(
         _ctx(
             hidden=h_b,
@@ -486,8 +433,6 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     assert _drafts_of(out)["r1"] == ref_b
     _assert_entries(storage, [0, 2], k_b, v_b)
 
-    # Once r0 becomes eligible, its committed KV produces dense-equivalent drafts.
-    blocked.clear()
     pos_a = BLOCK_SIZE + len(tail_a)
     r0.token_ids.append(51)
     r0.generated_tokens += 1
@@ -525,7 +470,7 @@ def test_draft_length_bounds(
 ) -> None:
     proposer, _, _ = _proposer()
     prompt = list(range(1, BLOCK_SIZE + 1))
-    req = _request("r0", [*prompt, 40], blocks, **request_kwargs)
+    req = _request([*prompt, 40], blocks, **request_kwargs)
     out = proposer.propose(
         _ctx(
             hidden=_hidden(len(prompt), seed=9),
@@ -541,90 +486,50 @@ def test_draft_length_bounds(
 
 
 def test_bind_cache_requires_target_attention_group() -> None:
-    drafter = _drafter()
-    storage = _storage()
-    runner = SimpleNamespace(
-        kv_cache_dtype=DTYPE,
-        cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
-        _paged_scheduler_group_indices=(0,),
-        merge_verify_windows=True,
-    )
-    proposer = TargetDependentARProposer(
-        adapter=QwenMTPAdapter(drafter),
-        runner=runner,  # type: ignore[arg-type]
-        controller=SpeculativeDecodeController(),
+    proposer, _, storage = _proposer()
+    state_index = next(
+        i
+        for i, g in enumerate(storage.config.kv_cache_groups)
+        if "layers.0.linear_attn" in g.layer_names
     )
     with pytest.raises(NotImplementedError, match="target's attention"):
-        proposer.bind_cache(storage, group_index=(1,), max_model_len=MAX_MODEL_LEN)
-
-
-def test_validate_target_dims_rejects_mismatched_split_drafter() -> None:
-    drafter = _drafter()
-    with pytest.raises(ValueError, match="hidden_size"):
-        _validate_target_dims(
-            drafter,
-            SimpleNamespace(model_args={"hidden_size": HIDDEN_SIZE * 2}),  # type: ignore[arg-type]
-        )
-    with pytest.raises(ValueError, match="vocab_size"):
-        _validate_target_dims(
-            drafter,
-            SimpleNamespace(
-                model_args={"hidden_size": HIDDEN_SIZE, "vocab_size": VOCAB_SIZE * 2}
-            ),  # type: ignore[arg-type]
+        proposer.bind_cache(
+            storage, group_index=(state_index,), max_model_len=MAX_MODEL_LEN
         )
 
 
-def test_hybrid_cache_policy_includes_mtp_layer_spec() -> None:
-    """Hybrid cache planning emits mtp_layers.0.self_attn alongside target attention."""
-    from vllm_metal.attention.runtime.families.gdn import build_gdn_hybrid_plan
-
+@pytest.mark.parametrize("field", ["hidden_size", "vocab_size"])
+def test_rejects_mismatched_split_drafter(tmp_path, field) -> None:
     drafter = _drafter()
-    plan = build_gdn_hybrid_plan(
-        {
-            "full_attention_interval": 4,
-            "linear_num_key_heads": 2,
-            "linear_num_value_heads": 4,
-            "linear_key_head_dim": 16,
-            "linear_value_head_dim": 16,
-            "linear_conv_kernel_dim": 4,
-        },
-        num_layers=4,
-        state_dtypes=(TORCH_DTYPE, torch.float32),
+    runner = make_stub_runner(
+        model_args={"hidden_size": HIDDEN_SIZE, "vocab_size": VOCAB_SIZE},
+        model=SimpleNamespace(embed_tokens=drafter._input_embed),
     )
-    runner = SimpleNamespace(
-        _pooling_backend=None,
-        inkling2_plan=None,
-        kv_cache_dtype=DTYPE,
-        cache_config=SimpleNamespace(
-            block_size=BLOCK_SIZE,
-            enable_prefix_caching=False,
-            mamba_block_size=MAX_MODEL_LEN,
-            mamba_page_size_padded=None,
+    runner.model_args[field] *= 2
+    runner.vllm_config.speculative_config = SimpleNamespace(
+        draft_load_config=None,
+        draft_model_config=SimpleNamespace(
+            model=str(tmp_path), revision=None, hf_token=None
         ),
-        model_config=SimpleNamespace(max_model_len=MAX_MODEL_LEN),
-        num_layers=4,
-        num_kv_heads=NUM_KV_HEADS,
-        head_dim=HEAD_DIM,
-        kv_heads_per_layer=None,
-        head_dim_per_layer=None,
-        sliding_window_per_layer=None,
-        _yoco_cache_mapping=None,
-        is_mla=False,
-        is_hybrid=True,
-        hybrid_runtime_plan=plan,
-        _draft_dims=None,
-        _drafter=None,
     )
-    runner._drafter = TargetDependentARProposer(
-        adapter=QwenMTPAdapter(drafter),
-        runner=runner,  # type: ignore[arg-type]
-        controller=SpeculativeDecodeController(),
-    )
-    policy = ModelCachePolicy(runner, SimpleNamespace())  # type: ignore[arg-type]
-    layer_configs = policy.get_kv_cache_layer_configs()
+    with (
+        patch(
+            "mlx_vlm.speculative.drafters.load_drafter", return_value=(drafter, "mtp")
+        ),
+        pytest.raises(ValueError, match=field),
+    ):
+        build_qwen_mtp_proposer(runner)
 
-    assert "mtp_layers.0.self_attn" in layer_configs
-    assert layer_configs["mtp_layers.0.self_attn"].is_draft is True
-    assert layer_configs["mtp_layers.0.self_attn"].spec == (
-        layer_configs["layers.3.self_attn"].spec
+
+def test_model_limit_leaves_room_for_bonus() -> None:
+    proposer, _, _ = _proposer()
+    prompt = [2] * (MAX_MODEL_LEN - 2)
+    req = _request([*prompt, 40], list(range(MAX_MODEL_LEN // BLOCK_SIZE)))
+    out = proposer.propose(
+        _ctx(
+            hidden=_hidden(len(prompt), seed=10),
+            requests={"r0": req},
+            prefill=[("r0", 0, prompt, "final", 40)],
+        )
     )
+    assert len(_drafts_of(out)["r0"]) == 1

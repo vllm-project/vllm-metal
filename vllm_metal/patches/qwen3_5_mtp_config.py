@@ -1,17 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Load split Qwen3.5 MTP drafter configs as their Qwen3.5 target config.
-
-MLX conversions of Qwen3.5-family checkpoints drop the ``mtp.*`` tensors, so
-the drafter ships as its own repo (``model_type`` ``qwen3_5_mtp``, mlx-vlm's
-split layout). Transformers does not know that type, so vLLM cannot build the
-draft ``ModelConfig`` for ``--speculative-config '{"method": "mtp", "model":
-...}'``. Loading it as the ``qwen3_5`` / ``qwen3_5_moe`` config it was split
-from lets vLLM's own MTP override name it ``qwen3_5_mtp``, exactly as for a
-target checkpoint that still carries its MTP layer.
-
-The model-compat hook imports this in every vLLM process, so it imports only
-Transformers. mlx-vlm loads the weights.
-"""
+"""Load the target config so vLLM can apply its MTP override to split drafters."""
 
 from __future__ import annotations
 

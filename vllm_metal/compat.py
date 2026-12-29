@@ -86,9 +86,7 @@ def register_model_compat() -> None:
     if "prism_hadamard_qwen35" not in CONFIG_MAPPING:
         AutoConfig.register("prism_hadamard_qwen35", PrismHadamardQwen35Config)
 
-    # SCAFFOLDING: remove once Transformers registers qwen3_5_mtp. Split
-    # Qwen3.5 MTP drafters (MLX conversions drop the target's mtp.* tensors)
-    # are named by --speculative-config '{"method": "mtp", "model": ...}'.
+    # SCAFFOLDING: remove once Transformers registers qwen3_5_mtp.
     if "qwen3_5_mtp" not in CONFIG_MAPPING:
         AutoConfig.register("qwen3_5_mtp", Qwen35MTPDrafterConfig)
 

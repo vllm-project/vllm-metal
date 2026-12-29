@@ -866,11 +866,7 @@ class MetalPlatform(Platform):
                         f"the {state_family.label!r} state family does not "
                         "support prefix caching",
                     )
-                # ngram and Qwen3.5 MTP on GDN keep align-mode prefix caching:
-                # verification stages GDN state per verify span and both
-                # proposers cap drafts at the state-block boundary (gdn_spec),
-                # keeping align-mode checkpoints exact; the MTP layer's KV is
-                # scheduler-owned, hashed with vLLM's one-token MTP lookahead.
+                # Both proposers cap drafts at state-block boundaries for prefix reuse.
                 # Every other hybrid+speculative combination was rejected
                 # above, so no APC downgrade for speculators remains here.
 

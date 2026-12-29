@@ -161,14 +161,9 @@ def apply_spec_decode_acceptance(
             _rescan_layer_to_accepted(state_cache, lazy, layer_stash, committed_rows)
             rec = state_cache.pending_recurrent_states[layer_stash.cache_idx]
             conv = state_cache.pending_conv_states[layer_stash.cache_idx]
-            if rec is not None:
-                pending_evals.append(rec)
-            if conv is not None:
-                pending_evals.append(conv)
-        # Submit all layers in one batch so the re-scan overlaps proposer work
-        # and releases the verify stash once the batch completes.
-        if pending_evals:
-            mx.async_eval(*pending_evals)
+            assert rec is not None and conv is not None
+            pending_evals.extend((rec, conv))
+        mx.async_eval(*pending_evals)
         return True
     finally:
         state_cache.spec_verify_stash = None

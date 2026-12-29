@@ -126,7 +126,6 @@ def run_child(
 
     import vllm_metal.v1.spec_decode as sd_mod
     import vllm_metal.v1.spec_decode.ngram_proposer as ng_mod
-    import vllm_metal.v1.spec_decode.target_dependent_ar as ar_mod
 
     active_tag = "initialization"
     verify_stats: list[dict] = []
@@ -163,7 +162,6 @@ def run_child(
     mr_mod.MetalModelRunner._handle_new_requests = hnr_spy
     orig_propose = ng_mod.NgramProposer.propose
     orig_lookup = ng_mod.NgramMatcher.propose
-    orig_mtp_propose = ar_mod.TargetDependentARProposer.propose
     raw_drafts: list[list[int]] = []
     cap_events: list[dict] = []
 
@@ -195,27 +193,8 @@ def run_child(
             )
         return out
 
-    def mtp_propose_spy(self, ctx):
-        out = orig_mtp_propose(self, ctx)
-        # MTP always drafts num_speculative_tokens before the caps apply.
-        if active_tag == "edge_tail" and ctx.draft_caps and out:
-            assert len(ctx.draft_caps) == 1
-            req_id, cap = next(iter(ctx.draft_caps.items()))
-            final = dict(zip(out.req_ids, out.draft_token_ids, strict=True))
-            if req_id in final:
-                cap_events.append(
-                    {
-                        "start": len(ctx.request_states[req_id].token_ids) - 1,
-                        "raw": ctx.num_speculative_tokens,
-                        "cap": cap,
-                        "drafts": len(final[req_id]),
-                    }
-                )
-        return out
-
     ng_mod.NgramMatcher.propose = lookup_spy
     ng_mod.NgramProposer.propose = propose_spy
-    ar_mod.TargetDependentARProposer.propose = mtp_propose_spy
     try:
         kwargs = {
             "model": model,
@@ -295,7 +274,6 @@ def run_child(
         mr_mod.MetalModelRunner._handle_new_requests = orig_hnr
         ng_mod.NgramProposer.propose = orig_propose
         ng_mod.NgramMatcher.propose = orig_lookup
-        ar_mod.TargetDependentARProposer.propose = orig_mtp_propose
 
     queue.put(
         {
@@ -311,7 +289,7 @@ def run_child(
     )
 
 
-def compare_arms(reference, spec, prefix_caching):
+def compare_arms(reference, spec, prefix_caching, method="ngram"):
     """Require exact outputs on identical inputs and observed boundary coverage."""
     errors = []
     for key in ("prompts", "sampling", "block_size", "prefix_cache_retention_interval"):
@@ -353,7 +331,12 @@ def compare_arms(reference, spec, prefix_caching):
                     f"{label} boundary admissions: producer={cold}, consumer={hits}; "
                     f"expected [0] and [{checkpoint}]"
                 )
-        if not any(
+        # MTP caps before drafting. Observe a longer span elsewhere in the
+        # same request and the one-draft verification at the boundary.
+        if method == "mtp":
+            if not any(v["case"] == "edge_tail" and v["span"] > 2 for v in verify):
+                errors.append("boundary probe never verified more than one MTP draft")
+        elif not any(
             e["start"] == checkpoint - 2 and e["raw"] > e["cap"] == e["drafts"] == 1
             for e in spec["caps"]
         ):
@@ -421,7 +404,7 @@ def run_pair(model, prefix_caching, method="ngram", draft_model=None):
             raise RuntimeError(f"child exited with {proc.exitcode}")
 
     return {
-        "summary": compare_arms(arms[False], arms[True], prefix_caching),
+        "summary": compare_arms(arms[False], arms[True], prefix_caching, method),
         "reference": arms[False],
         "spec": arms[True],
     }

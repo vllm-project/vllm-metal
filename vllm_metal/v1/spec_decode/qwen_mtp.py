@@ -42,8 +42,6 @@ def is_qwen_mtp(speculative_config: SpeculativeConfig | None) -> bool:
     if getattr(speculative_config, "method", None) != "mtp":
         return False
     draft_model_config = getattr(speculative_config, "draft_model_config", None)
-    if draft_model_config is None:
-        return False
     model_type = getattr(
         getattr(draft_model_config, "hf_config", None), "model_type", None
     )
@@ -51,7 +49,7 @@ def is_qwen_mtp(speculative_config: SpeculativeConfig | None) -> bool:
 
 
 class QwenMTPAdapter:
-    """Adapter wiring ``Qwen3_5MTPDraftModel`` into ``TargetDependentARProposer``."""
+    name = "Qwen3.5 MTP"
 
     def __init__(self, drafter: Any) -> None:
         self._drafter = drafter
@@ -65,10 +63,6 @@ class QwenMTPAdapter:
         self._offset_caches = [OffsetCache(0) for _ in drafter.layers]
         self._compiled_fuse = mx.compile(self._fuse_inputs)
         self._compiled_greedy = mx.compile(self._greedy_eager)
-
-    @property
-    def name(self) -> str:
-        return "Qwen3.5 MTP"
 
     def kv_specs(self, block_size: int, dtype: mx.Dtype) -> dict[str, KVCacheSpec]:
         return {
@@ -117,7 +111,7 @@ class QwenMTPAdapter:
         self,
         tokens: mx.array,
         hidden: mx.array,
-    ) -> tuple[mx.array, mx.array]:
+    ) -> mx.array:
         drafter = self._drafter
         h = (
             self._compiled_fuse(tokens, hidden)
@@ -127,8 +121,7 @@ class QwenMTPAdapter:
         # Patched SDPA applies causal masking in the Metal kernel; skip mlx-vlm's mask build.
         for layer, layer_cache in zip(drafter.layers, self._offset_caches, strict=True):
             h = layer(h, mask=None, cache=layer_cache, position_ids=None)
-        out = drafter.norm(h)[0]
-        return out, out
+        return drafter.norm(h)[0]
 
     def sample_greedy(self, logits_hidden: mx.array) -> mx.array:
         if _uses_compiled(logits_hidden):
@@ -189,7 +182,6 @@ def build_qwen_mtp_proposer(runner: MetalModelRunner) -> TargetDependentARPropos
     validate_drafter_compatibility(runner.model, drafter, kind)
     _validate_target_dims(drafter, runner)
     drafter.bind(runner.model)
-    drafter.eval()
     CompiledMLPBlocks.install(drafter)
     logger.info(
         "Qwen MTP drafter loaded from %s (%d layer(s))",

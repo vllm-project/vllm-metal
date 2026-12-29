@@ -1963,18 +1963,11 @@ class TestMultimodalBackboneMode:
         self, monkeypatch
     ) -> None:
         config = SimpleNamespace(
-            model="x",
-            revision=None,
-            trust_remote_code=False,
-            mm_processor_kwargs=None,
-            quantization=None,
-            multimodal_config=SimpleNamespace(
-                language_model_only=False, limit_per_prompt={}
-            ),
+            multimodal_config=SimpleNamespace(language_model_only=False),
             hf_config=SimpleNamespace(
-                model_type="qwen3_5",
-                architectures=["Qwen3_5ForConditionalGeneration"],
+                model_type="qwen3_5", architectures=["Qwen3_5ForConditionalGeneration"]
             ),
+            quantization=None,
         )
         qwen_mtp_spec = SimpleNamespace(
             method="mtp",

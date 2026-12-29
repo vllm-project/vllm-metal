@@ -51,10 +51,7 @@ hybrids):
   GDN layers run their state scan over the span. No kernels changed.
 - GDN state is *staged*: each verify span defers its span-final state, and a
   partial acceptance re-scans the accepted prefix from the untouched
-  pre-span state (see `vllm_metal/attention/impls/gdn_spec.py`). When every
-  request in the batch fully accepts its span, no acceptance re-scan runs.
-  A partial acceptance currently re-scans all requests in that batch,
-  including any prefill spans.
+  pre-span state. Only requests that rejected drafts need a re-scan.
 - The resolved recurrent-state dtype must be `float32`. Set
   `--mamba-ssm-cache-dtype float32` if `auto` resolves to a lower precision.
   Low precision recurrent state is rejected with hybrid speculation because
@@ -73,11 +70,7 @@ hybrids):
   end-to-end serving throughput on representative workloads and concurrency
   before enabling it.
 
-Draft-model, DFlash, DSpark and other MTP methods on hybrid targets remain
-unsupported until their proposers are validated with the state staging and
-boundary caps. Unsupported hybrid speculative pairings — another method, or a
-non-GDN hybrid state family (mamba2, KDA, shortconv) — are rejected at
-startup, not at the first verification.
+Other speculative methods and hybrid state families are rejected at startup.
 
 ## Qwen3.5 MTP
 
@@ -92,14 +85,8 @@ vllm serve mlx-community/Qwen3.8-27B-4bit \
     --speculative-config '{"method":"mtp","model":"mlx-community/Qwen3.8-27B-MTP-4bit","num_speculative_tokens":3}'
 ```
 
-- Multimodal inputs are disabled automatically when Qwen3.5 MTP is configured,
-  serving the text backbone directly and skipping the vision tower.
-- The MTP layer's KV lives in the scheduler's cache alongside the target's
-  attention layers, so prefix caching works out of the box.
-- Multi-step drafting (`num_speculative_tokens >= 1`) feeds each drafted token
-  and MTP hidden state autoregressively through the MTP layer. Start with `3`
-  for mixed concurrency (`4`–`5` can improve single-stream decode further).
-- TurboQuant is not supported with this method.
+- Qwen MTP serves text only and supports prefix caching. Disable TurboQuant.
+- Start with three draft tokens. For a single stream, try five.
 
 ## Gemma4 MTP
 
