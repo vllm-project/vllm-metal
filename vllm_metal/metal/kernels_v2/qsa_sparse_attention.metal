@@ -25,8 +25,8 @@
 // BLOCK_H=8 query heads sharing one KV head across D_SPLIT=4 SIMD groups.
 //
 // Template params: T, D_SIZE, NUM_Q_HEADS, GQA_FACTOR, GROUP,
-//   BLOCK_SIZE, TOPK_GROUPS, TILE_KV, SPLITS
-// Grid: (128 * SPLITS, rows, NUM_KV_HEADS * ceil(GQA_FACTOR / 8))
+//   BLOCK_SIZE, TOPK_GROUPS, TILE_KV
+// Grid: (128 * splits, rows, NUM_KV_HEADS * ceil(GQA_FACTOR / 8))
 
 constexpr int BLOCK_H = 8;
 constexpr int D_SPLIT = 4;
@@ -51,7 +51,13 @@ const uint tid = sg * 32 + lane;
 const int d_base = int(sg) * TD_O;
 
 constexpr int blocks_per_kv = (GQA_FACTOR + BLOCK_H - 1) / BLOCK_H;
+#if QSA_PARTIAL
+const int splits = int(threadgroups_per_grid.x);
 const int split = int(threadgroup_position_in_grid.x);
+#else
+constexpr int splits = 1;
+constexpr int split = 0;
+#endif
 const int row = int(threadgroup_position_in_grid.y);
 const int tile_in_row = int(threadgroup_position_in_grid.z);
 const int kv_head_idx = tile_in_row / blocks_per_kv;
@@ -71,7 +77,7 @@ const int first_tile = start_tile + split;
 // Uniform across the threadgroup. The merge never reads an empty split's payload.
 if (first_tile >= total_tiles) {
   if (tid < uint(valid_h)) {
-    const int64_t p = ((int64_t(row) * NUM_Q_HEADS + q_head_base + tid) * SPLITS + split) * 2;
+    const int64_t p = ((int64_t(row) * NUM_Q_HEADS + q_head_base + tid) * splits + split) * 2;
     stats[p] = -INFINITY;
     stats[p + 1] = 0.0f;
   }
@@ -121,7 +127,7 @@ vec2F Oreg[TD_O];
 #pragma unroll
 for (int dd = 0; dd < TD_O; ++dd) Oreg[dd] = vec2F(0.0f);
 
-for (int tile = first_tile; tile < total_tiles; tile += SPLITS) {
+for (int tile = first_tile; tile < total_tiles; tile += splits) {
   const int slot_base = tile * TILE_KV;
   const vecLoadT zero = {};
   thread T v_stage[overlay ? ROWS_PER_SG : 1][overlay ? D_SIZE / 32 : 1] = {};
@@ -162,17 +168,21 @@ for (int tile = first_tile; tile < total_tiles; tile += SPLITS) {
           __builtin_is_aligned(vptr, alignof(vecLoadT))) {
         #pragma unroll
         for (int d = int(lane) * VEC; d < D_SIZE; d += 32 * VEC) {
-          qsa_load_vec<vecLoadT>(&K_smem[t * LD + d], kptr + d);
-          if (!overlay) qsa_load_vec<vecLoadT>(&V_smem[t * LD + d], vptr + d);
+          *reinterpret_cast<threadgroup vecLoadT*>(&K_smem[t * LD + d]) =
+              *reinterpret_cast<const device vecLoadT*>(kptr + d);
+          if constexpr (!overlay) {
+            *reinterpret_cast<threadgroup vecLoadT*>(&V_smem[t * LD + d]) =
+                *reinterpret_cast<const device vecLoadT*>(vptr + d);
+          }
         }
       } else {
         #pragma unroll
         for (int d = int(lane); d < D_SIZE; d += 32) {
           K_smem[t * LD + d] = kptr[d];
-          if (!overlay) V_smem[t * LD + d] = vptr[d];
+          if constexpr (!overlay) V_smem[t * LD + d] = vptr[d];
         }
       }
-      if (overlay) {
+      if constexpr (overlay) {
         #pragma unroll
         for (int j = 0; j < D_SIZE / 32; ++j) v_stage[ti][j] = vptr[32 * j + lane];
       }
@@ -180,7 +190,9 @@ for (int tile = first_tile; tile < total_tiles; tile += SPLITS) {
       #pragma unroll
       for (int d = int(lane) * VEC; d < D_SIZE; d += 32 * VEC) {
         *reinterpret_cast<threadgroup vecLoadT*>(&K_smem[t * LD + d]) = zero;
-        if (!overlay) *reinterpret_cast<threadgroup vecLoadT*>(&V_smem[t * LD + d]) = zero;
+        if constexpr (!overlay) {
+          *reinterpret_cast<threadgroup vecLoadT*>(&V_smem[t * LD + d]) = zero;
+        }
       }
     }
   }
@@ -252,7 +264,7 @@ for (int tile = first_tile; tile < total_tiles; tile += SPLITS) {
   #pragma unroll
   for (int dd = 0; dd < TD_O; ++dd) Oreg[dd] *= factor;
 
-  if (overlay) {
+  if constexpr (overlay) {
     // The S exchange above has already fenced the reads of K.
     #pragma unroll
     for (int ti = 0; ti < ROWS_PER_SG; ++ti) {
@@ -285,7 +297,7 @@ for (int tile = first_tile; tile < total_tiles; tile += SPLITS) {
 if (sg == 0 && fn == 0) {
   const int h = ((int(lane) >> 4) * 4) + ((int(lane) >> 1) & 3);
   if (h < valid_h) {
-    const int64_t p = ((int64_t(row) * NUM_Q_HEADS + q_head_base + h) * SPLITS + split) * 2;
+    const int64_t p = ((int64_t(row) * NUM_Q_HEADS + q_head_base + h) * splits + split) * 2;
     stats[p] = max_score;
     stats[p + 1] = sum_score;
   }
@@ -305,8 +317,8 @@ for (int dd = 0; dd < TD_O; ++dd) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-auto out_base = out + ((int64_t(row) * NUM_Q_HEADS + q_head_base) * SPLITS + split) * D_SIZE;
+auto out_base = out + ((int64_t(row) * NUM_Q_HEADS + q_head_base) * splits + split) * D_SIZE;
 for (int i = int(tid); i < valid_h * D_SIZE; i += NUM_THREADS) {
   int h = i / D_SIZE, d = i % D_SIZE;
-  out_base[h * SPLITS * D_SIZE + d] = OutputT(O_smem[h * LD + d]);
+  out_base[h * splits * D_SIZE + d] = OutputT(O_smem[h * LD + d]);
 }

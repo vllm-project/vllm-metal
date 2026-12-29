@@ -38,14 +38,6 @@ _MIN_TILES_PER_SPLIT = 4
 _MMA_HEADER = """#include <metal_simdgroup>
 #include <metal_simdgroup_matrix>
 using namespace metal;
-template <typename V, typename T>
-inline void qsa_load_vec(threadgroup T* dst, const device T* src) {
-  *reinterpret_cast<threadgroup V*>(dst) = *reinterpret_cast<const device V*>(src);
-}
-template <typename V, typename T>
-inline void qsa_load_vec(threadgroup T* dst, const constant T* src) {
-  *reinterpret_cast<threadgroup V*>(dst) = *reinterpret_cast<const constant V*>(src);
-}
 """
 QSA_KERNEL_HEAD_SIZES = (64, 96, 128, 192, 256, 512)
 
@@ -178,7 +170,6 @@ def paged_qsa_attention(
         ("BLOCK_SIZE", block_size),
         ("TOPK_GROUPS", topk),
         ("TILE_KV", tile_kv),
-        ("SPLITS", num_splits),
     ]
     split = num_splits > 1
     threads = _SIMD_SIZE * _MMA_D_SPLIT
@@ -202,7 +193,7 @@ def paged_qsa_attention(
         return results[0]
     return _reduce_kernel()(
         inputs=results,
-        template=[("T", queries.dtype), ("D_SIZE", head_dim), ("SPLITS", num_splits)],
+        template=[("T", queries.dtype), ("D_SIZE", head_dim)],
         grid=(_SIMD_SIZE, rows * q_heads, head_dim // _SIMD_SIZE),
         threadgroup=(_SIMD_SIZE, 1, 1),
         output_shapes=[queries.shape],
