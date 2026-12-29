@@ -50,15 +50,7 @@ def encoder_model_path(model_config: Any, hub: HubCache) -> Path:
 def load_encoder_weights(model_path: Path) -> dict[str, mx.array]:
     index_path = model_path / "model.safetensors.index.json"
     if index_path.is_file():
-        weight_files = []
-        for shard in indexed_shard_names(index_path):
-            if (
-                shard.is_absolute()
-                or ".." in shard.parts
-                or shard.suffix != ".safetensors"
-            ):
-                raise ValueError(f"Invalid safetensors shard {shard} in {index_path}")
-            weight_files.append(model_path / shard)
+        weight_files = [model_path / shard for shard in indexed_shard_names(index_path)]
     else:
         weight_files = sorted(model_path.glob("model*.safetensors"))
         if not weight_files:

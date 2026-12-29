@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import asdict
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -1317,6 +1320,76 @@ def _tiny_qwen3_5_moe_model() -> Any:
 
 
 class TestQwen3VLMultimodalAdapterOnQwen35Moe:
+    @pytest.mark.parametrize("suffix", ["", ".weight"])
+    def test_block_fp8_preserves_bf16_experts(
+        self, tmp_path: Path, suffix: str
+    ) -> None:
+        from mlx.utils import tree_flatten
+
+        from vllm_metal.multimodal.qwen3_vl.fp8 import load_qwen_block_fp8
+
+        model = _tiny_qwen3_5_moe_model()
+        config = asdict(model.config)
+        config["quantization_config"] = {
+            "quant_method": "fp8",
+            "weight_block_size": [128, 128],
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        weights = dict(tree_flatten(model.parameters()))
+        # The draft head is not part of the base model and has no base scales.
+        weights["mtp.layers.0.lm_head.weight"] = mx.zeros((1, 1), dtype=mx.uint8)
+        # Split HF experts across files, with scales between adjacent MXFP8 values.
+        prefix = "language_model.model.layers.0.mlp.switch_mlp"
+        scales = {}
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            stacked = weights.pop(f"{prefix}.{proj}.weight")
+            for i, expert in enumerate(stacked):
+                key = f"model.language_model.layers.0.mlp.experts.{i}.{proj}"
+                weights[f"{key}.weight"] = mx.to_fp8(mx.ones_like(expert))
+                scales[f"{key}.weight_scale_inv"] = mx.full((1, 1), i + 1.0625)
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+        mx.save_safetensors(str(tmp_path / "scales.safetensors"), scales)
+        # Individual expert weights win when both checkpoint layouts are present.
+        experts = "model.language_model.layers.0.mlp.experts"
+        cfg = model.config.text_config
+        shape = cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size
+        mx.save_safetensors(
+            str(tmp_path / "combined.safetensors"),
+            {
+                f"{experts}.gate_up_proj{suffix}": mx.zeros(
+                    (shape[0], 2 * shape[1], shape[2])
+                ),
+                f"{experts}.down_proj{suffix}": mx.zeros(
+                    (shape[0], shape[2], shape[1])
+                ),
+            },
+        )
+
+        loaded = load_qwen_block_fp8(tmp_path, lazy=False)
+        actual = dict(tree_flatten(loaded.parameters()))[f"{prefix}.gate_proj.weight"]
+        assert actual.dtype == mx.bfloat16
+        assert actual[:, 0, 0].tolist() == [1.0625, 2.0625, 3.0625, 4.0625]
+
+    @pytest.mark.parametrize(
+        "error",
+        ["Duplicate weight", "Missing weight_scale_inv", "floating-point FP8 scale"],
+    )
+    def test_block_fp8_rejects_invalid_weights(
+        self, tmp_path: Path, error: str
+    ) -> None:
+        from vllm_metal.multimodal.qwen3_vl.fp8 import load_qwen_block_fp8
+
+        config = asdict(_tiny_qwen3_5_moe_model().config)
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        weights = {"lm_head.weight": mx.to_fp8(mx.ones((64, 32)))}
+        if error == "floating-point FP8 scale":
+            weights["lm_head.weight_scale_inv"] = mx.ones((1, 1), dtype=mx.uint8)
+        if error == "Duplicate weight":
+            mx.save_safetensors(str(tmp_path / "extra.safetensors"), weights)
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+        with pytest.raises(ValueError, match=f"{error}.*lm_head"):
+            load_qwen_block_fp8(tmp_path, lazy=True)
+
     def test_image_prompt_logits_match_mlx_vlm_forward(self) -> None:
         model = _tiny_qwen3_5_moe_model()
         tokens = (

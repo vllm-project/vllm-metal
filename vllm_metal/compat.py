@@ -13,7 +13,7 @@ import os
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from pathlib import Path
 from typing import Any
 
@@ -776,8 +776,9 @@ def _stack_qwen36_moe_per_expert_weights(
                     f"missing={missing}, unexpected={extra}."
                 )
         # Per-expert weights take precedence if both layouts are present.
-        new_weights.pop(f"{prefix}.gate_up_proj", None)
-        new_weights.pop(f"{prefix}.down_proj", None)
+        for name in ("gate_up_proj", "down_proj"):
+            new_weights.pop(f"{prefix}.{name}", None)
+            new_weights.pop(f"{prefix}.{name}.weight", None)
         mlp_prefix = prefix.removesuffix(".experts")
         for proj in required_projs:
             experts = [
@@ -786,6 +787,14 @@ def _stack_qwen36_moe_per_expert_weights(
             ]
             new_weights[f"{mlp_prefix}.switch_mlp.{proj}.weight"] = mx.stack(experts)
     return new_weights
+
+
+def prepare_qwen35_weights(
+    weights: Mapping[str, Any], mx: Any, *, is_moe: bool
+) -> Mapping[str, Any]:
+    """Restore FP8 before stacking experts for both MLX-LM and MLX-VLM."""
+    weights = _dequantize_qwen35_fp8_weights(weights, mx)
+    return _stack_qwen36_moe_per_expert_weights(weights, mx) if is_moe else weights
 
 
 def _patch_mlx_lm_qwen35_fp8_sanitize() -> None:
@@ -814,69 +823,35 @@ def _patch_mlx_lm_qwen35_fp8_sanitize() -> None:
         )
         return
 
-    model_modules = []
-    for module_name in ("mlx_lm.models.qwen3_5", "mlx_lm.models.qwen3_5_moe"):
+    def transform(
+        _model: Any, weights: Mapping[str, Any], *, is_moe: bool
+    ) -> Mapping[str, Any]:
+        return prepare_qwen35_weights(weights, mx, is_moe=is_moe)
+
+    found_module = False
+    for name, is_moe in (("qwen3_5", False), ("qwen3_5_moe", True)):
+        module_name = f"mlx_lm.models.{name}"
         if find_spec(module_name) is None:
             continue
         try:
-            model_modules.append(import_module(module_name))
+            module = import_module(module_name)
         except ImportError as exc:
             logger.warning(
-                "Could not import %s while installing mlx_lm Qwen3.5/Qwen3.6 "
-                "FP8 sanitize compatibility patch: %s",
-                module_name,
-                exc,
+                "Cannot import %s for Qwen FP8 loading: %s", module_name, exc
             )
-    if not model_modules:
-        logger.warning(
-            "Could not install mlx_lm Qwen3.5/Qwen3.6 FP8 sanitize "
-            "compatibility patch: no qwen3_5 model modules found."
-        )
-        return
-
-    # qwen3_5 (dense) checkpoints only need FP8 dequant — they have no expert
-    # tensors to stack. Keep the dense patch narrow.
-    def _transform_dense(_self, weights):
-        return _dequantize_qwen35_fp8_weights(weights, mx)
-
-    def _transform_moe(_self, weights):
-        weights = _dequantize_qwen35_fp8_weights(weights, mx)
-        return _stack_qwen36_moe_per_expert_weights(weights, mx)
-
-    transforms_by_module: dict[str, Any] = {
-        "mlx_lm.models.qwen3_5": _transform_dense,
-        "mlx_lm.models.qwen3_5_moe": _transform_moe,
-    }
-
-    patched_modules = []
-    unpatchable_modules = []
-    for module in model_modules:
-        short_name = module.__name__.rsplit(".", maxsplit=1)[-1]
+            continue
+        found_module = True
         model_cls = getattr(module, "Model", None)
         if model_cls is None:
-            unpatchable_modules.append(short_name)
+            logger.warning(
+                "Cannot patch Qwen FP8 loading: %s has no Model", module_name
+            )
             continue
-        transform = transforms_by_module.get(module.__name__)
-        if transform is None:
-            unpatchable_modules.append(short_name)
-            continue
-        if _wrap_model_sanitize(
-            model_cls,
-            "_vllm_metal_qwen35_fp8_patch",
-            transform,
-        ):
-            patched_modules.append(short_name)
-    if patched_modules:
-        logger.debug(
-            "Patched mlx_lm %s FP8 sanitize compatibility",
-            ", ".join(sorted(patched_modules)),
+        _wrap_model_sanitize(
+            model_cls, "_vllm_metal_qwen35_fp8_patch", partial(transform, is_moe=is_moe)
         )
-    elif unpatchable_modules:
-        logger.warning(
-            "Could not install mlx_lm Qwen3.5/Qwen3.6 FP8 sanitize "
-            "compatibility patch for modules without Model classes: %s",
-            ", ".join(sorted(unpatchable_modules)),
-        )
+    if not found_module:
+        logger.warning("Cannot patch Qwen FP8 loading: no Qwen3.5 model modules found.")
 
 
 def _wrap_model_sanitize(
