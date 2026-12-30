@@ -33,16 +33,13 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     make_offload_key,
 )
+from vllm.v1.kv_offload.tiering.base import JobResult
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 
 from vllm_metal.config import get_config
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_offload.tiering.base import (
-        JobResult,
-        ParentContext,
-        TransferJob,
-    )
+    from vllm.v1.kv_offload.tiering.base import ParentContext, TransferJob
 
 logger = init_logger(__name__)
 
@@ -192,6 +189,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         ] = collections.OrderedDict()
         self._store_bytes = 0
         self._store_job_paths: dict[int, dict[str, OffloadKey]] = {}
+        self._rejected_stores: list[JobResult] = []
         self._load_job_paths: dict[int, list[str]] = {}
         self._cap_announced = False
         self._evicted_since_stats = 0
@@ -199,7 +197,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         self._max_store_bytes = self._resolve_store_cap(
             store_dir, max_size_gib, self._store_bytes
         )
-        self._evict_to(self._max_store_bytes)
+        self._evict_to(self._max_store_bytes, pinned=set())
 
     @staticmethod
     def _resolve_store_cap(
@@ -306,11 +304,48 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             pinned.update(paths)
         return pinned
 
-    def _evict_to(self, target_bytes: int) -> None:
-        """Delete oldest block files until the store is at or under target."""
-        if not self._max_store_bytes or self._store_bytes <= target_bytes:
-            return
+    def _make_room_for_store(self) -> bool:
+        """Return True if we have room to submit the current store.
+
+        submit_store() has already registered this job, so we count its
+        files along with those of every other pending store.
+
+        Check what we can free before deleting anything. For example,
+        suppose A and B fill a two-block cache and a load pins A. Evicting
+        B alone won't make room for C and D, so we reject the store and keep B.
+        """
+        # Two jobs writing the same block only need one file on disk.
+        new_paths = {
+            path
+            for paths in self._store_job_paths.values()
+            for path in paths
+            if path not in self._store_index
+        }
+        # target_bytes is the most we can keep from the existing cache
+        # after reserving space for all pending stores, including this one.
+        target_bytes = self._max_store_bytes - len(new_paths) * self._block_size
+        if self._store_bytes <= target_bytes:
+            return True
+
+        # Pending loads and stores pin their files. Count only indexed files
+        # here because we already reserved space for new ones above.
         pinned = self._pinned_paths()
+        pinned_bytes = sum(
+            self._store_index[path][0] for path in pinned if path in self._store_index
+        )
+        # Pinned files are the minimum we must keep. If they alone exceed
+        # the target, deleting everything else still wouldn't free enough space.
+        if pinned_bytes > target_bytes:
+            return False
+
+        # A failed deletion can still leave us short, even if other files
+        # were successfully evicted.
+        return self._evict_to(target_bytes, pinned)
+
+    def _evict_to(self, target_bytes: int, pinned: set[str]) -> bool:
+        """Evict the oldest unpinned files and report whether we met the target."""
+        if not self._max_store_bytes or self._store_bytes <= target_bytes:
+            return True
         evicted = 0
         removed: list[OffloadKey] = []
         skipped: list[tuple[str, tuple[int, OffloadKey | None]]] = []
@@ -349,6 +384,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 self._max_store_bytes / (1 << 30),
                 evicted,
             )
+        return self._store_bytes <= target_bytes
 
     @classmethod
     def build_metric_definitions(
@@ -418,19 +454,26 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 self._on_removed(removed)
                 load_paths = [path for path in load_paths if path in loaded]
             self._on_loaded(load_paths)
+        results.extend(self._rejected_stores)
+        self._rejected_stores.clear()
         return results
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         paths = {self.file_mapper.get_file_name(key): key for key in job_metadata.keys}
         self._store_job_paths[job_metadata.job_id] = paths
-        if self._max_store_bytes:
-            reserved_blocks = sum(
-                path not in self._store_index
-                for job_paths in self._store_job_paths.values()
-                for path in job_paths
+        if self._max_store_bytes and not self._make_room_for_store():
+            del self._store_job_paths[job_metadata.job_id]
+            # The parent still needs a completion to release the host blocks.
+            self._rejected_stores.append(
+                JobResult(job_id=job_metadata.job_id, success=False, transfer_bytes=0)
             )
-            self._evict_to(self._max_store_bytes - reserved_blocks * self._block_size)
-        super().submit_store(job_metadata)
+            return
+        try:
+            super().submit_store(job_metadata)
+        except BaseException:
+            # No completion will arrive to release this reservation.
+            self._store_job_paths.pop(job_metadata.job_id, None)
+            raise
 
     def submit_load(self, job_metadata: TransferJob) -> None:
         # vLLM claims a promotion's chunks on the load thread, so its keys
