@@ -50,13 +50,14 @@ inline void scan_lane(
     const device G *g, const device G *beta,
     const device S *state_in, device S *state_out, device O *y,
     int seq_len, int lane_values, int key_stride, int value_stride,
-    int head_stride, bool writes_output, bool read_back, bool has_skip,
-    float skip)
+    int head_stride, bool load_state, bool writes_output, bool read_back,
+    bool has_skip, float skip)
 {
     constexpr int partials = Packed ? 8 : 1;
     const int width = lane_values / partials;
     float state[Packed ? 32 : 8];  // Dk is at most 256, or 128 when packed
-    for (int i = 0; i < lane_values; ++i) state[i] = float(state_in[i]);
+    for (int i = 0; i < lane_values; ++i)
+        state[i] = load_state ? float(state_in[i]) : 0.0f;
 
     for (int t = 0; t < seq_len; ++t) {
         const float decay = float(*g);
@@ -158,7 +159,7 @@ template <typename T, typename S, bool Packed>
         q + key_start, k + key_start, v + value_start, g + head_start,
         beta + head_start, state + slot_row, state_out + out_row,
         y + value_start, seq_len, lane_values, Hk * Dk, Hv * Dv, Hv,
-        /*writes_output=*/lane == 0, scan_read_back,
+        /*load_state=*/true, /*writes_output=*/lane == 0, scan_read_back,
         scan_has_skip, scan_has_skip ? float(skip[hv_idx]) : 0.0f);
 }
 

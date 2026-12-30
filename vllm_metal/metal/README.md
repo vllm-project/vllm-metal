@@ -99,10 +99,13 @@ for shared build parameters.
 | `sampling_kern` | Sampling and filtering | `sampling.metal`, `sampling_filter.metal` |
 | `grouped_experts_kern` | Quantized MoE route packing and grouped projections | `expert_tiles.metal`, `grouped_projection.metal` |
 
-`recurrent_scan.metal` holds the scan that GDN and Mamba-2 share. A step in which
-some request brings more than one token packs eight value rows per SIMD group
-when the key dimension is 128 and the value dimension is divisible by eight.
-Every other launch uses one row.
+`recurrent_scan.metal` holds the scan that GDN and Mamba-2 share. MLX fixes the
+sizes with function constants, because reading them at run time slows one-token
+steps. PyTorch-MPS launches GDN with `torch.mps.load_metallib`, which cannot set
+function constants, so it enters through `gdn_linear_attention.metal`. On MLX, a
+step in which some request brings more than one token packs eight value rows per
+SIMD group when the key dimension is 128 and the value dimension is divisible by
+eight. Every other launch uses one row.
 
 MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
 
