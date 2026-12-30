@@ -100,19 +100,13 @@ class GenerationLoadRequest:
         # vLLM model_config shape varies across backends.
         hf_config = getattr(model_config, "hf_config", None)
         is_vlm = bool(getattr(model_config, "is_multimodal_model", False))
-        # The frontend already disabled media for text-only deployments.
-        backbone_mode = (
-            model_adapter.multimodal_backbone_mode(
-                model_config,
-                speculative_config=runner.vllm_config.speculative_config,
-            )
-            if is_vlm
-            else "text_only"
+        backbone_mode = model_adapter.multimodal_backbone_mode(
+            model_config,
+            speculative_config=runner.vllm_config.speculative_config,
         )
         if (
-            is_vlm
+            getattr(model_config, "multimodal_config", None) is not None
             and backbone_mode == "text_only"
-            and model_config.multimodal_config is not None
         ):
             raise RuntimeError(
                 "Metal: backbone mode drifted between the API process "

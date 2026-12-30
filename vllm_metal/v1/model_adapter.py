@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 from collections import OrderedDict
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 import mlx.core as mx
 from vllm.logger import init_logger
 
-from vllm_metal.feature_support import Mode
 from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 
 if TYPE_CHECKING:
@@ -415,9 +414,6 @@ _QWEN_WRAPPER_ARCHITECTURES: frozenset[str] = frozenset(
         "Qwen3_6MoeForConditionalGeneration",
     }
 )
-_QWEN_FP8_TEXT_ONLY_MODES = frozenset(
-    {Mode.POOLING, Mode.DATA_PARALLEL, Mode.PIPELINE_PARALLEL, Mode.MOE_OFFLOAD}
-)
 # Mistral 3 text models that mlx_lm's mistral3 wrapper loads. mistral4 text is
 # MLA, which that wrapper does not load, so it keeps the native path.
 _MISTRAL3_TEXT_BACKBONE_TEXT_TYPES: frozenset[str] = frozenset(
@@ -515,11 +511,8 @@ def _apply_mlx_rope_overrides(overrides: dict[str, Any], rope: dict[str, Any]) -
 class DefaultModelAdapter(ModelAdapter):
     """Default adapter implementation for known model quirks."""
 
-    def __init__(
-        self, hub: HubCache = DEFAULT_HUB_CACHE, *, modes: Collection[Mode] = ()
-    ) -> None:
+    def __init__(self, hub: HubCache = DEFAULT_HUB_CACHE) -> None:
         self._hub = hub
-        self._modes = modes
 
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
@@ -596,11 +589,7 @@ class DefaultModelAdapter(ModelAdapter):
 
         loader = qwen_fp8_loader(hf_config, mode="auto")
         if loader is not None:
-            if loader == "mlx-lm" or _QWEN_FP8_TEXT_ONLY_MODES.intersection(
-                self._modes
-            ):
-                return True
-            return model_type_from_hf == "qwen3_5_moe" and Mode.LORA in self._modes
+            return loader == "mlx-lm"
 
         # MLX affine wrappers stay native only when their family has an adapter.
         return (

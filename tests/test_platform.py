@@ -1155,7 +1155,7 @@ class TestMetalPlatform:
                     "ray_runtime_env": None,
                 },
                 model={
-                    "multimodal_config": SimpleNamespace(language_model_only=False),
+                    "multimodal_config": MultiModalConfig(language_model_only=True),
                     "hf_config": SimpleNamespace(
                         model_type="qwen3_5",
                         architectures=["Qwen3_5ForConditionalGeneration"],
@@ -1385,7 +1385,7 @@ class TestMetalPlatform:
                 },
                 model={"multimodal_config": MultiModalConfig()},
             )
-            with pytest.raises(NotImplementedError, match="multimodal models"):
+            with pytest.raises(NotImplementedError, match="--language-model-only"):
                 MetalPlatform.check_and_update_config(vllm_config)
             # Fail fast before any ray.init side effect.
             assert init_calls == []

@@ -67,8 +67,8 @@ unsupported; leave `--video-pruning-rate` unset.
 Qwen3.5 and 3.6 checkpoints with the `qwen3_5` or `qwen3_5_moe` architecture,
 128×128 E4M3 blocks and floating-point inverse scales accept text, images
 and video by default. Allow memory for BF16 weights and the vision tower.
-Pooling, data and pipeline parallelism, expert offload and MoE LoRA keep
-the text-only path where supported.
+Use `--language-model-only` for data parallelism on dense models or for
+LoRA adapters that target MoE experts.
 
 Gemma 4 keeps its text path exactly as on the text-only table (mlx_lm model,
 selective logits, intermediate forward); only `vision_tower` and `embed_vision`

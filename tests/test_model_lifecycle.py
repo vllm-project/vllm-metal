@@ -507,10 +507,7 @@ class TestModelLifecycle:
 
         assert runner._is_vlm is False
 
-    @pytest.mark.parametrize("enabled", [False, True])
-    def test_model_load_request_resolves_effective_vlm_once(
-        self, enabled: bool
-    ) -> None:
+    def test_model_load_request_resolves_effective_vlm_once(self) -> None:
         hf_config = SimpleNamespace(model_type="custom")
         calls: list[object] = []
 
@@ -524,7 +521,7 @@ class TestModelLifecycle:
         runner = make_stub_runner(
             model_config=_runner_model_config(
                 hf_config=hf_config,
-                is_multimodal_model=enabled,
+                is_multimodal_model=True,
                 trust_remote_code=True,
             ),
         )
@@ -535,8 +532,7 @@ class TestModelLifecycle:
         assert request.hf_config is hf_config
         assert request.is_vlm is False
         assert request.target_dtype is not None
-        assert request.backbone_mode == "text_only"
-        assert calls == ([runner.model_config] if enabled else [])
+        assert calls == [runner.model_config]
 
     def test_effective_multimodal_gguf_is_rejected(self) -> None:
         runner = make_stub_runner(

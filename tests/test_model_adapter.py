@@ -19,7 +19,6 @@ from vllm.config.multimodal import (
 import vllm_metal.envs as envs
 import vllm_metal.v1.model_adapter as model_adapter_module
 from vllm_metal.config import reset_config
-from vllm_metal.feature_support import Mode
 from vllm_metal.hub import HubCache
 from vllm_metal.multimodal.lfm2_vl import Lfm2VlMultimodalAdapter
 from vllm_metal.multimodal.lfm3_audio import Lfm3AudioMultimodalAdapter
@@ -781,25 +780,19 @@ class TestNormalizeModelConfig:
         assert model_config.multimodal_config is None
 
     @pytest.mark.parametrize(
-        ("model_type", "quantization", "modes", "native"),
+        ("model_type", "quantization", "native"),
         [
-            ("qwen3_5", {}, (), True),
-            ("qwen3_5_moe", {"fmt": "e4m3"}, (), True),
-            ("qwen3_6", {}, (), False),
-            ("qwen3_5", {"scale_fmt": "ue8m0"}, (), False),
-            ("qwen3_5", {"weight_block_size": [32, 32]}, (), False),
-            ("qwen3_5", {}, (Mode.POOLING,), False),
-            ("qwen3_5", {}, (Mode.PIPELINE_PARALLEL,), False),
-            ("qwen3_5_moe", {}, (Mode.MOE_OFFLOAD,), False),
-            ("qwen3_5_moe", {}, (Mode.LORA,), False),
-            ("qwen3_5", {}, (Mode.LORA,), True),
+            ("qwen3_5", {}, True),
+            ("qwen3_5_moe", {"fmt": "e4m3"}, True),
+            ("qwen3_6", {}, False),
+            ("qwen3_5", {"scale_fmt": "ue8m0"}, False),
+            ("qwen3_5", {"weight_block_size": [32, 32]}, False),
         ],
     )
     def test_auto_qwen_block_fp8_preserves_only_supported_media(
         self,
         model_type: str,
         quantization: dict[str, Any],
-        modes: tuple[Mode, ...],
         native: bool,
     ) -> None:
         arch = {
@@ -819,7 +812,7 @@ class TestNormalizeModelConfig:
             ),
         )
 
-        DefaultModelAdapter(modes=modes).normalize_model_config(model_config)
+        DefaultModelAdapter().normalize_model_config(model_config)
 
         assert model_config.multimodal_config is (mm if native else None)
 
