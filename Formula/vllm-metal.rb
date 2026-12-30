@@ -4,10 +4,10 @@ class VllmMetal < Formula
   desc "LLM inference server for Apple Silicon using vLLM"
   homepage "https://github.com/vllm-project/vllm-metal"
   # Pin a stable release; old development release assets are deleted.
-  url "https://github.com/vllm-project/vllm-metal/releases/download/v0.36.0/vllm_metal-0.36.0-cp312-cp312-macosx_15_0_arm64.whl",
+  url "https://github.com/vllm-project/vllm-metal/releases/download/v0.36.0.post1/vllm_metal-0.36.0.post1-cp312-cp312-macosx_15_0_arm64.whl",
       using: :nounzip
-  version "0.36.0"
-  sha256 "61eb5b6e4a8cf1280921b5eab86708ca4a36e22b16a572e5ea979095bb320e40"
+  version "0.36.0.post1"
+  sha256 "682b0c87df588f1691cd7d986b4911fbb649206fe0ef3f4057983391482841eb"
   license "Apache-2.0"
 
   depends_on arch: :arm64
