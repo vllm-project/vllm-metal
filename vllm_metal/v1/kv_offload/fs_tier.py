@@ -115,7 +115,7 @@ def _weights_namespace(
     if gguf_weights_path is None:
         assert checkpoint_dir is not None  # set by ModelLifecycle.load
         files = (
-            map(Path, weight_files)
+            weight_files
             if weight_files is not None
             else Path(checkpoint_dir).glob("*.safetensors")
         )

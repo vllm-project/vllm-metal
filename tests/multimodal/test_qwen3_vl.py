@@ -12,6 +12,7 @@ from typing import Any
 import mlx.core as mx
 import pytest
 import torch
+from mlx.utils import tree_flatten
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
 
 from vllm_metal.multimodal import (
@@ -21,7 +22,7 @@ from vllm_metal.multimodal import (
 )
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 from vllm_metal.multimodal.qwen3_vl.adapter import _VisionTokenIds
-from vllm_metal.multimodal.qwen3_vl.fp8 import vlm_shard_paths
+from vllm_metal.multimodal.qwen3_vl.fp8 import load_qwen_block_fp8, vlm_shard_paths
 from vllm_metal.tensor_bridge import torch_to_mlx
 
 # Qwen3-VL's mm_features-driven helper reads image sequence length and media
@@ -1340,10 +1341,6 @@ class TestQwen3VLMultimodalAdapterOnQwen35Moe:
     def test_block_fp8_preserves_bf16_experts(
         self, tmp_path: Path, suffix: str, index: dict[str, object] | None
     ) -> None:
-        from mlx.utils import tree_flatten
-
-        from vllm_metal.multimodal.qwen3_vl.fp8 import load_qwen_block_fp8
-
         model = _tiny_qwen3_5_moe_model()
         config = asdict(model.config)
         config["quantization_config"] = {
@@ -1396,8 +1393,6 @@ class TestQwen3VLMultimodalAdapterOnQwen35Moe:
     def test_block_fp8_rejects_invalid_weights(
         self, tmp_path: Path, error: str
     ) -> None:
-        from vllm_metal.multimodal.qwen3_vl.fp8 import load_qwen_block_fp8
-
         config = asdict(_tiny_qwen3_5_moe_model().config)
         (tmp_path / "config.json").write_text(json.dumps(config))
         weights = {"lm_head.weight": mx.to_fp8(mx.ones((64, 32)))}

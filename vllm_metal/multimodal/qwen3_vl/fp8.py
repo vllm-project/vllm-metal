@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import mlx.core as mx
+from mlx_vlm import utils as vlm
+from mlx_vlm.fp8 import make_quantization_config
 from vllm.logger import init_logger
 
 from vllm_metal.compat import prepare_qwen35_weights
@@ -41,8 +43,6 @@ def qwen_fp8_loader(
     if mode == "multimodal-native":
         return "mlx-vlm-mxfp8"
 
-    from mlx_vlm.fp8 import make_quantization_config
-
     if (
         isinstance(quant, dict)
         and model_type in {"qwen3_5", "qwen3_5_moe"}
@@ -56,21 +56,21 @@ def qwen_fp8_loader(
 def vlm_shard_paths(model_path: Path, *, native: bool) -> list[Path]:
     """Match the selected loader's fallback without relaxing shard path checks."""
     index = model_path / "model.safetensors.index.json"
-    if index.is_file():
-        try:
-            names = indexed_shard_names(index)
-        except (json.JSONDecodeError, OSError) as exc:
-            if not native:
-                raise
-            logger.warning("MLX-VLM ignored unreadable index %s: %s", index, exc)
-        else:
-            shards = [model_path / name for name in names]
-            # MLX-VLM 0.8.5 ignores missing files. Our BF16 loader requires
-            # every declared shard, even when other weights are present.
-            if native:
-                shards = [path for path in shards if path.exists()]
-            if shards:
-                return shards
+    try:
+        names = indexed_shard_names(index) if index.is_file() else []
+    except (json.JSONDecodeError, OSError) as exc:
+        if not native:
+            raise
+        logger.warning("MLX-VLM ignored unreadable index %s: %s", index, exc)
+        names = []
+
+    shards = [model_path / name for name in names]
+    if native:
+        # Only MLX-VLM 0.8.5 skips missing shards. BF16 requires every entry.
+        shards = [path for path in shards if path.exists()]
+    if shards:
+        return shards
+
     return sorted(
         path
         for path in model_path.glob("*.safetensors")
@@ -108,8 +108,6 @@ def load_qwen_block_fp8(
     model_path: Path, *, lazy: bool, config_overrides: Mapping[str, Any] | None = None
 ) -> tuple[Any, list[Path]]:
     """Bypass MLX-VLM's MXFP8 requantization until it supports BF16 restoration."""
-    from mlx_vlm import utils as vlm
-
     shards = vlm_shard_paths(model_path, native=False)
     if not shards:
         raise FileNotFoundError(f"No safetensors found in {model_path}")
@@ -118,13 +116,9 @@ def load_qwen_block_fp8(
         config.update(config_overrides)
     arch, _ = vlm.get_model_and_args(config=config, model_path=model_path)
     model = arch.Model(arch.ModelConfig.from_dict(config))
-    weights = prepare_qwen35_weights(
-        _read_weights(shards),
-        mx,
-        num_experts=model.config.text_config.num_experts
-        if config["model_type"] == "qwen3_5_moe"
-        else 0,
-    )
+    is_moe = config["model_type"] == "qwen3_5_moe"
+    num_experts = model.config.text_config.num_experts if is_moe else 0
+    weights = prepare_qwen35_weights(_read_weights(shards), mx, num_experts=num_experts)
     weights = model.vision_tower.sanitize(model.sanitize(weights))
     # MLX-VLM 0.8.5 evaluates one layer at a time only with a progress observer.
     model = vlm.load_model_weights(

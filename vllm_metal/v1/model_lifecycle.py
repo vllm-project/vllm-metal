@@ -218,28 +218,24 @@ class ModelLifecycle:
         ):
             loaded_model = self._load_generation(request)
 
-        # The uni executor loads the weights before constructing its disk tiers.
-        # A Hub GGUF selector has resolved to the exact file used by the loader.
-        config = self._runner.vllm_config
-        if uses_metal_offloading(config):
-            assert config.kv_transfer_config is not None
-            extra = config.kv_transfer_config.kv_connector_extra_config
-            checkpoint_dir = self._resolved_model_path
-            for tier in extra.get("secondary_tiers") or ():
-                tier["gguf_weights_path"] = (
-                    request.gguf_source.weights_path if request.gguf_source else None
-                )
-                tier["checkpoint_dir"] = str(checkpoint_dir) if checkpoint_dir else None
-                tier["hf_overrides"] = self._loaded_overrides
-                tier["weight_variant"] = self._weight_variant
-                tier["weight_files"] = (
-                    [str(path) for path in self._weight_files]
-                    if self._weight_files is not None
-                    else None
-                )
-                tier["longrope_short"] = bool(
-                    self._model_adapter.longrope_overrides(request.model_config)
-                )
+        # The uni executor constructs the disk tiers after the model has loaded.
+        for tier in self._disk_tiers():
+            tier["gguf_weights_path"] = (
+                request.gguf_source.weights_path if request.gguf_source else None
+            )
+            tier["checkpoint_dir"] = (
+                str(self._resolved_model_path) if self._resolved_model_path else None
+            )
+            tier["hf_overrides"] = self._loaded_overrides
+            tier["weight_variant"] = self._weight_variant
+            tier["weight_files"] = (
+                [str(path) for path in self._weight_files]
+                if self._weight_files is not None
+                else None
+            )
+            tier["longrope_short"] = bool(
+                self._model_adapter.longrope_overrides(request.model_config)
+            )
 
         self._install_generation_model(loaded_model, request)
 
@@ -249,6 +245,15 @@ class ModelLifecycle:
             loaded_model.model_args,
             request,
         )
+
+    def _disk_tiers(self) -> list[dict[str, Any]]:
+        """Return the configured Metal disk tiers, excluding host-only offload."""
+        config = self._runner.vllm_config
+        if not uses_metal_offloading(config):
+            return []
+        assert config.kv_transfer_config is not None
+        extra = config.kv_transfer_config.kv_connector_extra_config
+        return extra.get("secondary_tiers") or []
 
     def install_pooling_backend(self) -> None:
         """Install the pooling backend after load-time model mutation."""
@@ -452,7 +457,7 @@ class ModelLifecycle:
             model_config.hf_config,
             mode=get_config().multimodal_mode if is_vlm else "text-only",
         )
-        self._weight_variant = fp8_loader
+        self._weight_variant = fp8_loader if self._disk_tiers() else None
         self._weight_files = None
         qwen_bf16 = fp8_loader == "mlx-vlm-bf16"
         self._loaded_overrides = (
@@ -501,9 +506,7 @@ class ModelLifecycle:
                 model = mlx_vlm_load_model(
                     model_path, lazy=lazy_weights or vlm_text_only
                 )
-                if fp8_loader == "mlx-vlm-mxfp8" and uses_metal_offloading(
-                    self._runner.vllm_config
-                ):
+                if self._weight_variant == "mlx-vlm-mxfp8":
                     self._weight_files = vlm_shard_paths(model_path, native=True)
             if vlm_text_only:
                 model = model.language_model
@@ -630,9 +633,7 @@ class ModelLifecycle:
             model, _ = mlx_lm_load_model(
                 compatible_model_name, lazy=lazy, model_config=config_overrides
             )
-            if self._weight_variant == "mlx-lm" and uses_metal_offloading(
-                self._runner.vllm_config
-            ):
+            if self._weight_variant == "mlx-lm":
                 # Resolve the temporary MLX-LM symlinks before the view closes.
                 self._weight_files = [
                     path.resolve()

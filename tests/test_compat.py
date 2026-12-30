@@ -9,8 +9,11 @@ import json
 import sys
 from types import ModuleType, SimpleNamespace
 
+import mlx.core as mx
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
+from mlx_lm.models import qwen3_5_moe
 
 import vllm_metal.compat as compat
 
@@ -734,8 +737,6 @@ class TestQwen35Fp8CompatPatch:
         np.testing.assert_allclose(dequantized, expected)
 
     def test_dequantizes_real_fp8_values_with_block_scale(self) -> None:
-        import mlx.core as mx
-
         weight = mx.to_fp8(mx.array([[1.0, -2.0], [0.5, 4.0]]))
         scale_inv = mx.array([[2.0]])
 
@@ -779,11 +780,7 @@ class TestQwen35Fp8CompatPatch:
 
     @pytest.mark.parametrize("layout", ["individual", "mixed", "fused"])
     def test_moe_weights_load_in_expert_order(self, layout: str) -> None:
-        import mlx.core as mx
-        from mlx.utils import tree_flatten
-        from mlx_lm.models.qwen3_5_moe import Model, ModelArgs
-
-        args = ModelArgs.from_dict(
+        args = qwen3_5_moe.ModelArgs.from_dict(
             {
                 "model_type": "qwen3_5_moe",
                 "hidden_size": 16,
@@ -798,7 +795,7 @@ class TestQwen35Fp8CompatPatch:
                 "vocab_size": 32,
             }
         )
-        model = Model(args)
+        model = qwen3_5_moe.Model(args)
         weights = dict(tree_flatten(model.parameters()))
         prefix = "model.language_model.layers.0.mlp.experts"
         expected = {}
@@ -837,8 +834,6 @@ class TestQwen35Fp8CompatPatch:
     def test_expert_indices_must_match_model_config(
         self, count: int, omit: str, error: str
     ) -> None:
-        import mlx.core as mx
-
         prefix = "model.language_model.layers.0.mlp.experts"
         weights = {
             f"{prefix}.{i}.{proj}.weight": mx.zeros((2, 2))
@@ -1091,8 +1086,6 @@ def _tiny_qwen3_args(tie_word_embeddings: bool):
 
 def _official_flat_weights(model) -> dict[str, object]:
     """Backbone tensors in the official flat layout: no ``model.`` prefix."""
-    from mlx.nn.utils import tree_flatten
-
     flat = dict(tree_flatten(model.parameters()))
     return {
         key.removeprefix("model."): value
@@ -1262,8 +1255,6 @@ class TestQwen3FlatPrefixRealStrictLoad:
     def test_flat_tied_checkpoint_strict_loads_after_patch(
         self, real_qwen3_cls
     ) -> None:
-        import mlx.core as mx
-
         model_cls = real_qwen3_cls
         _unwrap_qwen3_sanitize(model_cls)
         try:

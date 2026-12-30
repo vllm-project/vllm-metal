@@ -407,16 +407,16 @@ class ModelAdapter(Protocol):
         """Return per-layer sliding window sizes, or None for no enforcement."""
 
 
-# Models/configs that vLLM flags as multimodal but auto mode serves text-only.
-# gemma4: mlx_vlm forward path produces garbled output vs mlx_lm.
-# muse_glimmer: no multimodal adapter, so image requests must stop at the frontend.
-_TEXT_BACKBONE_OVERRIDE_ARCHITECTURES: frozenset[str] = frozenset(
+_QWEN_WRAPPER_ARCHITECTURES: frozenset[str] = frozenset(
     {
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_6ForConditionalGeneration",
         "Qwen3_6MoeForConditionalGeneration",
     }
+)
+_QWEN_FP8_TEXT_ONLY_MODES = frozenset(
+    {Mode.POOLING, Mode.DATA_PARALLEL, Mode.PIPELINE_PARALLEL, Mode.MOE_OFFLOAD}
 )
 # Mistral 3 text models that mlx_lm's mistral3 wrapper loads. mistral4 text is
 # MLA, which that wrapper does not load, so it keeps the native path.
@@ -588,25 +588,19 @@ class DefaultModelAdapter(ModelAdapter):
         # serve yet (#1296): score the text backbone instead.
         if "D3ForSequenceClassification" in architectures_from_hf:
             return True
-        has_text_backbone_architecture = any(
-            arch in _TEXT_BACKBONE_OVERRIDE_ARCHITECTURES
-            for arch in architectures_from_hf
-        )
-        if not has_text_backbone_architecture:
+        if _QWEN_WRAPPER_ARCHITECTURES.isdisjoint(architectures_from_hf):
             return False
 
+        # Keep the vision and LoRA imports out of unrelated model startup.
         from vllm_metal.multimodal.qwen3_vl.fp8 import qwen_fp8_loader
 
-        if loader := qwen_fp8_loader(hf_config, mode="auto"):
-            # These paths need the text backbone. Only generation serves Qwen media.
-            return (
-                loader == "mlx-lm"
-                or Mode.POOLING in self._modes
-                or Mode.DATA_PARALLEL in self._modes
-                or Mode.PIPELINE_PARALLEL in self._modes
-                or Mode.MOE_OFFLOAD in self._modes
-                or (Mode.LORA in self._modes and model_type_from_hf == "qwen3_5_moe")
-            )
+        loader = qwen_fp8_loader(hf_config, mode="auto")
+        if loader is not None:
+            if loader == "mlx-lm" or _QWEN_FP8_TEXT_ONLY_MODES.intersection(
+                self._modes
+            ):
+                return True
+            return model_type_from_hf == "qwen3_5_moe" and Mode.LORA in self._modes
 
         # MLX affine wrappers stay native only when their family has an adapter.
         return (
