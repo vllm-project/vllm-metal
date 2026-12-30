@@ -414,19 +414,12 @@ def test_qlora_end_to_end_forward_applies_delta_to_quantized_output() -> None:
     manager.add_adapter(adapter)
     manager.activate_adapter(1)
 
-    mapping = LoRAMapping(index_mapping=(1,), prompt_mapping=(1,))
-    manager.set_adapter_mapping(mapping)
-
     x_np = rng.standard_normal((1, 128)).astype(np.float32)
     x = mx.array(x_np)
 
-    # Base-only reference (no adapter): temporarily disable punica routing.
-    punica = manager.punica_wrapper
-    punica._no_lora = True
+    manager.set_adapter_mapping(LoRAMapping(index_mapping=(0,), prompt_mapping=(0,)))
     base_out = np.array(model(x).astype(mx.float32))
-    punica._no_lora = False
-
-    # With adapter active
+    manager.set_adapter_mapping(LoRAMapping(index_mapping=(1,), prompt_mapping=(1,)))
     out = np.array(model(x).astype(mx.float32))
 
     # The lm_head is identity, so output = q_proj_out (+ delta).

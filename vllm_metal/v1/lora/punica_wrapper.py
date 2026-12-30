@@ -20,8 +20,6 @@ class PunicaWrapperMLX:
         self.max_loras = max_loras
         self._contiguous_runs: tuple[tuple[int | None, int, int], ...] = ()
         self._token_indices_by_slot: tuple[tuple[int, mx.array], ...] = ()
-        self._num_tokens = 0
-        self._no_lora = True
         self._slots: list[int | None] = []
         self._token_slots: mx.array | None = None
         self._active_slots: frozenset[int] = frozenset()
@@ -29,7 +27,7 @@ class PunicaWrapperMLX:
 
     @property
     def no_lora(self) -> bool:
-        return self._no_lora
+        return not self._active_slots
 
     @property
     def active_slots(self) -> frozenset[int]:
@@ -52,7 +50,6 @@ class PunicaWrapperMLX:
         self, mapping: LoRAMapping, lora_index_to_id: list[int | None]
     ) -> None:
         slot_of = {aid: i for i, aid in enumerate(lora_index_to_id) if aid is not None}
-        self._num_tokens = len(mapping.index_mapping)
         self._slots = [slot_of.get(adapter_id) for adapter_id in mapping.index_mapping]
         self._token_slots = None
         self._has_unadapted_tokens = None in self._slots
@@ -71,8 +68,8 @@ class PunicaWrapperMLX:
                 runs.append((run_slot, run_start, token_index))
                 run_slot = slot
                 run_start = token_index
-        if mapping.index_mapping:
-            runs.append((run_slot, run_start, len(mapping.index_mapping)))
+        if self._slots:
+            runs.append((run_slot, run_start, len(self._slots)))
 
         lora_run_count = sum(1 for slot, _, _ in runs if slot is not None)
         use_contiguous_runs = bool(active_slots) and lora_run_count <= len(active_slots)
@@ -90,7 +87,6 @@ class PunicaWrapperMLX:
                 for slot, indices in sorted(token_indices_by_slot.items())
             )
         self._active_slots = frozenset(active_slots)
-        self._no_lora = not active_slots
 
     def add_lora_linear(
         self,
@@ -134,12 +130,13 @@ class PunicaWrapperMLX:
         embedding: bool,
     ) -> mx.array:
         """Add each row's adapter delta; ``x`` holds token ids if ``embedding``."""
-        if self._no_lora:
+        if not self._active_slots:
             return y
-        if int(x.shape[0]) != self._num_tokens or int(y.shape[0]) != self._num_tokens:
+        num_tokens = len(self._slots)
+        if x.shape[0] != num_tokens or y.shape[0] != num_tokens:
             raise ValueError(
                 "LoRA routing row count mismatch: "
-                f"metadata={self._num_tokens}, x={x.shape[0]}, y={y.shape[0]}"
+                f"metadata={num_tokens}, x={x.shape[0]}, y={y.shape[0]}"
             )
 
         max_rank = int(lora_a_stacked.shape[1])
