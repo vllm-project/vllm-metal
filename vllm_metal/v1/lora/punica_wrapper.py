@@ -99,12 +99,11 @@ class PunicaWrapperMLX:
         x: mx.array,
         lora_a_stacked: mx.array,
         lora_b_stacked: mx.array,
-        scale: float,
         lora_ranks: list[int] | None = None,
     ) -> mx.array:
         """Apply LoRA deltas once per active adapter slot."""
         return self._add_lora(
-            y, x, lora_a_stacked, lora_b_stacked, scale, lora_ranks, embedding=False
+            y, x, lora_a_stacked, lora_b_stacked, lora_ranks, embedding=False
         )
 
     def add_lora_embedding(
@@ -121,7 +120,6 @@ class PunicaWrapperMLX:
             token_ids,
             lora_a_stacked,
             lora_b_stacked,
-            1.0,
             lora_ranks,
             embedding=True,
         )
@@ -132,7 +130,6 @@ class PunicaWrapperMLX:
         x: mx.array,
         lora_a_stacked: mx.array,
         lora_b_stacked: mx.array,
-        scale: float,
         lora_ranks: list[int] | None,
         *,
         embedding: bool,
@@ -170,8 +167,6 @@ class PunicaWrapperMLX:
                     else mx.matmul(x_run, lora_a.T)
                 )
                 delta = mx.matmul(shrunk, lora_b.T)
-                if scale != 1.0:
-                    delta = delta * scale
                 if delta.dtype != y.dtype:
                     delta = delta.astype(y.dtype)
                 has_lora_delta = True
@@ -194,8 +189,6 @@ class PunicaWrapperMLX:
                 else mx.matmul(x_for_slot, lora_a.T)
             )
             delta = mx.matmul(shrunk, lora_b.T)
-            if scale != 1.0:
-                delta = delta * scale
             if delta.dtype != y.dtype:
                 delta = delta.astype(y.dtype)
             output = output.at[token_indices].add(delta)
@@ -229,7 +222,6 @@ class EncoderPunicaWrapperMLX:
         x: mx.array,
         lora_a_stacked: mx.array,
         lora_b_stacked: mx.array,
-        scale: float,
         lora_ranks: list[int] | None = None,
     ) -> mx.array:
         slot = self._slot
@@ -241,8 +233,6 @@ class EncoderPunicaWrapperMLX:
         lora_a = lora_a_stacked[slot, :rank]
         lora_b = lora_b_stacked[slot, :, :rank]
         delta = mx.matmul(mx.matmul(x, lora_a.T), lora_b.T)
-        if scale != 1.0:
-            delta = delta * scale
         if delta.dtype != y.dtype:
             delta = delta.astype(y.dtype)
         return y + delta

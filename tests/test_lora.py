@@ -40,7 +40,7 @@ def test_punica_add_lora_linear_no_lora_is_a_passthrough() -> None:
     a_stacked = mx.array(np.ones((1, 1, 3), dtype=np.float32))
     b_stacked = mx.array(np.ones((1, 4, 1), dtype=np.float32))
 
-    out = wrapper.add_lora_linear(y, x, a_stacked, b_stacked, scale=1.0)
+    out = wrapper.add_lora_linear(y, x, a_stacked, b_stacked)
     np.testing.assert_array_equal(np.array(out), np.array(y))
 
 
@@ -60,7 +60,6 @@ def test_punica_contiguous_run_uses_actual_adapter_rank() -> None:
         mx.ones((1, 1), dtype=mx.float32),
         a_stacked,
         b_stacked,
-        scale=1.0,
         lora_ranks=[1],
     )
 
@@ -80,7 +79,6 @@ def test_punica_contiguous_prefill_rank_zero_is_passthrough() -> None:
         mx.ones((2, 1), dtype=mx.float32),
         mx.ones((1, 1, 1), dtype=mx.float32),
         mx.ones((1, 1, 1), dtype=mx.float32),
-        scale=1.0,
         lora_ranks=[0],
     )
 
@@ -103,7 +101,7 @@ def test_punica_handles_fragmented_routing() -> None:
     x = mx.array(np.ones((80, 2), dtype=np.float32))
     y = mx.zeros((80, 1), dtype=mx.float32)
 
-    out = wrapper.add_lora_linear(y, x, a_stacked, b_stacked, scale=1.0)
+    out = wrapper.add_lora_linear(y, x, a_stacked, b_stacked)
     np.testing.assert_array_equal(
         np.array(out).flatten(),
         [1.0 if i % 2 == 0 else 10.0 for i in range(80)],
@@ -137,7 +135,7 @@ def test_punica_decode_batch_does_not_gather_weights_per_row(monkeypatch) -> Non
     monkeypatch.setattr(punica_mod.mx, "take", spy_take)
 
     out = wrapper.add_lora_linear(
-        mx.zeros((4, 1)), mx.ones((4, 2)), a_stacked, b_stacked, scale=1.0
+        mx.zeros((4, 1)), mx.ones((4, 2)), a_stacked, b_stacked
     )
 
     np.testing.assert_array_equal(np.array(out).flatten(), [1, 1, 10, 1])
@@ -175,7 +173,7 @@ def test_punica_mixed_decode_prefill_does_not_gather_weights_per_row(
     monkeypatch.setattr(punica_mod.mx, "take", spy_take)
 
     out = wrapper.add_lora_linear(
-        mx.zeros((5, 1)), mx.ones((5, 2)), a_stacked, b_stacked, scale=1.0
+        mx.zeros((5, 1)), mx.ones((5, 2)), a_stacked, b_stacked
     )
 
     np.testing.assert_array_equal(np.array(out).flatten(), [1, 10, 10, 10, 10])
@@ -204,7 +202,7 @@ def test_punica_output_dtype_matches_base_for_all_routing_paths() -> None:
             lora_index_to_id=[11, 22],
         )
 
-        out = wrapper.add_lora_linear(y, x, a_stacked, b_stacked, scale=1.0)
+        out = wrapper.add_lora_linear(y, x, a_stacked, b_stacked)
 
         assert out.dtype == y.dtype
 
@@ -222,7 +220,6 @@ def test_punica_rejects_routing_row_count_mismatch() -> None:
             mx.ones((1, 1), dtype=mx.float32),
             mx.ones((1, 1, 1), dtype=mx.float32),
             mx.ones((1, 1, 1), dtype=mx.float32),
-            scale=1.0,
         )
 
 
@@ -611,7 +608,7 @@ def test_punica_routes_two_adapters_in_one_batch() -> None:
     )
     y = mx.zeros((4, 1), dtype=mx.float32)
 
-    out = np.array(wrapper.add_lora_linear(y, x, a_stacked, b_stacked, scale=1.0))
+    out = np.array(wrapper.add_lora_linear(y, x, a_stacked, b_stacked))
 
     # Token 0 (adapter 11): A·x = 2,  B·2 = 2
     # Token 1 (adapter 22): A·x = 3,  B·3 = 30
@@ -647,7 +644,7 @@ def test_punica_three_adapters_with_no_lora_token() -> None:
     x = mx.array(np.ones((4, 1), dtype=np.float32))
     y = mx.full((4, 1), 100.0, dtype=mx.float32)
 
-    out = np.array(wrapper.add_lora_linear(y, x, a_stacked, b_stacked, scale=1.0))
+    out = np.array(wrapper.add_lora_linear(y, x, a_stacked, b_stacked))
 
     # Adapters add 1, 2, 0 (no LoRA), 3 to the base of 100.
     np.testing.assert_allclose(out.flatten(), [101.0, 102.0, 100.0, 103.0], rtol=1e-5)
@@ -688,7 +685,7 @@ def test_punica_batched_matches_per_token_single_adapter_runs() -> None:
         lora_index_to_id=[33, 44],
     )
     out = np.array(
-        wrapper.add_lora_linear(mx.array(y_base_np), x, a_stacked, b_stacked, scale=1.0)
+        wrapper.add_lora_linear(mx.array(y_base_np), x, a_stacked, b_stacked)
     )
     np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-5)
 
@@ -718,7 +715,7 @@ def test_punica_update_metadata_reroutes_after_slot_churn() -> None:
         LoRAMapping(index_mapping=(11, 11), prompt_mapping=(11,)),
         lora_index_to_id=[11, None],
     )
-    out1 = np.array(wrapper.add_lora_linear(y, x, a_stacked, b_stacked, scale=1.0))
+    out1 = np.array(wrapper.add_lora_linear(y, x, a_stacked, b_stacked))
     np.testing.assert_allclose(out1.flatten(), [1.0, 1.0], rtol=1e-5)
 
     # Step 2: adapter 11 moved to slot 1 (because slot 0 now holds 22). The
@@ -737,9 +734,7 @@ def test_punica_update_metadata_reroutes_after_slot_churn() -> None:
         LoRAMapping(index_mapping=(11, 22), prompt_mapping=(11, 22)),
         lora_index_to_id=[22, 11],
     )
-    out2 = np.array(
-        wrapper.add_lora_linear(y, x, a_stacked_swapped, b_stacked_swapped, scale=1.0)
-    )
+    out2 = np.array(wrapper.add_lora_linear(y, x, a_stacked_swapped, b_stacked_swapped))
     np.testing.assert_allclose(out2.flatten(), [1.0, 10.0], rtol=1e-5)
 
 

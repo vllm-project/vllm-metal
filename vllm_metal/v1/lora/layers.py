@@ -169,7 +169,6 @@ class _LoRALinearBase(_LoRASlots):
             x,
             self.lora_a_stacked,
             self.lora_b_stacked,
-            scale=1.0,
             lora_ranks=self._lora_ranks,
         )
         return output if output.shape == output_shape else output.reshape(output_shape)
