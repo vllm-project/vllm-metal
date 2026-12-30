@@ -227,11 +227,14 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("x"), nb::arg("pool"), nb::arg("weight"), nb::arg("slots"),
         "Decode one token per distinct, valid slot. Rebind the returned pool "
         "to order later reads of its in-place history update.");
-  m.def("gdn_recurrent_decode_update", &gdn_recurrent_decode_update_primitive_fn,
+  m.def("recurrent_scan", &recurrent_scan_primitive_fn,
         nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("g"), nb::arg("beta"),
-        nb::arg("pool"), nb::arg("slots"), nb::arg("threadgroup_dv"),
-        "Decode one token per distinct, valid slot and return (y, pool). Rebind "
-        "the returned pool to order later reads of its in-place state update.");
+        nb::arg("pool"), nb::arg("cu_seqlens"), nb::arg("slots"), nb::kw_only(),
+        nb::arg("read_back"), nb::arg("skip") = nb::none(),
+        nb::arg("in_place") = true,
+        "Advance each distinct, valid slot's state over its request's tokens and "
+        "return (y, pool). Rebind the returned pool to order later reads of its "
+        "in-place state update. in_place=False returns compact rows instead.");
   m.def("gdn_state_scatter", &gdn_state_scatter_primitive_fn,
         nb::arg("pool"), nb::arg("src"), nb::arg("dst_ids"), nb::arg("zero") = false,
         nb::arg("paged") = false,

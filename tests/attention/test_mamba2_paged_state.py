@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from itertools import pairwise
+from unittest.mock import patch
 
 import mlx.core as mx
 import numpy as np
@@ -20,6 +21,7 @@ from vllm_metal.attention.context import (
     clear_context,
     set_context,
 )
+from vllm_metal.attention.impls import mamba2
 from vllm_metal.attention.impls.mamba2 import Mamba2PagedStateWrapper
 from vllm_metal.v1.lora.layers import MLXLinearWithLoRA
 from vllm_metal.v1.lora.punica_wrapper import PunicaWrapperMLX
@@ -130,7 +132,6 @@ class TestMamba2PagedStateWrapper:
             ([0, 5, 12], [2, 0]),  # two prompts
             ([0, 1, 5, 7], [2, 0, 1]),  # decode, second chunk, new prompt
             ([0, 1, 2, 3], [1, 2, 0]),  # decode only
-            ([0, 1, 2, 3], [1, 2, 0]),  # and again
         ]
         inputs, expected, outputs = [], [], []
         for cu_seqlens, slots in steps:
@@ -142,8 +143,7 @@ class TestMamba2PagedStateWrapper:
         for x, step in zip(inputs, steps, strict=True):
             _set_step(*step)
             outputs.append(wrapper(x))
-            mx.eval(outputs)
-        cache.apply_pending_states()
+            mx.eval(outputs, cache.updated_state_arrays())
 
         tol = 1e-5 if dtype == mx.float32 else 2e-2
         _assert_close(
@@ -153,6 +153,24 @@ class TestMamba2PagedStateWrapper:
             conv, ssm = _pool_rows(cache, slot)
             _assert_close(conv, reference[0][0], tol)
             _assert_close(ssm, reference[1][0], tol)
+
+    def test_mixed_step_launches_each_kernel_once(self) -> None:
+        mixer = _make_mixer()
+        cache = _make_cache(mixer, mx.float32)
+        wrapper = Mamba2PagedStateWrapper(mixer, 0, 0, cache)
+        cu_seqlens, slots = [0, 1, 5, 7], [2, 0, 1]
+        _set_step(cu_seqlens, slots)
+
+        with (
+            patch.object(mamba2, "packed_conv", wraps=mamba2.packed_conv) as conv,
+            patch.object(mamba2, "recurrent_scan", wraps=mamba2.recurrent_scan) as scan,
+        ):
+            wrapper(_tokens(7))
+
+        conv.assert_called_once()
+        scan.assert_called_once()
+        assert conv.call_args.args[4] == cu_seqlens
+        assert scan.call_args.args[2:] == (slots, cu_seqlens)
 
     def test_bf16_model_keeps_decay_in_float32(self) -> None:
         mixer = _make_mixer(ssm_state_size=128)
@@ -165,8 +183,7 @@ class TestMamba2PagedStateWrapper:
         _, reference = _reference(mixer, prompt)
         _set_step([0, 256], [0])
 
-        mx.eval(wrapper(prompt))
-        cache.apply_pending_states()
+        mx.eval(wrapper(prompt), cache.updated_state_arrays())
 
         _, ssm = _pool_rows(cache, 0)
         _assert_close(ssm, reference[1][0], 2e-2)
@@ -222,9 +239,7 @@ class TestMamba2PagedStateWrapper:
         _set_step([0, 3], [1])
 
         wrapper.rebind_state_cache(new_cache, cache_idx=1)
-        mx.eval(wrapper(prompt))
-        for state_cache in (old_cache, new_cache):
-            state_cache.apply_pending_states()
+        mx.eval(wrapper(prompt), new_cache.updated_state_arrays())
 
         conv, ssm = _pool_rows(new_cache, 1, cache_idx=1)
         _assert_close(conv, ref_cache[0][0], 1e-5)
@@ -237,7 +252,7 @@ class TestMamba2PagedStateWrapper:
         cache = _make_cache(mixer, mx.float32)
         expected = (
             "Mamba-2 ssm_state_size 48 at layer 3 is unsupported: the Metal "
-            "recurrent kernels need a positive multiple of 32, at most 256."
+            "recurrent scan needs a positive multiple of 32, at most 256."
         )
 
         with pytest.raises(NotImplementedError) as excinfo:

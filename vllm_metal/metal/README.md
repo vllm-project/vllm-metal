@@ -92,22 +92,23 @@ for shared build parameters.
 | `paged_attention_v2_kern` | KV scatter, decode, verification windows and tiled prefill | `reshape_and_cache.metal`, `pagedattention.metal`, `pagedattention_tiled.metal` |
 | `paged_attention_nax_kern` | Optional packed prefill | `pagedattention_nax.metal` |
 | `turboquant_kern` | Quantized KV writes, attention and reduction | `turboquant.metal` |
-| `gdn_kern` | Convolution, recurrence, state updates and Inkling short convolution | `gdn_conv1d_update.metal`, `gdn_linear_attention.metal`, `gdn_recurrent_decode_update.metal`, `gdn_state_scatter.metal`, `inkling_short_conv.metal` |
+| `gdn_kern` | Convolution, recurrence, state updates and Inkling short convolution | `gdn_conv1d_update.metal`, `recurrent_scan.metal`, `gdn_linear_attention.metal`, `gdn_state_scatter.metal`, `inkling_short_conv.metal` |
 | `paged_mla_kern` | Head-tiled paged MLA decode with optional split-KV reduction | `mla.metal` |
 | `rope_kern` | Q and K rotation | `rope.metal` |
 | `normalization_kern` | RMS normalization and residual addition | `normalization.metal` |
 | `sampling_kern` | Sampling and filtering | `sampling.metal`, `sampling_filter.metal` |
 | `grouped_experts_kern` | Quantized MoE route packing and grouped projections | `expert_tiles.metal`, `grouped_projection.metal` |
 
+`recurrent_scan.metal` holds the scan that GDN and Mamba-2 share. A step in which
+some request brings more than one token packs eight value rows per SIMD group
+when the key dimension is 128 and the value dimension is divisible by eight.
+Every other launch uses one row.
+
 MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
 
 - [packed_conv.py](../attention/impls/packed_conv.py) loads `packed_conv1d.metal`
-  with `utils.metal` for GDN prefill and Mamba-2 (SiLU) and LFM ShortConv (B and C
-  gates).
-- [recurrent_scan.py](../attention/impls/recurrent_scan.py) loads `recurrent_scan.metal`
-  for GDN prefill and Mamba-2. It packs eight value rows per SIMD group when the
-  key dimension is 128 and the value dimension is divisible by eight. Other shapes
-  use one row.
+  with `utils.metal` for GDN prefill and Mamba-2 (SiLU) and LFM ShortConv (B and
+  C gates).
 - [qsa.py](../attention/impls/qsa.py) uses the same head-tiled MMA kernel
   (`qsa_sparse_attention.metal`) for prefill, mixed batches and decode.
   Small grids with enough active KV tiles split the work across threadgroups.

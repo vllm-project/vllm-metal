@@ -18,7 +18,6 @@ from vllm_metal.attention.context import get_context
 from vllm_metal.attention.impls.packed_conv import packed_conv, packed_conv_kernel
 from vllm_metal.attention.impls.recurrent_scan import (
     recurrent_scan,
-    recurrent_scan_kernel,
     supports_recurrent_key_head_dim,
 )
 
@@ -110,21 +109,19 @@ class Mamba2PagedStateWrapper(nn.Module):
             axis=-1,
         )
         dt, decay = _dt_and_decay(dt, inner.dt_bias, inner.A_log, inner.time_step_limit)
-        state_cache.apply_pending_recurrent_state(cache_idx)
-        y, state_rows = recurrent_scan(
-            recurrent_scan_kernel(),
+        y = recurrent_scan(
+            state_cache,
+            cache_idx,
+            slot_ids,
+            cu_seqlens,
             q=c.reshape(tokens, groups, state_size),
             k=b.reshape(tokens, groups, state_size),
             v=value.reshape(tokens, inner.num_heads, inner.head_dim),
-            g=decay[0],
-            beta=dt[0],
-            state=state_cache.recurrent_states[cache_idx],
-            boundaries=cu_seqlens,
-            slots=slots,
+            g=decay.squeeze(0),
+            beta=dt.squeeze(0),
             read_back=False,
             skip=inner.D,
         )
-        state_cache.set_pending_recurrent_state(cache_idx, slot_ids, state_rows)
         return inner.out_proj(inner.norm(y.reshape(gate.shape), gate))
 
     @staticmethod
@@ -132,6 +129,6 @@ class Mamba2PagedStateWrapper(nn.Module):
         if not supports_recurrent_key_head_dim(inner.ssm_state_size):
             raise NotImplementedError(
                 f"Mamba-2 ssm_state_size {inner.ssm_state_size} at layer {layer_idx} "
-                "is unsupported: the Metal recurrent kernels need a positive multiple "
+                "is unsupported: the Metal recurrent scan needs a positive multiple "
                 "of 32, at most 256."
             )

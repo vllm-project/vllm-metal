@@ -198,7 +198,6 @@ def run_vllm_child(
         [alone] = llm.generate([PROMPTS[0]], sp)
         replay = list(alone.outputs[0].token_ids)
         cache = captured["runtime"].state_caches[0]
-        cache.apply_pending_states()
         slot = reach["slot"]
         state = (
             _to_numpy(cache.conv_states[0][slot]),

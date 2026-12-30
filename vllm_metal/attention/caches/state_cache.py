@@ -169,7 +169,7 @@ class PagedStateCache:
     def set_pending_recurrent_state(
         self, layer_idx: int, slot_ids: list[int], state_updates: mx.array
     ) -> None:
-        """Park compact recurrent updates until a decode or flush lands them."""
+        """Park a speculative verify's rows until the next scan or flush lands them."""
         self.require_allocated_slots(slot_ids)
         if self.has_pending_recurrent_state(layer_idx):
             self.apply_pending_recurrent_state(layer_idx)

@@ -23,10 +23,8 @@ from tests.stub_runner import make_cache_groups
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.attention.impls.gdn_lazy import (
-    GDNLazyKernels,
-    GDNRecurrentPrefillRequest,
-)
+from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
+from vllm_metal.attention.impls.recurrent_scan import recurrent_scan
 from vllm_metal.metal import get_ops
 
 
@@ -98,22 +96,19 @@ def test_gdn_state_write_reaches_shared_state_readers(reader):
     storage = make_storage()
     cache = PagedStateCache(storage.state_views(["s0", "s1"]))
     mx.eval(*storage.buffers)
-    q = mx.broadcast_to(mx.array([1.0] + [0.0] * 31), (1, 2, 1, 32))
-    output = GDNLazyKernels().try_recurrent_prefill(
-        GDNRecurrentPrefillRequest(
-            q=q,
-            k=q,
-            v=mx.full((1, 2, 1, 4), 2, dtype=mx.float32),
-            g=mx.ones((1, 2, 1)),
-            beta=mx.full((1, 2, 1), 0.5),
-            state_cache=cache,
-            cache_idx=0,
-            slot_ids=[2, 0],
-            output_dtype=mx.float32,
-            cu_seqlens=[0, 1, 2],
-        )
+    q = mx.broadcast_to(mx.array([1.0] + [0.0] * 31), (2, 1, 32))
+    output = recurrent_scan(
+        cache,
+        0,
+        [2, 0],
+        [0, 1, 2],
+        q=q,
+        k=q,
+        v=mx.full((2, 1, 4), 2, dtype=mx.float32),
+        g=mx.ones((2, 1)),
+        beta=mx.full((2, 1), 0.5),
+        read_back=True,
     )
-    assert output is not None
     expected = np.zeros((4, 1, 4, 32), dtype=np.float32)
     expected[[2, 0], ..., 0] = 1
     if reader == "storage":
