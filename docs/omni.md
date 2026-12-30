@@ -166,7 +166,7 @@ For continuous input, video, and playback acknowledgements, see
 ## MiniCPM-o 5.5 (experimental)
 
 Run a full-duplex voice conversation on an Apple Silicon Mac. The
-[three-stage profile](../vllm_metal/pytorch_backend/deploy/minicpmo_5_5_mps.yaml)
+[three-stage profile](https://github.com/vllm-project/vllm-metal/blob/main/vllm_metal/pytorch_backend/deploy/minicpmo_5_5_mps.yaml)
 supports two sessions with an 8K context. Use 4-bit
 [packed experts](pytorch-mps.md#try-the-backend) on a 64 GB Mac, or the
 original BF16 weights on a 128 GB Mac. Use one session for smoother playback.
@@ -177,45 +177,17 @@ Start with the [Omni setup](#setup) in a separate environment. The versions
 pinned in this repository predate 5.5. Use a compatible macOS vLLM build
 containing [the 5.5 model](https://github.com/vllm-project/vllm/pull/76852) and
 [vLLM-Omni](https://github.com/vllm-project/vllm-omni/tree/1588450c5eb89ad5d6827d4c22f6a9ae36e339a9)
-with [the duplex pipeline](https://github.com/vllm-project/vllm-omni/pull/12930)
-and [vLLM 0.37 alignment](https://github.com/vllm-project/vllm-omni/pull/13169)
-(or vLLM 0.36.0 with `#76852` backported until vLLM 0.37.0 ships). Check both
-before downloading weights.
+with [the duplex pipeline](https://github.com/vllm-project/vllm-omni/pull/12930).
+Until vLLM 0.37.0 and matching vLLM-Omni support ship, backport `#76852` onto
+vLLM 0.36.0; the only conflict under `vllm/` is in
+`vllm/transformers_utils/model_arch_config_convertor.py` (place
+`MiniCPMOModelArchConfigConvertor` above `Qwen3_5ModelArchConfigConvertor`).
+Check both imports before downloading weights.
 
 ```bash
 python -c "from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
 python -c "from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import CausalVocoder"
 ```
-
-<details>
-<summary>Day-0 setup on vLLM 0.36.0 (until vLLM 0.37.0 ships)</summary>
-
-All files under `vllm/` in [vLLM #76852](https://github.com/vllm-project/vllm/pull/76852)
-are pure Python, so you can patch the installed `vllm==0.36.0` package without
-rebuilding from source:
-
-```bash
-VLLM_SITE=$(python -c "import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)")
-(cd "$VLLM_SITE" && \
-  curl -fsSL https://github.com/vllm-project/vllm/commit/d3e0270018e5f77054b3de951855007238176cd9.diff \
-  | git apply --include='vllm/*' --reject || true)
-```
-
-Only hunk 1 of `vllm/transformers_utils/model_arch_config_convertor.py` rejects
-on `0.36.0`, because `_select_joint_schema_head` does not exist there yet.
-Copy `class MiniCPMOModelArchConfigConvertor` from
-`model_arch_config_convertor.py.rej` right above
-`class Qwen3_5ModelArchConfigConvertor` (hunk 2's `"minicpmo"` entry applies
-cleanly), then remove the `.rej` file.
-
-Next, install the matching vLLM-Omni commit into the same environment:
-
-```bash
-VLLM_OMNI_TARGET_DEVICE=cpu uv pip install --no-deps \
-  "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@1588450c5eb89ad5d6827d4c22f6a9ae36e339a9"
-```
-
-</details>
 
 ### Prepare the checkpoint and speech decoder
 
@@ -228,7 +200,7 @@ export MINICPM_DIR="$HOME/models/minicpmo-5.5"
 python tools/minicpmo_5_5/prepare.py "$MINICPM_DIR"
 ```
 
-The [helper](../tools/minicpmo_5_5/prepare.py) downloads the
+The [helper](https://github.com/vllm-project/vllm-metal/blob/main/tools/minicpmo_5_5/prepare.py) downloads the
 [AWQ weights](https://huggingface.co/openbmb/MiniCPM-o-5_5-AWQ) by default and
 takes the tokenizer, processor, reference voice and speech assets from the
 [base model](https://huggingface.co/openbmb/MiniCPM-o-5_5). It adjusts the

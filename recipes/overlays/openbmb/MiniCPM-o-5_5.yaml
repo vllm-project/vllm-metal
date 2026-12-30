@@ -27,9 +27,9 @@ variants:
         note: >-
           Start in the vllm-metal repository root with an active Omni environment
           on Apple Silicon. The default versions predate 5.5. Use a compatible
-          macOS vLLM build with PR #76852 and vLLM-Omni with PR #12930 and
-          PR #13169 (or vLLM 0.36.0 with #76852 backported until v0.37.0 ships).
-          Run decoder setup once and start the server from the repository root.
+          macOS vLLM build with PR #76852 (or vLLM 0.36.0 with #76852 backported)
+          and vLLM-Omni with PR #12930. Run decoder setup once and start the
+          server from the repository root.
         command: |
           python tools/minicpmo_5_5/prepare.py .cache/minicpmo-5.5-bf16 --decoder-only
     base_args:
@@ -63,9 +63,9 @@ variants:
         note: &prerequisites >-
           Start in the vllm-metal repository root with an active Omni environment
           on Apple Silicon. The default versions predate 5.5. Use a compatible
-          macOS vLLM build with PR #76852 and vLLM-Omni with PR #12930 and
-          PR #13169 (or vLLM 0.36.0 with #76852 backported until v0.37.0 ships).
-          Run setup once and start the server from the resulting directory.
+          macOS vLLM build with PR #76852 (or vLLM 0.36.0 with #76852 backported)
+          and vLLM-Omni with PR #12930. Run setup once and start the server from
+          the resulting directory.
         command: |
           python tools/minicpmo_5_5/prepare.py .cache/minicpmo-5.5-awq --quantization AWQ &&
           cd .cache/minicpmo-5.5-awq &&
