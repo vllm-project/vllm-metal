@@ -82,8 +82,7 @@ class PunicaWrapperMLX:
         else:
             self._contiguous_runs = ()
             token_indices_by_slot: dict[int, list[int]] = {}
-            for token_index, adapter_id in enumerate(mapping.index_mapping):
-                slot = slot_of.get(adapter_id)
+            for token_index, slot in enumerate(self._slots):
                 if slot is not None:
                     token_indices_by_slot.setdefault(slot, []).append(token_index)
             self._token_indices_by_slot = tuple(
