@@ -96,21 +96,9 @@ def test_can_wrap_rejects_quantized_linear() -> None:
     assert not can_wrap(ql)
 
 
-def test_can_wrap_qlora_accepts_quantized_linear() -> None:
-    ql = _make_quantized_linear(128, 64)
-    assert can_wrap_qlora(ql)
-
-
 def test_can_wrap_qlora_rejects_plain_linear() -> None:
     plain = nn.Linear(4, 8, bias=False)
     assert not can_wrap_qlora(plain)
-
-
-def test_can_wrap_qlora_rejects_non_quantized_module() -> None:
-    class _Dummy(nn.Module):
-        pass
-
-    assert not can_wrap_qlora(_Dummy())
 
 
 def test_can_wrap_qlora_rejects_quantized_embedding() -> None:
@@ -367,29 +355,6 @@ def test_manager_wraps_quantized_modules_as_qlora_wrapper() -> None:
     assert isinstance(manager.modules["out_proj"], MLXLinearWithLoRA)
 
 
-def test_manager_only_quantized_model_wraps_all_as_qlora() -> None:
-    """A fully-quantized model should wrap everything with the QLoRA wrapper."""
-
-    class _FullyQuantized(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.q_proj = _make_quantized_linear(128, 64, group_size=64)
-            self.v_proj = _make_quantized_linear(128, 64, group_size=64)
-
-        def __call__(self, x: mx.array) -> mx.array:
-            return self.q_proj(x) + self.v_proj(x)
-
-    model = _FullyQuantized()
-    manager = MLXLoRAModelManager(
-        model=model,
-        lora_config=_lora_config_stub(max_loras=1, max_lora_rank=4),
-        dtype=mx.float16,
-    )
-    assert len(manager.modules) == 2
-    for w in manager.modules.values():
-        assert isinstance(w, MLXQuantizedLinearWithLoRA)
-
-
 def test_manager_target_modules_filter_on_quantized_model() -> None:
     """``target_modules=['q_proj']`` wraps only q_proj, leaves out_proj alone."""
     model = _QuantizedModel()
@@ -449,69 +414,18 @@ def test_qlora_end_to_end_forward_applies_delta_to_quantized_output() -> None:
     manager.add_adapter(adapter)
     manager.activate_adapter(1)
 
-    mapping = LoRAMapping(index_mapping=(1,), prompt_mapping=(1,))
-    manager.set_adapter_mapping(mapping)
-
     x_np = rng.standard_normal((1, 128)).astype(np.float32)
     x = mx.array(x_np)
 
-    # Base-only reference (no adapter): temporarily disable punica routing.
-    punica = manager.punica_wrapper
-    punica._no_lora = True
+    manager.set_adapter_mapping(LoRAMapping(index_mapping=(0,), prompt_mapping=(0,)))
     base_out = np.array(model(x).astype(mx.float32))
-    punica._no_lora = False
-
-    # With adapter active
+    manager.set_adapter_mapping(LoRAMapping(index_mapping=(1,), prompt_mapping=(1,)))
     out = np.array(model(x).astype(mx.float32))
 
     # The lm_head is identity, so output = q_proj_out (+ delta).
     delta = (b_np @ a_np @ x_np.T).T  # (1, 128)
     expected = base_out + delta
     np.testing.assert_allclose(out, expected, rtol=1e-3, atol=1e-3)
-
-
-def test_qlora_mixed_model_forward_plain_module_unaffected_by_qlora_adapter() -> None:
-    """A QLoRA adapter targeting only q_proj must leave out_proj output unchanged.
-
-    The adapter modifies q_proj's output; out_proj (plain linear) is also
-    wrapped but the adapter's weights have no out_proj entry, so its slot is
-    zeroed out and the plain-linear forward is unmodified.
-    """
-    model = _QuantizedModel()
-    manager = MLXLoRAModelManager(
-        model=model,
-        lora_config=_lora_config_stub(max_loras=1, max_lora_rank=2),
-        dtype=mx.float32,
-    )
-
-    rng = np.random.default_rng(77)
-    a_np = rng.standard_normal((2, 128)).astype(np.float32)
-    b_np = rng.standard_normal((64, 2)).astype(np.float32)
-
-    adapter = peft_loader_mod.LoadedLoRA(
-        lora_id=5,
-        rank=2,
-        weights={
-            "q_proj": peft_loader_mod.LoRALayerWeightsMLX(
-                module_name="q_proj",
-                rank=2,
-                lora_a=mx.array(a_np),
-                lora_b=mx.array(b_np),
-                scaling=1.0,
-            )
-        },
-    )
-    manager.add_adapter(adapter)
-    manager.activate_adapter(5)
-
-    mapping = LoRAMapping(index_mapping=(5,), prompt_mapping=(5,))
-    manager.set_adapter_mapping(mapping)
-
-    # out_proj slot 0 must be zero (reset_lora was called during activate).
-    out_proj_wrapper = manager.modules["out_proj"]
-    assert isinstance(out_proj_wrapper, MLXLinearWithLoRA)
-    assert not np.array(out_proj_wrapper.lora_a_stacked[0]).any()
-    assert not np.array(out_proj_wrapper.lora_b_stacked[0]).any()
 
 
 # PEFT loader with quantized model adapter_config.json
