@@ -218,12 +218,20 @@ def test_store_returns_a_call_over_budget_without_retaining_it(
 
 def test_private_caches_keep_each_layers_experts_below_one_step(tmp_path: Path) -> None:
     """A cache smaller than a step still serves each layer its own experts (#1634)."""
+
+    class _WideStack(_LetterStack):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.num_experts = 16
+
     stacks = []
     for name in ("a", "b"):
         path = tmp_path / name
-        path.write_bytes(b"abcd")
-        stacks.append(_LetterStack(path))
-    store = ExpertStore(cache_bytes=6, stack_bytes=0, num_layers=2)
+        path.write_bytes(b"abcd" + b"x" * 12)
+        stacks.append(_WideStack(path))
+    # 16 one-byte experts per layer and a step of 4 bytes: the cache is smaller
+    # than one step, but the stack still leaves it room, so nothing is reclaimed.
+    store = ExpertStore(cache_bytes=6, stack_bytes=16, num_layers=2)
     for layer in range(len(stacks)):
         store.observe_step(layer, 4)
 
@@ -238,6 +246,40 @@ def test_private_caches_keep_each_layers_experts_below_one_step(tmp_path: Path) 
     # The other layer's reads no longer evict the three experts each layer keeps.
     assert step() == "abcdabcd"
     assert (store.hits - hits, store.misses - misses) == (6, 2)
+    assert store.bytes <= 6
+
+
+def test_a_small_cache_keeps_hitting_across_steps(tmp_path: Path) -> None:
+    """A step wider than a layer's share must not reclaim the other layers.
+
+    A 128 MiB OLMoE cache lost every hit when a plain decode step counted as
+    wide enough to reclaim every other layer's private cache.
+    """
+
+    class _WideStack(_LetterStack):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.num_experts = 64
+
+    path = tmp_path / "wide"
+    path.write_bytes(b"x" * 64)
+    stack = _WideStack(path)
+    # OLMoE's shape: 16 layers, 216 bytes of experts each, a 28-byte step and a
+    # 128-byte cache, so a layer's share holds 8 of the 28 experts it reads.
+    store = ExpertStore(cache_bytes=128, stack_bytes=216, num_layers=16)
+
+    def step() -> None:
+        for layer in range(16):
+            store.observe_step(layer, 28)
+            store.fetch(stack, list(range(28)), layer)()
+
+    step()
+    hits, misses = store.hits, store.misses
+    step()
+
+    # Each layer still serves the eight experts it kept: none was reclaimed.
+    assert (store.hits - hits, store.misses - misses) == (128, 320)
+    assert store.bytes <= 128
 
 
 def test_a_thrashing_layer_only_takes_from_the_shared_budget(tmp_path: Path) -> None:

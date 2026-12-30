@@ -35,10 +35,12 @@ The cache keeps each layer's own experts, and shares what those private caches
 leave unused across layers. With a single request, each decode step reads
 `top_k` experts per layer; a layer keeps the experts of its last call, so a
 cache below what one step reads no longer evicts a layer's experts for the layer
-that runs next. A prefill reads many more experts than a decode step, so a call
-several times a layer's share reclaims the other layers' private caches for that
-call, and they refill when their layer runs again. Offloading targets one to a
-few concurrent requests on Macs that cannot hold the model.
+that runs next. A prefill reads many more experts than a decode step, and can
+only fit by reclaiming the other layers' private caches for that call; they
+refill when their layer runs again. The cache stays below the memory reserved
+for it, so a small cache keeps its per-layer experts instead of reclaiming.
+Offloading targets one to a few concurrent requests on Macs that cannot hold the
+model.
 
 Expect lower decode throughput than a resident model, because every MoE layer
 waits for its routing before it reads experts, and misses read from the SSD.
