@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 import mlx.core as mx
-import msgspec
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -24,18 +23,6 @@ if TYPE_CHECKING:
 
 
 _GREEDY = SamplingParams(temperature=0.0)
-
-
-def _min_tokens_satisfied(params: SamplingParams) -> SamplingParams:
-    """Copy of ``params`` whose minimum counts as already reached.
-
-    Verification replicates the min-tokens processor's stop-token masking on
-    the logits itself, so the native sampler must not refuse a row for a
-    pending minimum that has already been masked for.
-    """
-    if not params.min_tokens:
-        return params
-    return msgspec.structs.replace(params, min_tokens=0)
 
 
 def is_supported_hybrid_spec_method(
@@ -284,41 +271,22 @@ class SpeculativeDecodeController:
         rows: list[int] = []
         row_params: list[SamplingParams] = []
         output_lengths: list[int] = []
-        # (row of the gathered logits, stop token ids) still below min_tokens.
-        pending_stop: list[tuple[int, list[int]]] = []
         for (_, state), segment in zip(decode_reqs, decode_segments, strict=True):
             num_rows = segment.num_query_tokens
             rows += range(segment.start_row, segment.start_row + num_rows)
-            params = state.sampling_params
             # A greedy request may carry a grammar. The logits already have its
             # mask, but the native random check would refuse the batch.
-            is_greedy = params.temperature < GREEDY_TEMPERATURE_EPS
-            min_tokens = params.min_tokens or 0
-            stop_ids = sorted(params.all_stop_token_ids) if min_tokens > 0 else []
-            for j in range(num_rows):
-                output_length = state.generated_tokens + j
-                output_lengths.append(output_length)
-                if stop_ids and output_length < min_tokens:
-                    pending_stop.append((len(row_params), stop_ids))
-                    row_params.append(
-                        _GREEDY if is_greedy else _min_tokens_satisfied(params)
-                    )
-                else:
-                    row_params.append(_GREEDY if is_greedy else params)
+            is_greedy = state.sampling_params.temperature < GREEDY_TEMPERATURE_EPS
+            row_params += [_GREEDY if is_greedy else state.sampling_params] * num_rows
+            output_lengths += range(
+                state.generated_tokens, state.generated_tokens + num_rows
+            )
         # Index both axes at once: `logits[0]` alone copies the whole step.
         # Undrafted rows between windows need a gather.
         is_contiguous = rows == list(range(rows[0], rows[0] + len(rows)))
         row_index = slice(rows[0], rows[-1] + 1) if is_contiguous else mx.array(rows)
-        verify_logits = logits[0, row_index]
-        for row, stop_ids in pending_stop:
-            # Below min_tokens the sampler masks stop tokens to -inf — a masking
-            # that is not argmax-invariant — so replicate it on the verify rows
-            # and sample with the minimum already satisfied. verify_logits is a
-            # fresh slice or gather: the sampler's logits for non-draft rows
-            # are untouched.
-            verify_logits[row, stop_ids] = -float("inf")
         target_tokens = SamplingBatch.native_sample_tokens(
-            verify_logits,
+            logits[0, row_index],
             row_params,
             next_native_rng_key=self._next_native_rng_key,
             output_lengths=output_lengths,
@@ -401,12 +369,7 @@ class SpeculativeDecodeController:
         request_state: _SpecDecodeRequestStateLike,
         sampled_ids: Sequence[int],
     ) -> bool:
-        """Whether the request continues and its drafts can be verified.
-
-        ``min_tokens`` does not block drafting: :meth:`verify` replicates the
-        min-tokens processor's stop-token masking on pending rows, so drafting
-        below the minimum stays exact.
-        """
+        """Whether the request continues and its drafts can be verified."""
         # Sampling updates the output count before the scheduler retires a request.
         sampling_params = request_state.sampling_params
         max_tokens = sampling_params.max_tokens
@@ -420,7 +383,7 @@ class SpeculativeDecodeController:
             token in (sampling_params.stop_token_ids or ()) for token in sampled_ids
         ):
             return False
-        return self._can_verify(request_state, min_tokens_masked=True)
+        return self._can_verify(request_state)
 
     def draft_eligible_requests(
         self,
@@ -450,22 +413,9 @@ class SpeculativeDecodeController:
 
         return eligible
 
-    def _can_verify(
-        self,
-        request_state: _SpecDecodeRequestStateLike,
-        *,
-        min_tokens_masked: bool = False,
-    ) -> bool:
-        """Whether native sampling covers the request's sampling parameters.
-
-        ``min_tokens_masked`` means the caller replicates the min-tokens
-        processor's stop-token masking on the logits itself, so a request
-        still below its minimum needs no native refusal.
-        """
-        params = request_state.sampling_params
-        if min_tokens_masked:
-            params = _min_tokens_satisfied(params)
-        sampling_params = [params]
+    def _can_verify(self, request_state: _SpecDecodeRequestStateLike) -> bool:
+        """Whether native sampling covers the request's sampling parameters."""
+        sampling_params = [request_state.sampling_params]
         output_lengths = [request_state.generated_tokens]
         return SamplingBatch.params_allow_native_greedy(
             sampling_params, output_lengths
@@ -481,12 +431,13 @@ class SpeculativeDecodeController:
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
     ) -> None:
         for _, request_state in decode_reqs:
-            if not self._can_verify(request_state, min_tokens_masked=True):
+            if not self._can_verify(request_state):
                 raise NotImplementedError(
                     "Speculative decode verification on Metal supports greedy "
                     "requests and, with native sampling, temperature, top-k, "
                     "top-p and min-p. It does not support penalties, token "
-                    "constraints, sample logprobs, or logit_bias."
+                    "constraints, sample logprobs, logit_bias, or a request "
+                    "that has not reached min_tokens."
                 )
 
 
