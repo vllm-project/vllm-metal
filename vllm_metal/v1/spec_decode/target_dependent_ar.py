@@ -49,7 +49,11 @@ class TargetDependentARAdapter(Protocol):
 
     def forward_step(self, tokens: mx.array, hidden: mx.array) -> mx.array: ...
 
-    def sample_greedy(self, logits_hidden: mx.array) -> mx.array: ...
+    def sample_greedy(
+        self, logits_hidden: mx.array, mask: list[tuple[int, list[int]]] | None = None
+    ) -> mx.array:
+        """Greedy draft tokens; ``mask`` lists (row, stop token ids) to censor."""
+        ...
 
     def profile_warmup(self, tokens: mx.array, max_num_seqs: int) -> None: ...
 
@@ -258,6 +262,16 @@ class TargetDependentARProposer:
             return None
 
         eligible = self._controller.draft_eligible_requests(ctx)
+        # Requests still below min_tokens: the sampler suppresses their stop
+        # tokens, so the drafter masks them too. Verification masks them as
+        # well; this only saves rejections. Values are (min_tokens, stop ids,
+        # output count at propose time, which includes this step's samples).
+        pending_stop: dict[str, tuple[int, list[int], int]] = {}
+        for req_id, state in eligible:
+            min_tokens = state.sampling_params.min_tokens or 0
+            stop_ids = sorted(state.sampling_params.all_stop_token_ids)
+            if min_tokens > 0 and stop_ids:
+                pending_stop[req_id] = (min_tokens, stop_ids, state.generated_tokens)
         plans: list[_DraftPlan] = []
         for req_id, state in eligible:
             # Grammar-constrained requests stay on the target's sampler.
@@ -276,11 +290,29 @@ class TargetDependentARProposer:
             seed_rows[i] == seed_rows[0] + i for i in range(1, len(seed_rows))
         )
         step_hidden = _gather_rows(draft_hidden, seed_rows, contiguous=seed_contiguous)
-        step_tokens = self._adapter.sample_greedy(step_hidden)
         max_k = max(plan.k for plan in plans)
         min_k = min(plan.k for plan in plans)
         num_plans = len(plans)
         active = list(range(num_plans))
+
+        def stop_mask(draft_step: int) -> list[tuple[int, list[int]]] | None:
+            """Rows whose draft token is still below ``min_tokens``.
+
+            Draft step ``draft_step`` (1-based) lands at output index
+            ``generated + draft_step - 1``; while that index is below the
+            request's ``min_tokens`` its stop tokens stay masked.
+            """
+            masked = []
+            for j, i in enumerate(active):
+                info = pending_stop.get(plans[i].req_id)
+                if info is None:
+                    continue
+                min_tokens, stop_ids, generated = info
+                if generated + draft_step - 1 < min_tokens:
+                    masked.append((j, stop_ids))
+            return masked or None
+
+        step_tokens = self._adapter.sample_greedy(step_hidden, stop_mask(1))
         columns: list[mx.array] = [step_tokens]
         for step in range(1, max_k):
             keep = [j for j, i in enumerate(active) if plans[i].k > step]
@@ -295,7 +327,7 @@ class TargetDependentARProposer:
                 [(plans[i].blocks, plans[i].position + step, 1) for i in active],
                 [],
             )
-            step_tokens = self._adapter.sample_greedy(step_hidden)
+            step_tokens = self._adapter.sample_greedy(step_hidden, stop_mask(step + 1))
             if len(active) == num_plans:
                 columns.append(step_tokens)
             else:

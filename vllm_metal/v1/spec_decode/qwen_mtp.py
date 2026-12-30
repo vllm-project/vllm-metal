@@ -123,7 +123,18 @@ class QwenMTPAdapter:
             h = layer(h, mask=None, cache=layer_cache, position_ids=None)
         return drafter.norm(h)[0]
 
-    def sample_greedy(self, logits_hidden: mx.array) -> mx.array:
+    def sample_greedy(
+        self, logits_hidden: mx.array, mask: list[tuple[int, list[int]]] | None = None
+    ) -> mx.array:
+        if mask:
+            # Below min_tokens the sampler suppresses stop tokens; draft the
+            # same way so verification never rejects a stop token the target
+            # would not have emitted. Eager only: the mask is data-dependent,
+            # so it cannot go through the compiled greedy.
+            logits = self._drafter._lm_head_fn(logits_hidden)
+            for row, stop_ids in mask:
+                logits[row, stop_ids] = -float("inf")
+            return mx.argmax(logits, axis=-1).astype(mx.int32)
         if _uses_compiled(logits_hidden):
             return self._compiled_greedy(logits_hidden)
         return self._greedy_eager(logits_hidden)
