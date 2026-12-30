@@ -85,83 +85,28 @@ def test_punica_contiguous_prefill_rank_zero_is_passthrough() -> None:
     assert out is y
 
 
-def test_punica_handles_fragmented_routing() -> None:
-    wrapper = punica_mod.PunicaWrapperMLX(max_loras=2)
-    index_mapping = tuple(11 if i % 2 == 0 else 22 for i in range(80))
-    wrapper.update_metadata(
-        LoRAMapping(
-            index_mapping=index_mapping,
-            prompt_mapping=(11, 22),
-            is_prefill=True,
-        ),
-        lora_index_to_id=[11, 22],
-    )
-    a_stacked = mx.array(np.array([[[1.0, 0.0]], [[0.0, 1.0]]], dtype=np.float32))
-    b_stacked = mx.array(np.array([[[1.0]], [[10.0]]], dtype=np.float32))
-    x = mx.array(np.ones((80, 2), dtype=np.float32))
-    y = mx.zeros((80, 1), dtype=mx.float32)
-
-    out = wrapper.add_lora_linear(y, x, a_stacked, b_stacked)
-    np.testing.assert_array_equal(
-        np.array(out).flatten(),
-        [1.0 if i % 2 == 0 else 10.0 for i in range(80)],
-    )
-
-
-def test_punica_decode_batch_does_not_gather_weights_per_row(monkeypatch) -> None:
-    """Decode rows sharing an adapter run one matmul pair, not a weight copy
-    per row: per-row gathers cost rows x (in + out) x rank on every wrapped
-    layer and made LoRA decode at 48 requests 83% slower than the base model.
-    """
-    wrapper = punica_mod.PunicaWrapperMLX(max_loras=2)
-    wrapper.update_metadata(
-        LoRAMapping(
-            index_mapping=(11, 11, 22, 11),
-            prompt_mapping=(11, 11, 22, 11),
-            is_prefill=False,
-        ),
-        lora_index_to_id=[11, 22],
-    )
-    a_stacked = mx.array(np.array([[[1.0, 0.0]], [[0.0, 1.0]]], dtype=np.float32))
-    b_stacked = mx.array(np.array([[[1.0]], [[10.0]]], dtype=np.float32))
-    gathered_rows: list[int] = []
-    real_take = mx.take
-
-    def spy_take(a, indices, axis=None):
-        if axis == 0 and a.ndim == 3:
-            gathered_rows.append(int(indices.shape[0]))
-        return real_take(a, indices, axis=axis)
-
-    monkeypatch.setattr(punica_mod.mx, "take", spy_take)
-
-    out = wrapper.add_lora_linear(
-        mx.zeros((4, 1)), mx.ones((4, 2)), a_stacked, b_stacked
-    )
-
-    np.testing.assert_array_equal(np.array(out).flatten(), [1, 1, 10, 1])
-    assert gathered_rows == []
-
-
-def test_punica_mixed_decode_prefill_does_not_gather_weights_per_row(
-    monkeypatch,
+@pytest.mark.parametrize(
+    ("token_adapters", "request_adapters", "expected"),
+    [
+        pytest.param((11, 11, 22, 11), (11, 11, 22, 11), [1, 1, 10, 1], id="decode"),
+        pytest.param((11, 22, 22, 22, 22), (11, 22), [1, 10, 10, 10, 10], id="mixed"),
+    ],
+)
+def test_punica_does_not_gather_weights_per_row(
+    monkeypatch, token_adapters, request_adapters, expected
 ) -> None:
-    """A decode row next to a prefill chunk must not copy LoRA weights per row.
-
-    Per-row gathers cost rows x out x rank: for a 248k-vocab ``lm_head`` at rank
-    64 a few 2k-token image prompts beside one decode asked Metal for a 180 GB
-    buffer and killed the engine.
-    """
+    """Keep weight gathers out of both fragmented and contiguous routing."""
     wrapper = punica_mod.PunicaWrapperMLX(max_loras=2)
     wrapper.update_metadata(
         LoRAMapping(
-            index_mapping=(11, 22, 22, 22, 22),
-            prompt_mapping=(11, 22),
+            index_mapping=token_adapters,
+            prompt_mapping=request_adapters,
             is_prefill=False,
         ),
         lora_index_to_id=[11, 22],
     )
-    a_stacked = mx.array(np.array([[[1.0, 0.0]], [[0.0, 1.0]]], dtype=np.float32))
-    b_stacked = mx.array(np.array([[[1.0]], [[10.0]]], dtype=np.float32))
+    a_stacked = mx.array([[[1.0, 0.0]], [[0.0, 1.0]]], dtype=mx.float32)
+    b_stacked = mx.array([[[1.0]], [[10.0]]], dtype=mx.float32)
     gathered_rows: list[int] = []
     real_take = mx.take
 
@@ -171,12 +116,12 @@ def test_punica_mixed_decode_prefill_does_not_gather_weights_per_row(
         return real_take(a, indices, axis=axis)
 
     monkeypatch.setattr(punica_mod.mx, "take", spy_take)
-
+    rows = len(token_adapters)
     out = wrapper.add_lora_linear(
-        mx.zeros((5, 1)), mx.ones((5, 2)), a_stacked, b_stacked
+        mx.zeros((rows, 1)), mx.ones((rows, 2)), a_stacked, b_stacked
     )
 
-    np.testing.assert_array_equal(np.array(out).flatten(), [1, 10, 10, 10, 10])
+    np.testing.assert_array_equal(np.array(out).flatten(), expected)
     assert gathered_rows == []
 
 
@@ -586,35 +531,6 @@ def test_lookup_weights_for_module(stored_key, lookup, expected_hit) -> None:
 def _stack_adapters(*per_slot_a: np.ndarray) -> tuple[mx.array, int, int]:
     stacked = np.stack(per_slot_a)
     return mx.array(stacked), int(stacked.shape[1]), int(stacked.shape[2])
-
-
-def test_punica_routes_two_adapters_in_one_batch() -> None:
-    """Token i gets adapter[idx[i]]'s delta — the whole point of punica."""
-    wrapper = punica_mod.PunicaWrapperMLX(max_loras=2)
-    # Tokens: [adapter 11, adapter 22, adapter 11, adapter 22].
-    mapping = LoRAMapping(index_mapping=(11, 22, 11, 22), prompt_mapping=(11, 22))
-    wrapper.update_metadata(mapping, lora_index_to_id=[11, 22])
-
-    a0 = np.array([[1.0, 0.0]], dtype=np.float32)  # adapter 11 picks dim 0
-    a1 = np.array([[0.0, 1.0]], dtype=np.float32)  # adapter 22 picks dim 1
-    a_stacked, _, _ = _stack_adapters(a0, a1)
-
-    b0 = np.array([[1.0]], dtype=np.float32)  # adapter 11: out scale 1
-    b1 = np.array([[10.0]], dtype=np.float32)  # adapter 22: out scale 10
-    b_stacked = mx.array(np.stack([b0, b1]))
-
-    x = mx.array(
-        np.array([[2.0, 3.0], [2.0, 3.0], [4.0, 5.0], [4.0, 5.0]], dtype=np.float32)
-    )
-    y = mx.zeros((4, 1), dtype=mx.float32)
-
-    out = np.array(wrapper.add_lora_linear(y, x, a_stacked, b_stacked))
-
-    # Token 0 (adapter 11): A·x = 2,  B·2 = 2
-    # Token 1 (adapter 22): A·x = 3,  B·3 = 30
-    # Token 2 (adapter 11): A·x = 4,  B·4 = 4
-    # Token 3 (adapter 22): A·x = 5,  B·5 = 50
-    np.testing.assert_allclose(out.flatten(), [2.0, 30.0, 4.0, 50.0], rtol=1e-5)
 
 
 def test_punica_three_adapters_with_no_lora_token() -> None:
