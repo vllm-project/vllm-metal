@@ -9,11 +9,8 @@ import json
 import sys
 from types import ModuleType, SimpleNamespace
 
-import mlx.core as mx
 import numpy as np
 import pytest
-from mlx.utils import tree_flatten
-from mlx_lm.models import qwen3_5_moe
 
 import vllm_metal.compat as compat
 
@@ -597,8 +594,6 @@ def _install_fake_qwen35_modules(monkeypatch, *, include_moe: bool):
     dense_module = ModuleType("mlx_lm.models.qwen3_5")
 
     class DenseModel:
-        language_model = SimpleNamespace(args=SimpleNamespace(num_experts=0))
-
         def sanitize(self, weights):
             return dict(weights)
 
@@ -611,8 +606,6 @@ def _install_fake_qwen35_modules(monkeypatch, *, include_moe: bool):
         moe_module = ModuleType("mlx_lm.models.qwen3_5_moe")
 
         class MoeModel:
-            language_model = SimpleNamespace(args=SimpleNamespace(num_experts=2))
-
             def sanitize(self, weights):
                 return dict(weights)
 
@@ -694,13 +687,10 @@ class TestQwen35Fp8CompatPatch:
 
         assert any("mlx.core is unavailable" in warning for warning in warnings)
 
-    @pytest.mark.parametrize("include_moe", [False, True])
-    def test_patches_dense_qwen35_independently_of_moe(
-        self, monkeypatch, include_moe: bool
+    def test_patches_dense_qwen35_even_when_moe_module_is_missing(
+        self, monkeypatch
     ) -> None:
-        dense_module, _ = _install_fake_qwen35_modules(
-            monkeypatch, include_moe=include_moe
-        )
+        dense_module, _ = _install_fake_qwen35_modules(monkeypatch, include_moe=False)
 
         compat._patch_mlx_lm_qwen35_fp8_sanitize()
 
@@ -737,6 +727,8 @@ class TestQwen35Fp8CompatPatch:
         np.testing.assert_allclose(dequantized, expected)
 
     def test_dequantizes_real_fp8_values_with_block_scale(self) -> None:
+        import mlx.core as mx
+
         weight = mx.to_fp8(mx.array([[1.0, -2.0], [0.5, 4.0]]))
         scale_inv = mx.array([[2.0]])
 
@@ -778,9 +770,15 @@ class TestQwen35Fp8CompatPatch:
         assert f"{gate_up_proj_prefix}.activation_scale" not in sanitized
         assert sanitized[f"{gate_up_proj_prefix}.weight"].shape == (2, 256, 128)
 
-    @pytest.mark.parametrize("layout", ["individual", "mixed", "fused"])
-    def test_moe_weights_load_in_expert_order(self, layout: str) -> None:
-        args = qwen3_5_moe.ModelArgs.from_dict(
+    @pytest.mark.parametrize("with_combined", [False, True])
+    def test_per_expert_moe_weights_load_in_expert_order(
+        self, with_combined: bool
+    ) -> None:
+        import mlx.core as mx
+        from mlx.utils import tree_flatten
+        from mlx_lm.models.qwen3_5_moe import Model, ModelArgs
+
+        args = ModelArgs.from_dict(
             {
                 "model_type": "qwen3_5_moe",
                 "hidden_size": 16,
@@ -795,54 +793,137 @@ class TestQwen35Fp8CompatPatch:
                 "vocab_size": 32,
             }
         )
-        model = qwen3_5_moe.Model(args)
+        model = Model(args)
         weights = dict(tree_flatten(model.parameters()))
         prefix = "model.language_model.layers.0.mlp.experts"
         expected = {}
         for proj in ("gate_proj", "up_proj", "down_proj"):
             key = f"language_model.model.layers.0.mlp.switch_mlp.{proj}.weight"
-            expected[proj] = weights.pop(key)
-            if layout != "fused":
-                for i in (1, 0):
-                    weights[f"{prefix}.{i}.{proj}.weight"] = expected[proj][i]
-        if layout == "fused":
-            weights[f"{prefix}.gate_up_proj"] = mx.concatenate(
-                [expected["gate_proj"], expected["up_proj"]], axis=1
-            )
-            weights[f"{prefix}.down_proj"] = expected["down_proj"]
-        elif layout == "mixed":
+            expected[key] = weights.pop(key)
+            for i in (1, 0):
+                weights[f"{prefix}.{i}.{proj}.weight"] = expected[key][i]
+        if with_combined:
             weights[f"{prefix}.gate_up_proj"] = mx.zeros((2, 16, 16))
             weights[f"{prefix}.down_proj"] = mx.zeros((2, 16, 8))
 
-        compat._patch_mlx_lm_qwen35_fp8_sanitize()
-        model.load_weights(list(model.sanitize(weights).items()), strict=True)
-        loaded = dict(tree_flatten(model.parameters()))
-        for proj, value in expected.items():
-            key = f"language_model.model.layers.0.mlp.switch_mlp.{proj}.weight"
-            assert mx.array_equal(loaded[key], value).item()
+        stacked = compat._stack_qwen36_moe_per_expert_weights(weights, mx)
+        sanitized = model.sanitize(stacked)
+        model.load_weights(list(sanitized.items()), strict=True)
+        for key, value in expected.items():
+            assert mx.array_equal(sanitized[key], value).item()
 
-    @pytest.mark.parametrize(
-        ("count", "omit", "error"),
-        [
-            (3, ".down_proj.", r"down_proj indices: missing=\[0, 1, 2\]"),
-            (3, ".1.down_proj.", r"down_proj indices: missing=\[1\]"),
-            (3, "experts.1.", r"gate_proj indices: missing=\[1\]"),
-            (3, "experts.2.", r"gate_proj indices: missing=\[2\]"),
-            (2, "none", r"unexpected=\[2\]"),
-        ],
-    )
-    def test_expert_indices_must_match_model_config(
-        self, count: int, omit: str, error: str
-    ) -> None:
+    def test_pre_stacked_moe_is_noop_for_per_expert_helper(self, monkeypatch) -> None:
+        # Pre-stacked checkpoints (mlx-community redistributions, Qwen3.6 bf16
+        # master) ship `experts.gate_up_proj` / `experts.down_proj` already
+        # combined. The per-expert helper must short-circuit and pass them
+        # through unchanged, leaving the combined-format branch in upstream
+        # sanitize free to do its split.
+        _, moe_module = _install_fake_qwen35_modules(monkeypatch, include_moe=True)
         prefix = "model.language_model.layers.0.mlp.experts"
+
+        compat._patch_mlx_lm_qwen35_fp8_sanitize()
+
+        gate_up = np.arange(2 * 12 * 4, dtype=np.float32).reshape(2, 12, 4)
+        down = np.arange(2 * 4 * 6, dtype=np.float32).reshape(2, 4, 6)
         weights = {
-            f"{prefix}.{i}.{proj}.weight": mx.zeros((2, 2))
-            for i in range(3)
-            for proj in ("gate_proj", "up_proj", "down_proj")
-            if omit not in f"experts.{i}.{proj}."
+            f"{prefix}.gate_up_proj": gate_up,
+            f"{prefix}.down_proj": down,
         }
-        with pytest.raises(ValueError, match=error):
-            compat.prepare_qwen35_weights(weights, mx, num_experts=count)
+        sanitized = moe_module.Model().sanitize(weights)
+
+        # Helper is a no-op: combined keys present unchanged, no per-expert
+        # keys appear.
+        np.testing.assert_array_equal(sanitized[f"{prefix}.gate_up_proj"], gate_up)
+        np.testing.assert_array_equal(sanitized[f"{prefix}.down_proj"], down)
+        assert not any(f"{prefix}.0." in k for k in sanitized)
+
+    def test_non_contiguous_per_expert_indices_raise(self, monkeypatch) -> None:
+        # Defensive: a malformed checkpoint shipping experts {0, 1, 3} (skipping
+        # 2) would silently drop expert 3 if the stacker walked indices in
+        # order. Helper must raise loudly so the user diagnoses the missing
+        # tensor instead of getting subtly wrong output.
+        _, moe_module = _install_fake_qwen35_modules(monkeypatch, include_moe=True)
+        prefix = "model.language_model.layers.0.mlp.experts"
+
+        compat._patch_mlx_lm_qwen35_fp8_sanitize()
+
+        gapped = {
+            f"{prefix}.0.gate_proj.weight": np.zeros((6, 4)),
+            f"{prefix}.0.up_proj.weight": np.zeros((6, 4)),
+            f"{prefix}.0.down_proj.weight": np.zeros((4, 6)),
+            f"{prefix}.1.gate_proj.weight": np.zeros((6, 4)),
+            f"{prefix}.1.up_proj.weight": np.zeros((6, 4)),
+            f"{prefix}.1.down_proj.weight": np.zeros((4, 6)),
+            f"{prefix}.3.gate_proj.weight": np.zeros((6, 4)),
+            f"{prefix}.3.up_proj.weight": np.zeros((6, 4)),
+            f"{prefix}.3.down_proj.weight": np.zeros((4, 6)),
+        }
+
+        with pytest.raises(ValueError, match="non-contiguous"):
+            moe_module.Model().sanitize(gapped)
+
+    def test_missing_projection_family_raises(self, monkeypatch) -> None:
+        # Defensive: a malformed checkpoint missing one entire projection
+        # family (e.g., no down_proj at all) must surface as a clear
+        # ValueError naming the missing family, rather than a raw KeyError
+        # leaking from the walk step. The same path also covers the case
+        # where only some experts have a given projection (mismatched index
+        # sets across families).
+        _, moe_module = _install_fake_qwen35_modules(monkeypatch, include_moe=True)
+        prefix = "model.language_model.layers.0.mlp.experts"
+
+        compat._patch_mlx_lm_qwen35_fp8_sanitize()
+
+        # 1) Entire down_proj family absent.
+        no_down = {
+            f"{prefix}.0.gate_proj.weight": np.zeros((6, 4)),
+            f"{prefix}.0.up_proj.weight": np.zeros((6, 4)),
+            f"{prefix}.1.gate_proj.weight": np.zeros((6, 4)),
+            f"{prefix}.1.up_proj.weight": np.zeros((6, 4)),
+        }
+        with pytest.raises(ValueError, match="missing projection families"):
+            moe_module.Model().sanitize(no_down)
+
+        # 2) down_proj missing for one expert (mismatched index sets).
+        partial_down = {
+            f"{prefix}.0.gate_proj.weight": np.zeros((6, 4)),
+            f"{prefix}.0.up_proj.weight": np.zeros((6, 4)),
+            f"{prefix}.0.down_proj.weight": np.zeros((4, 6)),
+            f"{prefix}.1.gate_proj.weight": np.zeros((6, 4)),
+            f"{prefix}.1.up_proj.weight": np.zeros((6, 4)),
+            # missing f"{prefix}.1.down_proj.weight"
+        }
+        with pytest.raises(ValueError, match="mismatched down_proj"):
+            moe_module.Model().sanitize(partial_down)
+
+    def test_per_expert_helper_does_not_run_on_dense_qwen35(self, monkeypatch) -> None:
+        # The dense qwen3_5 patch wraps sanitize with FP8 dequant only — the
+        # per-expert stacking helper must NOT run on dense Qwen3.5/3.6
+        # checkpoints (no expert tensors exist in dense models, so even an
+        # accidental call would be a no-op, but the patch architecture
+        # makes the MoE-only nature explicit).
+        dense_module, _ = _install_fake_qwen35_modules(monkeypatch, include_moe=True)
+
+        compat._patch_mlx_lm_qwen35_fp8_sanitize()
+
+        # Dense weights with FP8 quant; no expert tensors anywhere.
+        sanitized = dense_module.Model().sanitize(
+            {
+                "model.language_model.layers.0.self_attn.q_proj.weight": np.ones(
+                    (128, 128)
+                ),
+                "model.language_model.layers.0.self_attn.q_proj.weight_scale_inv": np.ones(
+                    (1, 1)
+                ),
+            }
+        )
+        assert (
+            "model.language_model.layers.0.self_attn.q_proj.weight_scale_inv"
+            not in sanitized
+        )
+        assert sanitized[
+            "model.language_model.layers.0.self_attn.q_proj.weight"
+        ].shape == (128, 128)
 
 
 class TestExaone4ConfigCompatPatch:
@@ -1086,6 +1167,8 @@ def _tiny_qwen3_args(tie_word_embeddings: bool):
 
 def _official_flat_weights(model) -> dict[str, object]:
     """Backbone tensors in the official flat layout: no ``model.`` prefix."""
+    from mlx.nn.utils import tree_flatten
+
     flat = dict(tree_flatten(model.parameters()))
     return {
         key.removeprefix("model."): value
@@ -1255,6 +1338,8 @@ class TestQwen3FlatPrefixRealStrictLoad:
     def test_flat_tied_checkpoint_strict_loads_after_patch(
         self, real_qwen3_cls
     ) -> None:
+        import mlx.core as mx
+
         model_cls = real_qwen3_cls
         _unwrap_qwen3_sanitize(model_cls)
         try:

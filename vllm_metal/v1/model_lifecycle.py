@@ -30,11 +30,7 @@ from vllm_metal.gguf.source import GGUFLoadSource
 from vllm_metal.hub import HubCache
 from vllm_metal.moe_offload import offload_experts
 from vllm_metal.multimodal.gemma4 import Gemma4VisionSidecar
-from vllm_metal.multimodal.qwen3_vl.fp8 import (
-    load_qwen_block_fp8,
-    qwen_fp8_loader,
-    vlm_shard_paths,
-)
+from vllm_metal.multimodal.qwen3_vl.fp8 import vlm_shard_paths
 from vllm_metal.quant.awq_loader import AWQQuantLoader
 from vllm_metal.safetensors_offload import find_expert_stacks
 from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE
@@ -48,6 +44,7 @@ from vllm_metal.v1.model_adapter import (
     MLX_VLM_TEXT_ONLY_MODEL_TYPES,
     ModelAdapter,
     mlx_lm_overrides,
+    qwen_fp8_config,
 )
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
@@ -447,17 +444,12 @@ class ModelLifecycle:
             in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
         # The same FP8 shards can produce different weights and incompatible KV.
-        fp8_loader = qwen_fp8_loader(
-            model_config.hf_config,
-            mode=get_config().multimodal_mode if is_vlm else "text-only",
-        )
-        self._weight_variant = fp8_loader if self._disk_tiers() else None
+        self._weight_variant = None
         self._weight_files = None
-        qwen_bf16 = fp8_loader == "mlx-vlm-bf16"
+        if self._disk_tiers() and qwen_fp8_config(model_config.hf_config) is not None:
+            self._weight_variant = "mlx-vlm-mxfp8" if use_mlx_vlm else "mlx-lm"
         self._loaded_overrides = (
-            {}
-            if is_gguf or (use_mlx_vlm and not qwen_bf16)
-            else mlx_lm_overrides(model_config)
+            {} if is_gguf or use_mlx_vlm else mlx_lm_overrides(model_config)
         )
         config_overrides = (
             self._loaded_overrides
@@ -492,16 +484,9 @@ class ModelLifecycle:
                 ],
             )
             self._resolved_model_path = model_path
-            if qwen_bf16:
-                model, self._weight_files = load_qwen_block_fp8(
-                    model_path, lazy=lazy_weights, config_overrides=config_overrides
-                )
-            else:
-                model = mlx_vlm_load_model(
-                    model_path, lazy=lazy_weights or vlm_text_only
-                )
-                if self._weight_variant == "mlx-vlm-mxfp8":
-                    self._weight_files = vlm_shard_paths(model_path, native=True)
+            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or vlm_text_only)
+            if self._weight_variant == "mlx-vlm-mxfp8":
+                self._weight_files = vlm_shard_paths(model_path)
             if vlm_text_only:
                 model = model.language_model
                 if not lazy_weights:

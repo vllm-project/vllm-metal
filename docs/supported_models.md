@@ -65,10 +65,11 @@ unsupported; leave `--video-pruning-rate` unset.
 | Gemma 4 | 🔵 | | mlx_lm text backbone + mlx-vlm encoder sidecar, paged generation | image input; audio and video input on E2B/E4B; bidirectional attention inside image blocks on sliding-window layers | `mlx-community/unsloth-gemma-4-26B-A4B-it-qat-oQ4`, `mlx-community/gemma-4-e2b-it-4bit` (audio, video) |
 
 Qwen3.5 and 3.6 checkpoints with the `qwen3_5` or `qwen3_5_moe` architecture,
-128×128 E4M3 blocks and floating-point inverse scales accept text, images
-and video by default. Allow memory for BF16 weights and the vision tower.
-Use `--language-model-only` for data parallelism on dense models or for
-LoRA adapters that target MoE experts.
+2D E4M3 weights, 128×128 blocks and floating-point inverse scales accept
+text, images and video by default. MLX-VLM converts these weights to MXFP8.
+Use `--language-model-only` to keep the MLX-LM BF16 text path for dense
+data parallelism, LoRA adapters targeting MoE experts or MLX-LM config
+overrides. Generated text can differ between the two loaders.
 
 Gemma 4 keeps its text path exactly as on the text-only table (mlx_lm model,
 selective logits, intermediate forward); only `vision_tower` and `embed_vision`

@@ -357,7 +357,7 @@ class TestModelLifecycle:
             ("vlm", "auto", None),
             ("awq", "auto", None),
             ("qwen-fp8", "text-only", "mlx-lm"),
-            ("qwen-fp8", "auto", "mlx-vlm-bf16"),
+            ("qwen-fp8", "auto", "mlx-vlm-mxfp8"),
             ("qwen-fp8", "multimodal-native", "mlx-vlm-mxfp8"),
         ],
     )
@@ -389,8 +389,6 @@ class TestModelLifecycle:
         shard = tmp_path / "model.safetensors"
         shard.touch()
         (tmp_path / "model.safetensors.index.json").write_text("{}")
-        bf16_loader = Mock(return_value=(model, [shard]))
-        monkeypatch.setattr(model_lifecycle, "load_qwen_block_fp8", bf16_loader)
         loader = Mock(return_value=model)
         awq_loader = SimpleNamespace(load=loader) if backend == "awq" else None
         monkeypatch.setattr(
@@ -427,7 +425,6 @@ class TestModelLifecycle:
 
         assert tier["gguf_weights_path"] is None
         assert runner._is_vlm is is_vlm
-        assert bf16_loader.called is (variant == "mlx-vlm-bf16")
         assert tier["weight_variant"] == variant
         assert tier["weight_files"] == ([str(shard.resolve())] if variant else None)
         assert tier["checkpoint_dir"] == str(tmp_path)

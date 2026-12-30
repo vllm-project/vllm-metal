@@ -97,6 +97,13 @@ def _has_vision_weights(model_path: Path) -> bool:
     return has_vision_weights(model_path)
 
 
+def _quant_method(quant: Any) -> str | None:
+    """HF exposes quantization metadata as a dict or a config object."""
+    if isinstance(quant, dict):
+        return quant.get("quant_method")
+    return getattr(quant, "quant_method", None)
+
+
 def _gemma4_text_only_reason(
     model_config: Any, speculative_config: Any, hub: HubCache
 ) -> str | None:
@@ -104,13 +111,7 @@ def _gemma4_text_only_reason(
     hf_config = getattr(model_config, "hf_config", None)
     if speculative_config is not None:
         return "speculative decoding is configured; vision needs a plain decode path"
-    quantization_config = getattr(hf_config, "quantization_config", None)
-    quant_method = (
-        quantization_config.get("quant_method")
-        if isinstance(quantization_config, dict)
-        else getattr(quantization_config, "quant_method", None)
-    )
-    if quant_method == "awq":
+    if _quant_method(getattr(hf_config, "quantization_config", None)) == "awq":
         return "vision needs a safetensors checkpoint (AWQ)"
     checkpoint = _local_checkpoint_dir(model_config, hub)
     if checkpoint is None:
@@ -471,6 +472,22 @@ _NATIVE_MM_RULES: dict[
 }
 
 
+def qwen_fp8_config(hf_config: Any) -> Any | None:
+    """Find the FP8 metadata on a Qwen wrapper or its text config."""
+    if getattr(hf_config, "model_type", None) not in {
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen3_6",
+        "qwen3_6_moe",
+    }:
+        return None
+    quant = getattr(hf_config, "quantization_config", None)
+    if quant is None:
+        text = getattr(hf_config, "text_config", None)
+        quant = getattr(text, "quantization_config", None)
+    return quant if _quant_method(quant) == "fp8" else None
+
+
 def mlx_lm_overrides(model_config: ModelConfig) -> dict[str, Any]:
     """Select requested settings without replacing MLX checkpoint metadata."""
     requested = model_config.hf_overrides
@@ -584,12 +601,16 @@ class DefaultModelAdapter(ModelAdapter):
         if _QWEN_WRAPPER_ARCHITECTURES.isdisjoint(architectures_from_hf):
             return False
 
-        # Keep the vision and LoRA imports out of unrelated model startup.
-        from vllm_metal.multimodal.qwen3_vl.fp8 import qwen_fp8_loader
+        quant = qwen_fp8_config(hf_config)
+        if quant is not None:
+            # Importing mlx_vlm initializes the vision stack even for text models.
+            from mlx_vlm.fp8 import make_quantization_config
 
-        loader = qwen_fp8_loader(hf_config, mode="auto")
-        if loader is not None:
-            return loader == "mlx-lm"
+            return (
+                model_type_from_hf not in {"qwen3_5", "qwen3_5_moe"}
+                or not isinstance(quant, dict)
+                or make_quantization_config({"quantization_config": quant}) is None
+            )
 
         # MLX affine wrappers stay native only when their family has an adapter.
         return (

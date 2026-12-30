@@ -247,7 +247,7 @@ def test_restart_invalidates_changed_shard(tmp_path: Path, name: str) -> None:
     key = _key(b"same prompt")
     for weights in (b"first", b"second"):
         shard.write_bytes(weights)
-        tier = _tier(tmp_path, weight_variant="mlx-vlm-bf16", weight_files=[str(shard)])
+        tier = _tier(tmp_path, weight_variant="mlx-lm", weight_files=[str(shard)])
         try:
             assert _lookup(tier, key, ReqContext(req_id="probe")) is LookupResult.MISS
             _store_keys(tier, [key])
@@ -598,7 +598,7 @@ def test_store_cap_seeds_from_a_previous_run(tmp_path: Path) -> None:
         ({"hybrid_layout": "old-layout"}, {"hybrid_layout": "new-layout"}),
         ({}, {"longrope_short": True}),
         ({}, {"hf_overrides": {"rms_norm_eps": 0.5}}),
-        ({"weight_variant": "mlx-vlm-bf16"}, {"weight_variant": "mlx-vlm-mxfp8"}),
+        ({"weight_variant": "mlx-lm"}, {"weight_variant": "mlx-vlm-mxfp8"}),
     ],
     ids=["hybrid", "longrope", "hf_overrides", "weight_variant"],
 )
