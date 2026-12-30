@@ -99,7 +99,6 @@ class MLXLoRAModelManager:
 
         self._registered: LRUCache[int, LoadedLoRA] = LRUCache(self.capacity)
         self._active: LRUCache[int, None] = LRUCache(self.lora_slots)
-        self._pinned: set[int] = set()
         self.lora_index_to_id: list[int | None] = [None] * self.lora_slots
 
         self.modules: dict[str, _WrappedModule] = {}
@@ -288,23 +287,20 @@ class MLXLoRAModelManager:
             self._active.touch(lora_id)
 
     def remove_adapter(self, lora_id: int) -> bool:
-        self._pinned.discard(lora_id)
         self.deactivate_adapter(lora_id)
         return self._registered.pop(lora_id, None) is not None
 
     def pin_adapter(self, lora_id: int) -> bool:
-        """Pin an adapter in both the registered cache and resident slot cache."""
+        """Protect an adapter from cache and slot eviction."""
         if lora_id not in self._registered:
             raise ValueError(f"Pinning failed. LoRA {lora_id} is not registered.")
         if lora_id not in self._active:
             self.activate_adapter(lora_id)
-        self._pinned.add(lora_id)
         self._registered.pin(lora_id)
-        self._active.pin(lora_id)
         return True
 
     def is_pinned(self, lora_id: int) -> bool:
-        return lora_id in self._pinned
+        return lora_id in self._registered.pinned_items
 
     def list_adapters(self) -> set[int]:
         return set(self._registered)
@@ -376,11 +372,7 @@ class MLXLoRAModelManager:
         if slot is not None:
             return slot
         evicted_id = next(
-            (
-                lora_id
-                for lora_id in self._active.order
-                if lora_id not in self._active.pinned_items
-            ),
+            (lora_id for lora_id in self._active.order if not self.is_pinned(lora_id)),
             None,
         )
         if evicted_id is None:
@@ -405,8 +397,6 @@ class MLXLoRAModelManager:
             self.deactivate_adapter(resident_id)
         self._commit_adapter_update(lora_id, slot, prepared)
         self._active[lora_id] = None
-        if lora_id in self._pinned:
-            self._active.pin(lora_id)
 
     def _prepare_adapter_update(
         self, adapter: LoadedLoRA, slot: int
