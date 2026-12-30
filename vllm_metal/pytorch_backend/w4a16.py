@@ -55,7 +55,7 @@ def _project(kernel, tiles, x, weight, scale, offset, rows_per_input):
 class MPSW4A16MoEMethod(compressed_tensors_moe_wna16.CompressedTensorsWNA16MoEMethod):
     """Keep vLLM's N-first checkpoint layout and per-expert weight loader."""
 
-    def __init__(self, weight_quant, input_quant, moe, layer_name=None):
+    def __init__(self, weight_quant, input_quant, moe):
         # The parent selects an in-tree backend and repacks for its kernel.
         CompressedTensorsMoEMethod.__init__(self, moe)
         if (
@@ -64,21 +64,16 @@ class MPSW4A16MoEMethod(compressed_tensors_moe_wna16.CompressedTensorsWNA16MoEMe
             or not weight_quant.symmetric
             or weight_quant.strategy != "group"
             or weight_quant.group_size not in (32, 64, 128)
-            or weight_quant.actorder not in (None, "static")
-            or input_quant is not None
             or moe.activation != MoEActivation.SILU
             or not moe.is_act_and_mul
             or moe.has_bias
             or moe.swiglu_limit is not None
             or moe.num_experts > _MAX_ROUTES
-            or moe.num_experts != moe.num_local_experts
         ):
             raise NotImplementedError(
                 "MPS requires symmetric grouped INT4 experts with groups of "
-                "32, 64 or 128, unquantized inputs and unbiased SwiGLU."
+                "32, 64 or 128 and unbiased SwiGLU."
             )
-        self.weight_quant = weight_quant
-        self.input_quant = input_quant
         self.strategy = weight_quant.strategy
         self.symmetric = weight_quant.symmetric
         self.group_size = weight_quant.group_size
@@ -99,7 +94,7 @@ class MPSW4A16MoEMethod(compressed_tensors_moe_wna16.CompressedTensorsWNA16MoEMe
         _, pack, project = _kernels(x.dtype, self.group_size)
         rows, hidden = x.shape
         topk = topk_ids.shape[1]
-        out = torch.empty_like(x, memory_format=torch.contiguous_format)
+        out = x.new_empty(rows, hidden)
         chunk_size = _MAX_ROUTES // topk
         for start in range(0, rows, chunk_size):
             chunk = slice(start, start + chunk_size)

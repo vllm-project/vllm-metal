@@ -1692,10 +1692,16 @@ def test_moe_experts_match_per_token_reference(num_tokens):
 
 
 @pytest.mark.parametrize(
-    "num_tokens, dtype, group_size",
-    [(1, torch.bfloat16, 128), (257, torch.float16, 64), (5, torch.float16, 32)],
+    "num_tokens, dtype, group_size, actorder",
+    [
+        (1, torch.bfloat16, 128, None),
+        (257, torch.float16, 64, "weight"),
+        (5, torch.float16, 32, "static"),
+    ],
 )
-def test_packed_moe_matches_dequantized_experts(num_tokens, dtype, group_size):
+def test_packed_moe_matches_dequantized_experts(
+    num_tokens, dtype, group_size, actorder
+):
     """Every route, including the last partial chunk, uses its own expert's scales."""
     from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
     from compressed_tensors.quantization import QuantizationArgs
@@ -1711,10 +1717,11 @@ def test_packed_moe_matches_dequantized_experts(num_tokens, dtype, group_size):
         has_bias=False,
         swiglu_limit=None,
         num_experts=n,
-        num_local_experts=n,
         is_act_and_mul=True,
     )
-    quant = QuantizationArgs(num_bits=4, strategy="group", group_size=group_size)
+    quant = QuantizationArgs(
+        num_bits=4, strategy="group", group_size=group_size, actorder=actorder
+    )
     method = MPSW4A16MoEMethod(quant, None, moe)
     layer = torch.nn.Module()
     layer.apply_router_weight_on_input = False
@@ -1741,3 +1748,28 @@ def test_packed_moe_matches_dequantized_experts(num_tokens, dtype, group_size):
     out = method.apply(layer, x.to("mps"), weights.to("mps"), ids.to("mps"), None, None)
     atol = 0.015 if dtype == torch.bfloat16 else 0.002
     torch.testing.assert_close(out.cpu().float(), expected, rtol=0.005, atol=atol)
+
+
+@pytest.mark.parametrize(
+    ("is_moe", "quantization", "fmt", "supported"),
+    [
+        (True, None, None, True),
+        (True, "compressed-tensors", "pack-quantized", True),
+        (True, "compressed-tensors", "float-quantized", False),
+        (True, "fp8", None, False),
+        (False, "fp8", None, True),
+    ],
+)
+def test_mps_supports_quantization_limits_moe_to_packed_compressed_tensors(
+    is_moe, quantization, fmt, supported
+):
+    from vllm_metal.pytorch_backend.worker import _supports_quantization
+
+    model = SimpleNamespace(
+        is_moe=is_moe,
+        quantization=quantization,
+        model_arch_config=SimpleNamespace(
+            quantization_config=None if fmt is None else {"format": fmt}
+        ),
+    )
+    assert _supports_quantization(model) is supported
