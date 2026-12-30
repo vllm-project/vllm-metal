@@ -645,8 +645,10 @@ def test_store_cap_seeds_from_a_previous_run(tmp_path: Path) -> None:
         ({"hybrid_layout": "old-layout"}, {"hybrid_layout": "new-layout"}),
         ({}, {"longrope_short": True}),
         ({}, {"hf_overrides": {"rms_norm_eps": 0.5}}),
+        ({}, {"weight_variant": "mlx-lm"}),
+        ({"weight_variant": "mlx-lm"}, {"weight_variant": "mlx-vlm-mxfp8"}),
     ],
-    ids=["hybrid", "longrope", "hf_overrides"],
+    ids=["hybrid", "longrope", "hf_overrides", "legacy", "weight_variant"],
 )
 def test_layout_change_keeps_previous_files_under_the_cap(
     tmp_path: Path, old: dict[str, object], new: dict[str, object]
