@@ -60,9 +60,9 @@ N-gram speculation supports the text-only execution path on hybrid GDN targets
   the multi-token scan and ordinary decode round state at different depths;
   a supported BF16 cache configuration failed exact greedy parity. Model
   weights and convolution state do not need to be FP32.
-- Hybrid verification requires one window segment per request and attention
-  head sizes of at most 256. An incompatible layout is rejected during
-  model warmup rather than falling back to expanded per-token segments.
+- Hybrid verification keeps one segment per request so GDN can recover the
+  accepted prefix. Attention layers with 512-wide heads process one query
+  row at a time within that segment.
 - With align-mode prefix caching, per-request drafts are capped at the
   state-block boundary so prefix checkpoints stay exact.
 - **When to enable**: n-gram drafting needs repeated token spans in the

@@ -80,6 +80,18 @@ inline std::optional<TileConfig> select_tile_config(int head_size) {
 #endif
 inline constexpr int kGqaWindowRows = VLLM_METAL_GQA_WINDOW_ROWS;
 
+#ifndef VLLM_METAL_PA_WINDOW_MAX_HEAD
+#define VLLM_METAL_PA_WINDOW_MAX_HEAD 256
+#endif
+// Wider heads use one query row per threadgroup to limit register pressure.
+// Zero selects the ordinary GQA decode shader, which also accepts varlen Q.
+inline constexpr int gqa_sub_windows(int head_size, int window_seqlen_q) {
+  if (window_seqlen_q <= 1 || head_size > VLLM_METAL_PA_WINDOW_MAX_HEAD) {
+    return 0;
+  }
+  return 1 + (window_seqlen_q - 1) / kGqaWindowRows;
+}
+
 // GQA groups (num_heads > num_kv_heads) share KV lines across sibling warps in
 // L1 and benefit from single-instruction wide per-lane vector loads when
 // head_size divides evenly across 32 lanes. Pure MHA (num_heads == num_kv_heads)

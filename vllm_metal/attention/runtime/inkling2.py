@@ -462,18 +462,9 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
         group = ctx.kv_groups[group_index]
         block_size = group.block_size
         tail = self.plan.conv_kernel_size - 1
-        spans = ctx.request_spans or tuple(
-            (i, ctx.offsets[i], lo, hi) for i, (lo, hi) in enumerate(self.segments())
-        )
-        num_reqs = len(spans)
-
-        # Verification can split one request into multiple attention segments.
-        # Read its pre-step history once and take all in-step lags from x.
-        cu_seqlens = [0]
+        # Each segment reads its pre-step history once. In-step lags come from x.
         history_slots = []
-        for seg_idx, offset, _, hi in spans:
-            cu_seqlens.append(hi)
-            table = group.block_tables[seg_idx]
+        for table, offset in zip(group.block_tables, ctx.offsets, strict=True):
             for position in range(offset - tail, offset):
                 if position < 0:
                     history_slots.append(-1)
@@ -482,8 +473,8 @@ class Inkling2Runtime(PagedAttentionRuntimeBase):
                     history_slots.append(block * block_size + position % block_size)
 
         return (
-            mx.array(cu_seqlens, dtype=mx.int32),
-            mx.array(history_slots, dtype=mx.int32).reshape(num_reqs, tail),
+            mx.array(ctx.cu_seqlens, dtype=mx.int32),
+            mx.array(history_slots, dtype=mx.int32).reshape(len(ctx.offsets), tail),
             mx.array(group.slot_mapping, dtype=mx.int32),
         )
 
