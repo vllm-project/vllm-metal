@@ -120,8 +120,4 @@ class MetalWorkerLoRAManager:
         for lora_request in sorted(
             lora_requests, key=lambda request: request.lora_int_id
         ):
-            lora_id = lora_request.lora_int_id
-            if lora_request.load_inplace or lora_id not in self._mm.list_adapters():
-                self.add_adapter(lora_request)
-            else:
-                self._mm.activate_adapter(lora_id)
+            self.add_adapter(lora_request)
