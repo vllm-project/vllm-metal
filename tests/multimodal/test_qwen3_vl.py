@@ -21,6 +21,7 @@ from vllm_metal.multimodal import (
 )
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 from vllm_metal.multimodal.qwen3_vl.adapter import _VisionTokenIds
+from vllm_metal.multimodal.qwen3_vl.fp8 import vlm_shard_paths
 from vllm_metal.tensor_bridge import torch_to_mlx
 
 # Qwen3-VL's mm_features-driven helper reads image sequence length and media
@@ -1319,10 +1320,25 @@ def _tiny_qwen3_5_moe_model() -> Any:
     return model
 
 
+@pytest.mark.parametrize(
+    "contents", ["{", '{"weight_map":{"w":"missing.safetensors"}}']
+)
+def test_native_vlm_uses_top_level_shards_for_unusable_index(
+    tmp_path: Path, contents: str
+) -> None:
+    shard = tmp_path / "model.safetensors"
+    shard.touch()
+    (tmp_path / "consolidated.safetensors").touch()
+    (tmp_path / "model.safetensors.index.json").write_text(contents)
+    assert vlm_shard_paths(tmp_path, native=True) == [shard]
+
+
 class TestQwen3VLMultimodalAdapterOnQwen35Moe:
-    @pytest.mark.parametrize("suffix", ["", ".weight"])
+    @pytest.mark.parametrize(
+        ("suffix", "index"), [("", None), (".weight", {}), ("", {"weight_map": {}})]
+    )
     def test_block_fp8_preserves_bf16_experts(
-        self, tmp_path: Path, suffix: str
+        self, tmp_path: Path, suffix: str, index: dict[str, object] | None
     ) -> None:
         from mlx.utils import tree_flatten
 
@@ -1365,7 +1381,10 @@ class TestQwen3VLMultimodalAdapterOnQwen35Moe:
             },
         )
 
-        loaded = load_qwen_block_fp8(tmp_path, lazy=False)
+        if index is not None:
+            (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+        loaded, shards = load_qwen_block_fp8(tmp_path, lazy=False)
+        assert set(shards) == set(tmp_path.glob("*.safetensors"))
         actual = dict(tree_flatten(loaded.parameters()))[f"{prefix}.gate_proj.weight"]
         assert actual.dtype == mx.bfloat16
         assert actual[:, 0, 0].tolist() == [1.0625, 2.0625, 3.0625, 4.0625]

@@ -386,7 +386,10 @@ class TestModelLifecycle:
         model = (
             _qwen35_vlm_model() if is_vlm else SimpleNamespace(config=_text_config())
         )
-        bf16_loader = Mock(return_value=model)
+        shard = tmp_path / "model.safetensors"
+        shard.touch()
+        (tmp_path / "model.safetensors.index.json").write_text("{}")
+        bf16_loader = Mock(return_value=(model, [shard]))
         monkeypatch.setattr(model_lifecycle, "load_qwen_block_fp8", bf16_loader)
         loader = Mock(return_value=model)
         awq_loader = SimpleNamespace(load=loader) if backend == "awq" else None
@@ -412,6 +415,7 @@ class TestModelLifecycle:
             "type": "fs",
             "gguf_weights_path": "earlier.gguf",
             "weight_variant": "earlier",
+            "weight_files": ["earlier.safetensors"],
             "hf_overrides": {"rms_norm_eps": 0.5},
         }
         runner.vllm_config.kv_transfer_config = SimpleNamespace(
@@ -425,6 +429,7 @@ class TestModelLifecycle:
         assert runner._is_vlm is is_vlm
         assert bf16_loader.called is (variant == "mlx-vlm-bf16")
         assert tier["weight_variant"] == variant
+        assert tier["weight_files"] == ([str(shard.resolve())] if variant else None)
         assert tier["checkpoint_dir"] == str(tmp_path)
         assert tier["hf_overrides"] == {}
 

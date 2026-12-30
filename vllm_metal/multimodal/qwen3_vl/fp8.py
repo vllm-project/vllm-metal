@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -52,19 +53,32 @@ def qwen_fp8_loader(
     return "mlx-lm"
 
 
-def _read_weights(model_path: Path) -> dict[str, mx.array]:
+def vlm_shard_paths(model_path: Path, *, native: bool) -> list[Path]:
+    """Match the selected loader's fallback without relaxing shard path checks."""
     index = model_path / "model.safetensors.index.json"
     if index.is_file():
-        shards = [model_path / name for name in indexed_shard_names(index)]
-    else:
-        shards = sorted(
-            path
-            for path in model_path.glob("*.safetensors")
-            if not path.name.endswith("consolidated.safetensors")
-        )
-    if not shards:
-        raise FileNotFoundError(f"No safetensors found in {model_path}")
+        try:
+            names = indexed_shard_names(index)
+        except (json.JSONDecodeError, OSError) as exc:
+            if not native:
+                raise
+            logger.warning("MLX-VLM ignored unreadable index %s: %s", index, exc)
+        else:
+            shards = [model_path / name for name in names]
+            # MLX-VLM 0.8.5 ignores missing files. Our BF16 loader requires
+            # every declared shard, even when other weights are present.
+            if native:
+                shards = [path for path in shards if path.exists()]
+            if shards:
+                return shards
+    return sorted(
+        path
+        for path in model_path.glob("*.safetensors")
+        if not path.name.endswith("consolidated.safetensors")
+    )
 
+
+def _read_weights(shards: list[Path]) -> dict[str, mx.array]:
     weights: dict[str, mx.array] = {}
     for shard in shards:
         tensors = cast(dict[str, mx.array], mx.load(str(shard)))
@@ -92,17 +106,20 @@ def _read_weights(model_path: Path) -> dict[str, mx.array]:
 
 def load_qwen_block_fp8(
     model_path: Path, *, lazy: bool, config_overrides: Mapping[str, Any] | None = None
-) -> Any:
+) -> tuple[Any, list[Path]]:
     """Bypass MLX-VLM's MXFP8 requantization until it supports BF16 restoration."""
     from mlx_vlm import utils as vlm
 
+    shards = vlm_shard_paths(model_path, native=False)
+    if not shards:
+        raise FileNotFoundError(f"No safetensors found in {model_path}")
     config = vlm.load_config(model_path)
     if config_overrides:
         config.update(config_overrides)
     arch, _ = vlm.get_model_and_args(config=config, model_path=model_path)
     model = arch.Model(arch.ModelConfig.from_dict(config))
     weights = prepare_qwen35_weights(
-        _read_weights(model_path),
+        _read_weights(shards),
         mx,
         num_experts=model.config.text_config.num_experts
         if config["model_type"] == "qwen3_5_moe"
@@ -110,6 +127,7 @@ def load_qwen_block_fp8(
     )
     weights = model.vision_tower.sanitize(model.sanitize(weights))
     # MLX-VLM 0.8.5 evaluates one layer at a time only with a progress observer.
-    return vlm.load_model_weights(
+    model = vlm.load_model_weights(
         model, config, weights, model_path, lazy=lazy, progress_callback=logger.debug
     )
+    return model, shards

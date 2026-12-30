@@ -158,7 +158,7 @@ def get_model_download_path(
 def indexed_shard_names(index_path: Path) -> list[Path]:
     """Read the unique shard names from a checkpoint weight map."""
     with index_path.open() as handle:
-        weight_map = json.load(handle)["weight_map"]
+        weight_map = json.load(handle).get("weight_map", {})
     shards = sorted({Path(name) for name in weight_map.values()})
     for shard in shards:
         if shard.is_absolute() or ".." in shard.parts or shard.suffix != ".safetensors":

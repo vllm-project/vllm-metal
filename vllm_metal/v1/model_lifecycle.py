@@ -33,6 +33,7 @@ from vllm_metal.multimodal.gemma4 import Gemma4VisionSidecar
 from vllm_metal.multimodal.qwen3_vl.fp8 import (
     load_qwen_block_fp8,
     qwen_fp8_loader,
+    vlm_shard_paths,
 )
 from vllm_metal.quant.awq_loader import AWQQuantLoader
 from vllm_metal.safetensors_offload import find_expert_stacks
@@ -192,6 +193,7 @@ class ModelLifecycle:
         self._resolved_model_path: Path | None = None
         self._loaded_overrides: dict[str, Any] = {}
         self._weight_variant: str | None = None
+        self._weight_files: list[Path] | None = None
 
     def load(self) -> None:
         """Load the configured model and install runner runtime state."""
@@ -230,6 +232,11 @@ class ModelLifecycle:
                 tier["checkpoint_dir"] = str(checkpoint_dir) if checkpoint_dir else None
                 tier["hf_overrides"] = self._loaded_overrides
                 tier["weight_variant"] = self._weight_variant
+                tier["weight_files"] = (
+                    [str(path) for path in self._weight_files]
+                    if self._weight_files is not None
+                    else None
+                )
                 tier["longrope_short"] = bool(
                     self._model_adapter.longrope_overrides(request.model_config)
                 )
@@ -446,6 +453,7 @@ class ModelLifecycle:
             mode=get_config().multimodal_mode if is_vlm else "text-only",
         )
         self._weight_variant = fp8_loader
+        self._weight_files = None
         qwen_bf16 = fp8_loader == "mlx-vlm-bf16"
         self._loaded_overrides = (
             {}
@@ -486,13 +494,17 @@ class ModelLifecycle:
             )
             self._resolved_model_path = model_path
             if qwen_bf16:
-                model = load_qwen_block_fp8(
+                model, self._weight_files = load_qwen_block_fp8(
                     model_path, lazy=lazy_weights, config_overrides=config_overrides
                 )
             else:
                 model = mlx_vlm_load_model(
                     model_path, lazy=lazy_weights or vlm_text_only
                 )
+                if fp8_loader == "mlx-vlm-mxfp8" and uses_metal_offloading(
+                    self._runner.vllm_config
+                ):
+                    self._weight_files = vlm_shard_paths(model_path, native=True)
             if vlm_text_only:
                 model = model.language_model
                 if not lazy_weights:
@@ -618,6 +630,14 @@ class ModelLifecycle:
             model, _ = mlx_lm_load_model(
                 compatible_model_name, lazy=lazy, model_config=config_overrides
             )
+            if self._weight_variant == "mlx-lm" and uses_metal_offloading(
+                self._runner.vllm_config
+            ):
+                # Resolve the temporary MLX-LM symlinks before the view closes.
+                self._weight_files = [
+                    path.resolve()
+                    for path in compatible_model_name.glob("model*.safetensors")
+                ]
         return model
 
     def _install_generation_model(

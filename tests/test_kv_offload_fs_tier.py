@@ -238,16 +238,16 @@ def test_blocks_round_trip_through_disk(tmp_path: Path) -> None:
         tier.shutdown()
 
 
-def test_restart_invalidates_changed_indexed_shard(tmp_path: Path) -> None:
-    shard = tmp_path / "parts" / "model.safetensors"
-    shard.parent.mkdir()
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {"weight": "parts/model.safetensors"}})
-    )
+@pytest.mark.parametrize("name", ["model.safetensors", "parts/model.safetensors"])
+def test_restart_invalidates_changed_shard(tmp_path: Path, name: str) -> None:
+    shard = tmp_path / name
+    shard.parent.mkdir(exist_ok=True)
+    index = {"weight_map": {"weight": name}} if shard.parent != tmp_path else {}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
     key = _key(b"same prompt")
     for weights in (b"first", b"second"):
         shard.write_bytes(weights)
-        tier = _tier(tmp_path, weight_variant="mlx-vlm-bf16")
+        tier = _tier(tmp_path, weight_variant="mlx-vlm-bf16", weight_files=[str(shard)])
         try:
             assert _lookup(tier, key, ReqContext(req_id="probe")) is LookupResult.MISS
             _store_keys(tier, [key])
