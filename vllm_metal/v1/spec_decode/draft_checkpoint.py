@@ -351,3 +351,123 @@ def _evaluate_finite(model: nn.Module, model_name: str) -> None:
     ]
     if not all(bool(mx.all(mx.isfinite(t))) for t in floats + packed):
         raise ValueError(f"{model_name} checkpoint contains non-finite weights")
+
+
+# Quantization schemes for draft_lm_head_quantization: (group_size, bits, mode).
+DRAFT_LM_HEAD_QUANT_PARAMS: Mapping[str, tuple[int, int, str]] = {
+    "nvfp4": (16, 4, "nvfp4"),
+    "fp8": (32, 8, "mxfp8"),
+}
+# NVFP4 stores per-group scales in E4M3 (min normal 2^-6). Rescaling weights so
+# amax maps to 6 * 16 keeps E4M3 group scales in full normal precision (1024x
+# range) before undoing the per-tensor scale on the logits.
+_NVFP4_TARGET_AMAX = 6.0 * 16.0
+
+
+class _ScaledDraftQuantizedLinear(nn.QuantizedLinear):
+    """QuantizedLinear with a per-tensor output scale for NVFP4 dynamic range."""
+
+    def __init__(self, base: nn.QuantizedLinear, output_scale: mx.array) -> None:
+        nn.Module.__init__(self)
+        self.group_size = base.group_size
+        self.bits = base.bits
+        self.mode = base.mode
+        self.weight = base.weight
+        self.scales = base.scales
+        if "biases" in base:
+            self.biases = base.biases
+        if "bias" in base:
+            self.bias = base.bias
+        self.output_scale = output_scale
+        self.freeze()
+
+    def __call__(self, x: mx.array) -> mx.array:
+        # Scale inputs into BF16 before quantized_matmul so logits stay at true
+        # magnitude under both eager and mx.compile (avoiding FP16 intermediate
+        # overflow and input underflow while keeping 16-bit matmul speed).
+        scaled_x = (x.astype(mx.float32) * self.output_scale).astype(mx.bfloat16)
+        out = mx.quantized_matmul(
+            scaled_x,
+            self.weight,
+            scales=self.scales,
+            biases=self.get("biases"),
+            transpose=True,
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+        ).astype(x.dtype)
+        if "bias" in self:
+            out = out + self.bias
+        return out
+
+
+def quantize_draft_lm_head(
+    source: Any,
+    quantization: str,
+    *,
+    name: str = "Draft",
+) -> nn.QuantizedLinear:
+    """Build a private quantized copy of an unquantized floating-point lm_head.
+
+    The target's own head is left untouched so verification keeps full precision.
+    Accepts ``nn.Linear``, ``nn.Embedding``, or a bound ``embed_tokens.as_linear``.
+    """
+    params = DRAFT_LM_HEAD_QUANT_PARAMS.get(quantization)
+    if params is None:
+        supported = ", ".join(sorted(DRAFT_LM_HEAD_QUANT_PARAMS))
+        raise ValueError(
+            f"Unsupported draft_lm_head_quantization {quantization!r}; "
+            f"supported values: {supported}"
+        )
+    group_size, bits, mode = params
+
+    module: Any = source
+    if (
+        callable(source)
+        and getattr(source, "__name__", None) == "as_linear"
+        and isinstance(getattr(source, "__self__", None), nn.Embedding)
+    ):
+        module = source.__self__
+
+    if type(module) is nn.Linear:
+        weight = module.weight
+        linear = module
+    elif type(module) is nn.Embedding:
+        weight = module.weight
+        linear = nn.Linear(weight.shape[1], weight.shape[0], bias=False)
+        linear.weight = weight
+    else:
+        raise NotImplementedError(
+            f"{name} draft_lm_head_quantization={quantization!r} requires an "
+            f"unquantized floating-point lm_head, got {type(module).__name__}"
+        )
+
+    if weight.ndim != 2 or not mx.issubdtype(weight.dtype, mx.floating):
+        raise ValueError(
+            f"{name} draft_lm_head_quantization={quantization!r} requires a 2-D "
+            f"floating-point weight, got shape={weight.shape}, dtype={weight.dtype}"
+        )
+    if weight.shape[1] % group_size != 0:
+        raise ValueError(
+            f"{name} draft_lm_head_quantization={quantization!r} requires hidden size "
+            f"divisible by {group_size}, got {weight.shape[1]}"
+        )
+
+    if mode == "nvfp4":
+        amax = float(mx.max(mx.abs(weight.astype(mx.float32))).item())
+        scale_val = amax / _NVFP4_TARGET_AMAX if amax > 0.0 else 1.0
+        output_scale = mx.array(scale_val, dtype=mx.float32)
+        scaled = nn.Linear(weight.shape[1], weight.shape[0], bias=False)
+        scaled.weight = (weight.astype(mx.float32) / output_scale).astype(weight.dtype)
+        if "bias" in linear:
+            scaled.bias = linear.bias
+        base = nn.QuantizedLinear.from_linear(
+            scaled, group_size=group_size, bits=bits, mode=mode
+        )
+        quantized: nn.QuantizedLinear = _ScaledDraftQuantizedLinear(base, output_scale)
+    else:
+        quantized = nn.QuantizedLinear.from_linear(
+            linear, group_size=group_size, bits=bits, mode=mode
+        )
+    mx.eval(quantized.parameters())
+    return quantized

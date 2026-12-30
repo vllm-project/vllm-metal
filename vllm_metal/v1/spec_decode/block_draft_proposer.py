@@ -35,7 +35,10 @@ from vllm_metal.v1.spec_decode.dflash2 import (
     is_dflash2_checkpoint,
     load_dflash2,
 )
-from vllm_metal.v1.spec_decode.draft_checkpoint import validate_num_draft_tokens
+from vllm_metal.v1.spec_decode.draft_checkpoint import (
+    quantize_draft_lm_head,
+    validate_num_draft_tokens,
+)
 from vllm_metal.v1.spec_decode.dspark import DSparkModel, dspark_spec, load_dspark
 from vllm_metal.v1.spec_decode.inkling2_dspark import (
     inkling2_dspark_spec,
@@ -257,12 +260,22 @@ class BlockDraftProposer:
         )
         path = cls._checkpoint_path(runner)
         target_cfg = runner.model_config.hf_config.to_dict()
+        spec_cfg = runner.vllm_config.speculative_config
+        assert spec_cfg is not None
+        draft_lm_head_quant = getattr(spec_cfg, "draft_lm_head_quantization", None)
         if cls._is_dflash2(runner, path):
             dflash2_model = load_dflash2(path, target_config=target_cfg)
-            return cls._from_spec(
-                runner,
-                dflash2_spec(dflash2_model, target_model=runner._forward_model),
+            spec_obj = dflash2_spec(
+                dflash2_model,
+                target_model=runner._forward_model,
+                draft_lm_head_quantization=draft_lm_head_quant,
             )
+            if draft_lm_head_quant is not None:
+                logger.info(
+                    "DFlash2 draft lm_head quantized to %s; target verification keeps full precision",
+                    draft_lm_head_quant,
+                )
+            return cls._from_spec(runner, spec_obj)
         if getattr(runner, "inkling2_plan", None) is not None:
             raise NotImplementedError(
                 "Inkling 2 targets support only DFlash2 checkpoints for method='dflash'"
@@ -274,6 +287,14 @@ class BlockDraftProposer:
             if target.args.tie_word_embeddings
             else target.lm_head
         )
+        if draft_lm_head_quant is not None:
+            project = quantize_draft_lm_head(
+                project, draft_lm_head_quant, name="DFlash"
+            )
+            logger.info(
+                "DFlash draft lm_head quantized to %s; target verification keeps full precision",
+                draft_lm_head_quant,
+            )
         return cls._from_spec(
             runner,
             dflash_spec(model, embed=runner._target_input_embeddings, project=project),
@@ -322,14 +343,22 @@ class BlockDraftProposer:
             if bundled and is_inkling2
             else None,
         )
+        draft_lm_head_quant = getattr(spec, "draft_lm_head_quantization", None)
         if is_inkling2:
             # Check the draft against the target as mlx-vlm loaded it: vLLM's
             # Inkling config renormalizes fields such as vocab_size.
             inkling_model = load_inkling2_dspark(path, target_config=runner.model_args)
-            return cls._from_spec(
-                runner,
-                inkling2_dspark_spec(inkling_model, target_model=runner._forward_model),
+            spec_obj = inkling2_dspark_spec(
+                inkling_model,
+                target_model=runner._forward_model,
+                draft_lm_head_quantization=draft_lm_head_quant,
             )
+            if draft_lm_head_quant is not None:
+                logger.info(
+                    "Inkling 2 DSpark draft lm_head quantized to %s; target verification keeps full precision",
+                    draft_lm_head_quant,
+                )
+            return cls._from_spec(runner, spec_obj)
         model = load_dspark(
             path,
             target_config=runner.model_config.hf_config.to_dict(),
@@ -341,6 +370,14 @@ class BlockDraftProposer:
                 "activations and KV remain %s",
                 DSPARK_Q4_GROUP_SIZE,
                 model.embed_tokens.weight.dtype,
+            )
+        elif draft_lm_head_quant is not None:
+            model.lm_head = quantize_draft_lm_head(
+                model.lm_head, draft_lm_head_quant, name="DSpark"
+            )
+            logger.info(
+                "DSpark draft lm_head quantized to %s; target verification keeps full precision",
+                draft_lm_head_quant,
             )
         return cls._from_spec(runner, dspark_spec(model, draft_topk=draft_topk))
 
