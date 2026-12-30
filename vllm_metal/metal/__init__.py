@@ -94,6 +94,7 @@ def _build_gdn_source() -> str:
         _read_metal_source(_KERNELS_V2_DIR / "utils.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "gdn_conv1d_update.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "gdn_linear_attention.metal"),
+        _read_metal_source(_KERNELS_V2_DIR / "gdn_recurrent_decode_update.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "gdn_state_scatter.metal"),
         _read_metal_source(_KERNELS_V2_DIR / "inkling_short_conv.metal"),
     ]
@@ -122,6 +123,13 @@ def _build_sampling_source() -> str:
 
 def _build_normalization_source() -> str:
     return _read_v2_metal_source("normalization.metal")
+
+
+def _build_grouped_experts_source() -> str:
+    return "\n".join(
+        _read_v2_metal_source(name)
+        for name in ("expert_tiles.metal", "grouped_projection.metal")
+    )
 
 
 def _build_nax_source() -> str:

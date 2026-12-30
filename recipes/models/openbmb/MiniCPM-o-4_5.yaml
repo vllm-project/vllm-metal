@@ -1,0 +1,106 @@
+meta:
+  title: MiniCPM-o 4.5
+  slug: minicpm-o-4-5
+  provider: OpenBMB
+  description: Run OpenBMB's MiniCPM-o 4.5 native full-duplex audio and video conversations on Apple Silicon through vLLM-Omni.
+  date_added: "2026-12-28"
+  date_updated: "2026-12-28"
+  tasks:
+    - omni
+  hardware:
+    apple_64gb: supported
+    apple_128gb: supported
+
+model:
+  model_id: openbmb/MiniCPM-o-4_5
+  min_vllm_version: "0.35.0"
+  architecture: dense
+  parameter_count: 9B
+  active_parameters: 9B
+  context_length: 40960
+  base_args:
+    - --omni
+    - --deploy-config
+    - vllm_metal/pytorch_backend/deploy/minicpmo_4_5_mps.yaml
+    - --host
+    - "127.0.0.1"
+  base_env:
+    VLLM_METAL_BACKEND: mps
+    PYTORCH_ENABLE_MPS_FALLBACK: "0"
+  install:
+    pip:
+      note: >-
+        Requires Apple Silicon, macOS 15 or later, and full Xcode. Installs
+        vLLM Metal from source with the Omni extra. Run the serve command from
+        the vllm-metal repository root.
+      command: |
+        git clone https://github.com/vllm-project/vllm-metal.git
+        cd vllm-metal
+        ./install.sh
+        source .venv-vllm-metal/bin/activate
+        VLLM_OMNI_TARGET_DEVICE=cpu uv pip install -e '.[omni]'
+    docker: false
+
+omni:
+  port: 8097
+  tasks:
+    - id: t2a
+      label: "Duplex Audio/Video"
+      endpoint: "/v1/realtime?duplex=1"
+      description: "Realtime full-duplex speech over WebSocket using vLLM-Omni's DuplexClient"
+      curl: |
+        # Stream 16 kHz mono PCM16 WAV input and save the 24 kHz reply over WebSocket:
+        # ws://127.0.0.1:8097/v1/realtime?duplex=1
+        # See https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#minicpm-o-45
+        python client.py
+
+variants:
+  default:
+    label: Metal BF16
+    precision: bf16
+    # ceil(20,048,734,208 checkpoint bytes / 1e9 * 1.2), not a serving budget.
+    vram_minimum_gb: 25
+    description: Native duplex audio and video on PyTorch MPS with an 8K Thinker context and up to two active sessions.
+    supported_hardware: [apple_64gb, apple_128gb]
+    supported_frontends: [python]
+
+compatible_strategies: []
+
+notes:
+  - title: Duplex serving on Metal
+    when:
+      hardware: [apple_64gb, apple_128gb]
+    body: |
+      - The first run downloads about 20 GB.
+      - Run `vllm serve` from the `vllm-metal` repository root so the relative
+        `--deploy-config` path resolves.
+      - `minicpmo_4_5_mps.yaml` uses the original BF16 checkpoint, an 8K
+        Thinker context, 5 CFM timesteps, and a limit of two active duplex
+        sessions.
+      - One- and two-session speech workloads were validated on a 64 GB M2 Max.
+        Playback can have gaps, especially with two sessions; functional duplex
+        support does not guarantee gapless realtime conversation.
+
+guide: |
+  ## Overview
+
+  [MiniCPM-o 4.5](https://huggingface.co/openbmb/MiniCPM-o-4_5) runs native
+  full-duplex audio and video conversations through vLLM-Omni's realtime
+  WebSocket API (`WS /v1/realtime?duplex=1`) on the PyTorch MPS backend.
+
+  ## Prerequisites
+
+  - Apple Silicon Mac with 64 GB or more unified memory, macOS 15 or later, and Xcode
+  - vLLM Metal installed from source with the `omni` extra (`vLLM >= 0.35.0`)
+
+  ## Client example
+
+  See [MiniCPM-o 4.5 in the Metal Omni guide](https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#minicpm-o-45)
+  for a copy-and-paste `DuplexClient` `client.py` script that streams a 16 kHz
+  WAV question and saves the 24 kHz spoken response.
+
+  ## References
+
+  - [Model card](https://huggingface.co/openbmb/MiniCPM-o-4_5)
+  - [Omni on Apple Silicon](https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#minicpm-o-45)
+  - [vLLM-Omni DuplexClient guide](https://github.com/vllm-project/vllm-omni/blob/main/docs/serving/realtime_duplex_api.md#using-duplexclient)

@@ -19,6 +19,7 @@ from mlx_vlm.models.qwen3_5_moe.config import TextConfig
 from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
 from tests.stub_runner import make_stub_runner
+from vllm_metal import grouped_experts
 from vllm_metal.compiled_mlp import CompiledMLPBlock, CompiledMLPBlocks
 from vllm_metal.v1.model_lifecycle import ModelLifecycle
 
@@ -293,6 +294,9 @@ class TestDispatch:
         def unexpected_install(model):
             raise AssertionError("LoRA serve must not install compiled MLPs")
 
+        monkeypatch.setattr(
+            grouped_experts, "install_grouped_experts", unexpected_install
+        )
         monkeypatch.setattr(CompiledMLPBlocks, "install", unexpected_install)
         runner = make_stub_runner(model=SimpleNamespace())
         runner.vllm_config.lora_config = object()
@@ -320,6 +324,25 @@ class TestDispatch:
 
 
 class TestLifecycleInstall:
+    def test_compiled_moe_keeps_grouped_dispatch_and_fresh_inputs(
+        self, monkeypatch, grouped_projection
+    ):
+        monkeypatch.setenv("VLLM_METAL_COMPILED_MLP", "1")
+        host = _Host(_moe_block())
+        host.set_dtype(mx.bfloat16)
+        nn.quantize(host.mlp.switch_mlp, group_size=32, bits=4)
+        host.eval()
+        inputs = [mx.random.normal((1, n, DIM)).astype(mx.bfloat16) for n in (2, 4, 4)]
+        expected = [host.mlp(x) for x in inputs]
+        mx.eval(expected)
+        runner = make_stub_runner(model=host)
+        ModelLifecycle(runner, runner._model_adapter).install_decode_dispatch()
+        calls = _spy_compiled(host.mlp)
+        for x, ref in zip(inputs, expected, strict=True):
+            assert mx.array_equal(host.mlp(x), ref)
+        assert grouped_projection.called
+        assert calls["n"] == len(inputs)
+
     def test_install_decode_dispatch_threads_the_forward_model(self, monkeypatch):
         # Arrange — the lifecycle hook must hand the runner's forward model
         # (not some other object) to the installer.
@@ -342,6 +365,9 @@ class TestLifecycleInstall:
         def unexpected_install(model):
             raise AssertionError("pooling runner must not install decode dispatch")
 
+        monkeypatch.setattr(
+            grouped_experts, "install_grouped_experts", unexpected_install
+        )
         monkeypatch.setattr(CompiledMLPBlocks, "install", unexpected_install)
         runner = make_stub_runner(
             model=SimpleNamespace(),

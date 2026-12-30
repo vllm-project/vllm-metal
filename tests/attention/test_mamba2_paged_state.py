@@ -130,7 +130,7 @@ class TestMamba2PagedStateWrapper:
             ([0, 5, 12], [2, 0]),  # two prompts
             ([0, 1, 5, 7], [2, 0, 1]),  # decode, second chunk, new prompt
             ([0, 1, 2, 3], [1, 2, 0]),  # decode only
-            ([0, 1, 2, 3], [1, 2, 0]),  # same requests: reads the pending rows
+            ([0, 1, 2, 3], [1, 2, 0]),  # and again
         ]
         inputs, expected, outputs = [], [], []
         for cu_seqlens, slots in steps:
@@ -170,18 +170,6 @@ class TestMamba2PagedStateWrapper:
 
         _, ssm = _pool_rows(cache, 0)
         _assert_close(ssm, reference[1][0], 2e-2)
-
-    def test_repeated_requests_do_not_write_the_pool(self) -> None:
-        mixer = _make_mixer()
-        cache = _make_cache(mixer, mx.float32)
-        wrapper = Mamba2PagedStateWrapper(mixer, 0, 0, cache)
-        _set_step([0, 1, 2], [2, 0])
-
-        for _ in range(2):
-            mx.eval(wrapper(_tokens(2)))
-
-        assert cache.has_pending_recurrent_state(0)
-        assert not np.any(np.array(cache.recurrent_states[0]))
 
     def test_lora_projections_follow_each_request(self) -> None:
         mixer, base, adapted = _make_mixer(), _make_mixer(), _make_mixer()

@@ -211,10 +211,27 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("temperatures"), nb::arg("token_ids") = nb::none(),
         "Return one int64 token ID per row. Divide logits by each positive temperature. "
         "Pass 1 for pre-scaled logits and 0 for greedy selection.");
+  m.def("pack_expert_tiles", &pack_expert_tiles_primitive_fn,
+        nb::arg("routes"), nb::arg("experts"), nb::arg("tile_rows"),
+        "Pack 1-D unmasked expert route IDs into GPU expert tiles.");
+  m.def("grouped_projection", &grouped_projection_primitive_fn,
+        nb::arg("x"), nb::arg("tiles"), nb::arg("w"), nb::arg("scales"),
+        nb::arg("bits"), nb::arg("group_size"), nb::arg("affine"),
+        nb::arg("rows_per_input"), nb::arg("tile_rows"),
+        nb::arg("offsets") = nb::none(),
+        nb::arg("w2") = nb::none(), nb::arg("scales2") = nb::none(),
+        nb::arg("offsets2") = nb::none(),
+        "Project routed inputs through one or two equal-shaped quantized expert "
+        "weights, returning one output array per projection in route order.");
   m.def("gdn_conv1d_update", &gdn_conv1d_update_primitive_fn,
         nb::arg("x"), nb::arg("pool"), nb::arg("weight"), nb::arg("slots"),
         "Decode one token per distinct, valid slot. Rebind the returned pool "
         "to order later reads of its in-place history update.");
+  m.def("gdn_recurrent_decode_update", &gdn_recurrent_decode_update_primitive_fn,
+        nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("g"), nb::arg("beta"),
+        nb::arg("pool"), nb::arg("slots"), nb::arg("threadgroup_dv"),
+        "Decode one token per distinct, valid slot and return (y, pool). Rebind "
+        "the returned pool to order later reads of its in-place state update.");
   m.def("gdn_state_scatter", &gdn_state_scatter_primitive_fn,
         nb::arg("pool"), nb::arg("src"), nb::arg("dst_ids"), nb::arg("zero") = false,
         nb::arg("paged") = false,

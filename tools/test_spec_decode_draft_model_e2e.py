@@ -152,7 +152,7 @@ class TestDraftModelSpecDecode:
         """
         runner = sd_engine.llm_engine.model_executor.driver_worker.model_runner
         controller = runner._spec_decode_controller
-        original_verify = controller.verify_greedy
+        original_verify = controller.verify
         stats = {"drafted": 0, "accepted": 0}
         # Rejections that are not a numerical tie (a real mismatch).  Recorded
         # here and asserted after generate() so the check runs in test scope,
@@ -183,7 +183,7 @@ class TestDraftModelSpecDecode:
             return result
 
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(controller, "verify_greedy", tie_checking_verify)
+            mp.setattr(controller, "verify", tie_checking_verify)
             token_ids = _greedy(sd_engine, [prompt])[prompt]
 
         # (a) lossless vs greedy goldens (two prompts sit on a documented ULP tie)

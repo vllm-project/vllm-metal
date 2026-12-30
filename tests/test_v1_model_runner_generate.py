@@ -38,7 +38,7 @@ from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.distributed.pipeline import PipelineGroup
 from vllm_metal.v1.sampling import Sampler
-from vllm_metal.v1.spec_decode import PagedDecodeSegment
+from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer, PendingDraftTokens
@@ -311,6 +311,44 @@ class TestV1MetalModelRunnerGenerate:
             with pytest.raises(RuntimeError, match="native sampling is disabled"):
                 runner._next_native_sample_key()
             assert vars(runner) == initial_state
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_init_drafts_sampled_requests_only_with_native_sampling(
+        self, monkeypatch: pytest.MonkeyPatch, runner_config, enabled: bool
+    ) -> None:
+        monkeypatch.setattr(mr, "entry_points", lambda **_: ())
+        monkeypatch.setenv("VLLM_METAL_NATIVE_SAMPLING", str(int(enabled)))
+        controller = mr.MetalModelRunner(runner_config)._spec_decode_controller
+        state = SimpleNamespace(
+            sampling_params=SamplingParams(temperature=0.7), generated_tokens=1
+        )
+
+        assert controller.can_draft(state, [1]) is enabled
+
+    def test_each_verify_call_draws_from_its_own_engine_key(
+        self, monkeypatch: pytest.MonkeyPatch, runner_config
+    ) -> None:
+        monkeypatch.setattr(mr, "entry_points", lambda **_: ())
+        monkeypatch.setenv("VLLM_METAL_NATIVE_SAMPLING", "1")
+        runner = mr.MetalModelRunner(runner_config)
+        state = SimpleNamespace(
+            sampling_params=SamplingParams(temperature=0.7), generated_tokens=1
+        )
+        segment = mr.PagedDecodeSegment(
+            req_id="r0",
+            input_token_ids=(6, 7),
+            start_row=0,
+            num_query_tokens=2,
+            draft_token_ids=(7,),
+            cache_start_pos=1,
+            block_ids=((0,),),
+        )
+
+        for step in (1, 2):
+            runner._spec_decode_controller.verify(
+                mx.zeros((1, 2, 16)), [("r0", state)], (segment,)
+            )
+            assert runner._native_sampling_step == step
 
     def test_warm_up_propagates_dummy_forward_failure(self) -> None:
         runner = self._make_runner()
@@ -1557,10 +1595,18 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                     4 if blocker == "mixed_decode_fallback" else 7
                 ]
 
-    def test_structured_output_plain_spec_decode_request_is_allowed(self) -> None:
+    @pytest.mark.parametrize("draft_temperature", [0.0, 0.7])
+    def test_structured_output_plain_spec_decode_request_is_allowed(
+        self, draft_temperature: float
+    ) -> None:
         runner = self._make_runner()
+        runner._native_sampling_enabled = True
+        runner._spec_decode_controller = SpeculativeDecodeController(
+            runner._next_native_sample_key
+        )
         structured_state = self._make_state([1, 6])
-        draft_state = self._make_state([2, 3])
+        draft_state = self._make_state([2, 3], temperature=draft_temperature)
+        draft_state.sampling_params.top_k = 1 if draft_temperature else 0
         decode_reqs = [("structured", structured_state), ("draft", draft_state)]
         segments = (
             mr.PagedDecodeSegment(
@@ -1686,7 +1732,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert output.sampled_token_ids == [[7, 9]]
         assert req_state.token_ids == [1, 6, 7, 9]
 
-    def test_rejects_non_greedy_spec_decode_verification(self) -> None:
+    def test_rejects_sampled_drafts_without_native_sampling(self) -> None:
         runner = self._make_runner()
         req_state = self._make_state([1, 6], temperature=0.7)
         decode_reqs = [("r0", req_state)]
@@ -1711,7 +1757,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             scheduler_output,
         )
 
-        with pytest.raises(NotImplementedError, match="greedy sampling"):
+        with pytest.raises(NotImplementedError, match="with native sampling"):
             runner.sample_tokens(grammar_output=None)
 
         assert req_state.token_ids == [1, 6]
@@ -3532,6 +3578,36 @@ class TestPipelineGateSpecDecodeDerivation:
 
         # Assert
         assert decision.eligible is True
+        assert decision.reason == "eligible"
+
+    @pytest.mark.parametrize(
+        ("mrope_position_delta", "requires_explicit_positions"),
+        [(-2, False), (None, True)],
+        ids=["mm-request", "text-on-explicit-position-adapter"],
+    )
+    def test_decode_through_the_mm_forward_is_eligible(
+        self, mrope_position_delta: int | None, requires_explicit_positions: bool
+    ) -> None:
+        # M-RoPE decode positions come from the cache position and the stored
+        # delta, so the step does not need the previous token's value.
+        runner = self._runner(drafter=None)
+        runner._multimodal_adapter = SimpleNamespace(
+            forward_ready=True,
+            requires_explicit_positions=requires_explicit_positions,
+        )
+        runner._request_states = {
+            "r0": mr.RequestState(
+                token_ids=[1, 7],
+                prompt_len=1,
+                sampling_params=SamplingParams(temperature=0.0),
+                generator=None,
+                generated_tokens=1,
+                mrope_position_delta=mrope_position_delta,
+            )
+        }
+
+        decision = runner._evaluate_pipeline_gate(self._cached_decode_output("r0"))
+
         assert decision.reason == "eligible"
 
     @pytest.mark.parametrize("backend", ["mp", "ray", "external_launcher", None])

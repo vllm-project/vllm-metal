@@ -26,6 +26,7 @@ _SRC = _THIS_DIR / "mlx_bindings.cpp"
 _PAGED_ATTENTION = _THIS_DIR / "paged_attention.cpp"
 _TURBOQUANT = _THIS_DIR / "turboquant.cpp"
 _GDN = _THIS_DIR / "gdn.cpp"
+_GROUPED_EXPERTS = _THIS_DIR / "grouped_experts.cpp"
 _SAMPLING = _THIS_DIR / "sampling.cpp"
 _MLA = _THIS_DIR / "mla.cpp"
 _KV_RESIDENCY = _THIS_DIR / "kv_residency.cpp"
@@ -66,6 +67,7 @@ METALLIB_NAMES = (
     "rope_kern",
     "normalization_kern",
     "sampling_kern",
+    "grouped_experts_kern",
 )
 
 # Kept outside METALLIB_NAMES because wheels built with older SDKs omit it.
@@ -145,6 +147,7 @@ def _metallib_source(name: str) -> str:
     coupling with :mod:`vllm_metal.metal`."""
     from vllm_metal.metal import (
         _build_gdn_source,
+        _build_grouped_experts_source,
         _build_mla_paged_attention_source,
         _build_nax_source,
         _build_normalization_source,
@@ -163,6 +166,7 @@ def _metallib_source(name: str) -> str:
         "rope_kern": _build_rope_source,
         "normalization_kern": _build_normalization_source,
         "sampling_kern": _build_sampling_source,
+        "grouped_experts_kern": _build_grouped_experts_source,
     }
     return builders[name]()
 
@@ -288,6 +292,7 @@ def _build_extension(sources: dict[str, str], build_dir: Path) -> None:
             str(_PAGED_ATTENTION),
             str(_TURBOQUANT),
             str(_GDN),
+            str(_GROUPED_EXPERTS),
             str(_SAMPLING),
             str(_MLA),
             str(_KV_RESIDENCY),
@@ -408,6 +413,7 @@ def _input_hash() -> str:
         _PAGED_ATTENTION,
         _TURBOQUANT,
         _GDN,
+        _GROUPED_EXPERTS,
         _SAMPLING,
         _MLA,
         _KV_RESIDENCY,

@@ -110,7 +110,7 @@ class Mamba2PagedStateWrapper(nn.Module):
             axis=-1,
         )
         dt, decay = _dt_and_decay(dt, inner.dt_bias, inner.A_log, inner.time_step_limit)
-        view = state_cache.recurrent_state_for_decode(cache_idx, slot_ids)
+        state_cache.apply_pending_recurrent_state(cache_idx)
         y, state_rows = recurrent_scan(
             recurrent_scan_kernel(),
             q=c.reshape(tokens, groups, state_size),
@@ -118,15 +118,12 @@ class Mamba2PagedStateWrapper(nn.Module):
             v=value.reshape(tokens, inner.num_heads, inner.head_dim),
             g=decay[0],
             beta=dt[0],
-            state=view.state,
+            state=state_cache.recurrent_states[cache_idx],
             boundaries=cu_seqlens,
-            slots=view.state_slot_ids,
+            slots=slots,
             read_back=False,
             skip=inner.D,
         )
-        # These rows supersede the ones just read. Drop those first, or the setter
-        # writes them to the pool.
-        state_cache.clear_pending_recurrent_state(cache_idx)
         state_cache.set_pending_recurrent_state(cache_idx, slot_ids, state_rows)
         return inner.out_proj(inner.norm(y.reshape(gate.shape), gate))
 

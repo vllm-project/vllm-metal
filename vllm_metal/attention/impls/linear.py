@@ -189,7 +189,6 @@ class GDNPagedAttentionWrapper(nn.Module):
             cu_seqlens=state.cu_seqlens,
             num_decode_requests=state.num_decode_requests,
             compute_dtype=self._recurrent_prefill_compute_dtype(),
-            decode_threadgroup_dv=self._recurrent_decode_threadgroup_dv(),
             q=q,
             k=k,
             v=v,

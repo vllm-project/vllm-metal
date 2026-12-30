@@ -92,11 +92,12 @@ for shared build parameters.
 | `paged_attention_v2_kern` | KV scatter, decode, verification windows and tiled prefill | `reshape_and_cache.metal`, `pagedattention.metal`, `pagedattention_tiled.metal` |
 | `paged_attention_nax_kern` | Optional packed prefill | `pagedattention_nax.metal` |
 | `turboquant_kern` | Quantized KV writes, attention and reduction | `turboquant.metal` |
-| `gdn_kern` | Convolution, recurrence, state updates and Inkling short convolution | `gdn_conv1d_update.metal`, `gdn_linear_attention.metal`, `gdn_state_scatter.metal`, `inkling_short_conv.metal` |
+| `gdn_kern` | Convolution, recurrence, state updates and Inkling short convolution | `gdn_conv1d_update.metal`, `gdn_linear_attention.metal`, `gdn_recurrent_decode_update.metal`, `gdn_state_scatter.metal`, `inkling_short_conv.metal` |
 | `paged_mla_kern` | Head-tiled paged MLA decode with optional split-KV reduction | `mla.metal` |
 | `rope_kern` | Q and K rotation | `rope.metal` |
 | `normalization_kern` | RMS normalization and residual addition | `normalization.metal` |
 | `sampling_kern` | Sampling and filtering | `sampling.metal`, `sampling_filter.metal` |
+| `grouped_experts_kern` | Quantized MoE route packing and grouped projections | `expert_tiles.metal`, `grouped_projection.metal` |
 
 MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
 
@@ -107,10 +108,12 @@ MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
   for GDN prefill and Mamba-2. It packs eight value rows per SIMD group when the
   key dimension is 128 and the value dimension is divisible by eight. Other shapes
   use one row.
-- [gdn_lazy.py](../attention/impls/gdn_lazy.py) loads
-  `gdn_recurrent_decode.metal`.
-- [qsa.py](../attention/impls/qsa.py) uses `qsa_sparse_attention.metal` for
-  attention over selected key groups.
+- [qsa.py](../attention/impls/qsa.py) uses the same head-tiled MMA kernel
+  (`qsa_sparse_attention.metal`) for prefill, mixed batches and decode.
+  Small grids with enough active KV tiles split the work across threadgroups.
+  Only these launches need `qsa_sparse_attention_reduce.metal` to merge FP32
+  partials. MMA and partitioning change the reduction order, so the tests
+  compare the result with FP64 attention using dtype-specific tolerances.
 - [raw_block.py](../gguf/raw_block.py) uses `gguf_raw_block.metal` for
   dequantization and matrix-vector products, including gathered experts.
 
