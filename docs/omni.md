@@ -187,6 +187,36 @@ python -c "from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
 python -c "from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import CausalVocoder"
 ```
 
+<details>
+<summary>Day-0 setup on vLLM 0.36.0 (until vLLM 0.37.0 ships)</summary>
+
+All files under `vllm/` in [vLLM #76852](https://github.com/vllm-project/vllm/pull/76852)
+are pure Python, so you can patch the installed `vllm==0.36.0` package without
+rebuilding from source:
+
+```bash
+VLLM_SITE=$(python -c "import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)")
+(cd "$VLLM_SITE" && \
+  curl -fsSL https://github.com/vllm-project/vllm/commit/d3e0270018e5f77054b3de951855007238176cd9.diff \
+  | git apply --include='vllm/*' --reject || true)
+```
+
+Only hunk 1 of `vllm/transformers_utils/model_arch_config_convertor.py` rejects
+on `0.36.0`, because `_select_joint_schema_head` does not exist there yet.
+Copy `class MiniCPMOModelArchConfigConvertor` from
+`model_arch_config_convertor.py.rej` right above
+`class Qwen3_5ModelArchConfigConvertor` (hunk 2's `"minicpmo"` entry applies
+cleanly), then remove the `.rej` file.
+
+Next, install the matching vLLM-Omni commit into the same environment:
+
+```bash
+VLLM_OMNI_TARGET_DEVICE=cpu uv pip install --no-deps \
+  "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@1588450c5eb89ad5d6827d4c22f6a9ae36e339a9"
+```
+
+</details>
+
 ### Prepare the checkpoint and speech decoder
 
 Run from the repository root. Choose a new output directory. Use

@@ -30,7 +30,7 @@ _SUPPORTED_MPS_QUANTIZATIONS = frozenset(
 def _supports_quantization(model):
     if model.quantization is None:
         return True
-    if not getattr(model, "is_moe", False):
+    if not model.is_moe:
         return model.quantization in _SUPPORTED_MPS_QUANTIZATIONS
     if model.quantization != "compressed-tensors":
         return False
