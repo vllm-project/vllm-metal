@@ -83,6 +83,9 @@ NB_MODULE(_paged_ops, m) {
         "Call with evaluation idle, in the worker that executes attention. "
         "Clears the last family/partition and returns the previous enabled state. "
         "This does not change attention routing or numerical computation.");
+  nb::class_<kernels::NaxBatch>(m, "NaxBatch")
+      .def(nb::init<const std::vector<int>&, const std::vector<int>&>(),
+           nb::arg("cu_seqlens"), nb::arg("kv_lengths"));
   nb::class_<GqaDecodeLengthPlan>(m, "GqaDecodeLengthPlan")
       .def_ro("num_requests", &GqaDecodeLengthPlan::num_requests)
       .def_ro("max_length", &GqaDecodeLengthPlan::max_length);
@@ -208,10 +211,27 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("temperatures"), nb::arg("token_ids") = nb::none(),
         "Return one int64 token ID per row. Divide logits by each positive temperature. "
         "Pass 1 for pre-scaled logits and 0 for greedy selection.");
+  m.def("pack_expert_tiles", &pack_expert_tiles_primitive_fn,
+        nb::arg("routes"), nb::arg("experts"), nb::arg("tile_rows"),
+        "Pack 1-D unmasked expert route IDs into GPU expert tiles.");
+  m.def("grouped_projection", &grouped_projection_primitive_fn,
+        nb::arg("x"), nb::arg("tiles"), nb::arg("w"), nb::arg("scales"),
+        nb::arg("bits"), nb::arg("group_size"), nb::arg("affine"),
+        nb::arg("rows_per_input"), nb::arg("tile_rows"),
+        nb::arg("offsets") = nb::none(),
+        nb::arg("w2") = nb::none(), nb::arg("scales2") = nb::none(),
+        nb::arg("offsets2") = nb::none(),
+        "Project routed inputs through one or two equal-shaped quantized expert "
+        "weights, returning one output array per projection in route order.");
   m.def("gdn_conv1d_update", &gdn_conv1d_update_primitive_fn,
         nb::arg("x"), nb::arg("pool"), nb::arg("weight"), nb::arg("slots"),
         "Decode one token per distinct, valid slot. Rebind the returned pool "
         "to order later reads of its in-place history update.");
+  m.def("gdn_recurrent_decode_update", &gdn_recurrent_decode_update_primitive_fn,
+        nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("g"), nb::arg("beta"),
+        nb::arg("pool"), nb::arg("slots"), nb::arg("threadgroup_dv"),
+        "Decode one token per distinct, valid slot and return (y, pool). Rebind "
+        "the returned pool to order later reads of its in-place state update.");
   m.def("gdn_state_scatter", &gdn_state_scatter_primitive_fn,
         nb::arg("pool"), nb::arg("src"), nb::arg("dst_ids"), nb::arg("zero") = false,
         nb::arg("paged") = false,
@@ -417,7 +437,8 @@ NB_MODULE(_paged_ops, m) {
            int max_decode_context_len,
            const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
            const array* relative_bias,
-           bool block_anchored_window) {
+           bool block_anchored_window,
+           const kernels::NaxBatch* nax_batch) {
           return paged_attention_primitive_fn(
               query, key_cache, value_cache,
               num_kv_heads, scale, softcap,
@@ -427,7 +448,8 @@ NB_MODULE(_paged_ops, m) {
               num_decode_tokens, max_decode_context_len,
               /*force_gqa=*/false, gqa_length_plan,
               /*forced_gqa_partition_size=*/0,
-              relative_bias, block_anchored_window);
+              relative_bias, block_anchored_window,
+              nax_batch ? *nax_batch : kernels::NaxBatch{});
         },
         nb::arg("query"),
         nb::arg("key_cache"), nb::arg("value_cache"),
@@ -445,9 +467,12 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("gqa_length_plan") = nb::none(),
         nb::arg("relative_bias").none() = nb::none(),
         nb::arg("block_anchored_window") = false,
+        nb::arg("nax_batch").none() = nb::none(),
         // Window validation may evaluate metadata with a Python-backed reader.
         nb::call_guard<nb::gil_scoped_release>(),
-        "Return a lazy uncompressed paged attention array (read-only). Cache "
+        "Return a lazy uncompressed paged attention array (read-only). "
+        "Optional nax_batch must use the same query boundaries as cu_seqlens_q "
+        "and one KV length bound per sequence. Cache "
         "writes are handled by MLX-native scatter upstream; TurboQuant caches "
         "use turboquant_paged_attention_primitive.  window_seqlen_q must equal "
         "the longest cu_seqlens_q segment (validated when > 1); spec-decode "

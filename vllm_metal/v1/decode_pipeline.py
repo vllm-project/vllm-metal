@@ -16,7 +16,7 @@ Invariants the runner must keep (pinned by tests):
 
 - ``submit()`` happens only on gate-eligible steps: pure decode, batch-wide
   native greedy or native random sampling (including seeded requests), no
-  spec/structured-output/pooling/PP/mm work in flight.
+  spec/structured-output/pooling/PP work or encoder inputs in flight.
 - All value-independent bookkeeping (placeholder append, ``generated_tokens``,
   seq-len advance) is done by the runner BEFORE ``submit()``; ``resolve()``
   only backfills token values through direct ``RequestState`` references and
@@ -94,7 +94,6 @@ class SchedulerStepShape:
     has_encoder_inputs: bool
     has_spec_tokens: bool
     has_structured_output: bool
-    has_mm_decode: bool
     # Decode-phase membership of this step: the pipeline cross-checks it
     # against its pending rows (a cached request can re-enter after being
     # absent from the previous step and then has no pending row).
@@ -109,7 +108,6 @@ class SchedulerStepShape:
             (self.has_encoder_inputs, "encoder inputs scheduled"),
             (self.has_spec_tokens, "speculative decode"),
             (self.has_structured_output, "structured output"),
-            (self.has_mm_decode, "multimodal decode state"),
         )
         for blocked, reason in blockers:
             if blocked:

@@ -10,8 +10,10 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.kv_cache_interface import KVCacheLayout
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.token_buffer import TokenBuffer
+from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.sample import sampler, states
 from vllm.v1.worker.gpu.states import RequestState
@@ -269,19 +271,6 @@ def mps_memory(monkeypatch):
         override(-1)
 
 
-BUFFER_LIMITS = pytest.mark.parametrize(
-    ("limit", "largest"),
-    [
-        # PyTorch rounds the backing heap up to 2 MiB, so an unaligned limit
-        # still leaves only 1 GiB usable.
-        ((1 << 30) + (1 << 20), 1 << 30),
-        # PyTorch rejects size == maxBufferLength.
-        (1 << 30, (1 << 30) - (2 << 20)),
-    ],
-    ids=["unaligned", "aligned"],
-)
-
-
 @pytest.mark.parametrize(
     ("config_name", "fields", "width"),
     [
@@ -298,6 +287,7 @@ def test_cache_budget_handles_model_dimensions(mps_memory, config_name, fields, 
 
     from vllm_metal.pytorch_backend.worker import MPSWorker
 
+    mps_memory(1 << 30)  # Both budgets below exceed one Metal buffer.
     hf = getattr(transformers, config_name)(**fields)
     worker = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -315,42 +305,79 @@ def test_cache_budget_handles_model_dimensions(mps_memory, config_name, fields, 
         expected = (2 << 30) - (128 << 20) - (512 << 20) - 8 * (width * 2 + 64 * 8) * 4
         assert MPSWorker.determine_available_memory(worker) == expected
     # Explicit budgets bypass dimension introspection, including unknown layouts.
-    worker.cache_config.kv_cache_memory_bytes = 1234
+    worker.cache_config.kv_cache_memory_bytes = 2 << 30
     worker.model_config = None
-    assert MPSWorker.determine_available_memory(worker) == 1234
+    assert MPSWorker.determine_available_memory(worker) == 2 << 30
 
 
-@BUFFER_LIMITS
-def test_cache_budget_fits_one_metal_buffer(mps_memory, limit, largest):
-    """Upstream puts all KV layers in one buffer, so the budget must fit in it."""
-    import transformers
+_ATTENTION_LAYERS = ("a0", "a1", "a2")
 
-    from vllm_metal.pytorch_backend.worker import MPSWorker
 
-    hf = transformers.Qwen3Config(hidden_size=64, intermediate_size=192)
-    worker = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            kv_cache_memory_bytes=None, resolved_gpu_memory_utilization=0.9
-        ),
-        model_config=SimpleNamespace(hf_text_config=hf, get_hidden_size=lambda: 64),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+def _mps_cache_config(*, hybrid=False, num_blocks=64):
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    from tests.stub_runner import make_cache_config, make_cache_groups
+
+    # 64 blocks of 16 KiB give each attention layer 1 MiB.
+    attention = AttentionSpec(
+        block_size=32, num_kv_heads=2, head_size=64, dtype=torch.float16
     )
-    mps_memory(limit)
-    assert MPSWorker.determine_available_memory(worker) == largest
-
-
-@BUFFER_LIMITS
-def test_explicit_cache_budget_must_fit_one_metal_buffer(mps_memory, limit, largest):
-    from vllm_metal.pytorch_backend.worker import MPSWorker
-
-    worker = SimpleNamespace(
-        cache_config=SimpleNamespace(kv_cache_memory_bytes=largest),
+    groups = make_cache_groups(attention, _ATTENTION_LAYERS, with_state=hybrid)
+    config = SimpleNamespace(
+        cache_config=make_cache_config(block_size=32),
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
-    mps_memory(limit)
-    assert MPSWorker.determine_available_memory(worker) == largest
-    worker.cache_config.kv_cache_memory_bytes = largest + 1
-    with pytest.raises(ValueError, match=f"at most {largest} bytes"):
-        MPSWorker.determine_available_memory(worker)
+    return get_kv_cache_config_from_groups(config, groups, num_blocks)
+
+
+@pytest.mark.parametrize(
+    ("hybrid", "kernel_sizes", "limit_mib"),
+    [(False, [16], 3), (True, None, 4)],
+)
+def test_mps_kv_cache_matches_upstream(mps_memory, hybrid, kernel_sizes, limit_mib):
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.worker.utils import allocate_kv_cache, copy_kv_cache_blocks_inplace
+
+    install()
+    mps_memory(limit_mib << 20)
+    config = _mps_cache_config(hybrid=hybrid)
+    args = (config, torch.device("mps"), KVCacheLayout.LBNHC, kernel_sizes)
+    expected = allocate_kv_cache(*args)
+    actual = attn_utils.allocate_kv_cache(*args)
+    # Both limits allow at most 2 MiB after strict 2 MiB heap rounding.
+    storage = {v.untyped_storage() for v in actual.values()}
+    assert sorted(buf.nbytes() for buf in storage) == [1 << 20, 2 << 20]
+    torch.testing.assert_close(actual, expected, check_stride=True)
+    for views in (expected, actual):
+        # Write only attention layers. Overlaid state must reflect the same writes.
+        for i, name in enumerate(_ATTENTION_LAYERS, 1):
+            views[name][0].fill_(i)
+        copy_kv_cache_blocks_inplace(
+            list(views.values()), config.num_blocks, [KVCacheBlockCopy(0, 2)]
+        )
+    blocks = actual["a2"].unflatten(0, (config.num_blocks, -1))
+    assert torch.all(blocks[2][0] == 3)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_mps_kv_cache_rejects_oversize_layer(mps_memory):
+    install()
+    mps_memory(4 << 20)
+    config = _mps_cache_config(num_blocks=192)
+    with pytest.raises(ValueError, match=f"a0.*{3 << 20} bytes.*one Metal buffer"):
+        attn_utils.allocate_kv_cache(config, torch.device("mps"), KVCacheLayout.LBNHC)
+
+
+def test_mps_allocator_preserves_custom_cpu_allocation():
+    install()
+    config = _mps_cache_config(num_blocks=1)
+    backing = torch.zeros(config.kv_cache_tensors[0].size, dtype=torch.int8)
+    views = attn_utils.allocate_kv_cache(
+        config, torch.device("cpu"), KVCacheLayout.LBNHC, allocate=lambda size: backing
+    )
+    views["a0"].fill_(1)
+    assert backing.any()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
@@ -1501,6 +1528,20 @@ def test_omni_platform_diffusion_defaults():
     )
 
 
+def test_omni_platform_worker_classes_validate():
+    pytest.importorskip("vllm_omni")
+    from vllm_omni.worker.omni_connector_validation import (
+        validate_worker_omni_connector,
+    )
+
+    from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
+
+    validate_worker_omni_connector(MPSOmniPlatform.get_omni_ar_worker_cls(), True)
+    validate_worker_omni_connector(
+        MPSOmniPlatform.get_omni_generation_worker_cls(), True
+    )
+
+
 @pytest.mark.parametrize("separate_copy_stream", [False, True])
 def test_omni_platform_event_syncs_streams(separate_copy_stream):
     """Diffusion offload records platform events on copy streams and waits on
@@ -1648,3 +1689,87 @@ def test_moe_experts_match_per_token_reference(num_tokens):
     for repeat in repeats:
         experts.apply(repeat, *args, *rest)
     assert all(torch.equal(repeat, repeats[0]) for repeat in repeats)
+
+
+@pytest.mark.parametrize(
+    "num_tokens, dtype, group_size, actorder",
+    [
+        (1, torch.bfloat16, 128, None),
+        (257, torch.float16, 64, "weight"),
+        (5, torch.float16, 32, "static"),
+    ],
+)
+def test_packed_moe_matches_dequantized_experts(
+    num_tokens, dtype, group_size, actorder
+):
+    """Every route, including the last partial chunk, uses its own expert's scales."""
+    from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
+    from compressed_tensors.quantization import QuantizationArgs
+    from torch.nn.functional import silu
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    from vllm_metal.pytorch_backend.w4a16 import MPSW4A16MoEMethod
+
+    torch.manual_seed(0)
+    n, k, hidden, inner = 6, 4, 128, 128
+    moe = SimpleNamespace(
+        activation=MoEActivation.SILU,
+        has_bias=False,
+        swiglu_limit=None,
+        num_experts=n,
+        is_act_and_mul=True,
+    )
+    quant = QuantizationArgs(
+        num_bits=4, strategy="group", group_size=group_size, actorder=actorder
+    )
+    method = MPSW4A16MoEMethod(quant, None, moe)
+    layer = torch.nn.Module()
+    layer.apply_router_weight_on_input = False
+    method.create_weights(layer, n, hidden, inner, dtype)
+
+    def fill(packed, scales):
+        codes = torch.randint(
+            -8, 8, (*packed.shape[:-1], packed.shape[-1] * 8), dtype=torch.int8
+        )
+        packed.copy_(pack_to_int32(codes, num_bits=4))
+        scales.uniform_(0.001, 0.02)
+        return codes.float() * scales.float().repeat_interleave(group_size, dim=-1)
+
+    w1 = fill(layer.w13_weight_packed, layer.w13_weight_scale)
+    w2 = fill(layer.w2_weight_packed, layer.w2_weight_scale)
+    layer.to("mps")
+    method.process_weights_after_loading(layer)
+    x = torch.randn(num_tokens, hidden, dtype=dtype)
+    scores, ids = torch.randn(num_tokens, n).topk(k)
+    weights = scores.softmax(-1)
+    gate, up = (w1[ids] @ x.float()[:, None, :, None]).chunk(2, dim=-2)
+    down = (w2[ids] @ (silu(gate) * up)).squeeze(-1)
+    expected = (down * weights.unsqueeze(-1)).sum(1)
+    out = method.apply(layer, x.to("mps"), weights.to("mps"), ids.to("mps"), None, None)
+    atol = 0.015 if dtype == torch.bfloat16 else 0.002
+    torch.testing.assert_close(out.cpu().float(), expected, rtol=0.005, atol=atol)
+
+
+@pytest.mark.parametrize(
+    ("is_moe", "quantization", "fmt", "supported"),
+    [
+        (True, None, None, True),
+        (True, "compressed-tensors", "pack-quantized", True),
+        (True, "compressed-tensors", "float-quantized", False),
+        (True, "fp8", None, False),
+        (False, "fp8", None, True),
+    ],
+)
+def test_mps_supports_quantization_limits_moe_to_packed_compressed_tensors(
+    is_moe, quantization, fmt, supported
+):
+    from vllm_metal.pytorch_backend.worker import _supports_quantization
+
+    model = SimpleNamespace(
+        is_moe=is_moe,
+        quantization=quantization,
+        model_arch_config=SimpleNamespace(
+            quantization_config=None if fmt is None else {"format": fmt}
+        ),
+    )
+    assert _supports_quantization(model) is supported

@@ -169,8 +169,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Seeded requests use per-request MLX keys in sync and deferred sampling.
     # Penalties, sample logprobs,
     # allowed-token IDs, bad words, and structured outputs keep random
-    # sampling on torch. Speculative drafts still use greedy verification.
-    # Set to "0" to sample every non-greedy step with the torch sampler.
+    # sampling on torch. Drafts are always verified natively.
+    # Set to "0" to sample every non-greedy step with the torch sampler, which
+    # leaves only greedy requests to speculation.
     "VLLM_METAL_NATIVE_SAMPLING": _bool("VLLM_METAL_NATIVE_SAMPLING", True),
     # Emergency override for automatic M5 NAX prefill attention.
     "VLLM_METAL_DISABLE_NAX": _bool("VLLM_METAL_DISABLE_NAX", False),

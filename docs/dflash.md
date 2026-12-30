@@ -21,10 +21,10 @@ vllm serve mlx-community/Qwen3-4B-4bit \
     --speculative-config '{"method":"dflash","model":"z-lab/Qwen3-4B-DFlash-b16","num_speculative_tokens":3}'
 ```
 
-Use `temperature=0` without penalties, token constraints, or sample logprobs to
-exercise drafting. Other requests use ordinary target sampling. The current
-serving path requires a single-device Qwen3 text target, matching FP16 or BF16
-target/draft activation precision, and a native cache block size (8, 16, or 32).
+Requests with penalties, token constraints, or sample logprobs are not drafted
+and use ordinary target sampling. The current serving path requires a
+single-device Qwen3 text target, matching FP16 or BF16 target/draft activation
+precision, and a native cache block size (8, 16, or 32).
 LoRA, TurboQuant, and KV offloading fail explicitly. Remove
 `--kv-offloading-size` and any offloading connector from `--kv-transfer-config`;
 the Metal offloader does not support restoring the target and draft cache groups.
@@ -88,9 +88,9 @@ read-only; temporary draft slots and partial tails are not reusable prefixes.
 The upstream speculative-decoding policy conservatively drops the last matched
 block, so a hit can be shorter than the shared prompt.
 
-All active requests populate committed draft KV, including sampled, constrained,
-and zero-width fallback requests. Their prefixes can therefore serve later
-greedy requests. All context writes in a batch finish before drafting from shared
+All active requests populate committed draft KV, including constrained and
+zero-width fallback requests. Their prefixes can therefore serve later drafted
+requests. All context writes in a batch finish before drafting from shared
 pages. Reused request IDs adopt their new scheduler boundary after cleanup;
 eviction and cache reset remain owned by the scheduler. A prefix beyond the
 effective draft context limit continues with target-only decoding.

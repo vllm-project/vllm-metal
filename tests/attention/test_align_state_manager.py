@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import mlx.core as mx
 import numpy as np
+import pytest
 
 from tests.stub_runner import (
     initialize_hybrid_runtime,
@@ -89,15 +92,46 @@ class TestAlignStateManager:
         manager.materialize_pending_state()
         self._populate(manager, ["a"], [[[3]]], [(1, 1)])
 
-        view = cache.recurrent_state_for_decode(0, [3])
-        assert view.uses_compact_state
-        np.testing.assert_array_equal(np.array(view.state), 9)
+        assert cache.pending_recurrent_slot_ids[0] == [3]
+        pending = cache.pending_recurrent_states[0]
+        assert pending is not None
+        np.testing.assert_array_equal(np.array(pending), 9)
         np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 0)
 
         manager.release_requests({"a"})
         manager.materialize_pending_state()
         assert not cache.has_pending_recurrent_state(0)
         np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 9)
+
+    @pytest.mark.parametrize(
+        ("computed", "scheduled", "checkpoint"),
+        [(1, 1, False), (BLOCK - 1, 1, True), (BLOCK, 1, True), (0, BLOCK + 1, True)],
+    )
+    def test_prefix_state_waits_only_at_checkpoints(
+        self, computed, scheduled, checkpoint
+    ) -> None:
+        caches = (_make_cache(), _make_cache(num_layers=1))
+        manager = AlignStateManager(caches, BLOCK)
+        ctx = self._populate(manager, ["a"], [[[3, 6]]], [(computed, scheduled)])
+        slot = ctx.state_group_slot_mappings[0][0]
+        for cache, value in zip(caches, (9, 10), strict=True):
+            cache.set_pending_recurrent_state(
+                0, [slot], mx.full((1, 1, 4, 32), value, dtype=mx.float32)
+            )
+
+        with patch.object(mx, "eval", wraps=mx.eval) as evaluate:
+            manager.materialize_pending_state()
+        if checkpoint:
+            evaluate.assert_called_once_with(
+                *caches[0].updated_state_arrays(), *caches[1].updated_state_arrays()
+            )
+        else:
+            evaluate.assert_not_called()
+        for cache, value in zip(caches, (9, 10), strict=True):
+            assert not cache.has_pending_recurrent_state(0)
+            np.testing.assert_array_equal(
+                np.array(cache.recurrent_states[0][slot]), value
+            )
 
     def test_state_motion_flushes_only_intersecting_pending_updates(self) -> None:
         cache = _make_cache()

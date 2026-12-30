@@ -34,7 +34,7 @@ def _reset_lazy_gdn_kernels() -> Iterator[None]:
 
 class _LastTokenConv1D:
     def __init__(self, conv_dim: int) -> None:
-        self.weight = mx.ones((conv_dim, 1), dtype=mx.float32)
+        self.weight = mx.broadcast_to(mx.array([0.0, 1.0]), (conv_dim, 2))
 
     def __call__(self, x: mx.array) -> mx.array:
         return x[:, -1:, :]
@@ -171,7 +171,8 @@ class TestGDNPagedAttentionWrapperLazyKernels:
             [0, 1, 1 + prefill_len],
             1,
         )
-        assert cache.pending_conv_state(0, [2, 0]) is not None
+        assert cache.pending_conv_slot_ids[0] == [2, 0]
+        assert cache.has_pending_conv_state(0)
         assert cache.has_pending_recurrent_state(0) is deferred
         cache.apply_pending_states()
         np.testing.assert_allclose(np.array(actual), np.array(expected), atol=1e-5)
@@ -249,8 +250,8 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         wrapper._run_conv(mx.ones((1, 4, inner.conv_dim), dtype=mx.float32), state)
 
         # Assert
-        pending_state = cache.pending_conv_state(0, [0, 1])
-        assert pending_state is not None
+        assert cache.pending_conv_slot_ids[0] == [0, 1]
+        assert cache.has_pending_conv_state(0)
         assert not eval_args
 
     def test_eager_conv_prefill_fallback_defers_compact_state(self) -> None:
@@ -279,7 +280,8 @@ class TestGDNPagedAttentionWrapperLazyKernels:
 
         # Assert
         assert result.shape[-1] == inner.conv_dim
-        pending_state = cache.pending_conv_state(0, [0, 1])
+        assert cache.pending_conv_slot_ids[0] == [0, 1]
+        pending_state = cache.pending_conv_states[0]
         assert pending_state is not None
         mx.eval(cache.conv_states[0], pending_state)
         np.testing.assert_array_equal(
@@ -368,26 +370,18 @@ class TestGDNPagedAttentionWrapperLazyKernels:
                 inner, layer_idx=0, cache_idx=0, state_cache=_make_state_cache(inner)
             )
 
-    def test_raises_when_no_recurrent_kernel_accepts_the_batch(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Arrange
-        monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    def test_raises_when_no_recurrent_kernel_accepts_the_batch(self) -> None:
         inner = _TinyGDNInner()
-        cache = _make_state_cache(inner)
         wrapper = GDNPagedAttentionWrapper(
-            inner, layer_idx=0, cache_idx=0, state_cache=cache
+            inner, layer_idx=0, cache_idx=0, state_cache=_make_state_cache(inner)
         )
         set_context(
             PagedAttentionContext(
                 slot_mapping=[0],
-                cu_seqlens=[0, 1],
-                state_group_slot_mappings=([0],),
-                num_decode_requests=1,
+                cu_seqlens=[0, 2],  # The prefill span exceeds the one input token.
+                state_slot_mapping=[0],
             )
         )
-
-        # Act / Assert
         try:
             with pytest.raises(RuntimeError, match="No Metal recurrent kernel"):
                 wrapper(mx.ones((1, 1, inner.conv_dim), dtype=mx.float32))

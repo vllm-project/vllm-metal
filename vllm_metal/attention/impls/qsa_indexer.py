@@ -95,6 +95,7 @@ class QSAStepPlan:
     # Per packed row: request, tokens seen and M-RoPE position ids.
     row_requests: mx.array
     query_ends: mx.array
+    host_query_ends: np.ndarray
     row_rope_positions: mx.array
     # Each row's groups when it keeps every complete group, as the kernel reads
     # them; scored rows overwrite theirs in every layer.
@@ -160,6 +161,7 @@ class _StepPlanner:
         row_positions = np.concatenate(
             [np.arange(start, end) for _, _, start, end in self._spans]
         )
+        query_ends = (row_positions + 1).astype(np.int32)
         close_positions = np.concatenate(close_pos)
         batches = self._score_batches()
         return QSAStepPlan(
@@ -180,11 +182,12 @@ class _StepPlanner:
                     ]
                 )
             ),
-            query_ends=_int32(row_positions + 1),
+            query_ends=_int32(query_ends),
+            host_query_ends=query_ends,
             row_rope_positions=_text_positions(row_positions),
             every_group=_finalize_groups(
                 mx.broadcast_to(mx.arange(topk, dtype=mx.int32), (num_rows, topk)),
-                _int32((row_positions + 1) // ratio),
+                _int32(query_ends // ratio),
             ),
             score_batches=batches,
         )

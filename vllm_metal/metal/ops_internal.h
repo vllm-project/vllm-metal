@@ -169,7 +169,8 @@ array paged_attention_primitive_fn(
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
     int forced_gqa_partition_size = 0,
     const array* relative_bias = nullptr,
-    bool block_anchored_window = false);
+    bool block_anchored_window = false,
+    const kernels::NaxBatch& nax_batch = {});
 array turboquant_paged_attention_primitive_fn(
     const array& query,
     const array& key_cache, const array& value_cache,
@@ -201,6 +202,10 @@ std::tuple<array, array> reshape_and_cache_primitive_fn(
     const array& slot_mapping);
 std::tuple<array, array> gdn_conv1d_update_primitive_fn(
     const array& x, const array& pool, const array& weight, const array& slots);
+std::tuple<array, array> gdn_recurrent_decode_update_primitive_fn(
+    const array& q, const array& k, const array& v, const array& g,
+    const array& beta, const array& pool, const array& slots,
+    int threadgroup_dv);
 array gdn_state_scatter_primitive_fn(
     const array& pool, const array& src, const array& dst_ids,
     bool zero = false, bool paged = false);
@@ -238,3 +243,21 @@ array gumbel_sample_primitive_fn(
 array sampling_filter_primitive_fn(
     const array& logits, const array& temperatures, const array& top_k,
     const array& top_p, const array& min_p);
+
+array pack_expert_tiles_primitive_fn(
+    const array& routes, int experts, int tile_rows);
+
+std::vector<array> grouped_projection_primitive_fn(
+    const array& x,
+    const array& tiles,
+    const array& w,
+    const array& scales,
+    int bits,
+    int group_size,
+    bool affine,
+    int rows_per_input,
+    int tile_rows,
+    const std::optional<array>& offsets,
+    const std::optional<array>& w2,
+    const std::optional<array>& scales2,
+    const std::optional<array>& offsets2);
