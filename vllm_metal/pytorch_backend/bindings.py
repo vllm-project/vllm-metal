@@ -123,7 +123,7 @@ def install():
     import vllm._custom_ops as custom_ops
     from vllm.model_executor.layers.fused_moe.runner import moe_runner
 
-    from vllm_metal.pytorch_backend import fp8, moe
+    from vllm_metal.pytorch_backend import fp8, moe, w4a16
 
     custom_ops.topk_softmax = moe.topk_softmax
     torch.library.impl("vllm::moe_forward", "MPS")(moe_runner._moe_forward)
@@ -131,6 +131,7 @@ def install():
         moe_runner._moe_forward_shared
     )
     fp8.install()
+    w4a16.install()
 
     # MRV2 uses these CUDA names even with an MPS device. Use native
     # PyTorch objects; partial avoids duplicate Dynamo handler registration.
