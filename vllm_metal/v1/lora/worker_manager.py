@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -19,8 +18,6 @@ if TYPE_CHECKING:
     from vllm.config.lora import LoRAConfig
     from vllm.lora.request import LoRARequest
     from vllm.model_executor.models.utils import WeightsMapper
-
-logger = logging.getLogger(__name__)
 
 
 class MetalWorkerLoRAManager:
