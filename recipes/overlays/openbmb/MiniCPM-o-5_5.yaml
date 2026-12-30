@@ -106,9 +106,8 @@ notes:
       variants: [metal_bf16, metal_awq, metal_gptq]
     body: |
       - Follow the [Metal setup guide](https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#minicpm-o-55-experimental)
-        to check both prerequisites. Setup prepares a private patched copy of
-        the speech decoder, and for AWQ/GPTQ also prepares the 4-bit weights.
-        Keep the Hugging Face cache available.
+        to check both prerequisites. Setup prepares the speech decoder and, for
+        AWQ/GPTQ, the 4-bit weights. Keep the Hugging Face cache available.
       - For BF16 on a 128 GB Mac, run the server from the repository root; the
         first run downloads about 72 GB. For AWQ or GPTQ, return to
         `.cache/minicpmo-5.5-awq` or `.cache/minicpmo-5.5-gptq` under the

@@ -236,13 +236,8 @@ vision weight names and limits quantization to the routed experts. Keep the
 Hugging Face cache available because the prepared directory links to the
 unchanged shards and speech assets.
 
-The helper uses the same StepAudio2 decoder as the
-[upstream recipe](https://github.com/vllm-project/vllm-omni/blob/1588450c5eb89ad5d6827d4c22f6a9ae36e339a9/recipes/models/openbmb/MiniCPM-o-5_5.yaml#L58-L68).
-It verifies the archive hash for `minicpmo-utils==2.0.2` and applies an
-[MPS patch](../tools/minicpmo_5_5/stepaudio2-mps.patch) to a private copy.
-The audio tokenizer and flow model run on MPS. The vocoder uses the CPU for
-double precision. Only the server below sees the patched decoder. Other
-models keep their installed packages.
+It also installs `stepaudio2` from `minicpmo-utils==2.0.7` into a private
+directory so other models keep their installed packages.
 
 ### Start a conversation
 

@@ -37,21 +37,14 @@ def prepare_decoder(root: Path) -> None:
                 "-r",
                 "-",
             ],
-            input="minicpmo-utils==2.0.2 --hash=sha256:"
-            "4b14770289cdb3b924363cc1d823d820d8bdff5cef612125df59554e2524c2b9\n",
+            input="minicpmo-utils==2.0.7 --hash=sha256:"
+            "74034752c68c6d0b7c52166c72347cadcb7ec44d7291842b048b84c51eaa03c3\n",
             text=True,
             check=True,
         )
         decoder = root / "decoder"
         decoder.mkdir()
         (Path(tmp) / "stepaudio2").rename(decoder / "stepaudio2")
-    patch = Path(__file__).with_name("stepaudio2-mps.patch")
-    subprocess.run(
-        ["patch", "-f", "-F", "0", "-p1"],
-        cwd=decoder,
-        input=patch.read_bytes(),
-        check=True,
-    )
 
 
 def vision_name(name: str) -> str:
@@ -125,7 +118,7 @@ def main() -> None:
     parser.add_argument(
         "--decoder-only",
         action="store_true",
-        help="Prepare only the patched speech decoder for the BF16 checkpoint",
+        help="Prepare only the speech decoder for the BF16 checkpoint",
     )
     args = parser.parse_args()
     output = args.output.expanduser().absolute()
