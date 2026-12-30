@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -19,7 +18,6 @@ from vllm_metal.multimodal import (
 )
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 from vllm_metal.multimodal.qwen3_vl.adapter import _VisionTokenIds
-from vllm_metal.multimodal.qwen3_vl.fp8 import vlm_shard_paths
 from vllm_metal.tensor_bridge import torch_to_mlx
 
 # Qwen3-VL's mm_features-driven helper reads image sequence length and media
@@ -1316,19 +1314,6 @@ def _tiny_qwen3_5_moe_model() -> Any:
     )
     mx.eval(model.parameters())
     return model
-
-
-@pytest.mark.parametrize(
-    "contents", ["{", '{"weight_map":{"w":"missing.safetensors"}}']
-)
-def test_native_vlm_uses_top_level_shards_for_unusable_index(
-    tmp_path: Path, contents: str
-) -> None:
-    shard = tmp_path / "model.safetensors"
-    shard.touch()
-    (tmp_path / "consolidated.safetensors").touch()
-    (tmp_path / "model.safetensors.index.json").write_text(contents)
-    assert vlm_shard_paths(tmp_path) == [shard]
 
 
 class TestQwen3VLMultimodalAdapterOnQwen35Moe:

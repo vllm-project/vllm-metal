@@ -109,18 +109,12 @@ def _weights_namespace(
     gguf_weights_path: str | None,
     checkpoint_dir: str | None,
     weight_variant: str | None = None,
-    weight_files: list[str] | None = None,
 ) -> str:
     """Separate weights that upstream's mapper sees as the same model."""
     if gguf_weights_path is None:
         assert checkpoint_dir is not None  # set by ModelLifecycle.load
-        files = (
-            weight_files
-            if weight_files is not None
-            else Path(checkpoint_dir).glob("*.safetensors")
-        )
         shards = []
-        for shard in files:
+        for shard in Path(checkpoint_dir).glob("*.safetensors"):
             try:
                 path = os.path.realpath(shard, strict=True)
                 st = os.stat(path)
@@ -162,7 +156,6 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         gguf_weights_path: str | None = None,
         checkpoint_dir: str | None = None,
         weight_variant: str | None = None,
-        weight_files: list[str] | None = None,
         hybrid_layout: str = "",
         longrope_short: bool = False,
         hf_overrides: dict[str, Any] | None = None,
@@ -194,9 +187,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 layout_dir,
                 "longrope-short" if longrope_short else "",
                 override_dir,
-                _weights_namespace(
-                    gguf_weights_path, checkpoint_dir, weight_variant, weight_files
-                ),
+                _weights_namespace(gguf_weights_path, checkpoint_dir, weight_variant),
             ),
             **kwargs,
         )

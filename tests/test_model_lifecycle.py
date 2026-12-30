@@ -351,14 +351,16 @@ class TestModelLifecycle:
             )
 
     @pytest.mark.parametrize(
-        ("backend", "mode", "variant"),
+        ("backend", "mode", "is_vlm", "variant"),
         [
-            ("text", "auto", None),
-            ("vlm", "auto", None),
-            ("awq", "auto", None),
-            ("qwen-fp8", "text-only", "mlx-lm"),
-            ("qwen-fp8", "auto", "mlx-vlm-mxfp8"),
-            ("qwen-fp8", "multimodal-native", "mlx-vlm-mxfp8"),
+            ("text", "auto", False, None),
+            ("vlm", "auto", True, None),
+            ("awq", "auto", False, None),
+            ("qwen-fp8", "text-only", False, "mlx-lm"),
+            # --language-model-only clears multimodal_config even in auto mode.
+            ("qwen-fp8", "auto", False, "mlx-lm"),
+            ("qwen-fp8", "auto", True, "mlx-vlm-mxfp8"),
+            ("qwen-fp8", "multimodal-native", True, "mlx-vlm-mxfp8"),
         ],
     )
     def test_load_points_disk_tiers_at_the_loaded_checkpoint(
@@ -367,11 +369,11 @@ class TestModelLifecycle:
         tmp_path: Path,
         backend: str,
         mode: str,
+        is_vlm: bool,
         variant: str | None,
     ) -> None:
         monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", mode)
         reset_config()
-        is_vlm = backend == "vlm" or (backend == "qwen-fp8" and mode != "text-only")
         hf_config = SimpleNamespace(model_type="phi3_v", architectures=[])
         if backend == "qwen-fp8":
             hf_config = SimpleNamespace(
@@ -386,9 +388,6 @@ class TestModelLifecycle:
         model = (
             _qwen35_vlm_model() if is_vlm else SimpleNamespace(config=_text_config())
         )
-        shard = tmp_path / "model.safetensors"
-        shard.touch()
-        (tmp_path / "model.safetensors.index.json").write_text("{}")
         loader = Mock(return_value=model)
         awq_loader = SimpleNamespace(load=loader) if backend == "awq" else None
         monkeypatch.setattr(
@@ -413,7 +412,6 @@ class TestModelLifecycle:
             "type": "fs",
             "gguf_weights_path": "earlier.gguf",
             "weight_variant": "earlier",
-            "weight_files": ["earlier.safetensors"],
             "hf_overrides": {"rms_norm_eps": 0.5},
         }
         runner.vllm_config.kv_transfer_config = SimpleNamespace(
@@ -426,7 +424,6 @@ class TestModelLifecycle:
         assert tier["gguf_weights_path"] is None
         assert runner._is_vlm is is_vlm
         assert tier["weight_variant"] == variant
-        assert tier["weight_files"] == ([str(shard.resolve())] if variant else None)
         assert tier["checkpoint_dir"] == str(tmp_path)
         assert tier["hf_overrides"] == {}
 

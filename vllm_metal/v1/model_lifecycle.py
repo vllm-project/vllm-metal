@@ -30,7 +30,6 @@ from vllm_metal.gguf.source import GGUFLoadSource
 from vllm_metal.hub import HubCache
 from vllm_metal.moe_offload import offload_experts
 from vllm_metal.multimodal.gemma4 import Gemma4VisionSidecar
-from vllm_metal.multimodal.qwen3_vl.fp8 import vlm_shard_paths
 from vllm_metal.quant.awq_loader import AWQQuantLoader
 from vllm_metal.safetensors_offload import find_expert_stacks
 from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE
@@ -183,8 +182,6 @@ class ModelLifecycle:
         # The checkpoint directory the loader read; ``None`` for GGUF loads.
         self._resolved_model_path: Path | None = None
         self._loaded_overrides: dict[str, Any] = {}
-        self._weight_variant: str | None = None
-        self._weight_files: list[Path] | None = None
 
     def load(self) -> None:
         """Load the configured model and install runner runtime state."""
@@ -209,24 +206,27 @@ class ModelLifecycle:
         ):
             loaded_model = self._load_generation(request)
 
-        # The uni executor constructs the disk tiers after the model has loaded.
-        for tier in self._disk_tiers():
-            tier["gguf_weights_path"] = (
-                request.gguf_source.weights_path if request.gguf_source else None
-            )
-            tier["checkpoint_dir"] = (
-                str(self._resolved_model_path) if self._resolved_model_path else None
-            )
-            tier["hf_overrides"] = self._loaded_overrides
-            tier["weight_variant"] = self._weight_variant
-            tier["weight_files"] = (
-                [str(path) for path in self._weight_files]
-                if self._weight_files is not None
-                else None
-            )
-            tier["longrope_short"] = bool(
-                self._model_adapter.longrope_overrides(request.model_config)
-            )
+        # The uni executor loads the weights before constructing its disk tiers.
+        # A Hub GGUF selector has resolved to the exact file used by the loader.
+        config = self._runner.vllm_config
+        if uses_metal_offloading(config):
+            assert config.kv_transfer_config is not None
+            extra = config.kv_transfer_config.kv_connector_extra_config
+            checkpoint_dir = self._resolved_model_path
+            # The same Qwen FP8 files load as BF16 in MLX-LM and MXFP8 in MLX-VLM.
+            weight_variant = None
+            if qwen_fp8_config(request.hf_config) is not None:
+                weight_variant = "mlx-vlm-mxfp8" if request.is_vlm else "mlx-lm"
+            for tier in extra.get("secondary_tiers") or ():
+                tier["gguf_weights_path"] = (
+                    request.gguf_source.weights_path if request.gguf_source else None
+                )
+                tier["checkpoint_dir"] = str(checkpoint_dir) if checkpoint_dir else None
+                tier["hf_overrides"] = self._loaded_overrides
+                tier["weight_variant"] = weight_variant
+                tier["longrope_short"] = bool(
+                    self._model_adapter.longrope_overrides(request.model_config)
+                )
 
         self._install_generation_model(loaded_model, request)
 
@@ -236,15 +236,6 @@ class ModelLifecycle:
             loaded_model.model_args,
             request,
         )
-
-    def _disk_tiers(self) -> list[dict[str, Any]]:
-        """Return the configured Metal disk tiers, excluding host-only offload."""
-        config = self._runner.vllm_config
-        if not uses_metal_offloading(config):
-            return []
-        assert config.kv_transfer_config is not None
-        extra = config.kv_transfer_config.kv_connector_extra_config
-        return extra.get("secondary_tiers") or []
 
     def install_pooling_backend(self) -> None:
         """Install the pooling backend after load-time model mutation."""
@@ -443,11 +434,6 @@ class ModelLifecycle:
             and getattr(model_config.hf_config, "model_type", None)
             in MLX_VLM_TEXT_ONLY_MODEL_TYPES
         )
-        # The same FP8 shards can produce different weights and incompatible KV.
-        self._weight_variant = None
-        self._weight_files = None
-        if self._disk_tiers() and qwen_fp8_config(model_config.hf_config) is not None:
-            self._weight_variant = "mlx-vlm-mxfp8" if use_mlx_vlm else "mlx-lm"
         self._loaded_overrides = (
             {} if is_gguf or use_mlx_vlm else mlx_lm_overrides(model_config)
         )
@@ -485,8 +471,6 @@ class ModelLifecycle:
             )
             self._resolved_model_path = model_path
             model = mlx_vlm_load_model(model_path, lazy=lazy_weights or vlm_text_only)
-            if self._weight_variant == "mlx-vlm-mxfp8":
-                self._weight_files = vlm_shard_paths(model_path)
             if vlm_text_only:
                 model = model.language_model
                 if not lazy_weights:
@@ -612,12 +596,6 @@ class ModelLifecycle:
             model, _ = mlx_lm_load_model(
                 compatible_model_name, lazy=lazy, model_config=config_overrides
             )
-            if self._weight_variant == "mlx-lm":
-                # Resolve the temporary MLX-LM symlinks before the view closes.
-                self._weight_files = [
-                    path.resolve()
-                    for path in compatible_model_name.glob("model*.safetensors")
-                ]
         return model
 
     def _install_generation_model(
