@@ -116,9 +116,6 @@ class MLXLoRAModelManager:
     def capacity(self) -> int:
         return self.lora_config.max_cpu_loras or self.lora_slots
 
-    def __len__(self) -> int:
-        return len(self._registered)
-
     def _wrap_target_modules(self) -> None:
         roots: list[tuple[nn.Module, str, PunicaWrapperMLX | EncoderPunicaWrapperMLX]]
         roots = [(self.model, "", self.punica_wrapper)]
@@ -294,13 +291,6 @@ class MLXLoRAModelManager:
         self._pinned.discard(lora_id)
         self.deactivate_adapter(lora_id)
         return self._registered.pop(lora_id, None) is not None
-
-    def remove_all_adapters(self) -> None:
-        for lid in [lid for lid in self.lora_index_to_id if lid is not None]:
-            self.deactivate_adapter(lid)
-        self._registered.clear()
-        self._active.clear()
-        self._pinned.clear()
 
     def pin_adapter(self, lora_id: int) -> bool:
         """Pin an adapter in both the registered cache and resident slot cache."""
