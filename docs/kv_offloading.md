@@ -117,7 +117,9 @@ the tier would publish nothing.
   If pending writes and protected files leave too little room for a new
   store job, the disk tier skips that job without evicting anything. This
   counts as a failed store for backpressure. The cap is per process, so
-  give each server its own `root_dir`. A Time Machine local snapshot can hold
+  give each server its own `root_dir`. A tier opened with `access_mode: "read"`
+  skips block eviction and stale temporary file cleanup at startup.
+  A Time Machine local snapshot can hold
   deleted block files until macOS reclaims the space when the disk runs low.
 - **Changed weights.** Cache identity uses the resolved path and filesystem
   metadata of the weight files, including the change time. Copying or

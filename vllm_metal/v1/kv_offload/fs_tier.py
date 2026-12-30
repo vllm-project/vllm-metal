@@ -203,7 +203,8 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         self._max_store_bytes = self._resolve_store_cap(
             store_dir, max_size_gib, self._store_bytes
         )
-        self._evict_to(self._max_store_bytes, pinned=set())
+        if self.access_mode.can_write:
+            self._evict_to(self._max_store_bytes, pinned=set())
 
     @staticmethod
     def _resolve_store_cap(
@@ -251,7 +252,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 try:
                     st = os.stat(path)
                     if name.endswith(".tmp"):
-                        if st.st_mtime < cutoff:
+                        if self.access_mode.can_write and st.st_mtime < cutoff:
                             os.remove(path)
                             reaped += 1
                         continue
