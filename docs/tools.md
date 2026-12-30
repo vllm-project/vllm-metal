@@ -86,3 +86,8 @@ then the PR back to back on the same Mac. The `Benchmark` check links to one
 table per model with both runs. The PR runs as its branch stands, so merge
 `main` into it first, or the table also shows whatever `main` gained since.
 Each side runs once, and small differences can be run-to-run variation.
+
+When hosted macOS runners are unavailable, users with repository write access
+can comment `/ci test` on an open PR to run the regular PR test job
+(`scripts/test.sh` and mypy) on the same self-hosted Mac. The `Self-hosted test`
+check reports the result for the PR head at the time of the comment.
