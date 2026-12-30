@@ -174,11 +174,13 @@ original BF16 weights on a 128 GB Mac. Use one session for smoother playback.
 ### Prerequisites
 
 Start with the [Omni setup](#setup) in a separate environment. The versions
-pinned in this repository predate 5.5. Use a macOS vLLM build containing
-[the 5.5 model](https://github.com/vllm-project/vllm/pull/76852) and
+pinned in this repository predate 5.5. Use a compatible macOS vLLM build
+containing [the 5.5 model](https://github.com/vllm-project/vllm/pull/76852) and
 [vLLM-Omni](https://github.com/vllm-project/vllm-omni/tree/1588450c5eb89ad5d6827d4c22f6a9ae36e339a9)
-with [the duplex pipeline](https://github.com/vllm-project/vllm-omni/pull/12930).
-Check both before downloading weights.
+with [the duplex pipeline](https://github.com/vllm-project/vllm-omni/pull/12930)
+and [vLLM 0.37 alignment](https://github.com/vllm-project/vllm-omni/pull/13169)
+(or vLLM 0.36.0 with `#76852` backported until vLLM 0.37.0 ships). Check both
+before downloading weights.
 
 ```bash
 python -c "from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
