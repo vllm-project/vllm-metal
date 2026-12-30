@@ -13,7 +13,7 @@ VLLM_OMNI_TARGET_DEVICE=cpu uv pip install -e '.[omni]'
 
 Run the commands below from the repository root on a single Mac. Models run
 in FP16/BF16, or in per-tensor/per-channel FP8 (pre-quantized checkpoints, or
-online `--quantization fp8` / `fp8_per_channel`). For 4-bit MiniCPM-o 5.5,
+online `--quantization fp8` / `fp8_per_channel`). For MiniCPM-o 5.5,
 follow the [separate setup](#minicpm-o-55-experimental).
 
 ## Qwen3-TTS
@@ -165,11 +165,11 @@ For continuous input, video, and playback acknowledgements, see
 
 ## MiniCPM-o 5.5 (experimental)
 
-Run a full-duplex voice conversation on a 64 GB Apple Silicon Mac. The
+Run a full-duplex voice conversation on an Apple Silicon Mac. The
 [three-stage profile](../vllm_metal/pytorch_backend/deploy/minicpmo_5_5_mps.yaml)
-keeps the [expert weights in 4 bits](pytorch-mps.md#try-the-backend) so the
-model and speech decoder fit together. It supports two sessions with an 8K
-context. Use one session for smoother playback.
+supports two sessions with an 8K context. Use 4-bit
+[packed experts](pytorch-mps.md#try-the-backend) on a 64 GB Mac, or the
+original BF16 weights on a 128 GB Mac. Use one session for smoother playback.
 
 ### Prerequisites
 
@@ -188,7 +188,8 @@ python -c "from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import Cau
 ### Prepare the checkpoint and speech decoder
 
 Run from the repository root. Choose a new output directory. Use
-`--quantization GPTQ` for the [other supported 4-bit checkpoint](https://huggingface.co/openbmb/MiniCPM-o-5_5-GPTQ).
+`--quantization GPTQ` for the [other supported 4-bit checkpoint](https://huggingface.co/openbmb/MiniCPM-o-5_5-GPTQ),
+or `--decoder-only` on a 128 GB Mac to serve the BF16 checkpoint directly.
 
 ```bash
 export MINICPM_DIR="$HOME/models/minicpmo-5.5"
@@ -212,6 +213,9 @@ double precision. Only the server below sees the patched decoder. Other
 models keep their installed packages.
 
 ### Start a conversation
+
+For 4-bit checkpoints, pass `"$MINICPM_DIR/model"`. For BF16 after
+`--decoder-only`, pass `openbmb/MiniCPM-o-5_5` instead.
 
 ```bash
 PYTHONPATH="$MINICPM_DIR/decoder${PYTHONPATH:+:$PYTHONPATH}" \

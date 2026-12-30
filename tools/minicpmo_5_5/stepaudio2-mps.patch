@@ -37,8 +37,8 @@
      def _prepare_prompt(self, prompt_wav):
 -        audio = s3tokenizer.load_audio(prompt_wav, sr=16000)  # [T]
 +        samples, sample_rate = sf.read(prompt_wav, dtype="float32", always_2d=True)
-+        waveform = torch.from_numpy(samples.T.copy())
-+        audio = waveform[0]
++        mono = torch.from_numpy(samples.T.copy()).mean(dim=0)
++        audio = mono
 +        if sample_rate != 16000:
 +            audio = torchaudio.transforms.Resample(sample_rate, 16000)(audio)
          mels = s3tokenizer.log_mel_spectrogram(audio)
@@ -56,7 +56,7 @@
 -        audio = audio.mean(dim=0, keepdim=True)  # [1, T]
 +        )[0], device=self.device)
 +
-+        audio = waveform.mean(dim=0, keepdim=True)
++        audio = mono.unsqueeze(0)
          if sample_rate != 24000:
              audio = torchaudio.transforms.Resample(orig_freq=sample_rate, new_freq=24000)(audio)
          prompt_mel = mel_spectrogram(audio).transpose(1, 2).squeeze(0)  # [T, num_mels]

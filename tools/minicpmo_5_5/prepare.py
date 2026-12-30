@@ -122,6 +122,11 @@ def main() -> None:
         "output", type=Path, help="New directory for the model and decoder"
     )
     parser.add_argument("--quantization", choices=REVISIONS, default="AWQ")
+    parser.add_argument(
+        "--decoder-only",
+        action="store_true",
+        help="Prepare only the patched speech decoder for the BF16 checkpoint",
+    )
     args = parser.parse_args()
     output = args.output.expanduser().absolute()
     if output.exists() or output.is_symlink():
@@ -130,37 +135,38 @@ def main() -> None:
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         root = Path(tmp)
         prepare_decoder(root)
-        base = Path(
-            snapshot_download(
-                MODEL,
-                revision=BASE,
-                allow_patterns=[
-                    "*.py",
-                    "*.json",
-                    "*.jinja",
-                    "assets/ref_audio*.wav",
-                    "assets/user_audio.wav",
-                    "assets/token2wav_causal_vocoder/*",
-                ],
+        if not args.decoder_only:
+            base = Path(
+                snapshot_download(
+                    MODEL,
+                    revision=BASE,
+                    allow_patterns=[
+                        "*.py",
+                        "*.json",
+                        "*.jinja",
+                        "assets/ref_audio*.wav",
+                        "assets/user_audio.wav",
+                        "assets/token2wav_causal_vocoder/*",
+                    ],
+                )
             )
-        )
-        quant = Path(
-            snapshot_download(
-                f"{MODEL}-{args.quantization}",
-                revision=REVISIONS[args.quantization],
-                allow_patterns=["config.json", INDEX, "model-*.safetensors"],
+            quant = Path(
+                snapshot_download(
+                    f"{MODEL}-{args.quantization}",
+                    revision=REVISIONS[args.quantization],
+                    allow_patterns=["config.json", INDEX, "model-*.safetensors"],
+                )
             )
-        )
-        model = root / "model"
-        model.mkdir()
-        for path in base.iterdir():
-            if path.suffix in {".py", ".json", ".jinja"} and path.name not in {
-                INDEX,
-                "config.json",
-            }:
-                shutil.copyfile(path, model / path.name)
-        (model / "assets").symlink_to((base / "assets").resolve(strict=True))
-        prepare_weights(base, quant, model)
+            model = root / "model"
+            model.mkdir()
+            for path in base.iterdir():
+                if path.suffix in {".py", ".json", ".jinja"} and path.name not in {
+                    INDEX,
+                    "config.json",
+                }:
+                    shutil.copyfile(path, model / path.name)
+            (model / "assets").symlink_to((base / "assets").resolve(strict=True))
+            prepare_weights(base, quant, model)
         root.rename(output)
     print(f"Prepared {output}")
 

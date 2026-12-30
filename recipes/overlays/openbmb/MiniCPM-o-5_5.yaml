@@ -2,12 +2,50 @@ meta:
   date_updated: "2026-12-29"
   hardware:
     apple_64gb: supported
+    apple_128gb: supported
   default_variant:
     apple_64gb: metal_awq
+    apple_128gb: metal_bf16
   supported_variants:
     apple_64gb: [metal_awq, metal_gptq]
+    apple_128gb: [metal_bf16, metal_awq, metal_gptq]
 
 variants:
+  metal_bf16:
+    label: Metal BF16
+    model_id: openbmb/MiniCPM-o-5_5
+    precision: bf16
+    description: Full-duplex speech on one 128 GB Mac with BF16 weights and an 8K context.
+    # 66.95 GiB of weights plus 20% headroom, rounded up in decimal GB.
+    vram_minimum_gb: 87
+    supported_hardware: [apple_128gb]
+    supported_frontends: [python]
+    supported_features: []
+    install:
+      docker: false
+      pip:
+        note: >-
+          Start in the vllm-metal repository root with an active Omni environment
+          on Apple Silicon. The default versions predate 5.5. Use a macOS vLLM
+          build with PR #76852 and vLLM-Omni with PR #12930. Run decoder setup
+          once and start the server from the repository root.
+        command: |
+          python tools/minicpmo_5_5/prepare.py .cache/minicpmo-5.5-bf16 --decoder-only
+    base_args:
+      - --served-model-name
+      - minicpmo55
+      - --deploy-config
+      - vllm_metal/pytorch_backend/deploy/minicpmo_5_5_mps.yaml
+      - --host
+      - "127.0.0.1"
+      - --stage-init-timeout
+      - "600"
+      - --init-timeout
+      - "780"
+    extra_env:
+      VLLM_METAL_BACKEND: mps
+      PYTORCH_ENABLE_MPS_FALLBACK: "0"
+      PYTHONPATH: "$PWD/.cache/minicpmo-5.5-bf16/decoder:$PYTHONPATH"
   metal_awq: &metal
     label: Metal AWQ (4-bit)
     model_id: openbmb/MiniCPM-o-5_5-AWQ
@@ -15,7 +53,7 @@ variants:
     description: Full-duplex speech on one 64 GB Mac with 4-bit experts and an 8K context.
     # 22.42 GiB of weights plus 20% headroom, rounded up in decimal GB.
     vram_minimum_gb: 29
-    supported_hardware: [apple_64gb]
+    supported_hardware: [apple_64gb, apple_128gb]
     supported_frontends: [python]
     supported_features: []
     install:
@@ -62,15 +100,17 @@ variants:
 notes:
   - title: Full-duplex speech on Apple Silicon
     when:
-      hardware: [apple_64gb]
-      variants: [metal_awq, metal_gptq]
+      hardware: [apple_64gb, apple_128gb]
+      variants: [metal_bf16, metal_awq, metal_gptq]
     body: |
       - Follow the [Metal setup guide](https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#minicpm-o-55-experimental)
-        to check both prerequisites. Setup prepares the 4-bit weights and a private
-        copy of the speech decoder. Keep the Hugging Face cache available.
-      - On restart, return to `.cache/minicpmo-5.5-awq` or `.cache/minicpmo-5.5-gptq`
-        under the repository root. The local model link makes the server load
-        the prepared checkpoint instead of downloading the original export.
+        to check both prerequisites. Setup prepares a private patched copy of
+        the speech decoder, and for AWQ/GPTQ also prepares the 4-bit weights.
+        Keep the Hugging Face cache available.
+      - For BF16 on a 128 GB Mac, run the server from the repository root; the
+        first run downloads about 72 GB. For AWQ or GPTQ, return to
+        `.cache/minicpmo-5.5-awq` or `.cache/minicpmo-5.5-gptq` under the
+        repository root so the local link loads the prepared checkpoint.
       - Use the [Metal duplex client](https://docs.vllm.ai/projects/vllm-metal/en/latest/omni/#minicpm-o-45)
         with port `8099` and model `minicpmo55`. For live conversations, keep
         sending audio, including silence, while the assistant speaks.

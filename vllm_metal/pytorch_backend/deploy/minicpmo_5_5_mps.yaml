@@ -1,4 +1,4 @@
-# MiniCPM-o 5.5 with W4A16 routed experts on a 64 GB Mac.
+# MiniCPM-o 5.5 duplex on Apple Silicon (4-bit on 64 GB, BF16 on 128 GB).
 pipeline: minicpmo_5_5_audio
 session_mode: duplex
 async_chunk: true
@@ -26,7 +26,7 @@ stages:
     max_model_len: 8192
     max_num_batched_tokens: 512
     mamba_ssm_cache_dtype: float32
-    gpu_memory_utilization: 0.67
+    gpu_memory_utilization: 0.8
     kv_cache_memory_bytes: 2147483648
     skip_mm_profiling: true
     limit_mm_per_prompt: {image: 1, audio: 1, video: 1}
@@ -47,7 +47,7 @@ stages:
     max_num_seqs: 2
     max_model_len: 4096
     max_num_batched_tokens: 1024
-    gpu_memory_utilization: 0.1
+    gpu_memory_utilization: 0.08
     kv_cache_memory_bytes: 1073741824
     hf_overrides:
       rope_parameters: {rope_type: default}
@@ -74,7 +74,7 @@ stages:
     max_num_seqs: 2
     max_model_len: 8192
     max_num_batched_tokens: 8192
-    gpu_memory_utilization: 0.23
+    gpu_memory_utilization: 0.12
     additional_config:
       tts_silence_prefix: true
       tts_flow_steps: 5
