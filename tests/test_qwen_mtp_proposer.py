@@ -148,6 +148,7 @@ def _request(
     max_tokens: int | None = None,
     generated_tokens: int = 1,
     structured: bool = False,
+    stop_token_ids: Sequence[int] = (),
 ) -> RequestState:
     return RequestState(
         token_ids=list(token_ids),
@@ -158,6 +159,7 @@ def _request(
             temperature=0.0,
             max_tokens=max_tokens,
             min_tokens=min_tokens,
+            stop_token_ids=list(stop_token_ids) or None,
             structured_outputs=(
                 StructuredOutputsParams(json={"type": "object"}) if structured else None
             ),
@@ -382,7 +384,8 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     h_a = _hidden(len(tail_a) + 1, seed=6)
     h_b = _hidden(len(tail_b), seed=7)
 
-    r0 = _request([*shared, *tail_a, 50], [0, 1], min_tokens=2)
+    # A grammar blocks drafting but the proposer still commits the KV.
+    r0 = _request([*shared, *tail_a, 50], [0, 1], structured=True)
     assert (
         proposer.propose(
             _ctx(
@@ -410,6 +413,7 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     assert _drafts_of(out)["r1"] == ref_b
     _assert_entries(storage, [0, 2], k_b, v_b)
 
+    r0.sampling_params.structured_outputs = None
     out_a = proposer.propose(
         _ctx(
             hidden=h_a[-1:],
@@ -422,6 +426,38 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     )
     assert _drafts_of(out_a)["r0"] == ref_a
     _assert_entries(storage, [0, 1], k_a, v_a)
+
+
+def test_min_tokens_masks_stop_tokens_in_drafts() -> None:
+    """Below min_tokens the drafter masks stop tokens like the sampler does,
+    so verification never has to reject a stop token the target suppressed."""
+    drafter = _drafter()
+    preferred = mx.zeros((VOCAB_SIZE,))
+    preferred[5] = 10.0
+    preferred[7] = 5.0
+    object.__setattr__(
+        drafter,
+        "_lm_head_fn",
+        lambda h: mx.broadcast_to(preferred, (h.shape[0], VOCAB_SIZE)),
+    )
+    with patch(f"{__name__}._drafter", return_value=drafter):
+        proposer, _, _ = _proposer()
+    prompt = [(7 * i + 3) % VOCAB_SIZE for i in range(20)] + [11]
+    state = _request(
+        prompt, [0, 1], min_tokens=3, generated_tokens=0, stop_token_ids=(5,)
+    )
+    hidden = _hidden(21, seed=7)
+
+    out = proposer.propose(
+        _ctx(
+            hidden=hidden[20:21],
+            requests={"r0": state},
+            decode=[("r0", (), [17])],
+        )
+    )
+
+    # One token is committed. Only the first two drafts are below the minimum.
+    assert _drafts_of(out) == {"r0": [7, 7, 5]}
 
 
 @pytest.mark.parametrize(

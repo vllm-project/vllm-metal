@@ -26,6 +26,11 @@ ones. The target samples every drafted position and keeps the drafts it matches,
 so speculation does not change the output distribution beyond floating-point
 rounding. Higher temperatures accept fewer drafts.
 
+Requests can draft before reaching `min_tokens`, even when it equals `max_tokens`.
+The verifier suppresses stop tokens at each position below the minimum, including
+the bonus token. If a structured output grammar permits only stop tokens, the
+verifier keeps those choices available, just as the regular sampler does.
+
 These methods currently have these Metal-specific constraints:
 
 - Requests with penalties, token constraints or sample logprobs run without
@@ -73,8 +78,7 @@ Other speculative methods and hybrid state families are rejected at startup.
 ## Qwen3.5 MTP
 
 Qwen MTP serves text only and supports prefix caching. Disable TurboQuant.
-Drafting waits until the request reaches `min_tokens` and stays off for
-structured output.
+Qwen MTP skips drafting for requests with structured output.
 
 If the target includes `mtp.*` weights, as in `Qwen/Qwen3.5-0.8B`, omit
 `model`. Otherwise, use the matching head. These recipes enable three draft

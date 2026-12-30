@@ -119,9 +119,16 @@ class QwenMTPAdapter:
             h = layer(h, mask=None, cache=layer_cache, position_ids=None)
         return h[0]
 
-    def sample_greedy(self, hidden: mx.array) -> tuple[mx.array, mx.array]:
+    def sample_greedy(
+        self, hidden: mx.array, mask: list[tuple[int, list[int]]] | None = None
+    ) -> tuple[mx.array, mx.array]:
         # Only sampled rows need the final norm, including for draft feedback.
         hidden = self._drafter.norm(hidden)
+        if mask:
+            logits = self._drafter._lm_head_fn(hidden)
+            for row, stop_ids in mask:
+                logits[row, stop_ids] = -mx.inf
+            return mx.argmax(logits, axis=-1).astype(mx.int32), hidden
         greedy = self._compiled_greedy if _uses_compiled(hidden) else self._greedy_eager
         return greedy(hidden), hidden
 

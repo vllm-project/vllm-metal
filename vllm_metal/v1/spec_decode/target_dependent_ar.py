@@ -43,7 +43,9 @@ class TargetDependentARAdapter(Protocol):
 
     def forward_step(self, tokens: mx.array, hidden: mx.array) -> mx.array: ...
 
-    def sample_greedy(self, hidden: mx.array) -> tuple[mx.array, mx.array]:
+    def sample_greedy(
+        self, hidden: mx.array, mask: list[tuple[int, list[int]]] | None = None
+    ) -> tuple[mx.array, mx.array]:
         """Return greedy token IDs and the hidden states for the next step."""
         ...
 
@@ -263,6 +265,7 @@ class TargetDependentARProposer:
             return None
 
         eligible = self._controller.draft_eligible_requests(ctx)
+        pending_stop: dict[int, tuple[int, list[int]]] = {}
         plans: list[_DraftPlan] = []
         for req_id, state in eligible:
             if state.sampling_params.structured_outputs is not None:
@@ -275,6 +278,13 @@ class TargetDependentARProposer:
                 len(blocks) * self._block_size - position,
             )
             if k > 0:
+                params = state.sampling_params
+                remaining = params.min_tokens - state.generated_tokens
+                if remaining > 0 and params.all_stop_token_ids:
+                    pending_stop[len(plans)] = (
+                        remaining,
+                        sorted(params.all_stop_token_ids),
+                    )
                 plans.append(_DraftPlan(req_id, seed_row, position, blocks, k))
         if not plans:
             mx.async_eval(*buffers)
@@ -283,7 +293,22 @@ class TargetDependentARProposer:
         seed_hidden = select_hidden_rows(
             draft_hidden, [plan.seed_row for plan in plans]
         )
-        tokens, step_hidden = self._adapter.sample_greedy(seed_hidden)
+
+        def stop_mask(
+            step: int, active: Sequence[int]
+        ) -> list[tuple[int, list[int]]] | None:
+            # Rows are repacked when shorter draft plans finish.
+            if not pending_stop:
+                return None
+            return [
+                (row, pending_stop[i][1])
+                for row, i in enumerate(active)
+                if i in pending_stop and step < pending_stop[i][0]
+            ]
+
+        tokens, step_hidden = self._adapter.sample_greedy(
+            seed_hidden, stop_mask(0, range(len(plans)))
+        )
 
         def advance(
             tokens: mx.array, hidden: mx.array, step: int, active: Sequence[int]
@@ -294,7 +319,7 @@ class TargetDependentARProposer:
                 [((plans[i].blocks,), plans[i].position + step, 1) for i in active],
                 [],
             )
-            return self._adapter.sample_greedy(hidden)
+            return self._adapter.sample_greedy(hidden, stop_mask(step, active))
 
         widths = [plan.k for plan in plans]
         max_k = max(widths)
