@@ -86,3 +86,12 @@ then the PR back to back on the same Mac. The `Benchmark` check links to one
 table per model with both runs. The PR runs as its branch stands, so merge
 `main` into it first, or the table also shows whatever `main` gained since.
 Each side runs once, and small differences can be run-to-run variation.
+
+Both triggers also run the regression gate (`check`). A `/ci bench` run compares
+the PR arm with the `main` arm from the same run; a scheduled run compares
+`main` with `tools/benchmark/serving_baseline.json`, whose per-model TPOT p50
+values come from the 2026-12-27 scheduled run (`dd08804f`). Either side fails
+the `Benchmark` check when decode time per token is more than 10% above its
+reference. Update the baseline in a PR when the numbers move for a reason: the
+commit that made grouped-query decode universal took Qwen3-0.6B from 51.2 ms to
+16.4 ms per token in one week.

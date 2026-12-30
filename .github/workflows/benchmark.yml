@@ -119,6 +119,25 @@ jobs:
           source .venv-vllm-metal/bin/activate
           python -m tools.benchmark.serving_benchmark run --model "$MODEL_PATH" \
             --output-dir "$RUNNER_TEMP/benchmark/pr" --kv-cache-memory-bytes 8589934592
+      - name: Check for a decode regression
+        # Fails the check so a slower PR or week does not pass silently.
+        if: >-
+          !cancelled() && steps.checkpoint.outcome == 'success'
+          && (github.event_name != 'issue_comment'
+              || steps.install-pr.outcome == 'success')
+        run: |
+          source .venv-vllm-metal/bin/activate
+          if [ "$GITHUB_EVENT_NAME" = issue_comment ]; then
+            python -m tools.benchmark.serving_benchmark check \
+              --main "$RUNNER_TEMP/benchmark/main" --pr "$RUNNER_TEMP/benchmark/pr" \
+              --tolerance 0.10 --output "$GITHUB_STEP_SUMMARY"
+          else
+            python -m tools.benchmark.serving_benchmark check \
+              --main "$RUNNER_TEMP/benchmark/main" \
+              --baseline tools/benchmark/serving_baseline.json \
+              --model "${{ matrix.model.name }}" --tolerance 0.10 \
+              --output "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Summarize
         if: always()
         run: |

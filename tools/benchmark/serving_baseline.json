@@ -1,0 +1,11 @@
+{
+ "_provenance": "TPOT p50 from the scheduled Benchmark run 52152457368 (main at dd08804f, 2026-12-27) on the self-hosted Apple Silicon runner; refresh deliberately when the numbers move for a reason.",
+ "models": {
+  "qwen3-0.6b": {
+   "tpot_p50_ms": 16.44
+  },
+  "qwen35-0.8b": {
+   "tpot_p50_ms": 12.33
+  }
+ }
+}
