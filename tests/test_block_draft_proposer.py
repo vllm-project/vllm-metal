@@ -16,9 +16,9 @@ from tests.test_dflash_paged import make_cache
 from tests.test_dspark_paged import make_cache as make_dspark_cache
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
-from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
-from vllm_metal.v1.spec_decode.dflash import dflash_spec
-from vllm_metal.v1.spec_decode.dspark import dspark_spec
+from vllm_metal.v1.spec_decode.block.dflash import dflash_spec
+from vllm_metal.v1.spec_decode.block.dspark import dspark_spec
+from vllm_metal.v1.spec_decode.block.proposer import BlockDraftProposer
 from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 
 
@@ -394,9 +394,11 @@ def test_remaining_output_budget_bounds_draft_forward(
     assert result.draft_token_ids == expected.tolist()
 
 
-@pytest.mark.parametrize("long_budget", [4, 8])
+@pytest.mark.parametrize(
+    "long_budget,draft_caps,width", [(4, None, 2), (8, None, 3), (8, {"long": 2}, 2)]
+)
 def test_mixed_output_budgets_share_one_bounded_draft_batch(
-    proposer, monkeypatch, long_budget
+    proposer, monkeypatch, long_budget, draft_caps, width
 ):
     states = {
         name: RequestState(
@@ -427,8 +429,8 @@ def test_mixed_output_budgets_share_one_bounded_draft_batch(
         prefill_result_modes=["final"] * 3,
         request_states=states,
         cu_seqlens=[0, 15, 30, 45],
+        draft_caps=draft_caps,
     )
-    width = 2 if long_budget == 4 else 3
     calls = []
     compile_draft = proposer._compile_draft
 
@@ -591,7 +593,7 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
         BlockDraftProposer, "_checkpoint_path", lambda *a, **kw: "unused"
     )
     monkeypatch.setattr(
-        f"vllm_metal.v1.spec_decode.block_draft_proposer.load_{method}",
+        f"vllm_metal.v1.spec_decode.block.proposer.load_{method}",
         lambda *a, **kw: model,
     )
     built = BlockDraftProposer.build(runner)

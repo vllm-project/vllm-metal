@@ -13,7 +13,12 @@ RECIPES = Path(__file__).resolve().parents[1] / "recipes"
 def _command(model_id: str, args: list[str]) -> str:
     lines = [["vllm", "serve", model_id], []]
     for arg in args:
-        if arg in {"--enable-auto-tool-choice", "--reasoning-parser"}:
+        if arg in {
+            "--enable-auto-tool-choice",
+            "--reasoning-parser",
+            "--mamba-ssm-cache-dtype",
+            "--speculative-config",
+        }:
             lines.append([])
         lines[-1].append(arg)
     return " \\\n  ".join(shlex.join(line) for line in lines)

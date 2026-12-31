@@ -73,7 +73,6 @@ from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
 from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
 from vllm_metal.v1.spec_decode.proposer import (
-    _DECODE_INGEST_MAX_TOKENS,
     NoOwnKVProposer,
     PendingDraftTokens,
     validate_scheduler_blocks,
@@ -97,6 +96,11 @@ if TYPE_CHECKING:
     from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 logger = init_logger(__name__)
+
+# Ingests at or below this size are submitted as expanded decode rows instead
+# of a prefill segment (see _ingest_and_draft_first). Keeps small steady-state
+# ingests on decode and full-prompt catch-up on the tiled prefill kernel.
+_DECODE_INGEST_MAX_TOKENS = 16
 
 # The ingest's head-bound reason, built once: it is read on every propose.
 _INGEST_HEAD_MISMATCH = (

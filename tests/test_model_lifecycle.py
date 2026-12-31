@@ -40,7 +40,7 @@ from vllm_metal.v1 import model_lifecycle
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 from vllm_metal.v1.model_lifecycle import GenerationLoadRequest, ModelLifecycle
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantLoader
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPAssistantLoader
 
 _TEXT_MODEL_ARGS = {
     "vocab_size": 32000,
@@ -655,16 +655,22 @@ class TestModelLifecycle:
         lifecycle._load_mlx_lm_text_model("stub", lazy=False)
         assert captured["lazy"] is False
 
-    def test_load_uses_adapter_override_for_qwen35_fp8_conditional_generation(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
+    @pytest.mark.parametrize(
+        ("model_type", "architecture"),
+        [
+            ("qwen3_5", "Qwen3_5ForConditionalGeneration"),
+            ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
+        ],
+    )
+    def test_load_uses_text_backbone_for_unrecognized_qwen_fp8(
+        self, monkeypatch: pytest.MonkeyPatch, model_type: str, architecture: str
     ) -> None:
         _stub_generation_model(monkeypatch, config=_text_config())
         lifecycle, runner = _make_lifecycle(
             model_config=_runner_model_config(
                 hf_config=SimpleNamespace(
-                    model_type="qwen3_5",
-                    architectures=["Qwen3_5ForConditionalGeneration"],
+                    model_type=model_type,
+                    architectures=[architecture],
                     quantization_config={"quant_method": "fp8"},
                 ),
                 is_multimodal_model=True,
@@ -675,26 +681,6 @@ class TestModelLifecycle:
 
         assert runner._is_vlm is False
         assert runner._multimodal_adapter is None
-
-    def test_load_uses_adapter_override_for_qwen36_fp8_conditional_generation(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _stub_generation_model(monkeypatch, config=_text_config())
-        lifecycle, runner = _make_lifecycle(
-            model_config=_runner_model_config(
-                hf_config=SimpleNamespace(
-                    model_type="qwen3_6",
-                    architectures=["Qwen3_6ForConditionalGeneration"],
-                    quantization_config={"quant_method": "fp8"},
-                ),
-                is_multimodal_model=True,
-            )
-        )
-
-        lifecycle.load()
-
-        assert runner._is_vlm is False
 
     def test_load_keeps_qwen35_mlx_quant_dense_wrapper_as_vlm(
         self,

@@ -13,9 +13,10 @@ from mlx.utils import tree_flatten
 
 from tests.test_dflash import _target_config
 from tests.test_dspark import config, raw_config
-from vllm_metal.v1.spec_decode import SpeculativeDecodeController, dspark
-from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
-from vllm_metal.v1.spec_decode.dspark import DSparkModel, load_dspark
+from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.block import dspark
+from vllm_metal.v1.spec_decode.block.dspark import DSparkModel, load_dspark
+from vllm_metal.v1.spec_decode.block.proposer import BlockDraftProposer
 
 
 def dequantized_model(model):
