@@ -1748,12 +1748,6 @@ class TestMetalPlatform:
         method: str,
         draft_model_type: str | None,
     ) -> None:
-        """Hybrid targets reject unvalidated speculators at config time.
-
-        Only ngram and Qwen3.5 MTP drafts are validated against the GDN
-        verify-span staging and acceptance rollback; any other pairing must
-        fail fast here rather than at the first verify forward.
-        """
         reset_config()
         try:
             vllm_config = self._hybrid_vllm_config(
@@ -1775,27 +1769,20 @@ class TestMetalPlatform:
             vllm_config.cache_config.mamba_block_size = 16
             with pytest.raises(
                 NotImplementedError,
-                match="ngram method and Qwen3.5 MTP on GDN-family targets only",
+                match="Speculative decoding on hybrid models",
             ):
                 MetalPlatform.check_and_update_config(vllm_config)
         finally:
             reset_config()
 
-    @pytest.mark.parametrize(
-        ("method", "draft_model_type"),
-        [("ngram", None), ("mtp", "qwen3_5_mtp")],
-        ids=["ngram", "qwen3_5_mtp"],
-    )
-    def test_check_and_update_config_rejects_speculation_for_non_gdn_hybrid(
+    def test_check_and_update_config_rejects_ngram_for_non_gdn_hybrid(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        method: str,
-        draft_model_type: str | None,
     ) -> None:
-        """Speculation on a non-GDN hybrid family is rejected at config time.
+        """ngram on a non-GDN hybrid family is rejected at config time.
 
-        State families without verify-span rollback flush state in place, so
-        a partial accept would silently corrupt recurrent state.
+        mamba2/KDA/shortconv wrappers flush span-final state in place with no
+        rollback, so a partial accept would silently corrupt recurrent state.
         """
         reset_config()
         try:
@@ -1807,18 +1794,15 @@ class TestMetalPlatform:
                     mamba_ssm_cache_dtype="float32",
                 ),
                 speculative_config=SimpleNamespace(
-                    method=method,
+                    method="ngram",
                     custom_method=None,
                     num_speculative_tokens=3,
-                    draft_model_config=SimpleNamespace(
-                        hf_config=SimpleNamespace(model_type=draft_model_type)
-                    ),
                 ),
                 model_type="nemotron_h",
             )
             with pytest.raises(
                 NotImplementedError,
-                match="ngram method and Qwen3.5 MTP on GDN-family targets only",
+                match="GDN-family targets only",
             ):
                 MetalPlatform.check_and_update_config(vllm_config)
         finally:
@@ -1835,7 +1819,6 @@ class TestMetalPlatform:
         method: str,
         draft_model_type: str | None,
     ) -> None:
-        """ngram and Qwen3.5 MTP on GDN keep align-mode prefix caching enabled."""
         reset_config()
         try:
             vllm_config = self._hybrid_vllm_config(

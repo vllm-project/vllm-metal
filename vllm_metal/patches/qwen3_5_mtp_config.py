@@ -10,8 +10,6 @@ from transformers import PretrainedConfig
 
 
 class Qwen35MTPDrafterConfig(PretrainedConfig):
-    """Rewrite a split ``qwen3_5_mtp`` config into its target's config."""
-
     model_type = "qwen3_5_mtp"
 
     @classmethod
@@ -21,9 +19,9 @@ class Qwen35MTPDrafterConfig(PretrainedConfig):
         config_dict = copy.deepcopy(config_dict)
         text_config = config_dict.get("text_config") or {}
         is_moe = text_config.get("model_type") == "qwen3_5_moe_text"
-        config_dict["model_type"] = "qwen3_5_moe" if is_moe else "qwen3_5"
-        # Split drafters declare no architecture; vLLM's MTP override reads
-        # the target's.
+        target_cls = Qwen3_5MoeConfig if is_moe else Qwen3_5Config
+        config_dict["model_type"] = target_cls.model_type
+        # vLLM's MTP override expects the target architecture on split heads.
         config_dict.setdefault(
             "architectures",
             [
@@ -32,5 +30,4 @@ class Qwen35MTPDrafterConfig(PretrainedConfig):
                 else "Qwen3_5ForConditionalGeneration"
             ],
         )
-        target_cls = Qwen3_5MoeConfig if is_moe else Qwen3_5Config
         return target_cls.from_dict(config_dict, **kwargs)

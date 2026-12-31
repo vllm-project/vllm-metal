@@ -49,7 +49,7 @@ variants:
   mlx_int4:
     label: MLX 4-bit
     model_id: mlx-community/Qwen3.5-4B-4bit
-    description: Qwen3.5-4B, with room for a conversation of about 6,000 words.
+    description: Qwen3.5-4B with an 8,192-token context.
     precision: int4
     # ceil(3,034,147,328 checkpoint bytes / 1e9 * 1.2), not a serving budget.
     vram_minimum_gb: 4
@@ -80,7 +80,6 @@ notes:
       variants: [mlx_int4]
     body: |
       - The first run downloads 3 GB.
-      - The default MTP preset serves text only and downloads a 68 MB
-        draft head. For images, choose **Baseline** in the recipe picker or
-        remove `--mamba-ssm-cache-dtype` and `--speculative-config` along
-        with their values.
+      - The text-only MTP preset adds a 68 MB draft head.
+        For images or video, choose **Baseline** or remove
+        `--speculative-config` and its value.

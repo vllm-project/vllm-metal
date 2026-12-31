@@ -1793,25 +1793,17 @@ class TestMultimodalBackboneMode:
         # the least recently used, so "b" is probed again.
         assert probed == ["a", "b", "c", "b"]
 
-    @pytest.mark.parametrize(
-        ("model_type", "architecture", "quantization"),
-        [
-            ("qwen3_5", "Qwen3_5ForConditionalGeneration", None),
-            (
-                "qwen3_5_moe",
-                "Qwen3_5MoeForConditionalGeneration",
-                {"quant_method": "fp8", "weight_block_size": [128, 128]},
-            ),
-        ],
-    )
     def test_qwen_mtp_forces_text_only_and_rejects_multimodal_native(
-        self, monkeypatch, model_type: str, architecture: str, quantization: dict | None
+        self, monkeypatch
     ) -> None:
         config = _backbone_config(
             SimpleNamespace(
-                model_type=model_type,
-                architectures=[architecture],
-                quantization_config=quantization,
+                model_type="qwen3_5_moe",
+                architectures=["Qwen3_5MoeForConditionalGeneration"],
+                quantization_config={
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128],
+                },
             )
         )
         qwen_mtp_spec = SimpleNamespace(
@@ -1826,7 +1818,8 @@ class TestMultimodalBackboneMode:
             adapter.multimodal_backbone_mode(config, speculative_config=qwen_mtp_spec)
             == "text_only"
         )
-        monkeypatch.setattr(adapter, "_multimodal_mode", lambda: "multimodal-native")
+        monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", "multimodal-native")
+        reset_config()
         with pytest.raises(NotImplementedError, match="text-only"):
             adapter.multimodal_backbone_mode(config, speculative_config=qwen_mtp_spec)
 

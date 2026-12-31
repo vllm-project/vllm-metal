@@ -98,20 +98,6 @@ def build_restore_prompt(prompt, generated, checkpoint):
     return history[: checkpoint + 1]
 
 
-def speculative_config(method, draft_model=None):
-    if method == "ngram":
-        return {
-            "method": "ngram",
-            "num_speculative_tokens": NUM_SPECULATIVE_TOKENS,
-            "prompt_lookup_min": 2,
-            "prompt_lookup_max": 3,
-        }
-    config = {"method": "mtp", "num_speculative_tokens": NUM_SPECULATIVE_TOKENS}
-    if draft_model is not None:
-        config["model"] = draft_model
-    return config
-
-
 def run_child(
     model,
     enable_spec,
@@ -213,11 +199,15 @@ def run_child(
             "block_size": 160,
         }
         if method == "mtp":
-            # Qwen3.5 MTP forces the text-only backbone; keep the reference arm
-            # on the same backbone so parity isolates speculative decoding.
+            # Keep both arms on the same text backbone.
             kwargs["language_model_only"] = True
         if enable_spec:
-            kwargs["speculative_config"] = speculative_config(method, draft_model)
+            spec = {"method": method, "num_speculative_tokens": NUM_SPECULATIVE_TOKENS}
+            if method == "ngram":
+                spec.update(prompt_lookup_min=2, prompt_lookup_max=3)
+            elif draft_model is not None:
+                spec["model"] = draft_model
+            kwargs["speculative_config"] = spec
         llm = LLM(**kwargs)
 
         tok = llm.get_tokenizer()

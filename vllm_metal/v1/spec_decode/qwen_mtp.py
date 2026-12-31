@@ -25,7 +25,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-QWEN_MTP_DRAFT_MODEL_TYPE = "qwen3_5_mtp"
 # Keep prefill chunk lengths out of mx.compile's shape cache.
 _MAX_COMPILED_ROWS = 16
 
@@ -38,14 +37,11 @@ def _uses_compiled(tensor: mx.array) -> bool:
 
 
 def is_qwen_mtp(speculative_config: SpeculativeConfig | None) -> bool:
-    """Whether the config asks for the Qwen3.5-family native MTP drafter."""
     if getattr(speculative_config, "method", None) != "mtp":
         return False
     draft_model_config = getattr(speculative_config, "draft_model_config", None)
-    model_type = getattr(
-        getattr(draft_model_config, "hf_config", None), "model_type", None
-    )
-    return model_type == QWEN_MTP_DRAFT_MODEL_TYPE
+    hf_config = getattr(draft_model_config, "hf_config", None)
+    return getattr(hf_config, "model_type", None) == "qwen3_5_mtp"
 
 
 class QwenMTPAdapter:
@@ -140,25 +136,18 @@ class QwenMTPAdapter:
 
 
 def _validate_target_dims(drafter: Any, runner: MetalModelRunner) -> None:
-    """Check hidden/vocab dims against runner.model_args (mlx-lm omits ``target.config``)."""
-    draft_text = drafter.config.text_config
-    target_args = runner.model_args
-    target_hidden = target_args.get("hidden_size")
-    if target_hidden is not None and int(draft_text.hidden_size) != int(target_hidden):
-        raise ValueError(
-            "Qwen3.5 MTP drafter hidden_size does not match the target model: "
-            f"drafter={draft_text.hidden_size}, target={target_hidden}."
-        )
-    target_vocab = target_args.get("vocab_size")
-    if target_vocab is not None and int(draft_text.vocab_size) != int(target_vocab):
-        raise ValueError(
-            "Qwen3.5 MTP drafter vocab_size does not match the target model: "
-            f"drafter={draft_text.vocab_size}, target={target_vocab}."
-        )
+    # MLX-LM targets can lack the config that MLX-VLM checks.
+    text = drafter.config.text_config
+    for field in ("hidden_size", "vocab_size"):
+        target = runner.model_args.get(field)
+        if target is not None and int(getattr(text, field)) != int(target):
+            raise ValueError(
+                f"Qwen3.5 MTP drafter {field} does not match the target model: "
+                f"drafter={getattr(text, field)}, target={target}."
+            )
 
 
 def build_qwen_mtp_proposer(runner: MetalModelRunner) -> TargetDependentARProposer:
-    """Load Qwen3.5 MTP weights before memory profiling and wrap in a proposer."""
     from mlx_vlm.speculative.drafters import (
         load_drafter,
         validate_drafter_compatibility,
@@ -191,5 +180,4 @@ def build_qwen_mtp_proposer(runner: MetalModelRunner) -> TargetDependentARPropos
     return TargetDependentARProposer(
         adapter=QwenMTPAdapter(drafter),
         runner=runner,
-        controller=runner._spec_decode_controller,
     )

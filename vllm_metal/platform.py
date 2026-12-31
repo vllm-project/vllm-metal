@@ -850,8 +850,7 @@ class MetalPlatform(Platform):
                 if not state_family.supports_spec_decode or not (
                     is_supported_hybrid_spec_method(vllm_config.speculative_config)
                 ):
-                    # Families without verify-span rollback would corrupt state
-                    # on partial accepts; reject unvalidated pairings at startup.
+                    # Partial acceptance requires recurrent-state rollback.
                     raise NotImplementedError(
                         "Speculative decoding on hybrid models on Metal is "
                         "implemented for the ngram method and Qwen3.5 MTP on "

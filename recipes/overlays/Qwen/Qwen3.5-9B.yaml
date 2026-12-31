@@ -84,7 +84,6 @@ notes:
         model needs less memory. Without it this model does not fit on 16 GB.
       - If the 8,192-token context does not fit on a 16 GB Mac, quit other
         apps or try `--max-model-len 4096`.
-      - The default MTP preset serves text only and downloads a 137 MB
-        draft head. For images, choose **Baseline** in the recipe picker or
-        remove `--mamba-ssm-cache-dtype` and `--speculative-config` along
-        with their values.
+      - The text-only MTP preset adds a 137 MB draft head.
+        For images or video, choose **Baseline** or remove
+        `--speculative-config` and its value.

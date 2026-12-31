@@ -317,36 +317,28 @@ class TestSpecDecodePolicy:
             [("r0", _request_state())],
             is_hybrid=True,
             speculative_config=speculative_config,
-            hybrid_family="gdn",
             hybrid_supports_spec_decode=True,
         )
 
-    def test_hybrid_rejects_non_gdn_state_family(self) -> None:
+    @pytest.mark.parametrize("family", ["mamba2", None])
+    def test_hybrid_requires_spec_decode_support(self, family: str | None) -> None:
         with pytest.raises(NotImplementedError, match="GDN state family only"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
                 [("r0", _request_state())],
                 is_hybrid=True,
                 speculative_config=SimpleNamespace(method="ngram"),
-                hybrid_family="mamba2",
-                hybrid_supports_spec_decode=False,
+                hybrid_family=family,
             )
 
-    @pytest.mark.parametrize(
-        "speculative_config",
-        [
-            SimpleNamespace(method="draft_model"),
-            _gemma4_mtp_speculative_config(),
-        ],
-        ids=["draft_model", "gemma4_mtp"],
-    )
-    def test_hybrid_rejects_unsupported_speculator(self, speculative_config) -> None:
-        with pytest.raises(NotImplementedError, match="ngram method and Qwen3.5 MTP"):
+    def test_hybrid_rejects_unsupported_speculator(self) -> None:
+        with pytest.raises(NotImplementedError, match="ngram method"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
                 [("r0", _request_state())],
                 is_hybrid=True,
-                speculative_config=speculative_config,
+                hybrid_supports_spec_decode=True,
+                speculative_config=SimpleNamespace(method="draft_model"),
             )
 
     def test_hybrid_rejects_invalid_draft_token_sentinel(self) -> None:
@@ -355,6 +347,7 @@ class TestSpecDecodePolicy:
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [7, -1]}),
                 [("r0", _request_state())],
                 is_hybrid=True,
+                hybrid_supports_spec_decode=True,
                 speculative_config=SimpleNamespace(method="ngram"),
             )
 

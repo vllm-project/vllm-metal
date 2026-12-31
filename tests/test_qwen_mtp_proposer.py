@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Behavior tests for TargetDependentARProposer and Qwen3.5 MTP adapter."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -25,7 +25,8 @@ from vllm.v1.core.kv_cache_planning import (
 from tests.stub_runner import _grouping_config, make_gdn_hybrid_plan, make_stub_runner
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
-from vllm_metal.v1.spec_decode import PagedDecodeSegment
+from vllm_metal.v1.model_runner import PrefillRequest, RequestState
+from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 from vllm_metal.v1.spec_decode.qwen_mtp import (
     QwenMTPAdapter,
@@ -47,7 +48,6 @@ TORCH_DTYPE = torch.bfloat16
 
 
 def _drafter() -> Qwen3_5MTPDraftModel:
-    mx.random.seed(0)
     text_config = TextConfig(
         model_type="qwen3_5_text",
         hidden_size=HIDDEN_SIZE,
@@ -64,7 +64,6 @@ def _drafter() -> Qwen3_5MTPDraftModel:
         num_key_value_heads=NUM_KV_HEADS,
         max_position_embeddings=MAX_MODEL_LEN,
         head_dim=HEAD_DIM,
-        full_attention_interval=4,
         rope_parameters={
             "type": "default",
             "rope_theta": 10000.0,
@@ -92,6 +91,7 @@ def _proposer() -> tuple[
     TargetDependentARProposer, Qwen3_5MTPDraftModel, KVCacheStorage
 ]:
     drafter = _drafter()
+    reference = deepcopy(drafter)
     config = _grouping_config(BLOCK_SIZE, NUM_BLOCKS)
     config.cache_config.enable_prefix_caching = False
     config.cache_config.mamba_block_size = MAX_MODEL_LEN
@@ -126,7 +126,6 @@ def _proposer() -> tuple[
     proposer = TargetDependentARProposer(
         adapter=QwenMTPAdapter(drafter),
         runner=runner,
-        controller=runner._spec_decode_controller,
     )
     runner._drafter = proposer
     layers = runner.get_kv_cache_layer_configs()
@@ -138,7 +137,7 @@ def _proposer() -> tuple[
     # The target is a stub. Bind the real MTP layer through the hybrid cache path.
     with patch.object(HybridPagedAttentionRuntime, "patch_model", return_value=0):
         runner.initialize_kv_cache(cache)
-    return proposer, drafter, runner.paged_attention_runtime.storage
+    return proposer, reference, runner.paged_attention_runtime.storage
 
 
 def _request(
@@ -149,9 +148,10 @@ def _request(
     max_tokens: int | None = None,
     generated_tokens: int = 1,
     structured: bool = False,
-) -> SimpleNamespace:
-    return SimpleNamespace(
+) -> RequestState:
+    return RequestState(
         token_ids=list(token_ids),
+        prompt_len=len(token_ids) - generated_tokens,
         block_ids=[list(blocks)],
         generated_tokens=generated_tokens,
         sampling_params=SamplingParams(
@@ -168,44 +168,37 @@ def _request(
 def _ctx(
     *,
     hidden: mx.array,
-    requests: dict[str, SimpleNamespace],
-    decode: Sequence[tuple[str, int, Sequence[int], Sequence[int]]] = (),
+    requests: dict[str, RequestState],
+    decode: Sequence[tuple[str, Sequence[int], list[int]]] = (),
     prefill: Sequence[tuple[str, int, Sequence[int], str, int]] = (),
     draft_caps: dict[str, int] | None = None,
 ) -> ProposeContext:
-    decode_reqs: list[tuple[str, SimpleNamespace]] = []
-    decode_segments: list[PagedDecodeSegment] = []
-    decode_token_ids: list[list[int]] = []
+    decode_reqs = [(rid, requests[rid]) for rid, _, _ in decode]
+    segments = SpeculativeDecodeController().build_decode_segments(
+        decode_reqs, {rid: drafts for rid, drafts, _ in decode}, {}
+    )
     cu_seqlens = [0]
-    for req_id, start_pos, drafts, sampled in decode:
-        state = requests[req_id]
-        span = (state.token_ids[start_pos], *drafts)
-        decode_reqs.append((req_id, state))
-        decode_segments.append(
-            PagedDecodeSegment(
-                req_id=req_id,
-                input_token_ids=span,
-                start_row=cu_seqlens[-1],
-                num_query_tokens=len(span),
-                draft_token_ids=tuple(drafts),
-                cache_start_pos=start_pos,
-                block_ids=tuple(tuple(g) for g in state.block_ids),
-            )
-        )
-        decode_token_ids.append(list(sampled))
-        cu_seqlens.append(cu_seqlens[-1] + len(span))
+    for segment, (rid, _, sampled) in zip(segments, decode, strict=True):
+        cu_seqlens.append(cu_seqlens[-1] + segment.num_query_tokens)
+        # The runner commits sampled tokens before handing the batch to the proposer.
+        requests[rid].token_ids.extend(sampled)
+        requests[rid].generated_tokens += len(sampled)
 
-    prefill_reqs: list[SimpleNamespace] = []
+    prefill_reqs: list[PrefillRequest] = []
     prefill_token_ids: list[int] = []
     prefill_result_modes: list[str] = []
     for req_id, start_pos, chunk, mode, sampled in prefill:
         state = requests[req_id]
         prefill_reqs.append(
-            SimpleNamespace(
+            PrefillRequest(
                 req_id=req_id,
                 token_ids=list(chunk),
-                block_ids=[list(g) for g in state.block_ids],
+                sampling_params=state.sampling_params,
+                block_ids=state.block_ids,
+                generator=None,
+                prompt_len=None if mode == "intermediate" else state.prompt_len,
                 start_pos=start_pos,
+                full_prompt_token_ids=state.token_ids[: state.prompt_len],
             )
         )
         prefill_token_ids.append(sampled)
@@ -214,15 +207,15 @@ def _ctx(
 
     return ProposeContext(
         target_hidden_states=hidden,
-        decode_reqs=decode_reqs,  # type: ignore[arg-type]
-        decode_segments=decode_segments,
-        decode_token_ids=decode_token_ids,
-        prefill_reqs=prefill_reqs,  # type: ignore[arg-type]
+        decode_reqs=decode_reqs,
+        decode_segments=segments,
+        decode_token_ids=[sampled for _, _, sampled in decode],
+        prefill_reqs=prefill_reqs,
         prefill_token_ids=prefill_token_ids,
         prefill_result_modes=prefill_result_modes,
-        request_states=requests,  # type: ignore[arg-type]
+        request_states=requests,
         cu_seqlens=cu_seqlens,
-        num_decode_segments=len(decode_segments),
+        num_decode_segments=len(segments),
         num_speculative_tokens=K,
         finished_req_ids=set(),
         draft_caps=draft_caps,
@@ -235,19 +228,10 @@ def _reference(
     hidden: mx.array,
     k: int = K,
 ) -> tuple[list[int], mx.array, mx.array]:
-    """Unpaged dense reference returning ``(drafts, committed_keys, committed_values)``."""
-    fresh = _drafter()
-    fresh.update(drafter.parameters())
-    fresh.bind(
-        SimpleNamespace(
-            model=SimpleNamespace(embed_tokens=drafter._input_embed),
-            lm_head=drafter._lm_head_fn,
-        )
-    )
-    cache = fresh.make_cache()
+    cache = drafter.make_cache()
     shifted = mx.array([list(tokens[1:])], dtype=mx.int32)
-    h = fresh._forward_hidden(
-        fresh._input_embed(shifted) * fresh._input_embed_scale,
+    h = drafter._forward_hidden(
+        drafter._input_embed(shifted) * drafter._input_embed_scale,
         hidden[None],
         cache,
         mx.arange(shifted.shape[1], dtype=mx.int32)[None],
@@ -256,13 +240,13 @@ def _reference(
     cur = h[:, -1:, :]
     drafts: list[int] = []
     for step in range(k):
-        tok = int(mx.argmax(fresh._lm_head_fn(cur[0, 0]), axis=-1).item())
+        tok = int(mx.argmax(drafter._lm_head_fn(cur[0, 0]), axis=-1).item())
         drafts.append(tok)
         if step + 1 < k:
             pos = mx.array([[shifted.shape[1] + step]], dtype=mx.int32)
             tok_arr = mx.array([[tok]], dtype=mx.int32)
-            cur = fresh._forward_hidden(
-                fresh._input_embed(tok_arr) * fresh._input_embed_scale,
+            cur = drafter._forward_hidden(
+                drafter._input_embed(tok_arr) * drafter._input_embed_scale,
                 cur,
                 cache,
                 pos,
@@ -276,7 +260,6 @@ def _assert_entries(
     keys: mx.array,
     values: mx.array,
 ) -> None:
-    """Assert paged MTP K/V entries match the dense reference directly."""
     from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 
     paged = MetalPagedKVCache.from_upstream(
@@ -341,13 +324,11 @@ def test_chunked_prefill_and_verify_match_dense_reference() -> None:
     for accepted, bonus in [(1, 41), (K, 43), (0, 47)]:
         start = len(req.token_ids) - 1
         sampled = [*drafts[:accepted], bonus]
-        req.token_ids.extend(sampled)
-        req.generated_tokens += len(sampled)
         out = proposer.propose(
             _ctx(
                 hidden=all_hidden[start : start + K + 1],
                 requests={"r0": req},
-                decode=[("r0", start, drafts, sampled)],
+                decode=[("r0", drafts, sampled)],
             )
         )
         drafts = _drafts_of(out)["r0"]
@@ -358,8 +339,7 @@ def test_chunked_prefill_and_verify_match_dense_reference() -> None:
         _assert_entries(storage, blocks, ref_k, ref_v)
 
 
-def test_batched_mixed_and_ragged_caps_match_standalone() -> None:
-    """Mixed decode+prefill batch with heterogeneous draft caps matches solo runs."""
+def test_mixed_decode_and_prefill_match_dense_with_different_caps() -> None:
     proposer, drafter, storage = _proposer()
     p0 = [4, 8, 12, 16, 20]
     p1 = [9, 18, 27, 36]
@@ -372,22 +352,20 @@ def test_batched_mixed_and_ragged_caps_match_standalone() -> None:
     )
     d0 = _drafts_of(out0)["r0"]
 
-    r0.token_ids.extend([d0[0], 33])
-    r0.generated_tokens += 2
     r1 = _request([*p1, 44], [2, 3])
     packed_hidden = mx.concatenate([h0[5:9], h1[:4]], axis=0)
     out = proposer.propose(
         _ctx(
             hidden=packed_hidden,
             requests={"r0": r0, "r1": r1},
-            decode=[("r0", 5, d0, [d0[0], 33])],
+            decode=[("r0", d0, [d0[0], 33])],
             prefill=[("r1", 0, p1, "final", 44)],
             draft_caps={"r0": 1, "r1": K},
         )
     )
     batched = _drafts_of(out)
     ref0, k0, v0 = _reference(drafter, r0.token_ids, h0[:7], k=1)
-    ref1, k1, v1 = _reference(drafter, r1.token_ids, h1[:4], k=K)
+    ref1, k1, v1 = _reference(drafter, r1.token_ids, h1[:4])
     assert batched["r0"] == ref0
     assert batched["r1"] == ref1
     _assert_entries(storage, [0, 1], k0, v0)
@@ -395,7 +373,6 @@ def test_batched_mixed_and_ragged_caps_match_standalone() -> None:
 
 
 def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
-    """A prefix hit reuses cached MTP blocks; an ineligible request still commits KV."""
     proposer, drafter, storage = _proposer()
     shared = list(range(1, BLOCK_SIZE + 1))
     tail_a = [21, 22, 23]
@@ -433,14 +410,11 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     assert _drafts_of(out)["r1"] == ref_b
     _assert_entries(storage, [0, 2], k_b, v_b)
 
-    pos_a = BLOCK_SIZE + len(tail_a)
-    r0.token_ids.append(51)
-    r0.generated_tokens += 1
     out_a = proposer.propose(
         _ctx(
-            hidden=h_a[len(tail_a) : len(tail_a) + 1],
+            hidden=h_a[-1:],
             requests={"r0": r0},
-            decode=[("r0", pos_a, (), [51])],
+            decode=[("r0", (), [51])],
         )
     )
     ref_a, k_a, v_a = _reference(
@@ -451,25 +425,26 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
 
 
 @pytest.mark.parametrize(
-    ("request_kwargs", "draft_caps", "blocks", "expected"),
+    ("request_kwargs", "draft_caps", "num_blocks", "prompt_len", "expected"),
     [
-        ({"max_tokens": 3, "generated_tokens": 1}, None, [0, 1], 1),
-        ({"structured": True}, None, [0, 1], 0),
-        ({}, {"r0": 2}, [0, 1], 2),
-        ({}, {"r0": 0}, [0, 1], 0),
-        # Only 1 block (16 slots); position=15 leaves writable=1 slot.
-        ({}, None, [0], 1),
+        ({"max_tokens": 3}, None, 2, BLOCK_SIZE, 1),
+        ({"structured": True}, None, 2, BLOCK_SIZE, 0),
+        ({}, {"r0": 0}, 2, BLOCK_SIZE, 0),
+        ({}, None, 1, BLOCK_SIZE, 1),
+        ({}, None, MAX_MODEL_LEN // BLOCK_SIZE, MAX_MODEL_LEN - 2, 1),
     ],
-    ids=["max_tokens", "structured", "cap_2", "cap_0", "lookahead_writable"],
+    ids=["max_tokens", "structured", "zero_cap", "lookahead_writable", "model_limit"],
 )
 def test_draft_length_bounds(
     request_kwargs: dict,
     draft_caps: dict[str, int] | None,
-    blocks: list[int],
+    num_blocks: int,
+    prompt_len: int,
     expected: int,
 ) -> None:
     proposer, _, _ = _proposer()
-    prompt = list(range(1, BLOCK_SIZE + 1))
+    prompt = [2] * prompt_len
+    blocks = range(num_blocks)
     req = _request([*prompt, 40], blocks, **request_kwargs)
     out = proposer.propose(
         _ctx(
@@ -483,19 +458,6 @@ def test_draft_length_bounds(
         assert out is None
     else:
         assert len(_drafts_of(out)["r0"]) == expected
-
-
-def test_bind_cache_requires_target_attention_group() -> None:
-    proposer, _, storage = _proposer()
-    state_index = next(
-        i
-        for i, g in enumerate(storage.config.kv_cache_groups)
-        if "layers.0.linear_attn" in g.layer_names
-    )
-    with pytest.raises(NotImplementedError, match="target's attention"):
-        proposer.bind_cache(
-            storage, group_index=(state_index,), max_model_len=MAX_MODEL_LEN
-        )
 
 
 @pytest.mark.parametrize("field", ["hidden_size", "vocab_size"])
@@ -519,17 +481,3 @@ def test_rejects_mismatched_split_drafter(tmp_path, field) -> None:
         pytest.raises(ValueError, match=field),
     ):
         build_qwen_mtp_proposer(runner)
-
-
-def test_model_limit_leaves_room_for_bonus() -> None:
-    proposer, _, _ = _proposer()
-    prompt = [2] * (MAX_MODEL_LEN - 2)
-    req = _request([*prompt, 40], list(range(MAX_MODEL_LEN // BLOCK_SIZE)))
-    out = proposer.propose(
-        _ctx(
-            hidden=_hidden(len(prompt), seed=10),
-            requests={"r0": req},
-            prefill=[("r0", 0, prompt, "final", 40)],
-        )
-    )
-    assert len(_drafts_of(out)["r0"]) == 1

@@ -28,7 +28,6 @@ _GREEDY = SamplingParams(temperature=0.0)
 def is_supported_hybrid_spec_method(
     speculative_config: SpeculativeConfig | None,
 ) -> bool:
-    """Whether ``speculative_config`` uses a proposer validated on hybrid targets."""
     if speculative_config is None:
         return False
     return speculative_config.method == "ngram" or is_qwen_mtp(speculative_config)
@@ -123,7 +122,7 @@ class SpeculativeDecodeController:
         use_async_scheduling: bool = False,
         speculative_config: SpeculativeConfig | None = None,
         hybrid_family: str | None = None,
-        hybrid_supports_spec_decode: bool | None = None,
+        hybrid_supports_spec_decode: bool = False,
     ) -> None:
         """Fail fast for unsupported or inconsistent scheduler handoffs."""
         # Metal proposers return drafts synchronously via take_draft_token_ids().
@@ -142,15 +141,8 @@ class SpeculativeDecodeController:
             req_id: tuple(tokens) for req_id, tokens in spec_tokens.items() if tokens
         }
 
-        # Families without verify-span rollback (mamba2, KDA, shortconv) would
-        # corrupt recurrent state on partial accepts; reject unvalidated pairs.
         if active_spec_tokens and is_hybrid:
-            family_supported = (
-                hybrid_supports_spec_decode
-                if hybrid_supports_spec_decode is not None
-                else (hybrid_family is None or hybrid_family == "gdn")
-            )
-            if not family_supported:
+            if not hybrid_supports_spec_decode:
                 raise NotImplementedError(
                     "Speculative decode verification for hybrid models on "
                     "Metal is implemented for the GDN state family only; "

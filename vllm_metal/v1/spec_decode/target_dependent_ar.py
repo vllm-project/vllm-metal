@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared autoregressive proposer for target-dependent drafters (MTP / EAGLE).
-
-Each paged KV entry at position ``p`` pairs token ``t[p + 1]`` with the target
-hidden state at ``p`` (aligned with vLLM's one-token MTP hash lookahead).
-Every committed row ingests; speculative entries from steps ``2..K`` are
-overwritten by the next step's committed ingest.
+"""Each MTP entry pairs hidden state h[p] with token t[p+1] for prefix reuse.
+The next ingest overwrites speculative entries with committed rows.
 """
 
 from __future__ import annotations
@@ -23,10 +19,7 @@ from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContex
 if TYPE_CHECKING:
     from vllm_metal.attention.caches.storage import KVCacheStorage
     from vllm_metal.v1.model_runner import MetalModelRunner, RequestState
-    from vllm_metal.v1.spec_decode import (
-        PagedDecodeSegment,
-        SpeculativeDecodeController,
-    )
+    from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
 logger = init_logger(__name__)
 
@@ -79,19 +72,15 @@ def _gather_rows(
 
 
 class TargetDependentARProposer:
-    """:class:`~vllm_metal.v1.spec_decode.proposer.MetalProposer` for
-    target-dependent autoregressive drafters over scheduler-owned paged KV."""
-
     def __init__(
         self,
         *,
         adapter: TargetDependentARAdapter,
         runner: MetalModelRunner,
-        controller: SpeculativeDecodeController,
     ) -> None:
         self._adapter = adapter
         self._runner = runner
-        self._controller = controller
+        self._controller = runner._spec_decode_controller
         self._block_ids_index: int | None = None
         self._block_size = 0
         self._max_model_len = 0
@@ -110,7 +99,6 @@ class TargetDependentARProposer:
         group_index: Sequence[int],
         max_model_len: int,
     ) -> None:
-        """Attach the drafter's layers to their scheduler-owned KV group."""
         if len(group_index) != 1:
             raise NotImplementedError(
                 f"{self._adapter.name} requires its layers to share one "
@@ -278,7 +266,6 @@ class TargetDependentARProposer:
         step_hidden = _gather_rows(draft_hidden, seed_rows, contiguous=seed_contiguous)
         step_tokens = self._adapter.sample_greedy(step_hidden)
         max_k = max(plan.k for plan in plans)
-        min_k = min(plan.k for plan in plans)
         num_plans = len(plans)
         active = list(range(num_plans))
         columns: list[mx.array] = [step_tokens]
@@ -304,7 +291,7 @@ class TargetDependentARProposer:
                 columns.append(col)
 
         draft_matrix = mx.stack(columns, axis=1)
-        limits = None if min_k == max_k else [plan.k for plan in plans]
+        limits = None if len(active) == num_plans else [plan.k for plan in plans]
         return PendingDraftTokens(
             [plan.req_id for plan in plans],
             draft_matrix,
@@ -320,12 +307,6 @@ class TargetDependentARProposer:
         num_blocks: int,
         ctx: ProposeContext,
     ) -> int:
-        """Drafts for a request whose newest entry sits at ``position``.
-
-        Draft step ``j`` writes the entry at ``position + j``; the scheduler
-        reserves ``num_lookahead_tokens`` slots past the verify span for them,
-        unless it withheld the lookahead (e.g. for an async KV load).
-        """
         k = ctx.num_speculative_tokens
         cap = ctx.draft_caps.get(req_id) if ctx.draft_caps is not None else None
         if cap is not None:
@@ -336,5 +317,6 @@ class TargetDependentARProposer:
             k = min(k, max_tokens - state.generated_tokens - 1)
         # The next verify span ends at position + 1 + k.
         k = min(k, self._max_model_len - position - 2)
+        # The first draft uses the seed row. Later drafts need lookahead slots.
         writable = num_blocks * self._block_size - position
         return max(0, min(k, writable))

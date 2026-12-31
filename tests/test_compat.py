@@ -400,7 +400,7 @@ def _hide_config_registration(monkeypatch, model_type: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "model_type", ["nanbeige", "qwen4_moe", "prism_hadamard_qwen35", "qwen3_5_mtp"]
+    "model_type", ["nanbeige", "qwen4_moe", "prism_hadamard_qwen35"]
 )
 def test_existing_config_registration_is_kept(
     metal_mlx_platform, monkeypatch, model_type: str

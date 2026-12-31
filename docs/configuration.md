@@ -61,12 +61,10 @@ Exporting either `PYTORCH_MPS_LOW_WATERMARK_RATIO` or
 - `multimodal-native`: disable the compatibility fallback and keep the native multimodal path active when validating or developing real multimodal support.
 - `text-only`: force the text-only backbone for every multimodal checkpoint, including Gemma 4 (the pre-sidecar behaviour).
 
-In `auto` mode, Qwen3.5 and Qwen3.6 dense and MoE models accept text, images
-and video. Enabling [Qwen MTP](speculative_decoding.md#qwen35-mtp) switches
-the server to text-only mode. MLX-VLM converts
-[supported block-FP8 weights](supported_models.md#multimodal-language-models)
-to MXFP8. Use `--language-model-only` to load those weights in BF16 with
-MLX-LM instead. Other FP8 formats in these families default to text only.
+In `auto` mode, Qwen3.5 and Qwen3.6 support images and video with
+[supported block-FP8 weights](supported_models.md#multimodal-language-models).
+Use `--language-model-only` for BF16 text instead of MXFP8. Other FP8 formats
+and [Qwen MTP](speculative_decoding.md#qwen35-mtp) serve text only.
 
 The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler config so an image block stays inside one prefill step wherever the scheduler allows (the image-block rows need their whole block in the batch). A block that still ends up split falls back to causal attention for that request, with a `falling back to causal attention` warning; see [Supported Models](supported_models.md).
 

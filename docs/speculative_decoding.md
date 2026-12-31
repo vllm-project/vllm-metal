@@ -7,11 +7,11 @@ for method behavior and configuration details.
 | | MTP | Draft model | N-gram |
 |---|---|---|---|
 | `--speculative-config` method | `mtp` | `draft_model` | `ngram` |
-| Target models | Gemma4; Qwen3.5 / 3.6 / 3.8 with a compatible MTP head | Non-hybrid paged-attention models | Non-hybrid paged-attention models and hybrid GDN targets |
-| Draft source | Gemma4 assistant checkpoint; Qwen3.5 MTP head | Separate smaller model | Prompt and output token history |
+| Target models | Gemma4 and compatible [Qwen3.5 / 3.6 / 3.8 models](#qwen35-mtp) | Non-hybrid paged-attention models | Non-hybrid paged-attention models and hybrid GDN targets |
+| Draft source | Gemma4 assistant or Qwen MTP head | Separate smaller model | Prompt and output token history |
 | `num_speculative_tokens` | Configurable (3 typical) | Configurable (3–5 typical) | Configurable (3–5 typical) |
 | Additional model weights | Assistant checkpoint or MTP head | Draft model | None |
-| Additional KV cache | Gemma4: none, reads target KV; Qwen3.5: one layer in the target's scheduler-managed cache | Second scheduler-managed cache | None |
+| Additional KV cache | Gemma4 reuses target KV. Qwen adds one layer. | Second scheduler-managed cache | None |
 
 Experimental [DFlash serving](dflash.md) is also available for a qualified Qwen3
 target/draft pair, with scheduler-owned prefix reuse. It supports fixed widths and
@@ -42,9 +42,7 @@ These methods currently have these Metal-specific constraints:
 
 ## Hybrid GDN targets
 
-N-gram and [Qwen3.5 MTP](#qwen35-mtp) speculation support the text-only
-execution path on hybrid GDN targets (Qwen3.5/Qwen3.8-style linear-attention
-hybrids):
+N-gram and [Qwen3.5 MTP](#qwen35-mtp) support text-only hybrid GDN targets.
 
 - The verification forward runs the draft span through the same paged kernels
   as plain decode — full-attention layers take the extra query rows, and the
@@ -74,13 +72,13 @@ Other speculative methods and hybrid state families are rejected at startup.
 
 ## Qwen3.5 MTP
 
-Match the MTP weights to the exact target checkpoint. Qwen3.8-27B uses
-the Qwen3.5 MTP architecture with its own weights. Qwen3.8-Flash-Next
-uses a different architecture.
+Qwen MTP serves text only and supports prefix caching. Disable TurboQuant.
+Drafting waits until the request reaches `min_tokens` and stays off for
+structured output.
 
 If the target includes `mtp.*` weights, as in `Qwen/Qwen3.5-0.8B`, omit
-`model` from `--speculative-config`. The following MLX recipes enable MTP
-with three draft tokens by default. Each downloads a separate head.
+`model`. Otherwise, use the matching head. These recipes enable three draft
+tokens by default. Qwen3.8-Flash-Next uses a different architecture.
 
 | Target | MTP `model` |
 | --- | --- |
@@ -93,9 +91,6 @@ vllm serve mlx-community/Qwen3.8-27B-4bit \
     --mamba-ssm-cache-dtype float32 \
     --speculative-config '{"method":"mtp","model":"mlx-community/Qwen3.8-27B-MTP-4bit","num_speculative_tokens":3}'
 ```
-
-- Qwen MTP serves text only and supports prefix caching. Disable TurboQuant.
-- Start with three draft tokens. For a single stream, try five.
 
 ## Gemma4 MTP
 

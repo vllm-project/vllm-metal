@@ -74,7 +74,6 @@ notes:
       - The first run downloads 16 GB.
       - `--max-num-batched-tokens 1024` reads long text in smaller steps so the
         model fits on 32 GB Macs.
-      - The default MTP preset serves text only and downloads a 239 MB
-        draft head. For images, choose **Baseline** in the recipe picker or
-        remove `--mamba-ssm-cache-dtype` and `--speculative-config` along
-        with their values.
+      - The text-only MTP preset adds a 239 MB draft head.
+        For images or video, choose **Baseline** or remove
+        `--speculative-config` and its value.

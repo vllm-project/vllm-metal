@@ -746,8 +746,7 @@ class MetalModelRunner:
             self._drafter = BlockDraftProposer.build(self)
             self._aux_capture = self._drafter.target_capture(self._forward_model)
         elif is_qwen_mtp(spec):
-            # Load before memory profiling so the MTP weights count against
-            # the device budget; its paged KV binds after scheduler planning.
+            # Profile the MTP weights before the scheduler sizes its KV cache.
             self._drafter = build_qwen_mtp_proposer(self)
         elif spec is not None and spec.method == "draft_model":
             self._drafter = DraftModelProposer.build(
@@ -1370,8 +1369,6 @@ class MetalModelRunner:
         if Gemma4MTPAssistantSource.is_gemma4_mtp(spec):
             self._drafter = Gemma4MTPProposer(self)
         elif is_qwen_mtp(spec):
-            # Built in load_model() and bound to scheduler KV immediately
-            # before this call.
             if not isinstance(self._drafter, TargetDependentARProposer):
                 raise RuntimeError("Qwen MTP was not loaded before cache planning")
         elif spec.method in ("dflash", "dspark"):
@@ -1986,9 +1983,7 @@ class MetalModelRunner:
                 )
             return batch, scheduler_output
 
-        # ---- sampling / verification ----
-        # _start_paged_forward already submitted logits and target_hidden_states
-        # via async_eval; the sampler/verifier pulls them through in one sync.
+        # Sampling waits for the forward already submitted by _start_paged_forward.
         logits = self._mask_sampling_logits(logits)
 
         # ---- apply structured output bitmask if present ----
@@ -2398,9 +2393,8 @@ class MetalModelRunner:
                 else None
             ),
             hybrid_supports_spec_decode=(
-                self.hybrid_runtime_plan.family.supports_spec_decode
-                if self.hybrid_runtime_plan is not None
-                else None
+                self.hybrid_runtime_plan is not None
+                and self.hybrid_runtime_plan.family.supports_spec_decode
             ),
         )
 
