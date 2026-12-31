@@ -1043,7 +1043,8 @@ class MetalPlatform(Platform):
             ):
                 raise NotImplementedError(
                     "Metal does not support data parallelism for multimodal models "
-                    "(the multimodal tensor-IPC path is DP=1 only)."
+                    "(the multimodal tensor-IPC path is DP=1 only). "
+                    "For text-only serving, use --language-model-only."
                 )
 
         # The text AWQ and GGUF loaders materialize the full checkpoint before

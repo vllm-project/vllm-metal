@@ -614,9 +614,27 @@ def _uniform_model(vllm_config, *, layers=36, kv_heads=8, head_size=128) -> None
     model_config.get_head_size = lambda: head_size
 
 
-def test_connector_without_size_defaults_the_pool_to_two_requests() -> None:
+@pytest.mark.parametrize(
+    "secondary_tiers",
+    [
+        None,
+        [{"type": "fs", "root_dir": "/tmp/kv"}],
+    ],
+    ids=["cpu_only", "fs_tier"],
+)
+def test_connector_without_size_defaults_the_pool_to_two_requests(
+    secondary_tiers: list[dict[str, str]] | None,
+) -> None:
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        validate_extra_config,
+    )
+
     vllm_config = _base_config()
     vllm_config.kv_transfer_config = _metal_connector_without_size()
+    if secondary_tiers is not None:
+        vllm_config.kv_transfer_config.kv_connector_extra_config["secondary_tiers"] = [
+            dict(tier) for tier in secondary_tiers
+        ]
     _uniform_model(vllm_config)
 
     MetalPlatform.check_and_update_config(vllm_config)
@@ -635,6 +653,12 @@ def test_connector_without_size_defaults_the_pool_to_two_requests() -> None:
     MetalPlatform.check_and_update_config(vllm_config)
     assert extra["cpu_bytes_to_use"] == expected
     assert extra[AUTO_POOL_KEY] is True
+
+    validate_extra_config(SimpleNamespace(extra_config=extra))
+    with pytest.raises(ValueError, match="Unexpected kv_connector_extra_config keys"):
+        validate_extra_config(
+            SimpleNamespace(extra_config={**extra, "unknown_key": True})
+        )
 
 
 def test_default_pool_rounds_the_request_up_to_whole_blocks() -> None:

@@ -43,6 +43,7 @@ from vllm_metal.v1.model_adapter import (
     MLX_VLM_TEXT_ONLY_MODEL_TYPES,
     ModelAdapter,
     mlx_lm_overrides,
+    qwen_fp8_config,
 )
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
@@ -212,12 +213,17 @@ class ModelLifecycle:
             assert config.kv_transfer_config is not None
             extra = config.kv_transfer_config.kv_connector_extra_config
             checkpoint_dir = self._resolved_model_path
+            # The same Qwen FP8 files load as BF16 in MLX-LM and MXFP8 in MLX-VLM.
+            weight_variant = None
+            if qwen_fp8_config(request.hf_config) is not None:
+                weight_variant = "mlx-vlm-mxfp8" if request.is_vlm else "mlx-lm"
             for tier in extra.get("secondary_tiers") or ():
                 tier["gguf_weights_path"] = (
                     request.gguf_source.weights_path if request.gguf_source else None
                 )
                 tier["checkpoint_dir"] = str(checkpoint_dir) if checkpoint_dir else None
                 tier["hf_overrides"] = self._loaded_overrides
+                tier["weight_variant"] = weight_variant
                 tier["longrope_short"] = bool(
                     self._model_adapter.longrope_overrides(request.model_config)
                 )
