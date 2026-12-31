@@ -123,24 +123,24 @@ def test_attention_only_config_is_allocated_uninitialized():
     )
 
 
-def test_caches_skip_vllms_zero_filling_allocator(monkeypatch):
-    """Both layouts must avoid the eager torch.zeros allocation."""
-    allocators: list[object] = []
-    original = storage_module.allocate_kv_cache
+@pytest.mark.parametrize("make_config", [_attention_config, _hybrid_config])
+def test_allocation_leaves_full_pages_untouched(monkeypatch, make_config):
+    """Expose an eager fill inside the allocator or after successful advice."""
+    config = make_config(num_blocks=64)
+    size = config.kv_cache_tensors[0].size
+    empty = torch.empty
 
-    def spy(config, *args, **kwargs):
-        allocators.append(kwargs.get("allocate"))
-        return original(config, *args, **kwargs)
+    def dirty_empty(*args, **kwargs):
+        raw = empty(*args, **kwargs)
+        if raw.nbytes == size and raw.element_size() == 1:
+            raw.fill_(7)
+        return raw
 
-    monkeypatch.setattr(storage_module, "allocate_kv_cache", spy)
-
-    KVCacheStorage(_attention_config())
-    assert len(allocators) == 1
-    assert allocators[0] is not None
-
-    KVCacheStorage(_hybrid_config())
-    assert len(allocators) == 2
-    assert allocators[1] is not None
+    # Keep recycled bytes visible even when MADV_ZERO reports success.
+    monkeypatch.setattr(storage_module, "_madvise", lambda *_: 0)
+    with patch.object(torch, "empty", dirty_empty):
+        storage = KVCacheStorage(config)
+    assert storage._raw[mmap.PAGESIZE] == 7
 
 
 def test_hybrid_leaves_full_pages_to_darwin_on_startup_and_wake(monkeypatch):
@@ -258,14 +258,6 @@ def test_rejected_madvise_reports_native_errno(monkeypatch):
         assert f"errno={errno.EINVAL}" in message % tuple(args)
     finally:
         ctypes.set_errno(previous)
-
-
-def test_no_eager_fill_after_successful_advice(monkeypatch):
-    """Leave advised bytes dirty so a redundant memset would be visible."""
-    raw = torch.full((4 * mmap.PAGESIZE,), 7, dtype=torch.int8)
-    monkeypatch.setattr(storage_module, "_madvise", lambda *_: 0)
-    storage_module._zero_kv_backing(raw)
-    assert raw[mmap.PAGESIZE] == 7
 
 
 def test_uninitialized_backing_matches_upstream_layout():
