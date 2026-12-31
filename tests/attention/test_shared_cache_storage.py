@@ -434,7 +434,6 @@ def test_state_gathers_read_slots_past_32_bit_offsets():
     as #1081 found for KV rows. The backing is uncommitted, as
     ``KVCacheStorage`` allocates it, so only the written slots are resident.
     """
-    from vllm_metal.attention.caches.state_cache import StateSlotArraysCache
     from vllm_metal.attention.caches.storage import CacheViews
     from vllm_metal.tensor_bridge import torch_to_mlx
 
@@ -455,12 +454,12 @@ def test_state_gathers_read_slots_past_32_bit_offsets():
         raw[slot, 64:96] = value + 1
 
     ids = mx.array([low, high], dtype=mx.int32)
-    arrays = StateSlotArraysCache(cache, 0, ids, conv_widths=conv_row[1:])
-    for component, rows in ((0, (5, 9)), (1, (6, 10))):
-        expected = np.stack(
-            [np.full(arrays[component].shape[1:], v, np.uint8) for v in rows]
-        )
-        np.testing.assert_array_equal(np.array(arrays[component]), expected)
+    for gathered, rows in (
+        (cache.gather_conv_rows(0, ids), (5, 9)),
+        (cache.gather_recurrent_rows(0, ids), (6, 10)),
+    ):
+        expected = np.stack([np.full(gathered.shape[1:], v, np.uint8) for v in rows])
+        np.testing.assert_array_equal(np.array(gathered), expected)
 
     # Slot copies read their sources through the same gather.
     cache.copy_slots([high], [1], [0])

@@ -289,8 +289,6 @@ class StateSlotArraysCache:
         state_cache: PagedStateCache,
         cache_idx: int,
         slot_ids: mx.array,
-        *,
-        conv_widths: tuple[int, ...],
     ) -> None:
         if not state_cache.recurrent_states:
             raise ValueError("ArraysCache requires a recurrent state pool")
@@ -299,20 +297,8 @@ class StateSlotArraysCache:
         self._cache_idx = cache_idx
         self._slot_ids = slot_ids
         packed_conv = state_cache.gather_conv_rows(cache_idx, slot_ids)
-        if not conv_widths or any(width <= 0 for width in conv_widths):
-            raise ValueError("conv_widths must contain positive integers")
-        total_width = sum(conv_widths)
-        if total_width != packed_conv.shape[-1]:
-            raise ValueError(
-                f"conv_widths total {total_width} does not match packed "
-                f"state width {packed_conv.shape[-1]}"
-            )
-        split_points = []
-        offset = 0
-        for width in conv_widths[:-1]:
-            offset += width
-            split_points.append(offset)
-        self._conv_states = list(mx.split(packed_conv, split_points, axis=-1))
+        # KDA packs the conv states of q, k and v side by side.
+        self._conv_states = list(mx.split(packed_conv, 3, axis=-1))
         self._recurrent_state = state_cache.gather_recurrent_rows(cache_idx, slot_ids)
 
     def __getitem__(self, idx: int) -> mx.array:
