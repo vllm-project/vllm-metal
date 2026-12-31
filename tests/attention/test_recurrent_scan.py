@@ -149,6 +149,20 @@ def test_steps_match_mlx_lm_and_touch_only_their_slots(
     np.testing.assert_array_equal(_to_numpy(backing)[untouched], before[untouched])
 
 
+def test_out_of_place_step_leaves_the_pool_untouched() -> None:
+    mx.random.seed(0)
+    cache, backing = _make_cache(_PACKED_ROWS, mx.float32)
+    before = _to_numpy(backing)
+    inputs = _make_inputs(_PACKED_ROWS, 5, mx.float32)
+
+    output = recurrent_scan(
+        cache, 0, [3, 0], [0, 3, 5], **inputs, read_back=True, in_place=False
+    )
+    mx.eval(output, cache.updated_state_arrays())
+
+    np.testing.assert_array_equal(_to_numpy(backing), before)
+
+
 @pytest.mark.parametrize("state_dtype", [mx.float32, mx.bfloat16])
 def test_bf16_model_keeps_a_decay_that_bf16_rounds_to_one(
     state_dtype: mx.Dtype,
