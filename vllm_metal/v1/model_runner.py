@@ -59,7 +59,6 @@ from vllm_metal.attention.context import (
     get_context,
     prepare_grouped,
 )
-from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
 from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.mm_prefix import image_block_path
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
@@ -2056,9 +2055,7 @@ class MetalModelRunner:
             committed_rows = [len(ids) for ids in decode_token_ids]
             for state_cache in hybrid_runtime.state_caches:
                 if state_cache.spec_verify_stash is not None:
-                    apply_spec_decode_acceptance(
-                        state_cache, GDNLazyKernels.shared(), committed_rows
-                    )
+                    apply_spec_decode_acceptance(state_cache, committed_rows)
 
         # ---- prompt logprobs for requests that asked for them ----
         self._gather_prefill_prompt_logprobs(

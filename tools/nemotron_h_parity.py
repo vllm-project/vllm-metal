@@ -7,13 +7,13 @@ Each arm runs in its own spawned process (Metal is not fork-safe and two
 the gate cannot pass on a model that silently skipped its Mamba-2 layers:
 ``patch_model`` must return exactly the plan's attention plus state layer
 count, and the Mamba-2 wrapper must run at least once per prompt per state
-layer. With ``--check-state`` the mlx_lm arm also steps the first prompt by
-hand and ships its layer-0 conv and SSM state, which the paged arm compares
-against the pool rows of that request's slot.
+layer. With ``--check-state`` the paged arm serves the first prompt once more
+on its own, the mlx_lm arm runs the same tokens in one forward, and the layer-0
+conv and SSM states of the two are compared.
 
 A prompt passes when the greedy tokens match, or when the other arm's first
-divergent token is mlx_lm's second choice within ``NEAR_TIE_ULPS`` bf16 ULPs
-of its first; a divergence outside that margin fails the run.
+divergent token is one of mlx_lm's top two in a full forward and within
+``NEAR_TIE_ULPS`` bf16 ULPs of the first; any other divergence fails the run.
 
 Not in CI, requires local weights.
 
@@ -38,7 +38,7 @@ MODEL_DEFAULT = os.environ.get(
 )
 # Greedy tokens may flip where mlx_lm's own top two logits sit within a few
 # bf16 ULPs; such a flip is rounding, not a state bug, and the run stays green
-# when the other arm picked mlx_lm's second choice inside this margin.
+# when the other arm picked one of the two inside this margin.
 NEAR_TIE_ULPS = 4
 BF16_MANTISSA_BITS = 7
 # Relative tolerance on the layer-0 pool rows against mlx-lm's own cache; the
@@ -89,7 +89,7 @@ def _divergence(m, tokenizer, prompt: str, mlx_tokens, other_tokens) -> dict | N
         "index": k,
         "top3": top,
         "other": (b, round(float(logits[b]), 4), rank),
-        "near_tie": rank == 1 and margin_ulps <= NEAR_TIE_ULPS,
+        "near_tie": rank <= 1 and margin_ulps <= NEAR_TIE_ULPS,
         "margin_ulps": round(margin_ulps, 1),
     }
 
@@ -164,10 +164,11 @@ def run_vllm_child(
 
     def spy_call(self, x, mask=None, cache=None):
         reach["wrapper_calls"] += 1
-        if self._mamba2_cache_idx == 0:
-            ctx = mamba2.get_context()
-            if ctx is not None and ctx.state_slot_mapping is not None:
-                reach["slot"] = ctx.state_slot_mapping[-1]
+        ctx = mamba2.get_context()
+        if self._mamba2_cache_idx == 0 and ctx is not None:
+            reach["slot"] = self._mamba2_state_cache.step_slot_ids(
+                ctx, 0, len(ctx.cu_seqlens) - 1
+            )[-1]
         return real_call(self, x, mask=mask, cache=cache)
 
     def spy_patch(self, model_obj):
@@ -192,16 +193,17 @@ def run_vllm_child(
     )
     sp = SamplingParams(temperature=0, max_tokens=max_tokens, ignore_eos=True)
     tokens = {o.prompt: list(o.outputs[0].token_ids) for o in llm.generate(PROMPTS, sp)}
-    state = None
+    state = replay = None
     if check_state:
-        llm.generate([PROMPTS[0]], sp)
+        [alone] = llm.generate([PROMPTS[0]], sp)
+        replay = list(alone.outputs[0].token_ids)
         cache = captured["runtime"].state_caches[0]
         slot = reach["slot"]
         state = (
             _to_numpy(cache.conv_states[0][slot]),
             _to_numpy(cache.recurrent_states[0][slot]),
         )
-    queue.put({"tokens": tokens, "reach": reach, "state": state})
+    queue.put({"tokens": tokens, "reach": reach, "state": state, "replay": replay})
 
 
 def _run(target, *args) -> dict:
@@ -240,8 +242,13 @@ def main() -> int:
         check_state,
         args.max_num_seqs,
     )
-    replay = vllm_arm["tokens"][PROMPTS[0]] if check_state else None
-    mlx = _run(run_mlx_child, args.model, args.max_tokens, replay, vllm_arm["tokens"])
+    mlx = _run(
+        run_mlx_child,
+        args.model,
+        args.max_tokens,
+        vllm_arm["replay"],
+        vllm_arm["tokens"],
+    )
 
     ok = True
     for prompt in PROMPTS:
