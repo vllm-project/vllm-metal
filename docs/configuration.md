@@ -167,8 +167,7 @@ lower the fraction or set a smaller pool with `--kv-cache-memory-bytes`. A
 pool takes its memory at the server's first request, so two servers started
 before either serves a request can each plan for the same free memory.
 
-By default, vllm-metal tests a sample of the planned pool, up to 512 MiB,
-against the machine at startup:
+By default, vllm-metal checks the planned pool against the machine at startup:
 
 - With automatic sizing, a pool larger than free memory, less a reserve, is
   sized down with a warning, since the whole pool is in memory from the first
@@ -176,13 +175,14 @@ against the machine at startup:
   1 GiB. If what is left cannot hold one `--max-model-len` request, startup
   stops with an error. With `--num-gpu-blocks-override`, vLLM sizes the pool
   from the block count, so the pool is left alone.
-- A pool set with `--kv-cache-memory-bytes` is never sized down. If it is
-  larger than free memory less the reserve and macOS has to compress or swap
-  memory to hold the sample, startup stops with an error. If it is only larger
-  than free memory, it keeps its size and the log says so. Make the pool
-  smaller or close other applications.
+- A pool set with `--kv-cache-memory-bytes` is never sized down. vllm-metal
+  tests a sample of it, up to 512 MiB. If the pool is larger than free memory
+  less the reserve and macOS has to compress or swap memory to hold the
+  sample, startup stops with an error. If it is only larger than free memory,
+  it keeps its size and the log says so. Make the pool smaller or close other
+  applications.
 - If memory statistics cannot be read, startup stops with an error.
 
 The test covers a sample, so leave headroom even when no warning appears. Set
-`VLLM_METAL_KV_COMMIT_PROBE=0` to skip the test and keep the planned pool
+`VLLM_METAL_KV_COMMIT_PROBE=0` to skip the check and keep the planned pool
 size.

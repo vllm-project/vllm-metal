@@ -70,6 +70,10 @@ def _paging_probe(monkeypatch, free: int, swap_out=None) -> None:
             seconds=0.0,
         ),
     )
+    monkeypatch.setattr(
+        "vllm_metal.v1.cache_policy.psutil.virtual_memory",
+        lambda: SimpleNamespace(available=free),
+    )
 
 
 def _chunk_bytes(blocks_per_chunk: int = 1) -> int:

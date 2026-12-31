@@ -219,14 +219,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         maximum=65535,
         note=" (the user-port range)",
     ),
-    # Startup commit probe for the KV pool (default on). The pool is not
-    # backed until the first request, so a pool the machine cannot hold is
-    # otherwise discovered mid-generation, as a swap storm or a jetsam kill.
-    # The planner forces a bounded sample of the planned pool resident at
-    # startup, drops it again, and reports what the machine had free. An
-    # automatic pool larger than that is sized down; an explicit one is
-    # refused if backing the sample paged memory out. Set to "0" to skip the
-    # touch (no sample, no sizing change).
+    # Startup check of the KV pool against the machine (default on). The pool
+    # is not backed until the first request, so a pool the machine cannot hold
+    # is otherwise discovered mid-generation, as a swap storm or a jetsam kill.
+    # An automatic pool larger than free memory is sized down. For an explicit
+    # one the planner forces a bounded sample resident, drops it again, and
+    # refuses the pool if backing the sample paged memory out. Set to "0" to
+    # skip the check (no sample, no sizing change).
     "VLLM_METAL_KV_COMMIT_PROBE": _bool("VLLM_METAL_KV_COMMIT_PROBE", True),
 }
 

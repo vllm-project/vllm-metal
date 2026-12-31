@@ -8,6 +8,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 import mlx.core as mx
+import psutil
 import torch
 from vllm.logger import init_logger
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -358,17 +359,13 @@ def kv_pool_bytes_after_probe(
     reserve_bytes: int,
     future_reserved_bytes: int,
     swap_tolerance_bytes: int,
-    automatic: bool,
 ) -> int:
-    """Pool bytes to allocate after a commit probe.
+    """Pool bytes an explicit budget keeps after a commit probe.
 
-    The cap is what is free, less ``reserve_bytes`` and less
-    ``future_reserved_bytes``. An ``automatic`` pool, sized from
-    ``--gpu-memory-utilization``, always gets it: the first request makes the
-    whole pool resident however few blocks it writes (#1198), so a pool larger
-    than free memory is served from swap. An explicit pool gets it only when
-    the kernel had to move memory into the compressor or out to swap to fault
-    the sample in, which the caller refuses.
+    The budget is kept unless the kernel had to move memory into the
+    compressor or out to swap to fault the sample in. Then it is capped at
+    what is free, less ``reserve_bytes`` and less ``future_reserved_bytes``,
+    which the caller refuses.
 
     ``future_reserved_bytes`` is memory the engine will allocate later out of
     the same free pool -- the TurboQuant prefill workspace, the KV offload host
@@ -377,7 +374,7 @@ def kv_pool_bytes_after_probe(
     weights, the profiling buffers) is inside that measurement already and must
     not be subtracted again.
     """
-    if not automatic and probe.displaced_bytes <= swap_tolerance_bytes:
+    if probe.displaced_bytes <= swap_tolerance_bytes:
         return plan_bytes
     cap = probe.available_before - reserve_bytes - future_reserved_bytes
     return min(plan_bytes, max(0, cap))
@@ -1253,15 +1250,16 @@ class WorkerCachePlanner:
         recommended working set, which knows nothing about what else is using
         the machine, and the pool only becomes resident at the first request,
         so a plan the machine cannot hold stays invisible until then -- by
-        which point it is a swap storm or a jetsam kill mid-generation. Forcing
-        a sample resident here makes the machine answer at load time, where the
-        answer is still cheap to act on, and it costs no RSS because
-        ``probe_commit`` drops the sample again.
+        which point it is a swap storm or a jetsam kill mid-generation.
 
         An automatic plan is capped at free memory less a reserve, because the
-        first request makes the whole pool resident. An explicit
-        ``--kv-cache-memory-bytes`` is refused if backing the sample paged, and
-        otherwise kept, with a warning when it is larger than free memory.
+        first request makes the whole pool resident (#1198). Free memory is
+        all that decides it, so it is read without a sample. For an explicit
+        ``--kv-cache-memory-bytes``, forcing a sample resident makes the
+        machine answer at load time, and it costs no RSS because
+        ``probe_commit`` drops the sample again. The budget is refused if
+        backing the sample paged, and otherwise kept, with a warning when it
+        is larger than free memory.
 
         Also returns the room the probe sees for KV cache and pool together
         when it shrank the plan, else None.
@@ -1282,14 +1280,29 @@ class WorkerCachePlanner:
         other_reserved_bytes = future_reserved_bytes
         future_reserved_bytes += plan.kv_offload_pool
 
-        probe = probe_commit(min(plan.kv_budget, KV_COMMIT_SAMPLE_BYTES))
         reserve_bytes = max(
             KV_COMMIT_RESERVE_FLOOR_BYTES,
             plan.metal_limit // 16,
         )
+        if plan.explicit_kv_budget is None:
+            available = int(psutil.virtual_memory().available)
+            measured = f"{available / 2**30:.1f} GiB free"
+            cap = available - reserve_bytes - future_reserved_bytes
+            fit = min(plan.kv_budget, max(0, cap))
+        else:
+            probe = probe_commit(min(plan.kv_budget, KV_COMMIT_SAMPLE_BYTES))
+            available = probe.available_before
+            measured = probe.describe()
+            fit = kv_pool_bytes_after_probe(
+                plan.kv_budget,
+                probe,
+                reserve_bytes=reserve_bytes,
+                future_reserved_bytes=future_reserved_bytes,
+                swap_tolerance_bytes=kv_swap_tolerance_bytes(probe.probed_bytes),
+            )
         logger.info(
             "KV commit probe: %s; holding back %.2f GB for the rest of the machine%s",
-            probe.describe(),
+            measured,
             reserve_bytes / 1e9,
             (
                 f" and {future_reserved_bytes / 1e9:.2f} GB the engine holds later"
@@ -1298,23 +1311,15 @@ class WorkerCachePlanner:
             ),
         )
 
-        fit = kv_pool_bytes_after_probe(
-            plan.kv_budget,
-            probe,
-            reserve_bytes=reserve_bytes,
-            future_reserved_bytes=future_reserved_bytes,
-            swap_tolerance_bytes=kv_swap_tolerance_bytes(probe.probed_bytes),
-            automatic=plan.explicit_kv_budget is None,
-        )
         if fit >= plan.kv_budget:
-            if plan.kv_budget > probe.available_before:
+            if plan.kv_budget > available:
                 logger.warning(
                     "KV commit probe: the pool (%.2f GB) is larger than this "
                     "machine's free memory (%.2f GB). The first request makes "
                     "the whole pool resident, so the machine will page. %s",
                     plan.kv_budget / 1e9,
-                    probe.available_before / 1e9,
-                    probe.describe(),
+                    available / 1e9,
+                    measured,
                 )
             return plan, None
 
@@ -1328,7 +1333,7 @@ class WorkerCachePlanner:
                 f"--kv-cache-memory-bytes={plan.explicit_kv_budget} "
                 f"({plan.explicit_kv_budget / 1e9:.2f}GB). Refusing to "
                 f"silently shrink an explicit budget. {lower}, or free "
-                f"memory before retrying. {probe.describe()}"
+                f"memory before retrying. {measured}"
             )
 
         # Keep the unrounded fit as the budget: vLLM picks its own grouped
@@ -1348,12 +1353,12 @@ class WorkerCachePlanner:
             num_blocks,
             (reserve_bytes + future_reserved_bytes) / 1e9,
             plan.fraction,
-            probe.describe(),
+            measured,
         )
         # The room for KV cache and pool together. Unlike ``fit`` it is not
         # floored by the pool, so an automatic pool can be re-capped even when
         # the pool alone fills it.
-        room = probe.available_before - reserve_bytes - other_reserved_bytes
+        room = available - reserve_bytes - other_reserved_bytes
         return (
             replace(plan, kv_budget=fit, sized_down_by_probe=True),
             max(0, room),

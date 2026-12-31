@@ -1016,6 +1016,7 @@ class TestCommitProbeBudget:
         monkeypatch.setenv("VLLM_METAL_KV_COMMIT_PROBE", "1")
 
         def fake_probe(nbytes: int) -> CommitProbe:
+            assert explicit is not None, "an automatic pool needs no sample"
             assert nbytes == min(_PLANNED_KV_BUDGET, KV_COMMIT_SAMPLE_BYTES)
             return CommitProbe(
                 probed_bytes=nbytes,
@@ -1029,6 +1030,10 @@ class TestCommitProbeBudget:
             )
 
         monkeypatch.setattr("vllm_metal.v1.cache_policy.probe_commit", fake_probe)
+        monkeypatch.setattr(
+            "vllm_metal.v1.cache_policy.psutil.virtual_memory",
+            lambda: SimpleNamespace(available=free_bytes),
+        )
         return planner._paged_attention_plan(overhead=100_000_000)
 
     def test_pool_that_fits_free_memory_is_left_alone(
@@ -1281,12 +1286,7 @@ class TestKvPoolBytesAfterProbe:
         )
 
     def _fit(
-        self,
-        plan: int,
-        probe: CommitProbe,
-        *,
-        future_reserved_bytes: int = 0,
-        automatic: bool = False,
+        self, plan: int, probe: CommitProbe, *, future_reserved_bytes: int = 0
     ) -> int:
         return kv_pool_bytes_after_probe(
             plan,
@@ -1294,23 +1294,10 @@ class TestKvPoolBytesAfterProbe:
             reserve_bytes=1 << 30,
             future_reserved_bytes=future_reserved_bytes,
             swap_tolerance_bytes=self._TOLERANCE,
-            automatic=automatic,
         )
 
-    def test_free_memory_short_of_an_explicit_plan_is_not_a_reason_to_shrink(
-        self,
-    ) -> None:
+    def test_free_memory_short_of_the_plan_is_not_a_reason_to_shrink(self) -> None:
         assert self._fit(6 << 30, self._probe(2 << 30, 512 << 20, 0)) == 6 << 30
-
-    def test_an_automatic_plan_caps_at_free_memory_without_paging(self) -> None:
-        probe = self._probe(3 << 30, 512 << 20, 0)
-
-        assert self._fit(6 << 30, probe, automatic=True) == (3 << 30) - (1 << 30)
-
-    def test_an_automatic_plan_inside_free_memory_is_kept(self) -> None:
-        probe = self._probe(8 << 30, 512 << 20, 0)
-
-        assert self._fit(6 << 30, probe, automatic=True) == 6 << 30
 
     def test_paging_beyond_the_tolerance_caps_at_free_memory(self) -> None:
         probe = self._probe(3 << 30, 512 << 20, self._TOLERANCE + 1)
