@@ -56,7 +56,12 @@ class Mamba2PagedStateWrapper(nn.Module):
         state_cache: PagedStateCache,
     ) -> None:
         super().__init__()
-        self._validate_ssm_state_size(inner, layer_idx)
+        if not supports_recurrent_key_head_dim(inner.ssm_state_size):
+            raise NotImplementedError(
+                f"Mamba-2 ssm_state_size {inner.ssm_state_size} at layer {layer_idx} "
+                "is unsupported: the Metal recurrent scan needs a positive multiple "
+                "of 32, at most 256."
+            )
         state_cache.require_mixer_dtype(inner.conv1d.weight.dtype, layer_idx=layer_idx)
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_mamba2_cache_idx", cache_idx)
@@ -123,12 +128,3 @@ class Mamba2PagedStateWrapper(nn.Module):
             skip=inner.D,
         )
         return inner.out_proj(inner.norm(y.reshape(gate.shape), gate))
-
-    @staticmethod
-    def _validate_ssm_state_size(inner: nn.Module, layer_idx: int) -> None:
-        if not supports_recurrent_key_head_dim(inner.ssm_state_size):
-            raise NotImplementedError(
-                f"Mamba-2 ssm_state_size {inner.ssm_state_size} at layer {layer_idx} "
-                "is unsupported: the Metal recurrent scan needs a positive multiple "
-                "of 32, at most 256."
-            )

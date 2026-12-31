@@ -247,17 +247,15 @@ class TestMamba2PagedStateWrapper:
         assert not np.any(np.array(new_cache.recurrent_states[0]))
         assert not np.any(np.array(old_cache.recurrent_states[0]))
 
-    def test_rejects_ssm_state_size_off_the_kernel_grid(self) -> None:
-        mixer = _make_mixer(ssm_state_size=48)
+    @pytest.mark.parametrize("state_size", [48, 288])
+    def test_rejects_ssm_state_size_the_recurrent_scan_cannot_run(
+        self, state_size: int
+    ) -> None:
+        mixer = _make_mixer(ssm_state_size=state_size)
         cache = _make_cache(mixer, mx.float32)
-        expected = (
-            "Mamba-2 ssm_state_size 48 at layer 3 is unsupported: the Metal "
-            "recurrent scan needs a positive multiple of 32, at most 256."
-        )
 
-        with pytest.raises(NotImplementedError) as excinfo:
-            Mamba2PagedStateWrapper(mixer, 3, 0, cache)
-        assert str(excinfo.value) == expected
+        with pytest.raises(NotImplementedError, match=f"ssm_state_size {state_size}"):
+            Mamba2PagedStateWrapper(mixer, 0, 0, cache)
 
     def test_rejects_state_pool_dtype_that_differs_from_the_mixer(self) -> None:
         mixer = _make_mixer()
