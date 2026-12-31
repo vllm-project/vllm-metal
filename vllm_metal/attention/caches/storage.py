@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import mmap
 import sys
 from bisect import bisect_right
@@ -73,7 +74,7 @@ def _load_madvise() -> Callable[[int, int, int], int] | None:
     if sys.platform != "darwin":
         return None
     try:
-        madvise = ctypes.CDLL(None).madvise
+        madvise = ctypes.CDLL(None, use_errno=True).madvise
     except (AttributeError, OSError):
         return None
     madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
@@ -105,19 +106,18 @@ def _zero_kv_backing(raw: torch.Tensor) -> None:
         return
 
     # MADV_ZERO clears recycled pages without faulting in untouched ones.
-    if (
-        _madvise is not None
-        and _madvise(address + start, stop - start, _MADV_ZERO) == 0
-    ):
+    if _madvise is None:
+        reason = "is unavailable"
+    elif _madvise(address + start, stop - start, _MADV_ZERO) == 0:
         raw[:start].zero_()
         raw[stop:].zero_()
         return
+    else:
+        code = ctypes.get_errno()
+        reason = f"failed (errno={code}, {errno.errorcode.get(code, 'unknown')})"
 
     raw.zero_()
-    logger.warning_once(
-        "MADV_ZERO %s. Zeroed the KV cache eagerly.",
-        "is unavailable" if _madvise is None else "failed",
-    )
+    logger.warning_once("MADV_ZERO %s. Zeroed the KV cache eagerly.", reason)
 
 
 def allocate_kv_cache_lazily(

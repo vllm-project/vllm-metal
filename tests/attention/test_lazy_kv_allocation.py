@@ -10,6 +10,8 @@ Deterministic, no model load.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import mmap
 from unittest.mock import patch
 
@@ -241,6 +243,21 @@ def test_eager_zero_fallback_preserves_neighbours(
     with patch.object(storage_module.logger, "warning_once") as warning:
         _check_zero_recycled_bytes(size)
     assert warning.call_count == expected_warnings
+
+
+def test_rejected_madvise_reports_native_errno(monkeypatch):
+    if storage_module._madvise is None:
+        pytest.skip("Darwin madvise is unavailable")
+    # Force a real EINVAL to exercise errno capture across the ctypes boundary.
+    monkeypatch.setattr(storage_module, "_MADV_ZERO", -1)
+    previous = ctypes.set_errno(0)
+    try:
+        with patch.object(storage_module.logger, "warning_once") as warning:
+            _check_zero_recycled_bytes(4 * mmap.PAGESIZE)
+        message, *args = warning.call_args.args
+        assert f"errno={errno.EINVAL}" in message % tuple(args)
+    finally:
+        ctypes.set_errno(previous)
 
 
 def test_no_eager_fill_after_successful_advice(monkeypatch):
