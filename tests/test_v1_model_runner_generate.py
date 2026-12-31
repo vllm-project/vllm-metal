@@ -29,6 +29,7 @@ from tests.stub_runner import (
     make_gdn_hybrid_plan,
     make_gdn_shortconv_hybrid_plan,
     make_nemotron_hybrid_plan,
+    make_sdpa_runtime,
     make_state_cache,
     make_stub_runner,
 )
@@ -37,6 +38,7 @@ from vllm_metal.attention.context import clear_context, get_context
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.distributed.pipeline import PipelineGroup
+from vllm_metal.metal import get_ops
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
@@ -4358,17 +4360,64 @@ class TestIntermediateBodyOnlyForward:
             scheduler_output=self._make_scheduler_output(),
         )
 
-        # Assert — the body ran on the chunk tokens, its hidden states were
-        # submitted (forcing the KV/GDN cache writes through the lazy graph),
-        # and no logits exist for the sampling step.
+        # Assert — the body ran on the chunk tokens, its unused hidden states
+        # were not submitted, and no logits exist for the sampling step.
         assert captured["body_input_ids"] == [[5, 6]]
-        assert any(out is hidden for out in captured["submitted"])
+        assert captured["submitted"] == ()
         state = runner._execute_model_state
         assert state is not None
         assert state.logits is None
         assert state.target_hidden_states is None
         assert state.intermediate_only is True
         assert state.cu_seqlens == [0, 2]
+
+    def test_intermediate_only_step_writes_kv_to_backing_memory(
+        self, monkeypatch
+    ) -> None:
+        # Arrange — the body returns hidden states that do not depend on the
+        # cache write, as when the last layer's output goes unused.
+        runtime = make_sdpa_runtime(
+            num_layers=1,
+            num_kv_heads=1,
+            head_dim=64,
+            num_blocks=2,
+            block_size=4,
+            dtype=mx.float32,
+        )
+        kv = runtime.kv_cache
+        runtime._storage = kv._storage
+
+        def body(input_ids, cache=None):
+            kv.replace_layer_cache(
+                0,
+                *get_ops().reshape_and_cache(
+                    mx.full((2, 1, 64), 3, dtype=mx.float32),
+                    mx.full((2, 1, 64), 5, dtype=mx.float32),
+                    kv.key_caches[0],
+                    kv.value_caches[0],
+                    mx.array([0, 1], dtype=mx.int64),
+                ),
+            )
+            return mx.zeros((1, 2, 8))
+
+        runner = make_stub_runner(
+            model=SimpleNamespace(model=body), _paged_attention_runtime=runtime
+        )
+        runner.num_layers = 0
+        monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **k: None)
+
+        # Act
+        runner._start_paged_forward(
+            mr._ExecutionBatch(),
+            prefill_reqs=[self._intermediate_prefill_request()],
+            decode_reqs=[],
+            scheduler_output=self._make_scheduler_output(),
+        )
+        mx.synchronize()
+
+        # Assert — read the memory itself: an MLX view would force the write.
+        written = runtime.storage._raw.view(torch.float32)
+        assert written.sum().item() == 2 * 64 * (3 + 5)
 
     @pytest.mark.parametrize("case", ["final_prefill", "with_decode", "drafter"])
     def test_non_intermediate_only_steps_run_full_forward(
