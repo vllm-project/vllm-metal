@@ -228,7 +228,7 @@ class GDNPagedAttentionWrapper(nn.Module):
             )
             if conv_packed is not None:
                 return conv_packed
-        elif self._should_try_conv_prefill_containing_lazy(state):
+        elif self._gdn_lazy_conv_prefill:
             conv_packed = self._gdn_lazy.try_conv_prefill(
                 mixed_qkv, inner, state_cache, cache_idx, slot_ids, state.cu_seqlens
             )
@@ -333,11 +333,6 @@ class GDNPagedAttentionWrapper(nn.Module):
         self, state: _GDNForwardState
     ) -> bool:
         return state.num_decode_requests < state.num_requests or state.is_spec_verify
-
-    def _should_try_conv_prefill_containing_lazy(self, state: _GDNForwardState) -> bool:
-        return (
-            state.num_decode_requests < state.num_requests or state.is_spec_verify
-        ) and self._gdn_lazy_conv_prefill
 
     def _project_output(
         self, y_flat: mx.array, z: mx.array, state: _GDNForwardState
