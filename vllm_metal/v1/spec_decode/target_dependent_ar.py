@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Each MTP entry pairs hidden state h[p] with token t[p+1] for prefix reuse.
-The next ingest overwrites speculative entries with committed rows.
-"""
+"""Autoregressive drafting with feedback from the target's hidden states."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
@@ -71,7 +69,48 @@ def _gather_rows(
     return mx.take(tensor, mx.array(rows, dtype=mx.int32), axis=0)
 
 
+def draft_autoregressive(
+    tokens: mx.array,
+    hidden: mx.array,
+    *,
+    num_steps: int,
+    advance: Callable[
+        [mx.array, mx.array, int, Sequence[int]], tuple[mx.array, mx.array]
+    ],
+    limits: list[int] | None = None,
+) -> mx.array:
+    """Feed each token and hidden row into the next draft step.
+
+    A row leaves the batch at its limit. Restore the original request order
+    in each column for the scheduler.
+    """
+    batch = tokens.shape[0]
+    active: Sequence[int] = range(batch)
+    columns = [tokens]
+    for step in range(1, num_steps):
+        if limits is not None:
+            keep = [j for j, i in enumerate(active) if limits[i] > step]
+            if len(keep) != len(active):
+                index = mx.array(keep, dtype=mx.int32)
+                tokens = mx.take(tokens, index, axis=0)
+                hidden = mx.take(hidden, index, axis=0)
+                active = [active[j] for j in keep]
+        tokens, hidden = advance(tokens, hidden, step, active)
+        if len(active) == batch:
+            columns.append(tokens)
+        else:
+            col = mx.zeros((batch,), dtype=tokens.dtype)
+            col[mx.array(active, dtype=mx.int32)] = tokens
+            columns.append(col)
+    return mx.stack(columns, axis=1)
+
+
 class TargetDependentARProposer:
+    """Write (h[p], t[p+1]) to the drafter's KV for prefix reuse.
+
+    The next ingest overwrites speculative entries with committed rows.
+    """
+
     def __init__(
         self,
         *,
@@ -264,34 +303,28 @@ class TargetDependentARProposer:
             seed_rows[i] == seed_rows[0] + i for i in range(1, len(seed_rows))
         )
         step_hidden = _gather_rows(draft_hidden, seed_rows, contiguous=seed_contiguous)
-        step_tokens = self._adapter.sample_greedy(step_hidden)
-        max_k = max(plan.k for plan in plans)
-        num_plans = len(plans)
-        active = list(range(num_plans))
-        columns: list[mx.array] = [step_tokens]
-        for step in range(1, max_k):
-            keep = [j for j, i in enumerate(active) if plans[i].k > step]
-            if len(keep) != len(active):
-                index = mx.array(keep, dtype=mx.int32)
-                step_tokens = mx.take(step_tokens, index, axis=0)
-                step_hidden = mx.take(step_hidden, index, axis=0)
-                active = [active[j] for j in keep]
-            step_hidden = self._forward(
-                step_tokens,
-                step_hidden,
+
+        def advance(
+            tokens: mx.array, hidden: mx.array, step: int, active: Sequence[int]
+        ) -> tuple[mx.array, mx.array]:
+            hidden = self._forward(
+                tokens,
+                hidden,
                 [(plans[i].blocks, plans[i].position + step, 1) for i in active],
                 [],
             )
-            step_tokens = self._adapter.sample_greedy(step_hidden)
-            if len(active) == num_plans:
-                columns.append(step_tokens)
-            else:
-                col = mx.zeros((num_plans,), dtype=mx.int32)
-                col[mx.array(active, dtype=mx.int32)] = step_tokens
-                columns.append(col)
+            return self._adapter.sample_greedy(hidden), hidden
 
-        draft_matrix = mx.stack(columns, axis=1)
-        limits = None if len(active) == num_plans else [plan.k for plan in plans]
+        widths = [plan.k for plan in plans]
+        max_k = max(widths)
+        limits = widths if min(widths) != max_k else None
+        draft_matrix = draft_autoregressive(
+            self._adapter.sample_greedy(step_hidden),
+            step_hidden,
+            num_steps=max_k,
+            advance=advance,
+            limits=limits,
+        )
         return PendingDraftTokens(
             [plan.req_id for plan in plans],
             draft_matrix,
