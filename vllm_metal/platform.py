@@ -865,9 +865,7 @@ class MetalPlatform(Platform):
                         f"the {state_family.label!r} state family does not "
                         "support prefix caching",
                     )
-                # Both proposers cap drafts at state-block boundaries for prefix reuse.
-                # Every other hybrid+speculative combination was rejected
-                # above, so no APC downgrade for speculators remains here.
+                # Hybrid drafts stop at state-block boundaries for prefix reuse.
 
         # Pipeline parallelism is supported on Metal/MLX: each stage runs in its
         # own worker process and the inter-stage activations cross the

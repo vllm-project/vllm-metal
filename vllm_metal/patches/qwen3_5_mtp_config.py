@@ -21,7 +21,6 @@ class Qwen35MTPDrafterConfig(PretrainedConfig):
         is_moe = text_config.get("model_type") == "qwen3_5_moe_text"
         target_cls = Qwen3_5MoeConfig if is_moe else Qwen3_5Config
         config_dict["model_type"] = target_cls.model_type
-        # vLLM's MTP override expects the target architecture on split heads.
         config_dict.setdefault(
             "architectures",
             [

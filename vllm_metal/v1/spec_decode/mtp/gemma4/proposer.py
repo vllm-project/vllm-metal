@@ -41,13 +41,7 @@ def build_draft_seeds(
 
 
 class Gemma4MTPProposer(NoOwnKVProposer):
-    """Draft using the in-model Gemma4 MTP assistant.
-
-    The assistant is read lazily from the runner: cache setup replaces it with
-    a KV-sharing-bound instance (see ``cache_policy.install_gemma4_mtp_kv_sharing``)
-    after model load, so capturing it at construction time would pin the
-    pre-sharing object.
-    """
+    """Read the assistant lazily because KV setup replaces it after loading."""
 
     def __init__(self, runner: MetalModelRunner) -> None:
         self._runner = runner
@@ -58,14 +52,9 @@ class Gemma4MTPProposer(NoOwnKVProposer):
         *,
         has_final_prefill: bool,
     ) -> bool:
-        # The assistant consumes the previous target step's hidden states for
-        # decode and final-prefill rows; intermediate prefill chunks never
-        # sample, so they cannot seed a draft.
         return bool(decode_segments) or has_final_prefill
 
     def release_requests(self, req_ids: set[str]) -> None:
-        # The assistant reads the target's paged KV (released by the runtime);
-        # the proposer holds no per-request state of its own.
         del req_ids
 
     def propose(self, ctx: ProposeContext) -> PendingDraftTokens | None:
@@ -88,9 +77,6 @@ class Gemma4MTPProposer(NoOwnKVProposer):
         tokens = assistant.propose_draft_token_ids(
             seeds=seeds,
             target_hidden_states=ctx.target_hidden_states,
-            # Each recurrence step embeds its own drafted token, so the
-            # runtime needs the target's backbone-width table, not one
-            # pre-computed row block.
             embed_target_tokens=runner._target_input_embeddings,
             num_speculative_tokens=ctx.num_speculative_tokens,
         )

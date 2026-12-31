@@ -184,13 +184,7 @@ class MetalProposer(Protocol):
         ...
 
     def kv_specs(self, block_size: int) -> dict[str, KVCacheSpec]:
-        """Scheduler-visible KV specs for layers the proposer owns beyond the
-        target model's (and the draft-model group cache_policy already adds).
-
-        ``{}`` for proposers that draft over the target's own KV or hold no
-        KV at all — n-gram, draft-model, and Gemma4 MTP. Qwen MTP, DFlash and
-        DSpark report their own layers and bind them via :meth:`bind_cache`.
-        """
+        """Return KV specs for the layers the proposer adds to the scheduler."""
         ...
 
     def bind_cache(

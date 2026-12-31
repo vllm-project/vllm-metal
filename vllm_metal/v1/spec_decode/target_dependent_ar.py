@@ -265,7 +265,6 @@ class TargetDependentARProposer:
         eligible = self._controller.draft_eligible_requests(ctx)
         plans: list[_DraftPlan] = []
         for req_id, state in eligible:
-            # Grammar-constrained requests stay on the target's sampler.
             if state.sampling_params.structured_outputs is not None:
                 continue
             seed_row, position, blocks = seeds[req_id]
