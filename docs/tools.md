@@ -95,3 +95,8 @@ the `Benchmark` check when decode time per token is more than 10% above its
 reference. Update the baseline in a PR when the numbers move for a reason: the
 commit that made grouped-query decode universal took Qwen3-0.6B from 51.2 ms to
 16.4 ms per token in one week.
+
+When hosted macOS runners are unavailable, users with repository write access
+can comment `/ci test` on an open PR to run the regular PR test job
+(`scripts/test.sh` and mypy) on the same self-hosted Mac. The `Self-hosted test`
+check reports the result for the PR head at the time of the comment.

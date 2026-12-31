@@ -27,6 +27,9 @@ def mlx_lm_compatible_model_path(model_name: str | Path) -> Iterator[Path]:
     original config/tokenizer files and exposes the indexed shard files via
     ``model-xxxxx-of-yyyyy.safetensors`` symlinks. The actual weight bytes stay
     in place; only the filenames are adapted for ``mlx_lm``.
+
+    An index that disagrees with the directory is ignored: ``mlx_lm`` itself
+    never reads it, so a stale index must not hide shards that are on disk.
     """
     model_path = Path(model_name)
     if not model_path.is_dir():
@@ -49,7 +52,24 @@ def mlx_lm_compatible_model_path(model_name: str | Path) -> Iterator[Path]:
         }
     )
     discovered = {p.name for p in model_path.glob("model*.safetensors")}
-    if discovered.issuperset(shard_names):
+    missing = [name for name in shard_names if not (model_path / name).is_file()]
+    if not shard_names or missing:
+        # mlx_lm never reads the index, so an index that names shards this
+        # directory does not hold (a stale split) must not hide the shards it
+        # does hold.
+        if missing:
+            logger.warning(
+                "%s names %d shard(s) missing from %s (%s); loading the shards "
+                "on disk instead",
+                index_path.name,
+                len(missing),
+                model_path,
+                ", ".join(sorted(missing)),
+            )
+        yield model_path
+        return
+
+    if discovered == set(shard_names):
         yield model_path
         return
 

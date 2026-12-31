@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Authorize parity and benchmark runs, summarize results and report checks."""
+"""Authorize parity, benchmark and test runs, summarize results and report checks."""
 
 import argparse
 import json
@@ -15,10 +15,11 @@ REPOSITORY = "vllm-project/vllm-metal"
 COMMANDS = {
     "parity": (
         "Parity",
-        "summaries of EXACT, TOP_K_MATCH, and FAIL. Download the parity "
+        "per-model summaries of EXACT, TOP_K_MATCH, and FAIL. Download the parity "
         "artifacts for per-batch logs and environment versions.",
     ),
-    "bench": ("Benchmark", "TTFT, TPOT and memory tables."),
+    "bench": ("Benchmark", "per-model TTFT, TPOT and memory tables."),
+    "test": ("Self-hosted test", "the test and type check logs."),
 }
 
 
@@ -125,7 +126,7 @@ def finish(check_id: str, result: str, command: str = "parity") -> None:
         except (OSError, ValueError, KeyError) as error:
             print(f"::warning::Could not read current PR head: {error}")
             summary += "Freshness unknown: could not read the current PR head.\n\n"
-    summary += f"[View workflow run]({workflow_url()}) for per-model {details}"
+    summary += f"[View workflow run]({workflow_url()}) for {details}"
     github_api(
         f"check-runs/{int(check_id)}",
         method="PATCH",
