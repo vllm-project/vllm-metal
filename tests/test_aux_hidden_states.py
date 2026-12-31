@@ -8,7 +8,7 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 from mlx.utils import tree_flatten
-from mlx_lm.models import gemma4, gemma4_text, llama, qwen3
+from mlx_lm.models import gemma4, gemma4_text, llama, qwen3, qwen3_5
 
 from vllm_metal.patches.aux_hidden_states import (
     AuxHiddenStateCapture,
@@ -46,9 +46,20 @@ def _model(family, *, head_dim=8):
             tie_word_embeddings=True,
             use_double_wide_mlp=False,
         )
-    module = {"llama": llama, "qwen3": qwen3, "gemma4_text": gemma4_text}[
-        config["model_type"]
-    ]
+    if family == "qwen3_5":
+        config.update(
+            full_attention_interval=2,
+            linear_num_value_heads=2,
+            linear_num_key_heads=1,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+        )
+    module = {
+        "llama": llama,
+        "qwen3": qwen3,
+        "qwen3_5": qwen3_5,
+        "gemma4_text": gemma4_text,
+    }[config["model_type"]]
     if family == "gemma4":
         model = gemma4.Model(gemma4.ModelArgs(text_config=config, vocab_size=128))
     else:
@@ -60,7 +71,8 @@ def _model(family, *, head_dim=8):
 
 
 @pytest.mark.parametrize(
-    "family", ["llama", "qwen3", "gemma4_text", "gemma4", "gemma4_text_shared"]
+    "family",
+    ["llama", "qwen3", "qwen3_5", "gemma4_text", "gemma4", "gemma4_text_shared"],
 )
 @pytest.mark.parametrize("compiled", [False, True])
 def test_capture_preserves_native_logits_and_layer_semantics(family, compiled):
@@ -69,7 +81,8 @@ def test_capture_preserves_native_logits_and_layer_semantics(family, compiled):
     body = adapter.text_model(model).model
     original_layers = list(body.layers)
     # Preserve requested ordering; layer 0 means the scaled first-layer input.
-    capture = AuxHiddenStateCapture(model, (6, 0, 2))
+    tap = 3 if family == "qwen3_5" else 2
+    capture = AuxHiddenStateCapture(model, (6, 0, tap))
     weights_before = dict(tree_flatten(model.parameters()))
 
     def observed(tokens):
@@ -92,7 +105,9 @@ def test_capture_preserves_native_logits_and_layer_semantics(family, compiled):
             np.array((body.embed_tokens(tokens) * getattr(body, "embed_scale", 1))[0]),
         )
         # Execute native prefixes as an independent check of the tap positions.
-        for layer_id, hidden in zip((6, 2), (auxiliary[0], auxiliary[2]), strict=True):
+        for layer_id, hidden in zip(
+            (6, tap), (auxiliary[0], auxiliary[2]), strict=True
+        ):
             layers = body.layers
             try:
                 body.layers = layers[:layer_id]

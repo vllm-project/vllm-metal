@@ -88,10 +88,12 @@ class AuxHiddenStateCapture:
         from mlx_lm.models.gemma4_text import DecoderLayer as GemmaLayer
         from mlx_lm.models.llama import TransformerBlock as LlamaLayer
         from mlx_lm.models.qwen3 import TransformerBlock as QwenLayer
+        from mlx_lm.models.qwen3_5 import DecoderLayer as Qwen35Layer
 
         contracts = {
             LlamaLayer: _tensor_output,
             QwenLayer: _tensor_output,
+            Qwen35Layer: _tensor_output,
             GemmaLayer: _gemma_output,
         }
         layers = find_layers(model)
