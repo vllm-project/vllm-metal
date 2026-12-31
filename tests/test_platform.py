@@ -11,6 +11,9 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
 from vllm.config import (
     AuxOutputConfig,
     CacheConfig,
@@ -2625,6 +2628,38 @@ class TestQwen4HybridHook:
             reset_config()
 
         assert vllm_config.model_config.max_model_len == resolved
+
+    @pytest.mark.parametrize(
+        ("native_encoder", "expected"), [(False, "hf"), (True, "qwen4")]
+    )
+    def test_qwen4_chat_falls_back_to_hf_without_a_native_encoder(
+        self, tmp_path, monkeypatch, native_encoder: bool, expected: str
+    ) -> None:
+        class NativeTokenizer(PreTrainedTokenizerFast):
+            def apply_chat_template(self, conversation, **kwargs):
+                return [0]
+
+        (tmp_path / "config.json").write_text(json.dumps(_TINY_QWEN4_MOE_CONFIG))
+        backend = Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>"))
+        PreTrainedTokenizerFast(
+            tokenizer_object=backend, unk_token="<unk>"
+        ).save_pretrained(tmp_path)
+        if native_encoder:
+            # Stands in for the tokenizer code the official checkpoint ships.
+            native = NativeTokenizer(tokenizer_object=backend, unk_token="<unk>")
+            monkeypatch.setattr(
+                "vllm.tokenizers.registry.cached_get_tokenizer",
+                lambda *args, **kwargs: native,
+            )
+        reset_config()
+        try:
+            vllm_config = EngineArgs(
+                model=str(tmp_path), limit_mm_per_prompt={"image": 0, "video": 0}
+            ).create_engine_config()
+        finally:
+            reset_config()
+
+        assert vllm_config.model_config.tokenizer_mode == expected
 
     def test_qwen4_moe_resolves_to_qwen4_exp_with_float32_state(self, tmp_path) -> None:
         (tmp_path / "config.json").write_text(json.dumps(_TINY_QWEN4_MOE_CONFIG))

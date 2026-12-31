@@ -517,6 +517,31 @@ def _maybe_load_bytelevel_tokenizers_backend(
     return tokenizer
 
 
+def use_hf_chat_without_qwen4_encoder(model_config: Any) -> None:
+    """Render Qwen4 chat with Jinja when the tokenizer has no native encoder.
+
+    vLLM picks ``tokenizer_mode="qwen4"`` from the architecture, and that mode
+    rejects every chat request unless the tokenizer class brings its own encoder.
+    MLX conversions have none, or only load it with ``--trust-remote-code``.
+
+    SCAFFOLDING: replace when the vLLM pin includes vllm#71879, whose built-in
+    tokenizer needs a ``tiktoken.model`` file that some conversions leave out.
+    """
+    if model_config.tokenizer_mode != "qwen4" or model_config.skip_tokenizer_init:
+        return
+
+    from transformers import PreTrainedTokenizerBase
+    from vllm.tokenizers.registry import cached_tokenizer_from_config
+
+    tokenizer_cls = type(cached_tokenizer_from_config(model_config))
+    if tokenizer_cls.apply_chat_template is PreTrainedTokenizerBase.apply_chat_template:
+        logger.info(
+            "Metal: the Qwen4 tokenizer has no native chat encoder; using "
+            "tokenizer_mode=hf"
+        )
+        model_config.tokenizer_mode = "hf"
+
+
 def ensure_vllm_bytelevel_tokenizer_patch() -> None:
     """Use TokenizersBackend at vLLM's serving tokenizer boundary when needed.
 
