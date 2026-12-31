@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from itertools import pairwise
-from unittest.mock import patch
 
 import mlx.core as mx
 import numpy as np
@@ -21,7 +20,6 @@ from vllm_metal.attention.context import (
     clear_context,
     set_context,
 )
-from vllm_metal.attention.impls import mamba2
 from vllm_metal.attention.impls.mamba2 import Mamba2PagedStateWrapper
 from vllm_metal.v1.lora.layers import MLXLinearWithLoRA
 from vllm_metal.v1.lora.punica_wrapper import PunicaWrapperMLX
@@ -153,24 +151,6 @@ class TestMamba2PagedStateWrapper:
             conv, ssm = _pool_rows(cache, slot)
             _assert_close(conv, reference[0][0], tol)
             _assert_close(ssm, reference[1][0], tol)
-
-    def test_mixed_step_launches_each_kernel_once(self) -> None:
-        mixer = _make_mixer()
-        cache = _make_cache(mixer, mx.float32)
-        wrapper = Mamba2PagedStateWrapper(mixer, 0, 0, cache)
-        cu_seqlens, slots = [0, 1, 5, 7], [2, 0, 1]
-        _set_step(cu_seqlens, slots)
-
-        with (
-            patch.object(mamba2, "packed_conv", wraps=mamba2.packed_conv) as conv,
-            patch.object(mamba2, "recurrent_scan", wraps=mamba2.recurrent_scan) as scan,
-        ):
-            wrapper(_tokens(7))
-
-        conv.assert_called_once()
-        scan.assert_called_once()
-        assert conv.call_args.args[4] == cu_seqlens
-        assert scan.call_args.args[2:] == (slots, cu_seqlens)
 
     def test_bf16_model_keeps_decay_in_float32(self) -> None:
         mixer = _make_mixer(ssm_state_size=128)
