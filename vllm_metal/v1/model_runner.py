@@ -125,21 +125,15 @@ from vllm_metal.v1.spec_decode import (
 )
 from vllm_metal.v1.spec_decode.draft_model_proposer import (
     DraftDims,
-    DraftModelProposer,
     resolve_draft_dims,
 )
-from vllm_metal.v1.spec_decode.gemma4_mtp import (
-    Gemma4MTPAssistantRuntime,
-    Gemma4MTPAssistantSource,
-)
+from vllm_metal.v1.spec_decode.factory import build_proposer
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantRuntime
 from vllm_metal.v1.spec_decode.proposer import (
-    Gemma4MTPProposer,
     MetalProposer,
     PendingDraftTokens,
     ProposeContext,
 )
-from vllm_metal.v1.spec_decode.qwen_mtp import build_qwen_mtp_proposer, is_qwen_mtp
-from vllm_metal.v1.spec_decode.target_dependent_ar import TargetDependentARProposer
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 if TYPE_CHECKING:
@@ -735,33 +729,8 @@ class MetalModelRunner:
         if self._is_pooling:
             self._model_lifecycle.install_pooling_backend()
 
-        spec = self.vllm_config.speculative_config
-        if spec is not None and spec.method in ("dflash", "dspark"):
-            from vllm_metal.v1.spec_decode.block_draft_proposer import (
-                BlockDraftProposer,
-            )
-
-            # Load before memory profiling so draft weights count against the
-            # same device budget. Cache views bind after scheduler planning.
-            self._drafter = BlockDraftProposer.build(self)
-            self._aux_capture = self._drafter.target_capture(self._forward_model)
-        elif is_qwen_mtp(spec):
-            # Profile the MTP weights before the scheduler sizes its KV cache.
-            self._drafter = build_qwen_mtp_proposer(self)
-        elif spec is not None and spec.method == "draft_model":
-            self._drafter = DraftModelProposer.build(
-                hub=HubCache.from_config(self.vllm_config, draft=True),
-                speculative_config=spec,
-                parallel_config=self.vllm_config.parallel_config,
-                controller=self._spec_decode_controller,
-                model_adapter=self._model_adapter,
-                max_model_len=spec.draft_model_config.max_model_len,
-                max_num_seqs=self.scheduler_config.max_num_seqs,
-                block_size=self.cache_config.block_size,
-                allow_deferred_zero_k_ingest=(
-                    not self.vllm_config.cache_config.enable_prefix_caching
-                ),
-            )
+        # Profile all draft weights before the scheduler sizes and binds KV.
+        self._drafter, self._aux_capture = build_proposer(self)
 
     def _lora_encoder_target(
         self, lora_config: LoRAConfig | None
@@ -1360,46 +1329,6 @@ class MetalModelRunner:
                 f"{missing_group_indices}"
             )
         return [list(block_ids[index]) for index in group_indices]
-
-    def install_drafter(self) -> None:
-        """Install or bind the configured drafter after cache planning."""
-        spec = self.vllm_config.speculative_config
-        if spec is None:
-            return
-        if Gemma4MTPAssistantSource.is_gemma4_mtp(spec):
-            self._drafter = Gemma4MTPProposer(self)
-        elif is_qwen_mtp(spec):
-            if not isinstance(self._drafter, TargetDependentARProposer):
-                raise RuntimeError("Qwen MTP was not loaded before cache planning")
-        elif spec.method in ("dflash", "dspark"):
-            from vllm_metal.v1.spec_decode.block_draft_proposer import (
-                BlockDraftProposer,
-            )
-
-            if (
-                not isinstance(self._drafter, BlockDraftProposer)
-                or self._drafter.cache is None
-            ):
-                raise RuntimeError(
-                    f"{spec.method} was not loaded and bound to scheduler KV"
-                )
-        elif spec.method == "draft_model":
-            # Bound to the shared KV storage by _initialize_upstream_storage,
-            # immediately before this call.
-            pass
-        elif spec.method == "ngram":
-            from vllm_metal.v1.spec_decode.ngram_proposer import NgramProposer
-
-            self._drafter = NgramProposer(
-                vllm_config=self.vllm_config,
-                controller=self._spec_decode_controller,
-            )
-        else:
-            raise NotImplementedError(
-                f"Speculative method {spec.method!r} is not supported on Metal "
-                "(supported: Gemma4 MTP, Qwen3.5 MTP, draft_model, ngram, "
-                "dflash, dspark)."
-            )
 
     def get_draft_model_stats(self) -> dict[str, int] | None:
         """Return ordinary draft-model statistics, or None for other methods."""

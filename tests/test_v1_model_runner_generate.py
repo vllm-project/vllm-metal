@@ -131,17 +131,18 @@ class PoolingForwardBackendStub:
 
 
 def test_gemma4_mtp_config_installs_gemma4_proposer() -> None:
-    runner = make_stub_runner(tokenizer=object())
-    runner.vllm_config = SimpleNamespace(
-        speculative_config=SimpleNamespace(
-            method="mtp",
-            draft_model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(model_type="gemma4_mtp"),
-            ),
+    runner = make_stub_runner(
+        model_config=SimpleNamespace(runner_type="generate", hf_config=None),
+        _model_lifecycle=SimpleNamespace(load=Mock(), install_decode_dispatch=Mock()),
+    )
+    runner.vllm_config.speculative_config = SimpleNamespace(
+        method="mtp",
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="gemma4_mtp"),
         ),
     )
 
-    runner.install_drafter()
+    runner.load_model()
 
     assert isinstance(runner._drafter, Gemma4MTPProposer)
 
@@ -174,11 +175,6 @@ def test_draft_model_loads_before_cache_binding(
 
     assert runner._drafter is proposer
     build.assert_called_once()
-    proposer.bind_paged_cache.assert_not_called()
-
-    # install_drafter leaves the draft bind to _initialize_upstream_storage,
-    # which hands the proposer the target's shared KV storage.
-    runner.install_drafter()
     proposer.bind_paged_cache.assert_not_called()
 
 

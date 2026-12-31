@@ -759,7 +759,7 @@ class ModelCachePolicy:
             inkling_runtime.patch_model(self._runner.model)
             block_size = inkling_runtime.kv_group_block_sizes()[0]
             self._runner.install_paged_attention_runtime(inkling_runtime)
-            self._bind_and_install_drafter(
+            self._bind_drafter(
                 inkling_runtime.storage, kv_cache_config, block_size=block_size
             )
             return
@@ -768,7 +768,7 @@ class ModelCachePolicy:
             runtime.initialize_from_config(kv_cache_config)
             runtime.patch_model(self._runner.model)
             self._runner.install_paged_attention_runtime(runtime)
-            self._bind_and_install_drafter(
+            self._bind_drafter(
                 runtime.storage,
                 kv_cache_config,
                 block_size=runtime.kv_group_block_sizes()[0],
@@ -787,16 +787,14 @@ class ModelCachePolicy:
         block_size = runtime.kv_group_block_sizes()[0]
         self.install_gemma4_mtp_kv_sharing(runtime, block_size=block_size)
         self._runner.install_paged_attention_runtime(runtime)
-        self._bind_and_install_drafter(
-            runtime.storage, kv_cache_config, block_size=block_size
-        )
+        self._bind_drafter(runtime.storage, kv_cache_config, block_size=block_size)
         try_enable_gemma4_yoco_fast_prefill(
             self._runner.model,
             self._runner.model_args,
             num_paged_layers=n_patched,
         )
 
-    def _bind_and_install_drafter(
+    def _bind_drafter(
         self,
         storage: KVCacheStorage,
         kv_cache_config: KVCacheConfig,
@@ -822,7 +820,6 @@ class ModelCachePolicy:
                 group_index=groups,
                 max_model_len=self._runner.model_config.max_model_len,
             )
-        self._runner.install_drafter()
 
     def _scheduler_group_indices_for_layers(
         self,
