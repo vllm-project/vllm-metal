@@ -5,10 +5,11 @@
 # which vllm-project/vllm#63373 removes. Local modifications:
 #   * LogitsProcessors type comes from vllm_metal.v1.logits_processors.
 #   * Unused spec_token_ids and thinking_budget_state_holder fields omitted.
+#   * Replay carries only the token to emit on this step for each traced row.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -51,3 +52,9 @@ class SamplingMetadata:
     # When set, logprobs are computed only for these token IDs using gather
     # req_index -> list of token IDs to get logprobs for
     logprob_token_ids: dict[int, list[int]] | None = None
+
+    # Map each batch row to the token ID we want to force this step.
+    # For example, a batch of 3 sequences samples [42, 68, 33] as
+    # their next token IDs. With {1: 9}, the second sequence emits
+    # token 9 instead of 68, so the final output is [42, 9, 33].
+    trace_token_ids: dict[int, int] = field(default_factory=dict)
