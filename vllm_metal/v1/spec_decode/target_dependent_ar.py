@@ -11,7 +11,7 @@ import mlx.core as mx
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
-from vllm_metal.attention.context import clear_context, prepare_unified
+from vllm_metal.attention.context import clear_context, prepare_grouped
 from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 
 if TYPE_CHECKING:
@@ -20,6 +20,9 @@ if TYPE_CHECKING:
     from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
 logger = init_logger(__name__)
+
+
+_DraftSpec = tuple[Sequence[Sequence[int]], int, int]
 
 
 class TargetDependentARAdapter(Protocol):
@@ -40,7 +43,9 @@ class TargetDependentARAdapter(Protocol):
 
     def forward_step(self, tokens: mx.array, hidden: mx.array) -> mx.array: ...
 
-    def sample_greedy(self, logits_hidden: mx.array) -> mx.array: ...
+    def sample_greedy(self, hidden: mx.array) -> tuple[mx.array, mx.array]:
+        """Return greedy token IDs and the hidden states for the next step."""
+        ...
 
     def profile_warmup(self, tokens: mx.array, max_num_seqs: int) -> None: ...
 
@@ -50,22 +55,16 @@ class _DraftPlan:
     req_id: str
     seed_row: int
     position: int
-    blocks: list[int]
+    blocks: Sequence[int]
     k: int
 
 
-def _gather_rows(
-    tensor: mx.array,
-    rows: list[int],
-    *,
-    contiguous: bool,
-) -> mx.array:
-    count = len(rows)
-    if contiguous:
-        start = rows[0]
-        if start == 0 and count == tensor.shape[0]:
+def select_hidden_rows(tensor: mx.array, rows: list[int]) -> mx.array:
+    start = rows[0]
+    if all(row == start + i for i, row in enumerate(rows)):
+        if start == 0 and len(rows) == tensor.shape[0]:
             return tensor
-        return tensor[start : start + count]
+        return tensor[start : start + len(rows)]
     return mx.take(tensor, mx.array(rows, dtype=mx.int32), axis=0)
 
 
@@ -195,50 +194,55 @@ class TargetDependentARProposer:
             )
 
         tokens: list[int] = []
-        rows: list[int] = []
-        contiguous = True
-        decode_specs: list[tuple[list[int], int, int]] = []
-        prefill_specs: list[tuple[list[int], int, int]] = []
+        rows: list[int] | None = None
+        decode_specs: list[_DraftSpec] = []
+        prefill_specs: list[_DraftSpec] = []
         # req_id -> (packed row of its newest entry, that entry's position,
         # its scheduler block table)
-        seeds: dict[str, tuple[int, int, list[int]]] = {}
+        seeds: dict[str, tuple[int, int, Sequence[int]]] = {}
 
         for span in ctx.committed_spans():
-            blocks = list(span.block_ids[self._block_ids_index])
+            blocks = span.block_ids[self._block_ids_index]
+            # Committed rows form a prefix until a rejected draft leaves a gap.
+            if rows is None and span.start_row != len(tokens):
+                rows = list(range(len(tokens)))
+            if rows is not None:
+                rows.extend(range(span.start_row, span.start_row + span.count))
+
             # The runner has appended sampled tokens. The same one-token shift
             # reads the next prompt token for intermediate prefill chunks.
             history = ctx.request_states[span.req_id].token_ids
             tokens.extend(history[span.start_pos + 1 : span.end_pos + 1])
-            if rows and span.start_row != rows[-1] + 1:
-                contiguous = False
-            rows.extend(range(span.start_row, span.start_row + span.count))
             if span.is_prefill:
-                prefill_specs.append((blocks, span.count, span.start_pos))
+                prefill_specs.append(((blocks,), span.count, span.start_pos))
             else:
-                decode_specs.append((blocks, span.start_pos, span.count))
+                decode_specs.append(((blocks,), span.start_pos, span.count))
             seeds[span.req_id] = (len(tokens) - 1, span.end_pos - 1, blocks)
 
         if not tokens:
             return None
 
-        ingest_hidden = _gather_rows(hidden, rows, contiguous=contiguous)
-        draft_hidden = self._forward(tokens, ingest_hidden, decode_specs, prefill_specs)
+        if rows is not None:
+            hidden = mx.take(hidden, mx.array(rows, dtype=mx.int32), axis=0)
+        elif len(tokens) < hidden.shape[0]:
+            hidden = hidden[: len(tokens)]
+        draft_hidden = self._forward(tokens, hidden, decode_specs, prefill_specs)
         return self._draft(draft_hidden, seeds, ctx)
 
     def _forward(
         self,
         tokens: Sequence[int] | mx.array,
         hidden: mx.array,
-        decode_specs: list[tuple[list[int], int, int]],
-        prefill_specs: list[tuple[list[int], int, int]],
+        decode_specs: list[_DraftSpec],
+        prefill_specs: list[_DraftSpec],
     ) -> mx.array:
         ids = (
             tokens if isinstance(tokens, mx.array) else mx.array(tokens, mx.int32)
         ).reshape(1, -1)
-        prepare_unified(
+        prepare_grouped(
             decode_specs,
             prefill_specs,
-            self._block_size,
+            (self._block_size,),
             merge_verify_windows=self._runner.merge_verify_windows,
         )
         try:
@@ -249,7 +253,7 @@ class TargetDependentARProposer:
     def _draft(
         self,
         draft_hidden: mx.array,
-        seeds: dict[str, tuple[int, int, list[int]]],
+        seeds: dict[str, tuple[int, int, Sequence[int]]],
         ctx: ProposeContext,
     ) -> PendingDraftTokens | None:
         assert self._storage is not None
@@ -277,11 +281,10 @@ class TargetDependentARProposer:
             mx.async_eval(*buffers)
             return None
 
-        seed_rows = [plan.seed_row for plan in plans]
-        seed_contiguous = all(
-            seed_rows[i] == seed_rows[0] + i for i in range(1, len(seed_rows))
+        seed_hidden = select_hidden_rows(
+            draft_hidden, [plan.seed_row for plan in plans]
         )
-        step_hidden = _gather_rows(draft_hidden, seed_rows, contiguous=seed_contiguous)
+        tokens, step_hidden = self._adapter.sample_greedy(seed_hidden)
 
         def advance(
             tokens: mx.array, hidden: mx.array, step: int, active: Sequence[int]
@@ -289,16 +292,16 @@ class TargetDependentARProposer:
             hidden = self._forward(
                 tokens,
                 hidden,
-                [(plans[i].blocks, plans[i].position + step, 1) for i in active],
+                [((plans[i].blocks,), plans[i].position + step, 1) for i in active],
                 [],
             )
-            return self._adapter.sample_greedy(hidden), hidden
+            return self._adapter.sample_greedy(hidden)
 
         widths = [plan.k for plan in plans]
         max_k = max(widths)
         limits = widths if min(widths) != max_k else None
         draft_matrix = draft_autoregressive(
-            self._adapter.sample_greedy(step_hidden),
+            tokens,
             step_hidden,
             num_steps=max_k,
             advance=advance,

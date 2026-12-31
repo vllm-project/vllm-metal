@@ -200,7 +200,7 @@ class SpeculativeDecodeController:
         start_row = 0
 
         for req_id, state in decode_reqs:
-            token_ids = tuple(state.token_ids)
+            token_ids = state.token_ids
             block_ids = tuple(tuple(group) for group in state.block_ids)
             draft_token_ids = tuple(spec_tokens.get(req_id, ()))
             if any(token_id < 0 for token_id in draft_token_ids):

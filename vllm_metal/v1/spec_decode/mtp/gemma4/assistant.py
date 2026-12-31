@@ -18,7 +18,10 @@ from vllm.logger import init_logger
 from vllm_metal.attention.context import clear_context, prepare_grouped
 from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
-from vllm_metal.v1.spec_decode.target_dependent_ar import draft_autoregressive
+from vllm_metal.v1.spec_decode.target_dependent_ar import (
+    draft_autoregressive,
+    select_hidden_rows,
+)
 
 logger = init_logger(__name__)
 
@@ -119,8 +122,9 @@ class Gemma4MTPAssistantRuntime:
             )
             return tokens, feedback[0]
 
-        indices = mx.array([s.target_hidden_row for s in seeds], dtype=mx.int32)
-        hidden = mx.take(target_hidden_states, indices, axis=0)
+        hidden = select_hidden_rows(
+            target_hidden_states, [s.target_hidden_row for s in seeds]
+        )
         ids = mx.array([s.token_id for s in seeds], dtype=mx.int32)
         prepare_grouped(
             [(s.block_ids, s.target_position, 1) for s in seeds],

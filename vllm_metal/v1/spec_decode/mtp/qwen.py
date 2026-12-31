@@ -117,12 +117,13 @@ class QwenMTPAdapter:
         # Patched SDPA applies causal masking in the Metal kernel; skip mlx-vlm's mask build.
         for layer, layer_cache in zip(drafter.layers, self._offset_caches, strict=True):
             h = layer(h, mask=None, cache=layer_cache, position_ids=None)
-        return drafter.norm(h)[0]
+        return h[0]
 
-    def sample_greedy(self, logits_hidden: mx.array) -> mx.array:
-        if _uses_compiled(logits_hidden):
-            return self._compiled_greedy(logits_hidden)
-        return self._greedy_eager(logits_hidden)
+    def sample_greedy(self, hidden: mx.array) -> tuple[mx.array, mx.array]:
+        # Only sampled rows need the final norm, including for draft feedback.
+        hidden = self._drafter.norm(hidden)
+        greedy = self._compiled_greedy if _uses_compiled(hidden) else self._greedy_eager
+        return greedy(hidden), hidden
 
     def profile_warmup(self, tokens: mx.array, max_num_seqs: int) -> None:
         drafter = self._drafter
