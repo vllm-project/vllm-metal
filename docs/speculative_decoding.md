@@ -7,11 +7,11 @@ for method behavior and configuration details.
 | | MTP | Draft model | N-gram |
 |---|---|---|---|
 | `--speculative-config` method | `mtp` | `draft_model` | `ngram` |
-| Target models | Gemma4 | Non-hybrid paged-attention models | Non-hybrid paged-attention models and hybrid GDN targets |
-| Draft source | Matching Gemma4 assistant checkpoint | Separate smaller model | Prompt and output token history |
-| `num_speculative_tokens` | Configurable (2–3 typical) | Configurable (3–5 typical) | Configurable (3–5 typical) |
-| Additional model weights | Assistant checkpoint | Draft model | None |
-| Additional KV cache | None; reads target KV | Second scheduler-managed cache | None |
+| Target models | Gemma4 and compatible [Qwen3.5 / 3.6 / 3.8 models](#qwen35-mtp) | Non-hybrid paged-attention models | Non-hybrid paged-attention models and hybrid GDN targets |
+| Draft source | Gemma4 assistant or Qwen MTP head | Separate smaller model | Prompt and output token history |
+| `num_speculative_tokens` | Configurable (3 typical) | Configurable (3–5 typical) | Configurable (3–5 typical) |
+| Additional model weights | Assistant checkpoint or MTP head | Draft model | None |
+| Additional KV cache | Gemma4 reuses target KV. Qwen adds one layer. | Second scheduler-managed cache | None |
 
 Experimental [DFlash serving](dflash.md) is also available for a qualified Qwen3
 target/draft pair, with scheduler-owned prefix reuse. It supports fixed widths and
@@ -42,18 +42,14 @@ These methods currently have these Metal-specific constraints:
 
 ## Hybrid GDN targets
 
-N-gram speculation supports the text-only execution path on hybrid GDN targets
-(Qwen3.5/Qwen3.8-style linear-attention hybrids):
+N-gram and [Qwen3.5 MTP](#qwen35-mtp) support text-only hybrid GDN targets.
 
 - The verification forward runs the draft span through the same paged kernels
   as plain decode — full-attention layers take the extra query rows, and the
   GDN layers run their state scan over the span. No kernels changed.
 - GDN state is *staged*: each verify span defers its span-final state, and a
   partial acceptance re-scans the accepted prefix from the untouched
-  pre-span state (see `vllm_metal/attention/impls/gdn_spec.py`). When every
-  request in the batch fully accepts its span, no acceptance re-scan runs.
-  A partial acceptance currently re-scans all requests in that batch,
-  including any prefill spans.
+  pre-span state. Only requests that rejected drafts need a re-scan.
 - The resolved recurrent-state dtype must be `float32`. Set
   `--mamba-ssm-cache-dtype float32` if `auto` resolves to a lower precision.
   Low precision recurrent state is rejected with hybrid speculation because
@@ -72,11 +68,29 @@ N-gram speculation supports the text-only execution path on hybrid GDN targets
   end-to-end serving throughput on representative workloads and concurrency
   before enabling it.
 
-Draft-model and MTP methods on hybrid targets remain unsupported until their
-proposers are validated with the state staging and boundary caps. Unsupported
-hybrid speculative pairings — a non-ngram method, or a non-GDN hybrid state
-family (mamba2, KDA, shortconv) — are rejected at startup, not at the first
-verification.
+Other speculative methods and hybrid state families are rejected at startup.
+
+## Qwen3.5 MTP
+
+Qwen MTP serves text only and supports prefix caching. Disable TurboQuant.
+Drafting waits until the request reaches `min_tokens` and stays off for
+structured output.
+
+If the target includes `mtp.*` weights, as in `Qwen/Qwen3.5-0.8B`, omit
+`model`. Otherwise, use the matching head. These recipes enable three draft
+tokens by default. Qwen3.8-Flash-Next uses a different architecture.
+
+| Target | MTP `model` |
+| --- | --- |
+| `mlx-community/Qwen3.5-4B-4bit` | `mlx-community/Qwen3.5-4B-MTP-4bit` |
+| `mlx-community/Qwen3.5-9B-MLX-4bit` | `mlx-community/Qwen3.5-9B-MTP-4bit` |
+| `mlx-community/Qwen3.8-27B-4bit` | `mlx-community/Qwen3.8-27B-MTP-4bit` |
+
+```bash
+vllm serve mlx-community/Qwen3.8-27B-4bit \
+    --mamba-ssm-cache-dtype float32 \
+    --speculative-config '{"method":"mtp","model":"mlx-community/Qwen3.8-27B-MTP-4bit","num_speculative_tokens":3}'
+```
 
 ## Gemma4 MTP
 

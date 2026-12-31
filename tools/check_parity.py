@@ -475,9 +475,10 @@ def main() -> None:
         default=0.65,
         help="KV budget fraction passed to the vLLM server (default: 0.65)",
     )
+    methods = ["dflash", "dspark", "draft_model", "mtp"]
     parser.add_argument(
         "--method",
-        choices=["dflash", "dspark", "draft_model"],
+        choices=methods,
         help="Compare speculative serving with native MLX and target-only serving",
     )
     parser.add_argument(
@@ -497,7 +498,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--worker",
-        choices=["native", "target", "dflash", "dspark", "draft_model", "replay"],
+        choices=["native", "target", *methods, "replay"],
         help=argparse.SUPPRESS,
     )
     parser.add_argument(

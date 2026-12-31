@@ -33,7 +33,8 @@ class NgramMatcher:
         assert spec.prompt_lookup_max is not None
         self.min_n = spec.prompt_lookup_min
         self.max_n = spec.prompt_lookup_max
-        self.max_model_len = vllm_config.model_config.max_model_len
+        # The engine can shrink max_model_len after memory profiling.
+        self._model_config = vllm_config.model_config
         # Compile the kernel now so the first decode step does not pay for it.
         self.propose(1, [np.zeros(1, dtype=np.int32)])
 
@@ -48,7 +49,7 @@ class NgramMatcher:
                 np.asarray(token_ids, dtype=np.int32),
                 self.min_n,
                 self.max_n,
-                self.max_model_len,
+                self._model_config.max_model_len,
                 num_speculative_tokens,
             ).tolist()
             for token_ids in token_ids_list

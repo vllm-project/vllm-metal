@@ -1,16 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Proposer seam for Metal speculative decoding.
-
-The model runner owns a single :class:`MetalProposer` and drives drafting
-through its uniform :meth:`MetalProposer.propose` call, mirroring vLLM's
-polymorphic ``self.drafter``. Gemma4 MTP and draft-model speculative decoding
-are interchangeable implementations; the runner holds no per-method knowledge.
-
-The shared *verify* half stays in
-:class:`vllm_metal.v1.spec_decode.SpeculativeDecodeController`
-(``build_decode_segments`` + ``verify``); only the *propose* half is
-polymorphic here.
-"""
+"""Shared proposer contracts and per-step target metadata."""
 
 from __future__ import annotations
 
@@ -23,7 +12,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.outputs import DraftTokenIds
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
@@ -34,12 +23,6 @@ if TYPE_CHECKING:
         RequestState,
     )
     from vllm_metal.v1.spec_decode import PagedDecodeSegment
-
-
-# Ingests at or below this size are submitted as expanded decode rows instead
-# of a prefill segment (see _ingest_and_draft_first). Keeps small steady-state
-# ingests on decode and full-prompt catch-up on the tiled prefill kernel.
-_DECODE_INGEST_MAX_TOKENS = 16
 
 
 def validate_scheduler_blocks(
@@ -57,6 +40,22 @@ def validate_scheduler_blocks(
             f"{needed} blocks for {total_positions} positions, but the "
             f"scheduler supplied {len(block_ids)}."
         )
+
+
+@dataclass(frozen=True, slots=True)
+class CommittedSpan:
+    """Target rows retained after sampling, in packed and request coordinates."""
+
+    req_id: str
+    start_row: int
+    start_pos: int
+    count: int
+    block_ids: Sequence[Sequence[int]]
+    is_prefill: bool
+
+    @property
+    def end_pos(self) -> int:
+        return self.start_pos + self.count
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,12 +85,44 @@ class ProposeContext:
     # under the same id).
     finished_req_ids: set[str]
     target_aux_hidden_states: tuple[mx.array, ...] = ()
-    # Per-request cap on draft length for the NEXT step (req_id -> max
-    # drafts). Set for hybrid align-mode targets: a verify span must not
-    # cross a state-checkpoint block boundary, or the checkpoint left behind
-    # would hold a state at the wrong depth for prefix reuse. Proposers trim
-    # to the cap; None or missing means uncapped.
+    # Hybrid targets cap the next verification span at a state checkpoint.
     draft_caps: Mapping[str, int] | None = None
+
+    def committed_spans(self) -> Iterator[CommittedSpan]:
+        """Include intermediate prefills even when no new drafts can be issued."""
+        for segment, sampled in zip(
+            self.decode_segments, self.decode_token_ids, strict=True
+        ):
+            # The anchor and accepted drafts have target rows. The correction
+            # or bonus token becomes the next anchor.
+            yield CommittedSpan(
+                segment.req_id,
+                segment.start_row,
+                segment.cache_start_pos,
+                len(sampled),
+                segment.block_ids,
+                is_prefill=False,
+            )
+        for i, prefill in enumerate(self.prefill_reqs, self.num_decode_segments):
+            yield CommittedSpan(
+                prefill.req_id,
+                self.cu_seqlens[i],
+                prefill.start_pos,
+                len(prefill.token_ids),
+                prefill.block_ids,
+                is_prefill=True,
+            )
+
+    def draft_limit(self, req_id: str, state: RequestState) -> int:
+        """Maximum drafts the target can verify for this request next step."""
+        limit = self.num_speculative_tokens
+        if self.draft_caps is not None:
+            limit = min(limit, self.draft_caps.get(req_id, limit))
+        max_tokens = state.sampling_params.max_tokens
+        if max_tokens is not None:
+            # Leave room for the correction or bonus token.
+            limit = min(limit, max_tokens - state.generated_tokens - 1)
+        return max(0, limit)
 
 
 class PendingDraftTokens:
@@ -153,14 +184,7 @@ class MetalProposer(Protocol):
         ...
 
     def kv_specs(self, block_size: int) -> dict[str, KVCacheSpec]:
-        """Scheduler-visible KV specs for layers the proposer owns beyond the
-        target model's (and the draft-model group cache_policy already adds).
-
-        ``{}`` for proposers that draft over the target's own KV or hold no
-        KV at all — n-gram, draft-model, and in-model MTP all qualify; only a
-        proposer with dedicated scheduler-visible layers (DFlash/DSpark) reports
-        specs and is then bound via :meth:`bind_cache`.
-        """
+        """Return KV specs for the layers the proposer adds to the scheduler."""
         ...
 
     def bind_cache(
@@ -211,70 +235,3 @@ class NoOwnKVProposer:
 
     def profile_warmup(self, runner: MetalModelRunner, tokens: mx.array) -> None:
         pass
-
-
-class Gemma4MTPProposer(NoOwnKVProposer):
-    """:class:`MetalProposer` backed by the in-model Gemma4 MTP assistant.
-
-    The assistant is read lazily from the runner: cache setup replaces it with
-    a KV-sharing-bound instance (see ``cache_policy.install_gemma4_mtp_kv_sharing``)
-    after model load, so capturing it at construction time would pin the
-    pre-sharing object.
-    """
-
-    def __init__(self, runner: MetalModelRunner) -> None:
-        self._runner = runner
-
-    def needs_target_hidden_states(
-        self,
-        decode_segments: Sequence[PagedDecodeSegment],
-        *,
-        has_final_prefill: bool,
-    ) -> bool:
-        # The assistant consumes the previous target step's hidden states for
-        # decode and final-prefill rows; intermediate prefill chunks never
-        # sample, so they cannot seed a draft.
-        return bool(decode_segments) or has_final_prefill
-
-    def release_requests(self, req_ids: set[str]) -> None:
-        # The assistant reads the target's paged KV (released by the runtime);
-        # the proposer holds no per-request state of its own.
-        del req_ids
-
-    def propose(self, ctx: ProposeContext) -> PendingDraftTokens | None:
-        if ctx.num_speculative_tokens <= 0:
-            return None
-
-        runner = self._runner
-        assistant = runner._gemma4_mtp_assistant
-        if (
-            assistant is None
-            or not assistant.forward_ready
-            or ctx.target_hidden_states is None
-        ):
-            return None
-
-        seeds = runner._spec_decode_controller.build_gemma4_mtp_draft_seeds(
-            decode_reqs=ctx.decode_reqs,
-            decode_segments=ctx.decode_segments,
-            decode_token_ids=ctx.decode_token_ids,
-            prefill_reqs=ctx.prefill_reqs,
-            prefill_token_ids=ctx.prefill_token_ids,
-            prefill_result_modes=ctx.prefill_result_modes,
-            request_states=ctx.request_states,
-            cu_seqlens=ctx.cu_seqlens,
-            num_decode_segments=ctx.num_decode_segments,
-        )
-        if not seeds:
-            return None
-
-        tokens = assistant.propose_draft_token_ids(
-            seeds=seeds,
-            target_hidden_states=ctx.target_hidden_states,
-            # Each recurrence step embeds its own drafted token, so the
-            # runtime needs the target's backbone-width table, not one
-            # pre-computed row block.
-            embed_target_tokens=runner._target_input_embeddings,
-            num_speculative_tokens=ctx.num_speculative_tokens,
-        )
-        return PendingDraftTokens([seed.req_id for seed in seeds], tokens)

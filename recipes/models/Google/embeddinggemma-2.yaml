@@ -1,0 +1,88 @@
+meta:
+  title: EmbeddingGemma 2
+  slug: embeddinggemma-2
+  provider: Google
+  description: Embed text, images, audio, and video in the same 768-dimensional space on Apple Silicon.
+  date_added: "2026-10-06"
+  date_updated: "2026-12-30"
+  tasks: [embedding]
+  hardware:
+    apple_16gb: supported
+    apple_32gb: supported
+    apple_64gb: verified
+    apple_96gb: supported
+    apple_128gb: supported
+    apple_256gb: supported
+    apple_512gb: supported
+
+model:
+  model_id: google/embeddinggemma-2
+  min_vllm_version: "0.35.0"
+  architecture: dense
+  parameter_count: 0.74B
+  active_parameters: 0.74B
+  context_length: 8192
+  base_args:
+    - --host
+    - "127.0.0.1"
+    - --runner
+    - pooling
+    - --max-model-len
+    - "2048"
+    - --limit-mm-per-prompt
+    - '{"image":1,"audio":1,"video":1}'
+  install:
+    pip:
+      note: Requires Apple Silicon and macOS 15 or later. Install vLLM Metal.
+      command: |
+        curl -fsSL https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh | bash
+        source ~/.venv-vllm-metal/bin/activate
+    docker: false
+
+variants:
+  default:
+    label: MLX BF16
+    precision: bf16
+    # 1,488,915,288 checkpoint bytes plus 20% headroom, rounded up.
+    vram_minimum_gb: 2
+    description: The original BF16 checkpoint with the vision and audio encoders enabled.
+    supported_hardware: [apple_16gb, apple_32gb, apple_64gb, apple_96gb, apple_128gb, apple_256gb, apple_512gb]
+    supported_frontends: [python]
+
+compatible_strategies: [single_node_tp]
+
+client:
+  endpoint: /v1/embeddings
+  request_body:
+    add_special_tokens: true
+    messages:
+      - role: user
+        content:
+          - type: image_url
+            image_url:
+              url: https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/stop_sign.jpg
+  benchmark:
+    backend: openai-embeddings
+    dataset_name: random
+    args: [--random-input-len, "128", --num-prompts, "100"]
+
+guide: |
+  ## Overview
+
+  The example embeds a photo of a stop sign and returns one L2-normalized
+  vector with 768 values. For requests with `messages`, set
+  `"add_special_tokens": true` so the tokenizer adds the beginning-of-sequence
+  and end-of-sequence tokens that EmbeddingGemma 2's chat template omits.
+
+  Each prompt can include one image, one audio clip, and one video. The
+  expanded media tokens count toward this recipe's 2,048-token limit.
+
+  ## Prerequisites
+
+  - Apple Silicon Mac with macOS 15 or later
+  - vLLM Metal with vLLM 0.35.0 or later
+
+  ## References
+
+  - [EmbeddingGemma 2 model card](https://huggingface.co/google/embeddinggemma-2)
+  - [Text, image, audio, and video examples on Metal](https://docs.vllm.ai/projects/vllm-metal/en/latest/text_embedding_pooling/#embeddinggemma-2-embeddings)

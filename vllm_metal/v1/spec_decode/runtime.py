@@ -12,7 +12,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS, SamplingBatch
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.mtp.qwen import is_qwen_mtp
 
 if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
@@ -24,6 +24,14 @@ if TYPE_CHECKING:
 _GREEDY = SamplingParams(temperature=0.0)
 
 
+def is_supported_hybrid_spec_method(
+    speculative_config: SpeculativeConfig | None,
+) -> bool:
+    if speculative_config is None:
+        return False
+    return speculative_config.method == "ngram" or is_qwen_mtp(speculative_config)
+
+
 class _PagedDecodeStateLike(Protocol):
     token_ids: Sequence[int]
     block_ids: Sequence[Sequence[int]]
@@ -32,13 +40,6 @@ class _PagedDecodeStateLike(Protocol):
 class _SpecDecodeRequestStateLike(Protocol):
     sampling_params: Any
     generated_tokens: int
-
-
-class _SpecDecodePrefillLike(Protocol):
-    req_id: str
-    token_ids: Sequence[int]
-    block_ids: Sequence[Sequence[int]]
-    start_pos: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +114,7 @@ class SpeculativeDecodeController:
         use_async_scheduling: bool = False,
         speculative_config: SpeculativeConfig | None = None,
         hybrid_family: str | None = None,
+        hybrid_supports_spec_decode: bool = False,
     ) -> None:
         """Fail fast for unsupported or inconsistent scheduler handoffs."""
         # Metal proposers return drafts synchronously via take_draft_token_ids().
@@ -131,30 +133,19 @@ class SpeculativeDecodeController:
             req_id: tuple(tokens) for req_id, tokens in spec_tokens.items() if tokens
         }
 
-        # Hybrid GDN targets verify n-gram drafts through packed decode spans:
-        # full-attention layers take the extra query rows, the GDN layers run
-        # their state scan over the span, and the acceptance fixup in gdn_spec
-        # rolls partial accepts back to the accepted depth. The staging and
-        # fixup live in the GDN state wrapper only — other hybrid state
-        # families (mamba2, KDA, shortconv) have no rollback, so a partial
-        # accept would silently corrupt their recurrent state — and the other
-        # speculators are not validated on hybrid targets yet.
         if active_spec_tokens and is_hybrid:
-            if hybrid_family is not None and hybrid_family != "gdn":
+            if not hybrid_supports_spec_decode:
                 raise NotImplementedError(
                     "Speculative decode verification for hybrid models on "
-                    f"Metal is implemented for the GDN state family only; "
+                    "Metal is implemented for the GDN state family only; "
                     f"this target's state family is {hybrid_family!r}."
                 )
-            method = (
-                speculative_config.method if speculative_config is not None else None
-            )
-            if method != "ngram":
+            if not is_supported_hybrid_spec_method(speculative_config):
                 raise NotImplementedError(
                     "Speculative decode verification for hybrid models on "
-                    "Metal supports the ngram method only (draft-model, MTP, "
-                    "and block drafts are not validated on hybrid GDN "
-                    "targets yet)."
+                    "Metal supports the ngram method and Qwen3.5 MTP only "
+                    "(draft-model, other MTP, and block drafts are not "
+                    "validated on hybrid GDN targets yet)."
                 )
 
         decode_req_ids = {req_id for req_id, _ in decode_reqs}
@@ -209,7 +200,7 @@ class SpeculativeDecodeController:
         start_row = 0
 
         for req_id, state in decode_reqs:
-            token_ids = tuple(state.token_ids)
+            token_ids = state.token_ids
             block_ids = tuple(tuple(group) for group in state.block_ids)
             draft_token_ids = tuple(spec_tokens.get(req_id, ()))
             if any(token_id < 0 for token_id in draft_token_ids):
@@ -301,61 +292,6 @@ class SpeculativeDecodeController:
             sampled_token_ids.append(row_tokens)
 
         return sampled_token_ids
-
-    def build_gemma4_mtp_draft_seeds(
-        self,
-        *,
-        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
-        decode_segments: Sequence[PagedDecodeSegment],
-        decode_token_ids: Sequence[Sequence[int]],
-        prefill_reqs: Sequence[_SpecDecodePrefillLike],
-        prefill_token_ids: Sequence[int],
-        prefill_result_modes: Sequence[str],
-        request_states: Mapping[str, _SpecDecodeRequestStateLike],
-        cu_seqlens: Sequence[int],
-        num_decode_segments: int,
-    ) -> tuple[Gemma4MTPDraftSeed, ...]:
-        """Build target-row seeds for one-token Gemma4 MTP drafts."""
-        seeds: list[Gemma4MTPDraftSeed] = []
-        for (req_id, state), segment, sampled_ids in zip(
-            decode_reqs,
-            decode_segments,
-            decode_token_ids,
-            strict=True,
-        ):
-            if not sampled_ids or not self.can_draft(state, sampled_ids):
-                continue
-            accepted_offset = len(sampled_ids) - 1
-            seeds.append(
-                Gemma4MTPDraftSeed(
-                    req_id=req_id,
-                    token_id=sampled_ids[-1],
-                    target_hidden_row=segment.start_row + accepted_offset,
-                    target_position=segment.cache_start_pos + accepted_offset,
-                    block_ids=segment.block_ids,
-                )
-            )
-
-        for i, (prefill, token_id, result_mode) in enumerate(
-            zip(prefill_reqs, prefill_token_ids, prefill_result_modes, strict=True)
-        ):
-            if result_mode == "intermediate":
-                continue
-            state = request_states.get(prefill.req_id)
-            if state is None or not self.can_draft(state, (token_id,)):
-                continue
-            prefill_end = cu_seqlens[num_decode_segments + i + 1]
-            seeds.append(
-                Gemma4MTPDraftSeed(
-                    req_id=prefill.req_id,
-                    token_id=token_id,
-                    target_hidden_row=prefill_end - 1,
-                    target_position=prefill.start_pos + len(prefill.token_ids) - 1,
-                    block_ids=tuple(tuple(group) for group in prefill.block_ids),
-                )
-            )
-
-        return tuple(seeds)
 
     def can_draft(
         self,

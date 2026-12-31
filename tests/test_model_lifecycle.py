@@ -40,7 +40,7 @@ from vllm_metal.v1 import model_lifecycle
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 from vllm_metal.v1.model_lifecycle import GenerationLoadRequest, ModelLifecycle
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantLoader
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPAssistantLoader
 
 _TEXT_MODEL_ARGS = {
     "vocab_size": 32000,
@@ -350,15 +350,44 @@ class TestModelLifecycle:
                 "resolved/model", revision=revision, **hub
             )
 
-    @pytest.mark.parametrize("backend", ["text", "vlm", "awq"])
+    @pytest.mark.parametrize(
+        ("backend", "mode", "is_vlm", "variant"),
+        [
+            ("text", "auto", False, None),
+            ("vlm", "auto", True, None),
+            ("awq", "auto", False, None),
+            ("qwen-fp8", "text-only", False, "mlx-lm"),
+            # --language-model-only clears multimodal_config even in auto mode.
+            ("qwen-fp8", "auto", False, "mlx-lm"),
+            ("qwen-fp8", "auto", True, "mlx-vlm-mxfp8"),
+            ("qwen-fp8", "multimodal-native", True, "mlx-vlm-mxfp8"),
+        ],
+    )
     def test_load_points_disk_tiers_at_the_loaded_checkpoint(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        backend: str,
+        mode: str,
+        is_vlm: bool,
+        variant: str | None,
     ) -> None:
-        is_vlm = backend == "vlm"
-        config = (
-            SimpleNamespace(text_config=_text_config()) if is_vlm else _text_config()
+        monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", mode)
+        reset_config()
+        hf_config = SimpleNamespace(model_type="phi3_v", architectures=[])
+        if backend == "qwen-fp8":
+            hf_config = SimpleNamespace(
+                model_type="qwen3_5",
+                architectures=["Qwen3_5ForConditionalGeneration"],
+                quantization_config={
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128],
+                },
+                **_QWEN35_FRAME_TOKEN_IDS,
+            )
+        model = (
+            _qwen35_vlm_model() if is_vlm else SimpleNamespace(config=_text_config())
         )
-        model = SimpleNamespace(config=config)
         loader = Mock(return_value=model)
         awq_loader = SimpleNamespace(load=loader) if backend == "awq" else None
         monkeypatch.setattr(
@@ -374,7 +403,7 @@ class TestModelLifecycle:
         lifecycle, runner = _make_lifecycle(
             model_config=_runner_model_config(
                 model="org/model",
-                hf_config=SimpleNamespace(model_type="phi3_v", architectures=[]),
+                hf_config=hf_config,
                 is_multimodal_model=is_vlm,
             )
         )
@@ -382,6 +411,7 @@ class TestModelLifecycle:
         tier = {
             "type": "fs",
             "gguf_weights_path": "earlier.gguf",
+            "weight_variant": "earlier",
             "hf_overrides": {"rms_norm_eps": 0.5},
         }
         runner.vllm_config.kv_transfer_config = SimpleNamespace(
@@ -392,6 +422,8 @@ class TestModelLifecycle:
         lifecycle.load()
 
         assert tier["gguf_weights_path"] is None
+        assert runner._is_vlm is is_vlm
+        assert tier["weight_variant"] == variant
         assert tier["checkpoint_dir"] == str(tmp_path)
         assert tier["hf_overrides"] == {}
 
@@ -452,6 +484,62 @@ class TestModelLifecycle:
 
         with model_lifecycle._mlx_lm_compatible_model_path(str(model_dir)) as compat:
             assert Path(compat) == model_dir
+
+    def test_private_mlx_lm_compatible_model_path_ignores_a_stale_index(
+        self, tmp_path: Path
+    ) -> None:
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        (model_dir / "model.safetensors").write_text("", encoding="utf-8")
+        (model_dir / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "weight_map": {
+                        "a": "model-00001-of-00002.safetensors",
+                        "b": "model-00002-of-00002.safetensors",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with model_lifecycle._mlx_lm_compatible_model_path(str(model_dir)) as compat:
+            assert Path(compat) == model_dir
+
+    def test_private_mlx_lm_compatible_model_path_hides_unindexed_model_files(
+        self, tmp_path: Path
+    ) -> None:
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        for name in (
+            "config.json",
+            "model-00001-of-00002.safetensors",
+            "model-00002-of-00002.safetensors",
+            "model_stale.safetensors",
+        ):
+            (model_dir / name).write_text("", encoding="utf-8")
+        (model_dir / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "weight_map": {
+                        "a": "model-00001-of-00002.safetensors",
+                        "b": "model-00002-of-00002.safetensors",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with model_lifecycle._mlx_lm_compatible_model_path(str(model_dir)) as compat:
+            compat_path = Path(compat)
+
+            assert compat_path != model_dir
+            shards = sorted(compat_path.glob("model*.safetensors"))
+            assert [p.name for p in shards] == [
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ]
+            assert all(shard.is_file() for shard in shards)
 
     def test_load_uses_adapter_override_for_text_only_multimodal_model(
         self,
@@ -567,16 +655,22 @@ class TestModelLifecycle:
         lifecycle._load_mlx_lm_text_model("stub", lazy=False)
         assert captured["lazy"] is False
 
-    def test_load_uses_adapter_override_for_qwen35_fp8_conditional_generation(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
+    @pytest.mark.parametrize(
+        ("model_type", "architecture"),
+        [
+            ("qwen3_5", "Qwen3_5ForConditionalGeneration"),
+            ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
+        ],
+    )
+    def test_load_uses_text_backbone_for_unrecognized_qwen_fp8(
+        self, monkeypatch: pytest.MonkeyPatch, model_type: str, architecture: str
     ) -> None:
         _stub_generation_model(monkeypatch, config=_text_config())
         lifecycle, runner = _make_lifecycle(
             model_config=_runner_model_config(
                 hf_config=SimpleNamespace(
-                    model_type="qwen3_5",
-                    architectures=["Qwen3_5ForConditionalGeneration"],
+                    model_type=model_type,
+                    architectures=[architecture],
                     quantization_config={"quant_method": "fp8"},
                 ),
                 is_multimodal_model=True,
@@ -587,26 +681,6 @@ class TestModelLifecycle:
 
         assert runner._is_vlm is False
         assert runner._multimodal_adapter is None
-
-    def test_load_uses_adapter_override_for_qwen36_fp8_conditional_generation(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _stub_generation_model(monkeypatch, config=_text_config())
-        lifecycle, runner = _make_lifecycle(
-            model_config=_runner_model_config(
-                hf_config=SimpleNamespace(
-                    model_type="qwen3_6",
-                    architectures=["Qwen3_6ForConditionalGeneration"],
-                    quantization_config={"quant_method": "fp8"},
-                ),
-                is_multimodal_model=True,
-            )
-        )
-
-        lifecycle.load()
-
-        assert runner._is_vlm is False
 
     def test_load_keeps_qwen35_mlx_quant_dense_wrapper_as_vlm(
         self,
@@ -816,11 +890,7 @@ class TestModelLifecycle:
         if not Path(model_path).exists():
             pytest.skip(f"Model path does not exist: {model_path}")
 
-        from vllm_metal.compat import _patch_mlx_lm_qwen35_fp8_sanitize
-
         Gemma4MTPAssistantLoader.clear_cache()
-        _patch_mlx_lm_qwen35_fp8_sanitize()
-
         hf_config = AutoConfig.from_pretrained(model_path, trust_remote_code=False)
         lifecycle, runner = _make_lifecycle(
             model_config=_runner_model_config(
@@ -832,8 +902,8 @@ class TestModelLifecycle:
         try:
             lifecycle.load()
 
-            assert runner._is_vlm is False
-            assert runner.model is not None
+            assert runner._is_vlm is True
+            assert isinstance(runner._multimodal_adapter, Qwen3VLMultimodalAdapter)
             assert int(runner.model_args["vocab_size"]) > 0
         finally:
             Gemma4MTPAssistantLoader.clear_cache()
