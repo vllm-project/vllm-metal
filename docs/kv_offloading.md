@@ -112,8 +112,11 @@ the tier would publish nothing.
 ## Operational notes
 
 - **Disk cap.** When a store would cross the cap, the least recently stored or
-  restored blocks are deleted first. Files from prior hybrid layouts count
-  toward the cap. Files with a load or store in flight are never deleted.
+  restored blocks are deleted first. A writer counts blocks from prior
+  hybrid layouts and TurboQuant settings toward the same cap. Keep the
+  store directory dedicated to KV cache files. Writers can evict any
+  `.bin` file and remove stale `.tmp` files in the scanned tree. Files
+  with a load or store in flight are never deleted.
   If pending writes and protected files leave too little room for a new
   store job, the disk tier skips that job without evicting anything. This
   counts as a failed store for backpressure. The cap is per process, so

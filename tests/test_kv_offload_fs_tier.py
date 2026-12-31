@@ -672,6 +672,36 @@ def test_layout_change_keeps_previous_files_under_the_cap(
         second.shutdown()
 
 
+def test_turboquant_layouts_share_the_disk_cap(tmp_path: Path, monkeypatch) -> None:
+    cap = BLOCK / (1 << 30)
+    key = _key(b"same prompt")
+    monkeypatch.setattr(fs_tier, "layout_signature", lambda: "tq-q8_0-q3_0")
+    first = _tier(tmp_path, max_size_gib=cap)
+    try:
+        _store_keys(first, [key])
+        old_path = Path(first.file_mapper.get_file_name(key))
+    finally:
+        first.shutdown()
+
+    monkeypatch.setattr(fs_tier, "layout_signature", lambda: "tq-q4_0-q3_0")
+    # Opening a reader with a smaller cap must not evict the other format.
+    reader = _tier(tmp_path, access_mode="read", max_size_gib=cap / 2)
+    try:
+        assert old_path.exists()
+    finally:
+        reader.shutdown()
+
+    second = _tier(tmp_path, max_size_gib=cap)
+    try:
+        # The old block can't serve this prompt, but it still takes up space.
+        assert _lookup(second, key, ReqContext(req_id="old")) is LookupResult.MISS
+        _store_keys(second, [key])
+        assert not old_path.exists()
+        assert _lookup(second, key, ReqContext(req_id="new")) is LookupResult.HIT
+    finally:
+        second.shutdown()
+
+
 @pytest.fixture(autouse=True)
 def _roomy_disk(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the default cap's free-space check off the host's real disk."""
