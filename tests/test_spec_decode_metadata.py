@@ -17,6 +17,7 @@ from vllm_metal.v1.spec_decode import (
     SpeculativeDecodeController,
 )
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
 def _state(token_ids: list[int], block_ids: list[int]) -> SimpleNamespace:
@@ -390,9 +391,14 @@ class TestSpecDecodePolicy:
 class TestGemma4MTPDraftSeeds:
     @pytest.mark.parametrize("skip_reason", ["sampled", "output_budget", "stop_token"])
     def test_decode_seeds_use_last_accepted_target_row(self, skip_reason) -> None:
-        seeds = SpeculativeDecodeController().build_gemma4_mtp_draft_seeds(
+        live = _request_state()
+        live.token_ids = [5, 6, 8]
+        ctx = ProposeContext(
+            target_hidden_states=None,
+            num_speculative_tokens=1,
+            finished_req_ids=set(),
             decode_reqs=[
-                ("r0", _request_state()),
+                ("r0", live),
                 (
                     "r1",
                     _request_state(
@@ -431,7 +437,7 @@ class TestGemma4MTPDraftSeeds:
             num_decode_segments=2,
         )
 
-        assert seeds == (
+        assert SpeculativeDecodeController().build_gemma4_mtp_draft_seeds(ctx) == (
             Gemma4MTPDraftSeed(
                 req_id="r0",
                 token_id=8,
@@ -445,6 +451,8 @@ class TestGemma4MTPDraftSeeds:
         "skip_reason", ["intermediate", "output_budget", "stop_token"]
     )
     def test_prefill_seeds_skip_ineligible_rows(self, skip_reason) -> None:
+        live = _request_state()
+        live.token_ids = [1, 2, 3, 11]
         final_prefill = SimpleNamespace(
             req_id="p0",
             token_ids=[1, 2, 3],
@@ -458,7 +466,10 @@ class TestGemma4MTPDraftSeeds:
             start_pos=20,
         )
 
-        seeds = SpeculativeDecodeController().build_gemma4_mtp_draft_seeds(
+        ctx = ProposeContext(
+            target_hidden_states=None,
+            num_speculative_tokens=1,
+            finished_req_ids=set(),
             decode_reqs=[],
             decode_segments=[],
             decode_token_ids=[],
@@ -469,7 +480,7 @@ class TestGemma4MTPDraftSeeds:
                 "intermediate" if skip_reason == "intermediate" else "final",
             ],
             request_states={
-                "p0": _request_state(),
+                "p0": live,
                 "p1": _request_state(
                     max_tokens=1 if skip_reason == "output_budget" else 16,
                     stop_token_ids=[12] if skip_reason == "stop_token" else None,
@@ -479,7 +490,7 @@ class TestGemma4MTPDraftSeeds:
             num_decode_segments=0,
         )
 
-        assert seeds == (
+        assert SpeculativeDecodeController().build_gemma4_mtp_draft_seeds(ctx) == (
             Gemma4MTPDraftSeed(
                 req_id="p0",
                 token_id=11,

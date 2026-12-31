@@ -43,13 +43,6 @@ class _SpecDecodeRequestStateLike(Protocol):
     generated_tokens: int
 
 
-class _SpecDecodePrefillLike(Protocol):
-    req_id: str
-    token_ids: Sequence[int]
-    block_ids: Sequence[Sequence[int]]
-    start_pos: int
-
-
 @dataclass(frozen=True, slots=True)
 class PagedDecodeSegment:
     """Logits-row metadata for one paged decode request.
@@ -302,59 +295,21 @@ class SpeculativeDecodeController:
         return sampled_token_ids
 
     def build_gemma4_mtp_draft_seeds(
-        self,
-        *,
-        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
-        decode_segments: Sequence[PagedDecodeSegment],
-        decode_token_ids: Sequence[Sequence[int]],
-        prefill_reqs: Sequence[_SpecDecodePrefillLike],
-        prefill_token_ids: Sequence[int],
-        prefill_result_modes: Sequence[str],
-        request_states: Mapping[str, _SpecDecodeRequestStateLike],
-        cu_seqlens: Sequence[int],
-        num_decode_segments: int,
+        self, ctx: ProposeContext
     ) -> tuple[Gemma4MTPDraftSeed, ...]:
-        """Build target-row seeds for one-token Gemma4 MTP drafts."""
-        seeds: list[Gemma4MTPDraftSeed] = []
-        for (req_id, state), segment, sampled_ids in zip(
-            decode_reqs,
-            decode_segments,
-            decode_token_ids,
-            strict=True,
-        ):
-            if not sampled_ids or not self.can_draft(state, sampled_ids):
-                continue
-            accepted_offset = len(sampled_ids) - 1
-            seeds.append(
-                Gemma4MTPDraftSeed(
-                    req_id=req_id,
-                    token_id=sampled_ids[-1],
-                    target_hidden_row=segment.start_row + accepted_offset,
-                    target_position=segment.cache_start_pos + accepted_offset,
-                    block_ids=segment.block_ids,
-                )
+        """Seed the assistant from the last committed target row."""
+        eligible = dict(self.draft_eligible_requests(ctx))
+        return tuple(
+            Gemma4MTPDraftSeed(
+                req_id=span.req_id,
+                token_id=eligible[span.req_id].token_ids[-1],
+                target_hidden_row=span.start_row + span.count - 1,
+                target_position=span.end_pos - 1,
+                block_ids=tuple(tuple(group) for group in span.block_ids),
             )
-
-        for i, (prefill, token_id, result_mode) in enumerate(
-            zip(prefill_reqs, prefill_token_ids, prefill_result_modes, strict=True)
-        ):
-            if result_mode == "intermediate":
-                continue
-            state = request_states.get(prefill.req_id)
-            if state is None or not self.can_draft(state, (token_id,)):
-                continue
-            prefill_end = cu_seqlens[num_decode_segments + i + 1]
-            seeds.append(
-                Gemma4MTPDraftSeed(
-                    req_id=prefill.req_id,
-                    token_id=token_id,
-                    target_hidden_row=prefill_end - 1,
-                    target_position=prefill.start_pos + len(prefill.token_ids) - 1,
-                    block_ids=tuple(tuple(group) for group in prefill.block_ids),
-                )
-            )
-
-        return tuple(seeds)
+            for span in ctx.committed_spans()
+            if span.req_id in eligible
+        )
 
     def can_draft(
         self,

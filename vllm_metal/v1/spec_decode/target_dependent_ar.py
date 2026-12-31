@@ -16,7 +16,7 @@ from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContex
 
 if TYPE_CHECKING:
     from vllm_metal.attention.caches.storage import KVCacheStorage
-    from vllm_metal.v1.model_runner import MetalModelRunner, RequestState
+    from vllm_metal.v1.model_runner import MetalModelRunner
     from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
 logger = init_logger(__name__)
@@ -203,46 +203,20 @@ class TargetDependentARProposer:
         # its scheduler block table)
         seeds: dict[str, tuple[int, int, list[int]]] = {}
 
-        for segment, sampled in zip(
-            ctx.decode_segments, ctx.decode_token_ids, strict=True
-        ):
-            span_len = len(sampled)
-            accepted = span_len - 1
-            blocks = list(segment.block_ids[self._block_ids_index])
-            tokens.extend(segment.draft_token_ids[:accepted])
-            tokens.append(int(sampled[-1]))
-            seg_start = segment.start_row
-            if rows and seg_start != rows[-1] + 1:
+        for span in ctx.committed_spans():
+            blocks = list(span.block_ids[self._block_ids_index])
+            # The runner has appended sampled tokens. The same one-token shift
+            # reads the next prompt token for intermediate prefill chunks.
+            history = ctx.request_states[span.req_id].token_ids
+            tokens.extend(history[span.start_pos + 1 : span.end_pos + 1])
+            if rows and span.start_row != rows[-1] + 1:
                 contiguous = False
-            rows.extend(range(seg_start, seg_start + span_len))
-            decode_specs.append((blocks, segment.cache_start_pos, span_len))
-            seeds[segment.req_id] = (
-                len(tokens) - 1,
-                segment.cache_start_pos + accepted,
-                blocks,
-            )
-
-        num_decode = ctx.num_decode_segments
-        for i, (prefill, mode) in enumerate(
-            zip(ctx.prefill_reqs, ctx.prefill_result_modes, strict=True)
-        ):
-            count = len(prefill.token_ids)
-            end = prefill.start_pos + count
-            if mode == "intermediate":
-                # Scheduler never ends a chunk within the MTP prefill lookahead.
-                lookahead = ctx.request_states[prefill.req_id].token_ids[end]
+            rows.extend(range(span.start_row, span.start_row + span.count))
+            if span.is_prefill:
+                prefill_specs.append((blocks, span.count, span.start_pos))
             else:
-                lookahead = ctx.prefill_token_ids[i]
-            blocks = list(prefill.block_ids[self._block_ids_index])
-            tokens.extend(prefill.token_ids[1:])
-            tokens.append(int(lookahead))
-            seg_start = ctx.cu_seqlens[num_decode + i]
-            if rows and seg_start != rows[-1] + 1:
-                contiguous = False
-            rows.extend(range(seg_start, seg_start + count))
-            prefill_specs.append((blocks, count, prefill.start_pos))
-            if mode != "intermediate":
-                seeds[prefill.req_id] = (len(tokens) - 1, end - 1, blocks)
+                decode_specs.append((blocks, span.start_pos, span.count))
+            seeds[span.req_id] = (len(tokens) - 1, span.end_pos - 1, blocks)
 
         if not tokens:
             return None
@@ -291,7 +265,12 @@ class TargetDependentARProposer:
             if state.sampling_params.structured_outputs is not None:
                 continue
             seed_row, position, blocks = seeds[req_id]
-            k = self._draft_length(req_id, state, position, len(blocks), ctx)
+            # The first draft uses the seed row. Later drafts need writable KV.
+            k = min(
+                ctx.draft_limit(req_id, state),
+                self._max_model_len - position - 2,
+                len(blocks) * self._block_size - position,
+            )
             if k > 0:
                 plans.append(_DraftPlan(req_id, seed_row, position, blocks, k))
         if not plans:
@@ -331,25 +310,3 @@ class TargetDependentARProposer:
             buffers=buffers,
             limits=limits,
         )
-
-    def _draft_length(
-        self,
-        req_id: str,
-        state: RequestState,
-        position: int,
-        num_blocks: int,
-        ctx: ProposeContext,
-    ) -> int:
-        k = ctx.num_speculative_tokens
-        cap = ctx.draft_caps.get(req_id) if ctx.draft_caps is not None else None
-        if cap is not None:
-            k = min(k, cap)
-        max_tokens = state.sampling_params.max_tokens
-        if max_tokens is not None:
-            # Verification also emits a correction or bonus token (#1078).
-            k = min(k, max_tokens - state.generated_tokens - 1)
-        # The next verify span ends at position + 1 + k.
-        k = min(k, self._max_model_len - position - 2)
-        # The first draft uses the seed row. Later drafts need lookahead slots.
-        writable = num_blocks * self._block_size - position
-        return max(0, min(k, writable))
