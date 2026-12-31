@@ -52,8 +52,8 @@ Exporting either `PYTORCH_MPS_LOW_WATERMARK_RATIO` or
 ## Multimodal Serve Modes
 
 - `auto` uses the native multimodal path where supported. Models without a
-  matching adapter, including compatible Mistral 3 models and Muse Glimmer,
-  use the text backbone. GGUF checkpoints use the text-only path
+  matching adapter, including Mistral 3 and Muse Glimmer, accept only text.
+  GGUF checkpoints use the text-only path
   because they contain no vision tower. Gemma 4 checkpoints serve images
   through the vision sidecar when they have vision weights, a loadable HF
   processor, and no speculative decoding; otherwise they stay text-only with a
@@ -62,8 +62,9 @@ Exporting either `PYTORCH_MPS_LOW_WATERMARK_RATIO` or
 - `text-only`: force the text-only backbone for every multimodal checkpoint, including Gemma 4 (the pre-sidecar behaviour).
 
 In `auto` mode, Qwen3.5 and Qwen3.6 dense and MoE models accept text, images
-and video. Leave MTP speculative decoding off for image or video input.
-MLX-VLM converts [supported block-FP8 weights](supported_models.md#multimodal-language-models)
+and video. Enabling [Qwen MTP](speculative_decoding.md#qwen35-mtp) switches
+the server to text-only mode. MLX-VLM converts
+[supported block-FP8 weights](supported_models.md#multimodal-language-models)
 to MXFP8. Use `--language-model-only` to load those weights in BF16 with
 MLX-LM instead. Other FP8 formats in these families default to text only.
 

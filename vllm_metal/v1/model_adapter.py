@@ -407,38 +407,23 @@ class ModelAdapter(Protocol):
         """Return per-layer sliding window sizes, or None for no enforcement."""
 
 
-_QWEN_WRAPPER_ARCHITECTURES: frozenset[str] = frozenset(
-    {
-        "Qwen3_5ForConditionalGeneration",
-        "Qwen3_5MoeForConditionalGeneration",
-        "Qwen3_6ForConditionalGeneration",
-        "Qwen3_6MoeForConditionalGeneration",
-    }
-)
 # Mistral 3 text models that mlx_lm's mistral3 wrapper loads. mistral4 text is
 # MLA, which that wrapper does not load, so it keeps the native path.
 _MISTRAL3_TEXT_BACKBONE_TEXT_TYPES: frozenset[str] = frozenset(
     {"mistral", "ministral3"}
 )
-_TEXT_BACKBONE_OVERRIDE_MODEL_TYPES: frozenset[str] = _GEMMA4_MODEL_TYPES | {
-    "muse_glimmer"
-}
 # Multimodal families that mlx-vlm builds even when served text-only, so one
 # library serves each model. The text-only path keeps the language model.
 MLX_VLM_TEXT_ONLY_MODEL_TYPES: frozenset[str] = frozenset(
     {"inkling2_loop", "muse_glimmer"}
 )
-# mlx-vlm's qwen3_5_moe shares qwen3_5's multimodal adapter contract.
-_QWEN3_VL_MODEL_TYPES: frozenset[str] = frozenset(
-    {"qwen3_5", "qwen3_5_moe", "qwen3_vl"}
+# Qwen3.6 checkpoints use the same dense and MoE wrappers as Qwen3.5.
+_QWEN35_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe"})
+_QWEN35_ARCHITECTURES = frozenset(
+    {"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"}
 )
-_QWEN3_VL_ARCHITECTURES: frozenset[str] = frozenset(
-    {
-        "Qwen3_5ForConditionalGeneration",
-        "Qwen3_5MoeForConditionalGeneration",
-        "Qwen3VLForConditionalGeneration",
-    }
-)
+_QWEN3_VL_MODEL_TYPES = _QWEN35_MODEL_TYPES | {"qwen3_vl"}
+_QWEN3_VL_ARCHITECTURES = _QWEN35_ARCHITECTURES | {"Qwen3VLForConditionalGeneration"}
 _PADDLEOCR_VL_MODEL_TYPES: frozenset[str] = frozenset({"paddleocr_vl"})
 _PADDLEOCR_VL_ARCHITECTURES: frozenset[str] = frozenset(
     {"PaddleOCRVLForConditionalGeneration"}
@@ -474,12 +459,7 @@ _NATIVE_MM_RULES: dict[
 
 def qwen_fp8_config(hf_config: Any) -> Any | None:
     """Find the FP8 metadata on a Qwen wrapper or its text config."""
-    if getattr(hf_config, "model_type", None) not in {
-        "qwen3_5",
-        "qwen3_5_moe",
-        "qwen3_6",
-        "qwen3_6_moe",
-    }:
+    if getattr(hf_config, "model_type", None) not in _QWEN35_MODEL_TYPES:
         return None
     quant = getattr(hf_config, "quantization_config", None)
     if quant is None:
@@ -567,56 +547,33 @@ class DefaultModelAdapter(ModelAdapter):
 
         return get_config().multimodal_mode
 
-    def _matches_auto_text_backbone_override(self, hf_config: Any) -> bool:
-        """Return True for known multimodal checkpoints served text-only.
-
-        Gemma4: mlx_vlm forward currently produces garbled output; remove this
-        override once mlx_vlm Gemma4 parity is fixed upstream.
-
-        Mistral 3: no multimodal adapter yet. It serves text on mlx_lm, the
-        backbone ``tools/check_parity.py`` uses as its reference.
-
-        Muse Glimmer: no multimodal adapter yet. It serves the language model
-        of mlx-vlm's composite (``MLX_VLM_TEXT_ONLY_MODEL_TYPES``).
-
-        Qwen3.5/3.6 wrappers use native vision for supported block FP8 and
-        MLX affine checkpoints. Other FP8 formats keep the text loader.
-        """
+    @staticmethod
+    def _matches_auto_text_backbone_override(hf_config: Any) -> bool:
+        """Select text-only serving for checkpoints with no usable vision path."""
         if hf_config is None:
             return False
-
-        model_type_from_hf = hf_config.model_type
-        if model_type_from_hf in _TEXT_BACKBONE_OVERRIDE_MODEL_TYPES:
+        if hf_config.model_type == "muse_glimmer":
             return True
-        if model_type_from_hf == "mistral3":
+        if hf_config.model_type == "mistral3":
             text_config = getattr(hf_config, "text_config", None)
             text_type = getattr(text_config, "model_type", None)
             return text_type in _MISTRAL3_TEXT_BACKBONE_TEXT_TYPES
 
-        architectures_from_hf = tuple(hf_config.architectures or ())
-        # d3 decision checkpoints keep a vision tower the pooling runner cannot
-        # serve yet (#1296): score the text backbone instead.
-        if "D3ForSequenceClassification" in architectures_from_hf:
+        architectures = hf_config.architectures or ()
+        # The pooling runner can only score d3's text backbone (#1296).
+        if "D3ForSequenceClassification" in architectures:
             return True
-        if _QWEN_WRAPPER_ARCHITECTURES.isdisjoint(architectures_from_hf):
+        if _QWEN35_ARCHITECTURES.isdisjoint(architectures):
             return False
 
         quant = qwen_fp8_config(hf_config)
-        if quant is not None:
-            # Importing mlx_vlm initializes the vision stack even for text models.
-            from mlx_vlm.fp8 import make_quantization_config
+        if quant is None:
+            return False
 
-            return (
-                model_type_from_hf not in {"qwen3_5", "qwen3_5_moe"}
-                or not isinstance(quant, dict)
-                or make_quantization_config({"quantization_config": quant}) is None
-            )
+        # Importing mlx_vlm initializes the vision stack even for text models.
+        from mlx_vlm.fp8 import make_quantization_config
 
-        # MLX affine wrappers stay native only when their family has an adapter.
-        return (
-            self._has_mlx_quantized_weights(hf_config)
-            and self._native_multimodal_family(hf_config) is None
-        )
+        return make_quantization_config({"quantization_config": quant}) is None
 
     def _native_multimodal_family(
         self, hf_config: Any
@@ -630,24 +587,6 @@ class DefaultModelAdapter(ModelAdapter):
                 return family
 
         return None
-
-    def _has_mlx_quantized_weights(self, hf_config: Any) -> bool:
-        mlx_quantization_from_hf = getattr(hf_config, "quantization", None)
-        return (
-            isinstance(mlx_quantization_from_hf, dict)
-            and "bits" in mlx_quantization_from_hf
-        )
-
-    def should_force_text_backbone(self, hf_config: Any) -> bool:
-        """Whether the current serve mode should use the text-only path.
-
-        ``multimodal-native`` disables compatibility overrides. ``auto`` uses
-        the compatibility allowlist.
-        """
-        multimodal_mode = self._multimodal_mode()
-        if multimodal_mode == "multimodal-native":
-            return False
-        return self._matches_auto_text_backbone_override(hf_config)
 
     def multimodal_backbone_mode(
         self, model_config: ModelConfig, *, speculative_config: Any | None = None
@@ -680,9 +619,9 @@ class DefaultModelAdapter(ModelAdapter):
         if model_config.quantization == "gguf":
             return "text_only"
         if getattr(hf_config, "model_type", None) not in _GEMMA4_MODEL_TYPES:
-            return (
-                "text_only" if self.should_force_text_backbone(hf_config) else "native"
-            )
+            if self._matches_auto_text_backbone_override(hf_config):
+                return "text_only"
+            return "native"
 
         key = (
             self._hub.cache_dir,
