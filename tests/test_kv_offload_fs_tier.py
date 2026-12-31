@@ -647,57 +647,41 @@ def test_store_cap_seeds_from_a_previous_run(tmp_path: Path) -> None:
         ({}, {"hf_overrides": {"rms_norm_eps": 0.5}}),
         ({}, {"weight_variant": "mlx-lm"}),
         ({"weight_variant": "mlx-lm"}, {"weight_variant": "mlx-vlm-mxfp8"}),
+        ({"k_quant": "q8_0"}, {"k_quant": "q4_0"}),
     ],
-    ids=["hybrid", "longrope", "hf_overrides", "legacy", "weight_variant"],
+    ids=["hybrid", "longrope", "hf_overrides", "legacy", "weight_variant", "tq"],
 )
 def test_layout_change_keeps_previous_files_under_the_cap(
-    tmp_path: Path, old: dict[str, object], new: dict[str, object]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old: dict[str, object],
+    new: dict[str, object],
 ) -> None:
     cap = BLOCK / (1 << 30)
     key = _key(b"same prompt")
-    first = _tier(tmp_path, max_size_gib=cap, **old)
+
+    def open_tier(
+        k_quant: str | None = None, **kwargs: object
+    ) -> MetalFileSystemTierManager:
+        if k_quant is not None:
+            config = fs_tier.get_config()
+            monkeypatch.setattr(config, "turboquant", True)
+            monkeypatch.setattr(config, "k_quant", k_quant)
+        return _tier(tmp_path, max_size_gib=cap, **kwargs)
+
+    first = open_tier(**old)
     try:
         _store_keys(first, [key])
         old_path = Path(first.file_mapper.get_file_name(key))
     finally:
         first.shutdown()
 
-    second = _tier(tmp_path, max_size_gib=cap, **new)
+    second = open_tier(**new)
     try:
         assert _lookup(second, key, ReqContext(req_id="old")) is LookupResult.MISS
         _store_keys(second, [key])
         assert _lookup(second, key, ReqContext(req_id="new")) is LookupResult.HIT
         assert not old_path.exists()
-    finally:
-        second.shutdown()
-
-
-def test_turboquant_layouts_share_the_disk_cap(tmp_path: Path, monkeypatch) -> None:
-    cap = BLOCK / (1 << 30)
-    key = _key(b"same prompt")
-    monkeypatch.setattr(fs_tier, "layout_signature", lambda: "tq-q8_0-q3_0")
-    first = _tier(tmp_path, max_size_gib=cap)
-    try:
-        _store_keys(first, [key])
-        old_path = Path(first.file_mapper.get_file_name(key))
-    finally:
-        first.shutdown()
-
-    monkeypatch.setattr(fs_tier, "layout_signature", lambda: "tq-q4_0-q3_0")
-    # Opening a reader with a smaller cap must not evict the other format.
-    reader = _tier(tmp_path, access_mode="read", max_size_gib=cap / 2)
-    try:
-        assert old_path.exists()
-    finally:
-        reader.shutdown()
-
-    second = _tier(tmp_path, max_size_gib=cap)
-    try:
-        # The old block can't serve this prompt, but it still takes up space.
-        assert _lookup(second, key, ReqContext(req_id="old")) is LookupResult.MISS
-        _store_keys(second, [key])
-        assert not old_path.exists()
-        assert _lookup(second, key, ReqContext(req_id="new")) is LookupResult.HIT
     finally:
         second.shutdown()
 

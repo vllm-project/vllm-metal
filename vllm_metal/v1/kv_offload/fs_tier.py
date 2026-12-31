@@ -199,15 +199,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         self._cap_announced = False
         self._evicted_since_stats = 0
 
-        # To fit a longer context in memory, a user might change k_quant
-        # from q8_0 to q4_0 and restart the server with the same root_dir.
-        # The new K4/V3 cache can't reuse the K8/V3 blocks, but they're
-        # still on disk. Writers scan store_root so those older blocks
-        # count toward the cap even when the K4/V3 directory is empty.
-        #
-        # The scan also removes stale .tmp files, and startup eviction
-        # uses the index it builds. Keep readers on format_dir so opening
-        # a reader can't delete files from other formats.
+        # Writers share one disk budget across all TurboQuant formats.
         store_dir = store_root if self.access_mode.can_write else format_dir
         self._index_existing_store(store_dir)
         self._max_store_bytes = self._resolve_store_cap(
