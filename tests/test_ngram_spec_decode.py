@@ -122,7 +122,13 @@ class TestNgramMatcher:
 
     def test_ragged_empty_and_max_model_len_sequences(self) -> None:
         """Ragged lists/ndarrays, empty histories, and max-length sequences match independently."""
-        matcher = _proposer(max_model_len=64)._ngram
+        config = SimpleNamespace(
+            speculative_config=SimpleNamespace(
+                prompt_lookup_min=2, prompt_lookup_max=3
+            ),
+            model_config=SimpleNamespace(max_model_len=64),
+        )
+        matcher = ngram_mod.NgramMatcher(config)
         assert matcher.propose(
             3,
             [
@@ -132,8 +138,9 @@ class TestNgramMatcher:
             ],
         ) == [[3, 1, 2], [], []]
 
-        at_limit = _proposer(max_model_len=5)._ngram
-        assert at_limit.propose(3, [[1, 2, 3, 1, 2]]) == [[]]
+        # Cache planning can shrink the context after proposer construction.
+        config.model_config.max_model_len = 5
+        assert matcher.propose(3, [[1, 2, 3, 1, 2]]) == [[]]
 
 
 class TestNgramProposer:

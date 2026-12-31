@@ -647,22 +647,36 @@ def test_store_cap_seeds_from_a_previous_run(tmp_path: Path) -> None:
         ({}, {"hf_overrides": {"rms_norm_eps": 0.5}}),
         ({}, {"weight_variant": "mlx-lm"}),
         ({"weight_variant": "mlx-lm"}, {"weight_variant": "mlx-vlm-mxfp8"}),
+        ({"k_quant": "q8_0"}, {"k_quant": "q4_0"}),
     ],
-    ids=["hybrid", "longrope", "hf_overrides", "legacy", "weight_variant"],
+    ids=["hybrid", "longrope", "hf_overrides", "legacy", "weight_variant", "tq"],
 )
 def test_layout_change_keeps_previous_files_under_the_cap(
-    tmp_path: Path, old: dict[str, object], new: dict[str, object]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old: dict[str, object],
+    new: dict[str, object],
 ) -> None:
     cap = BLOCK / (1 << 30)
     key = _key(b"same prompt")
-    first = _tier(tmp_path, max_size_gib=cap, **old)
+
+    def open_tier(
+        k_quant: str | None = None, **kwargs: object
+    ) -> MetalFileSystemTierManager:
+        if k_quant is not None:
+            config = fs_tier.get_config()
+            monkeypatch.setattr(config, "turboquant", True)
+            monkeypatch.setattr(config, "k_quant", k_quant)
+        return _tier(tmp_path, max_size_gib=cap, **kwargs)
+
+    first = open_tier(**old)
     try:
         _store_keys(first, [key])
         old_path = Path(first.file_mapper.get_file_name(key))
     finally:
         first.shutdown()
 
-    second = _tier(tmp_path, max_size_gib=cap, **new)
+    second = open_tier(**new)
     try:
         assert _lookup(second, key, ReqContext(req_id="old")) is LookupResult.MISS
         _store_keys(second, [key])
@@ -732,12 +746,13 @@ def test_store_cap_zero_is_unbounded(tmp_path: Path) -> None:
         tier.shutdown()
 
 
-def test_only_stale_temp_files_are_reaped(tmp_path: Path) -> None:
-    """A fresh temp file may be another live instance's in-flight write."""
+def test_store_cleanup_respects_access_mode(tmp_path: Path) -> None:
+    """Only a writer may evict blocks or reap stale temp files on startup."""
     first = _tier(tmp_path, max_size_gib=0)
     try:
         _store_keys(first, [_key(b"kept")])
-        store_dir = Path(first.file_mapper.get_file_name(_key(b"kept"))).parent
+        block = Path(first.file_mapper.get_file_name(_key(b"kept")))
+        store_dir = block.parent
     finally:
         first.shutdown()
     stale = store_dir / "dead.bin_1.tmp"
@@ -746,6 +761,15 @@ def test_only_stale_temp_files_are_reaped(tmp_path: Path) -> None:
     fresh.write_bytes(b"x" * 100)
     old = time.time() - TMP_REAP_AGE_S - 1
     os.utime(stale, (old, old))
+
+    # The block exceeds the reader's cap, but it still belongs to the writer.
+    reader = _tier(tmp_path, access_mode="read", max_size_gib=(BLOCK // 2) / 2**30)
+    try:
+        assert block.exists()
+        assert stale.exists()
+        assert fresh.exists()
+    finally:
+        reader.shutdown()
 
     second = _tier(tmp_path, max_size_gib=0)
     try:

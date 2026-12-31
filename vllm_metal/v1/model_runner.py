@@ -125,15 +125,11 @@ from vllm_metal.v1.spec_decode import (
 )
 from vllm_metal.v1.spec_decode.draft_model_proposer import (
     DraftDims,
-    DraftModelProposer,
     resolve_draft_dims,
 )
-from vllm_metal.v1.spec_decode.gemma4_mtp import (
-    Gemma4MTPAssistantRuntime,
-    Gemma4MTPAssistantSource,
-)
+from vllm_metal.v1.spec_decode.factory import build_proposer
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPAssistantRuntime
 from vllm_metal.v1.spec_decode.proposer import (
-    Gemma4MTPProposer,
     MetalProposer,
     PendingDraftTokens,
     ProposeContext,
@@ -593,14 +589,15 @@ class MetalModelRunner:
             # unrecoverable from cu_seqlens). Other hybrid state families have
             # no span staging.
             family = (
-                self.hybrid_runtime_plan.family.label
+                self.hybrid_runtime_plan.family
                 if self.hybrid_runtime_plan is not None
                 else None
             )
-            if family != "gdn":
+            if family is None or not family.supports_spec_decode:
+                label = family.label if family is not None else None
                 return (
                     "window mode does not support non-GDN hybrid state "
-                    f"families (this target is {family!r})"
+                    f"families (this target is {label!r})"
                 )
         else:
             if get_config().turboquant:
@@ -732,30 +729,8 @@ class MetalModelRunner:
         if self._is_pooling:
             self._model_lifecycle.install_pooling_backend()
 
-        spec = self.vllm_config.speculative_config
-        if spec is not None and spec.method in ("dflash", "dspark"):
-            from vllm_metal.v1.spec_decode.block_draft_proposer import (
-                BlockDraftProposer,
-            )
-
-            # Load before memory profiling so draft weights count against the
-            # same device budget. Cache views bind after scheduler planning.
-            self._drafter = BlockDraftProposer.build(self)
-            self._aux_capture = self._drafter.target_capture(self._forward_model)
-        elif spec is not None and spec.method == "draft_model":
-            self._drafter = DraftModelProposer.build(
-                hub=HubCache.from_config(self.vllm_config, draft=True),
-                speculative_config=spec,
-                parallel_config=self.vllm_config.parallel_config,
-                controller=self._spec_decode_controller,
-                model_adapter=self._model_adapter,
-                max_model_len=spec.draft_model_config.max_model_len,
-                max_num_seqs=self.scheduler_config.max_num_seqs,
-                block_size=self.cache_config.block_size,
-                allow_deferred_zero_k_ingest=(
-                    not self.vllm_config.cache_config.enable_prefix_caching
-                ),
-            )
+        # Profile all draft weights before the scheduler sizes and binds KV.
+        self._drafter, self._aux_capture = build_proposer(self)
 
     def _lora_encoder_target(
         self, lora_config: LoRAConfig | None
@@ -1355,42 +1330,6 @@ class MetalModelRunner:
             )
         return [list(block_ids[index]) for index in group_indices]
 
-    def install_drafter(self) -> None:
-        """Install or bind the configured drafter after cache planning."""
-        spec = self.vllm_config.speculative_config
-        if spec is None:
-            return
-        if Gemma4MTPAssistantSource.is_gemma4_mtp(spec):
-            self._drafter = Gemma4MTPProposer(self)
-        elif spec.method in ("dflash", "dspark"):
-            from vllm_metal.v1.spec_decode.block_draft_proposer import (
-                BlockDraftProposer,
-            )
-
-            if (
-                not isinstance(self._drafter, BlockDraftProposer)
-                or self._drafter.cache is None
-            ):
-                raise RuntimeError(
-                    f"{spec.method} was not loaded and bound to scheduler KV"
-                )
-        elif spec.method == "draft_model":
-            # Bound to the shared KV storage by _initialize_upstream_storage,
-            # immediately before this call.
-            pass
-        elif spec.method == "ngram":
-            from vllm_metal.v1.spec_decode.ngram_proposer import NgramProposer
-
-            self._drafter = NgramProposer(
-                vllm_config=self.vllm_config,
-                controller=self._spec_decode_controller,
-            )
-        else:
-            raise NotImplementedError(
-                f"Speculative method {spec.method!r} is not supported on Metal "
-                "(supported: Gemma4 MTP, draft_model, ngram, dflash, dspark)."
-            )
-
     def get_draft_model_stats(self) -> dict[str, int] | None:
         """Return ordinary draft-model statistics, or None for other methods."""
         get_stats = getattr(self._drafter, "get_stats", None)
@@ -1973,14 +1912,7 @@ class MetalModelRunner:
                 )
             return batch, scheduler_output
 
-        # ---- wait for MLX forward to complete ----
-        # Only force logits here when something before sampling consumes them
-        # eagerly: the Gemma4 MTP drafter (target_hidden_states). Otherwise the
-        # sampler's own eval pulls the forward through, so a separate wait here
-        # is a redundant per-step sync.
-        if target_hidden_states is not None:
-            mx.eval(logits, target_hidden_states)
-
+        # Sampling waits for the forward already submitted by _start_paged_forward.
         logits = self._mask_sampling_logits(logits)
 
         # ---- apply structured output bitmask if present ----
@@ -2388,6 +2320,10 @@ class MetalModelRunner:
                 self.hybrid_runtime_plan.family.label
                 if self.hybrid_runtime_plan is not None
                 else None
+            ),
+            hybrid_supports_spec_decode=(
+                self.hybrid_runtime_plan is not None
+                and self.hybrid_runtime_plan.family.supports_spec_decode
             ),
         )
 

@@ -60,7 +60,7 @@ from vllm_metal.v1.pooling.backends.encoder.factory import (
     supports_encoder_pooling_backend,
 )
 from vllm_metal.v1.pooling.contract import LoadedEncoderBackend
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantLoader
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPAssistantLoader
 
 # Engine-core subprocesses don't always re-invoke `vllm_metal._register()`,
 # so the compat patches applied there may be missing here. Reapply on import

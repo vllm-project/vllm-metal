@@ -516,6 +516,32 @@ class TestQwen4MoeCompat:
         assert config.text_config.ple_layer_ids == [2]
 
 
+@pytest.mark.parametrize(
+    ("model_type", "architecture"),
+    [("qwen3_5_text", "Qwen3_5MTP"), ("qwen3_5_moe_text", "Qwen3_5MoeMTP")],
+)
+def test_split_drafter_resolves_to_vllm_mtp_config(
+    tmp_path, metal_mlx_platform, monkeypatch, model_type, architecture
+) -> None:
+    from transformers import AutoConfig
+    from vllm.config import SpeculativeConfig
+
+    _hide_config_registration(monkeypatch, "qwen3_5_mtp")
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_5_mtp",
+                "text_config": {"model_type": model_type, "mtp_num_hidden_layers": 1},
+            }
+        )
+    )
+    compat.register_model_compat()
+    draft = SpeculativeConfig.hf_config_override(AutoConfig.from_pretrained(tmp_path))
+    assert draft.model_type == "qwen3_5_mtp"
+    assert draft.architectures == [architecture]
+    assert draft.n_predict == 1
+
+
 def _write_prism_hadamard_config(
     path,
     *,

@@ -1,7 +1,9 @@
 meta:
   date_updated: "2026-12-30"
   hardware:
-    apple_128gb: supported
+    apple_128gb: verified
+    apple_256gb: supported
+    apple_512gb: supported
 
 variants:
   mlx_fp8:
@@ -11,7 +13,7 @@ variants:
     precision: fp8
     # ceil(37,463,662,160 checkpoint bytes / 1e9 * 1.2), not a serving budget.
     vram_minimum_gb: 45
-    supported_hardware: [apple_128gb]
+    supported_hardware: [apple_128gb, apple_256gb, apple_512gb]
     min_vllm_version: "0.36.0"
     install:
       pip:
@@ -21,7 +23,7 @@ variants:
           source ~/.venv-vllm-metal/bin/activate
       docker: false
     supported_frontends: [python]
-    supported_features: []
+    supported_features: [tool_calling, reasoning]
     base_args:
       - --host
       - "127.0.0.1"

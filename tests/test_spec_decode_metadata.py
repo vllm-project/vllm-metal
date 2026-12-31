@@ -16,7 +16,9 @@ from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
 )
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.mtp.gemma4.proposer import build_draft_seeds
+from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
 def _state(token_ids: list[int], block_ids: list[int]) -> SimpleNamespace:
@@ -298,35 +300,46 @@ class TestSpecDecodePolicy:
                 speculative_config=_gemma4_mtp_speculative_config(),
             )
 
-    def test_hybrid_scheduled_tokens_are_accepted(self) -> None:
-        # Hybrid GDN targets verify n-gram drafts through packed decode spans
-        # with a post-verify state fixup (gdn_spec), so the handoff validates.
+    @pytest.mark.parametrize(
+        "speculative_config",
+        [
+            SimpleNamespace(method="ngram"),
+            SimpleNamespace(
+                method="mtp",
+                draft_model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
+                ),
+            ),
+        ],
+        ids=["ngram", "qwen3_5_mtp"],
+    )
+    def test_hybrid_scheduled_tokens_are_accepted(self, speculative_config) -> None:
         SpeculativeDecodeController().validate_supported(
             _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
             [("r0", _request_state())],
             is_hybrid=True,
-            speculative_config=SimpleNamespace(method="ngram"),
-            hybrid_family="gdn",
+            speculative_config=speculative_config,
+            hybrid_supports_spec_decode=True,
         )
 
-    def test_hybrid_rejects_non_gdn_state_family(self) -> None:
-        # The verify-span staging and acceptance rollback live in the GDN
-        # state wrapper only; other hybrid families have no rollback.
+    @pytest.mark.parametrize("family", ["mamba2", None])
+    def test_hybrid_requires_spec_decode_support(self, family: str | None) -> None:
         with pytest.raises(NotImplementedError, match="GDN state family only"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
                 [("r0", _request_state())],
                 is_hybrid=True,
                 speculative_config=SimpleNamespace(method="ngram"),
-                hybrid_family="mamba2",
+                hybrid_family=family,
             )
 
-    def test_hybrid_rejects_non_ngram_speculator(self) -> None:
-        with pytest.raises(NotImplementedError, match="ngram method only"):
+    def test_hybrid_rejects_unsupported_speculator(self) -> None:
+        with pytest.raises(NotImplementedError, match="ngram method"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
                 [("r0", _request_state())],
                 is_hybrid=True,
+                hybrid_supports_spec_decode=True,
                 speculative_config=SimpleNamespace(method="draft_model"),
             )
 
@@ -336,6 +349,7 @@ class TestSpecDecodePolicy:
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [7, -1]}),
                 [("r0", _request_state())],
                 is_hybrid=True,
+                hybrid_supports_spec_decode=True,
                 speculative_config=SimpleNamespace(method="ngram"),
             )
 
@@ -378,9 +392,14 @@ class TestSpecDecodePolicy:
 class TestGemma4MTPDraftSeeds:
     @pytest.mark.parametrize("skip_reason", ["sampled", "output_budget", "stop_token"])
     def test_decode_seeds_use_last_accepted_target_row(self, skip_reason) -> None:
-        seeds = SpeculativeDecodeController().build_gemma4_mtp_draft_seeds(
+        live = _request_state()
+        live.token_ids = [5, 6, 8]
+        ctx = ProposeContext(
+            target_hidden_states=None,
+            num_speculative_tokens=1,
+            finished_req_ids=set(),
             decode_reqs=[
-                ("r0", _request_state()),
+                ("r0", live),
                 (
                     "r1",
                     _request_state(
@@ -419,7 +438,7 @@ class TestGemma4MTPDraftSeeds:
             num_decode_segments=2,
         )
 
-        assert seeds == (
+        assert build_draft_seeds(ctx, SpeculativeDecodeController()) == (
             Gemma4MTPDraftSeed(
                 req_id="r0",
                 token_id=8,
@@ -433,6 +452,8 @@ class TestGemma4MTPDraftSeeds:
         "skip_reason", ["intermediate", "output_budget", "stop_token"]
     )
     def test_prefill_seeds_skip_ineligible_rows(self, skip_reason) -> None:
+        live = _request_state()
+        live.token_ids = [1, 2, 3, 11]
         final_prefill = SimpleNamespace(
             req_id="p0",
             token_ids=[1, 2, 3],
@@ -446,7 +467,10 @@ class TestGemma4MTPDraftSeeds:
             start_pos=20,
         )
 
-        seeds = SpeculativeDecodeController().build_gemma4_mtp_draft_seeds(
+        ctx = ProposeContext(
+            target_hidden_states=None,
+            num_speculative_tokens=1,
+            finished_req_ids=set(),
             decode_reqs=[],
             decode_segments=[],
             decode_token_ids=[],
@@ -457,7 +481,7 @@ class TestGemma4MTPDraftSeeds:
                 "intermediate" if skip_reason == "intermediate" else "final",
             ],
             request_states={
-                "p0": _request_state(),
+                "p0": live,
                 "p1": _request_state(
                     max_tokens=1 if skip_reason == "output_budget" else 16,
                     stop_token_ids=[12] if skip_reason == "stop_token" else None,
@@ -467,7 +491,7 @@ class TestGemma4MTPDraftSeeds:
             num_decode_segments=0,
         )
 
-        assert seeds == (
+        assert build_draft_seeds(ctx, SpeculativeDecodeController()) == (
             Gemma4MTPDraftSeed(
                 req_id="p0",
                 token_id=11,

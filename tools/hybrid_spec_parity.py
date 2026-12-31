@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""End-to-end lossless check: n-gram speculative decode on hybrid GDN models.
+"""End-to-end lossless check: speculative decode on hybrid GDN models.
 
 Runs two arms of the same generate matrix in child processes (Metal is not
 fork-safe): a plain greedy reference, and the same run with
-``--speculative-config method=ngram``. Asserts token identity across arms,
+``--speculative-config method=ngram`` (default) or ``method=mtp`` (Qwen3.5's
+own MTP layer; the checkpoint must keep its ``mtp.*`` tensors, or pass a split
+drafter with ``--draft-model``). Asserts token identity across arms,
 and — via a spy on verify — that the speculative arm actually exercised both
 acceptance paths (a full-span accept and a partial accept), so the GDN state
 staging/fixup in ``gdn_spec`` is on the tested path, not just configured.
@@ -13,6 +15,7 @@ Arm pairs run under both mamba cache modes: ``none`` (per-request state) and
 
 Usage:
     python tools/hybrid_spec_parity.py --model /path/to/Qwen3.5-0.8B
+    python tools/hybrid_spec_parity.py --model Qwen/Qwen3.5-0.8B --method mtp
 """
 
 from __future__ import annotations
@@ -95,7 +98,15 @@ def build_restore_prompt(prompt, generated, checkpoint):
     return history[: checkpoint + 1]
 
 
-def run_child(model, enable_spec, prefix_caching, queue, canonical_prompts=None):
+def run_child(
+    model,
+    enable_spec,
+    prefix_caching,
+    queue,
+    canonical_prompts=None,
+    method="ngram",
+    draft_model=None,
+):
     _child_env()
     from vllm import LLM, SamplingParams
 
@@ -187,13 +198,16 @@ def run_child(model, enable_spec, prefix_caching, queue, canonical_prompts=None)
             # particular) must be token-identical across arms.
             "block_size": 160,
         }
+        if method == "mtp":
+            # Keep both arms on the same text backbone.
+            kwargs["language_model_only"] = True
         if enable_spec:
-            kwargs["speculative_config"] = {
-                "method": "ngram",
-                "num_speculative_tokens": NUM_SPECULATIVE_TOKENS,
-                "prompt_lookup_min": 2,
-                "prompt_lookup_max": 3,
-            }
+            spec = {"method": method, "num_speculative_tokens": NUM_SPECULATIVE_TOKENS}
+            if method == "ngram":
+                spec.update(prompt_lookup_min=2, prompt_lookup_max=3)
+            elif draft_model is not None:
+                spec["model"] = draft_model
+            kwargs["speculative_config"] = spec
         llm = LLM(**kwargs)
 
         tok = llm.get_tokenizer()
@@ -265,7 +279,7 @@ def run_child(model, enable_spec, prefix_caching, queue, canonical_prompts=None)
     )
 
 
-def compare_arms(reference, spec, prefix_caching):
+def compare_arms(reference, spec, prefix_caching, method="ngram"):
     """Require exact outputs on identical inputs and observed boundary coverage."""
     errors = []
     for key in ("prompts", "sampling", "block_size", "prefix_cache_retention_interval"):
@@ -307,7 +321,12 @@ def compare_arms(reference, spec, prefix_caching):
                     f"{label} boundary admissions: producer={cold}, consumer={hits}; "
                     f"expected [0] and [{checkpoint}]"
                 )
-        if not any(
+        # MTP caps before drafting. Observe a longer span elsewhere in the
+        # same request and the one-draft verification at the boundary.
+        if method == "mtp":
+            if not any(v["case"] == "edge_tail" and v["span"] > 2 for v in verify):
+                errors.append("boundary probe never verified more than one MTP draft")
+        elif not any(
             e["start"] == checkpoint - 2 and e["raw"] > e["cap"] == e["drafts"] == 1
             for e in spec["caps"]
         ):
@@ -334,7 +353,7 @@ def compare_arms(reference, spec, prefix_caching):
     }
 
 
-def run_pair(model, prefix_caching):
+def run_pair(model, prefix_caching, method="ngram", draft_model=None):
     ctx = mp.get_context("spawn")
     arms: dict[bool, dict] = {}
     for enable in (False, True):
@@ -347,6 +366,8 @@ def run_pair(model, prefix_caching):
                 prefix_caching,
                 queue,
                 arms[False]["prompts"] if enable else None,
+                method,
+                draft_model,
             ),
         )
         proc.start()
@@ -373,7 +394,7 @@ def run_pair(model, prefix_caching):
             raise RuntimeError(f"child exited with {proc.exitcode}")
 
     return {
-        "summary": compare_arms(arms[False], arms[True], prefix_caching),
+        "summary": compare_arms(arms[False], arms[True], prefix_caching, method),
         "reference": arms[False],
         "spec": arms[True],
     }
@@ -382,16 +403,22 @@ def run_pair(model, prefix_caching):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=MODEL_DEFAULT)
+    parser.add_argument("--method", choices=("ngram", "mtp"), default="ngram")
+    parser.add_argument(
+        "--draft-model", help="Split Qwen MTP drafter (method mtp only)"
+    )
     parser.add_argument(
         "--output", type=Path, help="Save token IDs and coverage evidence as JSON"
     )
     args = parser.parse_args()
+    if args.draft_model and args.method != "mtp":
+        parser.error("--draft-model requires --method mtp")
 
     ok = True
-    reports = {"model": args.model, "modes": {}}
+    reports = {"model": args.model, "method": args.method, "modes": {}}
     for prefix_caching in (False, True):
         mode = "align" if prefix_caching else "none"
-        report = run_pair(args.model, prefix_caching)
+        report = run_pair(args.model, prefix_caching, args.method, args.draft_model)
         reports["modes"][mode] = report
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)

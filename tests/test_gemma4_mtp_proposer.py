@@ -6,7 +6,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from vllm_metal.v1.spec_decode import PagedDecodeSegment
-from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer
+from vllm_metal.v1.spec_decode.mtp.gemma4.proposer import Gemma4MTPProposer
 
 
 def _proposer() -> Gemma4MTPProposer:

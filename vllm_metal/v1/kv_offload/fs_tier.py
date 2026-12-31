@@ -160,16 +160,15 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     ) -> None:
         # The factory passes the class name; report "fs" like the CUDA path.
         tier_type = "fs"
-        store_dir = prepare_root_dir(root_dir)
+        store_root = prepare_root_dir(root_dir)
         override_dir = ""
         if hf_overrides:
             factors = {k: normalize_value(v) for k, v in hf_overrides.items()}
             override_dir = f"overrides-{hash_factors(factors)}"
         signature = layout_signature()
-        if signature:
-            store_dir = os.path.join(store_dir, signature)
+        format_dir = os.path.join(store_root, signature) if signature else store_root
         layout_dir = (
-            os.path.join(store_dir, hybrid_layout) if hybrid_layout else store_dir
+            os.path.join(format_dir, hybrid_layout) if hybrid_layout else format_dir
         )
         _make_private_dir(layout_dir)
         if layout_dir != root_dir:
@@ -199,11 +198,15 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         self._load_job_paths: dict[int, list[str]] = {}
         self._cap_announced = False
         self._evicted_since_stats = 0
+
+        # Writers share one disk budget across all TurboQuant formats.
+        store_dir = store_root if self.access_mode.can_write else format_dir
         self._index_existing_store(store_dir)
         self._max_store_bytes = self._resolve_store_cap(
             store_dir, max_size_gib, self._store_bytes
         )
-        self._evict_to(self._max_store_bytes, pinned=set())
+        if self.access_mode.can_write:
+            self._evict_to(self._max_store_bytes, pinned=set())
 
     @staticmethod
     def _resolve_store_cap(
@@ -251,7 +254,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 try:
                     st = os.stat(path)
                     if name.endswith(".tmp"):
-                        if st.st_mtime < cutoff:
+                        if self.access_mode.can_write and st.st_mtime < cutoff:
                             os.remove(path)
                             reaped += 1
                         continue
