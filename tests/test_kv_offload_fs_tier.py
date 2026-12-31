@@ -732,12 +732,13 @@ def test_store_cap_zero_is_unbounded(tmp_path: Path) -> None:
         tier.shutdown()
 
 
-def test_only_stale_temp_files_are_reaped(tmp_path: Path) -> None:
-    """A fresh temp file may be another live instance's in-flight write."""
+def test_store_cleanup_respects_access_mode(tmp_path: Path) -> None:
+    """Only a writer may evict blocks or reap stale temp files on startup."""
     first = _tier(tmp_path, max_size_gib=0)
     try:
         _store_keys(first, [_key(b"kept")])
-        store_dir = Path(first.file_mapper.get_file_name(_key(b"kept"))).parent
+        block = Path(first.file_mapper.get_file_name(_key(b"kept")))
+        store_dir = block.parent
     finally:
         first.shutdown()
     stale = store_dir / "dead.bin_1.tmp"
@@ -746,6 +747,15 @@ def test_only_stale_temp_files_are_reaped(tmp_path: Path) -> None:
     fresh.write_bytes(b"x" * 100)
     old = time.time() - TMP_REAP_AGE_S - 1
     os.utime(stale, (old, old))
+
+    # The block exceeds the reader's cap, but it still belongs to the writer.
+    reader = _tier(tmp_path, access_mode="read", max_size_gib=(BLOCK // 2) / 2**30)
+    try:
+        assert block.exists()
+        assert stale.exists()
+        assert fresh.exists()
+    finally:
+        reader.shutdown()
 
     second = _tier(tmp_path, max_size_gib=0)
     try:
