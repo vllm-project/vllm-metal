@@ -47,6 +47,7 @@ def test_pr_arm_within_tolerance_passes(tmp_path):
 def test_pr_arm_past_tolerance_fails(tmp_path):
     main = write_run(tmp_path / "main", 16.0)
     pr = write_run(tmp_path / "pr", 17.8)
+    summary = tmp_path / "summary.md"
 
     assert (
         check(
@@ -55,10 +56,13 @@ def test_pr_arm_past_tolerance_fails(tmp_path):
             baseline=None,
             model="qwen3-0.6b",
             tolerance=0.10,
-            output=None,
+            output=summary,
         )
         == 1
     )
+    text = summary.read_text()
+    assert "The PR is +11.3% against main" in text
+    assert "merge `main` into it" in text
 
 
 def test_scheduled_run_compares_against_the_recorded_limit(tmp_path):
@@ -79,6 +83,7 @@ def test_scheduled_run_compares_against_the_recorded_limit(tmp_path):
     )
 
     write_run(tmp_path / "main", 14.0)
+    summary = tmp_path / "summary.md"
     assert (
         check(
             main,
@@ -86,10 +91,12 @@ def test_scheduled_run_compares_against_the_recorded_limit(tmp_path):
             baseline=baseline,
             model="qwen35-0.8b",
             tolerance=0.10,
-            output=None,
+            output=summary,
+            report_only=True,
         )
-        == 1
+        == 0
     )
+    assert "**regression** (report only)" in summary.read_text()
 
 
 def test_model_without_a_recorded_limit_is_an_error(tmp_path):

@@ -108,13 +108,14 @@ def check(
     model: str | None,
     tolerance: float,
     output: Path | None,
+    report_only: bool = False,
 ) -> int:
     """Fail when decode time per token is worse than the reference.
 
     ``--pr`` compares the two arms of one `/ci bench` run, so both see the same
     machine. ``--baseline`` compares a scheduled run against the recorded
     limit, which needs a deliberate update whenever the numbers move for a
-    reason.
+    reason; ``report_only`` keeps that comparison out of the exit status.
     """
     tpot = decode_tpot_ms(main_dir)
     if pr_dir is not None:
@@ -133,6 +134,11 @@ def check(
 
     ratio = candidate / reference
     worse = ratio > 1 + tolerance
+    if worse:
+        verdict = "**regression** (report only)" if report_only else "**regression**"
+    else:
+        verdict = "pass"
+    candidate_title = candidate_name[:1].upper() + candidate_name[1:]
     lines = [
         f"### Decode regression gate: {model or main_dir}",
         "",
@@ -141,17 +147,21 @@ def check(
         f"| {reference_name} | {reference:.2f} | 1.000 |",
         f"| {candidate_name} | {candidate:.2f} | {ratio:.3f} |",
         "",
-        f"{candidate_name.capitalize()} is {ratio - 1:+.1%} against "
-        f"{reference_name}, tolerance {tolerance:.0%}: "
-        f"{'**regression**' if worse else 'pass'}.",
+        f"{candidate_title} is {ratio - 1:+.1%} against "
+        f"{reference_name}, tolerance {tolerance:.0%}: {verdict}.",
         "",
     ]
+    if worse and not report_only and pr_dir is not None:
+        lines.append(
+            "If the PR branch is behind `main`, merge `main` into it and rerun "
+            "before treating this as a regression.\n"
+        )
     text = "\n".join(lines)
     print(text)
     if output is not None:
         with output.open("a") as handle:
             handle.write(text)
-    return 1 if worse else 0
+    return 1 if worse and not report_only else 0
 
 
 def summarize(directory: Path, *, title: str) -> str:
@@ -210,6 +220,11 @@ def main() -> None:
         help="Allowed slowdown of decode time per token (default 0.10).",
     )
     check_parser.add_argument("--output", type=Path, help="Append the table here.")
+    check_parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Write the comparison without failing on a regression.",
+    )
     args = parser.parse_args()
     if args.action == "run":
         run(args.model, args.output_dir, args.kv_cache_memory_bytes)
@@ -224,6 +239,7 @@ def main() -> None:
                 model=args.model,
                 tolerance=args.tolerance,
                 output=args.output,
+                report_only=args.report_only,
             )
         )
 
