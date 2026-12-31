@@ -27,11 +27,11 @@ from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
-from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
-from vllm_metal.v1.spec_decode.qwen_mtp import (
+from vllm_metal.v1.spec_decode.mtp.qwen import (
     QwenMTPAdapter,
     build_qwen_mtp_proposer,
 )
+from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 from vllm_metal.v1.spec_decode.target_dependent_ar import TargetDependentARProposer
 
 BLOCK_SIZE = 16

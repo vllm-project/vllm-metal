@@ -25,13 +25,13 @@ from tests.test_inkling2_dspark import (
     propose_after_prefixes,
 )
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
-from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
-from vllm_metal.v1.spec_decode.dflash2 import (
+from vllm_metal.v1.spec_decode.block.dflash2 import (
     DFlash2DraftModel,
     dflash2_spec,
     load_dflash2,
     parse_dflash2_config,
 )
+from vllm_metal.v1.spec_decode.block.proposer import BlockDraftProposer
 
 
 def _tiny_speculators_dflash2_raw(

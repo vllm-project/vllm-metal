@@ -603,7 +603,7 @@ class DefaultModelAdapter(ModelAdapter):
             and model_config.runner_type == "pooling"
         ):
             return "pooling_multimodal"
-        from vllm_metal.v1.spec_decode.qwen_mtp import is_qwen_mtp
+        from vllm_metal.v1.spec_decode.mtp.qwen import is_qwen_mtp
 
         if is_qwen_mtp(speculative_config):
             if mode_env == "multimodal-native":

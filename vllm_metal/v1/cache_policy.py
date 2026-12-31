@@ -59,7 +59,7 @@ from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
 from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
 from vllm_metal.v1.model_adapter import ModelAdapter
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPTargetMetadata
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPTargetMetadata
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig

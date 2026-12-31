@@ -40,7 +40,7 @@ from vllm_metal.v1 import model_lifecycle
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 from vllm_metal.v1.model_lifecycle import GenerationLoadRequest, ModelLifecycle
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantLoader
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPAssistantLoader
 
 _TEXT_MODEL_ARGS = {
     "vocab_size": 32000,

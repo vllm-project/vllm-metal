@@ -40,8 +40,9 @@ from vllm_metal.distributed.pipeline import PipelineGroup
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
-from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer, PendingDraftTokens
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.mtp.gemma4.proposer import Gemma4MTPProposer
+from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 

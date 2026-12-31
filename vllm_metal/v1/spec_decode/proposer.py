@@ -1,16 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Proposer seam for Metal speculative decoding.
-
-The model runner owns a single :class:`MetalProposer` and drives drafting
-through its uniform :meth:`MetalProposer.propose` call, mirroring vLLM's
-polymorphic ``self.drafter``. Gemma4 MTP and draft-model speculative decoding
-are interchangeable implementations; the runner holds no per-method knowledge.
-
-The shared *verify* half stays in
-:class:`vllm_metal.v1.spec_decode.SpeculativeDecodeController`
-(``build_decode_segments`` + ``verify``); only the *propose* half is
-polymorphic here.
-"""
+"""Shared proposer contracts and per-step target metadata."""
 
 from __future__ import annotations
 
@@ -34,12 +23,6 @@ if TYPE_CHECKING:
         RequestState,
     )
     from vllm_metal.v1.spec_decode import PagedDecodeSegment
-
-
-# Ingests at or below this size are submitted as expanded decode rows instead
-# of a prefill segment (see _ingest_and_draft_first). Keeps small steady-state
-# ingests on decode and full-prompt catch-up on the tiled prefill kernel.
-_DECODE_INGEST_MAX_TOKENS = 16
 
 
 def validate_scheduler_blocks(
@@ -258,60 +241,3 @@ class NoOwnKVProposer:
 
     def profile_warmup(self, runner: MetalModelRunner, tokens: mx.array) -> None:
         pass
-
-
-class Gemma4MTPProposer(NoOwnKVProposer):
-    """:class:`MetalProposer` backed by the in-model Gemma4 MTP assistant.
-
-    The assistant is read lazily from the runner: cache setup replaces it with
-    a KV-sharing-bound instance (see ``cache_policy.install_gemma4_mtp_kv_sharing``)
-    after model load, so capturing it at construction time would pin the
-    pre-sharing object.
-    """
-
-    def __init__(self, runner: MetalModelRunner) -> None:
-        self._runner = runner
-
-    def needs_target_hidden_states(
-        self,
-        decode_segments: Sequence[PagedDecodeSegment],
-        *,
-        has_final_prefill: bool,
-    ) -> bool:
-        # The assistant consumes the previous target step's hidden states for
-        # decode and final-prefill rows; intermediate prefill chunks never
-        # sample, so they cannot seed a draft.
-        return bool(decode_segments) or has_final_prefill
-
-    def release_requests(self, req_ids: set[str]) -> None:
-        # The assistant reads the target's paged KV (released by the runtime);
-        # the proposer holds no per-request state of its own.
-        del req_ids
-
-    def propose(self, ctx: ProposeContext) -> PendingDraftTokens | None:
-        if ctx.num_speculative_tokens <= 0:
-            return None
-
-        runner = self._runner
-        assistant = runner._gemma4_mtp_assistant
-        if (
-            assistant is None
-            or not assistant.forward_ready
-            or ctx.target_hidden_states is None
-        ):
-            return None
-
-        seeds = runner._spec_decode_controller.build_gemma4_mtp_draft_seeds(ctx)
-        if not seeds:
-            return None
-
-        tokens = assistant.propose_draft_token_ids(
-            seeds=seeds,
-            target_hidden_states=ctx.target_hidden_states,
-            # Each recurrence step embeds its own drafted token, so the
-            # runtime needs the target's backbone-width table, not one
-            # pre-computed row block.
-            embed_target_tokens=runner._target_input_embeddings,
-            num_speculative_tokens=ctx.num_speculative_tokens,
-        )
-        return PendingDraftTokens([seed.req_id for seed in seeds], tokens)

@@ -16,9 +16,9 @@ from tests.test_dflash_paged import make_cache
 from tests.test_dspark_paged import make_cache as make_dspark_cache
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
-from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
-from vllm_metal.v1.spec_decode.dflash import dflash_spec
-from vllm_metal.v1.spec_decode.dspark import dspark_spec
+from vllm_metal.v1.spec_decode.block.dflash import dflash_spec
+from vllm_metal.v1.spec_decode.block.dspark import dspark_spec
+from vllm_metal.v1.spec_decode.block.proposer import BlockDraftProposer
 from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 
 
@@ -593,7 +593,7 @@ def test_build_forwards_prefix_caching(monkeypatch, proposer, prefix_caching):
         BlockDraftProposer, "_checkpoint_path", lambda *a, **kw: "unused"
     )
     monkeypatch.setattr(
-        f"vllm_metal.v1.spec_decode.block_draft_proposer.load_{method}",
+        f"vllm_metal.v1.spec_decode.block.proposer.load_{method}",
         lambda *a, **kw: model,
     )
     built = BlockDraftProposer.build(runner)

@@ -12,8 +12,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS, SamplingBatch
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
-from vllm_metal.v1.spec_decode.qwen_mtp import is_qwen_mtp
+from vllm_metal.v1.spec_decode.mtp.qwen import is_qwen_mtp
 
 if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
@@ -293,23 +292,6 @@ class SpeculativeDecodeController:
             sampled_token_ids.append(row_tokens)
 
         return sampled_token_ids
-
-    def build_gemma4_mtp_draft_seeds(
-        self, ctx: ProposeContext
-    ) -> tuple[Gemma4MTPDraftSeed, ...]:
-        """Seed the assistant from the last committed target row."""
-        eligible = dict(self.draft_eligible_requests(ctx))
-        return tuple(
-            Gemma4MTPDraftSeed(
-                req_id=span.req_id,
-                token_id=eligible[span.req_id].token_ids[-1],
-                target_hidden_row=span.start_row + span.count - 1,
-                target_position=span.end_pos - 1,
-                block_ids=tuple(tuple(group) for group in span.block_ids),
-            )
-            for span in ctx.committed_spans()
-            if span.req_id in eligible
-        )
 
     def can_draft(
         self,

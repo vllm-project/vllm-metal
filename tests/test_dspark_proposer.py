@@ -15,9 +15,10 @@ from tests.test_dflash import _torch_forward
 from tests.test_dspark_paged import make_cache
 from tests.test_dspark_quantization import make_model
 from vllm_metal.v1.model_runner import RequestState
-from vllm_metal.v1.spec_decode import SpeculativeDecodeController, block_draft_proposer
-from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
-from vllm_metal.v1.spec_decode.dspark import dspark_spec
+from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.block import proposer as block_draft_proposer
+from vllm_metal.v1.spec_decode.block.dspark import dspark_spec
+from vllm_metal.v1.spec_decode.block.proposer import BlockDraftProposer
 
 
 @pytest.mark.parametrize("width", [1, 3, 7])

@@ -26,7 +26,7 @@ from vllm_metal.attention.block_tables import build_block_tables
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.metal import get_ops
-from vllm_metal.v1.spec_decode.draft_checkpoint import (
+from vllm_metal.v1.spec_decode.block.checkpoint import (
     validate_anchor_metadata,
     validate_num_draft_tokens,
 )

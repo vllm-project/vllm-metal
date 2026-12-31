@@ -128,7 +128,7 @@ from vllm_metal.v1.spec_decode.draft_model_proposer import (
     resolve_draft_dims,
 )
 from vllm_metal.v1.spec_decode.factory import build_proposer
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantRuntime
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPAssistantRuntime
 from vllm_metal.v1.spec_decode.proposer import (
     MetalProposer,
     PendingDraftTokens,

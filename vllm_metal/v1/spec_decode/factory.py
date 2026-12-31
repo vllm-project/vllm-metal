@@ -7,9 +7,10 @@ from typing import TYPE_CHECKING
 
 from vllm_metal.hub import HubCache
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPAssistantSource
-from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer, MetalProposer
-from vllm_metal.v1.spec_decode.qwen_mtp import build_qwen_mtp_proposer, is_qwen_mtp
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPAssistantSource
+from vllm_metal.v1.spec_decode.mtp.gemma4.proposer import Gemma4MTPProposer
+from vllm_metal.v1.spec_decode.mtp.qwen import build_qwen_mtp_proposer, is_qwen_mtp
+from vllm_metal.v1.spec_decode.proposer import MetalProposer
 
 if TYPE_CHECKING:
     from vllm_metal.patches.aux_hidden_states import TargetAuxCapture
@@ -28,7 +29,7 @@ def build_proposer(
     if Gemma4MTPAssistantSource.is_gemma4_mtp(spec):
         return Gemma4MTPProposer(runner), None
     if spec.method in ("dflash", "dspark"):
-        from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
+        from vllm_metal.v1.spec_decode.block.proposer import BlockDraftProposer
 
         block = BlockDraftProposer.build(runner)
         return block, block.target_capture(runner._forward_model)

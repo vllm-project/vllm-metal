@@ -16,7 +16,8 @@ from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
 )
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPDraftSeed
+from vllm_metal.v1.spec_decode.mtp.gemma4.proposer import build_draft_seeds
 from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
@@ -437,7 +438,7 @@ class TestGemma4MTPDraftSeeds:
             num_decode_segments=2,
         )
 
-        assert SpeculativeDecodeController().build_gemma4_mtp_draft_seeds(ctx) == (
+        assert build_draft_seeds(ctx, SpeculativeDecodeController()) == (
             Gemma4MTPDraftSeed(
                 req_id="r0",
                 token_id=8,
@@ -490,7 +491,7 @@ class TestGemma4MTPDraftSeeds:
             num_decode_segments=0,
         )
 
-        assert SpeculativeDecodeController().build_gemma4_mtp_draft_seeds(ctx) == (
+        assert build_draft_seeds(ctx, SpeculativeDecodeController()) == (
             Gemma4MTPDraftSeed(
                 req_id="p0",
                 token_id=11,
