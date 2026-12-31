@@ -92,9 +92,10 @@ class TestAlignStateManager:
         manager.materialize_pending_state()
         self._populate(manager, ["a"], [[[3]]], [(1, 1)])
 
-        view = cache.recurrent_state_for_decode(0, [3])
-        assert view.uses_compact_state
-        np.testing.assert_array_equal(np.array(view.state), 9)
+        assert cache.pending_recurrent_slot_ids[0] == [3]
+        pending = cache.pending_recurrent_states[0]
+        assert pending is not None
+        np.testing.assert_array_equal(np.array(pending), 9)
         np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 0)
 
         manager.release_requests({"a"})

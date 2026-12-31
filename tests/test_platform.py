@@ -1146,15 +1146,8 @@ class TestMetalPlatform:
     def test_check_and_update_config_allows_dp_for_text_only_backbone(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A model whose multimodal_config is cleared by normalize (served on the
-        text-only backbone) is NOT rejected under DP — the DP multimodal guard runs
-        AFTER normalize_model_config, not before."""
+        """DP must still serve dense FP8 checkpoints on the text backbone."""
         self._stub_ray(monkeypatch)
-        # normalize clears multimodal_config (text-only backbone).
-        monkeypatch.setattr(
-            "vllm_metal.v1.model_adapter.DefaultModelAdapter.normalize_model_config",
-            lambda _self, mc, **_kwargs: setattr(mc, "multimodal_config", None),
-        )
         reset_config()
         try:
             vllm_config = self._dp_vllm_config(
@@ -1162,10 +1155,20 @@ class TestMetalPlatform:
                     "distributed_executor_backend": "ray",
                     "ray_runtime_env": None,
                 },
-                model={"multimodal_config": SimpleNamespace()},
+                model={
+                    "multimodal_config": MultiModalConfig(language_model_only=True),
+                    "hf_config": SimpleNamespace(
+                        model_type="qwen3_5",
+                        architectures=["Qwen3_5ForConditionalGeneration"],
+                        quantization_config={
+                            "quant_method": "fp8",
+                            "weight_block_size": [128, 128],
+                        },
+                    ),
+                },
             )
-            # Does not raise: multimodal_config is None after normalize.
             MetalPlatform.check_and_update_config(vllm_config)
+            assert vllm_config.model_config.multimodal_config is None
         finally:
             reset_config()
 
@@ -1383,7 +1386,7 @@ class TestMetalPlatform:
                 },
                 model={"multimodal_config": MultiModalConfig()},
             )
-            with pytest.raises(NotImplementedError, match="multimodal models"):
+            with pytest.raises(NotImplementedError, match="--language-model-only"):
                 MetalPlatform.check_and_update_config(vllm_config)
             # Fail fast before any ray.init side effect.
             assert init_calls == []

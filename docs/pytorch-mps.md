@@ -18,8 +18,11 @@ no compiler is needed. Source checkouts use the [development setup](CONTRIBUTING
 Use FP16/BF16 checkpoints, or dense FP8 models with per-tensor or per-channel
 scaling (`fp8`, `modelopt`, `compressed-tensors`, or online `--quantization
 fp8_per_tensor` / `fp8_per_channel`).
-MoE models with SiLU experts and softmax top-k routing run their experts in
-PyTorch operations; decode is slower than on MLX.
+MoE models with softmax top-k routing and bias-free SwiGLU experts can use
+packed `compressed-tensors` W4A16 weights. The shared Metal kernels read the
+INT4 codes directly with symmetric scales per group of 32, 64 or 128 weights.
+Only routed experts can be packed. Use FP16 or BF16 for the rest of the model.
+Unquantized SiLU experts use PyTorch operations and decode more slowly than on MLX.
 The KV cache is split across Metal buffers at layer boundaries, so an explicit
 `--kv-cache-memory-bytes` may exceed one Metal buffer's limit when it fits the
 working set. One layer's full cache must still fit in a single buffer; startup

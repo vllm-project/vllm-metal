@@ -1528,6 +1528,20 @@ def test_omni_platform_diffusion_defaults():
     )
 
 
+def test_omni_platform_worker_classes_validate():
+    pytest.importorskip("vllm_omni")
+    from vllm_omni.worker.omni_connector_validation import (
+        validate_worker_omni_connector,
+    )
+
+    from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
+
+    validate_worker_omni_connector(MPSOmniPlatform.get_omni_ar_worker_cls(), True)
+    validate_worker_omni_connector(
+        MPSOmniPlatform.get_omni_generation_worker_cls(), True
+    )
+
+
 @pytest.mark.parametrize("separate_copy_stream", [False, True])
 def test_omni_platform_event_syncs_streams(separate_copy_stream):
     """Diffusion offload records platform events on copy streams and waits on
@@ -1675,3 +1689,87 @@ def test_moe_experts_match_per_token_reference(num_tokens):
     for repeat in repeats:
         experts.apply(repeat, *args, *rest)
     assert all(torch.equal(repeat, repeats[0]) for repeat in repeats)
+
+
+@pytest.mark.parametrize(
+    "num_tokens, dtype, group_size, actorder",
+    [
+        (1, torch.bfloat16, 128, None),
+        (257, torch.float16, 64, "weight"),
+        (5, torch.float16, 32, "static"),
+    ],
+)
+def test_packed_moe_matches_dequantized_experts(
+    num_tokens, dtype, group_size, actorder
+):
+    """Every route, including the last partial chunk, uses its own expert's scales."""
+    from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
+    from compressed_tensors.quantization import QuantizationArgs
+    from torch.nn.functional import silu
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    from vllm_metal.pytorch_backend.w4a16 import MPSW4A16MoEMethod
+
+    torch.manual_seed(0)
+    n, k, hidden, inner = 6, 4, 128, 128
+    moe = SimpleNamespace(
+        activation=MoEActivation.SILU,
+        has_bias=False,
+        swiglu_limit=None,
+        num_experts=n,
+        is_act_and_mul=True,
+    )
+    quant = QuantizationArgs(
+        num_bits=4, strategy="group", group_size=group_size, actorder=actorder
+    )
+    method = MPSW4A16MoEMethod(quant, None, moe)
+    layer = torch.nn.Module()
+    layer.apply_router_weight_on_input = False
+    method.create_weights(layer, n, hidden, inner, dtype)
+
+    def fill(packed, scales):
+        codes = torch.randint(
+            -8, 8, (*packed.shape[:-1], packed.shape[-1] * 8), dtype=torch.int8
+        )
+        packed.copy_(pack_to_int32(codes, num_bits=4))
+        scales.uniform_(0.001, 0.02)
+        return codes.float() * scales.float().repeat_interleave(group_size, dim=-1)
+
+    w1 = fill(layer.w13_weight_packed, layer.w13_weight_scale)
+    w2 = fill(layer.w2_weight_packed, layer.w2_weight_scale)
+    layer.to("mps")
+    method.process_weights_after_loading(layer)
+    x = torch.randn(num_tokens, hidden, dtype=dtype)
+    scores, ids = torch.randn(num_tokens, n).topk(k)
+    weights = scores.softmax(-1)
+    gate, up = (w1[ids] @ x.float()[:, None, :, None]).chunk(2, dim=-2)
+    down = (w2[ids] @ (silu(gate) * up)).squeeze(-1)
+    expected = (down * weights.unsqueeze(-1)).sum(1)
+    out = method.apply(layer, x.to("mps"), weights.to("mps"), ids.to("mps"), None, None)
+    atol = 0.015 if dtype == torch.bfloat16 else 0.002
+    torch.testing.assert_close(out.cpu().float(), expected, rtol=0.005, atol=atol)
+
+
+@pytest.mark.parametrize(
+    ("is_moe", "quantization", "fmt", "supported"),
+    [
+        (True, None, None, True),
+        (True, "compressed-tensors", "pack-quantized", True),
+        (True, "compressed-tensors", "float-quantized", False),
+        (True, "fp8", None, False),
+        (False, "fp8", None, True),
+    ],
+)
+def test_mps_supports_quantization_limits_moe_to_packed_compressed_tensors(
+    is_moe, quantization, fmt, supported
+):
+    from vllm_metal.pytorch_backend.worker import _supports_quantization
+
+    model = SimpleNamespace(
+        is_moe=is_moe,
+        quantization=quantization,
+        model_arch_config=SimpleNamespace(
+            quantization_config=None if fmt is None else {"format": fmt}
+        ),
+    )
+    assert _supports_quantization(model) is supported

@@ -113,10 +113,12 @@ the tier would publish nothing.
 
 - **Disk cap.** When a store would cross the cap, the least recently stored or
   restored blocks are deleted first. Files from prior hybrid layouts count
-  toward the cap. Files with a load or store in flight are
-  never deleted. The cap is per process, so give each server its own
-  `root_dir`. A Time Machine local snapshot can hold deleted block files until
-  macOS reclaims the space, which it does when the disk runs low.
+  toward the cap. Files with a load or store in flight are never deleted.
+  If pending writes and protected files leave too little room for a new
+  store job, the disk tier skips that job without evicting anything. This
+  counts as a failed store for backpressure. The cap is per process, so
+  give each server its own `root_dir`. A Time Machine local snapshot can hold
+  deleted block files until macOS reclaims the space when the disk runs low.
 - **Changed weights.** Cache identity uses the resolved path and filesystem
   metadata of the weight files, including the change time. Copying or
   downloading the same weights again starts a new set of blocks. LoRA adapters

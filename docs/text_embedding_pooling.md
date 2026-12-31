@@ -269,13 +269,15 @@ vllm serve google/embeddinggemma-2 --runner pooling --max-model-len 2048 \
   --limit-mm-per-prompt '{"image":1,"audio":1,"video":1}'
 ```
 
-Send media as chat content to `/v1/embeddings`. For example:
+Send media as chat content to `/v1/embeddings`. Set `add_special_tokens` to
+`true`, because the chat template does not add the BOS and EOS tokens that the
+model expects. For example:
 
 ```bash
 IMAGE_BASE64=$(base64 < image.png | tr -d '\n')
 curl http://localhost:8000/v1/embeddings \
   -H "Content-Type: application/json" \
-  -d "{\"model\":\"google/embeddinggemma-2\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$IMAGE_BASE64\"}}]}]}"
+  -d "{\"model\":\"google/embeddinggemma-2\",\"add_special_tokens\":true,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$IMAGE_BASE64\"}}]}]}"
 ```
 
 For audio, use a content item with `type: "input_audio"` and

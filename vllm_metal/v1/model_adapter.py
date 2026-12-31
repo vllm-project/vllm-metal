@@ -97,6 +97,13 @@ def _has_vision_weights(model_path: Path) -> bool:
     return has_vision_weights(model_path)
 
 
+def _quant_method(quant: Any) -> str | None:
+    """HF exposes quantization metadata as a dict or a config object."""
+    if isinstance(quant, dict):
+        return quant.get("quant_method")
+    return getattr(quant, "quant_method", None)
+
+
 def _gemma4_text_only_reason(
     model_config: Any, speculative_config: Any, hub: HubCache
 ) -> str | None:
@@ -104,13 +111,7 @@ def _gemma4_text_only_reason(
     hf_config = getattr(model_config, "hf_config", None)
     if speculative_config is not None:
         return "speculative decoding is configured; vision needs a plain decode path"
-    quantization_config = getattr(hf_config, "quantization_config", None)
-    quant_method = (
-        quantization_config.get("quant_method")
-        if isinstance(quantization_config, dict)
-        else getattr(quantization_config, "quant_method", None)
-    )
-    if quant_method == "awq":
+    if _quant_method(getattr(hf_config, "quantization_config", None)) == "awq":
         return "vision needs a safetensors checkpoint (AWQ)"
     checkpoint = _local_checkpoint_dir(model_config, hub)
     if checkpoint is None:
@@ -435,13 +436,7 @@ def validate_dummy_model_config(
         )
 
 
-# Models/configs that vLLM flags as multimodal but auto mode serves text-only.
-# gemma4: mlx_vlm forward path produces garbled output vs mlx_lm.
-# muse_glimmer: no multimodal adapter, so image requests must stop at the frontend.
-# Qwen3.5/Qwen3.6 wrappers expose a multimodal config. FP8 stays on mlx_lm
-# because mlx-vlm does not sanitize `*_weight_scale_inv`; other wrappers stay
-# native only when an adapter supports them.
-_TEXT_BACKBONE_OVERRIDE_ARCHITECTURES: frozenset[str] = frozenset(
+_QWEN_WRAPPER_ARCHITECTURES: frozenset[str] = frozenset(
     {
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
@@ -504,6 +499,22 @@ _NATIVE_MM_RULES: dict[
     "lfm3_vl": (frozenset(), _LFM3_VL_ARCHITECTURES),
     "lfm2_vl": (_LFM2_VL_MODEL_TYPES, _LFM2_VL_ARCHITECTURES),
 }
+
+
+def qwen_fp8_config(hf_config: Any) -> Any | None:
+    """Find the FP8 metadata on a Qwen wrapper or its text config."""
+    if getattr(hf_config, "model_type", None) not in {
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen3_6",
+        "qwen3_6_moe",
+    }:
+        return None
+    quant = getattr(hf_config, "quantization_config", None)
+    if quant is None:
+        text = getattr(hf_config, "text_config", None)
+        quant = getattr(text, "quantization_config", None)
+    return quant if _quant_method(quant) == "fp8" else None
 
 
 def mlx_lm_overrides(model_config: ModelConfig) -> dict[str, Any]:
@@ -597,13 +608,8 @@ class DefaultModelAdapter(ModelAdapter):
         Muse Glimmer: no multimodal adapter yet. It serves the language model
         of mlx-vlm's composite (``MLX_VLM_TEXT_ONLY_MODEL_TYPES``).
 
-        Qwen3.5/Qwen3.6 conditional-generation wrappers: these configs are
-        marked multimodal even when served text-only, and the FP8 family fails
-        under mlx_vlm.load() on `*_weight_scale_inv` tensors, so it routes
-        through the mlx_lm text loader instead.  MLX affine checkpoints used to
-        need the same treatment because mlx_vlm left their mRoPE state unset;
-        the pinned mlx-vlm floor (>=0.6.8) drives them correctly, so they keep
-        the native multimodal path.
+        Qwen3.5/3.6 wrappers use native vision for supported block FP8 and
+        MLX affine checkpoints. Other FP8 formats keep the text loader.
         """
         if hf_config is None:
             return False
@@ -621,15 +627,19 @@ class DefaultModelAdapter(ModelAdapter):
         # serve yet (#1296): score the text backbone instead.
         if "D3ForSequenceClassification" in architectures_from_hf:
             return True
-        has_text_backbone_architecture = any(
-            arch in _TEXT_BACKBONE_OVERRIDE_ARCHITECTURES
-            for arch in architectures_from_hf
-        )
-        if not has_text_backbone_architecture:
+        if _QWEN_WRAPPER_ARCHITECTURES.isdisjoint(architectures_from_hf):
             return False
 
-        if self._has_fp8_quantization_config(hf_config):
-            return True
+        quant = qwen_fp8_config(hf_config)
+        if quant is not None:
+            # Importing mlx_vlm initializes the vision stack even for text models.
+            from mlx_vlm.fp8 import make_quantization_config
+
+            return (
+                model_type_from_hf not in {"qwen3_5", "qwen3_5_moe"}
+                or not isinstance(quant, dict)
+                or make_quantization_config({"quantization_config": quant}) is None
+            )
 
         # MLX affine wrappers stay native only when their family has an adapter.
         return (
@@ -656,12 +666,6 @@ class DefaultModelAdapter(ModelAdapter):
             isinstance(mlx_quantization_from_hf, dict)
             and "bits" in mlx_quantization_from_hf
         )
-
-    def _has_fp8_quantization_config(self, hf_config: Any) -> bool:
-        quantization_config_from_hf = getattr(hf_config, "quantization_config", None)
-        if isinstance(quantization_config_from_hf, dict):
-            return quantization_config_from_hf.get("quant_method") == "fp8"
-        return getattr(quantization_config_from_hf, "quant_method", None) == "fp8"
 
     def should_force_text_backbone(self, hf_config: Any) -> bool:
         """Whether the current serve mode should use the text-only path.
