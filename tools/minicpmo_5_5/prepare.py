@@ -15,7 +15,7 @@ from safetensors.torch import save_file
 MODEL = "openbmb/MiniCPM-o-5_5"
 BASE = "b2edea784972888c43d42ce5c76d97ea5814d4b9"
 REVISIONS = {
-    "AWQ": "18f05f3c37521a3d2af5448de8817ee3884c5f68",
+    "AWQ": "a1b37521fc2b1d51a04392cca903d697b2373fae",
     "GPTQ": "a79eb17c304989c82f16dd4fde694863c00f4656",
 }
 INDEX = "model.safetensors.index.json"
