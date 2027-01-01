@@ -2460,8 +2460,8 @@ class TestPagedLogitsLayout:
     """Row selection for the paged target forward, and the boundaries it makes.
 
     The packed row order is ``[decode/spec rows][prefill 0 rows]...``. Every
-    decode row is consumed, but prefill sampling only reads each segment's last
-    row, so those are the only rows the projection has to produce."""
+    decode row is consumed. Each prefill needs its last row for sampling
+    and any earlier rows requested for prompt scores."""
 
     def _make_runner(self, **attrs) -> mr.MetalModelRunner:
         return make_stub_runner(_selective_logits_supported=True, **attrs)
@@ -2514,6 +2514,23 @@ class TestPagedLogitsLayout:
         assert layout.indices.tolist() == [0, 1, 2, 6]
         # The spec span keeps its width; the prefill collapses to one row.
         assert layout.cu_seqlens == [0, 3, 4]
+
+    def test_short_scores_share_one_projection_minimum(self) -> None:
+        # Avoid switching to small-row matmuls for two short suffixes.
+        # The first segment alone cannot supply all the extra rows.
+        layout = self._make_runner()._paged_logits_layout(
+            [0, 9, 128], num_decode_segments=0, prompt_logprob_rows=[3, 2]
+        )
+        assert layout.indices is not None
+        assert layout.indices.tolist() == [*range(9), *range(72, 128)]
+        assert layout.cu_seqlens == [0, 9, 65]
+
+    def test_small_scoring_batch_keeps_original_projection_shape(self) -> None:
+        layout = self._make_runner()._paged_logits_layout(
+            [0, 32], num_decode_segments=0, prompt_logprob_rows=[2]
+        )
+        assert layout.indices is None
+        assert layout.cu_seqlens == [0, 32]
 
 
 class TestStartPagedForwardSelectiveLogits:
@@ -2641,7 +2658,7 @@ class TestStartPagedForwardSelectiveLogits:
         [(True, 3, None), (False, 1, [2])],
         ids=["prompt_logprobs", "sampling_only"],
     )
-    def test_keeps_every_row_only_for_prompt_logprob_steps(
+    def test_keeps_every_row_for_full_prompt_scoring(
         self,
         monkeypatch,
         prompt_logprobs: bool,
@@ -2661,6 +2678,36 @@ class TestStartPagedForwardSelectiveLogits:
 
         assert captured["all_rows_consumed"] is prompt_logprobs
         assert captured["logits_indices"] == logits_indices
+
+    def test_projects_scored_suffix_alongside_verify_and_plain_prefill(
+        self, monkeypatch
+    ) -> None:
+        runner = self._make_runner()
+        runner._paged_request_seq_lens["d0"] = 1
+        # Of 144 prompt positions, 16 are cached. Keep rows 80..142 to
+        # score tokens 81..143 and row 143 for generation.
+        suffix = self._make_prefill("score", [1] * 128)._replace(
+            start_pos=16,
+            prompt_len=144,
+            full_prompt_token_ids=[1] * 144,
+            sampling_params=SamplingParams(prompt_logprobs=0, prompt_logprob_start=80),
+        )
+        admit_prefill_request(runner, suffix)
+        captured = self._run(
+            runner,
+            monkeypatch,
+            [suffix, self._make_prefill("plain", [6, 7])],
+            num_logits_rows=68,
+            decode_reqs=[("d0", self._make_decode_state([1, 6]))],
+            spec_tokens={"d0": [7, 8]},
+        )
+
+        assert captured["all_rows_consumed"]  # Keep the YOCO guard.
+        assert captured["logits_indices"] == [0, 1, 2, *range(67, 131), 132]
+        state = runner._execute_model_state
+        assert state is not None
+        assert state.cu_seqlens == [0, 3, 131, 133]
+        assert state.logits_cu_seqlens == [0, 3, 67, 68]
 
     @pytest.mark.parametrize("lora_id", [7, None], ids=["adapter", "base_model"])
     def test_keeps_every_row_when_the_step_routes_an_adapter(
@@ -4326,8 +4373,9 @@ class TestIntermediateBodyOnlyForward:
             num_spec_tokens_to_schedule=0,
         )
 
+    @pytest.mark.parametrize("before_scoring", [False, True])
     def test_intermediate_only_step_runs_body_and_skips_lm_head(
-        self, monkeypatch
+        self, monkeypatch, before_scoring: bool
     ) -> None:
         # Arrange
         captured: dict[str, object] = {}
@@ -4339,6 +4387,14 @@ class TestIntermediateBodyOnlyForward:
 
         runner = make_stub_runner(model=SimpleNamespace(model=body))
         runner.num_layers = 0
+        prefill = self._intermediate_prefill_request()
+        if before_scoring:
+            prefill = prefill._replace(
+                sampling_params=SamplingParams(
+                    prompt_logprobs=0, prompt_logprob_start=2
+                )
+            )
+            runner._prompt_logprobs_tracker.register("r0", 0, scoring_start_pos=2)
 
         def unexpected_target_forward(*args, **kwargs):
             raise AssertionError("intermediate-only step must not run lm_head")
@@ -4353,7 +4409,7 @@ class TestIntermediateBodyOnlyForward:
         # Act
         runner._start_paged_forward(
             mr._ExecutionBatch(),
-            prefill_reqs=[self._intermediate_prefill_request()],
+            prefill_reqs=[prefill],
             decode_reqs=[],
             scheduler_output=self._make_scheduler_output(),
         )
@@ -4369,6 +4425,9 @@ class TestIntermediateBodyOnlyForward:
         assert state.target_hidden_states is None
         assert state.intermediate_only is True
         assert state.cu_seqlens == [0, 2]
+        batch, _ = runner._sample_paged_batch()
+        assert not batch.prompt_logprobs_dict
+        assert runner._prompt_logprobs_tracker.wants("r0") is before_scoring
 
     @pytest.mark.parametrize("case", ["final_prefill", "with_decode", "drafter"])
     def test_non_intermediate_only_steps_run_full_forward(

@@ -289,13 +289,14 @@ class TestRunnerWiring:
                 full_prompt_token_ids=prompt,
             )
 
-        # Rows 0 and 1 are cached. Scoring starts at row 3, so skip only row 2.
-        admit_prefill_request(runner, _prefill(2, len(prompt), len(prompt)))
+        # Row 0 is cached, row 1 pruned, and row 2 kept as padding. Row 3
+        # scores the first token of the next chunk.
+        admit_prefill_request(runner, _prefill(1, len(prompt), len(prompt)))
         batch = mr._ExecutionBatch()
         logits = mx.eye(vocab)  # Each row's top token ID is its prompt position.
         chunk1 = logits[None, 2:4]
         runner._gather_prefill_prompt_logprobs(
-            batch, [_prefill(2, 4, None)], chunk1, [0, 2], 0
+            batch, [_prefill(1, 4, None)], chunk1, [0, 2], 0
         )
         assert batch.prompt_logprobs_dict == {}
 
