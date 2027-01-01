@@ -232,7 +232,7 @@ class SpeculativeDecodeController:
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
         decode_segments: Sequence[PagedDecodeSegment],
     ) -> list[list[int]]:
-        """Sample the target at every window row and accept matching drafts.
+        """Consume the target rows in each window and accept matching drafts.
 
         Every returned token is the target's own sample for its position, so
         drafting does not bias a request's output.

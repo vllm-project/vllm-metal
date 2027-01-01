@@ -143,18 +143,9 @@ class StopMaskPrimitive : public Primitive {
     auto& device = metal::device(stream().device);
     auto* lib = device.get_library("sampling_kern");
     auto& enc = metal::get_command_encoder(stream());
-    if (logits.is_donatable()) {
-      out.copy_shared_buffer(logits);
-    } else {
-      out.set_data(allocator::malloc(out.nbytes()));
-      enc.set_compute_pipeline_state(device.get_kernel("copy_logits", lib, "copy_logits", {}));
-      enc.set_input_array(logits, 0);
-      enc.set_output_array(out, 1);
-      size_t words = out.nbytes() / sizeof(uint16_t);
-      enc.set_bytes(words, 2);
-      enc.dispatch_threads(MTL::Size::Make((words + 3) / 4, 1, 1),
-                           MTL::Size::Make(256, 1, 1));
-    }
+    // The sampler consumes these rows. Bind the result so later draws
+    // depend on the writes even when the runner still holds the step buffer.
+    out.copy_shared_buffer(logits);
     auto name = "mask_stops_" + dtype_to_metal(logits.dtype());
     enc.set_compute_pipeline_state(device.get_kernel(name, lib, name, {}));
     enc.set_output_array(out, 0);

@@ -675,9 +675,7 @@ class TestV1SamplingBatch:
         assert not NativeSamplingPlan.select([greedy, random], allow_random=False)
 
     @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
-    def test_min_tokens_applies_to_packed_rows_and_preserves_raw_scores(
-        self, dtype
-    ) -> None:
+    def test_min_tokens_masks_only_pending_rows_in_place(self, dtype) -> None:
         # The second request's grammar permits only stops on its first row.
         params = [
             SamplingParams(temperature=0, min_tokens=2, stop_token_ids=[0, 1]),
@@ -691,7 +689,6 @@ class TestV1SamplingBatch:
         logits = mx.array(
             [[5, 4, 1], [5, 4, 1], [-mx.inf, 2, 3], [1, 2, 3]], dtype=dtype
         )
-        raw = logits.tolist()
         plan = NativeSamplingPlan.select(params, allow_random=False)
         assert plan is not None
         tokens = plan.sample(
@@ -701,7 +698,12 @@ class TestV1SamplingBatch:
             next_native_rng_key=None,
         )
         assert tokens.tolist() == [2, 0, 2, 0]
-        assert logits.tolist() == raw
+        assert logits.tolist() == [
+            [-mx.inf, -mx.inf, 1],
+            [5, 4, 1],
+            [-mx.inf, 2, 3],
+            [1, -mx.inf, -mx.inf],
+        ]
 
     def test_logit_bias_changes_greedy_token_for_its_row_only(self) -> None:
         logits = mx.array([[10.0, 1.0, 5.0, 1.0]] * 2, dtype=mx.float32)

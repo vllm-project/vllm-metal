@@ -2605,18 +2605,31 @@ class TestStartPagedForwardSelectiveLogits:
             num_spec_tokens_to_schedule=1,
         )
 
-    def test_forward_excludes_padded_vocabulary_columns(self, monkeypatch) -> None:
+    def test_padded_head_keeps_prefill_scores_when_decode_masks_a_stop(
+        self, monkeypatch
+    ) -> None:
         runner = self._make_runner()
+        runner._paged_request_seq_lens["d0"] = 1
+        decode = self._make_decode_state()
+        decode.sampling_params = SamplingParams(
+            temperature=0, min_tokens=1, stop_token_ids=[15]
+        )
         self._run(
             runner,
             monkeypatch,
             [self._make_prefill("r0", [1])],
-            num_logits_rows=1,
+            decode_reqs=[("d0", decode)],
+            num_logits_rows=2,
             head_width=17,
         )
         state = runner._execute_model_state
         assert state is not None and state.logits is not None
-        assert state.logits.tolist() == [[list(range(16))]]
+        # The fake head broadcasts one row across both requests.
+        result = mr.sample_decode_tokens(
+            state.logits, state.decode_reqs, 1, runner._sampler, vocab_size=16
+        )
+        assert result.token_ids == [14]
+        assert state.logits[0, 1].tolist() == list(range(16))
 
     def test_requests_only_the_sampled_prefill_rows(self, monkeypatch) -> None:
         # Two prefills of 3 and 2 tokens pack 5 rows; only rows 2 and 4 sample.
@@ -4722,11 +4735,15 @@ def test_intermediate_prefill_keeps_rng_and_drafter_bookkeeping(has_final_prefil
         assert ctx.prefill_token_ids[1] == 7
 
 
-def test_masked_token_ids_mask_sampling_but_not_prompt_logprobs():
+@pytest.mark.parametrize("min_tokens", [0, 1])
+def test_sampling_masks_preserve_prompt_logprobs(min_tokens):
     runner = make_stub_runner(
-        model_args={"vocab_size": 8}, _masked_token_ids=mx.array([7])
+        model_args={"vocab_size": 8},
+        _masked_token_ids=None if min_tokens else mx.array([7]),
     )
-    params = SamplingParams(temperature=0, prompt_logprobs=0)
+    params = SamplingParams(
+        temperature=0, prompt_logprobs=0, min_tokens=min_tokens, stop_token_ids=[7]
+    )
     prefill = mr.PrefillRequest("p", [1, 7], params, [[0]], None, 2, 0, [1, 7])
     admit_prefill_request(runner, prefill)
     batch = mr._ExecutionBatch()

@@ -60,7 +60,7 @@ def min_tokens_mask(
     requests: Iterable[tuple[SamplingParams, int]],
     row_counts: Sequence[int] | None = None,
 ) -> LogitsProcessorFn | None:
-    """Mask the pending prefix of each request, including any bonus row."""
+    """Build an in-place mask for each pending prefix, including any bonus row."""
     spans: list[_StopSpan] = []
     row = 0
     for i, (sp, length) in enumerate(requests):
@@ -128,7 +128,10 @@ class NativeSamplingPlan:
         next_native_rng_key: Callable[[], mx.array] | None,
         row_counts: Sequence[int] | None = None,
     ) -> mx.array:
-        """Each request owns a window starting at its pre-draw output length."""
+        """Consume the supplied rows, starting each window at its output length.
+
+        The stop mask writes in place. Finish any raw-score reads first.
+        """
         params = self.params
         if len(output_lengths) != len(params):
             raise ValueError("expected one output length per request")
@@ -311,7 +314,7 @@ class SamplingBatch:
         next_native_rng_key: Callable[[], mx.array] | None,
         output_lengths: Sequence[int],
     ) -> mx.array:
-        """Lazy draw for paths that already required native eligibility."""
+        """Consume native-eligible sampling rows and return lazy token IDs."""
         plan = NativeSamplingPlan.select(
             sampling_params_list, allow_random=next_native_rng_key is not None
         )
@@ -782,8 +785,8 @@ def sample_from_logits(
     use the vLLM sampler so ``ModelRunnerOutput`` can satisfy the OpenAI
     serving contract.
 
-    The bridged tensor aliases ``logits_2d``, so a penalized call rewrites the
-    caller's array; callers pass logits they do not read again.
+    Both native stop masking and Torch penalties may rewrite ``logits_2d``.
+    Pass rows that have no remaining readers.
     """
     plan = NativeSamplingPlan.select(
         batch.sampling_params_list,

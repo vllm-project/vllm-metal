@@ -1703,6 +1703,10 @@ class MetalModelRunner:
             self._submit_paged_forward_outputs(pp_send_handle)
         else:
             assert logits is not None
+            if decode_reqs and prefill_reqs:
+                # Decode consumes its rows before prefill. Separate broadcast
+                # rows before slicing off any vocabulary padding.
+                logits = mx.contiguous(logits)
             if logits.shape[-1] > self._vocab_size:
                 logits = logits[..., : self._vocab_size]
             # Runtime-owned forward side effects may not be forced by
@@ -1813,10 +1817,7 @@ class MetalModelRunner:
         return key
 
     def _mask_sampling_logits(self, logits: mx.array) -> mx.array:
-        """Set the ``--masked-token-ids`` columns to -inf in a new array.
-
-        Assigning in place would also change the rows prompt logprobs read.
-        """
+        """Set the ``--masked-token-ids`` columns to -inf for sampling."""
         if self._masked_token_ids is None:
             return logits
         banned = mx.zeros((logits.shape[-1],), dtype=mx.bool_)
@@ -1878,6 +1879,10 @@ class MetalModelRunner:
                 batch.set_output(entry.output_idx, [], None, pooler_output)
             return batch, scheduler_output
 
+        # Score raw prompt rows before the sampler consumes the logits.
+        self._gather_prefill_prompt_logprobs(
+            batch, prefill_reqs, logits, logits_cu_seqlens, num_decode_segments
+        )
         if paged_state.intermediate_only:
             # Intermediate-only prefill step: nothing to sample — outputs were
             # pre-filled empty, and skipping the sample applies even when the
@@ -1891,13 +1896,6 @@ class MetalModelRunner:
                     "Intermediate-only step has rows that must sample — "
                     "routing desynced."
                 )
-            self._gather_prefill_prompt_logprobs(
-                batch,
-                prefill_reqs,
-                logits,
-                logits_cu_seqlens,
-                num_decode_segments,
-            )
             for pr in prefill_reqs:
                 self._paged_request_seq_lens[pr.req_id] = pr.start_pos + len(
                     pr.token_ids
@@ -2051,15 +2049,6 @@ class MetalModelRunner:
                     apply_spec_decode_acceptance(
                         state_cache, GDNLazyKernels.shared(), committed_rows
                     )
-
-        # ---- prompt logprobs for requests that asked for them ----
-        self._gather_prefill_prompt_logprobs(
-            batch,
-            prefill_reqs,
-            paged_state.logits,  # unmasked, as upstream scores them
-            logits_cu_seqlens,
-            num_decode_segments,
-        )
 
         # ---- postprocess: write results back into batch ----
         for i, entry in enumerate(batch.paged_prefill_entries):

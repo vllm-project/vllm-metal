@@ -203,7 +203,8 @@ NB_MODULE(_paged_ops, m) {
         "[num_blocks, block_size, num_kv_heads, head_size].");
 
   nb::class_<StopTokenMask>(m, "StopTokenMask")
-      .def("__call__", &StopTokenMask::apply, nb::arg("logits"));
+      .def("__call__", &StopTokenMask::apply, nb::arg("logits"),
+           "Consume sampling rows in place. Read only the returned array after masking.");
   m.def("make_stop_token_mask", &make_stop_token_mask, nb::arg("spans"),
         "Pack disjoint logits windows with their stop IDs and grammar flags.");
   m.def("sampling_filter", &sampling_filter_primitive_fn,

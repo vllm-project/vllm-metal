@@ -90,21 +90,6 @@ kernel void gumbel_sample(
     }
 }
 
-// Preserve a shared logits buffer (including views of a larger model step).
-kernel void copy_logits(
-    const device ushort* src [[buffer(0)]],
-    device ushort* dst [[buffer(1)]],
-    constant ulong& words [[buffer(2)]],
-    uint i [[thread_position_in_grid]]) {
-    ulong base = ulong(i) * 4;
-    if (base + 4 <= words) {
-        reinterpret_cast<device packed_ushort4*>(dst)[i] =
-            reinterpret_cast<const device packed_ushort4*>(src)[i];
-    } else {
-        for (ulong j = base; j < words; ++j) dst[j] = src[j];
-    }
-}
-
 // A span covers just the pending prefix of one request's logits window.
 // One SIMD group handles one row. The common path touches only the stop IDs.
 #define MASK_STOPS_ARGS(T) \

@@ -603,7 +603,7 @@ class TestVerifySpecDecode:
 
         undrafted = [
             SamplingBatch.native_sample_tokens(
-                logits[0, 3 + i : 4 + i],
+                mx.array(logits[0, 3 + i : 4 + i]),
                 [params],
                 next_native_rng_key=unexpected_key,
                 output_lengths=[5 + i],

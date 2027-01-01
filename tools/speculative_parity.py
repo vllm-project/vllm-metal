@@ -131,6 +131,11 @@ def run_engine(args):
             decisions[new.req_id] = []
             prompts[new.req_id] = list(new.prompt_token_ids)
         lengths = {req_id: len(req.token_ids) for req_id, req in state.decode_reqs}
+        # Sampling consumes these rows. Keep the unmasked winner for the audit.
+        logits = state.logits
+        if stop_id is not None and logits is not None:
+            logits = mx.array(logits)
+            mx.eval(logits)
         result = sample(*positional, **keywords)
         for (req_id, req), segment in zip(
             state.decode_reqs, state.decode_segments, strict=True
@@ -146,7 +151,7 @@ def run_engine(args):
             for i, (token, kind) in enumerate(zip(emitted, kinds, strict=True)):
                 record(
                     req_id,
-                    state.logits[0, segment.start_row + i],
+                    logits[0, segment.start_row + i],
                     token,
                     kind,
                     segment.num_query_tokens,
@@ -159,7 +164,7 @@ def run_engine(args):
                 token = runner._request_states[prefill.req_id].token_ids[-1]
                 record(
                     prefill.req_id,
-                    state.logits[0, row],
+                    logits[0, row],
                     token,
                     "prefill",
                     len(prefill.token_ids),
