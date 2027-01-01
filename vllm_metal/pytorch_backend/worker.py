@@ -9,6 +9,7 @@ from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.worker.workspace import init_workspace_manager
 
 from vllm_metal.pytorch_backend.attention import MPSAttentionBackend
+from vllm_metal.pytorch_backend.mps_ops import _load_mps_module
 from vllm_metal.pytorch_backend.runner import MPSModelRunner
 from vllm_metal.v1.worker import MetalWorker, init_worker_distributed_environment
 
@@ -110,6 +111,8 @@ def configure_mps(config, *, omni=False):
 class MPSWorker(MetalWorker):
     model_runner_cls = MPSModelRunner
     is_omni = False
+    _previous_watermark = None
+    _auto_watermark = None
 
     def init_device(self):
         import vllm_metal.pytorch_backend.rotary  # noqa: F401
@@ -124,9 +127,10 @@ class MPSWorker(MetalWorker):
         # here, not in the frontend: workers inherit the frontend's environment,
         # so colocated Omni stages would all get the last stage's budget.
         if not any(env in os.environ for env in _MPS_WATERMARK_ENVS):
-            os.environ[_MPS_WATERMARK_ENVS[0]] = str(
+            self._auto_watermark = str(
                 self.cache_config.resolved_gpu_memory_utilization
             )
+            os.environ[_MPS_WATERMARK_ENVS[0]] = self._auto_watermark
         self.device = torch.device("mps:0")
         init_worker_distributed_environment(
             self.vllm_config,
@@ -180,6 +184,24 @@ class MPSWorker(MetalWorker):
             )
         return available
 
+    def initialize_from_config(self, kv_cache_config):
+        super().initialize_from_config(kv_cache_config)
+        if (
+            self._auto_watermark is not None
+            and self.cache_config.kv_cache_memory_bytes is None
+            and kv_cache_config.kv_cache_tensors
+        ):
+            # Whole blocks and heap rounding change the actual KV footprint.
+            # Start reclaiming here, before prefill opens another 1 GiB heap.
+            ratio = (
+                torch.mps.driver_allocated_memory() / torch.mps.recommended_max_memory()
+            )
+            previous = _load_mps_module().exchange_low_watermark_ratio(
+                min(ratio, self.cache_config.resolved_gpu_memory_utilization)
+            )
+            if self._previous_watermark is None:
+                self._previous_watermark = previous
+
     def synchronize_device(self):
         torch.mps.synchronize()
 
@@ -191,6 +213,13 @@ class MPSWorker(MetalWorker):
 
     def shutdown(self):
         torch.mps.synchronize()
+        if self._previous_watermark is not None:
+            _load_mps_module().exchange_low_watermark_ratio(self._previous_watermark)
+            self._previous_watermark = None
+        if self._auto_watermark is not None:
+            if os.environ.get(_MPS_WATERMARK_ENVS[0]) == self._auto_watermark:
+                del os.environ[_MPS_WATERMARK_ENVS[0]]
+            self._auto_watermark = None
         self.vllm_config.compilation_config.static_forward_context.clear()
         super().shutdown()
         torch.mps.empty_cache()

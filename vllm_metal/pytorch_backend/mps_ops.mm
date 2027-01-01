@@ -4,6 +4,7 @@
 // without a framework bridge, a CPU round trip, or a per-layer GPU wait.
 #include <torch/extension.h>
 #include <pybind11/stl.h>
+#include <ATen/mps/MPSAllocatorInterface.h>
 #include <ATen/mps/MPSStream.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <atomic>
@@ -457,6 +458,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &hardware::override_detected_gpu_core_count_for_test);
   m.def("nax_supported", &nax_supported);
   m.def("max_buffer_length", &max_buffer_length);
+  m.def("exchange_low_watermark_ratio", [](double ratio) {
+    auto* allocator = at::mps::getIMPSAllocator();
+    const double previous = static_cast<double>(allocator->getLowWatermarkLimit()) /
+        allocator->getRecommendedMaxMemory();
+    allocator->setLowWatermarkRatio(ratio);
+    return previous;
+  });
   m.def("_override_max_buffer_length_for_test",
         &override_max_buffer_length_for_test);
   using pybind11::arg;

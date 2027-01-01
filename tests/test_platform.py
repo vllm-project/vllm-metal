@@ -2318,22 +2318,46 @@ class TestMetalPlatform:
             worker_module, "init_worker_distributed_environment", lambda *_: None
         )
         monkeypatch.setattr(worker_module, "set_random_seed", lambda _: None)
-        worker_module.MPSWorker.init_device(
-            SimpleNamespace(
-                vllm_config=config,
-                cache_config=config.cache_config,
-                model_config=config.model_config,
-                is_omni=False,
-                rank=0,
-                local_rank=0,
-                distributed_init_method="unused",
-                model_runner_cls=lambda _: None,
-            )
-        )
+        worker = worker_module.MPSWorker.__new__(worker_module.MPSWorker)
+        worker.vllm_config = config
+        worker.cache_config = config.cache_config
+        worker.model_config = config.model_config
+        worker.rank = worker.local_rank = 0
+        worker.distributed_init_method = "unused"
+        worker.model_runner_cls = lambda _: None
+        worker.init_device()
         # An exported watermark always wins.
         assert watermarks() == (
             exported or {"PYTORCH_MPS_LOW_WATERMARK_RATIO": resolved}
         )
+
+        # Use the footprint after block rounding and restore the process limit.
+        ratios = []
+
+        def exchange(ratio):
+            ratios.append(ratio)
+            return 1.4
+
+        module = SimpleNamespace(exchange_low_watermark_ratio=exchange)
+        monkeypatch.setattr(worker_module, "_load_mps_module", lambda: module)
+        monkeypatch.setattr(torch.mps, "recommended_max_memory", lambda: 1024)
+        monkeypatch.setattr(torch.mps, "driver_allocated_memory", lambda: 384)
+        monkeypatch.setattr(torch.mps, "synchronize", lambda: None)
+        monkeypatch.setattr(torch.mps, "empty_cache", lambda: None)
+        monkeypatch.setattr(
+            worker_module.MetalWorker, "initialize_from_config", lambda *_: None
+        )
+        monkeypatch.setattr(worker_module.MetalWorker, "shutdown", lambda *_: None)
+        cache = SimpleNamespace(kv_cache_tensors=[object()])
+        worker.cache_config.kv_cache_memory_bytes = 128
+        worker.initialize_from_config(cache)
+        assert not ratios
+        worker.cache_config.kv_cache_memory_bytes = None
+        worker.initialize_from_config(cache)
+        assert ratios == ([] if exported else [384 / 1024])
+        worker.shutdown()
+        assert ratios == ([] if exported else [384 / 1024, 1.4])
+        assert watermarks() == exported
 
     def test_kept_multimodal_config_normalizes_pixels_on_the_host(
         self, monkeypatch: pytest.MonkeyPatch
