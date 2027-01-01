@@ -18,6 +18,10 @@ from vllm.logger import init_logger
 from vllm_metal.attention.context import clear_context, prepare_grouped
 from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
+from vllm_metal.v1.spec_decode.target_dependent_ar import (
+    draft_autoregressive,
+    select_hidden_rows,
+)
 
 logger = init_logger(__name__)
 
@@ -98,49 +102,43 @@ class Gemma4MTPAssistantRuntime:
         embed_target_tokens: Callable[[mx.array], mx.array],
         num_speculative_tokens: int,
     ) -> mx.array:
-        """Draft ``num_speculative_tokens`` tokens per seed, recurrently.
+        """Use one fixed target KV context for all draft steps.
 
-        The assistant is one module, so depth comes from re-running it on its
-        own output: step *i* consumes the token drafted at step *i-1* -- hence
-        ``embed_target_tokens``, since only the target owns a backbone-width
-        embedding table -- plus that step's ``backbone_hidden_states``.
-
-        The assistant reads the target's paged K/V read-only, so a drafted
-        token never gets a cache entry and every step queries the same
-        position.  That is why one ``prepare_grouped`` outside the loop serves
-        the whole recurrence; keep it that way when editing the loop.
+        The assistant reads the target's KV without appending to it. Each
+        step embeds the previous token with the target's embedding table.
         """
-        if not seeds:
-            return mx.zeros((0, num_speculative_tokens), dtype=mx.int32)
-        if self.kv_sharing is None:
+        if not seeds or num_speculative_tokens == 0:
+            return mx.zeros((len(seeds), num_speculative_tokens), dtype=mx.int32)
+        sharing = self.kv_sharing
+        if sharing is None:
             raise RuntimeError("Gemma4 MTP assistant requires target KV sharing")
 
-        row_indices = mx.array(
-            [seed.target_hidden_row for seed in seeds],
-            dtype=mx.int32,
-        )
-        hidden_rows = mx.take(target_hidden_states, row_indices, axis=0)[None, :, :]
-        input_ids = mx.array([[seed.token_id for seed in seeds]], dtype=mx.int32)
+        def draft_step(ids: mx.array, hidden: mx.array) -> tuple[mx.array, mx.array]:
+            tokens, feedback = self.model.draft_step(
+                target_hidden_states=hidden[None],
+                target_input_embeddings=embed_target_tokens(ids[None]),
+                target_kv_cache=sharing.target_kv_cache,
+                target_cache_indices=sharing.plan.assistant_layer_to_target_cache_idx,
+            )
+            return tokens, feedback[0]
 
+        hidden = select_hidden_rows(
+            target_hidden_states, [s.target_hidden_row for s in seeds]
+        )
+        ids = mx.array([s.token_id for s in seeds], dtype=mx.int32)
         prepare_grouped(
-            [(seed.block_ids, seed.target_position, 1) for seed in seeds],
+            [(s.block_ids, s.target_position, 1) for s in seeds],
             [],
-            self.kv_sharing.group_block_sizes,
+            sharing.group_block_sizes,
         )
         try:
-            step_token_ids: list[mx.array] = []
-            for _ in range(num_speculative_tokens):
-                draft_token_ids, hidden_rows = self.model.draft_step(
-                    target_hidden_states=hidden_rows,
-                    target_input_embeddings=embed_target_tokens(input_ids),
-                    target_kv_cache=self.kv_sharing.target_kv_cache,
-                    target_cache_indices=(
-                        self.kv_sharing.plan.assistant_layer_to_target_cache_idx
-                    ),
-                )
-                step_token_ids.append(draft_token_ids)
-                input_ids = draft_token_ids[None, :]
-            return mx.stack(step_token_ids, axis=-1)
+            tokens, feedback = draft_step(ids, hidden)
+            return draft_autoregressive(
+                tokens,
+                feedback,
+                num_steps=num_speculative_tokens,
+                advance=lambda ids, h, _step, _rows: draft_step(ids, h),
+            )
         finally:
             clear_context()
 
@@ -403,7 +401,7 @@ class Gemma4MTPAssistantLoader:
         # Keep MLX model imports lazy so config detection and spec-decode
         # metadata tests do not construct Metal-backed modules just by
         # importing this owner.
-        from vllm_metal.v1.spec_decode.gemma4.model import (
+        from vllm_metal.v1.spec_decode.mtp.gemma4.model import (
             Gemma4MTPAssistantModel,
             Gemma4MTPAssistantModelArgs,
         )

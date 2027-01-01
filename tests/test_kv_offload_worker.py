@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     TransferJob,
 )
 from vllm.engine.arg_utils import EngineArgs
+from vllm.v1.kv_cache_interface import KVCacheStage
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LookupResult,
@@ -398,6 +399,43 @@ def test_region_chunk_count_mismatch_raises() -> None:
         region.cleanup()
 
 
+def test_anonymous_region_can_be_replaced_after_cleanup(tmp_path) -> None:
+    engine_id = tmp_path.name
+    region = MetalSharedOffloadRegion(engine_id, 2, 0, ALIGN, ALIGN)
+    region.cleanup()
+    region.cleanup()
+
+    replacement = MetalSharedOffloadRegion(engine_id, 3, 0, ALIGN, ALIGN)
+    try:
+        assert replacement.num_chunks == 3
+    finally:
+        replacement.cleanup()
+
+
+def test_anonymous_region_abort_releases_only_its_attachment(tmp_path) -> None:
+    engine_id = tmp_path.name
+    scheduler = MetalSharedOffloadRegion(engine_id, 2, None, ALIGN, ALIGN)
+    worker = MetalSharedOffloadRegion(engine_id, 2, 0, ALIGN, ALIGN)
+    try:
+        view = worker.create_next_worker_view(ALIGN)
+        view[0, 0] = 73
+        scheduler.abort_startup_cleanup()
+        scheduler.abort_startup_cleanup()
+        assert view[0, 0].item() == 73
+        with pytest.raises(ValueError, match="mismatched geometry"):
+            MetalSharedOffloadRegion(engine_id, 3, 0, ALIGN, ALIGN)
+        del view
+    finally:
+        scheduler.cleanup()
+        worker.cleanup()
+
+    replacement = MetalSharedOffloadRegion(engine_id, 3, 0, ALIGN, ALIGN)
+    try:
+        assert replacement.create_next_worker_view(ALIGN)[0, 0].item() == 0
+    finally:
+        replacement.cleanup()
+
+
 def test_shut_down_worker_raises() -> None:
     worker = make_worker(make_storage())
     worker.shutdown()
@@ -423,6 +461,21 @@ class TestConnectorHostPool:
         connector.connector_worker = None
         connector.release_host_pool()
         connector.restore_host_pool()
+
+
+def _scheduler_config(storage):
+    """Supply the single pipeline stage normally set during cache planning."""
+    config = storage.config
+    config.global_kv_cache_groups = tuple(config.kv_cache_groups)
+    config.pipeline_stages = (
+        KVCacheStage(
+            bytes_per_block=gpu_block_bytes(storage),
+            layers=frozenset(
+                name for g in config.kv_cache_groups for name in g.layer_names
+            ),
+        ),
+    )
+    return config
 
 
 def _offloading_engine_config(model_dir):
@@ -481,7 +534,7 @@ class TestConnectorRegistration:
         storage = make_storage(num_kv_heads=2, head_dim=64, block_size=16)
         # Both roles share one process, as under the uni executor.
         scheduler = MetalOffloadingConnector(
-            vllm_config, KVConnectorRole.SCHEDULER, storage.config
+            vllm_config, KVConnectorRole.SCHEDULER, _scheduler_config(storage)
         )
         connector = MetalOffloadingConnector(
             vllm_config, KVConnectorRole.WORKER, storage.config
@@ -584,7 +637,7 @@ def test_hybrid_scheduler_warns_when_chunks_span_blocks(
     storage = make_hybrid_storage(num_blocks=8)
 
     scheduler = MetalOffloadingConnector(
-        vllm_config, KVConnectorRole.SCHEDULER, storage.config
+        vllm_config, KVConnectorRole.SCHEDULER, _scheduler_config(storage)
     )
     scheduler.shutdown()
 

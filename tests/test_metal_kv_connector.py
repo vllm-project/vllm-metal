@@ -47,7 +47,7 @@ def test_a_fresh_connector_runs_a_whole_step(spy_group):
 
     driver = mr._build_kv_connector_driver(VllmConfig(), None, storage)
 
-    mr._handle_kv_connector_preemptions(driver, scheduler_output)
+    driver.handle_preemptions(scheduler_output)
     output = driver.no_forward(scheduler_output)
 
     assert spy_group.registered[-1] is storage

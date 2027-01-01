@@ -29,8 +29,11 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheTensor,
     DevicePointers,
     GPULoadStoreSpec,
+    ReqContext,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+from vllm.v1.kv_offload.tiering import manager as tiering_manager
+from vllm.v1.kv_offload.tiering.base import TransferJob
 
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.attention.caches.storage import KVCacheStorage
@@ -215,3 +218,24 @@ def device_ptrs(
 ) -> DevicePointers:
     """The pointers upstream's connector worker submits for these blocks."""
     return resolve_device_pointers(gpu_spec(block_ids, block_index), worker.kv_caches)
+
+
+def make_tier_job(
+    job_id: int,
+    keys: list,
+    chunk: int,
+    ctx: ReqContext,
+    promotion: bool = False,
+) -> TransferJob:
+    """A tier job on ``chunk``; promotions get it from the load thread's alloc."""
+    ids = np.full(len(keys), chunk, dtype=np.int64)
+    return tiering_manager.TieringTransferJob(
+        job_id,
+        ctx,
+        keys,
+        promotion,
+        chunk_ids=None if promotion else ids,
+        alloc_fn=(lambda requested, _ctx: (list(requested), ids))
+        if promotion
+        else None,
+    )

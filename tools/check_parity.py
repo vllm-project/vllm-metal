@@ -265,7 +265,6 @@ def check_parity(
     env["PYTHONPATH"] = os.pathsep.join(
         filter(None, [str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH")])
     )
-    env.setdefault("VLLM_METAL_MLA_KERNEL", "1")
     env.setdefault("GLOO_SOCKET_IFNAME", "lo0")
     reference_path = output_dir / "reference.json"
     reference_path.write_text(json.dumps(prompts))
@@ -476,9 +475,10 @@ def main() -> None:
         default=0.65,
         help="KV budget fraction passed to the vLLM server (default: 0.65)",
     )
+    methods = ["dflash", "dspark", "draft_model", "mtp"]
     parser.add_argument(
         "--method",
-        choices=["dflash", "dspark", "draft_model"],
+        choices=methods,
         help="Compare speculative serving with native MLX and target-only serving",
     )
     parser.add_argument(
@@ -498,7 +498,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--worker",
-        choices=["native", "target", "dflash", "dspark", "draft_model", "replay"],
+        choices=["native", "target", *methods, "replay"],
         help=argparse.SUPPRESS,
     )
     parser.add_argument(

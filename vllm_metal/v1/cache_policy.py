@@ -59,7 +59,7 @@ from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
 from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
 from vllm_metal.v1.model_adapter import ModelAdapter
-from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPTargetMetadata
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPTargetMetadata
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -759,7 +759,7 @@ class ModelCachePolicy:
             inkling_runtime.patch_model(self._runner.model)
             block_size = inkling_runtime.kv_group_block_sizes()[0]
             self._runner.install_paged_attention_runtime(inkling_runtime)
-            self._bind_and_install_drafter(
+            self._bind_drafter(
                 inkling_runtime.storage, kv_cache_config, block_size=block_size
             )
             return
@@ -768,7 +768,11 @@ class ModelCachePolicy:
             runtime.initialize_from_config(kv_cache_config)
             runtime.patch_model(self._runner.model)
             self._runner.install_paged_attention_runtime(runtime)
-            self._runner.install_drafter()
+            self._bind_drafter(
+                runtime.storage,
+                kv_cache_config,
+                block_size=runtime.kv_group_block_sizes()[0],
+            )
             return
         model_layer_names = self._attention_layer_names()
         runtime = (
@@ -783,16 +787,14 @@ class ModelCachePolicy:
         block_size = runtime.kv_group_block_sizes()[0]
         self.install_gemma4_mtp_kv_sharing(runtime, block_size=block_size)
         self._runner.install_paged_attention_runtime(runtime)
-        self._bind_and_install_drafter(
-            runtime.storage, kv_cache_config, block_size=block_size
-        )
+        self._bind_drafter(runtime.storage, kv_cache_config, block_size=block_size)
         try_enable_gemma4_yoco_fast_prefill(
             self._runner.model,
             self._runner.model_args,
             num_paged_layers=n_patched,
         )
 
-    def _bind_and_install_drafter(
+    def _bind_drafter(
         self,
         storage: KVCacheStorage,
         kv_cache_config: KVCacheConfig,
@@ -818,7 +820,6 @@ class ModelCachePolicy:
                 group_index=groups,
                 max_model_len=self._runner.model_config.max_model_len,
             )
-        self._runner.install_drafter()
 
     def _scheduler_group_indices_for_layers(
         self,

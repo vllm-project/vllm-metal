@@ -2,18 +2,18 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import Any, cast
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.base import scaled_dot_product_attention
 
-from vllm_metal import envs
 from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.impls.varlen_rope_compat import apply_packed_rope
-from vllm_metal.metal.constants import MLA_KERNEL_BLOCK_SIZES
 
 # Default rope head dim for GLM/DeepSeek-V2 lineage models.
 # Used as fallback when qk_rope_head_dim is absent from model config.
@@ -22,11 +22,28 @@ MLA_DEFAULT_QK_ROPE_HEAD_DIM = 64
 
 @dataclass(frozen=True, eq=False)
 class MLAKernelMetadata:
-    """Single-pass kernel inputs: padded block tables and lengths."""
+    """One page table per request and a shared split plan per head count."""
 
-    block_tables: mx.array  # [num_seqs, max_blocks] int32, zero-padded
-    context_lens: mx.array  # uint32
-    cu_seqlens_q: mx.array  # int32
+    block_tables: mx.array
+    context_lens: Sequence[int]
+    cu_seqlens_q: Sequence[int]
+    plans: dict[int, Any] = field(default_factory=dict)
+
+    def decode_plan(self, num_heads: int) -> Any:
+        from vllm_metal.metal import get_ops
+
+        if num_heads not in self.plans:
+            self.plans[num_heads] = get_ops().mla_decode_plan(
+                self.context_lens, self.cu_seqlens_q, num_heads
+            )
+        return self.plans[num_heads]
+
+
+@dataclass(frozen=True, eq=False)
+class _MixedMQAPlan:
+    req_indices: tuple[int, ...]
+    q_selector: slice | mx.array
+    kernel: MLAKernelMetadata
 
 
 @dataclass(eq=False)
@@ -45,11 +62,8 @@ class MLAForwardMetadata:
     slot_mapping: mx.array  # int64, latent-cache scatter
     block_table_rows: tuple[mx.array, ...] | None = None  # per-request int32, SDPA loop
     kernel: MLAKernelMetadata | None = None
-    # Batched absorbed decode: eligible row list (empty once computed when
-    # the gates reject) and its on-device index array, both built once per
-    # forward and shared by every layer.
-    decode_batch_rows: list[int] | None = None
-    decode_batch_idx: mx.array | None = None
+    mqa_plan: _MixedMQAPlan | None = None
+    mqa_plan_materialized: bool | None = None
 
 
 def _mla_metadata(ctx: PagedAttentionContext) -> MLAForwardMetadata:
@@ -73,22 +87,68 @@ def _block_table_rows(ctx: PagedAttentionContext) -> tuple[mx.array, ...]:
     return meta.block_table_rows
 
 
+def _build_kernel_metadata(
+    block_tables: Sequence[Sequence[int]],
+    context_lens: Sequence[int],
+    cu: Sequence[int],
+) -> MLAKernelMetadata:
+    max_blocks = max((len(bt) for bt in block_tables), default=0)
+    padded = [list(bt) + [0] * (max_blocks - len(bt)) for bt in block_tables]
+    return MLAKernelMetadata(
+        block_tables=mx.array(padded, dtype=mx.int32).reshape(len(padded), max_blocks),
+        context_lens=context_lens,
+        cu_seqlens_q=cu,
+    )
+
+
 def _kernel_inputs(ctx: PagedAttentionContext) -> MLAKernelMetadata:
-    """Padded single-pass kernel inputs, built once per forward."""
     meta = _mla_metadata(ctx)
     if meta.kernel is None:
-        # Pad block_tables (list[list[int]]) into a 2D [num_seqs, max_blocks]
-        # int32 array. The kernel reads block_table_row[0..n_context_blocks-1];
-        # padding entries beyond n_context_blocks are never read.
-        bts = ctx.block_tables
-        max_blocks = max(len(bt) for bt in bts)
-        padded = [bt + [0] * (max_blocks - len(bt)) for bt in bts]
-        meta.kernel = MLAKernelMetadata(
-            block_tables=mx.array(padded, dtype=mx.int32),
-            context_lens=mx.array(list(ctx.context_lens), dtype=mx.uint32),
-            cu_seqlens_q=mx.array(list(ctx.cu_seqlens), dtype=mx.int32),
+        assert ctx.cu_seqlens is not None
+        meta.kernel = _build_kernel_metadata(
+            ctx.block_tables, ctx.context_lens, ctx.cu_seqlens
         )
     return meta.kernel
+
+
+def _mixed_mqa_plan(
+    ctx: PagedAttentionContext, *, materialized: bool
+) -> _MixedMQAPlan | None:
+    """Pack decode and singleton prompts unless prefill already built their K/V."""
+    meta = _mla_metadata(ctx)
+    if meta.mqa_plan_materialized == materialized:
+        return meta.mqa_plan
+    meta.mqa_plan = None
+    cu = ctx.cu_seqlens
+    assert cu is not None
+    req_indices = tuple(
+        i
+        for i, ctx_len in enumerate(ctx.context_lens)
+        if cu[i + 1] <= ctx.num_decode_tokens
+        or (cu[i + 1] - cu[i] == 1 and (ctx_len > 1 or not materialized))
+    )
+    if req_indices:
+        offsets = [0]
+        for i in req_indices:
+            offsets.append(offsets[-1] + cu[i + 1] - cu[i])
+        start, end = cu[req_indices[0]], cu[req_indices[-1] + 1]
+        selector: slice | mx.array = slice(start, end)
+        if end - start != offsets[-1]:
+            selector = mx.array(
+                [t for i in req_indices for t in range(cu[i], cu[i + 1])],
+                dtype=mx.int32,
+            )
+        meta.mqa_plan = _MixedMQAPlan(
+            req_indices=req_indices,
+            q_selector=selector,
+            kernel=_build_kernel_metadata(
+                [ctx.block_tables[i] for i in req_indices],
+                [ctx.context_lens[i] for i in req_indices],
+                tuple(offsets),
+            ),
+        )
+    meta.mqa_plan_materialized = materialized
+    return meta.mqa_plan
 
 
 # Measured crossovers sit above the FLOP break-even (MLX kernel efficiency
@@ -97,15 +157,6 @@ def _kernel_inputs(ctx: PagedAttentionContext) -> MLAKernelMetadata:
 # bf16, 2k/8k cached context.
 _MATERIALIZED_CROSSOVER_MARGIN = 1.25
 _MATERIALIZED_THRESHOLD_ROUNDING = 64
-
-# Batched absorbed decode (_absorbed_decode_batch): one padded gather + one
-# SDPA amortizes the per-request dispatches when many one-token rows share a
-# short context, but loses when a long context inflates the padded gather.
-# Rows past the per-row context cap keep the per-segment loop so one long
-# context cannot pad the whole batch; the token cap bounds the padded volume.
-_DECODE_BATCH_MIN_ROWS = 16
-_DECODE_BATCH_MAX_CTX = 1024
-_DECODE_BATCH_MAX_TOKENS = 65536
 
 
 def materialized_min_new_tokens_with_past(
@@ -189,7 +240,7 @@ class MLAPagedAttentionWrapper(nn.Module):
         latent = [kv_norm || k_pe_roped]  # kv_lora_rank + qk_rope_head_dim dims
 
     Each call scatter-writes the new tokens' latents into the scheduled cache
-    slots, then gather-reads all past latents per request via block tables.
+    slots. The Metal kernel reads those pages directly. MLX SDPA gathers them.
 
     Some models expose absorbed MLA helpers: embed_q projects q_nope into
     kv_lora_rank space, and unembed_out maps the output back to v_head_dim.
@@ -199,9 +250,7 @@ class MLAPagedAttentionWrapper(nn.Module):
     When no PagedAttentionContext is active the original module is called as-is.
     """
 
-    # Single-pass Metal kernel admission: kv_lora_rank=512, qk_rope_head_dim=64,
-    # block_size ∈ {16, 32}, fp16 / bf16. Workloads outside this set fall
-    # through to the MLX SDPA slow path.
+    _KERNEL_TILE_KV = 8
     _KERNEL_KV_LORA_RANK = 512
     _KERNEL_QK_ROPE_HEAD_DIM = 64
 
@@ -306,35 +355,19 @@ class MLAPagedAttentionWrapper(nn.Module):
         latent_cache: MLAPagedLatentCache,
         ctx: Any,
     ) -> bool:
-        """Admission check for the single-pass Metal kernel fast path.
-
-        Returns True only when every dimension matches the kernel's
-        instantiated specialization and every request is decode-only.
-        Workloads outside this set fall through to ``_slow_path_per_request``
-        (MLX SDPA) — no silent fallback, no scaffolding for routing
-        between kernel variants (this PR ships single-pass only;
-        FA / 2pass / pr_mma land in follow-ups once each has its own
-        real-model parity proof, per the alignment with reviewers on
-        ``Ship one kernel, prove it wins'')."""
-        if self._kernel_mismatch(inner, latent_cache) is not None:
-            return False
-        cu = ctx.cu_seqlens
-        for i in range(len(ctx.context_lens)):
-            if cu[i + 1] - cu[i] != 1:
-                return False
-        return True
+        """Serve all-singleton steps and packed decode-only verification."""
+        return (
+            self._kernel_mismatch(inner, latent_cache) is None
+            and bool(ctx.context_lens)
+            and (
+                ctx.cu_seqlens[-1] == len(ctx.context_lens)
+                or ctx.cu_seqlens[-1] == ctx.num_decode_tokens
+            )
+        )
 
     def _kernel_mismatch(
         self, inner: nn.Module, latent_cache: MLAPagedLatentCache
     ) -> str | None:
-        """Why the single-pass kernel cannot serve this layer, or ``None``.
-
-        The static half of ``_can_use_kernel``: the switch, the absorbed
-        layout, the instantiated dims and the cache.  The forward also needs
-        a decode-only batch.
-        """
-        if not envs.VLLM_METAL_MLA_KERNEL:
-            return "VLLM_METAL_MLA_KERNEL is off"
         if not self._is_absorbed:
             return "no absorbed embed_q/unembed_out"
         if inner.kv_lora_rank != self._KERNEL_KV_LORA_RANK:
@@ -347,36 +380,52 @@ class MLAPagedAttentionWrapper(nn.Module):
                 f"qk_rope_head_dim {inner.qk_rope_head_dim}, "
                 f"the kernel takes {self._KERNEL_QK_ROPE_HEAD_DIM}"
             )
-        if latent_cache.block_size not in MLA_KERNEL_BLOCK_SIZES:
-            sizes = " or ".join(str(s) for s in sorted(MLA_KERNEL_BLOCK_SIZES))
-            return f"block size {latent_cache.block_size}, the kernel takes {sizes}"
+        if (
+            latent_cache.block_size <= 0
+            or latent_cache.block_size % self._KERNEL_TILE_KV
+        ):
+            return f"page size must be a positive multiple of {self._KERNEL_TILE_KV}"
         if latent_cache.dtype not in (mx.float16, mx.bfloat16):
             dtype = str(latent_cache.dtype).rsplit(".", 1)[-1]
             return f"{dtype} cache, the kernel takes float16 or bfloat16"
-        if not latent_cache.has_dense_pages:
-            return "the kernel requires dense latent-cache pages"
+        if not latent_cache.has_strided_pages:
+            return "the kernel requires non-overlapping strided latent-cache pages"
         return None
 
     def decode_kernel_mismatch(self) -> str | None:
-        """Why decode on this layer skips the single-pass kernel, or ``None``."""
         return self._kernel_mismatch(self._inner, self._mla_latent_cache)
 
-    @staticmethod
-    def _pick_heads_per_tg(num_heads: int, batch_size: int) -> int:
-        """Pick HEADS_PER_TG (G) for the single-pass kernel. G=2 packs 2
-        query heads into one threadgroup so each K/V load is reused for
-        2 dot products; G=1 keeps the wider NUM_THREADS=1024 layout for
-        cells too small to saturate the GPU. Bench on M5 Max (RFC #360)
-        shows G=2 wins once B*H ≳ 30 launched threadgroups; B=1 with
-        small H stays on G=1. Falls back to G=1 when num_heads is odd
-        (kernel requires num_heads % G == 0)."""
-        if num_heads % 2 != 0:
-            return 1
-        if batch_size == 1 and num_heads < 32:
-            return 1
-        return 2
+    def _kernel_mqa_unembed(
+        self,
+        inner: nn.Module,
+        latent_cache: MLAPagedLatentCache,
+        layer_idx: int,
+        q_nope: mx.array,  # [1, num_heads, num_tokens, qk_nope_head_dim]
+        q_pe: mx.array,  # [1, num_heads, num_tokens, qk_rope_head_dim] (post-RoPE)
+        kernel_inputs: MLAKernelMetadata,
+    ) -> mx.array:
+        """Absorbed MQA via the paged Metal kernel; returns [1, H, T, v_head_dim]."""
+        from vllm_metal.metal import metal_mla_paged_attention
 
-    def _kernel_fast_path_single_pass(
+        target_dtype = latent_cache.dtype
+        # Zero-copy strided [T, H, D] views (stride(-1) == 1).
+        q_nope_kernel = (
+            inner.embed_q(q_nope).astype(target_dtype).squeeze(0).transpose(1, 0, 2)
+        )
+        q_pe_kernel = q_pe.astype(target_dtype).squeeze(0).transpose(1, 0, 2)
+        # Write head-major output so unembed_out needs no transpose.
+        out_kvr = metal_mla_paged_attention(
+            q_nope=q_nope_kernel,
+            q_pe=q_pe_kernel,
+            latent_cache=latent_cache.latent_caches[layer_idx],
+            block_tables=kernel_inputs.block_tables,
+            plan=kernel_inputs.decode_plan(inner.num_heads),
+            scale=self._attention_scale(),
+            head_major_out=True,
+        )
+        return inner.unembed_out(out_kvr[None])
+
+    def _batched_decode(
         self,
         inner: nn.Module,
         latent_cache: MLAPagedLatentCache,
@@ -384,55 +433,36 @@ class MLAPagedAttentionWrapper(nn.Module):
         q_nope: mx.array,  # [1, num_heads, seq_len, qk_nope_head_dim]
         q_pe: mx.array,  # [1, num_heads, seq_len, qk_rope_head_dim] (post-RoPE)
         ctx: Any,
-        seq_len: int,
-    ) -> mx.array:
-        """Single-pass MLA decode fast path: project q_nope through
-        embed_q, dispatch the kernel for the whole batch in one call,
-        recover v_head_dim through unembed_out, and concatenate for
-        o_proj. Replaces the per-request Python loop entirely when the
-        gate above accepts."""
-        from vllm_metal.metal import metal_mla_paged_attention
-
-        # Cast Q to the latent cache dtype so we hit a real kernel
-        # specialization. In production this is a no-op (weights are
-        # already fp16/bf16); test fixtures with default fp32 Linear
-        # weights need the cast.
-        target_dtype = latent_cache.dtype
-        q_nope_proj = inner.embed_q(q_nope).astype(target_dtype)
-        q_pe_t = q_pe.astype(target_dtype)
-        q_nope_kernel = q_nope_proj.transpose(0, 2, 1, 3).reshape(
-            seq_len, inner.num_heads, inner.kv_lora_rank
+        *,
+        materialized: bool,
+    ) -> dict[int, mx.array]:
+        """Return each batched request's [queries, heads, value_dim] in packed order."""
+        if self._kernel_mismatch(inner, latent_cache) is not None:
+            return {}
+        plan = _mixed_mqa_plan(ctx, materialized=materialized)
+        if plan is None:
+            return {}
+        if isinstance(plan.q_selector, slice):
+            rq_nope = q_nope[:, :, plan.q_selector, :]
+            rq_pe = q_pe[:, :, plan.q_selector, :]
+        else:
+            rq_nope = mx.take(q_nope, plan.q_selector, axis=2)
+            rq_pe = mx.take(q_pe, plan.q_selector, axis=2)
+        out_unembedded = self._kernel_mqa_unembed(
+            inner, latent_cache, layer_idx, rq_nope, rq_pe, plan.kernel
         )
-        q_pe_kernel = q_pe_t.transpose(0, 2, 1, 3).reshape(
-            seq_len, inner.num_heads, inner.qk_rope_head_dim
-        )
-
-        kernel_inputs = _kernel_inputs(ctx)
-
-        out_kvr = metal_mla_paged_attention(
-            q_nope=q_nope_kernel,
-            q_pe=q_pe_kernel,
-            latent_cache=latent_cache.latent_caches[layer_idx],
-            block_tables=kernel_inputs.block_tables,
-            context_lens=kernel_inputs.context_lens,
-            cu_seqlens_q=kernel_inputs.cu_seqlens_q,
-            scale=self._attention_scale(),
-            heads_per_tg=self._pick_heads_per_tg(inner.num_heads, seq_len),
-        )
-
-        # Recover v_head_dim and assemble [1, seq_len, num_heads * v_head_dim]
-        # for o_proj — matching the slow path's exit shape.
-        out_for_unembed = out_kvr.reshape(
-            1, seq_len, inner.num_heads, inner.kv_lora_rank
-        ).transpose(0, 2, 1, 3)
-        out_unembedded = inner.unembed_out(out_for_unembed)
-        return out_unembedded.transpose(0, 2, 1, 3).reshape(1, seq_len, -1)
+        dec = out_unembedded[0].transpose(1, 0, 2)
+        return {
+            i: dec[start:end]
+            for i, (start, end) in zip(
+                plan.req_indices, pairwise(plan.kernel.cu_seqlens_q), strict=True
+            )
+        }
 
     def _materialized_segments(self, inner: nn.Module, ctx: Any) -> list[bool] | None:
         """Per-segment routing for the materialized-prefill fast path (RFC #360
         Phase 2): an absorbed model with MultiLinear ``embed_q``/``unembed_out``.
-        On by default — bitwise-equal to the absorbed kv_lora-space loop
-        (absorption identity), just at a cheaper attention dim.
+        On by default. The absorption identity permits a smaller attention dim.
 
         Returns one flag per segment (True = materialize), or ``None`` when no
         multi-token segment qualifies and the whole batch stays on the absorbed
@@ -510,128 +540,6 @@ class MLAPagedAttentionWrapper(nn.Module):
         )
         return out.transpose(0, 2, 1, 3).reshape(1, num_new, -1)
 
-    def _absorbed_decode_batch(
-        self,
-        inner: nn.Module,
-        latent_cache: MLAPagedLatentCache,
-        layer_idx: int,
-        q_nope: mx.array,  # [1, nheads, seq, qk_nope_head_dim]
-        q_pe: mx.array,  # [1, nheads, seq, qk_rope_head_dim] (post-RoPE)
-        ctx: Any,
-        req_indices: list[int],
-    ) -> mx.array:
-        """Absorbed attention for single-token decode segments, batched: one
-        padded cache gather and one SDPA for the whole group instead of one
-        SDPA dispatch per request. Each decode row attends to its own context
-        (padded columns masked out). Returns [n, nheads, 1, v_head_dim] in
-        ``req_indices`` order.
-
-        Only valid for absorbed models (embed_q/unembed_out) and num_new==1
-        segments — multi-token segments need the per-segment causal mask.
-
-        The padded gather materializes ``n * max_ctx`` latent rows, so the
-        row list is split into chunks that each stay under
-        ``_DECODE_BATCH_MAX_TOKENS`` — large batches chunk instead of
-        falling back to the per-segment loop."""
-        n = len(req_indices)
-        kv_lora_rank = inner.kv_lora_rank
-        kernel = _kernel_inputs(ctx)
-
-        meta = _mla_metadata(ctx)
-        idx = meta.decode_batch_idx
-        if meta.decode_batch_rows == req_indices:
-            if idx is None:
-                idx = meta.decode_batch_idx = mx.array(req_indices, dtype=mx.int32)
-        else:
-            # A caller outside _decode_batch_rows never populates the
-            # per-forward cache — build a throwaway index for this call.
-            idx = mx.array(req_indices, dtype=mx.int32)
-
-        outs = []
-        c0 = 0
-        while c0 < n:
-            # A chunk's padded volume is (row count * its max context); keep
-            # a running max so the cap holds for any row order. Rows from
-            # _decode_batch_rows are sorted, which keeps that max tight.
-            c1 = c0
-            chunk_max = 0
-            while c1 < n:
-                next_max = max(chunk_max, ctx.context_lens[req_indices[c1]])
-                if (c1 - c0 + 1) * next_max > _DECODE_BATCH_MAX_TOKENS:
-                    break
-                chunk_max = next_max
-                c1 += 1
-            c1 = max(c1, c0 + 1)
-            rows = req_indices[c0:c1]
-            cidx = idx[c0:c1]
-            n_c = len(rows)
-            max_ctx_c = max(ctx.context_lens[i] for i in rows)
-            # Padded block tables are built once per forward (#821); padding
-            # entries point at block 0 and are masked out below. Slice to the
-            # chunk's own block span so co-scheduled long-context segments
-            # don't inflate the gather.
-            n_blocks = math.ceil(max_ctx_c / latent_cache.block_size)
-            all_latent = latent_cache.latent_caches[layer_idx][
-                kernel.block_tables[cidx][:, :n_blocks]
-            ].reshape(n_c, -1, latent_cache.latent_dim)[:, :max_ctx_c]
-            cols = mx.arange(max_ctx_c).reshape(1, -1)
-            valid_rows = cols < kernel.context_lens[cidx].astype(mx.int32).reshape(
-                -1, 1
-            )
-            all_kv_norm = mx.where(
-                valid_rows[..., None], all_latent[..., :kv_lora_rank], 0
-            )
-            all_k_pe = all_latent[..., kv_lora_rank:]
-
-            # cu_seqlens_q is already on-device from _kernel_inputs; gather the
-            # decode rows' packed start offsets instead of re-uploading them.
-            starts = mx.take(kernel.cu_seqlens_q, cidx)
-            rq_nope = mx.take(q_nope[0], starts, axis=1).transpose(1, 0, 2)[
-                :, :, None, :
-            ]
-            rq_pe = mx.take(q_pe[0], starts, axis=1).transpose(1, 0, 2)[:, :, None, :]
-
-            valid = valid_rows.reshape(n_c, 1, 1, max_ctx_c)
-            outs.append(
-                self._apply_mla_attention(
-                    rq_nope=rq_nope,
-                    rq_pe=rq_pe,
-                    all_kv_norm=all_kv_norm,
-                    k_pe=all_k_pe.reshape(n_c, 1, max_ctx_c, inner.qk_rope_head_dim),
-                    causal_mask=valid,
-                )
-            )  # [n_c, nheads, 1, v_head_dim]
-            c0 = c1
-        return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
-
-    def _decode_batch_rows(self, ctx: Any) -> list[int] | None:
-        """Request indices of the single-token decode segments worth one
-        batched absorbed pass: rows whose context fits under the padded-gather
-        cap, when enough of them batch to amortize the dispatches.  ``None``
-        for non-absorbed models (kv_b_proj attention is per-head already) or
-        when the batching gates reject.  Rows left out keep the per-segment
-        loop — one long context must not inflate the padded gather for the
-        whole batch.  Routing never marks decode rows, so every index
-        returned here is an unrouted segment wherever it's used.  The result
-        is memoized on the per-forward metadata so all layers share it."""
-        if not self._is_absorbed:
-            return None
-        meta = _mla_metadata(ctx)
-        if meta.decode_batch_rows is None:
-            cu = ctx.cu_seqlens
-            idx = [
-                i
-                for i, ctx_len in enumerate(ctx.context_lens)
-                if cu[i + 1] - cu[i] == 1 and ctx_len <= _DECODE_BATCH_MAX_CTX
-            ]
-            if len(idx) >= _DECODE_BATCH_MIN_ROWS:
-                # Ascending context order keeps each chunk's padded span tight.
-                idx.sort(key=ctx.context_lens.__getitem__)
-            else:
-                idx = []
-            meta.decode_batch_rows = idx
-        return meta.decode_batch_rows or None
-
     def _materialized_prefill(
         self,
         inner: nn.Module,
@@ -658,9 +566,8 @@ class MLAPagedAttentionWrapper(nn.Module):
         Segments with past context (chunked prefill, prefix-cache hits)
         gather their past latents from the paged cache — the scatter in
         ``__call__`` already ran — and materialize their K/V with the same
-        recipe; new tokens keep using the in-graph kv_norm/k_pe. Segments not
-        flagged in ``routed`` (decode rows, small continuation chunks) run the
-        absorbed per-segment attention instead, in packed order."""
+        recipe; new tokens keep using the in-graph kv_norm/k_pe. Decode rows
+        can share a paged dispatch alongside materialized prefill."""
         nheads = inner.num_heads
         scale = self._attention_scale()
         # Leading [1, ...] axis so the per-head weights broadcast across heads.
@@ -682,18 +589,11 @@ class MLAPagedAttentionWrapper(nn.Module):
 
         cu = ctx.cu_seqlens
         outs: list[mx.array | None] = [None] * len(ctx.context_lens)
-        # Decode rows packed next to a prefill take one batched absorbed pass
-        # instead of one SDPA dispatch each (same math as the per-segment
-        # loop), when the batching gates accept them. Unrouted rows outside
-        # the gate — decode rows over the context cap, small chunks — fall
-        # through to the per-segment absorbed loop below.
-        decode_idx = self._decode_batch_rows(ctx)
-        if decode_idx is not None:
-            dec = self._absorbed_decode_batch(
-                inner, latent_cache, layer_idx, q_nope, q_pe, ctx, decode_idx
-            )  # [d, nheads, 1, v_head_dim]
-            for j, i in enumerate(decode_idx):
-                outs[i] = dec[j].reshape(1, nheads, inner.v_head_dim)
+        batched = self._batched_decode(
+            inner, latent_cache, layer_idx, q_nope, q_pe, ctx, materialized=True
+        )
+        for i, output in batched.items():
+            outs[i] = output
         for i, ctx_len in enumerate(ctx.context_lens):  # per-request causal MHA
             s, e = cu[i], cu[i + 1]
             num_new = e - s
@@ -781,8 +681,6 @@ class MLAPagedAttentionWrapper(nn.Module):
 
         # Nope branch: embed_q absorbs q_nope into kv_lora_rank space;
         # kv_norm is shared across heads as k=v (single-head broadcast).
-        # Leading dims (none, or a request axis from _absorbed_decode_batch)
-        # are preserved.
         ctx_len = all_kv_norm.shape[-2]
         rq_nope_proj = inner.embed_q(rq_nope)
         kv = all_kv_norm.reshape(-1, 1, ctx_len, inner.kv_lora_rank)
@@ -889,11 +787,13 @@ class MLAPagedAttentionWrapper(nn.Module):
             layer_idx, _mla_metadata(ctx).slot_mapping, latent_flat
         )
 
-        # Materialized-prefill fast path (opt-in; absorbed model; routed per
-        # segment — segments with cached context only when the chunk has >= 512
-        # new tokens, decode rows never). Materializes full K/V and runs
-        # standard MHA via MLX SDPA instead of the absorbed 512-wide MQA loop
-        # (RFC #360 Phase 2); unrouted segments take the absorbed attention.
+        if self._can_use_kernel(inner, latent_cache, ctx):
+            out = self._kernel_mqa_unembed(
+                inner, latent_cache, layer_idx, q_nope, q_pe, _kernel_inputs(ctx)
+            )
+            final = out.transpose(0, 2, 1, 3).reshape(1, seq_len, -1)
+            return self._project_output(x, final)
+
         routed = self._materialized_segments(inner, ctx)
         if routed is not None:
             final = self._materialized_prefill(
@@ -919,43 +819,16 @@ class MLAPagedAttentionWrapper(nn.Module):
             mx.async_eval(latent_cache.latent_caches[layer_idx])
             return self._project_output(x, final)
 
-        # Env-gated single-pass Metal kernel fast path. Falls through
-        # to the per-request MLX SDPA loop below when the gate rejects
-        # (VLLM_METAL_MLA_KERNEL unset, wrong inner dims, non-decode,
-        # or unsupported block_size / dtype).
-        if self._can_use_kernel(inner, latent_cache, ctx):
-            final = self._kernel_fast_path_single_pass(
-                inner, latent_cache, layer_idx, q_nope, q_pe, ctx, seq_len
+        batched = self._batched_decode(
+            inner, latent_cache, layer_idx, q_nope, q_pe, ctx, materialized=False
+        )
+        outputs = [
+            batched[req_idx].reshape(1, batched[req_idx].shape[0], -1)
+            if req_idx in batched
+            else self._absorbed_segment(
+                inner, latent_cache, layer_idx, q_nope, q_pe, ctx, req_idx
             )
-            return self._project_output(x, final)
-
-        # Short-context one-token decode rows take one padded batched pass
-        # (one gather + one SDPA) instead of one SDPA dispatch each; padded
-        # columns are masked. Longer decode rows and multi-token segments
-        # keep the per-segment loop below (MiniCPM3-style kv_b_proj always
-        # loops — its attention is per-head already, not absorbed).
-        n_reqs = len(ctx.context_lens)
-        decode_idx = self._decode_batch_rows(ctx)
-        batched = (
-            self._absorbed_decode_batch(
-                inner, latent_cache, layer_idx, q_nope, q_pe, ctx, decode_idx
-            )
-            if decode_idx is not None
-            else None
-        )  # [len(decode_idx), nheads, 1, v_head_dim] in decode_idx order
-        batched_at = {i: j for j, i in enumerate(decode_idx or [])}
-
-        outputs = []
-        for req_idx in range(n_reqs):
-            j = batched_at.get(req_idx)
-            if j is not None:
-                outputs.append(batched[j].reshape(1, 1, -1))
-            else:
-                outputs.append(
-                    self._absorbed_segment(
-                        inner, latent_cache, layer_idx, q_nope, q_pe, ctx, req_idx
-                    )
-                )
-
+            for req_idx in range(len(ctx.context_lens))
+        ]
         final = mx.concatenate(outputs, axis=1) if len(outputs) > 1 else outputs[0]
         return self._project_output(x, final)

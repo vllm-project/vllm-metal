@@ -176,6 +176,7 @@ class StateFamilySpec:
 
     label: str
     supports_prefix_caching: bool
+    supports_spec_decode: bool = False
 
 
 @dataclass(frozen=True, slots=True)
