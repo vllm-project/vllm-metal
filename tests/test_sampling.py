@@ -25,6 +25,7 @@ from vllm_metal.v1.model_runner import (
 from vllm_metal.v1.sampling import Sampler, SamplingMetadata
 from vllm_metal.v1.sampling.torch_utils import make_tensor_with_pad
 from vllm_metal.v1.sampling_batch import (
+    NativeSamplingPlan,
     SamplingBatch,
     create_request_generator,
     sample_decode_tokens,
@@ -429,12 +430,12 @@ class TestV1SamplingBatch:
 
     @pytest.mark.parametrize("prompt_logprobs", [0, 1])
     def test_native_random_allows_prompt_logprobs(self, prompt_logprobs) -> None:
-        assert SamplingBatch.params_allow_native_random(
+        assert NativeSamplingPlan.select(
             [SamplingParams(temperature=0.8, prompt_logprobs=prompt_logprobs)]
         )
 
     def test_native_random_rejects_structured_outputs(self) -> None:
-        assert not SamplingBatch.params_allow_native_random(
+        assert not NativeSamplingPlan.select(
             [
                 SamplingParams(
                     temperature=0.8,
@@ -714,38 +715,39 @@ class TestV1SamplingBatch:
         assert not self._batch(
             [SamplingParams(temperature=0.0, logit_bias={1: 5.0})]
         ).can_use_native_greedy()
-        assert not self._batch(
-            [SamplingParams(temperature=0.0, min_tokens=2)]
-        ).can_use_native_greedy()
 
-    @pytest.mark.parametrize(
-        "params",
-        [
-            SamplingParams(temperature=1.0, logit_bias={1: 5.0}),
-            SamplingParams(temperature=1.0, min_tokens=2),
-        ],
-        ids=["logit-bias", "min-tokens"],
-    )
-    def test_logits_processor_controls_leave_native_random(
-        self, params: SamplingParams
+    def test_logit_bias_leaves_native_random(self) -> None:
+        params = SamplingParams(temperature=1.0, logit_bias={1: 5.0})
+        assert not NativeSamplingPlan.select([params])
+
+    @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
+    def test_min_tokens_applies_to_packed_rows_and_preserves_raw_scores(
+        self, dtype
     ) -> None:
-        assert not SamplingBatch.params_allow_native_random([params])
-
-    def test_min_tokens_leaves_native_paths_only_until_reached(self) -> None:
+        # The middle row is a bonus past the minimum. The last request's
+        # grammar allows only its two stop IDs, then a non-stop on the next row.
         params = [
-            SamplingParams(temperature=0.0, min_tokens=2),
-            SamplingParams(temperature=0.0),
+            SamplingParams(temperature=0, min_tokens=2, stop_token_ids=[0, 1]),
+            SamplingParams(
+                temperature=0,
+                min_tokens=4,
+                stop_token_ids=[1, 2],
+                structured_outputs=StructuredOutputsParams(regex="a*"),
+            ),
         ]
-        assert not SamplingBatch.params_allow_native_greedy(params, [1, 0])
-        assert not SamplingBatch.params_allow_native_random(params, [1, 0])
-        assert SamplingBatch.params_allow_native_greedy(params, [2, 0])
-        assert SamplingBatch.params_allow_native_random(params, [2, 0])
-        assert not SamplingBatch(
-            params, [[1], [1]], [[5], []], vocab_size=VOCAB_SIZE
-        ).can_use_native_greedy()
-        assert SamplingBatch(
-            params, [[1], [1]], [[5, 6], []], vocab_size=VOCAB_SIZE
-        ).can_use_native_greedy()
+        logits = mx.array(
+            [[5, 4, 1], [5, 4, 1], [-mx.inf, 2, 3], [1, 2, 3]], dtype=dtype
+        )
+        raw = logits.tolist()
+        tokens = SamplingBatch.native_sample_tokens(
+            logits,
+            params,
+            output_lengths=[1, 1],
+            row_counts=[2, 2],
+            next_native_rng_key=None,
+        )
+        assert tokens.tolist() == [2, 0, 2, 0]
+        assert logits.tolist() == raw
 
     def test_logit_bias_changes_greedy_token_for_its_row_only(self) -> None:
         logits = mx.array([[10.0, 1.0, 5.0, 1.0]] * 2, dtype=mx.float32)
@@ -840,7 +842,7 @@ class TestV1SamplingBatch:
         probs = [0.5, 0.4, 0.1]
         logits = mx.array([[float(np.log(p)) for p in probs]], dtype=mx.float32)
         params = [SamplingParams(temperature=1.0, top_p=0.55, min_p=0.25)]
-        assert SamplingBatch.params_allow_native_random(params)
+        assert NativeSamplingPlan.select(params)
 
         keys = iter([mx.random.key(seed) for seed in range(64)])
         sampled = {
@@ -975,8 +977,13 @@ class TestV1SamplingBatch:
         "mode", ["raw_logprobs", "processed_logprobs", "raw_logits", "processed_logits"]
     )
     @pytest.mark.parametrize("specific", [False, True], ids=["topk", "specific_ids"])
+    @pytest.mark.parametrize(
+        "constraint",
+        [{"allowed_token_ids": [1, 2, 3]}, {"min_tokens": 1, "stop_token_ids": [0]}],
+        ids=["allowlist", "minimum"],
+    )
     def test_full_vocab_scores_in_a_mixed_batch(
-        self, mode: str, specific: bool
+        self, mode: str, specific: bool, constraint: dict
     ) -> None:
         # Token 0 wins on raw logits but is disallowed in row 0.
         logits = mx.array([[4.0, 1.0, 3.0, 2.0], [0.0, 3.0, 2.0, 1.0]])
@@ -987,7 +994,7 @@ class TestV1SamplingBatch:
         )
         batch = SamplingBatch(
             [
-                SamplingParams(temperature=0, logprobs=-1, allowed_token_ids=[1, 2, 3]),
+                SamplingParams(temperature=0, logprobs=-1, **constraint),
                 other,
             ],
             [[1], [1]],

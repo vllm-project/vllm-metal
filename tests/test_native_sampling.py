@@ -12,7 +12,11 @@ from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 from tests.stub_runner import make_stub_runner
 from vllm_metal.metal import get_ops
-from vllm_metal.v1.sampling_batch import SamplingBatch, native_sampling_key
+from vllm_metal.v1.sampling_batch import (
+    NativeSamplingPlan,
+    SamplingBatch,
+    native_sampling_key,
+)
 
 VOCAB_SIZE = 512
 BATCH_SIZE = 4
@@ -51,12 +55,10 @@ class TestNativeRandomEligibility:
             _random_params(temperature=1.0),
         ]
 
-        assert SamplingBatch.params_allow_native_random(params)
+        assert NativeSamplingPlan.select(params)
 
     def test_empty_specific_token_list_is_eligible(self) -> None:
-        assert SamplingBatch.params_allow_native_random(
-            [_random_params(logprob_token_ids=[])]
-        )
+        assert NativeSamplingPlan.select([_random_params(logprob_token_ids=[])])
 
     @pytest.mark.parametrize(
         ("label", "params_list"),
@@ -89,7 +91,7 @@ class TestNativeRandomEligibility:
     ) -> None:
         """Masks are per row: one request must never push the whole batch
         onto the torch sampler (that serialises every decode step)."""
-        assert SamplingBatch.params_allow_native_random(params_list)
+        assert NativeSamplingPlan.select(params_list)
 
     @pytest.mark.parametrize(
         ("label", "params_list"),
@@ -108,22 +110,35 @@ class TestNativeRandomEligibility:
                 [_random_params(allowed_token_ids=[1, 2])],
             ),
             ("logit bias", [_random_params(logit_bias={1: 5.0})]),
-            ("min tokens still pending", [_random_params(min_tokens=2)]),
         ],
     )
     def test_ineligible_batches_fall_back(self, label, params_list) -> None:
-        assert not SamplingBatch.params_allow_native_random(params_list)
+        assert not NativeSamplingPlan.select(params_list)
 
     def test_bad_words_fall_back(self) -> None:
         params = _random_params()
         params._bad_words_token_ids = [[99]]
 
-        assert not SamplingBatch.params_allow_native_random([params])
+        assert not NativeSamplingPlan.select([params])
 
-    def test_min_tokens_returns_to_native_random_once_reached(self) -> None:
-        params = [_random_params(min_tokens=2), _random_params()]
-        assert not SamplingBatch.params_allow_native_random(params, [1, 0])
-        assert SamplingBatch.params_allow_native_random(params, [2, 0])
+    def test_seeded_min_tokens_window_matches_single_row_draws(self) -> None:
+        params = _random_params(min_tokens=3, stop_token_ids=[0], seed=7, top_k=2)
+        logits = mx.array([[100.0, 2.0, 1.0]] * 3)
+
+        def sample(x, length, widths=None):
+            return SamplingBatch.native_sample_tokens(
+                x,
+                [params],
+                output_lengths=[length],
+                row_counts=widths,
+                next_native_rng_key=lambda: pytest.fail(
+                    "seeded draw consumed an engine key"
+                ),
+            )
+
+        result = sample(logits, 1, [3]).tolist()
+        assert result == [sample(logits[i : i + 1], i + 1).item() for i in range(3)]
+        assert 0 not in result[:2] and result[2] == 0
 
 
 class TestTopKTopPMaskParity:
@@ -539,7 +554,7 @@ class TestMlxRandomTokens:
             _random_params(temperature=1.5, top_k=4, top_p=1.0),
             _random_params(temperature=2.0, top_k=0, top_p=1.0),
         ]
-        assert SamplingBatch.params_allow_native_random(params)
+        assert NativeSamplingPlan.select(params)
 
         greedy_row, narrow_row, wide_row = set(), set(), set()
         key = mx.random.key(1)

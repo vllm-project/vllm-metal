@@ -5,8 +5,9 @@ Pure functions: logits in, token IDs out.  No model runner state accessed.
 """
 
 import hashlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import ClassVar, Literal
 
 import mlx.core as mx
@@ -40,6 +41,135 @@ class _SamplingResult:
 
     token_ids: list[int]
     logprobs: LogprobsLists | None = None
+
+
+LogitsProcessorFn = Callable[[mx.array], mx.array]
+_StopSpan = tuple[int, int, bool, frozenset[int]]
+
+
+# Only the pending spans determine the device buffers. Reuse them across
+# steps without retaining requests, logits, or their changing output lengths.
+@lru_cache(maxsize=64)
+def _stop_mask(spans: tuple[_StopSpan, ...]) -> LogitsProcessorFn:
+    return get_ops().make_stop_token_mask(
+        [(row, width, grammar, tuple(ids)) for row, width, grammar, ids in spans]
+    )
+
+
+def min_tokens_mask(
+    requests: Iterable[tuple[SamplingParams, int]],
+    row_counts: Sequence[int] | None = None,
+) -> LogitsProcessorFn | None:
+    """Mask the pending prefix of each request, including any bonus row."""
+    spans: list[_StopSpan] = []
+    row = 0
+    for i, (sp, length) in enumerate(requests):
+        width = 1 if row_counts is None else row_counts[i]
+        if length < sp.min_tokens and sp.all_stop_token_ids:
+            pending = min(width, sp.min_tokens - length)
+            spans.append(
+                (
+                    row,
+                    pending,
+                    sp.structured_outputs is not None,
+                    frozenset(sp.all_stop_token_ids),
+                )
+            )
+        row += width
+    return _stop_mask(tuple(spans)) if spans else None
+
+
+@dataclass(frozen=True, slots=True)
+class NativeSamplingPlan:
+    """One routing decision for a sub-batch, before submitting any GPU work."""
+
+    params: Sequence[SamplingParams]
+    greedy: bool
+    has_min_tokens: bool
+
+    @classmethod
+    def select(
+        cls, params: Sequence[SamplingParams], *, allow_random: bool = True
+    ) -> "NativeSamplingPlan | None":
+        """Return None when the whole sub-batch needs the reference sampler."""
+        if not params:
+            return None
+        greedy = True
+        has_min_tokens = False
+        for sp in params:
+            if (
+                sp.frequency_penalty != 0.0
+                or sp.presence_penalty != 0.0
+                or sp.repetition_penalty != 1.0
+                or sp.num_logprobs is not None
+                or sp.allowed_token_ids
+                or sp.bad_words_token_ids
+                or sp.logit_bias
+            ):
+                return None
+            # Greedy grammar rows already have the runner's bitmask applied.
+            if sp.temperature >= GREEDY_TEMPERATURE_EPS:
+                if not allow_random or sp.structured_outputs is not None:
+                    return None
+                greedy = False
+            has_min_tokens |= sp.min_tokens > 0
+        return cls(params, greedy, has_min_tokens)
+
+    def sample(
+        self,
+        logits: mx.array,
+        *,
+        output_lengths: Sequence[int],
+        next_native_rng_key: Callable[[], mx.array] | None,
+        row_counts: Sequence[int] | None = None,
+    ) -> mx.array:
+        """Each request owns a window starting at its pre-draw output length."""
+        params = self.params
+        if len(output_lengths) != len(params):
+            raise ValueError("expected one output length per request")
+        if row_counts is not None and (
+            len(row_counts) != len(params) or min(row_counts) <= 0
+        ):
+            raise ValueError("expected one positive window width per request")
+        num_rows = len(params) if row_counts is None else sum(row_counts)
+        if logits.ndim != 2 or logits.shape[0] != num_rows:
+            raise ValueError("sampling windows must cover the packed logits")
+        if self.has_min_tokens:
+            mask = min_tokens_mask(zip(params, output_lengths, strict=True), row_counts)
+            if mask is not None:
+                logits = mask(logits)
+        if self.greedy:
+            return mlx_greedy_tokens(logits)
+
+        # Only random draws need per-position filter parameters and keys.
+        if row_counts is not None:
+            params = [
+                sp
+                for sp, width in zip(params, row_counts, strict=True)
+                for _ in range(width)
+            ]
+            output_lengths = [
+                length + offset
+                for length, width in zip(output_lengths, row_counts, strict=True)
+                for offset in range(width)
+            ]
+        row_keys = None
+        if any(sp.seed is not None for sp in params):
+            row_keys = [
+                None if sp.seed is None else native_sampling_key(sp.seed, n)
+                for sp, n in zip(params, output_lengths, strict=True)
+            ]
+        needs_engine_key = any(
+            sp.seed is None and sp.temperature >= GREEDY_TEMPERATURE_EPS
+            for sp in params
+        )
+        assert next_native_rng_key is not None
+        return SamplingBatch._native_random_tokens(
+            logits,
+            params,
+            next_native_rng_key() if needs_engine_key else None,
+            row_keys=row_keys,
+        )
 
 
 class SamplingBatch:
@@ -177,89 +307,9 @@ class SamplingBatch:
         )
 
     def can_use_native_greedy(self) -> bool:
-        """Return whether MLX argmax matches the requested sampling behavior."""
-        return self.params_allow_native_greedy(
-            self.sampling_params_list, self.output_lengths
-        )
-
-    @staticmethod
-    def params_allow_native_greedy(
-        sampling_params_list: Sequence[SamplingParams],
-        output_lengths: Sequence[int] | None = None,
-    ) -> bool:
-        """Whether MLX argmax matches *sampling_params_list* exactly.
-
-        Single source of truth for the native-greedy decision so callers that
-        gate before constructing a :class:`SamplingBatch` (e.g. the decode
-        pipeline) cannot drift from the sampling-time check.
-        ``output_lengths`` is each row's generated-token count; see
-        :meth:`_min_tokens_pending`.
-        """
-        return not SamplingBatch._min_tokens_pending(
-            sampling_params_list, output_lengths
-        ) and all(
-            sampling_params.temperature < GREEDY_TEMPERATURE_EPS
-            and sampling_params.top_k <= 0
-            and sampling_params.top_p == 1.0
-            and sampling_params.frequency_penalty == 0.0
-            and sampling_params.presence_penalty == 0.0
-            and sampling_params.repetition_penalty == 1.0
-            and sampling_params.num_logprobs is None
-            and not sampling_params.allowed_token_ids
-            and not sampling_params.bad_words_token_ids
-            and not sampling_params.logit_bias
-            for sampling_params in sampling_params_list
-        )
-
-    @staticmethod
-    def params_allow_native_random(
-        sampling_params_list: Sequence[SamplingParams],
-        output_lengths: Sequence[int] | None = None,
-    ) -> bool:
-        """Whether the native MLX sampler supports *sampling_params_list*.
-
-        Requests must use plain temperature/top-k/top-p/min-p sampling; the
-        mask is built per row, so rows may mix greedy (temperature 0) with
-        random sampling and differ in top-k/top-p/min-p. Requests with sample
-        logprobs, structured outputs, or ``logit_bias`` stay on the torch path.
-        ``output_lengths`` is as in :meth:`params_allow_native_greedy`.
-        Sync and deferred seeded keys use the row's output length before
-        sampling (see :func:`native_sampling_key`).
-        """
-        if not sampling_params_list:
-            return False
-        return not SamplingBatch._min_tokens_pending(
-            sampling_params_list, output_lengths
-        ) and all(
-            sp.frequency_penalty == 0.0
-            and sp.presence_penalty == 0.0
-            and sp.repetition_penalty == 1.0
-            and sp.num_logprobs is None
-            and sp.structured_outputs is None
-            and not sp.allowed_token_ids
-            and not sp.bad_words_token_ids
-            and not sp.logit_bias
-            for sp in sampling_params_list
-        )
-
-    @staticmethod
-    def _min_tokens_pending(
-        sampling_params_list: Sequence[SamplingParams],
-        output_lengths: Sequence[int] | None,
-    ) -> bool:
-        """Whether any row still needs vLLM's min-tokens processor.
-
-        The processor masks stop tokens only while a row has generated fewer
-        than ``min_tokens``, so rows past the minimum can sample natively
-        again. ``None`` counts every row as having generated nothing.
-        """
-        if output_lengths is None:
-            output_lengths = [0] * len(sampling_params_list)
-        return any(
-            output_length < sampling_params.min_tokens
-            for sampling_params, output_length in zip(
-                sampling_params_list, output_lengths, strict=True
-            )
+        return (
+            NativeSamplingPlan.select(self.sampling_params_list, allow_random=False)
+            is not None
         )
 
     @classmethod
@@ -270,46 +320,19 @@ class SamplingBatch:
         *,
         next_native_rng_key: Callable[[], mx.array] | None,
         output_lengths: Sequence[int],
+        row_counts: Sequence[int] | None = None,
     ) -> mx.array:
-        """Build the lazy native token graph from vocabulary-width logits.
-
-        ``output_lengths`` holds the tokens already generated per row. Each
-        seeded row draws from :func:`native_sampling_key` instead of the shared
-        step key.
-
-        The caller owns evaluation and RNG state.
-        ``next_native_rng_key`` advances the engine counter only when an unseeded
-        random row needs a draw.
-        Raises on batches neither native path admits — the caller must not
-        let those reach here.
-        """
-        if cls.params_allow_native_greedy(sampling_params_list, output_lengths):
-            return mlx_greedy_tokens(logits_2d)
-        random_eligible = cls.params_allow_native_random(
-            sampling_params_list, output_lengths
+        """Lazy draw for paths that already required native eligibility."""
+        plan = NativeSamplingPlan.select(
+            sampling_params_list, allow_random=next_native_rng_key is not None
         )
-        if next_native_rng_key is not None and random_eligible:
-            row_keys = None
-            if any(sp.seed is not None for sp in sampling_params_list):
-                row_keys = [
-                    None if sp.seed is None else native_sampling_key(sp.seed, n)
-                    for sp, n in zip(sampling_params_list, output_lengths, strict=True)
-                ]
-            needs_engine_key = any(
-                sp.seed is None and sp.temperature >= GREEDY_TEMPERATURE_EPS
-                for sp in sampling_params_list
-            )
-            return cls._native_random_tokens(
-                logits_2d,
-                sampling_params_list,
-                next_native_rng_key() if needs_engine_key else None,
-                row_keys=row_keys,
-            )
-        key_state = "live" if next_native_rng_key is not None else "absent"
-        raise RuntimeError(
-            "Deferred sampling requires a native-greedy or native-random "
-            f"eligible batch (native sample key {key_state}, random-eligible="
-            f"{random_eligible}) — gate desync."
+        if plan is None:
+            raise RuntimeError("Expected a native sampling batch — gate desync.")
+        return plan.sample(
+            logits_2d,
+            output_lengths=output_lengths,
+            row_counts=row_counts,
+            next_native_rng_key=next_native_rng_key,
         )
 
     @staticmethod
@@ -653,8 +676,11 @@ class SamplingBatch:
                 ),
                 (
                     MinTokensLogitsProcessor,
-                    self._min_tokens_pending(
-                        self.sampling_params_list, self.output_lengths
+                    any(
+                        length < sp.min_tokens
+                        for sp, length in zip(
+                            self.sampling_params_list, self.output_lengths, strict=True
+                        )
                     ),
                 ),
             )
@@ -781,24 +807,13 @@ def sample_from_logits(
     The bridged tensor aliases ``logits_2d``, so a penalized call rewrites the
     caller's array; callers pass logits they do not read again.
     """
-    if batch.can_use_native_greedy() and not batch.needs_logprobs:
-        tokens = mlx_greedy_tokens(logits_2d)
-        mx.eval(tokens)
-        if tokens.ndim == 0:
-            return _SamplingResult([int(tokens.item())])
-        return _SamplingResult(tokens.tolist())  # type: ignore[arg-type]
-
-    if (
-        next_native_rng_key is not None
-        and not batch.needs_logprobs
-        and batch.generators_are_seeded()
-        and SamplingBatch.params_allow_native_random(
-            batch.sampling_params_list, batch.output_lengths
-        )
-    ):
-        tokens = SamplingBatch.native_sample_tokens(
+    plan = NativeSamplingPlan.select(
+        batch.sampling_params_list,
+        allow_random=next_native_rng_key is not None and batch.generators_are_seeded(),
+    )
+    if plan is not None:
+        tokens = plan.sample(
             logits_2d,
-            batch.sampling_params_list,
             next_native_rng_key=next_native_rng_key,
             output_lengths=batch.output_lengths,
         )

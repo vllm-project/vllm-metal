@@ -236,6 +236,15 @@ array mla_paged_attention_primitive_fn(
     const array& block_tables, const MlaDecodePlan& plan,
     float scale, bool head_major_out);
 
+// First row, pending row count, grammar fallback, unique stop IDs.
+using StopSpan = std::tuple<int, int, bool, std::vector<int>>;
+struct StopTokenMask {
+  array spans, ids;
+  int width, required_rows, max_id;
+  array apply(const array& logits) const;
+};
+StopTokenMask make_stop_token_mask(const std::vector<StopSpan>& spans);
+
 array gumbel_sample_primitive_fn(
     const array& logits, const array& seeds, const array& positions,
     const array& temperatures, const std::optional<array>& token_ids);

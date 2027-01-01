@@ -27,9 +27,9 @@ so speculation does not change the output distribution beyond floating-point
 rounding. Higher temperatures accept fewer drafts.
 
 Requests can draft before reaching `min_tokens`, even when it equals `max_tokens`.
-The verifier suppresses stop tokens at each position below the minimum, including
-the bonus token. If a structured output grammar permits only stop tokens, the
-verifier keeps those choices available, just as the regular sampler does.
+The native sampler suppresses stop tokens at each position below the minimum,
+including the bonus token. If a grammar permits only stops, those choices remain
+available. Qwen MTP also masks stop tokens when proposing drafts.
 
 These methods currently have these Metal-specific constraints:
 

@@ -12,6 +12,7 @@ from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_metal.attention.context import clear_context, prepare_grouped
+from vllm_metal.v1.sampling_batch import LogitsProcessorFn, min_tokens_mask
 from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 
 if TYPE_CHECKING:
@@ -44,7 +45,7 @@ class TargetDependentARAdapter(Protocol):
     def forward_step(self, tokens: mx.array, hidden: mx.array) -> mx.array: ...
 
     def sample_greedy(
-        self, hidden: mx.array, mask: list[tuple[int, list[int]]] | None = None
+        self, hidden: mx.array, mask: LogitsProcessorFn | None = None
     ) -> tuple[mx.array, mx.array]:
         """Return greedy token IDs and the hidden states for the next step."""
         ...
@@ -265,7 +266,7 @@ class TargetDependentARProposer:
             return None
 
         eligible = self._controller.draft_eligible_requests(ctx)
-        pending_stop: dict[int, tuple[int, list[int]]] = {}
+        pending_stop = False
         plans: list[_DraftPlan] = []
         for req_id, state in eligible:
             if state.sampling_params.structured_outputs is not None:
@@ -278,13 +279,9 @@ class TargetDependentARProposer:
                 len(blocks) * self._block_size - position,
             )
             if k > 0:
-                params = state.sampling_params
-                remaining = params.min_tokens - state.generated_tokens
-                if remaining > 0 and params.all_stop_token_ids:
-                    pending_stop[len(plans)] = (
-                        remaining,
-                        sorted(params.all_stop_token_ids),
-                    )
+                pending_stop |= (
+                    state.generated_tokens < state.sampling_params.min_tokens
+                )
                 plans.append(_DraftPlan(req_id, seed_row, position, blocks, k))
         if not plans:
             mx.async_eval(*buffers)
@@ -294,17 +291,15 @@ class TargetDependentARProposer:
             draft_hidden, [plan.seed_row for plan in plans]
         )
 
-        def stop_mask(
-            step: int, active: Sequence[int]
-        ) -> list[tuple[int, list[int]]] | None:
-            # Rows are repacked when shorter draft plans finish.
+        def stop_mask(step: int, active: Sequence[int]) -> LogitsProcessorFn | None:
             if not pending_stop:
                 return None
-            return [
-                (row, pending_stop[i][1])
-                for row, i in enumerate(active)
-                if i in pending_stop and step < pending_stop[i][0]
-            ]
+            # Shorter plans leave the batch between draft steps.
+            states = (ctx.request_states[plans[i].req_id] for i in active)
+            return min_tokens_mask(
+                (state.sampling_params, state.generated_tokens + step)
+                for state in states
+            )
 
         tokens, step_hidden = self._adapter.sample_greedy(
             seed_hidden, stop_mask(0, range(len(plans)))

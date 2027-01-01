@@ -112,6 +112,7 @@ from vllm_metal.v1.prompt_logprobs import (
 )
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
+    NativeSamplingPlan,
     SamplingBatch,
     create_request_generator,
     native_sampling_key,
@@ -1742,7 +1743,6 @@ class MetalModelRunner:
         states_missing = False
         decode_req_ids: list[str] = []
         decode_params: list[SamplingParams] = []
-        decode_output_lengths: list[int] = []
         for req_id in cached_reqs.req_ids:
             state = self._request_states.get(req_id)
             if state is None:
@@ -1754,7 +1754,6 @@ class MetalModelRunner:
             decode_req_ids.append(req_id)
             if state.sampling_params is not None:
                 decode_params.append(state.sampling_params)
-                decode_output_lengths.append(len(state.token_ids) - state.prompt_len)
 
         capabilities = RunnerCapabilities(
             pipeline_enabled=envs.VLLM_METAL_DECODE_PIPELINE,
@@ -1783,20 +1782,13 @@ class MetalModelRunner:
             has_structured_output=scheduler_output.has_structured_output_requests,
             decode_req_ids=tuple(decode_req_ids),
         )
+        plan = NativeSamplingPlan.select(
+            decode_params, allow_random=self._native_sampling_enabled
+        )
         sampling = SamplingShape(
-            native_greedy=(
-                not states_missing
-                and SamplingBatch.params_allow_native_greedy(
-                    decode_params, decode_output_lengths
-                )
-            ),
-            native_random=(
-                self._native_sampling_enabled
-                and not states_missing
-                and SamplingBatch.params_allow_native_random(
-                    decode_params, decode_output_lengths
-                )
-            ),
+            native_greedy=not states_missing
+            and (not decode_req_ids or (plan is not None and plan.greedy)),
+            native_random=not states_missing and plan is not None and not plan.greedy,
         )
         return self._decode_pipeline.evaluate_gate(capabilities, step, sampling)
 

@@ -89,3 +89,60 @@ kernel void gumbel_sample(
         }
     }
 }
+
+// Preserve a shared logits buffer (including views of a larger model step).
+kernel void copy_logits(
+    const device ushort* src [[buffer(0)]],
+    device ushort* dst [[buffer(1)]],
+    constant ulong& words [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    ulong base = ulong(i) * 4;
+    if (base + 4 <= words) {
+        reinterpret_cast<device packed_ushort4*>(dst)[i] =
+            reinterpret_cast<const device packed_ushort4*>(src)[i];
+    } else {
+        for (ulong j = base; j < words; ++j) dst[j] = src[j];
+    }
+}
+
+// A span covers just the pending prefix of one request's logits window.
+// One SIMD group handles one row. The common path touches only the stop IDs.
+#define MASK_STOPS_ARGS(T) \
+    device T* logits [[buffer(0)]], \
+    const device int4* spans [[buffer(1)]], \
+    const device int* ids [[buffer(2)]], \
+    constant uint& vocab [[buffer(3)]], \
+    uint2 group [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_simdgroup]]
+
+template <typename T>
+kernel void mask_stops(MASK_STOPS_ARGS(T)) {
+    int4 span = spans[group.x];  // first row, width, ID offset, signed count
+    if (group.y >= uint(span.y)) return;
+    device T* row = logits + size_t(uint(span.x) + group.y) * vocab;
+    const device int* stops = ids + span.z;
+    uint count = abs(span.w);
+    bool restore = false;
+    if (span.w < 0) {
+        // A grammar may leave only stops. Count before overwriting so the
+        // finite stop scores can stay in place without a second scatter.
+        uint available = 0;
+        for (uint i = lane; i < vocab; i += 32)
+            available += float(row[i]) != -INFINITY;
+        uint blocked = 0;
+        for (uint i = lane; i < count; i += 32)
+            blocked += float(row[stops[i]]) != -INFINITY;
+        restore = simd_sum(available) == simd_sum(blocked);
+        simdgroup_barrier(mem_flags::mem_device);
+    }
+    for (uint i = lane; i < count; i += 32) {
+        int id = stops[i];
+        if (!restore || !isfinite(float(row[id])))
+            row[id] = T(-INFINITY);
+    }
+}
+
+template [[host_name("mask_stops_half")]] kernel void mask_stops<half>(MASK_STOPS_ARGS(half));
+template [[host_name("mask_stops_bfloat16_t")]] kernel void mask_stops<bfloat>(MASK_STOPS_ARGS(bfloat));
+template [[host_name("mask_stops_float")]] kernel void mask_stops<float>(MASK_STOPS_ARGS(float));
+#undef MASK_STOPS_ARGS

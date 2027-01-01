@@ -8,11 +8,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 import mlx.core as mx
-import msgspec
-from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS, SamplingBatch
+from vllm_metal.v1.sampling_batch import NativeSamplingPlan
 from vllm_metal.v1.spec_decode.mtp.qwen import is_qwen_mtp
 
 if TYPE_CHECKING:
@@ -20,21 +18,6 @@ if TYPE_CHECKING:
 
     from vllm_metal.v1.model_runner import RequestState
     from vllm_metal.v1.spec_decode.proposer import ProposeContext
-
-
-_GREEDY = SamplingParams(temperature=0.0)
-
-
-def _min_tokens_satisfied(params: SamplingParams) -> SamplingParams:
-    """Copy of ``params`` whose minimum counts as already reached.
-
-    Verification replicates the min-tokens processor's stop-token masking on
-    the logits itself, so the native sampler must not refuse a row for a
-    pending minimum that has already been masked for.
-    """
-    if not params.min_tokens:
-        return params
-    return msgspec.structs.replace(params, min_tokens=0)
 
 
 def is_supported_hybrid_spec_method(
@@ -263,49 +246,29 @@ class SpeculativeDecodeController:
                     f"metadata: {req_id!r} != {segment.req_id!r}"
                 )
 
-        self._validate_sampling(decode_reqs)
-
-        rows: list[int] = []
-        row_params: list[SamplingParams] = []
-        output_lengths: list[int] = []
-        pending_stop: list[tuple[int, list[int], bool]] = []
-        for (_, state), segment in zip(decode_reqs, decode_segments, strict=True):
-            num_rows = segment.num_query_tokens
-            rows += range(segment.start_row, segment.start_row + num_rows)
-            params = state.sampling_params
-            # A greedy request may carry a grammar. The logits already have its
-            # mask, but the native random check would refuse the batch.
-            is_greedy = params.temperature < GREEDY_TEMPERATURE_EPS
-            native_params = _GREEDY if is_greedy else _min_tokens_satisfied(params)
-            pending = params.min_tokens - state.generated_tokens
-            if pending > 0 and params.all_stop_token_ids:
-                stop_ids = sorted(params.all_stop_token_ids)
-                structured = params.structured_outputs is not None
-                for j in range(min(pending, num_rows)):
-                    pending_stop.append((len(row_params) + j, stop_ids, structured))
-            row_params += [native_params] * num_rows
-            output_lengths += range(
-                state.generated_tokens, state.generated_tokens + num_rows
-            )
-        # Index both axes at once: `logits[0]` alone copies the whole step.
-        # Undrafted rows between windows need a gather.
-        is_contiguous = rows == list(range(rows[0], rows[0] + len(rows)))
-        row_index = slice(rows[0], rows[-1] + 1) if is_contiguous else mx.array(rows)
-        verify_logits = logits[0, row_index]
-        for row, stop_ids, structured in pending_stop:
-            if not structured:
-                verify_logits[row, stop_ids] = -mx.inf
-                continue
-            # Match MinTokensLogitsProcessor when the grammar permits only stops.
-            stops = verify_logits[row, stop_ids]
-            verify_logits[row, stop_ids] = -mx.inf
-            restore = mx.all(mx.isneginf(verify_logits[row])) & mx.isfinite(stops)
-            verify_logits[row, stop_ids] = mx.where(restore, stops, -mx.inf)
-        target_tokens = SamplingBatch.native_sample_tokens(
-            verify_logits,
-            row_params,
+        plan = self._validate_sampling(decode_reqs)
+        # Slice whole windows when adjacent. Only gaps left by undrafted
+        # requests need a gather and an explicit list of row indices.
+        first = decode_segments[0].start_row
+        widths = [segment.num_query_tokens for segment in decode_segments]
+        end = first
+        for segment in decode_segments:
+            if segment.start_row != end:
+                indices = [
+                    i
+                    for seg in decode_segments
+                    for i in range(seg.start_row, seg.start_row + seg.num_query_tokens)
+                ]
+                packed = logits[0, mx.array(indices)]
+                break
+            end += segment.num_query_tokens
+        else:
+            packed = logits[0, first:end]
+        target_tokens = plan.sample(
+            packed,
             next_native_rng_key=self._next_native_rng_key,
-            output_lengths=output_lengths,
+            output_lengths=[state.generated_tokens for _, state in decode_reqs],
+            row_counts=widths,
         )
         mx.eval(target_tokens)
         flat_target_tokens: list[int] = target_tokens.tolist()  # type: ignore[assignment]
@@ -330,12 +293,7 @@ class SpeculativeDecodeController:
         request_state: _SpecDecodeRequestStateLike,
         sampled_ids: Sequence[int],
     ) -> bool:
-        """Whether the request continues and its drafts can be verified.
-
-        ``min_tokens`` does not block drafting: :meth:`verify` replicates the
-        min-tokens processor's stop-token masking on pending rows, so drafting
-        below the minimum stays exact.
-        """
+        """Whether the request continues and its drafts can be verified."""
         # Sampling updates the output count before the scheduler retires a request.
         sampling_params = request_state.sampling_params
         max_tokens = sampling_params.max_tokens
@@ -349,7 +307,12 @@ class SpeculativeDecodeController:
             token in (sampling_params.stop_token_ids or ()) for token in sampled_ids
         ):
             return False
-        return self._can_verify(request_state)
+        return (
+            NativeSamplingPlan.select(
+                [sampling_params], allow_random=self._next_native_rng_key is not None
+            )
+            is not None
+        )
 
     def draft_eligible_requests(
         self,
@@ -379,31 +342,22 @@ class SpeculativeDecodeController:
 
         return eligible
 
-    def _can_verify(self, request_state: _SpecDecodeRequestStateLike) -> bool:
-        """Verification applies the minimum before native sampling."""
-        sampling_params = [_min_tokens_satisfied(request_state.sampling_params)]
-        output_lengths = [request_state.generated_tokens]
-        return SamplingBatch.params_allow_native_greedy(
-            sampling_params, output_lengths
-        ) or (
-            self._next_native_rng_key is not None
-            and SamplingBatch.params_allow_native_random(
-                sampling_params, output_lengths
-            )
-        )
-
     def _validate_sampling(
         self,
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
-    ) -> None:
-        for _, request_state in decode_reqs:
-            if not self._can_verify(request_state):
-                raise NotImplementedError(
-                    "Speculative decode verification on Metal supports greedy "
-                    "requests and, with native sampling, temperature, top-k, "
-                    "top-p and min-p. It does not support penalties, token "
-                    "constraints, sample logprobs, or logit_bias."
-                )
+    ) -> NativeSamplingPlan:
+        plan = NativeSamplingPlan.select(
+            [state.sampling_params for _, state in decode_reqs],
+            allow_random=self._next_native_rng_key is not None,
+        )
+        if plan is None:
+            raise NotImplementedError(
+                "Speculative decode verification on Metal supports greedy "
+                "requests and, with native sampling, temperature, top-k, "
+                "top-p and min-p. It does not support penalties, token "
+                "constraints, sample logprobs, or logit_bias."
+            )
+        return plan
 
 
 __all__ = [

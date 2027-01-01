@@ -446,18 +446,17 @@ def test_min_tokens_masks_stop_tokens_in_drafts() -> None:
     state = _request(
         prompt, [0, 1], min_tokens=3, generated_tokens=0, stop_token_ids=(5,)
     )
-    hidden = _hidden(21, seed=7)
-
     out = proposer.propose(
         _ctx(
-            hidden=hidden[20:21],
-            requests={"r0": state},
-            decode=[("r0", (), [17])],
+            hidden=_hidden(2, seed=7),
+            requests={"short": _request(prompt, [2, 3]), "r0": state},
+            decode=[("short", (), [17]), ("r0", (), [17])],
+            draft_caps={"short": 1, "r0": K},
         )
     )
 
-    # One token is committed. Only the first two drafts are below the minimum.
-    assert _drafts_of(out) == {"r0": [7, 7, 5]}
+    # r0 moves to row zero on step two, then reaches its minimum on step three.
+    assert _drafts_of(out) == {"short": [5], "r0": [7, 7, 5]}
 
 
 @pytest.mark.parametrize(

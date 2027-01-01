@@ -237,8 +237,6 @@ class TestSpecDecodePolicy:
         assert not controller.can_draft(state, [1])
 
     def test_min_tokens_request_is_draft_eligible_before_the_minimum(self) -> None:
-        """min_tokens no longer blocks drafting: verify replicates the
-        processor's stop-token masking, so drafting below the minimum is exact."""
         params = SamplingParams(temperature=0.0, min_tokens=2)
         controller = SpeculativeDecodeController()
         pending = SimpleNamespace(sampling_params=params, generated_tokens=1)
@@ -578,12 +576,23 @@ class TestVerifySpecDecode:
                 )
 
     @pytest.mark.parametrize("greedy_row", [0, 1], ids=["row-between", "row-before"])
+    @pytest.mark.parametrize("min_tokens", [0, 7])
     def test_seeded_drafts_emit_the_tokens_of_undrafted_decode(
-        self, greedy_row: int
+        self, greedy_row: int, min_tokens: int
     ) -> None:
-        params = SamplingParams(temperature=0.8, top_k=12, top_p=0.95, seed=7)
+        params = SamplingParams(
+            temperature=0.8,
+            top_k=12,
+            top_p=0.95,
+            seed=7,
+            min_tokens=min_tokens,
+            stop_token_ids=[0],
+        )
         state = SimpleNamespace(sampling_params=params, generated_tokens=5)
         logits = mx.random.normal((1, 7, 64), key=mx.random.key(3))
+        # The stop becomes eligible partway through the second window.
+        if min_tokens:
+            logits[0, 3:, 0] = 100.0
         undrafted = [
             SamplingBatch.native_sample_tokens(
                 logits[0, 3 + i : 4 + i],
@@ -611,6 +620,8 @@ class TestVerifySpecDecode:
         )
 
         assert output == [greedy, undrafted[:3]]
+        if min_tokens:
+            assert output[1].index(0) == min_tokens - state.generated_tokens
 
     def test_copies_only_the_window_rows(self) -> None:
         # The same step can carry gigabytes of prefill logits.

@@ -3507,23 +3507,10 @@ class TestPipelineGateSpecDecodeDerivation:
         assert decision.reason == "non-native sampling"
 
     @pytest.mark.parametrize("temperature", [0.0, 0.7])
-    @pytest.mark.parametrize(
-        ("token_ids", "expected_eligible", "expected_reason"),
-        [
-            ([1, 7], False, "non-native sampling"),
-            ([1, 7, 8], True, "eligible"),
-        ],
-        ids=["min-tokens-pending", "min-tokens-reached"],
-    )
-    def test_min_tokens_blocks_pipeline_only_until_reached(
-        self,
-        temperature: float,
-        token_ids: list[int],
-        expected_eligible: bool,
-        expected_reason: str,
+    def test_pending_min_tokens_can_use_decode_pipeline(
+        self, temperature: float
     ) -> None:
-        # Stop tokens stay masked on the torch sampler until the request
-        # has generated min_tokens outputs.
+        token_ids = [1, 7]
         runner = self._runner(drafter=None)
         runner._native_sampling_enabled = True
         runner._request_states = {
@@ -3531,7 +3518,7 @@ class TestPipelineGateSpecDecodeDerivation:
                 token_ids=token_ids,
                 prompt_len=1,
                 sampling_params=SamplingParams(
-                    temperature=temperature, seed=7, min_tokens=2
+                    temperature=temperature, seed=7, min_tokens=2, stop_token_ids=[3]
                 ),
                 generator=None,
                 generated_tokens=len(token_ids) - 1,
@@ -3541,8 +3528,7 @@ class TestPipelineGateSpecDecodeDerivation:
 
         decision = runner._evaluate_pipeline_gate(scheduler_output)
 
-        assert decision.eligible is expected_eligible
-        assert decision.reason == expected_reason
+        assert decision.eligible
 
     @pytest.mark.parametrize("temperature", [0.0, 0.7])
     def test_logit_bias_blocks_pipeline(self, temperature: float) -> None:
@@ -4984,7 +4970,7 @@ class TestRequestAdmission:
         assert "r" not in runner._awaiting_readmission
 
     def _seeded_chunked_prefill(
-        self, monkeypatch: pytest.MonkeyPatch, *, deferred: bool
+        self, monkeypatch: pytest.MonkeyPatch, *, deferred: bool, min_tokens: int = 0
     ) -> tuple[mr.MetalModelRunner, list[int]]:
         monkeypatch.setenv("VLLM_METAL_DECODE_PIPELINE", str(int(deferred)))
         monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **k: None)
@@ -4999,13 +4985,21 @@ class TestRequestAdmission:
             runner,
             "_target_forward",
             lambda input_ids, **kwargs: mr.TargetModelForwardOutput(
-                logits=mx.zeros((*input_ids.shape, 512))
+                logits=mx.broadcast_to(
+                    mx.array([100.0 if min_tokens else 0.0] + [0.0] * 511),
+                    (*input_ids.shape, 512),
+                )
             ),
         )
         new_req = self._new_req(
             [1, 2, 3, 4],
             num_computed_tokens=0,
-            sampling_params=SamplingParams(temperature=0.8, seed=42),
+            sampling_params=SamplingParams(
+                temperature=0.8,
+                seed=42,
+                min_tokens=min_tokens,
+                stop_token_ids=[0] if min_tokens else None,
+            ),
         )
         runner.execute_model(self._scheduler_output(new_req, 2))
         assert not runner._decode_pipeline.step_eligible
@@ -5069,15 +5063,18 @@ class TestRequestAdmission:
         assert streams[0] == streams[1]
         assert len(set(streams[0])) > 1
 
+    @pytest.mark.parametrize("min_tokens", [0, 2, 3])
     def test_seeded_deferred_decode_matches_sync_after_preemption(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, min_tokens: int
     ) -> None:
         """Recompute may reset the phase counter, but must preserve seed positions."""
         sync_runner, expected = self._seeded_chunked_prefill(
-            monkeypatch, deferred=False
+            monkeypatch, deferred=False, min_tokens=min_tokens
         )
         expected.extend(self._seeded_decode_tokens(sync_runner, 7, deferred=False))
-        runner, tokens = self._seeded_chunked_prefill(monkeypatch, deferred=True)
+        runner, tokens = self._seeded_chunked_prefill(
+            monkeypatch, deferred=True, min_tokens=min_tokens
+        )
         tokens.extend(self._seeded_decode_tokens(runner, 1, deferred=True))
 
         # Preempt with a pending token that the scheduler discards.
@@ -5119,6 +5116,10 @@ class TestRequestAdmission:
         assert tokens == expected
         assert state.token_ids[4:] == tokens
         assert state.generated_tokens == len(tokens)
+        if min_tokens:
+            # Two outputs survived preemption. Resumed prefill must use this
+            # committed count even before generated_tokens is restored.
+            assert tokens.index(0) == min_tokens
         assert len(set(tokens)) > 1
 
     @pytest.mark.parametrize(

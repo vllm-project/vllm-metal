@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
     from vllm_metal.attention.caches.storage import KVCacheStorage
     from vllm_metal.v1.model_runner import MetalModelRunner
+    from vllm_metal.v1.sampling_batch import LogitsProcessorFn
 
 logger = init_logger(__name__)
 
@@ -59,6 +60,8 @@ class QwenMTPAdapter:
         self._offset_caches = [OffsetCache(0) for _ in drafter.layers]
         self._compiled_fuse = mx.compile(self._fuse_inputs)
         self._compiled_greedy = mx.compile(self._greedy_eager)
+        # Keep request-specific masks outside the projection's trace cache.
+        self._compiled_head = mx.compile(self._drafter._lm_head_fn)
 
     def kv_specs(self, block_size: int, dtype: mx.Dtype) -> dict[str, KVCacheSpec]:
         return {
@@ -120,15 +123,17 @@ class QwenMTPAdapter:
         return h[0]
 
     def sample_greedy(
-        self, hidden: mx.array, mask: list[tuple[int, list[int]]] | None = None
+        self, hidden: mx.array, mask: LogitsProcessorFn | None = None
     ) -> tuple[mx.array, mx.array]:
         # Only sampled rows need the final norm, including for draft feedback.
         hidden = self._drafter.norm(hidden)
-        if mask:
-            logits = self._drafter._lm_head_fn(hidden)
-            for row, stop_ids in mask:
-                logits[row, stop_ids] = -mx.inf
-            return mx.argmax(logits, axis=-1).astype(mx.int32), hidden
+        if mask is not None:
+            head = (
+                self._compiled_head
+                if _uses_compiled(hidden)
+                else self._drafter._lm_head_fn
+            )
+            return mx.argmax(mask(head(hidden)), axis=-1).astype(mx.int32), hidden
         greedy = self._compiled_greedy if _uses_compiled(hidden) else self._greedy_eager
         return greedy(hidden), hidden
 
