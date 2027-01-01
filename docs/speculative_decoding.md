@@ -43,6 +43,7 @@ These methods currently have these Metal-specific constraints:
 ## Hybrid GDN targets
 
 N-gram and [Qwen3.5 MTP](#qwen35-mtp) support text-only hybrid GDN targets.
+Dense Qwen3.5 text targets also support experimental [DFlash2](dflash.md#experimental-hybrid-qwen35-with-dflash2).
 
 - The verification forward runs the draft span through the same paged kernels
   as plain decode — full-attention layers take the extra query rows, and the

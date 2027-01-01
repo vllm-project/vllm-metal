@@ -28,7 +28,7 @@ def make_cache(dtype=mx.float16, *, block_size=16):
         _config(),
         hidden_size=64,
         head_dim=64,
-        max_position_embeddings=64,
+        max_position_embeddings=max(64, block_size + 16),
         block_size=16,
     )
     model = DFlashModel(cfg)
@@ -73,14 +73,14 @@ def make_cache(dtype=mx.float16, *, block_size=16):
         dflash_spec(model, embed=embed, project=embed.as_linear),
         storage,
         names[1:],
-        max_model_len=64,
+        max_model_len=cfg.max_position_embeddings,
     )
     return model, embed, cache
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 @pytest.mark.parametrize("poison", [False, True])
-@pytest.mark.parametrize("block_size", [8, 16, 32])
+@pytest.mark.parametrize("block_size", [8, 16, 32, 544])
 @pytest.mark.parametrize("num_draft_tokens", [1, 3, 15])
 def test_compiled_ragged_blocks_rejection_and_page_reuse(
     dtype, poison, block_size, num_draft_tokens

@@ -11,9 +11,12 @@ import pytest
 from vllm import SamplingParams
 from vllm.sampling_params import StructuredOutputsParams
 
+from tests.stub_runner import initialize_hybrid_runtime, make_gdn_hybrid_plan
 from tests.test_dflash import _torch_forward
 from tests.test_dflash_paged import make_cache
 from tests.test_dspark_paged import make_cache as make_dspark_cache
+from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+from vllm_metal.v1.cache_policy import ModelCachePolicy
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.block.dflash import dflash_spec
@@ -863,3 +866,38 @@ def test_prefix_hit_beyond_draft_context_stays_target_only(proposer, start):
     assert not proposer._valid_ends
     for actual, expected in zip(proposer.cache.storage.buffers, before, strict=True):
         np.testing.assert_array_equal(np.array(actual), expected)
+
+
+def test_hybrid_draft_group_skips_recurrent_tables():
+    _, _, cache = make_cache()
+    proposer = BlockDraftProposer(
+        cache.spec, num_draft_tokens=3, controller=SpeculativeDecodeController()
+    )
+    plan = make_gdn_hybrid_plan(
+        4,
+        [1, 3],
+        conv_kernel_dim=2,
+        conv_dim=4,
+        num_v_heads=1,
+        value_head_dim=4,
+        key_head_dim=32,
+    )
+    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float16)
+    config = initialize_hybrid_runtime(
+        runtime,
+        8,
+        block_size=16,
+        num_kv_heads=2,
+        draft_layer_names=proposer.layer_names,
+    )
+    indices = runtime.kv_scheduler_group_indices()
+    assert indices[-1] == len(config.kv_cache_groups) - 1
+    assert set(indices).isdisjoint(runtime.state_scheduler_group_indices())
+    runner = SimpleNamespace(
+        _drafter=proposer,
+        is_hybrid=True,
+        model_config=SimpleNamespace(max_model_len=64),
+        _paged_scheduler_group_indices=indices,
+    )
+    ModelCachePolicy(runner, None)._bind_drafter(runtime.storage, config, block_size=16)
+    assert proposer._group_indices == (len(indices) - 1,)

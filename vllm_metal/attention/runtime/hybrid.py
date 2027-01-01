@@ -14,7 +14,12 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    MambaSpec,
+    MLAAttentionSpec,
+)
 
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
@@ -113,6 +118,17 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             i
             for i, group in enumerate(config.kv_cache_groups)
             if any(name in attention_names for name in group.layer_names)
+        )
+        # Keep target ordinals stable and retain draft-only attention pages
+        # in the request's compact KV tables. State pages travel separately.
+        self._scheduler_group_indices += tuple(
+            i
+            for i, group in enumerate(config.kv_cache_groups)
+            if i not in self._scheduler_group_indices
+            and any(
+                isinstance(self.storage.specs[name], AttentionSpec)
+                for name in group.layer_names
+            )
         )
         self._group_block_sizes = tuple(
             config.kv_cache_groups[i].block_size for i in self._scheduler_group_indices

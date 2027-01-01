@@ -22,7 +22,7 @@ vllm serve mlx-community/Qwen3-4B-4bit \
 ```
 
 Requests with penalties, token constraints, or sample logprobs are not drafted
-and use ordinary target sampling. The current serving path requires a
+and use ordinary target sampling. This pair requires a
 single-device Qwen3 text target, matching FP16 or BF16 target/draft activation
 precision, and a native cache block size (8, 16, or 32).
 LoRA, TurboQuant, and KV offloading fail explicitly. Remove
@@ -30,6 +30,39 @@ LoRA, TurboQuant, and KV offloading fail explicitly. Remove
 the Metal offloader does not support restoring the target and draft cache groups.
 For this checkpoint, the configured maximum draft width may be 1–15. Near the context limit,
 requests continue with target-only decoding when a complete block cannot fit.
+
+## Experimental hybrid Qwen3.5 with DFlash2
+
+Dense Qwen3.5 text targets can use a matching `DFlash2DraftModel` checkpoint.
+The local 4B test used the following vLLM engine settings.
+
+```python
+from vllm import LLM
+
+llm = LLM(
+    model="mlx-community/Qwen3.5-4B-4bit",
+    language_model_only=True,
+    max_model_len=1024,
+    max_num_seqs=2,
+    max_num_batched_tokens=1024,
+    enable_prefix_caching=True,
+    async_scheduling=False,
+    mamba_ssm_cache_dtype="float32",
+    kv_cache_memory_bytes=288 * 1024**2,
+    speculative_config={
+        "method": "dflash",
+        "model": "vllm/Qwen3.5-4B-DFlash2",
+        "num_speculative_tokens": 3,
+    },
+)
+```
+
+The scheduler can allocate large pages to accommodate recurrent state.
+The drafter writes to physical token slots and translates each attention
+page into kernel blocks for reads. For example, a 544-token page maps to
+17 blocks of 32 tokens. On rejection, the [hybrid GDN verifier](speculative_decoding.md#hybrid-gdn-targets)
+restores the accepted state and the drafter commits only verified target features.
+This path excludes Qwen3.5 MoE, multimodal inputs, and first-generation DFlash.
 
 ## Choose draft widths by batch size
 

@@ -853,7 +853,8 @@ class MetalPlatform(Platform):
                     # Partial acceptance requires recurrent-state rollback.
                     raise NotImplementedError(
                         "Speculative decoding on hybrid models on Metal is "
-                        "implemented for the ngram method and Qwen3.5 MTP on "
+                        "implemented for the ngram method, Qwen3.5 MTP and "
+                        "dense Qwen3.5 DFlash2 on "
                         "GDN-family targets only; this configuration pairs "
                         f"method {spec_method!r} with the "
                         f"{state_family.label!r} state family."
