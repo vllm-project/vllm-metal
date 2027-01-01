@@ -59,9 +59,11 @@ def run_engine(args):
         max_num_batched_tokens=256,
         block_size=16,
         gpu_memory_utilization=args.gpu_memory_utilization,
+        # Let the scheduler size hybrid state and MTP KV groups together.
         num_gpu_blocks_override=(
             None
-            if getattr(args, "reference_backend", "mlx-lm") == "mlx-vlm"
+            if args.method == "mtp"
+            or getattr(args, "reference_backend", "mlx-lm") == "mlx-vlm"
             else 1 + 64 * max(args.batch_size)
         ),
         enable_prefix_caching=False,
@@ -92,9 +94,14 @@ def run_engine(args):
         runner._drafter.propose = observe_width
 
     def record(req_id, row, token, kind, query_tokens):
-        decision = score_token(
-            np.array(row.astype(mx.float32)), token, top_k=args.top_k
-        )
+        scores = np.array(row.astype(mx.float32))
+        if len(records[req_id]) < args.min_tokens:
+            stops = runner._request_states[req_id].sampling_params.all_stop_token_ids
+            if token in stops:
+                raise AssertionError("Emitted a stop token below min_tokens")
+            # score_token requires finite logits. Rank only eligible candidates.
+            scores[list(stops)] = np.finfo(scores.dtype).min
+        decision = score_token(scores, token, top_k=args.top_k)
         records[req_id].append(decision["top_logprobs"])
         if args.audit_continuations:
             decision.update(kind=kind, query_tokens=query_tokens)
@@ -156,7 +163,10 @@ def run_engine(args):
                 results = llm.generate(
                     [{"prompt_token_ids": r["input_ids"]} for r in refs],
                     SamplingParams(
-                        temperature=0, max_tokens=args.max_tokens, ignore_eos=True
+                        temperature=0,
+                        min_tokens=args.min_tokens,
+                        max_tokens=args.max_tokens,
+                        ignore_eos=True,
                     ),
                     use_tqdm=False,
                 )
@@ -263,6 +273,7 @@ def run(args) -> bool:
             args.max_tokens,
             args.top_k,
             reference_backend=getattr(args, "reference_backend", "mlx-lm"),
+            min_tokens=args.min_tokens,
         )
         (args.output_dir / "native.json").write_text(json.dumps(reference))
         return True
@@ -304,6 +315,7 @@ def run(args) -> bool:
                 "dspark_draft_topk": args.dspark_draft_topk,
                 "dspark_draft_quantization": args.dspark_draft_quantization,
                 "max_tokens": args.max_tokens,
+                "min_tokens": args.min_tokens,
                 "top_k": args.top_k,
                 "batch_sizes": args.batch_size,
                 "draft_schedule": args.draft_schedule,

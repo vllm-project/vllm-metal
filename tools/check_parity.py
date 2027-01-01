@@ -45,6 +45,7 @@ def mlx_generate(
     top_k: int | None = None,
     trust_remote_code: bool = False,
     reference_backend: str = "mlx-lm",
+    min_tokens: int = 0,
 ) -> list[dict]:
     import mlx.core as mx
     import numpy as np
@@ -80,6 +81,19 @@ def mlx_generate(
         model, tokenizer = load(
             model_path, tokenizer_config={"trust_remote_code": trust_remote_code}
         )
+        eos_ids = []
+        if min_tokens:
+            # The text config and tokenizer can name different EOS tokens.
+            from vllm import SamplingParams
+            from vllm.transformers_utils.config import try_get_generation_config
+
+            config = try_get_generation_config(model_path, trust_remote_code)
+            params = SamplingParams(ignore_eos=True)
+            params.update_from_generation_config(
+                config.to_diff_dict() if config is not None else {},
+                tokenizer.eos_token_id,
+            )
+            eos_ids = list(params.all_stop_token_ids)
     results = []
     for prompt in prompts:
         input_ids = tokenizer.encode(prompt)
@@ -100,11 +114,18 @@ def mlx_generate(
                 top_p=1.0,
             )
         else:
+
+            def mask_eos(history, logits, prompt_ids=input_ids):
+                if history.size - len(prompt_ids) < min_tokens:
+                    logits[:, eos_ids] = -mx.inf
+                return logits
+
             steps = generate_step(
                 mx.array(input_ids),
                 model,
                 max_tokens=max_tokens,
                 sampler=make_sampler(temp=0),
+                logits_processors=[mask_eos] if eos_ids else None,
             )
         for token, logprobs in steps:
             tokens.append(int(token))
@@ -246,15 +267,10 @@ def check_parity(
     speculative_config: dict | None = None,
     reference_backend: str = "mlx-lm",
     reference_model: str | None = None,
-    check_draft_budget: bool = False,
 ) -> bool:
     """Generate one reference, then compare every request batch size on one server."""
     if not prompts or not batch_sizes or min(batch_sizes) < 1:
         raise ValueError("Prompts and positive request batch sizes are required.")
-    if check_draft_budget and (not speculative_config or max_tokens < 3):
-        raise ValueError(
-            "Draft budget check requires speculation and at least 3 tokens."
-        )
     output_dir = output_dir or Path(tempfile.mkdtemp(prefix="metal-parity-"))
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"Artifacts: {output_dir.resolve()}", flush=True)
@@ -347,57 +363,7 @@ def check_parity(
                     file=output,
                 )
             passed &= matched
-            if check_draft_budget and matched and size == batch_sizes[0]:
-                # Top-k logprobs disable MLX drafting. Replay one prompt without
-                # them and forbid its first decode token after prefill.
-                _check_draft_budget(
-                    base_url, model, reference[0], max_tokens, outputs[0]["tokens"][1]
-                )
     return passed
-
-
-def _check_draft_budget(
-    base_url: str, model: str, prompt: dict, max_tokens: int, stop_id: int
-) -> None:
-    from prometheus_client.parser import text_string_to_metric_families
-
-    def draft_count() -> float:
-        with urllib.request.urlopen(
-            base_url.removesuffix("/v1") + "/metrics", timeout=5
-        ) as response:
-            metrics = response.read().decode()
-        return sum(
-            sample.value
-            for family in text_string_to_metric_families(metrics)
-            for sample in family.samples
-            if sample.name == "vllm:spec_decode_num_draft_tokens_total"
-        )
-
-    before = draft_count()
-    (result,) = http_generate(
-        base_url,
-        model,
-        [prompt],
-        max_tokens,
-        min_tokens=max_tokens,
-        stop_token_ids=[stop_id],
-    )
-    tokens = result["tokens"]
-    if len(tokens) != max_tokens or stop_id in tokens:
-        raise AssertionError(
-            f"Expected {max_tokens} tokens excluding {stop_id}, got {tokens}"
-        )
-    # The metrics update can follow the HTTP response.
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        drafted = draft_count() - before
-        if drafted > 0:
-            print(
-                f"Generated {max_tokens} tokens with {drafted:g} drafts below min_tokens"
-            )
-            return
-        time.sleep(0.25)
-    raise AssertionError("No drafts observed below min_tokens")
 
 
 def http_generate(
@@ -407,9 +373,6 @@ def http_generate(
     max_tokens: int,
     top_k: int | None = None,
     batch_size: int = 1,
-    *,
-    min_tokens: int = 0,
-    stop_token_ids: list[int] | None = None,
 ) -> list[dict]:
     """Submit prompt batches sequentially to one server, preserving input order."""
     if not reference or batch_size < 1:
@@ -434,8 +397,6 @@ def http_generate(
                     "presence_penalty": 0.0,
                     "frequency_penalty": 0.0,
                     "max_tokens": max_tokens,
-                    "min_tokens": min_tokens,
-                    "stop_token_ids": stop_token_ids or [],
                     "ignore_eos": True,
                     "logprobs": top_k,
                     "return_token_ids": True,
@@ -513,6 +474,12 @@ def main() -> None:
     )
     parser.add_argument("--max-tokens", type=int, default=10)
     parser.add_argument(
+        "--min-tokens",
+        type=int,
+        default=0,
+        help="Suppress EOS below this length for --method parity",
+    )
+    parser.add_argument(
         "--top-k",
         type=int,
         help="Accept mutual top-k membership at the first divergence (default: 5 with --method, exact otherwise)",
@@ -546,11 +513,6 @@ def main() -> None:
         type=json.loads,
         help="JSON speculative config for HTTP parity (including MPS EAGLE3)",
     )
-    parser.add_argument(
-        "--check-draft-budget",
-        action="store_true",
-        help="Replay one HTTP prompt with min_tokens=max_tokens and require drafting",
-    )
     parser.add_argument("--draft", help="Draft checkpoint for --method")
     parser.add_argument("--num-draft-tokens", type=int, default=3)
     parser.add_argument("--dspark-draft-topk", type=int)
@@ -579,6 +541,16 @@ def main() -> None:
     args = parser.parse_args()
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
+    if not 0 <= args.min_tokens <= args.max_tokens:
+        parser.error("--min-tokens must be between 0 and --max-tokens")
+    if args.min_tokens and (
+        not args.method
+        or args.reference_backend != "mlx-lm"
+        or args.audit_continuations
+    ):
+        parser.error(
+            "--min-tokens requires --method with mlx-lm and no continuation audit"
+        )
     if args.top_k is not None and args.top_k < 1:
         parser.error("--top-k must be positive")
     if min(args.batch_size) < 1 or len(set(args.batch_size)) != len(args.batch_size):
@@ -587,8 +559,6 @@ def main() -> None:
         args.speculative_config, dict
     ):
         parser.error("--speculative-config must be a JSON object")
-    if args.check_draft_budget and args.speculative_config is None:
-        parser.error("--check-draft-budget requires --speculative-config")
     if args.method is not None:
         if args.audit_continuations and args.reference_backend != "mlx-lm":
             parser.error("--audit-continuations requires the mlx-lm reference backend")
@@ -649,7 +619,6 @@ def main() -> None:
         speculative_config=args.speculative_config,
         reference_backend=args.reference_backend,
         reference_model=args.reference_model,
-        check_draft_budget=args.check_draft_budget,
     )
     raise SystemExit(0 if passed else 1)
 

@@ -53,9 +53,15 @@ jobs:
         model:
           - name: qwen3-0.6b
             id: Qwen/Qwen3-0.6B
+            method: draft_model
+            draft_tokens: 3
+            min_tokens: 0
             revision: c1899de289a04d12100db370d81485cdf75e47ca
           - name: qwen35-0.8b
             id: Qwen/Qwen3.5-0.8B
+            method: mtp
+            draft_tokens: 2
+            min_tokens: 20
             revision: 2fc06364715b967f1860aea9cf38778875588b17
             gguf_repo: unsloth/Qwen3.5-0.8B-GGUF
             gguf_file: Qwen3.5-0.8B-Q6_K.gguf
@@ -119,33 +125,26 @@ jobs:
       - name: Compare parity through HTTP serving
         run: |
           source .venv-vllm-metal/bin/activate
-          extra=()
-          if [[ "$MODEL_ID" == "Qwen/Qwen3.5-0.8B" ]]; then
-            extra=(--speculative-config '{"method":"mtp","num_speculative_tokens":2}' --check-draft-budget)
+          output="$RUNNER_TEMP/parity"
+          if [[ -n "$GGUF_FILE" ]]; then
+            printf 'gguf=%s\n' "$GGUF_PATH" >> "$output/environment.txt"
+            args=(--model "$GGUF_PATH" --reference-model "$MODEL_PATH" --top-k 8)
+          else
+            args=(--model "$MODEL_PATH" --top-k 5)
           fi
-          python tools/check_parity.py --model "$MODEL_PATH" --top-k 5 --max-tokens 20 \
-            --batch-size 1 2 --output-dir "$RUNNER_TEMP/parity" \
-            --gpu-memory-utilization "$PARITY_GPU_MEMORY_UTILIZATION" "${extra[@]}"
-      - name: Compare GGUF parity through HTTP serving
-        # Does not depend on the parity results, so it also runs when they fail.
+          python tools/check_parity.py "${args[@]}" --max-tokens 20 --batch-size 1 2 \
+            --output-dir "$output" \
+            --gpu-memory-utilization "$PARITY_GPU_MEMORY_UTILIZATION"
+      - name: Compare target-only and speculative parity
         if: >-
-          !cancelled() && matrix.model.name == 'qwen35-0.8b'
-          && steps.install.outcome == 'success'
+          !cancelled() && steps.install.outcome == 'success'
           && steps.checkpoint.outcome == 'success'
         run: |
           source .venv-vllm-metal/bin/activate
-          printf 'gguf=%s\n' "$GGUF_PATH" >> "$RUNNER_TEMP/parity/environment.txt"
-          # A quantized file against its dense source, so top-8 as in vllm-gguf-plugin.
-          python tools/check_parity.py --model "$GGUF_PATH" --reference-model "$MODEL_PATH" \
-            --top-k 8 --max-tokens 20 --batch-size 1 2 --output-dir "$RUNNER_TEMP/parity/gguf" \
-            --gpu-memory-utilization "$PARITY_GPU_MEMORY_UTILIZATION"
-      - name: Compare same-model speculative parity
-        if: matrix.model.name == 'qwen3-0.6b'
-        run: |
-          source .venv-vllm-metal/bin/activate
           python -m tools.check_parity --model "$MODEL_PATH" --draft "$MODEL_PATH" \
-            --method draft_model --num-draft-tokens 3 --top-k 5 --max-tokens 20 \
-            --batch-size 1 2 --output-dir "$RUNNER_TEMP/parity/speculative" \
+            --method "${{ matrix.model.method }}" --num-draft-tokens "${{ matrix.model.draft_tokens }}" \
+            --top-k 5 --min-tokens "${{ matrix.model.min_tokens }}" --max-tokens 20 --batch-size 1 2 \
+            --output-dir "$RUNNER_TEMP/parity/speculative" \
             --gpu-memory-utilization "$PARITY_GPU_MEMORY_UTILIZATION"
       - name: Check FP32 acceptance and rejection recovery
         if: matrix.model.name == 'qwen3-0.6b'

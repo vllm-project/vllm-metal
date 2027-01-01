@@ -139,28 +139,22 @@ def test_comment_starts_only_its_own_check(event, monkeypatch, command, check):
 
 
 def test_summary_preserves_parity_counts_and_missing_batches(tmp_path):
-    (tmp_path / "batch-1.json").write_text(
-        json.dumps(
-            {
-                "comparison": {
-                    "counts": {"EXACT": 30, "TOP_K_MATCH": 9, "FAIL": 1},
-                    "passed": False,
-                }
-            }
-        )
+    (tmp_path / "speculative").mkdir()
+    report = {"counts": {"EXACT": 30, "TOP_K_MATCH": 9, "FAIL": 1}, "passed": False}
+    (tmp_path / "speculative/summary.json").write_text(
+        json.dumps({"comparisons": {"target-vs-mtp-b1": report}})
     )
     text = parity.summarize(
         tmp_path, model="Qwen/Qwen3.5-0.8B", revision="rev", sha="head"
     )
     assert "Commit: `head`" in text and "Checkpoint revision: `rev`" in text
-    assert "| Native → HTTP target | 1 | 30 | 9 | 1 | FAIL |" in text
-    assert "| Native → HTTP target | 2 | — | — | — | Missing |" in text
+    assert "| Engine target → MTP | 1 | 30 | 9 | 1 | FAIL |" in text
+    assert "| Engine target → MTP | 2 | — | — | — | Missing |" in text
     assert "same-model" not in text
 
 
 def test_summary_reports_gguf_parity_and_missing_batches(tmp_path):
-    (tmp_path / "gguf").mkdir()
-    (tmp_path / "gguf/batch-1.json").write_text(
+    (tmp_path / "batch-1.json").write_text(
         json.dumps(
             {
                 "comparison": {

@@ -49,6 +49,8 @@ keeps `EXACT`, `TOP_K_MATCH`, and `FAIL` counts separate for every comparison.
 
 With `--method`, `--additional-config` applies to both the target-only and
 speculative engines. Use `--dspark-draft-quantization` for the DSpark draft alone.
+For mlx-lm parity, `--min-tokens` suppresses EOS in all three runs up to the
+requested length. This option requires `--method` and excludes continuation audits.
 
 Workers run serially in separate processes. The speculative worker observes the
 actual target verification rows instead of requesting sample logprobs, which
@@ -70,10 +72,14 @@ Measure speed separately with the [DSpark serving benchmark](https://github.com/
 
 Parity runs daily at 07:17 UTC on `main`. Users with repository write access can also comment `/ci parity` on an open PR once the workflow is on the default branch.
 
-Both triggers invoke this same tool for Qwen3-0.6B and Qwen3.5-0.8B on a self-hosted Apple Silicon Mac: 40 shared prompts, 20 output tokens, top-K 5, and HTTP request batch sizes 1/2. The Qwen3.5-0.8B job also compares a pinned Q6_K GGUF file of that checkpoint with its native reference at top-K 8. CI supplies the checkpoint and environment and collects the tool's results.
+Each job compares native MLX, target-only decoding and speculative decoding on
+40 prompts at batch sizes 1 and 2, with 20 output tokens and mutual top-5
+comparison. Qwen3.5-0.8B uses its bundled MTP head with two draft positions
+and `min_tokens=max_tokens=20`. Qwen3-0.6B uses a same-model draft with three
+positions and also checks FP32 acceptance, rejection recovery and prefix reuse.
 
-The Qwen3-0.6B job also checks speculative output parity and FP32 acceptance
-and rejection recovery, including prefix-cache reuse.
+HTTP parity covers Qwen3-0.6B at top-5 and the pinned Qwen3.5-0.8B Q6_K GGUF
+against its dense reference at top-8.
 
 The `Parity` check links to summary tables and diagnostic artifacts, retained
 for 14 days. Regular PR CI runs fast tests without starting model servers.
