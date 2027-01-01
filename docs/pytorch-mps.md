@@ -29,7 +29,8 @@ working set. One layer's full cache must still fit in a single buffer; startup
 reports the layer and size otherwise.
 Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,
 `allowed_token_ids`, `logit_bias`, `min_tokens`, `repetition_penalty`,
-`frequency_penalty`, and `presence_penalty` are supported. Structured outputs
+`frequency_penalty`, `presence_penalty`, and `thinking_token_budget` are
+supported. Structured outputs
 (JSON schema, regex, and choice) are supported. Output-token and prompt logprobs
 are supported; explicit token-ID scoring is not yet supported.
 

@@ -458,14 +458,19 @@ class TestMetalPlatform:
         ],
         ids=["thinking-budget", "thinking-budget-zero"],
     )
-    def test_validate_request_rejects_thinking_token_budget(
+    def test_validate_request_thinking_token_budget(
         self,
+        monkeypatch: pytest.MonkeyPatch,
         sampling_params: SamplingParams,
         control: str,
     ) -> None:
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
         with pytest.raises(VLLMValidationError, match=control) as exc_info:
             MetalPlatform.validate_request({}, sampling_params)
         assert exc_info.value.parameter == control
+
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+        MetalPlatform.validate_request({}, sampling_params)
 
     @pytest.mark.parametrize(
         ("backend", "diffusion"),
