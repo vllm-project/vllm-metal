@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
@@ -13,7 +13,11 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_metal.attention.context import clear_context, prepare_grouped
 from vllm_metal.v1.sampling_batch import LogitsProcessorFn, min_tokens_mask
-from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
+from vllm_metal.v1.spec_decode.proposer import (
+    PendingDraftTokens,
+    ProposeContext,
+    draft_autoregressive,
+)
 
 if TYPE_CHECKING:
     from vllm_metal.attention.caches.storage import KVCacheStorage
@@ -69,42 +73,6 @@ def select_hidden_rows(tensor: mx.array, rows: list[int]) -> mx.array:
             return tensor
         return tensor[start : start + len(rows)]
     return mx.take(tensor, mx.array(rows, dtype=mx.int32), axis=0)
-
-
-def draft_autoregressive(
-    tokens: mx.array,
-    hidden: mx.array,
-    *,
-    num_steps: int,
-    advance: Callable[
-        [mx.array, mx.array, int, Sequence[int]], tuple[mx.array, mx.array]
-    ],
-    limits: list[int] | None = None,
-) -> mx.array:
-    """Feed each token and hidden row into the next draft step.
-
-    A row leaves the batch at its limit. Restore the original request order
-    in each column for the scheduler.
-    """
-    batch = tokens.shape[0]
-    active: Sequence[int] = range(batch)
-    columns = [tokens]
-    for step in range(1, num_steps):
-        if limits is not None:
-            keep = [j for j, i in enumerate(active) if limits[i] > step]
-            if len(keep) != len(active):
-                index = mx.array(keep, dtype=mx.int32)
-                tokens = mx.take(tokens, index, axis=0)
-                hidden = mx.take(hidden, index, axis=0)
-                active = [active[j] for j in keep]
-        tokens, hidden = advance(tokens, hidden, step, active)
-        if len(active) == batch:
-            columns.append(tokens)
-        else:
-            col = mx.zeros((batch,), dtype=tokens.dtype)
-            col[mx.array(active, dtype=mx.int32)] = tokens
-            columns.append(col)
-    return mx.stack(columns, axis=1)
 
 
 class TargetDependentARProposer:
@@ -261,20 +229,19 @@ class TargetDependentARProposer:
     ) -> PendingDraftTokens | None:
         assert self._storage is not None
         buffers = self._storage.buffers
-        if ctx.num_speculative_tokens <= 0 or not seeds:
+        if not seeds:
             mx.async_eval(*buffers)
             return None
 
-        eligible = self._controller.draft_eligible_requests(ctx)
         pending_stop = False
         plans: list[_DraftPlan] = []
-        for req_id, state in eligible:
+        for req_id, state, limit in self._controller.draft_eligible_requests(ctx):
             if state.sampling_params.structured_outputs is not None:
                 continue
             seed_row, position, blocks = seeds[req_id]
             # The first draft uses the seed row. Later drafts need writable KV.
             k = min(
-                ctx.draft_limit(req_id, state),
+                limit,
                 self._max_model_len - position - 2,
                 len(blocks) * self._block_size - position,
             )
@@ -316,15 +283,9 @@ class TargetDependentARProposer:
             )
             return self._adapter.sample_greedy(hidden, stop_mask(step, active))
 
-        widths = [plan.k for plan in plans]
-        max_k = max(widths)
-        limits = widths if min(widths) != max_k else None
+        limits = [plan.k for plan in plans]
         draft_matrix = draft_autoregressive(
-            tokens,
-            step_hidden,
-            num_steps=max_k,
-            advance=advance,
-            limits=limits,
+            tokens, step_hidden, limits=limits, advance=advance
         )
         return PendingDraftTokens(
             [plan.req_id for plan in plans],

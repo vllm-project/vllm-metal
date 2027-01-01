@@ -112,13 +112,13 @@ else:
     _orig_decode = dmp.DraftModelProposer._make_decode_plan
     _orig_prefill = dmp.DraftModelProposer._make_prefill_plan
 
-    def _logged_decode(self, req_id, state, k, drafting_req_ids):
-        plan = _orig_decode(self, req_id, state, k, drafting_req_ids)
+    def _logged_decode(self, req_id, state, limit):
+        plan = _orig_decode(self, req_id, state, limit)
         _note_plan(plan)
         return plan
 
-    def _logged_prefill(self, prefill, result_mode, k, drafting_req_ids):
-        plan = _orig_prefill(self, prefill, result_mode, k, drafting_req_ids)
+    def _logged_prefill(self, prefill, limit):
+        plan = _orig_prefill(self, prefill, limit)
         _note_plan(plan)
         return plan
 

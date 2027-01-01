@@ -426,7 +426,7 @@ def test_no_cache_hit_ingests_the_whole_committed_range() -> None:
     assert model.input_lens[0] == PROMPT_LEN
 
 
-@pytest.mark.parametrize("temperature,max_tokens", [(1.0, 16), (0.0, 1)])
+@pytest.mark.parametrize("temperature,max_tokens", [(1.0, 16), (0.0, 1), (0.0, 2)])
 def test_ineligible_request_ingests_but_never_drafts(temperature, max_tokens) -> None:
     """Ineligible requests still ingest committed KV without running lookahead."""
     model = StubDraftModel()
@@ -442,6 +442,26 @@ def test_ineligible_request_ingests_but_never_drafts(temperature, max_tokens) ->
 
     assert drafts is None  # nothing to draft for
     assert len(model.block_tables) == 1  # but ingest still ran
+
+
+def test_short_prefill_leaves_lookahead_while_long_request_continues() -> None:
+    model = _PositionEncodingDraftModel()
+    proposer = _proposer(model)
+    ctx = _prefills_context(
+        [("short", [1, 2, 3]), ("long", [4, 5, 6, 7, 8])], num_speculative_tokens=3
+    )
+    short = ctx.request_states["short"]
+    short.generated_tokens = 1
+    short.sampling_params.max_tokens = 3
+
+    drafts = proposer.propose(ctx)
+
+    assert drafts is not None
+    assert drafts.req_ids == ["short", "long"]
+    assert drafts.draft_token_ids == [[3], [5, 6, 7]]
+    # Both prompts and their first outputs ingest together. Only the long
+    # request writes speculative KV on the two subsequent forwards.
+    assert model.input_lens == [10, 1, 1]
 
 
 def test_intermediate_prefill_chunk_ingests_without_drafting() -> None:

@@ -339,7 +339,7 @@ def test_runtime_proposes_drafts_with_runner_local_kv_context() -> None:
             [[1.0, 0.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0], [3.0, 0.0, 0.0, 0.0]]
         ),
         embed_target_tokens=embed,
-        num_speculative_tokens=1,
+        limits=[1, 1],
     )
 
     assert drafts.tolist() == [[101], [102]]
@@ -356,7 +356,7 @@ def test_runtime_proposes_drafts_with_runner_local_kv_context() -> None:
     assert get_context() is None
 
 
-def test_runtime_drafts_k_tokens_by_recurrence() -> None:
+def test_runtime_keeps_feedback_and_target_kv_aligned_as_rows_finish() -> None:
     hidden_inputs: list[Any] = []
     contexts: list[tuple[list[int], list[int]]] = []
     embedded: list[list[int]] = []
@@ -369,8 +369,8 @@ def test_runtime_drafts_k_tokens_by_recurrence() -> None:
             hidden_inputs.append(target_hidden_states.tolist())
             contexts.append((ctx.context_lens, ctx.offsets))
             return (
-                mx.array([200 + step, 300 + step], dtype=mx.int32),
-                mx.full((1, 2, 4), float(step + 1)),
+                mx.array(ctx.offsets, dtype=mx.int32) * 10 + step,
+                target_hidden_states + 1,
             )
 
     def embed(input_ids: mx.array) -> mx.array:
@@ -406,17 +406,17 @@ def test_runtime_drafts_k_tokens_by_recurrence() -> None:
         ),
         target_hidden_states=mx.array([[1.0, 0.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0]]),
         embed_target_tokens=embed,
-        num_speculative_tokens=3,
+        limits=[1, 3],
     )
 
-    assert drafts.tolist() == [[200, 201, 202], [300, 301, 302]]
-    assert embedded == [[7, 8], [200, 300], [201, 301]]
+    assert drafts.tolist() == [[10, 0, 0], [30, 31, 32]]
+    assert embedded == [[7, 8], [30], [31]]
     assert hidden_inputs == [
         [[[1.0, 0.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0]]],
-        [[[1.0] * 4] * 2],
-        [[[2.0] * 4] * 2],
+        [[[3.0, 1.0, 1.0, 1.0]]],
+        [[[4.0, 2.0, 2.0, 2.0]]],
     ]
-    assert contexts == [([2, 4], [1, 3])] * 3
+    assert contexts == [([2, 4], [1, 3]), ([4], [3]), ([4], [3])]
 
 
 def test_runtime_runs_tiny_assistant_forward_over_target_kv() -> None:
@@ -498,7 +498,7 @@ def test_runtime_runs_tiny_assistant_forward_over_target_kv() -> None:
         ),
         target_hidden_states=mx.ones((1, hidden_size)),
         embed_target_tokens=embed,
-        num_speculative_tokens=2,
+        limits=[2],
     )
 
     # K=2 closes the recurrence through the real post_projection feedback and

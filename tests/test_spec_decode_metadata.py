@@ -205,21 +205,21 @@ class TestBuildPagedDecodeSegments:
 
 class TestSpecDecodePolicy:
     @pytest.mark.parametrize(
-        "generated,max_tokens,eligible",
-        [(1, 1, False), (4, 4, False), (4, 2, False), (1, 2, True), (32, None, True)],
+        "generated,max_tokens,expected",
+        [(4, 2, 0), (4, 4, 0), (4, 5, 0), (4, 6, 1), (4, 9, 3), (4, None, 3)],
     )
-    def test_output_budget_controls_draft_eligibility(
-        self, generated, max_tokens, eligible
+    def test_draft_limit_reserves_a_correction_or_bonus(
+        self, generated, max_tokens, expected
     ) -> None:
         state = _request_state(generated_tokens=generated, max_tokens=max_tokens)
-        assert SpeculativeDecodeController().can_draft(state, [1]) is eligible
+        assert SpeculativeDecodeController().draft_limit(state, [1], 3) == expected
 
     def test_logits_processor_controls_are_not_drafted(self) -> None:
         state = SimpleNamespace(
             sampling_params=SamplingParams(temperature=0.0, logit_bias={1: 5.0}),
             generated_tokens=1,
         )
-        assert not SpeculativeDecodeController().can_draft(state, [1])
+        assert SpeculativeDecodeController().draft_limit(state, [1], 3) == 0
 
     @pytest.mark.parametrize("native_sampling", [False, True])
     def test_sampled_requests_are_drafted_with_native_sampling(
@@ -230,19 +230,19 @@ class TestSpecDecodePolicy:
         )
         params = SamplingParams(temperature=0.6, top_k=20, top_p=0.95)
         state = SimpleNamespace(sampling_params=params, generated_tokens=1)
-        assert controller.can_draft(state, [1]) is native_sampling
+        assert controller.draft_limit(state, [1], 3) == (3 if native_sampling else 0)
 
         # No native draw applies penalties, so these stay on the torch sampler.
         params.repetition_penalty = 1.1
-        assert not controller.can_draft(state, [1])
+        assert controller.draft_limit(state, [1], 3) == 0
 
     def test_min_tokens_request_is_draft_eligible_before_the_minimum(self) -> None:
         params = SamplingParams(temperature=0.0, min_tokens=2)
         controller = SpeculativeDecodeController()
         pending = SimpleNamespace(sampling_params=params, generated_tokens=1)
         reached = SimpleNamespace(sampling_params=params, generated_tokens=2)
-        assert controller.can_draft(pending, [1])
-        assert controller.can_draft(reached, [1])
+        assert controller.draft_limit(pending, [1], 3) == 3
+        assert controller.draft_limit(reached, [1], 3) == 3
 
     @pytest.mark.parametrize(
         "sampled,ignore_eos,stop_tokens,eligible",
@@ -271,7 +271,9 @@ class TestSpecDecodePolicy:
             temperature=0, ignore_eos=ignore_eos, stop_token_ids=stop_tokens
         )
         state.sampling_params.update_from_generation_config({}, eos_token_id=2)
-        assert SpeculativeDecodeController().can_draft(state, sampled) is eligible
+        assert SpeculativeDecodeController().draft_limit(state, sampled, 3) == (
+            3 if eligible else 0
+        )
 
     def test_empty_scheduled_tokens_are_supported(self) -> None:
         SpeculativeDecodeController().validate_supported(
@@ -401,7 +403,7 @@ class TestGemma4MTPDraftSeeds:
                     "r1",
                     _request_state(
                         temperature=0.7 if skip_reason == "sampled" else 0.0,
-                        max_tokens=1 if skip_reason == "output_budget" else 16,
+                        max_tokens=2 if skip_reason == "output_budget" else 16,
                         stop_token_ids=[9] if skip_reason == "stop_token" else None,
                     ),
                 ),
@@ -435,7 +437,9 @@ class TestGemma4MTPDraftSeeds:
             num_decode_segments=2,
         )
 
-        assert build_draft_seeds(ctx, SpeculativeDecodeController()) == (
+        seeds, limits = build_draft_seeds(ctx, SpeculativeDecodeController())
+        assert limits == [1]
+        assert seeds == [
             Gemma4MTPDraftSeed(
                 req_id="r0",
                 token_id=8,
@@ -443,7 +447,7 @@ class TestGemma4MTPDraftSeeds:
                 target_position=5,
                 block_ids=((1,),),
             ),
-        )
+        ]
 
     @pytest.mark.parametrize(
         "skip_reason", ["intermediate", "output_budget", "stop_token"]
@@ -480,7 +484,7 @@ class TestGemma4MTPDraftSeeds:
             request_states={
                 "p0": live,
                 "p1": _request_state(
-                    max_tokens=1 if skip_reason == "output_budget" else 16,
+                    max_tokens=2 if skip_reason == "output_budget" else 16,
                     stop_token_ids=[12] if skip_reason == "stop_token" else None,
                 ),
             },
@@ -488,7 +492,9 @@ class TestGemma4MTPDraftSeeds:
             num_decode_segments=0,
         )
 
-        assert build_draft_seeds(ctx, SpeculativeDecodeController()) == (
+        seeds, limits = build_draft_seeds(ctx, SpeculativeDecodeController())
+        assert limits == [1]
+        assert seeds == [
             Gemma4MTPDraftSeed(
                 req_id="p0",
                 token_id=11,
@@ -496,7 +502,7 @@ class TestGemma4MTPDraftSeeds:
                 target_position=12,
                 block_ids=((4,),),
             ),
-        )
+        ]
 
 
 class TestVerifySpecDecode:
@@ -509,7 +515,7 @@ class TestVerifySpecDecode:
             generated_tokens=1,
         )
 
-        assert not SpeculativeDecodeController().can_draft(state, [1])
+        assert SpeculativeDecodeController().draft_limit(state, [1], 3) == 0
 
     def test_accepts_all_drafts_and_emits_bonus_token(self) -> None:
         segment = PagedDecodeSegment(

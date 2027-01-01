@@ -510,18 +510,14 @@ class BlockDraftProposer:
             cache.write_context(committed_features, spans)
             self._valid_ends.update(updates)
 
-        eligible = self.controller.draft_eligible_requests(ctx)
         req_ids, anchors, rows, limits, anchor_row_ids = [], [], [], [], []
         if width:
             # The batch runs at its widest limit, so every row must fit that block.
             required = self.spec.head.block_width(width)
-            for req_id, state in eligible:
+            for req_id, state, limit in self.controller.draft_eligible_requests(ctx):
                 # This stage does not qualify scheduler-invalid grammar drafts.
                 # Keep constrained requests on the target's grammar sampler.
                 if state.sampling_params.structured_outputs is not None:
-                    continue
-                limit = ctx.draft_limit(req_id, state)
-                if limit < 1:
                     continue
                 # A fresh hit may already be beyond the draft's context
                 # limit and have no local coverage entry. It remains a

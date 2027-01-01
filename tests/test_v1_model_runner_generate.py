@@ -320,7 +320,7 @@ class TestV1MetalModelRunnerGenerate:
             sampling_params=SamplingParams(temperature=0.7), generated_tokens=1
         )
 
-        assert controller.can_draft(state, [1]) is enabled
+        assert controller.draft_limit(state, [1], 3) == (3 if enabled else 0)
 
     def test_each_verify_call_draws_from_its_own_engine_key(
         self, monkeypatch: pytest.MonkeyPatch, runner_config
@@ -1103,11 +1103,11 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                 seeds,
                 target_hidden_states,
                 embed_target_tokens,
-                num_speculative_tokens,
+                limits,
             ):
                 captured["seeds"] = seeds
                 captured["hidden_states"] = target_hidden_states.tolist()
-                captured["num_speculative_tokens"] = num_speculative_tokens
+                captured["limits"] = limits
                 input_ids = mx.array(
                     [[seed.token_id for seed in seeds]], dtype=mx.int32
                 )
@@ -1170,7 +1170,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             target_position=2,
             block_ids=((0,),),
         )
-        assert captured["num_speculative_tokens"] == 3
+        assert captured["limits"] == [3]
         assert draft_token_ids == DraftTokenIds(["r0"], [[42, 43, 44]])
 
     def test_gemma4_mtp_honors_scheduler_selected_zero_drafts(self) -> None:
@@ -1183,10 +1183,10 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                 seeds,
                 target_hidden_states,
                 embed_target_tokens,
-                num_speculative_tokens,
+                limits,
             ):
                 del seeds, target_hidden_states
-                del embed_target_tokens, num_speculative_tokens
+                del embed_target_tokens, limits
                 raise AssertionError("assistant should not draft when K=0")
 
         class Adapter:
@@ -1242,9 +1242,9 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                 seeds,
                 target_hidden_states,
                 embed_target_tokens,
-                num_speculative_tokens,
+                limits,
             ):
-                del target_hidden_states, num_speculative_tokens
+                del target_hidden_states, limits
                 embed_target_tokens(
                     mx.array([[seed.token_id for seed in seeds]], dtype=mx.int32)
                 )

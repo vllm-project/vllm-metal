@@ -113,16 +113,59 @@ class ProposeContext:
                 is_prefill=True,
             )
 
-    def draft_limit(self, req_id: str, state: RequestState) -> int:
-        """Maximum drafts the target can verify for this request next step."""
-        limit = self.num_speculative_tokens
-        if self.draft_caps is not None:
-            limit = min(limit, self.draft_caps.get(req_id, limit))
-        max_tokens = state.sampling_params.max_tokens
-        if max_tokens is not None:
-            # Leave room for the correction or bonus token.
-            limit = min(limit, max_tokens - state.generated_tokens - 1)
-        return max(0, limit)
+    def sampled_requests(self) -> Iterator[tuple[str, RequestState, Sequence[int]]]:
+        """Yield the tokens just committed by decode or final prefill."""
+        for (req_id, state), tokens in zip(
+            self.decode_reqs, self.decode_token_ids, strict=True
+        ):
+            if tokens:
+                yield req_id, state, tokens
+
+        for i, (prefill, mode) in enumerate(
+            zip(self.prefill_reqs, self.prefill_result_modes, strict=True)
+        ):
+            if mode == "intermediate":
+                continue
+            state = self.request_states.get(prefill.req_id)
+            if state is not None:
+                yield prefill.req_id, state, (self.prefill_token_ids[i],)
+
+
+def draft_autoregressive[H: (mx.array, None)](
+    tokens: mx.array,
+    hidden: H,
+    *,
+    limits: Sequence[int],
+    advance: Callable[[mx.array, H, int, Sequence[int]], tuple[mx.array, H]],
+) -> mx.array:
+    """Advance draft tokens and optional hidden states for active rows only.
+
+    A row leaves the batch at its limit. Restore the original request order
+    in each column for the scheduler.
+    """
+    batch = tokens.shape[0]
+    active: Sequence[int] = range(batch)
+    columns = [tokens]
+    next_exit = min(limits)
+    output_rows = None
+    for step in range(1, max(limits)):
+        if step == next_exit:
+            keep = [j for j, i in enumerate(active) if limits[i] > step]
+            index = mx.array(keep, dtype=mx.int32)
+            tokens = mx.take(tokens, index, axis=0)
+            if hidden is not None:
+                hidden = mx.take(hidden, index, axis=0)
+            active = [active[j] for j in keep]
+            output_rows = mx.array(active, dtype=mx.int32)
+            next_exit = min(limits[i] for i in active)
+        tokens, hidden = advance(tokens, hidden, step, active)
+        if output_rows is None:
+            columns.append(tokens)
+        else:
+            col = mx.zeros((batch,), dtype=tokens.dtype)
+            col[output_rows] = tokens
+            columns.append(col)
+    return mx.stack(columns, axis=1)
 
 
 class PendingDraftTokens:
@@ -140,18 +183,18 @@ class PendingDraftTokens:
         mx.async_eval(tokens, *buffers)
         self.req_ids = req_ids
         self._tokens = tokens
-        self._limits = limits
+        self._limits = limits if limits and min(limits) < tokens.shape[1] else None
         self._on_ready = on_ready
 
     @cached_property
     def draft_token_ids(self) -> list[list[int]]:
         """Keep the same editable rows if a probe reads them before hand-off."""
         rows: list[list[int]] = self._tokens.tolist()  # type: ignore[assignment]
+        if self._limits is not None:
+            rows = [row[:limit] for row, limit in zip(rows, self._limits, strict=True)]
         if self._on_ready is not None:
             self._on_ready(rows)
-        if self._limits is None:
-            return rows
-        return [row[:limit] for row, limit in zip(rows, self._limits, strict=True)]
+        return rows
 
 
 class MetalProposer(Protocol):

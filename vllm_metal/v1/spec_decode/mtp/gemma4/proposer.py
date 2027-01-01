@@ -24,20 +24,23 @@ if TYPE_CHECKING:
 
 def build_draft_seeds(
     ctx: ProposeContext, controller: SpeculativeDecodeController
-) -> tuple[Gemma4MTPDraftSeed, ...]:
-    """Seed the assistant from the last committed target row."""
-    eligible = dict(controller.draft_eligible_requests(ctx))
-    return tuple(
-        Gemma4MTPDraftSeed(
-            req_id=span.req_id,
-            token_id=eligible[span.req_id].token_ids[-1],
-            target_hidden_row=span.start_row + span.count - 1,
-            target_position=span.end_pos - 1,
-            block_ids=tuple(tuple(group) for group in span.block_ids),
+) -> tuple[list[Gemma4MTPDraftSeed], list[int]]:
+    """Pair each eligible target row with its draft budget."""
+    spans = {span.req_id: span for span in ctx.committed_spans()}
+    seeds, limits = [], []
+    for req_id, state, limit in controller.draft_eligible_requests(ctx):
+        span = spans[req_id]
+        seeds.append(
+            Gemma4MTPDraftSeed(
+                req_id=req_id,
+                token_id=state.token_ids[-1],
+                target_hidden_row=span.start_row + span.count - 1,
+                target_position=span.end_pos - 1,
+                block_ids=tuple(tuple(group) for group in span.block_ids),
+            )
         )
-        for span in ctx.committed_spans()
-        if span.req_id in eligible
-    )
+        limits.append(limit)
+    return seeds, limits
 
 
 class Gemma4MTPProposer(NoOwnKVProposer):
@@ -70,7 +73,7 @@ class Gemma4MTPProposer(NoOwnKVProposer):
         ):
             return None
 
-        seeds = build_draft_seeds(ctx, runner._spec_decode_controller)
+        seeds, limits = build_draft_seeds(ctx, runner._spec_decode_controller)
         if not seeds:
             return None
 
@@ -78,6 +81,8 @@ class Gemma4MTPProposer(NoOwnKVProposer):
             seeds=seeds,
             target_hidden_states=ctx.target_hidden_states,
             embed_target_tokens=runner._target_input_embeddings,
-            num_speculative_tokens=ctx.num_speculative_tokens,
+            limits=limits,
         )
-        return PendingDraftTokens([seed.req_id for seed in seeds], tokens)
+        return PendingDraftTokens(
+            [seed.req_id for seed in seeds], tokens, limits=limits
+        )

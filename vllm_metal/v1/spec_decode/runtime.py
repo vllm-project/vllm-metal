@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -15,6 +15,7 @@ from vllm_metal.v1.spec_decode.mtp.qwen import is_qwen_mtp
 
 if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
+    from vllm.sampling_params import SamplingParams
 
     from vllm_metal.v1.model_runner import RequestState
     from vllm_metal.v1.spec_decode.proposer import ProposeContext
@@ -34,7 +35,7 @@ class _PagedDecodeStateLike(Protocol):
 
 
 class _SpecDecodeRequestStateLike(Protocol):
-    sampling_params: Any
+    sampling_params: SamplingParams
     generated_tokens: int
 
 
@@ -288,59 +289,49 @@ class SpeculativeDecodeController:
 
         return sampled_token_ids
 
-    def can_draft(
+    def draft_limit(
         self,
-        request_state: _SpecDecodeRequestStateLike,
+        state: _SpecDecodeRequestStateLike,
         sampled_ids: Sequence[int],
-    ) -> bool:
-        """Whether the request continues and its drafts can be verified."""
-        # Sampling updates the output count before the scheduler retires a request.
-        sampling_params = request_state.sampling_params
-        max_tokens = sampling_params.max_tokens
-        if max_tokens is not None and request_state.generated_tokens >= max_tokens:
-            return False
-        # Match the scheduler's token-stop rules, including ignore_eos. A stop
-        # can occur before the last accepted token in a verification window.
-        if sampling_params.eos_token_id in sampled_ids:
-            return False
-        if any(
-            token in (sampling_params.stop_token_ids or ()) for token in sampled_ids
+        limit: int,
+    ) -> int:
+        """How many drafts the target can verify after this step."""
+        params = state.sampling_params
+        if params.max_tokens is not None:
+            # Sampling already counted this step. Reserve one more output for
+            # the next correction or bonus token.
+            limit = min(limit, params.max_tokens - state.generated_tokens - 1)
+        if limit <= 0:
+            return 0
+
+        # A stop can precede the bonus token in the accepted window.
+        if params.eos_token_id in sampled_ids or any(
+            token in (params.stop_token_ids or ()) for token in sampled_ids
         ):
-            return False
-        return (
+            return 0
+        if (
             NativeSamplingPlan.select(
-                [sampling_params], allow_random=self._next_native_rng_key is not None
+                [params], allow_random=self._next_native_rng_key is not None
             )
-            is not None
-        )
+            is None
+        ):
+            return 0
+        return limit
 
     def draft_eligible_requests(
         self,
         ctx: ProposeContext,
-    ) -> list[tuple[str, RequestState]]:
-        """Filter ``ctx`` to requests eligible for drafting this step."""
-        eligible: list[tuple[str, RequestState]] = []
-
-        for (req_id, state), sampled_ids in zip(
-            ctx.decode_reqs, ctx.decode_token_ids, strict=True
-        ):
-            if not sampled_ids:
-                continue
-            if not self.can_draft(state, sampled_ids):
-                continue
-            eligible.append((req_id, state))
-
-        for i, (prefill, result_mode) in enumerate(
-            zip(ctx.prefill_reqs, ctx.prefill_result_modes, strict=True)
-        ):
-            if result_mode == "intermediate":
-                continue
-            state = ctx.request_states.get(prefill.req_id)
-            if state is None or not self.can_draft(state, (ctx.prefill_token_ids[i],)):
-                continue
-            eligible.append((prefill.req_id, state))
-
-        return eligible
+    ) -> Iterator[tuple[str, RequestState, int]]:
+        """Yield only requests with a positive draft budget."""
+        if ctx.num_speculative_tokens <= 0:
+            return
+        for req_id, state, sampled_ids in ctx.sampled_requests():
+            limit = ctx.num_speculative_tokens
+            if ctx.draft_caps is not None:
+                limit = min(limit, ctx.draft_caps.get(req_id, limit))
+            limit = self.draft_limit(state, sampled_ids, limit)
+            if limit:
+                yield req_id, state, limit
 
     def _validate_sampling(
         self,
