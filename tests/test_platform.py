@@ -1853,7 +1853,7 @@ class TestMetalPlatform:
         """An explicit --mamba-block-size fails fast when APC must be downgraded.
 
         The remaining APC downgrade is for state families without align-mode
-        support (e.g. slot-keyed nemotron_h). vLLM fills an unset
+        support (e.g. Qwen4). vLLM fills an unset
         mamba_block_size with block_size before the hook, so any other value
         is the user's, which needs prefix caching.
         """
@@ -1867,23 +1867,30 @@ class TestMetalPlatform:
                     mamba_block_size=mamba_block_size,
                     mamba_ssm_cache_dtype="float32",
                 ),
-                model_type="nemotron_h",
+                model_type="qwen4_exp_text",
             )
             with pytest.raises(NotImplementedError, match="mamba-block-size"):
                 MetalPlatform.check_and_update_config(vllm_config)
         finally:
             reset_config()
 
-    def test_hybrid_prefix_caching_downgrade_when_mamba_block_size_is_omitted(
-        self, tmp_path
+    @pytest.mark.parametrize(
+        ("config", "expected"),
+        [
+            pytest.param(_TINY_NEMOTRON_H_CONFIG, (True, 16), id="nemotron_h"),
+            pytest.param(_TINY_QWEN4_MOE_CONFIG, (False, 4096), id="qwen4"),
+        ],
+    )
+    def test_default_hybrid_launch_caches_prefixes_if_the_family_supports_it(
+        self, tmp_path, config: dict, expected: tuple[bool, int]
     ) -> None:
-        """vLLM fills an omitted mamba_block_size before the platform hook, so a
-        default Nemotron-H launch downgrades instead of reading it as the user's."""
-        (tmp_path / "config.json").write_text(json.dumps(_TINY_NEMOTRON_H_CONFIG))
+        """vLLM fills an omitted mamba_block_size with its own block size before the
+        platform hook, which moves it to Metal's, or to max_model_len on a downgrade."""
+        (tmp_path / "config.json").write_text(json.dumps(config))
         reset_config()
         try:
             vllm_config = EngineArgs(
-                model=str(tmp_path), max_model_len=4096
+                model=str(tmp_path), skip_tokenizer_init=True, max_model_len=4096
             ).create_engine_config()
         finally:
             reset_config()
@@ -1892,7 +1899,7 @@ class TestMetalPlatform:
         assert (
             cache_config.enable_prefix_caching,
             cache_config.mamba_block_size,
-        ) == (False, 4096)
+        ) == expected
 
     def test_handshake_rerun_keeps_the_block_size_the_kv_cache_was_sized_with(
         self, tmp_path
@@ -1904,7 +1911,7 @@ class TestMetalPlatform:
         reset_config()
         try:
             vllm_config = EngineArgs(
-                model=str(tmp_path), max_model_len=4096
+                model=str(tmp_path), max_model_len=4096, enable_prefix_caching=False
             ).create_engine_config()
             vllm_config.cache_config.block_size = allocated_block_size
             vllm_config.cache_config.num_gpu_blocks = 100
@@ -1961,31 +1968,6 @@ class TestMetalPlatform:
             cache_config.mamba_block_size,
         ) == (16, CacheConfig.DEFAULT_BLOCK_SIZE)
 
-    @pytest.mark.parametrize("model_type", ["nemotron_h", "granitemoehybrid"])
-    def test_check_and_update_config_downgrades_prefix_caching_for_slot_keyed_families(
-        self, monkeypatch: pytest.MonkeyPatch, model_type: str
-    ) -> None:
-        reset_config()
-        try:
-            vllm_config = self._hybrid_vllm_config(
-                SimpleNamespace(
-                    block_size=16,
-                    kv_cache_dtype_skip_layers=[],
-                    enable_prefix_caching=True,
-                    mamba_ssm_cache_dtype="float32",
-                ),
-                model_type=model_type,
-            )
-            vllm_config.cache_config.mamba_block_size = 16
-            MetalPlatform.check_and_update_config(vllm_config)
-        finally:
-            reset_config()
-
-        cache_config = vllm_config.cache_config
-        assert cache_config.enable_prefix_caching is False
-        assert cache_config.enable_prefix_caching is False
-        assert cache_config.mamba_block_size == 32768
-
     def test_hybrid_family_lookup_uses_the_text_model_type(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2006,8 +1988,7 @@ class TestMetalPlatform:
         finally:
             reset_config()
 
-        assert vllm_config.cache_config.enable_prefix_caching is False
-        assert vllm_config.cache_config.enable_prefix_caching is False
+        assert vllm_config.cache_config.enable_prefix_caching is True
 
     def test_check_and_update_config_rejects_paged_hybrid_without_a_family(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2028,8 +2009,9 @@ class TestMetalPlatform:
         finally:
             reset_config()
 
+    @pytest.mark.parametrize("model_type", ["qwen3_5", "granitemoehybrid"])
     def test_check_and_update_config_accepts_hybrid_align_prefix_caching(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, model_type: str
     ) -> None:
         """Paged hybrid + prefix caching (align mode) passes config checks."""
         reset_config()
@@ -2041,13 +2023,13 @@ class TestMetalPlatform:
                     enable_prefix_caching=True,
                     mamba_ssm_cache_dtype="float32",
                 ),
+                model_type=model_type,
             )
             MetalPlatform.check_and_update_config(vllm_config)
         finally:
             reset_config()
 
         cache_config = vllm_config.cache_config
-        assert cache_config.enable_prefix_caching is True
         assert cache_config.enable_prefix_caching is True
 
     @pytest.mark.parametrize("dtype", ["auto", "float16", "bfloat16", "float32"])

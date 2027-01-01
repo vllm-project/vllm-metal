@@ -120,11 +120,7 @@ NEMOTRON_H_STATE_KIND = StateKindSpec(
     layer_name="mixer",
 )
 
-NEMOTRON_H_FAMILY = StateFamilySpec(
-    label="nemotron_h",
-    # One private slot per resident request; state is not block-keyed.
-    supports_prefix_caching=False,
-)
+NEMOTRON_H_FAMILY = StateFamilySpec(label="nemotron_h", supports_prefix_caching=True)
 
 
 def build_nemotron_h_hybrid_plan(

@@ -21,6 +21,7 @@ from vllm_metal.attention.context import (
     set_context,
 )
 from vllm_metal.attention.impls.mamba2 import Mamba2PagedStateWrapper
+from vllm_metal.attention.state import AlignStateManager
 from vllm_metal.v1.lora.layers import MLXLinearWithLoRA
 from vllm_metal.v1.lora.punica_wrapper import PunicaWrapperMLX
 
@@ -151,6 +152,42 @@ class TestMamba2PagedStateWrapper:
             conv, ssm = _pool_rows(cache, slot)
             _assert_close(conv, reference[0][0], tol)
             _assert_close(ssm, reference[1][0], tol)
+
+    def test_requests_continue_from_a_shared_checkpoint(self) -> None:
+        mixer = _make_mixer()
+        cache = _make_cache(mixer, mx.float32)
+        wrapper = Mamba2PagedStateWrapper(mixer, 0, 0, cache)
+        manager = AlignStateManager((cache,), block_size=4)
+        prefix, first, second = _tokens(4), _tokens(2), _tokens(3)
+        expected = [
+            _reference(mixer, mx.concatenate([prefix, suffix], axis=1))[0][:, 4:]
+            for suffix in (first, second)
+        ]
+        outputs = []
+
+        # Block 0 keeps the state after the prefix; each request moves to its own.
+        for x, blocks, start in (
+            (prefix, [0], 0),
+            (first, [0, 1], 4),
+            (second, [0, 2], 4),
+        ):
+            num_tokens = x.shape[1]
+            ctx = PagedAttentionContext(
+                slot_mapping=[0] * num_tokens, cu_seqlens=[0, num_tokens]
+            )
+            manager.populate_step_context(
+                req_ids=["request"],
+                ctx=ctx,
+                state_block_ids=[[blocks]],
+                step_positions=[(start, num_tokens)],
+            )
+            set_context(ctx)
+            outputs.append(wrapper(x))
+            mx.eval(outputs, cache.updated_state_arrays())
+
+        _assert_close(
+            mx.concatenate(outputs[1:], axis=1), mx.concatenate(expected, axis=1), 1e-5
+        )
 
     def test_bf16_model_keeps_decay_in_float32(self) -> None:
         mixer = _make_mixer(ssm_state_size=128)

@@ -123,7 +123,7 @@ the paged cache unquantized.
 ## Text-Only Language Models
 
 Prefix caching is enabled by default where supported, as shown in the table
-below. It is currently disabled for Nemotron-H and Granite 4.0 hybrid models.
+below.
 
 HF AWQ checkpoints load through mlx-lm's `_transform_awq_weights` repack, with an
 entry-point preflight that normalizes AutoAWQ aliases (`w_bit`, `q_group_size`,
@@ -192,8 +192,8 @@ and refuses image, video and audio input.
 | LFM3 | 🔵 | | Hybrid full/sliding SDPA + ShortConv | ✅ | `LiquidAI/LFM3-1.7B-MLX-4bit` |
 | Inkling 2 Mini | 🔵 | | Looped relative-position GQA + short convolutions, NAX or tiled prefill | ✅ | `thinkingmachines/Inkling-2-Mini` |
 | Qwen4 (35B-A3B) | 🔵 | | Hybrid QSA sparse attention (SDPA at `--max-model-len 2051` or less) + GDN linear (MoE) + per-layer n-gram embedding | ❌ | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` |
-| Nemotron-H (Nemotron 3.5 Lightning) | 🔵 | | Hybrid SDPA + Mamba-2 (MoE) | ❌ | `mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` |
-| Granite 4.0-h-micro | 🔵 | | Hybrid SDPA + Mamba-2 | ❌ | `mlx-community/granite-4.0-h-micro-4bit` |
+| Nemotron-H (Nemotron 3.5 Lightning) | 🔵 | | Hybrid SDPA + Mamba-2 (MoE) | 🔵 | `mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` |
+| Granite 4.0-h-micro | 🔵 | | Hybrid SDPA + Mamba-2 | 🔵 | `mlx-community/granite-4.0-h-micro-4bit` |
 | Gemma 4 | ✅ | | GQA + per-layer sliding window + YOCO | ✅ | `mlx-community/gemma-4-e2b-it-4bit` |
 | Gemma 3 | ✅ | | GQA + per-layer sliding window (paged) | ✅ | `mlx-community/gemma-3-1b-it-qat-4bit` |
 | Llama 3 | ✅ | | GQA (paged) | ✅ | `mlx-community/Meta-Llama-3.1-8B-Instruct-4bit` |
