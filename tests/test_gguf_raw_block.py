@@ -96,10 +96,8 @@ def test_contract_matches_logical_shape(qtype, bits, block_bytes):
     assert qt.packed_shape == (16, 512 // 256 * block_bytes)
 
 
-@pytest.mark.parametrize("fast_flag", ["0", "1"])
 @pytest.mark.parametrize("qtype", _RAW_QTYPES)
-def test_dequantize_matches_oracle_bit_exact(monkeypatch, fast_flag, qtype):
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", fast_flag)
+def test_dequantize_matches_oracle_bit_exact(qtype):
     qt, oracle = _make_raw_tensor(qtype=qtype)
 
     out = qt.embedding(mx.arange(qt.out_features), output_dtype=mx.float32)
@@ -340,24 +338,12 @@ def _assert_close_to(out: mx.array, expected: mx.array) -> None:
 
 
 @pytest.mark.parametrize("qtype", _RAW_QTYPES)
-@pytest.mark.parametrize(
-    ("fast_flag", "tokens"),
-    [
-        ("0", 4),
-        ("0", 5),
-        ("1", 1),
-        ("1", 4),
-        ("1", 5),
-        ("1", 16),
-        ("1", 17),
-    ],
-)
-def test_gather_matmul_matches_expert_oracle(monkeypatch, qtype, fast_flag, tokens):
+@pytest.mark.parametrize("tokens", [1, 4, 5, 16, 17])
+def test_gather_matmul_matches_expert_oracle(monkeypatch, qtype, tokens):
     # SwitchGLU's unsorted call: x (B, L, 1, 1, in) routed by indices (B, L, k).
-    # Fast SIMD K-quants switch to dense above 8 assignments/expert; legacy and
-    # IQ raw-block qtypes keep the 2 assignments/expert cutoff even with =1.
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", fast_flag)
-    uses_fast = fast_flag == "1" and qtype in _FAST_QTYPES
+    # SIMD K-quants switch to dense above 8 assignments/expert; the IQ qtypes
+    # switch above 2.
+    uses_fast = qtype in _FAST_QTYPES
     dequantizes = (tokens * 2) > (8 if uses_fast else 2) * _NUM_EXPERTS
     qt, experts = _make_expert_tensor(qtype)
     calls = _spy_matmul_paths(monkeypatch)
@@ -371,17 +357,15 @@ def test_gather_matmul_matches_expert_oracle(monkeypatch, qtype, fast_flag, toke
     _assert_close_to(out, _gather_oracle(x, indices, experts))
 
 
-# 4 tokens: gather both arms; 16: fast K-quant gather; 17: dense.
-@pytest.mark.parametrize("fast_flag", ["0", "1"])
+# 4 tokens: every qtype gathers; 16: only the K-quants gather; 17: dense.
 @pytest.mark.parametrize("tokens", [4, 16, 17])
 @pytest.mark.parametrize(
     ("dtype", "rel_tol"), [(mx.float16, 4e-3), (mx.bfloat16, 8e-3)]
 )
 @pytest.mark.parametrize("qtype", _RAW_QTYPES)
 def test_gather_matmul_low_precision_matches_expert_oracle(
-    monkeypatch, fast_flag, dtype, rel_tol, tokens, qtype
+    dtype, rel_tol, tokens, qtype
 ):
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", fast_flag)
     qt, experts = _make_expert_tensor(qtype)
     x = mx.random.normal((1, tokens, 1, 1, qt.in_features)).astype(dtype)
     indices = mx.random.randint(0, _NUM_EXPERTS, (1, tokens, 2))
@@ -400,16 +384,12 @@ def test_gather_matmul_low_precision_matches_expert_oracle(
     )
 
 
-@pytest.mark.parametrize("fast_flag", ["0", "1"])
 @pytest.mark.parametrize("assignments", [8, 16, 17, 64, 65])
 @pytest.mark.parametrize("qtype", _RAW_QTYPES)
-def test_gather_matmul_sorted_matches_expert_oracle(
-    monkeypatch, fast_flag, qtype, assignments
-):
+def test_gather_matmul_sorted_matches_expert_oracle(monkeypatch, qtype, assignments):
     # SwitchGLU sorts 64+ assignments into x (N, 1, in) with ascending indices.
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", fast_flag)
     num_experts = 8
-    uses_fast = fast_flag == "1" and qtype in _FAST_QTYPES
+    uses_fast = qtype in _FAST_QTYPES
     dequantizes = assignments > (8 if uses_fast else 2) * num_experts
     qt, experts = _make_expert_tensor(qtype, num_experts)
     calls = _spy_matmul_paths(monkeypatch)
@@ -424,56 +404,35 @@ def test_gather_matmul_sorted_matches_expert_oracle(
 
 @pytest.mark.parametrize("qtype", _FAST_QTYPES)
 @pytest.mark.parametrize(
-    ("dtype", "atol", "rtol"),
-    [
-        (mx.float16, 1e-3, 2e-3),
-        (mx.bfloat16, 1e-2, 1e-2),
-        (mx.float32, 1e-4, 1e-4),
-    ],
+    ("dtype", "rel_tol"),
+    [(mx.float32, 4e-5), (mx.float16, 4e-3), (mx.bfloat16, 8e-3)],
 )
 @pytest.mark.parametrize("batch", [1, 4, 5, 8])
-def test_simd_qmv_matches_reference_path_and_oracle_edge_shapes(
-    monkeypatch, qtype, dtype, atol, rtol, batch
-):
+def test_simd_qmv_matches_oracle_edge_shapes(qtype, dtype, rel_tol, batch):
     rows, cols = 7, 3 * 256  # partial tail for NR=4 and NR=2
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
-    qt_fast, oracle = _make_raw_tensor(rows=rows, cols=cols, qtype=qtype)
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "0")
-    qt_ref = GGUFRawBlockTensor(qweight=qt_fast.qweight, qweight_type=qtype)
+    qt, oracle = _make_raw_tensor(rows=rows, cols=cols, qtype=qtype)
     mx.random.seed(17 + rows + batch)
     x = mx.random.normal((batch, cols)).astype(dtype)
 
-    fast_out = qt_fast.matmul(x)
-    ref_out = qt_ref.matmul(x)
+    out = qt.matmul(x)
     oracle_out = mx.matmul(x.astype(mx.float32), mx.array(oracle).T, stream=mx.cpu)
-    mx.eval(fast_out, ref_out, oracle_out)
+    mx.eval(out, oracle_out)
 
-    assert fast_out.dtype == dtype
-    assert fast_out.shape == (batch, rows)
-    np.testing.assert_allclose(
-        np.array(fast_out.astype(mx.float32)),
-        np.array(ref_out.astype(mx.float32)),
-        atol=atol,
-        rtol=rtol,
-    )
+    assert out.dtype == dtype
+    assert out.shape == (batch, rows)
     ref_max = max(float(mx.max(mx.abs(oracle_out))), 1.0)
-    oracle_rel = {mx.float32: 4e-5, mx.float16: 4e-3, mx.bfloat16: 8e-3}[dtype]
     np.testing.assert_allclose(
-        np.array(fast_out.astype(mx.float32)),
+        np.array(out.astype(mx.float32)),
         np.array(oracle_out),
         rtol=0,
-        atol=ref_max * oracle_rel,
+        atol=ref_max * rel_tol,
     )
 
 
 @pytest.mark.parametrize("qtype", _FAST_QTYPES)
 @pytest.mark.parametrize(
-    ("dtype", "atol", "rtol"),
-    [
-        (mx.float16, 1e-3, 2e-3),
-        (mx.bfloat16, 1e-2, 1e-2),
-        (mx.float32, 1e-4, 1e-4),
-    ],
+    ("dtype", "rel_tol"),
+    [(mx.float32, 4e-5), (mx.float16, 4e-3), (mx.bfloat16, 8e-3)],
 )
 @pytest.mark.parametrize(
     ("x_leading", "idx_shape"),
@@ -483,59 +442,28 @@ def test_simd_qmv_matches_reference_path_and_oracle_edge_shapes(
     ],
 )
 def test_simd_gather_qmv_edge_expert_rows_and_broadcasts(
-    monkeypatch, qtype, dtype, atol, rtol, x_leading, idx_shape
+    qtype, dtype, rel_tol, x_leading, idx_shape
 ):
     num_experts, rows_per_expert, cols = 4, 7, 3 * 256
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
-    qt_fast, oracle = _make_raw_tensor(
+    qt, oracle = _make_raw_tensor(
         rows=num_experts * rows_per_expert, cols=cols, qtype=qtype
     )
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "0")
-    qt_ref = GGUFRawBlockTensor(qweight=qt_fast.qweight, qweight_type=qtype)
     experts = oracle.reshape(num_experts, rows_per_expert, cols)
     mx.random.seed(91 + rows_per_expert)
 
     x = mx.random.normal((*x_leading, cols)).astype(dtype)
     indices = mx.random.randint(0, num_experts, idx_shape)
 
-    fast_out = qt_fast.gather_matmul(x, indices, num_experts=num_experts)
-    ref_out = qt_ref.gather_matmul(x, indices, num_experts=num_experts)
+    out = qt.gather_matmul(x, indices, num_experts=num_experts)
     oracle_out = _gather_oracle(x.astype(mx.float32), indices, experts)
-    mx.eval(fast_out, ref_out, oracle_out)
+    mx.eval(out, oracle_out)
 
-    assert fast_out.dtype == dtype
-    assert fast_out.shape == ref_out.shape
-    np.testing.assert_allclose(
-        np.array(fast_out.astype(mx.float32)),
-        np.array(ref_out.astype(mx.float32)),
-        atol=atol,
-        rtol=rtol,
-    )
+    assert out.dtype == dtype
+    assert out.shape == (*idx_shape, 1, rows_per_expert)
     ref_max = max(float(mx.max(mx.abs(oracle_out))), 1.0)
-    oracle_rel = {mx.float32: 4e-5, mx.float16: 4e-3, mx.bfloat16: 8e-3}[dtype]
     np.testing.assert_allclose(
-        np.array(fast_out.astype(mx.float32)),
+        np.array(out.astype(mx.float32)),
         np.array(oracle_out),
         rtol=0,
-        atol=ref_max * oracle_rel,
+        atol=ref_max * rel_tol,
     )
-
-
-def test_fast_qmv_flag_is_snapshotted_at_construction(monkeypatch):
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
-    qt_fast, _ = _make_expert_tensor(GGMLQuantizationType.Q6_K)
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "0")
-    qt_legacy = GGUFRawBlockTensor(
-        qweight=qt_fast.qweight, qweight_type=GGMLQuantizationType.Q6_K
-    )
-
-    x = mx.random.normal((1, 5, 1, 1, qt_fast.in_features))
-    indices = mx.random.randint(0, _NUM_EXPERTS, (1, 5, 2))
-    calls = _spy_matmul_paths(monkeypatch)
-
-    qt_fast.gather_matmul(x, indices, num_experts=_NUM_EXPERTS)
-    assert calls["gemm"] == 0
-
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", "1")
-    qt_legacy.gather_matmul(x, indices, num_experts=_NUM_EXPERTS)
-    assert calls["gemm"] == 1

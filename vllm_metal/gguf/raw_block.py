@@ -66,7 +66,7 @@ indices and, in its top four bits, the scale. Element ``e`` decodes as
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
@@ -75,7 +75,6 @@ import numpy as np
 from gguf import GGML_QUANT_SIZES, GGMLQuantizationType
 from gguf.quants import IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS
 
-import vllm_metal.envs as envs
 from vllm_metal.metal import _read_v2_metal_source
 
 # qtypes executed from raw GGUF block bytes by the kernels below (#761).
@@ -132,56 +131,6 @@ _KERNEL_HEADERS: dict[GGMLQuantizationType, str] = {
 
 # SIMD QMV slows sharply above this batch size versus dequantize + GEMM.
 _QMV_MAX_BATCH = 8
-
-_Q2K_DEQUANT_SOURCE = """
-    uint elem = thread_position_in_grid.x;
-    if (elem >= n[0]) return;
-    uint block = elem / 256;
-    uint e = elem % 256;
-    device const uint8_t* b = blocks + (size_t)block * 84;
-    uint sc = b[e / 16];
-    float d = float(as_type<half>(((device const uint16_t*)(b + 80))[0]));
-    float dmin = float(as_type<half>(((device const uint16_t*)(b + 82))[0]));
-    uint q = (b[16 + (e / 128) * 32 + (e % 32)] >> (2 * ((e / 32) % 4))) & 3;
-    out[elem] =
-        static_cast<T>(d * float(sc & 0x0F) * float(q) - dmin * float(sc >> 4));
-"""
-
-_Q3K_DEQUANT_SOURCE = """
-    uint elem = thread_position_in_grid.x;
-    if (elem >= n[0]) return;
-    uint block = elem / 256;
-    uint e = elem % 256;
-    device const uint8_t* b = blocks + (size_t)block * 110;
-    uint g = e / 16;
-    float d = float(as_type<half>(((device const uint16_t*)(b + 108))[0]));
-    uint low2 = (b[32 + (e / 128) * 32 + (e % 32)] >> (2 * ((e / 32) % 4))) & 3;
-    uint hbit = (b[e % 32] >> (e / 32)) & 1;
-    int q = int(low2) - int((1 - hbit) << 2);
-    uint lo = (g < 8) ? (b[96 + g] & 0x0F) : (b[96 + g - 8] >> 4);
-    uint hi = (b[104 + g % 4] >> (2 * (g / 4))) & 3;
-    int sc = int(lo | (hi << 4)) - 32;
-    out[elem] = static_cast<T>(d * float(sc) * float(q));
-"""
-
-_Q6K_DEQUANT_SOURCE = """
-    uint elem = thread_position_in_grid.x;
-    if (elem >= n[0]) return;
-    uint block = elem / 256;
-    uint within = elem % 256;
-    uint half_idx = within / 128;
-    uint e = within % 128;
-    device const uint8_t* b = blocks + (size_t)block * 210;
-    device const uint8_t* ql = b + half_idx * 64;
-    device const uint8_t* qh = b + 128 + half_idx * 32;
-    device const int8_t* sc = (device const int8_t*)(b + 192);
-    float d = float(as_type<half>(((device const uint16_t*)(b + 208))[0]));
-    uint lowbyte = ql[e & 63];
-    uint low4 = (e < 64) ? (lowbyte & 0x0F) : (lowbyte >> 4);
-    uint high2 = (qh[e & 31] >> (2 * (e / 32))) & 3;
-    int q = int(low4 | (high2 << 4)) - 32;
-    out[elem] = static_cast<T>(d * float(sc[within / 16]) * float(q));
-"""
 
 _IQ3XXS_DEQUANT_SOURCE = """
     uint elem = thread_position_in_grid.x;
@@ -254,7 +203,8 @@ _IQ2XXS_DEQUANT_SOURCE = """
     out[elem] = static_cast<T>(((signs >> (e % 8)) & 1) ? -v : v);
 """
 
-# Shared QMV skeleton: one 256-thread threadgroup per row. Thread t strides
+# Shared QMV skeleton for the IQ qtypes; the K-quants run the SIMD kernels in
+# gguf_raw_block.metal. One 256-thread threadgroup per row. Thread t strides
 # the row's 16-element groups; a per-qtype body decodes each group once and
 # accumulates into acc[NB] for all NB batch rows, then a two-stage reduction
 # per batch row writes y[batch, row].
@@ -285,96 +235,6 @@ _QMV_EPILOGUE = """
         for (uint i = 0; i < 8; ++i) total += shared[i * NB + t];
         y[(size_t)t * out_features + row] = total;
     }
-"""
-
-_Q2K_QMV_BODY = """
-        device const uint8_t* b =
-            blocks + ((size_t)row * blocks_per_row + blk) * 84;
-        uint scm = b[grp];
-        float d = float(as_type<half>(((device const uint16_t*)(b + 80))[0]));
-        float dmin = float(as_type<half>(((device const uint16_t*)(b + 82))[0]));
-        float s = d * float(scm & 0x0F);
-        float m = dmin * float(scm >> 4);
-        uint shift = 2 * ((grp / 2) % 4);
-        device const uint8_t* qb = b + 16 + (grp / 8) * 32 + (grp % 2) * 16;
-        float w[16];
-        #pragma unroll
-        for (uint i = 0; i < 16; ++i) {
-            w[i] = float((qb[i] >> shift) & 3);
-        }
-        uint x_offset = blk * 256 + grp * 16;
-        for (uint batch = 0; batch < NB; ++batch) {
-            device const float* xg =
-                x + (size_t)batch * blocks_per_row * 256 + x_offset;
-            float part = 0.0f;
-            float xsum = 0.0f;
-            #pragma unroll
-            for (uint i = 0; i < 16; ++i) {
-                part += xg[i] * w[i];
-                xsum += xg[i];
-            }
-            acc[batch] += s * part - m * xsum;
-        }
-"""
-
-_Q3K_QMV_BODY = """
-        device const uint8_t* b =
-            blocks + ((size_t)row * blocks_per_row + blk) * 110;
-        float d = float(as_type<half>(((device const uint16_t*)(b + 108))[0]));
-        uint lo = (grp < 8) ? (b[96 + grp] & 0x0F) : (b[96 + grp - 8] >> 4);
-        uint hi = (b[104 + grp % 4] >> (2 * (grp / 4))) & 3;
-        float sc = d * float(int(lo | (hi << 4)) - 32);
-        uint shift = 2 * ((grp / 2) % 4);
-        uint hbit = grp / 2;
-        device const uint8_t* qb = b + 32 + (grp / 8) * 32 + (grp % 2) * 16;
-        device const uint8_t* hb = b + (grp % 2) * 16;
-        float w[16];
-        #pragma unroll
-        for (uint i = 0; i < 16; ++i) {
-            int low2 = int((qb[i] >> shift) & 3);
-            int hset = (hb[i] >> hbit) & 1;
-            w[i] = sc * float(low2 - ((1 - hset) << 2));
-        }
-        uint x_offset = blk * 256 + grp * 16;
-        for (uint batch = 0; batch < NB; ++batch) {
-            device const float* xg =
-                x + (size_t)batch * blocks_per_row * 256 + x_offset;
-            float part = 0.0f;
-            #pragma unroll
-            for (uint i = 0; i < 16; ++i) part += xg[i] * w[i];
-            acc[batch] += part;
-        }
-"""
-
-_Q6K_QMV_BODY = """
-        device const uint8_t* b =
-            blocks + ((size_t)row * blocks_per_row + blk) * 210;
-        uint half_idx = grp / 8;
-        uint e0 = (grp % 8) * 16;
-        device const uint8_t* ql = b + half_idx * 64;
-        device const uint8_t* qh = b + 128 + half_idx * 32;
-        float d = float(as_type<half>(((device const uint16_t*)(b + 208))[0]));
-        float s = d * float(((device const int8_t*)(b + 192))[grp]);
-        uint shift = 2 * (e0 / 32);
-        bool lowside = e0 < 64;
-        device const uint8_t* qlb = ql + (e0 & 63);
-        device const uint8_t* qhb = qh + (e0 & 31);
-        float w[16];
-        #pragma unroll
-        for (uint i = 0; i < 16; ++i) {
-            uint low4 = lowside ? (qlb[i] & 0x0F) : (qlb[i] >> 4);
-            uint high2 = (qhb[i] >> shift) & 3;
-            w[i] = float(int(low4 | (high2 << 4)) - 32);
-        }
-        uint x_offset = blk * 256 + half_idx * 128 + e0;
-        for (uint batch = 0; batch < NB; ++batch) {
-            device const float* xg =
-                x + (size_t)batch * blocks_per_row * 256 + x_offset;
-            float part = 0.0f;
-            #pragma unroll
-            for (uint i = 0; i < 16; ++i) part += xg[i] * w[i];
-            acc[batch] += s * part;
-        }
 """
 
 _IQ3XXS_QMV_BODY = """
@@ -511,18 +371,12 @@ _IQ2XXS_QMV_BODY = """
 # mlx types metal_kernel's return as a plain object; the callable contract
 # lives in its docs, so the constants carry Any.
 _DEQUANT_SOURCES: dict[GGMLQuantizationType, str] = {
-    GGMLQuantizationType.Q2_K: _Q2K_DEQUANT_SOURCE,
-    GGMLQuantizationType.Q3_K: _Q3K_DEQUANT_SOURCE,
-    GGMLQuantizationType.Q6_K: _Q6K_DEQUANT_SOURCE,
     GGMLQuantizationType.IQ3_XXS: _IQ3XXS_DEQUANT_SOURCE,
     GGMLQuantizationType.IQ2_S: _IQ2S_DEQUANT_SOURCE,
     GGMLQuantizationType.IQ2_XS: _IQ2XS_DEQUANT_SOURCE,
     GGMLQuantizationType.IQ2_XXS: _IQ2XXS_DEQUANT_SOURCE,
 }
 _QMV_BODIES: dict[GGMLQuantizationType, str] = {
-    GGMLQuantizationType.Q2_K: _Q2K_QMV_BODY,
-    GGMLQuantizationType.Q3_K: _Q3K_QMV_BODY,
-    GGMLQuantizationType.Q6_K: _Q6K_QMV_BODY,
     GGMLQuantizationType.IQ3_XXS: _IQ3XXS_QMV_BODY,
     GGMLQuantizationType.IQ2_S: _IQ2S_QMV_BODY,
     GGMLQuantizationType.IQ2_XS: _IQ2XS_QMV_BODY,
@@ -597,9 +451,10 @@ _GATHER_QMV_KERNELS: dict[GGMLQuantizationType, Any] = {
     for qtype, body in _QMV_BODIES.items()
 }
 
-# The SIMD gather kernel handles more assignments before dequantization wins.
+# The SIMD gather kernel handles more assignments before dequantization wins
+# than the per-row one.
 _GATHER_QMV_MAX_ASSIGNMENTS_PER_EXPERT = 8
-_GATHER_QMV_LEGACY_MAX_ASSIGNMENTS_PER_EXPERT = 2
+_GATHER_QMV_PER_ROW_MAX_ASSIGNMENTS_PER_EXPERT = 2
 
 _SIMD_LANES = 32
 _SIMDGROUPS_PER_TG = 2
@@ -659,18 +514,16 @@ class GGUFRawBlockTensor:
 
     qweight: mx.array
     qweight_type: GGMLQuantizationType
-    _use_fast_qmv: bool = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self, "qweight_type", self._normalize_qtype(self.qweight_type)
         )
         self._validate_contract()
-        object.__setattr__(
-            self,
-            "_use_fast_qmv",
-            envs.VLLM_METAL_GGUF_FAST_QMV and self.qweight_type in _FAST_QMV_QTYPES,
-        )
+
+    @property
+    def _use_fast_qmv(self) -> bool:
+        return self.qweight_type in _FAST_QMV_QTYPES
 
     @staticmethod
     def _normalize_qtype(value: GGMLQuantizationType | int) -> GGMLQuantizationType:
@@ -941,7 +794,7 @@ class GGUFRawBlockTensor:
         assignments_per_expert = (
             _GATHER_QMV_MAX_ASSIGNMENTS_PER_EXPERT
             if use_fast_qmv
-            else _GATHER_QMV_LEGACY_MAX_ASSIGNMENTS_PER_EXPERT
+            else _GATHER_QMV_PER_ROW_MAX_ASSIGNMENTS_PER_EXPERT
         )
         max_assignments = assignments_per_expert * num_experts
         if m == 1 and 0 < idx.size <= max_assignments:
