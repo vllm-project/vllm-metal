@@ -145,7 +145,7 @@ def _request(
     blocks: Sequence[int],
     *,
     min_tokens: int = 0,
-    max_tokens: int | None = None,
+    max_tokens: int = 16,
     generated_tokens: int = 1,
     structured: bool = False,
     stop_token_ids: Sequence[int] = (),

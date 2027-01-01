@@ -160,7 +160,7 @@ class TestNgramProposer:
         assert drafts.req_ids == ["r0"]
         assert drafts.draft_token_ids == [expected]
 
-    @pytest.mark.parametrize("positional_cap,max_tokens", [(1, None), (1, 5), (3, 3)])
+    @pytest.mark.parametrize("positional_cap,max_tokens", [(1, 5), (3, 3)])
     def test_draft_caps_take_the_tighter_bound(
         self, positional_cap, max_tokens
     ) -> None:

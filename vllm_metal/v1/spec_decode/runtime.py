@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -297,10 +297,10 @@ class SpeculativeDecodeController:
     ) -> int:
         """How many drafts the target can verify after this step."""
         params = state.sampling_params
-        if params.max_tokens is not None:
-            # Sampling already counted this step. Reserve one more output for
-            # the next correction or bonus token.
-            limit = min(limit, params.max_tokens - state.generated_tokens - 1)
+        # vLLM resolves max_tokens before scheduling. Reserve one output
+        # for the next correction or bonus token.
+        remaining = cast(int, params.max_tokens) - state.generated_tokens
+        limit = min(limit, remaining - 1)
         if limit <= 0:
             return 0
 

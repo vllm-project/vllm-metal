@@ -28,7 +28,7 @@ def _state(token_ids: list[int], block_ids: list[int]) -> SimpleNamespace:
 def _request_state(
     temperature: float = 0.0,
     *,
-    max_tokens: int | None = 16,
+    max_tokens: int = 16,
     generated_tokens: int = 1,
     stop_token_ids: list[int] | None = None,
     min_tokens: int = 0,
@@ -205,13 +205,12 @@ class TestBuildPagedDecodeSegments:
 
 class TestSpecDecodePolicy:
     @pytest.mark.parametrize(
-        "generated,max_tokens,expected",
-        [(4, 2, 0), (4, 4, 0), (4, 5, 0), (4, 6, 1), (4, 9, 3), (4, None, 3)],
+        "max_tokens,expected", [(2, 0), (4, 0), (5, 0), (6, 1), (9, 3)]
     )
     def test_draft_limit_reserves_a_correction_or_bonus(
-        self, generated, max_tokens, expected
+        self, max_tokens, expected
     ) -> None:
-        state = _request_state(generated_tokens=generated, max_tokens=max_tokens)
+        state = _request_state(generated_tokens=4, max_tokens=max_tokens)
         assert SpeculativeDecodeController().draft_limit(state, [1], 3) == expected
 
     def test_logits_processor_controls_are_not_drafted(self) -> None:

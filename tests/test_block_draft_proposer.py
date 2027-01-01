@@ -300,11 +300,8 @@ def test_exhausted_output_budget_commits_features_without_drafting(
     _assert_committed(proposer, state.block_ids[1], features)
 
 
-@pytest.mark.parametrize("max_tokens", [5, None])
 @pytest.mark.parametrize("stop_token", [False, True])
-def test_exhausted_row_does_not_suppress_live_drafts(
-    proposer, monkeypatch, max_tokens, stop_token
-):
+def test_exhausted_row_does_not_suppress_live_drafts(proposer, monkeypatch, stop_token):
     finished = RequestState(
         token_ids=[1] * 15 + [2],
         prompt_len=15,
@@ -318,7 +315,7 @@ def test_exhausted_row_does_not_suppress_live_drafts(
     )
     live = replace(
         finished,
-        sampling_params=SamplingParams(temperature=0, max_tokens=max_tokens),
+        sampling_params=SamplingParams(temperature=0, max_tokens=5),
         block_ids=[[0], [9, 3, 8, 4]],
     )
     features = _features(30)
@@ -360,7 +357,7 @@ def test_exhausted_row_does_not_suppress_live_drafts(
 
 
 @pytest.mark.parametrize(
-    "max_tokens,expected_width", [(None, 3), (1, 0), (2, 0), (3, 1), (4, 2), (8, 3)]
+    "max_tokens,expected_width", [(1, 0), (2, 0), (3, 1), (4, 2), (8, 3)]
 )
 def test_remaining_output_budget_bounds_draft_forward(
     proposer, monkeypatch, max_tokens, expected_width
