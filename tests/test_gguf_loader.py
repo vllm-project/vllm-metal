@@ -1964,8 +1964,6 @@ def _invert_qwen35_layout(
     kind: str,
     stored: np.ndarray,
     geometry: _GDNGeometry,
-    *,
-    gdn_v_grouped: bool,
 ) -> np.ndarray:
     if geometry.num_k_heads == geometry.num_v_heads:
         return stored
@@ -1980,11 +1978,6 @@ def _invert_qwen35_layout(
         out = np.empty_like(stored)
         out[perm] = stored
         return out
-    if kind == "ssm_out.weight" and not gdn_v_grouped:
-        perm = _v_head_perm(geometry, geometry.v_head_dim)
-        out = np.empty_like(stored)
-        out[:, perm] = stored
-        return out
     return stored
 
 
@@ -1993,7 +1986,6 @@ def _build_qwen35_hadamard_fixture(
     geometry: _GDNGeometry,
     *,
     sign_mode: str = "explicit-post",
-    gdn_v_grouped: bool = True,
     block_size: int = _HADAMARD_BLOCK,
     folded_layers: tuple[int, ...] | None = None,
 ) -> tuple[str, str, dict[str, np.ndarray], _HadamardFixture]:
@@ -2023,7 +2015,7 @@ def _build_qwen35_hadamard_fixture(
             )
             quant_overrides[name] = QT.TQ1_0
         kind = _qwen35_kind(name)
-        if name in folded_names and kind == "ssm_out.weight" and gdn_v_grouped:
+        if name in folded_names and kind == "ssm_out.weight":
             values[name] = stored_hf
         else:
             values[name] = _qwen35_llama_cpp_tensor(kind, stored_hf, geometry)
@@ -2037,7 +2029,7 @@ def _build_qwen35_hadamard_fixture(
         signs_by_width,
         block_size=block_size,
         sign_mode=sign_mode,
-        gdn_v_grouped=gdn_v_grouped,
+        gdn_v_grouped=True,
     )
     gguf_path = Path(cfg_dir) / "hadamard.gguf"
     _write_gguf(
@@ -2063,8 +2055,6 @@ def _qwen35_hadamard_reference_weights(
     hf: dict[str, np.ndarray],
     info: _HadamardFixture,
     geometry: _GDNGeometry,
-    *,
-    gdn_v_grouped: bool,
 ) -> dict[str, np.ndarray]:
     hf_ref = {}
     for name, value in hf.items():
@@ -2072,9 +2062,7 @@ def _qwen35_hadamard_reference_weights(
             hf_ref[name] = value
             continue
         stored = _gguf_dense(gguf_path, name)
-        hf_layout = _invert_qwen35_layout(
-            _qwen35_kind(name), stored, geometry, gdn_v_grouped=gdn_v_grouped
-        )
+        hf_layout = _invert_qwen35_layout(_qwen35_kind(name), stored, geometry)
         hf_ref[name] = _unfold_hadamard_weight(
             hf_layout,
             info.block_size,
@@ -2221,15 +2209,10 @@ def test_qwen35_ssm_out_reads_hf_order_columns(tmp_path, ssm_out_type, geometry)
         assert not np.allclose(out[i], untransformed[i], rtol=0, atol=atol)
 
 
-@pytest.mark.parametrize("gdn_v_grouped", [True, False], ids=["grouped", "tiled"])
-def test_qwen35_hadamard_tq1_0_matches_unfolded_source(tmp_path, gdn_v_grouped):
-    gguf_path, cfg_dir, hf, info = _build_qwen35_hadamard_fixture(
-        tmp_path, _GDN_R2, gdn_v_grouped=gdn_v_grouped
-    )
+def test_qwen35_hadamard_tq1_0_matches_unfolded_source(tmp_path):
+    gguf_path, cfg_dir, hf, info = _build_qwen35_hadamard_fixture(tmp_path, _GDN_R2)
     tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
-    hf_ref = _qwen35_hadamard_reference_weights(
-        gguf_path, hf, info, _GDN_R2, gdn_v_grouped=gdn_v_grouped
-    )
+    hf_ref = _qwen35_hadamard_reference_weights(gguf_path, hf, info, _GDN_R2)
     expected = np.array(_qwen35_source_model(cfg_dir, hf_ref)(tokens))
 
     model = GGUFModelLoader(
@@ -2242,16 +2225,27 @@ def test_qwen35_hadamard_tq1_0_matches_unfolded_source(tmp_path, gdn_v_grouped):
     np.testing.assert_allclose(logits, expected, rtol=0, atol=atol)
 
 
+def test_qwen35_hadamard_rejects_tiled_folded_ssm_out(tmp_path):
+    metadata = _hadamard_metadata(
+        ["blk.0.ssm_out.weight"],
+        [256],
+        {256: np.ones(256, dtype=np.float32)},
+        gdn_v_grouped=False,
+    )
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(tmp_path, _GDN_R1, metadata=metadata)
+
+    with pytest.raises(GGUFLoadError, match="requires prism.hadamard.gdn_v_grouped"):
+        GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
+
+
 def test_qwen35_hadamard_keeps_tiled_order_for_unfolded_gdn_output(tmp_path):
-    # gdn_v_grouped only skips the ssm_out column permutation on folded layers;
-    # an unfolded ssm_out layer still needs llama.cpp's tiled order undone.
+    # A folded ssm_out is stored in grouped order; an unfolded ssm_out layer still
+    # needs llama.cpp's tiled V-head order undone.
     gguf_path, cfg_dir, hf, info = _build_qwen35_hadamard_fixture(
         tmp_path, _GDN_R2, folded_layers=(_QWEN35_GDN_LAYERS[0],)
     )
     tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
-    hf_ref = _qwen35_hadamard_reference_weights(
-        gguf_path, hf, info, _GDN_R2, gdn_v_grouped=True
-    )
+    hf_ref = _qwen35_hadamard_reference_weights(gguf_path, hf, info, _GDN_R2)
     expected = np.array(_qwen35_source_model(cfg_dir, hf_ref)(tokens))
 
     model = GGUFModelLoader(

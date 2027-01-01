@@ -554,7 +554,6 @@ class GGUFModelAdapter:
         arch: str,
         num_hidden_layers: int,
         nextn_predict_layers: int,
-        gdn_v_grouped: bool = False,
         folded_weight_names: frozenset[str] = frozenset(),
     ) -> GGUFModelAdapter:
         """Build the reverse map from ``model``'s live parameter names.
@@ -630,11 +629,7 @@ class GGUFModelAdapter:
                     bid - loop_config.core_start,
                 )
         v_head_rows, v_head_columns = (
-            cls._build_v_head_index(
-                model,
-                gdn_v_grouped=gdn_v_grouped,
-                folded_weight_names=folded_weight_names,
-            )
+            cls._build_v_head_index(model, folded_weight_names=folded_weight_names)
             if spec.tiled_v_heads
             else ({}, {})
         )
@@ -733,16 +728,16 @@ class GGUFModelAdapter:
         cls,
         model: nn.Module,
         *,
-        gdn_v_grouped: bool = False,
         folded_weight_names: frozenset[str] = frozenset(),
     ) -> tuple[dict[str, mx.array], dict[str, mx.array]]:
         """Precompute the rows and ``ssm_out`` columns that regroup tiled V heads.
 
         Head counts and dims are read off each BUILT Gated DeltaNet. llama.cpp
         reorders only when ``nv != nk``, and only the V part (after the
-        ``2 * nk * dk`` q/k rows) of the fused qkv and conv tensors. With
-        ``gdn_v_grouped``, Hadamard-folded ``ssm_out`` weights keep grouped V
-        columns, so only their column permutation is skipped.
+        ``2 * nk * dk`` q/k rows) of the fused qkv and conv tensors. A
+        Hadamard-folded ``ssm_out`` weight keeps grouped V columns
+        (``prism.hadamard.gdn_v_grouped``, required at load), so its column
+        permutation is skipped.
         """
         rows: dict[str, mx.array] = {}
         columns: dict[str, mx.array] = {}
@@ -768,7 +763,7 @@ class GGUFModelAdapter:
             ):
                 rows[f"blk.{i}.{tensor}"] = index
             ssm_out = f"blk.{i}.ssm_out.weight"
-            if not (gdn_v_grouped and ssm_out in folded_weight_names):
+            if ssm_out not in folded_weight_names:
                 columns[ssm_out] = values
         return rows, columns
 

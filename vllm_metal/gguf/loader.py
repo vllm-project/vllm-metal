@@ -156,11 +156,22 @@ class GGUFModelLoader:
         )
         self._preflight(reader, arch)
         hadamard = GGUFHadamardSpec.from_reader(reader)
-        if hadamard is not None and arch not in GGUFModelAdapter.HADAMARD_ARCHS:
-            raise GGUFLoadError(
-                f"prism.hadamard folded weights are not supported for GGUF arch "
-                f"{arch!r}; supported: {sorted(GGUFModelAdapter.HADAMARD_ARCHS)}."
+        if hadamard is not None:
+            if arch not in GGUFModelAdapter.HADAMARD_ARCHS:
+                raise GGUFLoadError(
+                    f"prism.hadamard folded weights are not supported for GGUF arch "
+                    f"{arch!r}; supported: {sorted(GGUFModelAdapter.HADAMARD_ARCHS)}."
+                )
+            folded_ssm_out = sorted(
+                name
+                for name in hadamard.weight_names
+                if name.endswith(".ssm_out.weight")
             )
+            if folded_ssm_out and not hadamard.gdn_v_grouped:
+                raise GGUFLoadError(
+                    f"prism.hadamard folded ssm_out weight {folded_ssm_out[0]!r} "
+                    "requires prism.hadamard.gdn_v_grouped."
+                )
 
         # llama.cpp computes logits from output.weight whenever the file has one,
         # and llama-quantize stores that table at the output qtype (e.g. Q6_K)
@@ -194,7 +205,6 @@ class GGUFModelLoader:
             arch=arch,
             num_hidden_layers=self._num_hidden_layers(config),
             nextn_predict_layers=self._nextn_predict_layers(reader, arch),
-            gdn_v_grouped=hadamard.gdn_v_grouped if hadamard is not None else False,
             folded_weight_names=(
                 hadamard.weight_names if hadamard is not None else frozenset()
             ),
