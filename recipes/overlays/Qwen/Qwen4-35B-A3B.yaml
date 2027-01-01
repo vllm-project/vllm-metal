@@ -1,5 +1,5 @@
 meta:
-  date_updated: "2026-12-16"
+  date_updated: "2027-01-01"
   hardware:
     apple_64gb: supported
 
@@ -45,6 +45,8 @@ variants:
       - "127.0.0.1"
       - --max-model-len
       - "32768"
+      - --tokenizer-mode
+      - hf
       - --chat-template
       - qwen4/tokenizer-compat/chat_template.jinja
 
