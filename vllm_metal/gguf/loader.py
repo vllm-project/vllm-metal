@@ -608,11 +608,6 @@ class GGUFModelLoader:
                     qt = GGUFHadamardTensor(qt, hadamard)
                 quant[module_path] = qt
             else:  # plain, or dequantized since only a module's weight takes a wrapper
-                if hadamard is not None:
-                    raise GGUFLoadError(
-                        f"prism.hadamard weight {name!r} must be a quantized "
-                        "nn.Linear weight."
-                    )
                 transform = adapter.plain_transform(name)
                 weight = self._plain_tensor(tensor)
                 self._validate_plain_shape(model, translated, weight, name, transform)
