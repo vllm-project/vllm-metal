@@ -1692,9 +1692,9 @@ class MetalModelRunner:
             assert pooling_hidden_states is not None
             self._submit_paged_forward_outputs(pooling_hidden_states)
         elif intermediate_hidden is not None:
-            # Intermediate-only prefill: the KV/GDN cache writes are the real
-            # output; the hidden states force them through the lazy graph.
-            self._submit_paged_forward_outputs(intermediate_hidden)
+            # Intermediate-only prefill: submit just the KV/GDN cache writes,
+            # so the last layer's unused attention output and MLP never run.
+            self._submit_paged_forward_outputs()
         elif pp_send_handle is not None:
             # Non-last pipeline stage: no logits, just push the hidden state to
             # the next stage, plus any runtime-owned forward side effects.
