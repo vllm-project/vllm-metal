@@ -103,8 +103,6 @@ def test_a_bad_value_names_the_variable_and_the_value(
         # Boolean switches: "1" on, anything else off (documented contract).
         ("VLLM_METAL_DECODE_PIPELINE", "1", True),
         ("VLLM_METAL_DECODE_PIPELINE", "0", False),
-        ("VLLM_METAL_GGUF_FAST_QMV", "1", True),
-        ("VLLM_METAL_GGUF_FAST_QMV", "0", False),
         ("VLLM_METAL_NATIVE_SAMPLING", "0", False),
         ("VLLM_METAL_BUILD_FROM_SOURCE", "yes", False),
     ],
@@ -120,7 +118,6 @@ def test_a_good_value_parses(
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
-        ("VLLM_METAL_GGUF_FAST_QMV", True),
         ("VLLM_METAL_DECODE_PIPELINE", True),
         ("VLLM_METAL_COMPILED_MLP", False),
         ("VLLM_METAL_NATIVE_SAMPLING", True),
