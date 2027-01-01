@@ -789,6 +789,26 @@ def test_qwen3moe_blocks_match_dequantized_source_model(
     _assert_forward_vocab_shape(model)
 
 
+def test_resident_experts_reuse_promoted_tables_across_gathers(tmp_path):
+    path, config = _build_qwen3moe_fixture(
+        tmp_path, expert_type=QT.Q4_0, down_type=QT.Q4_0
+    )
+    model = GGUFModelLoader(path, config_dir=config, target_dtype=mx.bfloat16).load()
+    proj = model.model.layers[0].mlp.switch_mlp.up_proj
+    qt = proj.tensor
+    indices = mx.array([0, 2])
+    x = mx.ones((2, 1, qt.in_features), dtype=mx.bfloat16)
+    scales, biases = qt.gather_coefficients(x.dtype)
+    assert scales.dtype == biases.dtype == mx.float32
+    assert mx.array_equal(scales, qt.scales).item()
+    assert mx.array_equal(biases, qt.biases).item()
+    mx.eval(proj(x, indices))
+    for dtype in (mx.bfloat16, mx.float32, mx.float16):
+        s, b = qt.gather_coefficients(dtype)
+        assert s is (qt.scales if dtype == mx.float16 else scales)
+        assert b is (qt.biases if dtype == mx.float16 else biases)
+
+
 def test_offload_reserve_counts_repacked_experts(tmp_path):
     # Affine experts are repacked when read and outgrow their file bytes; the KV
     # reserve must cover a layer of them as the resident model holds them.

@@ -28,6 +28,7 @@ with a sign bit, so the signed value is ``2m-15`` for a 4-bit code ``m``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 
 import mlx.core as mx
 import numpy as np
@@ -548,6 +549,16 @@ class GGUFMLXQuantizedTensor:
         )
         return out.astype(x.dtype)
 
+    @cached_property
+    def _fp32_coefficients(self) -> tuple[mx.array, mx.array]:
+        return self.scales.astype(mx.float32), self.biases.astype(mx.float32)
+
+    def gather_coefficients(self, dtype: mx.Dtype) -> tuple[mx.array, mx.array]:
+        """Use the same promotion as gather_qmm, once for the whole stack."""
+        if self.scales.dtype == mx.float16 and dtype in (mx.bfloat16, mx.float32):
+            return self._fp32_coefficients
+        return self.scales, self.biases
+
     def gather_matmul(
         self,
         x: mx.array,
@@ -575,11 +586,12 @@ class GGUFMLXQuantizedTensor:
         def by_expert(array: mx.array) -> mx.array:
             return array.reshape(num_experts, -1, array.shape[-1])
 
+        scales, biases = self.gather_coefficients(x.dtype)
         out = mx.gather_qmm(
             x,
             by_expert(self.qweight),
-            scales=by_expert(self.scales),
-            biases=by_expert(self.biases),
+            scales=by_expert(scales),
+            biases=by_expert(biases),
             rhs_indices=indices,
             transpose=True,
             group_size=self.group_size,

@@ -586,6 +586,9 @@ class GGUFModelLoader:
                     )
                 wrapper = GGUFLinear(qt, bias=bias)
             elif isinstance(current, _SWITCH_LINEAR_TYPES):
+                if isinstance(qt, GGUFMLXQuantizedTensor):
+                    # Count resident FP32 copies before sizing the KV cache.
+                    mx.eval(qt.gather_coefficients(self._target_dtype))
                 wrapper = GGUFSwitchLinear(qt, current.num_experts)
             else:
                 raise GGUFLoadError(
