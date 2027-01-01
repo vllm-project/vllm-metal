@@ -96,9 +96,7 @@ def _prefill(state, features, start, final):
             PrefillRequest(
                 req_id="r",
                 token_ids=[1] * count,
-                sampling_params=state.sampling_params,
                 block_ids=state.block_ids,
-                generator=None,
                 prompt_len=None,
                 full_prompt_token_ids=None,
                 start_pos=start,
@@ -239,7 +237,7 @@ def test_non_drafting_rows_still_commit_features(kind, proposer):
     if kind == "zero_k":
         ctx = replace(ctx, num_speculative_tokens=0)
     if kind == "context_limit":
-        proposer.cache.max_model_len = 17
+        proposer.cache.max_model_len = 15
     assert proposer.propose(ctx) is None
     assert not proposer._drafts
     assert proposer._valid_ends == {"r": 15}
@@ -327,7 +325,6 @@ def test_exhausted_row_does_not_suppress_live_drafts(proposer, monkeypatch, stop
             ctx.prefill_reqs[0],
             ctx.prefill_reqs[0]._replace(
                 req_id="live",
-                sampling_params=live.sampling_params,
                 block_ids=live.block_ids,
             ),
         ],
@@ -417,7 +414,6 @@ def test_mixed_output_budgets_share_one_bounded_draft_batch(
         prefill_reqs=[
             ctx.prefill_reqs[0]._replace(
                 req_id=name,
-                sampling_params=state.sampling_params,
                 block_ids=state.block_ids,
             )
             for name, state in states.items()
@@ -744,23 +740,25 @@ def test_invalid_width_fails_before_committing_features(width, proposer):
         np.testing.assert_array_equal(np.array(actual), expected)
 
 
-@pytest.mark.parametrize("width", [1, 3])
-def test_context_limit_uses_selected_width(width, proposer):
+@pytest.mark.parametrize("max_tokens", [3, 8])
+def test_context_limit_uses_effective_width(max_tokens, proposer):
     proposer.cache.max_model_len = 17
     state = RequestState(
         token_ids=[1] * 15 + [2],
         prompt_len=15,
-        sampling_params=SamplingParams(temperature=0),
+        sampling_params=SamplingParams(temperature=0, max_tokens=max_tokens),
+        generated_tokens=1,
         block_ids=[[0], [5, 2]],
     )
-    result = proposer.propose(
-        replace(_prefill(state, _features(15), 0, True), num_speculative_tokens=width)
-    )
+    features = _features(15)
+    result = proposer.propose(_prefill(state, features, 0, True))
     assert proposer._valid_ends == {"r": 15}
-    if width == 1:
-        assert len(result.draft_token_ids[0]) == 1
-    else:
-        assert result is None
+    # DFlash needs one of the two remaining slots for its anchor.
+    width = min(max_tokens - 2, 1 if proposer.name == "DFlash" else 2)
+    expected = _dense_tokens(
+        proposer, mx.array([2]), [f[None] for f in features], width
+    )
+    assert result.draft_token_ids == expected.tolist()
 
 
 @pytest.mark.parametrize("producer", ["greedy", "sampled", "grammar", "zero_k"])

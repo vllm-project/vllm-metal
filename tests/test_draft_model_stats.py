@@ -48,7 +48,7 @@ def test_counter_is_cumulative_after_cleanup_and_independent_of_log_level(caplog
     worker = _worker(runner)
     caplog.set_level("ERROR", logger="vllm_metal.v1.spec_decode.draft_model_proposer")
     for expected_count in (1, 2):
-        state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(31)))
+        state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(33)))
         runner._request_states["r"] = state
         ctx = _context("r", state, runner._request_states, num_speculative_tokens=3)
         assert proposer.propose(ctx) is None

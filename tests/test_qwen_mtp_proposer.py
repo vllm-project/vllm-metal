@@ -195,9 +195,7 @@ def _ctx(
             PrefillRequest(
                 req_id=req_id,
                 token_ids=list(chunk),
-                sampling_params=state.sampling_params,
                 block_ids=state.block_ids,
-                generator=None,
                 prompt_len=None if mode == "intermediate" else state.prompt_len,
                 start_pos=start_pos,
                 full_prompt_token_ids=state.token_ids[: state.prompt_len],

@@ -276,10 +276,13 @@ class TestV1MetalModelRunnerGenerate:
 
     def test_init_reads_masked_token_ids(self, monkeypatch, runner_config) -> None:
         monkeypatch.setattr(mr, "entry_points", lambda **_: (), raising=False)
-        runner_config.model_config.masked_token_ids = [3]
+        runner_config.model_config.masked_token_ids = [3, 3]
         runner = mr.MetalModelRunner(runner_config)
 
-        assert runner._masked_token_ids.tolist() == [3]
+        logits = mx.arange(8, dtype=mx.float32).reshape(1, 2, 4)
+        masked = runner._mask_sampling_logits(logits)
+        assert masked.tolist() == [[[0, 1, 2, -mx.inf], [4, 5, 6, -mx.inf]]]
+        assert logits.tolist() == masked.tolist()
 
     @pytest.mark.parametrize("enabled", [False, True])
     def test_native_rng_retains_only_an_integer_counter(
@@ -846,9 +849,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             mr.PrefillRequest(
                 req_id="p0",
                 token_ids=[5],
-                sampling_params=SamplingParams(),
                 block_ids=[[0]],
-                generator=None,
                 prompt_len=1,
                 start_pos=0,
                 full_prompt_token_ids=None,
@@ -856,9 +857,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             mr.PrefillRequest(
                 req_id="p1",
                 token_ids=[6],
-                sampling_params=SamplingParams(),
                 block_ids=[[1]],
-                generator=None,
                 prompt_len=1,
                 start_pos=0,
                 full_prompt_token_ids=None,
@@ -976,9 +975,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                 mr.PrefillRequest(
                     req_id="r0",
                     token_ids=[5, 6],
-                    sampling_params=SamplingParams(),
                     block_ids=[[0]],
-                    generator=None,
                     prompt_len=2,
                     start_pos=0,
                     full_prompt_token_ids=None,
@@ -1037,9 +1034,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                 mr.PrefillRequest(
                     req_id="r0",
                     token_ids=[5, 6],
-                    sampling_params=SamplingParams(),
                     block_ids=[[0]],
-                    generator=None,
                     prompt_len=None,
                     start_pos=0,
                     full_prompt_token_ids=None,
@@ -1264,9 +1259,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         prefill = mr.PrefillRequest(
             req_id="p0",
             token_ids=[5, 6],
-            sampling_params=SamplingParams(temperature=0.0),
             block_ids=[[0]],
-            generator=None,
             prompt_len=2,
             start_pos=0,
             full_prompt_token_ids=None,
@@ -1332,7 +1325,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         if masked:
             # The target agrees with draft 8 until the mask bans it.
             logits[0, 1, 8] = 20.0
-            runner._masked_token_ids = mx.array([8])
+            runner._masked_token_ids = frozenset({8})
         self._install_paged_state(
             runner,
             decode_reqs,
@@ -1396,7 +1389,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
     @pytest.mark.parametrize("native_sampling", [False, True])
     def test_mixed_batch_routes_plain_request_through_sampler(
-        self, monkeypatch, native_sampling: bool
+        self, native_sampling: bool
     ) -> None:
         runner = self._make_runner()
         runner._native_sampling_enabled = native_sampling
@@ -1440,23 +1433,10 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             self._make_logits([7, 9, 4]),
             scheduler_output,
         )
-        sample_from_logits = mr.sample_from_logits
-
-        def sample_plain(logits, batch, sampler, *, next_native_rng_key=None):
-            assert logits.tolist() == [[0.0] * 4 + [10.0] + [0.0] * 11]
-            assert batch.sampling_params_list == [plain_state.sampling_params]
-            return sample_from_logits(
-                logits, batch, sampler, next_native_rng_key=next_native_rng_key
-            )
-
-        sample = Mock(side_effect=sample_plain)
-        monkeypatch.setattr(mr, "sample_from_logits", sample)
-
         output = runner.sample_tokens(grammar_output=None)
 
         assert output is not None
         assert output.sampled_token_ids == [[7, 9], [4]]
-        sample.assert_called_once()
         assert runner._sampler.forward.call_count == int(not native_sampling)
         assert runner._native_sampling_step == int(native_sampling)
 
@@ -1538,15 +1518,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             prefill = mr.PrefillRequest(
                 req_id="p0",
                 token_ids=[5],
-                sampling_params=SamplingParams(
-                    temperature=0.7,
-                    top_k=1,
-                    presence_penalty=(
-                        0.5 if blocker == "mixed_prefill_fallback" else 0.0
-                    ),
-                ),
                 block_ids=[[1]],
-                generator=None,
                 prompt_len=1,
                 start_pos=0,
                 full_prompt_token_ids=None,
@@ -1558,7 +1530,17 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             paged_state.batch.paged_prefill_entries = [
                 mr._PendingPrefillEntry(output_idx, prefill, "final")
             ]
-            admit_prefill_request(runner, prefill)
+            admit_prefill_request(
+                runner,
+                prefill,
+                SamplingParams(
+                    temperature=0.7,
+                    top_k=1,
+                    presence_penalty=0.5
+                    if blocker == "mixed_prefill_fallback"
+                    else 0.0,
+                ),
+            )
             runner._execute_model_state = paged_state._replace(
                 prefill_reqs=[prefill],
                 logits=self._make_logits([4, 7]),
@@ -2069,9 +2051,7 @@ class TestV1MetalModelRunnerGDNSubmit:
                 mr.PrefillRequest(
                     req_id="pool-0",
                     token_ids=[1],
-                    sampling_params=SamplingParams(),
                     block_ids=[[0]],
-                    generator=None,
                     prompt_len=1,
                     start_pos=0,
                     full_prompt_token_ids=[1],
@@ -2110,9 +2090,7 @@ class TestV1MetalModelRunnerGDNSubmit:
                     mr.PrefillRequest(
                         req_id="pool-0",
                         token_ids=[1, 2],
-                        sampling_params=SamplingParams(),
                         block_ids=[[0]],
-                        generator=None,
                         prompt_len=2,
                         start_pos=0,
                         full_prompt_token_ids=[1, 2],
@@ -2155,9 +2133,7 @@ class TestV1MetalModelRunnerGDNSubmit:
                 mr.PrefillRequest(
                     req_id="pp-0",
                     token_ids=[1],
-                    sampling_params=SamplingParams(),
                     block_ids=[[0]],
-                    generator=None,
                     prompt_len=1,
                     start_pos=0,
                     full_prompt_token_ids=[1],
@@ -2353,9 +2329,7 @@ class TestV1MetalModelRunnerGDNLifecycle:
         prefill = mr.PrefillRequest(
             req_id="prefill-0",
             token_ids=[9],
-            sampling_params=SamplingParams(),
             block_ids=[[1]],
-            generator=None,
             prompt_len=1,
             start_pos=0,
             full_prompt_token_ids=[9],
@@ -2532,9 +2506,7 @@ class TestStartPagedForwardSelectiveLogits:
         return mr.PrefillRequest(
             req_id=req_id,
             token_ids=token_ids,
-            sampling_params=SamplingParams(),
             block_ids=[[0]],
-            generator=None,
             prompt_len=len(token_ids),
             start_pos=0,
             full_prompt_token_ids=None,
@@ -2961,9 +2933,7 @@ class TestHybridDraftCaps:
         return mr.PrefillRequest(
             req_id=req_id,
             token_ids=[0] * num_tokens,
-            sampling_params=SamplingParams(temperature=0.0),
             block_ids=[[0]],
-            generator=None,
             prompt_len=start_pos + num_tokens,
             start_pos=start_pos,
             full_prompt_token_ids=None,
@@ -3737,9 +3707,7 @@ class TestDeferredDecodeSampleThreading:
         prefill = mr.PrefillRequest(
             req_id="r0",
             token_ids=[3],
-            sampling_params=SamplingParams(temperature=0.7, top_k=1),
             block_ids=[[1]],
-            generator=None,
             prompt_len=1,
             start_pos=0,
             full_prompt_token_ids=None,
@@ -3749,7 +3717,7 @@ class TestDeferredDecodeSampleThreading:
         paged_state.batch.paged_prefill_entries = [
             mr._PendingPrefillEntry(output_idx, prefill, "final")
         ]
-        admit_prefill_request(runner, prefill)
+        admit_prefill_request(runner, prefill, SamplingParams(temperature=0.7, top_k=1))
         paged_state.scheduler_output.num_scheduled_tokens["r0"] = 1
         paged_state.scheduler_output.total_num_scheduled_tokens = 1
         runner._execute_model_state = paged_state._replace(
@@ -3791,9 +3759,6 @@ class TestDeferredDecodeSampleThreading:
 
         prefill = prefill._replace(
             req_id="p0",
-            sampling_params=SamplingParams(
-                temperature=0.7, top_k=1, presence_penalty=0.5
-            ),
         )
         decode_reqs = [("r0", state)]
         paged_state = self._paged_state(runner, decode_reqs, prefill_reqs=[prefill])
@@ -3802,7 +3767,11 @@ class TestDeferredDecodeSampleThreading:
         paged_state.batch.paged_prefill_entries = [
             mr._PendingPrefillEntry(output_idx, prefill, "final")
         ]
-        admit_prefill_request(runner, prefill)
+        admit_prefill_request(
+            runner,
+            prefill,
+            SamplingParams(temperature=0.7, top_k=1, presence_penalty=0.5),
+        )
         paged_state.scheduler_output.num_scheduled_tokens["p0"] = 1
         paged_state.scheduler_output.total_num_scheduled_tokens = 2
         runner._execute_model_state = paged_state._replace(
@@ -3963,7 +3932,9 @@ class TestDeferredDecodeSampleThreading:
         assert state.generated_tokens == 2
         assert runner._paged_request_seq_lens["r0"] == 2
 
-    @pytest.mark.parametrize(("masked", "expected"), [(None, 1), (mx.array([1]), 0)])
+    @pytest.mark.parametrize(
+        ("masked", "expected"), [(frozenset(), 1), (frozenset({1}), 0)]
+    )
     def test_resolve_backfills_the_submitted_token(self, masked, expected) -> None:
         # Arrange
         runner = make_stub_runner(_masked_token_ids=masked)
@@ -4270,9 +4241,7 @@ class TestDeferredDecodeSampleThreading:
         prefill = mr.PrefillRequest(
             req_id="p0",
             token_ids=[5],
-            sampling_params=SamplingParams(),
             block_ids=[[0]],
-            generator=None,
             prompt_len=1,
             start_pos=0,
             full_prompt_token_ids=None,
@@ -4299,9 +4268,7 @@ class TestIntermediateBodyOnlyForward:
         return mr.PrefillRequest(
             req_id=req_id,
             token_ids=[5, 6],
-            sampling_params=SamplingParams(),
             block_ids=[[0]],
-            generator=None,
             prompt_len=None,
             start_pos=start_pos,
             full_prompt_token_ids=None,
@@ -4390,9 +4357,7 @@ class TestIntermediateBodyOnlyForward:
             final = mr.PrefillRequest(
                 req_id="r1",
                 token_ids=[7, 8],
-                sampling_params=SamplingParams(),
                 block_ids=[[1]],
-                generator=None,
                 prompt_len=2,
                 start_pos=0,
                 full_prompt_token_ids=[7, 8],
@@ -4617,12 +4582,13 @@ class TestIntermediateBodyOnlyForward:
         generator = torch.Generator()
         generator.manual_seed(7)
         generator_state_before = generator.get_state()
+        runner._request_states["r0"] = mr.RequestState(
+            [5, 6, 7], 3, SamplingParams(temperature=0.8, seed=7), generator=generator
+        )
         request = mr.PrefillRequest(
             req_id="r0",
             token_ids=[5, 6],
-            sampling_params=SamplingParams(temperature=0.8, seed=7),
             block_ids=[[0]],
-            generator=generator,
             prompt_len=None,
             start_pos=0,
             full_prompt_token_ids=None,
@@ -4666,26 +4632,13 @@ def test_intermediate_prefill_keeps_rng_and_drafter_bookkeeping(has_final_prefil
     params = SamplingParams(temperature=0.8, seed=7, logprobs=2)
     generator = torch.Generator().manual_seed(7)
     before = generator.get_state()
-    prefills = [
-        mr.PrefillRequest("chunk", [1, 2], params, [[0]], generator, None, 0, None)
-    ]
+    prefills = [mr.PrefillRequest("chunk", [1, 2], [[0]], None, 0, None)]
     if has_final_prefill:
-        prefills.append(
-            mr.PrefillRequest(
-                "final",
-                [3, 4],
-                SamplingParams(temperature=0, logprobs=2),
-                [[1]],
-                None,
-                2,
-                0,
-                None,
-            )
-        )
+        prefills.append(mr.PrefillRequest("final", [3, 4], [[1]], 2, 0, None))
     batch = mr._ExecutionBatch()
     for pr in prefills:
         if pr.prompt_len is not None:
-            admit_prefill_request(runner, pr)
+            admit_prefill_request(runner, pr, SamplingParams(temperature=0, logprobs=2))
         batch.paged_prefill_entries.append(
             mr._PendingPrefillEntry(
                 output_idx=batch.add_output(pr.req_id, []),
@@ -4739,13 +4692,13 @@ def test_intermediate_prefill_keeps_rng_and_drafter_bookkeeping(has_final_prefil
 def test_sampling_masks_preserve_prompt_logprobs(min_tokens):
     runner = make_stub_runner(
         model_args={"vocab_size": 8},
-        _masked_token_ids=None if min_tokens else mx.array([7]),
+        _masked_token_ids=frozenset() if min_tokens else frozenset({7}),
     )
     params = SamplingParams(
         temperature=0, prompt_logprobs=0, min_tokens=min_tokens, stop_token_ids=[7]
     )
-    prefill = mr.PrefillRequest("p", [1, 7], params, [[0]], None, 2, 0, [1, 7])
-    admit_prefill_request(runner, prefill)
+    prefill = mr.PrefillRequest("p", [1, 7], [[0]], 2, 0, [1, 7])
+    admit_prefill_request(runner, prefill, params)
     batch = mr._ExecutionBatch()
     batch.paged_prefill_entries = [
         mr._PendingPrefillEntry(batch.add_output("p", []), prefill, "final")
@@ -4976,7 +4929,7 @@ class TestRequestAdmission:
         state = runner._request_states["r"]
         assert entry.prefill.token_ids == [6]
         assert entry.prefill.start_pos == 5
-        assert entry.prefill.generator is generator
+        assert state.generator is generator
         assert entry.result_mode == "final"
         assert state.token_ids == [1, 2, 3, 4, 5, 6]
         assert state.prompt_len == 4
@@ -5330,9 +5283,7 @@ def test_paged_step_maps_each_state_kind_to_its_own_block(monkeypatch) -> None:
     prefill = mr.PrefillRequest(
         req_id="p0",
         token_ids=[9],
-        sampling_params=SamplingParams(),
         block_ids=[[1]],
-        generator=None,
         prompt_len=1,
         start_pos=0,
         full_prompt_token_ids=[9],

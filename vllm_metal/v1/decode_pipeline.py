@@ -94,6 +94,7 @@ class SchedulerStepShape:
     has_encoder_inputs: bool
     has_spec_tokens: bool
     has_structured_output: bool
+    native_sampling: bool
     # Decode-phase membership of this step: the pipeline cross-checks it
     # against its pending rows (a cached request can re-enter after being
     # absent from the previous step and then has no pending row).
@@ -108,30 +109,11 @@ class SchedulerStepShape:
             (self.has_encoder_inputs, "encoder inputs scheduled"),
             (self.has_spec_tokens, "speculative decode"),
             (self.has_structured_output, "structured output"),
+            (not self.native_sampling, "non-native sampling"),
         )
         for blocked, reason in blockers:
             if blocked:
                 return reason
-        return None
-
-
-@dataclass(frozen=True)
-class SamplingShape:
-    """Sampling-side facts for the decode requests of one step."""
-
-    native_greedy: bool
-    native_random: bool
-
-    def block_reason(self) -> str | None:
-        """First sampling fact that rules the pipeline out, or ``None``.
-
-        Either native mode (greedy argmax or eligible random sampling with
-        ``VLLM_METAL_NATIVE_SAMPLING``) keeps the step deferrable.  Prompt
-        logprobs are gathered on the completing prefill step before decode
-        rows enter ``decode_req_ids``, so they never reach this gate.
-        """
-        if not (self.native_greedy or self.native_random):
-            return "non-native sampling"
         return None
 
 
@@ -212,29 +194,12 @@ class DecodePipeline:
         self._rows: dict[str, int] = {}
         self._step_eligible = False
 
-    def evaluate_gate(
-        self,
-        capabilities: RunnerCapabilities,
-        step: SchedulerStepShape,
-        sampling: SamplingShape,
-    ) -> PipelineGateDecision:
-        """Decide whether the upcoming step may defer its sampling sync.
-
-        The runner only collects facts; each shape owns its block reasons,
-        and the pipeline adds the one check against its own state: every
-        decode request of the step must map to a pending row. Shapes are
-        checked capabilities, then step, then sampling, then pending
-        coverage; the reported reason is the first match.
-        """
-        for reason in (
-            capabilities.block_reason(),
-            step.block_reason(),
-            sampling.block_reason(),
-            self._pending_coverage_reason(step),
-        ):
-            if reason is not None:
-                return PipelineGateDecision(eligible=False, reason=reason)
-        return PipelineGateDecision(eligible=True, reason="eligible")
+    def evaluate_gate(self, step: SchedulerStepShape) -> PipelineGateDecision:
+        """Check the scheduled work and its coverage by pending rows."""
+        reason = step.block_reason() or self._pending_coverage_reason(step)
+        return PipelineGateDecision(
+            eligible=reason is None, reason=reason or "eligible"
+        )
 
     def _pending_coverage_reason(self, step: SchedulerStepShape) -> str | None:
         """Block a step whose decode membership exceeds the pending rows.

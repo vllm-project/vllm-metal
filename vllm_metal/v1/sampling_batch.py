@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sampling batch ownership and token sampling for the Metal runners.
 
-Pure functions: logits in, token IDs out.  No model runner state accessed.
+Sampling consumes its logits rows and returns token IDs with optional scores.
 """
+
+from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import mlx.core as mx
 import numpy as np
@@ -30,6 +32,9 @@ from vllm_metal.v1.sampling.builtin_logits_processors import (
     MinTokensLogitsProcessor,
 )
 from vllm_metal.v1.sampling.torch_utils import make_tensor_with_pad
+
+if TYPE_CHECKING:
+    from vllm_metal.v1.model_runner import RequestState
 
 GREEDY_TEMPERATURE_EPS = 1e-5
 _EMPTY_LOGITSPROCS = LogitsProcessors()
@@ -54,6 +59,13 @@ def _stop_mask(spans: tuple[_StopSpan, ...]) -> LogitsProcessorFn:
     return get_ops().make_stop_token_mask(
         [(row, width, grammar, tuple(ids)) for row, width, grammar, ids in spans]
     )
+
+
+def mask_token_ids(logits: mx.array, ids: frozenset[int]) -> mx.array:
+    """Ban the same IDs on every sampling row before grammar processing."""
+    rows = logits.reshape(-1, logits.shape[-1])
+    mask = _stop_mask(((0, rows.shape[0], False, ids),))
+    return mask(rows).reshape(logits.shape)
 
 
 def min_tokens_mask(
@@ -107,7 +119,7 @@ class NativeSamplingPlan:
     @classmethod
     def select(
         cls, params: Sequence[SamplingParams], *, allow_random: bool = True
-    ) -> "NativeSamplingPlan | None":
+    ) -> NativeSamplingPlan | None:
         """Return None when the whole sub-batch needs the reference sampler."""
         if not params:
             return None
@@ -292,19 +304,6 @@ class SamplingBatch:
     @property
     def output_lengths(self) -> list[int]:
         return [len(token_ids) for token_ids in self.output_token_id_lists]
-
-    def generators_are_seeded(self) -> bool:
-        """Whether every torch generator belongs to a seeded row.
-
-        Seeded rows get their generator from :func:`create_request_generator`;
-        on the native path the seed-derived MLX key replaces it. Any other
-        generator is an explicit caller RNG that only torch can honor.
-        """
-        return all(
-            0 <= i < len(self.sampling_params_list)
-            and self.sampling_params_list[i].seed is not None
-            for i in self.generators
-        )
 
     @staticmethod
     def native_sample_tokens(
@@ -772,35 +771,52 @@ def native_sampling_key(
 
 def sample_from_logits(
     logits_2d: mx.array,
-    batch: SamplingBatch,
+    requests: Sequence[RequestState],
     sampler: Sampler,
     *,
+    vocab_size: int,
     next_native_rng_key: Callable[[], mx.array] | None = None,
 ) -> _SamplingResult:
-    """Sample tokens from pre-sliced 2D logits ``(batch_size, vocab)``.
-
-    Prefill and ordinary decode use the native plan when eligible.
-    Otherwise this bridges to the vLLM torch sampler on
-    ``SamplingBatch.SAMPLER_DEVICE``. Requests that need sample logprobs must
-    use the vLLM sampler so ``ModelRunnerOutput`` can satisfy the OpenAI
-    serving contract.
-
-    Both native stop masking and Torch penalties may rewrite ``logits_2d``.
-    Pass rows that have no remaining readers.
-    """
+    """Consume one row per request. Only Torch needs split token histories."""
+    params = [req.sampling_params for req in requests]
+    # Only a seeded generator can be replaced by a position-derived MLX key.
     plan = NativeSamplingPlan.select(
-        batch.sampling_params_list,
-        allow_random=next_native_rng_key is not None and batch.generators_are_seeded(),
+        params,
+        allow_random=next_native_rng_key is not None
+        and all(
+            req.generator is None or req.sampling_params.seed is not None
+            for req in requests
+        ),
     )
+    # Final prefill may be replaying generated tokens after preemption.
+    # Its output length comes from history, even when generated_tokens is zero.
     if plan is not None:
         tokens = plan.sample(
             logits_2d,
             next_native_rng_key=next_native_rng_key,
-            output_lengths=batch.output_lengths,
+            output_lengths=[len(req.token_ids) - req.prompt_len for req in requests],
         )
         mx.eval(tokens)
         return _SamplingResult(tokens.tolist())
 
+    batch = SamplingBatch(
+        params,
+        [req.token_ids[: req.prompt_len] for req in requests],
+        [req.token_ids[req.prompt_len :] for req in requests],
+        vocab_size=vocab_size,
+        generators={
+            i: req.generator
+            for i, req in enumerate(requests)
+            if req.generator is not None
+        },
+    )
+    return sample_with_torch(logits_2d, batch, sampler)
+
+
+def sample_with_torch(
+    logits_2d: mx.array, batch: SamplingBatch, sampler: Sampler
+) -> _SamplingResult:
+    """Bridge to vLLM's CPU sampler, including raw or processed logprobs."""
     mx.eval(logits_2d)
     logits_torch = mlx_to_torch(
         logits_2d.astype(mx.float32), device=SamplingBatch.SAMPLER_DEVICE
@@ -818,7 +834,7 @@ def sample_from_logits(
 
 def sample_decode_tokens(
     logits: mx.array,
-    decode_reqs: list[tuple[str, object]],
+    decode_reqs: list[tuple[str, RequestState]],
     num_decode: int,
     sampler: Sampler,
     *,
@@ -839,36 +855,18 @@ def sample_decode_tokens(
     if not decode_reqs:
         return _SamplingResult([])
 
-    decode_logits = logits[0, :num_decode, :]  # (num_decode, vocab)
-
-    sampling_params_list = [state.sampling_params for _, state in decode_reqs]
-    prompt_token_ids_list = [
-        state.token_ids[: state.prompt_len] for _, state in decode_reqs
-    ]
-    output_tokens_list = [
-        state.token_ids[state.prompt_len :] for _, state in decode_reqs
-    ]
-    generators = {
-        i: state.generator
-        for i, (_, state) in enumerate(decode_reqs)
-        if state.generator is not None
-    }
-
-    batch = SamplingBatch(
-        sampling_params_list,
-        prompt_token_ids_list,
-        output_tokens_list,
-        vocab_size=vocab_size,
-        generators=generators,
-    )
     return sample_from_logits(
-        decode_logits, batch, sampler, next_native_rng_key=next_native_rng_key
+        logits[0, :num_decode, :],
+        [state for _, state in decode_reqs],
+        sampler,
+        vocab_size=vocab_size,
+        next_native_rng_key=next_native_rng_key,
     )
 
 
 def sample_prefill_tokens(
     logits: mx.array,
-    prefill_reqs: list,
+    prefill_states: Sequence[RequestState | None],
     cu_seqlens: list[int],
     num_decode: int,
     sampler: Sampler,
@@ -876,63 +874,33 @@ def sample_prefill_tokens(
     vocab_size: int,
     next_native_rng_key: Callable[[], mx.array] | None = None,
 ) -> _SamplingResult:
-    """Sample from the last logit position of each completed prefill.
-
-    Args:
-        logits: Full logits array, shape ``(1, total_tokens, vocab)``.
-        prefill_reqs: List of ``PrefillRequest`` objects.
-        cu_seqlens: Cumulative sequence lengths for logit position lookup.
-        num_decode: Number of decode requests (offset into cu_seqlens).
-        sampler: vLLM Sampler instance.
-        vocab_size: Model vocabulary size.
-    Returns:
-        Sampled token IDs and optional logprobs, aligned to ``prefill_reqs``.
-        Intermediate chunks have an unused zero token placeholder; they must
-        not consume RNG state or emit sample logprobs.
-    """
-    final_indices = [
-        i for i, pr in enumerate(prefill_reqs) if pr.prompt_len is not None
-    ]
-    if not final_indices:
-        return _SamplingResult([0] * len(prefill_reqs))
-    final_reqs = [prefill_reqs[i] for i in final_indices]
-
-    prompt_token_id_lists: list[list[int]] = []
-    output_token_id_lists: list[list[int]] = []
-    for pr in final_reqs:
-        token_ids = (
-            pr.full_prompt_token_ids
-            if pr.full_prompt_token_ids is not None
-            else pr.token_ids
-        )
-        prompt_len = pr.prompt_len if pr.prompt_len is not None else len(token_ids)
-        prompt_token_id_lists.append(token_ids[:prompt_len])
-        output_token_id_lists.append(token_ids[prompt_len:])
+    """Sample completed prefills, leaving intermediate chunks (None) untouched."""
+    final_indices = []
+    final_reqs = []
+    for i, state in enumerate(prefill_states):
+        if state is not None:
+            final_indices.append(i)
+            final_reqs.append(state)
+    if not final_reqs:
+        return _SamplingResult([0] * len(prefill_states))
 
     last_logits = mx.stack(
         [logits[0, cu_seqlens[num_decode + j + 1] - 1, :] for j in final_indices]
     )
-    batch = SamplingBatch(
-        [pr.sampling_params for pr in final_reqs],
-        prompt_token_id_lists,
-        output_token_id_lists,
-        vocab_size=vocab_size,
-        generators={
-            j: pr.generator
-            for j, pr in enumerate(final_reqs)
-            if pr.generator is not None
-        },
-    )
     result = sample_from_logits(
-        last_logits, batch, sampler, next_native_rng_key=next_native_rng_key
+        last_logits,
+        final_reqs,
+        sampler,
+        vocab_size=vocab_size,
+        next_native_rng_key=next_native_rng_key,
     )
-    if len(final_reqs) == len(prefill_reqs):
+    if len(final_reqs) == len(prefill_states):
         return result
 
     # Restore the packed prefill order consumed by postprocessing and the
     # drafter. Only completed rows own actual sampled tokens and logprobs.
-    token_ids = [0] * len(prefill_reqs)
-    logprobs_rows: list[LogprobsLists | None] = [None] * len(prefill_reqs)
+    token_ids = [0] * len(prefill_states)
+    logprobs_rows: list[LogprobsLists | None] = [None] * len(prefill_states)
     for sampled_index, prefill_index in enumerate(final_indices):
         token_ids[prefill_index] = result.token_ids[sampled_index]
         if result.logprobs is not None:

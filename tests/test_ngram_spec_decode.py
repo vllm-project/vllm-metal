@@ -77,9 +77,7 @@ def _context(
             PrefillRequest(
                 req_id=req_id,
                 token_ids=state.token_ids[:-1],
-                sampling_params=state.sampling_params,
                 block_ids=state.block_ids,
-                generator=None,
                 prompt_len=state.prompt_len,
                 start_pos=0,
                 full_prompt_token_ids=None,

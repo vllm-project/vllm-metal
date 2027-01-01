@@ -126,9 +126,11 @@ class ProposeContext:
         ):
             if mode == "intermediate":
                 continue
-            state = self.request_states.get(prefill.req_id)
-            if state is not None:
-                yield prefill.req_id, state, (self.prefill_token_ids[i],)
+            yield (
+                prefill.req_id,
+                self.request_states[prefill.req_id],
+                (self.prefill_token_ids[i],),
+            )
 
 
 def draft_autoregressive[H: (mx.array, None)](

@@ -510,38 +510,39 @@ class BlockDraftProposer:
             cache.write_context(committed_features, spans)
             self._valid_ends.update(updates)
 
+        # A block runs at one width. Choose it from the actual budgets before
+        # checking which rows can hold that rectangular block.
+        candidates = []
+        for req_id, state, limit in self.controller.draft_eligible_requests(ctx):
+            if state.sampling_params.structured_outputs is not None:
+                continue
+            end = len(state.token_ids) - 1
+            capacity = cache.max_model_len - end
+            limit = min(limit, capacity - self.extra_slots)
+            if limit > 0:
+                candidates.append((req_id, state, end, limit))
+
+        width = max((limit for _, _, _, limit in candidates), default=0)
+        # Fixed-width heads still issue their entire block for a short prefix.
+        required = self.spec.head.block_width(width) if width else 0
         req_ids, anchors, rows, limits, anchor_row_ids = [], [], [], [], []
-        if width:
-            # The batch runs at its widest limit, so every row must fit that block.
-            required = self.spec.head.block_width(width)
-            for req_id, state, limit in self.controller.draft_eligible_requests(ctx):
-                # This stage does not qualify scheduler-invalid grammar drafts.
-                # Keep constrained requests on the target's grammar sampler.
-                if state.sampling_params.structured_outputs is not None:
-                    continue
-                # A fresh hit may already be beyond the draft's context
-                # limit and have no local coverage entry. It remains a
-                # target-only request without reading unwritten draft KV.
-                end = len(state.token_ids) - 1
-                if end + required > cache.max_model_len:
-                    continue
-                if end != self._valid_ends.get(req_id, 0):
-                    raise RuntimeError(
-                        f"{self.name} anchor does not follow committed target features"
-                    )
-                req_ids.append(req_id)
-                anchors.append(state.token_ids[-1])
-                rows.append((select_blocks(state.block_ids), end))
-                limits.append(limit)
-                if self.spec.head.needs_anchor_features:
-                    anchor_row_ids.append(last_rows[req_id])
+        for req_id, state, end, limit in candidates:
+            if end + required > cache.max_model_len:
+                continue
+            if end != self._valid_ends.get(req_id, 0):
+                raise RuntimeError(
+                    f"{self.name} anchor does not follow committed target features"
+                )
+            req_ids.append(req_id)
+            anchors.append(state.token_ids[-1])
+            rows.append((select_blocks(state.block_ids), end))
+            limits.append(limit)
+            if self.spec.head.needs_anchor_features:
+                anchor_row_ids.append(last_rows[req_id])
         if not rows:
             if spans:
                 mx.async_eval(*cache.storage.buffers)
             return None
-        # Keep one rectangular draft batch, bounded by its largest remaining
-        # budget. Shorter requests return only the prefix they can verify.
-        width = max(limits)
         if width not in self._drafts:
             self._drafts[width] = self._compile_draft(width)
         anchor_array = mx.array(anchors, dtype=mx.int32)

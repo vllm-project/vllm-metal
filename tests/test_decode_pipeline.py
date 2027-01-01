@@ -21,7 +21,6 @@ from vllm_metal.v1.decode_pipeline import (
     PendingBackfillEntry,
     PendingSampleStep,
     RunnerCapabilities,
-    SamplingShape,
     SchedulerStepShape,
 )
 
@@ -42,25 +41,14 @@ _CLEAN_STEP_KWARGS = {
     "has_encoder_inputs": False,
     "has_spec_tokens": False,
     "has_structured_output": False,
+    "native_sampling": True,
     "decode_req_ids": (),
 }
 
-_GREEDY_SAMPLING_KWARGS = {
-    "native_greedy": True,
-    "native_random": False,
-}
 
-
-def _gate(
-    pipeline: DecodePipeline,
-    capability_overrides: dict | None = None,
-    step_overrides: dict | None = None,
-    sampling_overrides: dict | None = None,
-):
+def _gate(pipeline: DecodePipeline, step_overrides: dict | None = None):
     return pipeline.evaluate_gate(
-        RunnerCapabilities(**{**_CAPABLE_KWARGS, **(capability_overrides or {})}),
-        SchedulerStepShape(**{**_CLEAN_STEP_KWARGS, **(step_overrides or {})}),
-        SamplingShape(**{**_GREEDY_SAMPLING_KWARGS, **(sampling_overrides or {})}),
+        SchedulerStepShape(**{**_CLEAN_STEP_KWARGS, **(step_overrides or {})})
     )
 
 
@@ -183,10 +171,8 @@ class TestGate:
         ],
     )
     def test_each_capability_blocker_rejects_with_its_reason(self, flag, value, reason):
-        pipeline, _ = _make_pipeline()
-        decision = _gate(pipeline, capability_overrides={flag: value})
-        assert not decision.eligible
-        assert decision.reason == reason
+        capabilities = RunnerCapabilities(**{**_CAPABLE_KWARGS, flag: value})
+        assert capabilities.block_reason() == reason
 
     @pytest.mark.parametrize(
         ("flag", "value", "reason"),
@@ -197,6 +183,7 @@ class TestGate:
             ("has_encoder_inputs", True, "encoder inputs scheduled"),
             ("has_spec_tokens", True, "speculative decode"),
             ("has_structured_output", True, "structured output"),
+            ("native_sampling", False, "non-native sampling"),
         ],
     )
     def test_each_step_blocker_rejects_with_its_reason(self, flag, value, reason):
@@ -204,27 +191,6 @@ class TestGate:
         decision = _gate(pipeline, step_overrides={flag: value})
         assert not decision.eligible
         assert decision.reason == reason
-
-    @pytest.mark.parametrize(
-        ("flag", "value", "reason"),
-        [
-            ("native_greedy", False, "non-native sampling"),
-        ],
-    )
-    def test_each_sampling_blocker_rejects_with_its_reason(self, flag, value, reason):
-        pipeline, _ = _make_pipeline()
-        decision = _gate(pipeline, sampling_overrides={flag: value})
-        assert not decision.eligible
-        assert decision.reason == reason
-
-    def test_native_random_step_is_eligible_without_native_greedy(self):
-        pipeline, _ = _make_pipeline()
-        decision = _gate(
-            pipeline,
-            sampling_overrides={"native_greedy": False, "native_random": True},
-        )
-        assert decision.eligible
-        assert decision.reason == "eligible"
 
     def test_reentrant_decode_request_without_pending_row_is_blocked(self):
         # Arrange — a pending step covers only "a"; a cached request "b"

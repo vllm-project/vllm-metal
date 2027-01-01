@@ -100,6 +100,7 @@ def _prefill(manager, request, *, k, start=0):
     prefill = ctx.prefill_reqs[0]._replace(block_ids=block_ids)
     state = ctx.request_states[request.request_id]
     state.block_ids = block_ids
+    state.sampling_params = request.sampling_params
     state.token_ids = [*request.prompt_token_ids, 42]
     return replace(ctx, prefill_reqs=[prefill])
 
@@ -216,8 +217,8 @@ def test_scheduler_context_limit_caps_draft_writes(prompt_len):
 
     drafts = proposer.propose(_prefill(manager, request, k=3))
 
-    assert (drafts is not None) == (prompt_len == 29)
-    assert max(pos for _, pos in model.writes) < 32
+    assert (len(drafts.draft_token_ids[0]) if drafts else 0) == 32 - prompt_len
+    assert max(pos for _, pos in model.writes) == 31
     assert len(manager.get_blocks("r").get_block_ids()[0]) == 2
 
 

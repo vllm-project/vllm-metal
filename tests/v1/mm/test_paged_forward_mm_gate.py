@@ -65,9 +65,7 @@ class TestStartPagedForwardMmFailFast:
         prefill = PrefillRequest(
             req_id="req-mm",
             token_ids=[1, 99, 11],
-            sampling_params=SamplingParams(temperature=0.0),
             block_ids=[[0]],
-            generator=None,
             prompt_len=3,
             start_pos=0,
             full_prompt_token_ids=[1, 99, 11],
@@ -91,9 +89,7 @@ class TestStartPagedForwardMmFailFast:
         prefill = PrefillRequest(
             req_id="req-mm",
             token_ids=[1, 99, 11],
-            sampling_params=SamplingParams(temperature=0.0),
             block_ids=[[0]],
-            generator=None,
             prompt_len=3,
             start_pos=0,
             full_prompt_token_ids=[1, 99, 11],

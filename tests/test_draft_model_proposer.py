@@ -287,7 +287,6 @@ def _prefills_context(
         PrefillRequest(
             req_id=req_id,
             token_ids=list(token_ids),
-            sampling_params=SamplingParams(temperature=0.0),
             block_ids=[
                 list(
                     range(
@@ -298,7 +297,6 @@ def _prefills_context(
                     )
                 )
             ],
-            generator=None,
             prompt_len=None,
             start_pos=start_pos,
             full_prompt_token_ids=full_prompt_token_ids,
@@ -376,10 +374,10 @@ def test_missing_scheduler_lookahead_fails_before_forward() -> None:
 
 
 @pytest.mark.parametrize(
-    "target_end, expected_drafts", [(29, True), (30, False), (32, False), (35, False)]
+    "target_end, expected_drafts", [(29, 3), (30, 2), (31, 1), (32, 0), (35, 0)]
 )
 @pytest.mark.parametrize("prefill", [False, True])
-def test_context_limit_suppresses_drafts_but_ingests_valid_prefix(
+def test_context_limit_shortens_drafts_and_ingests_valid_prefix(
     target_end, expected_drafts, prefill
 ) -> None:
     model = StubDraftModel()
@@ -394,12 +392,12 @@ def test_context_limit_suppresses_drafts_but_ingests_valid_prefix(
         )
         ctx = _context("r1", state, {"r1": state}, num_speculative_tokens=3)
     drafts = proposer.propose(ctx)
-    assert (drafts is not None) == expected_drafts
+    assert (len(drafts.draft_token_ids[0]) if drafts else 0) == expected_drafts
     # A non-drafting final prefill need not ingest its sampled token yet.
-    expected_ingest = min(target_end + (not prefill or expected_drafts), 32)
+    expected_ingest = min(target_end + (not prefill or expected_drafts > 0), 32)
     assert model.input_lens[0] == expected_ingest
     assert proposer._draft_seq_lens["r1"] == expected_ingest
-    assert len(model.input_lens) == (3 if expected_drafts else 1)
+    assert len(model.input_lens) == max(expected_drafts, 1)
 
 
 def test_cache_hit_seeds_draft_seq_len_from_scheduler_boundary() -> None:
@@ -473,9 +471,7 @@ def test_intermediate_prefill_chunk_ingests_without_drafting() -> None:
     prefill = PrefillRequest(
         req_id="r1",
         token_ids=list(range(16)),
-        sampling_params=SamplingParams(temperature=0.0),
         block_ids=[[0]],
-        generator=None,
         prompt_len=None,
         start_pos=0,
         full_prompt_token_ids=None,
@@ -1016,10 +1012,9 @@ def test_scheduler_adoption_uses_target_limit_after_auto_fit() -> None:
     # bind_paged_cache passes it through (see its own unit test above).
     adopt_draft_group(proposer, 0, 32)
     state = _request_state(token_ids=list(range(31)), scheduler_block_ids=[0, 1])
-    # The checkpoint's original limit would allow drafting into a third block.
-    # The engine's final limit suppresses lookahead while retaining valid ingest.
-    assert (
-        proposer.propose(_context("r", state, {"r": state}, num_speculative_tokens=3))
-        is None
+    # The final limit leaves two slots, including the sampled anchor.
+    drafts = proposer.propose(
+        _context("r", state, {"r": state}, num_speculative_tokens=3)
     )
-    assert model.input_lens == [31]
+    assert drafts is not None and len(drafts.draft_token_ids[0]) == 2
+    assert model.input_lens == [31, 1]

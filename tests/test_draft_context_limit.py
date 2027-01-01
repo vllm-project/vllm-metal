@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from weakref import ref
 
-import mlx.core as mx
 import pytest
 from vllm import SamplingParams
 
@@ -43,33 +42,31 @@ def test_smaller_final_target_limit_logs_once_and_bounds_ingest(prefill, info):
         state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(30)))
         ctx = _context("r", state, {"r": state}, num_speculative_tokens=3)
 
-    # Input length 29 + K=3 fits exactly; the next sampled token crosses
-    # the final target limit even though the draft checkpoint permits it.
+    # Full width fits initially. Each new committed token leaves one fewer slot.
     drafts = proposer.propose(ctx)
     assert drafts is not None and len(drafts.draft_token_ids[0]) == 3
     info.assert_not_called()
     assert proposer.get_stats()["num_context_limit_fallback_requests"] == 0
-    for token in (9, 10, 11):
+    for token, width in [(9, 2), (10, 1), (11, 0)]:
         state.token_ids.append(token)
-        assert (
-            proposer.propose(
-                _context("r", state, {"r": state}, num_speculative_tokens=3)
-            )
-            is None
+        drafts = proposer.propose(
+            _context("r", state, {"r": state}, num_speculative_tokens=3)
         )
+        assert (len(drafts.draft_token_ids[0]) if drafts else 0) == width
+        if width:
+            info.assert_not_called()
     info.assert_called_once()
     assert proposer.get_stats()["num_context_limit_fallback_requests"] == 1
     message = info.call_args.args[0] % info.call_args.args[1:]
     assert "request 'r'" in message
-    assert "input_tokens=30, min_draft_tokens=3, max_model_len=32" in message
+    assert "input_tokens=32, min_draft_tokens=3, max_model_len=32" in message
     assert "target-only" in message
     assert proposer._draft_seq_lens["r"] == 32
-    # Two lookahead forwards, then only the two committed rows within the cap.
-    assert model.input_lens == [30, 1, 1, 1, 1]
+    assert model.input_lens == [30, 1, 1, 1, 1, 1]
 
 
 @pytest.mark.parametrize("deferred", [False, True])
-def test_dynamic_width_can_resume_after_temporary_context_skip(deferred, info):
+def test_dynamic_width_clips_to_context_before_falling_back(deferred, info):
     proposer = _proposer(
         StubDraftModel(),
         max_model_len=32,
@@ -78,9 +75,9 @@ def test_dynamic_width_can_resume_after_temporary_context_skip(deferred, info):
     )
     state = _request_state(scheduler_block_ids=[0, 1, 2], token_ids=list(range(31)))
     ctx = _context("r", state, {"r": state}, num_speculative_tokens=3)
-    assert proposer.propose(ctx) is None
+    drafts = proposer.propose(ctx)
+    assert drafts is not None and len(drafts.draft_token_ids[0]) == 2
     info.assert_not_called()
-    assert proposer.get_stats()["num_context_limit_fallback_requests"] == 0
 
     state.token_ids.append(9)
     drafts = proposer.propose(replace(ctx, num_speculative_tokens=1))
@@ -106,14 +103,14 @@ def test_initial_prefill_fallback_is_per_request_and_keeps_other_rows_drafting(i
     ctx = _prefills_context(
         [
             ("fits", list(range(8))),
-            ("capped", list(range(31))),
+            ("capped", list(range(32))),
             ("beyond", list(range(35))),
         ],
         num_speculative_tokens=3,
     )
     drafts = proposer.propose(ctx)
     assert drafts is not None and drafts.req_ids == ["fits"]
-    assert model.input_lens == [9 + 31 + 32, 1, 1]
+    assert model.input_lens == [9 + 32 + 32, 1, 1]
     assert {call.args[1] for call in info.call_args_list} == {"capped", "beyond"}
     assert info.call_count == 2
     assert proposer.get_stats()["num_context_limit_fallback_requests"] == 2
@@ -125,7 +122,7 @@ def test_initial_prefill_fallback_is_per_request_and_keeps_other_rows_drafting(i
 @pytest.mark.parametrize("mode", ["ineligible", "no_sample", "intermediate"])
 def test_other_eligibility_gates_do_not_log_context_fallback(mode, info):
     proposer = _proposer(StubDraftModel(), max_model_len=32, min_speculative_tokens=3)
-    state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(31)))
+    state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(33)))
     ctx = _context("r", state, {"r": state}, num_speculative_tokens=3)
     if mode == "ineligible":
         state.sampling_params = SamplingParams(temperature=1.0)
@@ -133,7 +130,7 @@ def test_other_eligibility_gates_do_not_log_context_fallback(mode, info):
         ctx = replace(ctx, decode_token_ids=[[]])
     else:
         ctx = _prefills_context(
-            [("r", list(range(31)))],
+            [("r", list(range(32)))],
             result_mode="intermediate",
             num_speculative_tokens=3,
         )
@@ -145,7 +142,7 @@ def test_other_eligibility_gates_do_not_log_context_fallback(mode, info):
 @pytest.mark.parametrize("finish", ["explicit", "pruned"])
 def test_log_survives_recompute_but_not_request_id_reuse(finish, info):
     proposer = _proposer(StubDraftModel(), max_model_len=32, min_speculative_tokens=3)
-    state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(31)))
+    state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(33)))
     ctx = _context("r", state, {"r": state}, num_speculative_tokens=3)
     assert proposer.propose(ctx) is None
     # Preemption/resume invalidates KV, but must not repeat the diagnostic.
@@ -178,7 +175,7 @@ def test_log_survives_recompute_but_not_request_id_reuse(finish, info):
 @pytest.mark.parametrize("keep_old_state", [False, True])
 def test_request_id_reuse_after_cleanup_without_a_proposal(keep_old_state, info):
     proposer = _proposer(StubDraftModel(), max_model_len=32, min_speculative_tokens=3)
-    old = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(31)))
+    old = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(33)))
     assert (
         proposer.propose(_context("r", old, {"r": old}, num_speculative_tokens=3))
         is None
@@ -191,7 +188,7 @@ def test_request_id_reuse_after_cleanup_without_a_proposal(keep_old_state, info)
         old_ref = ref(old)
         del old
         assert old_ref() is None  # Diagnostics must not retain completed tokens.
-    new = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(31)))
+    new = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(33)))
     assert (
         proposer.propose(_context("r", new, {"r": new}, num_speculative_tokens=3))
         is None
@@ -201,18 +198,18 @@ def test_request_id_reuse_after_cleanup_without_a_proposal(keep_old_state, info)
 
 
 @pytest.mark.parametrize(
-    "schedule,max_num_seqs,k,logs",
+    "schedule,max_num_seqs,minimum",
     [
-        (None, 4, 3, True),
-        ([(1, 1, 3), (2, 2, 1), (3, 4, 0)], 4, 3, False),
-        ([(1, 1, 3), (2, 2, 1)], 1, 3, True),
-        ([(1, 4, 7)], 4, 3, True),
-        ([(1, 1, 3), (2, 4, 0)], 4, 3, True),
-        ([(1, 4, 0)], 4, 0, False),
+        (None, 4, 3),
+        ([(1, 1, 3), (2, 2, 1), (3, 4, 0)], 4, 1),
+        ([(1, 1, 3), (2, 2, 1)], 1, 3),
+        ([(1, 4, 7)], 4, 3),
+        ([(1, 1, 3), (2, 4, 0)], 4, 3),
+        ([(1, 4, 0)], 4, 0),
     ],
 )
-def test_build_uses_reachable_scheduler_widths(
-    schedule, max_num_seqs, k, logs, monkeypatch, info
+def test_build_reports_reachable_scheduler_widths(
+    schedule, max_num_seqs, minimum, monkeypatch
 ):
     model = StubDraftModel()
     monkeypatch.setattr(
@@ -237,20 +234,4 @@ def test_build_uses_reachable_scheduler_widths(
         block_size=16,
         allow_deferred_zero_k_ingest=False,
     )
-    backend = dmp.SDPAPagedAttentionRuntime.return_value
-    backend.kv_scheduler_group_indices.return_value = (0,)
-    backend.kv_group_block_sizes.return_value = (16,)
-    proposer.bind_paged_cache(
-        storage=Mock(),
-        kv_cache_config=Mock(),
-        dtype=mx.float32,
-        target_max_model_len=32,
-    )
-    info.reset_mock()  # Ignore the separate model-load message.
-    state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(31)))
-    assert (
-        proposer.propose(_context("r", state, {"r": state}, num_speculative_tokens=k))
-        is None
-    )
-    assert info.call_count == int(logs)
-    assert proposer.get_stats()["num_context_limit_fallback_requests"] == int(logs)
+    assert proposer.get_stats()["min_draft_tokens"] == minimum

@@ -10,6 +10,7 @@ from typing import Any
 import mlx.core as mx
 import torch
 from vllm.config import AttentionConfig, CacheConfig, DeviceConfig, ParallelConfig
+from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import NewRequestData
 
@@ -41,7 +42,9 @@ from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 
 def admit_prefill_request(
-    runner: mr.MetalModelRunner, prefill: mr.PrefillRequest
+    runner: mr.MetalModelRunner,
+    prefill: mr.PrefillRequest,
+    params: SamplingParams | None = None,
 ) -> mr.RequestState:
     """Install history for tests that start at a final prefill's forward/sample."""
     assert prefill.prompt_len is not None
@@ -52,7 +55,7 @@ def admit_prefill_request(
             prompt_token_ids=token_ids[: prefill.prompt_len],
             prefill_token_ids=token_ids,
             mm_features=[],
-            sampling_params=prefill.sampling_params,
+            sampling_params=params or SamplingParams(temperature=0),
             pooling_params=prefill.pooling_params,
             block_ids=tuple(prefill.block_ids),
             num_computed_tokens=prefill.start_pos,
@@ -303,7 +306,7 @@ def make_stub_runner(
         "_paged_request_seq_lens": {},
         "_intermediate_forward_supported": True,
         "_draft_token_ids": None,
-        "_masked_token_ids": None,
+        "_masked_token_ids": frozenset(),
         "_execute_model_state": None,
         "_sample_failure": None,
         "_diffusion": None,

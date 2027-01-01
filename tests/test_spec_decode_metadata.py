@@ -186,22 +186,6 @@ class TestBuildPagedDecodeSegments:
             (31,),
         ]
 
-    def test_rejects_handoff_for_request_outside_decode_set(self) -> None:
-        with pytest.raises(ValueError, match="outside the current decode set"):
-            SpeculativeDecodeController().build_decode_segments(
-                [("r0", _state([1, 2], [10]))],
-                scheduled_spec_decode_tokens={"missing": [3]},
-                paged_request_seq_lens={"r0": 1},
-            )
-
-    def test_rejects_invalid_draft_token_sentinel(self) -> None:
-        with pytest.raises(NotImplementedError, match="invalid draft-token"):
-            SpeculativeDecodeController().build_decode_segments(
-                [("r0", _state([1, 2], [10]))],
-                scheduled_spec_decode_tokens={"r0": [-1]},
-                paged_request_seq_lens={"r0": 1},
-            )
-
 
 class TestSpecDecodePolicy:
     @pytest.mark.parametrize(

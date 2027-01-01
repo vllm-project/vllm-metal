@@ -495,15 +495,10 @@ class DraftModelProposer(NoOwnKVProposer):
         limits: dict[str, int] = {}
         for req_id, state, limit in self._controller.draft_eligible_requests(ctx):
             input_len = len(state.token_ids) - 1
-            if input_len + limit <= self._max_model_len:
+            limit = min(limit, self._max_model_len - input_len)
+            if limit > 0:
                 limits[req_id] = limit
-            elif (
-                self._min_speculative_tokens > 0
-                and input_len + self._min_speculative_tokens > self._max_model_len
-                and self._context_limit_logged.get(req_id) is not state
-            ):
-                # A smaller dynamic K may still fit after a temporary skip.
-                # Report only when no configured positive width can fit again.
+            elif self._context_limit_logged.get(req_id) is not state:
                 logger.info(
                     "Draft-model context limit reached for request %r: "
                     "input_tokens=%d, min_draft_tokens=%d, max_model_len=%d. "

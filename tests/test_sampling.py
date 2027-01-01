@@ -18,7 +18,6 @@ from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1 import sampling_batch
 from vllm_metal.v1.logits_processors import LogitsProcessors
 from vllm_metal.v1.model_runner import (
-    PrefillRequest,
     RequestState,
     _ExecutionBatch,
 )
@@ -30,6 +29,7 @@ from vllm_metal.v1.sampling_batch import (
     create_request_generator,
     sample_decode_tokens,
     sample_from_logits,
+    sample_with_torch,
 )
 
 VOCAB_SIZE = 1024
@@ -364,12 +364,8 @@ class TestSamplerDevicePolicy:
     )
     def test_bridged_logits_reach_sampler_on_cpu(self, overrides) -> None:
         logits = mx.array([[0.0, 1.0, 4.0, 2.0]], dtype=mx.float32)
-        batch = SamplingBatch(
-            [SamplingParams(temperature=0.8, top_k=2, **(overrides or {}))],
-            [[1]],
-            [[]],
-            vocab_size=4,
-        )
+        params = SamplingParams(temperature=0.8, top_k=2, **(overrides or {}))
+        state = RequestState([1], 1, params)
         seen_devices: list[torch.device] = []
 
         class SpySampler(Sampler):
@@ -380,7 +376,11 @@ class TestSamplerDevicePolicy:
         runner = make_stub_runner(_native_sampling_enabled=True)
         next_native_rng_key = runner._next_native_sample_key if overrides else None
         result = sample_from_logits(
-            logits, batch, SpySampler(), next_native_rng_key=next_native_rng_key
+            logits,
+            [state],
+            SpySampler(),
+            vocab_size=4,
+            next_native_rng_key=next_native_rng_key,
         )
 
         assert [d.type for d in seen_devices] == ["cpu"]
@@ -395,18 +395,20 @@ class TestV1SamplingBatch:
     ) -> None:
         all_greedy = all(t == 0.0 for t in temperatures)
         logits = mx.array([[0.0, 3.0, 2.0, 1.0], [1.0, 2.0, 3.0, 0.0]])
-        batch = SamplingBatch(
-            [SamplingParams(temperature=t, top_k=3, top_p=0.8) for t in temperatures],
-            [[1], [2]],
-            [[], []],
-            vocab_size=4,
-        )
+        requests = [
+            RequestState([i + 1], 1, SamplingParams(temperature=t, top_k=3, top_p=0.8))
+            for i, t in enumerate(temperatures)
+        ]
         runner = make_stub_runner(_native_sampling_enabled=True)
         sampler = Mock(spec=Sampler)
         sampler.forward.side_effect = AssertionError("Native sampling must skip torch")
 
         result = sample_from_logits(
-            logits, batch, sampler, next_native_rng_key=runner._next_native_sample_key
+            logits,
+            requests,
+            sampler,
+            vocab_size=4,
+            next_native_rng_key=runner._next_native_sample_key,
         )
 
         assert len(result.token_ids) == 2
@@ -439,19 +441,22 @@ class TestV1SamplingBatch:
         self,
     ) -> None:
         logits = mx.array([[0.0, 1.0, 4.0, 2.0]], dtype=mx.float32)
-        batch = SamplingBatch(
-            [SamplingParams(temperature=0.8)],
-            [[1]],
-            [[]],
-            vocab_size=4,
-            generators={0: torch.Generator().manual_seed(7)},
+        state = RequestState(
+            [1],
+            1,
+            SamplingParams(temperature=0.8),
+            generator=torch.Generator().manual_seed(7),
         )
         runner = make_stub_runner(_native_sampling_enabled=True)
         sampler = Mock(spec=Sampler)
         sampler.forward.side_effect = Sampler().forward
 
         result = sample_from_logits(
-            logits, batch, sampler, next_native_rng_key=runner._next_native_sample_key
+            logits,
+            [state],
+            sampler,
+            vocab_size=4,
+            next_native_rng_key=runner._next_native_sample_key,
         )
 
         assert 0 <= result.token_ids[0] < 4
@@ -464,10 +469,8 @@ class TestV1SamplingBatch:
         random_params = SamplingParams(temperature=0.7, top_k=3, logprobs=1)
         generator = torch.Generator().manual_seed(42)
         prefill_reqs = [
-            PrefillRequest("p0", [10, 11], greedy_params, [[0]], None, 2, 0, None),
-            PrefillRequest(
-                "p1", [21, 22], random_params, [[1]], generator, 3, 1, [20, 21, 22]
-            ),
+            RequestState([10, 11], 2, greedy_params),
+            RequestState([20, 21, 22], 3, random_params, generator=generator),
         ]
         sampler_calls: list[tuple[mx.array, SamplingBatch]] = []
 
@@ -480,7 +483,7 @@ class TestV1SamplingBatch:
             sampler_calls.append((logits_2d, batch))
             return sampling_batch._SamplingResult([7] * len(batch.sampling_params_list))
 
-        monkeypatch.setattr(sampling_batch, "sample_from_logits", capture_batch)
+        monkeypatch.setattr(sampling_batch, "sample_with_torch", capture_batch)
 
         result = sampling_batch.sample_prefill_tokens(
             logits,
@@ -518,21 +521,8 @@ class TestV1SamplingBatch:
 
     @pytest.mark.parametrize("has_final", [False, True])
     def test_native_prefill_samples_only_completed_chunks(self, has_final) -> None:
-        requests = [
-            PrefillRequest(
-                "p0", [1, 2], SamplingParams(seed=7), [[0]], None, None, 0, None
-            ),
-            PrefillRequest(
-                "p1",
-                [2, 3],
-                SamplingParams(temperature=0.7, top_k=1),
-                [[1]],
-                None,
-                2 if has_final else None,
-                0,
-                None,
-            ),
-        ]
+        final = RequestState([2, 3], 2, SamplingParams(temperature=0.7, top_k=1))
+        requests = [None, final if has_final else None]
         runner = make_stub_runner(_native_sampling_enabled=True)
         sampler = Mock(spec=Sampler)
         sampler.forward.side_effect = AssertionError("Native sampling must skip torch")
@@ -573,17 +563,11 @@ class TestV1SamplingBatch:
         generators = [create_request_generator(sp) for sp in params]
         before = [generator.get_state() for generator in generators]
         requests = [
-            PrefillRequest(
-                f"p{i}",
-                [2, 3],
-                params[i],
-                [[i]],
-                generators[i],
-                2 if i in (1, 3) else None,
-                2 if i == 3 else 0,
-                [0, 1, 2, 3] if i == 3 else [2, 3],
-            )
-            for i in range(5)
+            None,
+            RequestState([2, 3], 2, params[1], generator=generators[1]),
+            None,
+            RequestState([0, 1, 2, 3], 2, params[3], generator=generators[3]),
+            None,
         ]
         # The intermediate rows must neither sample nor leak logprobs into
         # a neighboring final row. Use distinct distributions for every row.
@@ -609,12 +593,12 @@ class TestV1SamplingBatch:
         for i in (1, 3):
             request = requests[i]
             reference_generator = create_request_generator(params[i])
-            reference = sample_from_logits(
+            reference = sample_with_torch(
                 mx.array(rows[boundaries[i + 2] - 1 : boundaries[i + 2]]),
                 SamplingBatch(
                     [params[i]],
-                    [request.full_prompt_token_ids[:2]],
-                    [request.full_prompt_token_ids[2:] if i == 3 else []],
+                    [request.token_ids[:2]],
+                    [request.token_ids[2:]],
                     vocab_size=8,
                     generators={0: reference_generator},
                 ),
@@ -636,36 +620,6 @@ class TestV1SamplingBatch:
                 result.logprobs.sampled_token_ranks[i]
                 == reference.logprobs.sampled_token_ranks[0]
             )
-
-    def test_all_intermediate_prefills_leave_rng_untouched(self, monkeypatch) -> None:
-        # This path still runs with a drafter installed, even when there are
-        # no decode or final-prefill rows. No sampling work is needed.
-        params = SamplingParams(temperature=0.8, seed=7)
-        generator = create_request_generator(params)
-        before = generator.get_state()
-        global_before = torch.random.get_rng_state()
-        requests = [
-            PrefillRequest("p0", [1, 2], params, [[0]], generator, None, 0, None),
-            PrefillRequest("p1", [3, 4], SamplingParams(), [[1]], None, None, 0, None),
-        ]
-
-        def unexpected_sample(*args, **kwargs):
-            raise AssertionError("Intermediate prompt chunks must not sample")
-
-        monkeypatch.setattr(sampling_batch, "sample_from_logits", unexpected_sample)
-        result = sampling_batch.sample_prefill_tokens(
-            mx.zeros((1, 4, 8)),
-            requests,
-            cu_seqlens=[0, 2, 4],
-            num_decode=0,
-            sampler=Sampler(),
-            vocab_size=8,
-        )
-
-        assert len(result.token_ids) == len(requests)
-        assert result.logprobs is None
-        assert torch.equal(generator.get_state(), before)
-        assert torch.equal(torch.random.get_rng_state(), global_before)
 
     def test_greedy_only_plan_requires_every_request_to_be_greedy(self) -> None:
         # vLLM normalizes top-k and top-p for greedy requests.
@@ -707,16 +661,12 @@ class TestV1SamplingBatch:
 
     def test_logit_bias_changes_greedy_token_for_its_row_only(self) -> None:
         logits = mx.array([[10.0, 1.0, 5.0, 1.0]] * 2, dtype=mx.float32)
-        batch = SamplingBatch(
-            [
-                SamplingParams(temperature=0.0, logit_bias={2: 6.0}),
-                SamplingParams(temperature=0.0),
-            ],
-            [[1], [1]],
-            [[], []],
-            vocab_size=4,
-        )
-        assert sample_from_logits(logits, batch, Sampler()).token_ids == [2, 0]
+        requests = [
+            RequestState([1], 1, SamplingParams(temperature=0, logit_bias={2: 6.0})),
+            RequestState([1], 1, SamplingParams(temperature=0)),
+        ]
+        result = sample_from_logits(logits, requests, Sampler(), vocab_size=4)
+        assert result.token_ids == [2, 0]
 
     def test_min_tokens_blocks_stop_tokens_until_reached(self) -> None:
         sp = SamplingParams(temperature=0.0, min_tokens=2, stop_token_ids=[0])
@@ -724,8 +674,10 @@ class TestV1SamplingBatch:
 
         def sample(output_token_ids: list[int]) -> int:
             logits = mx.array([[10.0, 1.0, 5.0, 1.0]], dtype=mx.float32)
-            batch = SamplingBatch([sp], [[1]], [output_token_ids], vocab_size=4)
-            return sample_from_logits(logits, batch, sampler).token_ids[0]
+            state = RequestState([1, *output_token_ids], 1, sp)
+            return sample_decode_tokens(
+                logits[None], [("r", state)], 1, sampler, vocab_size=4
+            ).token_ids[0]
 
         assert sample([]) == 2
         assert sample([2]) == 2
@@ -738,9 +690,11 @@ class TestV1SamplingBatch:
         params = SamplingParams(
             temperature=0, min_tokens=1, stop_token_ids=[0], logprob_token_ids=[0]
         )
-        batch = SamplingBatch([params], [[1]], [[]], vocab_size=2)
         result = sample_from_logits(
-            mx.array([[4.0, 1.0]]), batch, Sampler(logprobs_mode=mode)
+            mx.array([[4.0, 1.0]]),
+            [RequestState([1], 1, params)],
+            Sampler(logprobs_mode=mode),
+            vocab_size=2,
         )
         assert result.token_ids == [1]
         assert result.logprobs is not None
@@ -749,13 +703,10 @@ class TestV1SamplingBatch:
     def test_allowed_token_ids_constrains_greedy_sampling(self) -> None:
         """Greedy with allowed_token_ids must fall back and the constraint works."""
         logits = mx.array([[10.0, 1.0, 5.0, 1.0]], dtype=mx.float32)
-        batch = SamplingBatch(
-            [SamplingParams(temperature=0.0, allowed_token_ids=[2, 3])],
-            [[1, 2, 3]],
-            [[]],
-            vocab_size=4,
+        sp = SamplingParams(temperature=0, allowed_token_ids=[2, 3])
+        result = sample_from_logits(
+            logits, [RequestState([1, 2, 3], 3, sp)], Sampler(), vocab_size=4
         )
-        result = sample_from_logits(logits, batch, Sampler())
         assert result.token_ids[0] in [2, 3]
 
     def test_allowed_token_ids_mixed_batch(self) -> None:
@@ -763,16 +714,13 @@ class TestV1SamplingBatch:
         logits = mx.array(
             [[10.0, 1.0, 5.0, 1.0], [1.0, 10.0, 1.0, 1.0]], dtype=mx.float32
         )
-        batch = SamplingBatch(
-            [
-                SamplingParams(temperature=0.0, allowed_token_ids=[2, 3]),
-                SamplingParams(temperature=0.0),
-            ],
-            [[1, 2], [3, 4]],
-            [[], []],
-            vocab_size=4,
-        )
-        result = sample_from_logits(logits, batch, Sampler())
+        requests = [
+            RequestState(
+                [1, 2], 2, SamplingParams(temperature=0, allowed_token_ids=[2, 3])
+            ),
+            RequestState([3, 4], 2, SamplingParams(temperature=0)),
+        ]
+        result = sample_from_logits(logits, requests, Sampler(), vocab_size=4)
         assert result.token_ids[0] in [2, 3]
         assert result.token_ids[1] == 1  # unconstrained, should pick highest logit
 
@@ -783,8 +731,7 @@ class TestV1SamplingBatch:
         raw 0, which the PyTorch top-k path interprets as a gather index of
         vocab_size (out of bounds). It must carry the vocab_size sentinel
         instead, matching GPUInputBatch. Exercises the real Sampler.forward()
-        path via sample_from_logits (native greedy is unavailable for a mixed
-        batch).
+        path via sample_with_torch.
         """
         top_k = 64
         logits = mx.arange(2 * VOCAB_SIZE, dtype=mx.float32).reshape(2, VOCAB_SIZE)
@@ -802,7 +749,7 @@ class TestV1SamplingBatch:
         assert metadata.top_k is not None
         assert metadata.top_k.tolist() == [VOCAB_SIZE, top_k]
 
-        result = sample_from_logits(logits, batch, Sampler())
+        result = sample_with_torch(logits, batch, Sampler())
         # Greedy row samples from the full vocab: argmax of row 0.
         assert result.token_ids[0] == VOCAB_SIZE - 1
         # Top-k row stays inside the top-64 candidates (values 960..1023).
@@ -846,7 +793,7 @@ class TestV1SamplingBatch:
             metadata = batch.make_sampling_metadata()
             assert len(list(metadata.logitsprocs.argmax_invariant)) == 1
 
-            sampled.add(sample_from_logits(logits, batch, sampler).token_ids[0])
+            sampled.add(sample_with_torch(logits, batch, sampler).token_ids[0])
         assert sampled == {0, 1}
 
     def test_bad_words_blocks_greedy_token(self) -> None:
@@ -860,7 +807,7 @@ class TestV1SamplingBatch:
             [[]],
             vocab_size=4,
         )
-        result = sample_from_logits(logits, batch, Sampler())
+        result = sample_with_torch(logits, batch, Sampler())
         assert result.token_ids[0] != 0  # token 0 should be blocked
 
     def test_sampling_metadata_skips_penalty_allocation_when_no_penalties(
@@ -957,7 +904,7 @@ class TestV1SamplingBatch:
             vocab_size=4,
         )
 
-        result = sample_from_logits(logits, batch, Sampler(logprobs_mode=mode))
+        result = sample_with_torch(logits, batch, Sampler(logprobs_mode=mode))
 
         assert result.token_ids == [2, 1]
         rows = result.logprobs
@@ -976,14 +923,10 @@ class TestV1SamplingBatch:
 
     def test_sample_from_logits_returns_logprobs_for_greedy_request(self) -> None:
         logits = mx.array([[0.0, 1.0, 4.0, 2.0]], dtype=mx.float32)
-        batch = SamplingBatch(
-            [SamplingParams(temperature=0.0, logprobs=2)],
-            [[1, 2, 3]],
-            [[]],
-            vocab_size=4,
+        params = SamplingParams(temperature=0, logprobs=2)
+        result = sample_from_logits(
+            logits, [RequestState([1, 2, 3], 3, params)], Sampler(), vocab_size=4
         )
-
-        result = sample_from_logits(logits, batch, Sampler())
 
         assert result.token_ids == [2]
         assert result.logprobs is not None
@@ -993,14 +936,10 @@ class TestV1SamplingBatch:
 
     def test_sample_from_logits_returns_requested_token_logprobs(self) -> None:
         logits = mx.array([[0.0, 1.0, 4.0, 2.0]], dtype=mx.float32)
-        batch = SamplingBatch(
-            [SamplingParams(temperature=0.0, logprob_token_ids=[0, 3])],
-            [[1, 2, 3]],
-            [[]],
-            vocab_size=4,
+        params = SamplingParams(temperature=0, logprob_token_ids=[0, 3])
+        result = sample_from_logits(
+            logits, [RequestState([1, 2, 3], 3, params)], Sampler(), vocab_size=4
         )
-
-        result = sample_from_logits(logits, batch, Sampler())
 
         assert result.token_ids == [2]
         assert result.logprobs is not None
@@ -1019,7 +958,7 @@ class TestV1SamplingBatch:
         assert NativeSamplingPlan.select([params], allow_random=False)
         assert batch.make_sampling_metadata().logprob_token_ids is None
         assert (
-            sample_from_logits(
+            sample_with_torch(
                 mx.array([[0.0, 1.0, 4.0, 2.0]], dtype=mx.float32),
                 batch,
                 Sampler(),
@@ -1051,7 +990,7 @@ class TestV1SamplingBatch:
         assert metadata.max_num_logprobs == -1
         assert metadata.logprob_token_ids is None
 
-        result = sample_from_logits(logits, batch, Sampler())
+        result = sample_with_torch(logits, batch, Sampler())
 
         assert result.token_ids == [2, 0]
         assert result.logprobs is not None
@@ -1093,7 +1032,7 @@ class TestV1SamplingBatch:
             vocab_size=4,
         )
 
-        result = sample_from_logits(logits, batch, Sampler(logprobs_mode=logprobs_mode))
+        result = sample_with_torch(logits, batch, Sampler(logprobs_mode=logprobs_mode))
 
         assert result.token_ids == [2, 2]
         assert result.logprobs is not None
@@ -1158,7 +1097,7 @@ class TestV1SamplingBatch:
             dtype=mx.float32,
         )
 
-        result = sample_from_logits(logits, batch, Sampler())
+        result = sample_with_torch(logits, batch, Sampler())
 
         assert result.logprobs is not None
         token_ids = result.logprobs.logprob_token_ids

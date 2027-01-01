@@ -186,16 +186,8 @@ class SpeculativeDecodeController:
         scheduled_spec_decode_tokens: Mapping[str, Sequence[int]] | None,
         paged_request_seq_lens: Mapping[str, int],
     ) -> tuple[PagedDecodeSegment, ...]:
-        """Build row-span metadata for paged decode requests."""
+        """Build packed rows from the validated scheduler handoff."""
         spec_tokens = scheduled_spec_decode_tokens or {}
-        if spec_tokens:
-            unexpected = spec_tokens.keys() - {req_id for req_id, _ in decode_reqs}
-            if unexpected:
-                raise ValueError(
-                    "Speculative decode scheduler handoff referenced requests "
-                    f"outside the current decode set: {sorted(unexpected)}"
-                )
-
         segments: list[PagedDecodeSegment] = []
         start_row = 0
 
@@ -203,11 +195,6 @@ class SpeculativeDecodeController:
             token_ids = state.token_ids
             block_ids = tuple(tuple(group) for group in state.block_ids)
             draft_token_ids = tuple(spec_tokens.get(req_id, ()))
-            if any(token_id < 0 for token_id in draft_token_ids):
-                raise NotImplementedError(
-                    "Speculative decode verification on Metal does not support "
-                    "invalid draft-token sentinels yet."
-                )
             last_token = token_ids[-1] if token_ids else 0
             input_token_ids = (last_token, *draft_token_ids)
             cache_start_pos = paged_request_seq_lens.get(req_id, len(token_ids) - 1)
