@@ -48,19 +48,18 @@ missing, ambiguous, or shard-only matches also fail before model load.
 ## Hadamard-folded weights
 
 Prism Hadamard checkpoints store linear weights folded by a block normalized
-Sylvester-Walsh-Hadamard rotation and optional +/-1 signs. vllm-metal reads
-`prism.hadamard` version 1 metadata and applies the matching float32 rotation
-and signs to each folded layer's activation before its matmul, keeping the
-packed weights untouched. Sign modes `identity`, `explicit` and `explicit-post`
-are supported on the llama.cpp-verified archs (`llama`, `qwen3`, `qwen3moe`,
-`qwen35`, `qwen35moe`). `prism.hadamard.gdn_v_grouped` keeps a folded
-`ssm_out` weight in grouped value-head order instead of applying the tiled V
-head column permutation. Folded weights must be quantized `nn.Linear` weights
-stored unmerged. Version 2 manifests (tied latent output), inverse-lookup
-tables, folded embeddings and unsupported archs fail at load.
+Sylvester-Walsh-Hadamard rotation with optional +/-1 signs. vllm-metal applies
+the matching float32 rotation and signs to each folded layer's activation,
+keeping the packed weights untouched.
 
-Loyal 6GB is a dense Qwen3.8-27B (`qwen35`) checkpoint with TQ1_0 ternary
-weights and folded weights:
+Supported: version 1 manifests on `llama`, `qwen3`, `qwen3moe`, `qwen35` and
+`qwen35moe`, sign modes `identity`, `explicit` and `explicit-post`, quantized
+unmerged `nn.Linear` weights, and `prism.hadamard.gdn_v_grouped` for folded
+`ssm_out` weights. Unsupported: version 2 manifests, inverse-lookup tables,
+folded embeddings and other archs.
+
+Loyal 6GB is a Qwen3.8-27B (`qwen35`) checkpoint with TQ1_0 ternary weights and
+folded weights:
 
 ```bash
 vllm serve /path/to/loyal-6gb.gguf --tokenizer Qwen/Qwen3.8-27B
