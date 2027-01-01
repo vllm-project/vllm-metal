@@ -195,6 +195,9 @@ class GGUFModelLoader:
             num_hidden_layers=self._num_hidden_layers(config),
             nextn_predict_layers=self._nextn_predict_layers(reader, arch),
             gdn_v_grouped=hadamard.gdn_v_grouped if hadamard is not None else False,
+            folded_weight_names=(
+                hadamard.weight_names if hadamard is not None else frozenset()
+            ),
         )
         hadamard_transforms = self._hadamard_transforms(
             reader, text_model, adapter, hadamard

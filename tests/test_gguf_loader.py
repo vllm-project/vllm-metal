@@ -1995,6 +1995,7 @@ def _build_qwen35_hadamard_fixture(
     sign_mode: str = "explicit-post",
     gdn_v_grouped: bool = True,
     block_size: int = _HADAMARD_BLOCK,
+    folded_layers: tuple[int, ...] | None = None,
 ) -> tuple[str, str, dict[str, np.ndarray], _HadamardFixture]:
     base = tmp_path / "base"
     base.mkdir()
@@ -2002,7 +2003,9 @@ def _build_qwen35_hadamard_fixture(
     folded_names = sorted(
         name
         for name in hf
-        if name.startswith("blk.") and name.split(".", 2)[2] in _QWEN35_FOLDED_KINDS
+        if name.startswith("blk.")
+        and name.split(".", 2)[2] in _QWEN35_FOLDED_KINDS
+        and (folded_layers is None or int(name.split(".")[1]) in folded_layers)
     )
     rng = np.random.default_rng(11)
     widths = sorted({int(hf[name].shape[1]) for name in folded_names})
@@ -2235,6 +2238,33 @@ def test_qwen35_hadamard_tq1_0_matches_unfolded_source(tmp_path, gdn_v_grouped):
     logits = np.array(model(tokens))
 
     assert isinstance(_gdn(model, 0).out_proj.tensor, GGUFHadamardTensor)
+    atol = float(np.abs(expected).max()) * 1e-4
+    np.testing.assert_allclose(logits, expected, rtol=0, atol=atol)
+
+
+def test_qwen35_hadamard_keeps_tiled_order_for_unfolded_gdn_output(tmp_path):
+    # gdn_v_grouped only skips the ssm_out column permutation on folded layers;
+    # an unfolded ssm_out layer still needs llama.cpp's tiled order undone.
+    gguf_path, cfg_dir, hf, info = _build_qwen35_hadamard_fixture(
+        tmp_path, _GDN_R2, folded_layers=(_QWEN35_GDN_LAYERS[0],)
+    )
+    tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+    hf_ref = _qwen35_hadamard_reference_weights(
+        gguf_path, hf, info, _GDN_R2, gdn_v_grouped=True
+    )
+    expected = np.array(_qwen35_source_model(cfg_dir, hf_ref)(tokens))
+
+    model = GGUFModelLoader(
+        gguf_path, config_dir=cfg_dir, target_dtype=mx.float32
+    ).load()
+    logits = np.array(model(tokens))
+
+    folded_layer, unfolded_layer = _QWEN35_GDN_LAYERS
+    assert isinstance(_gdn(model, folded_layer).out_proj.tensor, GGUFHadamardTensor)
+    np.testing.assert_array_equal(
+        np.array(_gdn(model, unfolded_layer).out_proj.weight),
+        hf[f"blk.{unfolded_layer}.ssm_out.weight"],
+    )
     atol = float(np.abs(expected).max()) * 1e-4
     np.testing.assert_allclose(logits, expected, rtol=0, atol=atol)
 
