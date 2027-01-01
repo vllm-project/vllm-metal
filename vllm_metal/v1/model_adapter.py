@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 import mlx.core as mx
 from vllm.logger import init_logger
 
-from vllm_metal.compat import use_hf_chat_without_qwen4_encoder
 from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 
 if TYPE_CHECKING:
@@ -676,11 +675,9 @@ class DefaultModelAdapter(ModelAdapter):
         the runner cannot serve. :meth:`multimodal_backbone_mode` is the
         single source of truth for which mode applies.
         """
-        hf_config = getattr(model_config, "hf_config", None)
-        if getattr(hf_config, "model_type", None) == "qwen4_exp":
-            use_hf_chat_without_qwen4_encoder(model_config)
         if model_config.multimodal_config is None:
             return
+        hf_config = getattr(model_config, "hf_config", None)
         mode = self.multimodal_backbone_mode(
             model_config, speculative_config=speculative_config
         )

@@ -246,9 +246,9 @@ transfer, and TurboQuant are unsupported.
 
 Qwen4-35B-A3B supports text generation from MLX-VLM-layout checkpoints such as
 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` and MLX-LM-layout checkpoints such as
-`mlx-community/Qwen4-35B-A3B-4bit`. The oQ4e checkpoint ships no chat template,
-so chat requests to it need `--chat-template`, such as
-`tokenizer-compat/chat_template.jinja` from `Qwen/Qwen4-35B-A3B`. Images,
+`mlx-community/Qwen4-35B-A3B-4bit`. Chat requests need `--tokenizer-mode hf`. The
+oQ4e checkpoint ships no chat template, so it also needs `--chat-template`, such
+as `tokenizer-compat/chat_template.jinja` from `Qwen/Qwen4-35B-A3B`. Images,
 speculative decoding (including MTP) and KV offloading are unsupported, prefix
 caching is turned off, and TurboQuant needs `--max-model-len 2051` or less.
 
