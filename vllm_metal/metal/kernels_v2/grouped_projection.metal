@@ -251,4 +251,88 @@ INSTANTIATE_FORMAT_T(bfloat, bfloat16_t)
 #undef INSTANTIATE_FORMAT_T
 #undef INSTANTIATE_GROUPED_PROJ
 #undef GROUPED_PAIR_ARGS
+
+// Full 16-route blocks of symmetric INT4 experts. Two SIMD groups each
+// compute 16 output channels. Keep dequantized weights and sums in FP32.
+template <typename T, uint GS>
+kernel void project_int4_m16(
+    const device T* x [[buffer(0)]], const device uint* tiles [[buffer(1)]],
+    const device uint* w [[buffer(2)]], const device T* scales [[buffer(3)]],
+    device T* out [[buffer(4)]], constant uint& k [[buffer(5)]],
+    constant uint& n [[buffer(6)]], constant uint& rows_per_input [[buffer(7)]],
+    constant uint& routes [[buffer(8)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sid [[simdgroup_index_in_threadgroup]]) {
+    tiles += 1 + 3 * routes;
+    if (group.y >= tiles[0]) return;
+    const device uint* block = tiles + 1 + 17 * group.y;
+    const uint channel = 32 * group.x;
+    const uint route = block[1 + tid / 4];
+    const size_t src = size_t(route / rows_per_input) * k;
+    const size_t row = size_t(block[0]) * n + channel + tid / 2;
+    w += row * (k / 8) + 2 * (tid % 2);
+    scales += row * (k / GS);
+
+    constexpr uint ld = 40;
+    threadgroup float a[16 * ld], b[32 * ld];
+    simdgroup_float8x8 acc[2][2];
+    for (ushort i = 0; i < 2; ++i)
+        for (ushort j = 0; j < 2; ++j)
+            acc[i][j] = simdgroup_float8x8(0.0f);
+
+    for (uint col = 0; col < k; col += 32) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Load each activation and each group of sixteen codes once.
+        const uint ax = (tid % 4) * 8;
+        const uint bx = (tid % 2) * 16;
+        const float scale = float(scales[col / GS]);
+        #pragma unroll
+        for (ushort i = 0; i < 2; ++i) {
+            const uint bits = w[col / 8 + i];
+            #pragma unroll
+            for (ushort j = 0; j < 8; ++j) {
+                const int code = int((bits >> (4 * j)) & 15u) - 8;
+                b[(tid / 2) * ld + bx + 8 * i + j] = float(code) * scale;
+            }
+        }
+        #pragma unroll
+        for (ushort i = 0; i < 8; ++i)
+            a[(tid / 4) * ld + ax + i] = float(x[src + col + ax + i]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (ushort p = 0; p < 32; p += 8) {
+            simdgroup_float8x8 lhs[2], rhs[2];
+            for (ushort i = 0; i < 2; ++i) {
+                simdgroup_load(lhs[i], a + 8 * i * ld + p, ld);
+                simdgroup_load(rhs[i], b + (16 * sid + 8 * i) * ld + p, ld, ulong2(0), true);
+            }
+            for (ushort i = 0; i < 2; ++i)
+                for (ushort j = 0; j < 2; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], lhs[i], rhs[j], acc[i][j]);
+        }
+    }
+    // Reuse the activation tile to scatter in the original Top-K order.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (ushort i = 0; i < 2; ++i)
+        for (ushort j = 0; j < 2; ++j)
+            simdgroup_store(acc[i][j], a + 8 * i * ld + 16 * sid + 8 * j, ld);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (ushort i = 0; i < 8; ++i)
+        out[size_t(route) * n + channel + (tid % 4) * 8 + i] =
+            T(a[(tid / 4) * ld + (tid % 4) * 8 + i]);
+}
+
+#define INT4_M16(T, NAME, GS) \
+    template [[host_name("grouped_int4_m16_g" #GS "_" #NAME)]] \
+    kernel decltype(project_int4_m16<T, GS>) project_int4_m16<T, GS>;
+INT4_M16(half, half, 32)
+INT4_M16(half, half, 64)
+INT4_M16(half, half, 128)
+INT4_M16(bfloat, bfloat16_t, 32)
+INT4_M16(bfloat, bfloat16_t, 64)
+INT4_M16(bfloat, bfloat16_t, 128)
+#undef INT4_M16
 #undef GROUPED_PROJ_ARGS

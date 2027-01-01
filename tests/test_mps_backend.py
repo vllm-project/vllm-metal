@@ -1692,15 +1692,18 @@ def test_moe_experts_match_per_token_reference(num_tokens):
 
 
 @pytest.mark.parametrize(
-    "num_tokens, dtype, group_size, actorder",
+    "num_tokens, dtype, group_size, actorder, num_experts, top_k",
     [
-        (1, torch.bfloat16, 128, None),
-        (257, torch.float16, 64, "weight"),
-        (5, torch.float16, 32, "static"),
+        (1, torch.bfloat16, 128, None, 6, 4),
+        (257, torch.float16, 64, "weight", 6, 4),
+        (5, torch.float16, 32, "static", 6, 4),
+        (128, torch.float16, 32, None, 2, 2),  # No vector tail.
+        (129, torch.bfloat16, 128, None, 61, 8),  # Last chunk is one token.
+        (342, torch.bfloat16, 32, None, 37, 3),
     ],
 )
 def test_packed_moe_matches_dequantized_experts(
-    num_tokens, dtype, group_size, actorder
+    num_tokens, dtype, group_size, actorder, num_experts, top_k
 ):
     """Every route, including the last partial chunk, uses its own expert's scales."""
     from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
@@ -1710,13 +1713,12 @@ def test_packed_moe_matches_dequantized_experts(
 
     from vllm_metal.pytorch_backend.w4a16 import MPSW4A16MoEMethod
 
-    torch.manual_seed(0)
-    n, k, hidden, inner = 6, 4, 128, 128
+    hidden, inner = 128, 2 * group_size
     moe = SimpleNamespace(
         activation=MoEActivation.SILU,
         has_bias=False,
         swiglu_limit=None,
-        num_experts=n,
+        num_experts=num_experts,
         is_act_and_mul=True,
     )
     quant = QuantizationArgs(
@@ -1725,7 +1727,7 @@ def test_packed_moe_matches_dequantized_experts(
     method = MPSW4A16MoEMethod(quant, None, moe)
     layer = torch.nn.Module()
     layer.apply_router_weight_on_input = False
-    method.create_weights(layer, n, hidden, inner, dtype)
+    method.create_weights(layer, num_experts, hidden, inner, dtype)
 
     def fill(packed, scales):
         codes = torch.randint(
@@ -1740,14 +1742,17 @@ def test_packed_moe_matches_dequantized_experts(
     layer.to("mps")
     method.process_weights_after_loading(layer)
     x = torch.randn(num_tokens, hidden, dtype=dtype)
-    scores, ids = torch.randn(num_tokens, n).topk(k)
+    scores, ids = torch.randn(num_tokens, num_experts).topk(top_k)
     weights = scores.softmax(-1)
     gate, up = (w1[ids] @ x.float()[:, None, :, None]).chunk(2, dim=-2)
     down = (w2[ids] @ (silu(gate) * up)).squeeze(-1)
     expected = (down * weights.unsqueeze(-1)).sum(1)
-    out = method.apply(layer, x.to("mps"), weights.to("mps"), ids.to("mps"), None, None)
+    args = (layer, x.to("mps"), weights.to("mps"), ids.to("mps"), None, None)
+    out = method.apply(*args)
     atol = 0.015 if dtype == torch.bfloat16 else 0.002
     torch.testing.assert_close(out.cpu().float(), expected, rtol=0.005, atol=atol)
+    # The same route must not alternate between matrix and vector arithmetic.
+    assert torch.equal(out, method.apply(*args))
 
 
 @pytest.mark.parametrize(

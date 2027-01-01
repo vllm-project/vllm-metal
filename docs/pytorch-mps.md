@@ -23,6 +23,11 @@ packed `compressed-tensors` W4A16 weights. The shared Metal kernels read the
 INT4 codes directly with symmetric scales per group of 32, 64 or 128 weights.
 Only routed experts can be packed. Use FP16 or BF16 for the rest of the model.
 Unquantized SiLU experts use PyTorch operations and decode more slowly than on MLX.
+
+At 128 or more input rows, packed W4A16 experts use matrix projections for
+full 16-route blocks and vectors for the rest. Different FP32 reduction
+orders can change rounding and subsequent routing.
+
 The KV cache is split across Metal buffers at layer boundaries, so an explicit
 `--kv-cache-memory-bytes` may exceed one Metal buffer's limit when it fits the
 working set. One layer's full cache must still fit in a single buffer; startup
