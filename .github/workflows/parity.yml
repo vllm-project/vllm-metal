@@ -119,9 +119,13 @@ jobs:
       - name: Compare parity through HTTP serving
         run: |
           source .venv-vllm-metal/bin/activate
+          extra=()
+          if [[ "$MODEL_ID" == "Qwen/Qwen3.5-0.8B" ]]; then
+            extra=(--speculative-config '{"method":"mtp","num_speculative_tokens":2}' --check-draft-budget)
+          fi
           python tools/check_parity.py --model "$MODEL_PATH" --top-k 5 --max-tokens 20 \
             --batch-size 1 2 --output-dir "$RUNNER_TEMP/parity" \
-            --gpu-memory-utilization "$PARITY_GPU_MEMORY_UTILIZATION"
+            --gpu-memory-utilization "$PARITY_GPU_MEMORY_UTILIZATION" "${extra[@]}"
       - name: Compare GGUF parity through HTTP serving
         # Does not depend on the parity results, so it also runs when they fail.
         if: >-
