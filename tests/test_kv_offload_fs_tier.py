@@ -14,10 +14,13 @@ import pytest
 import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 from vllm.v1.kv_offload.base import LookupResult, ReqContext
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.tiering import base as tiering_base
+from vllm.v1.kv_offload.tiering import manager as tiering_manager
 from vllm.v1.kv_offload.tiering.base import ScheduleEndContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs import io as upstream_io
 
+from tests.kv_offload_helpers import make_tier_job
 from vllm_metal.v1.kv_offload import fs_tier
 from vllm_metal.v1.kv_offload.fs_tier import (
     EVICTED_BLOCKS_METRIC,
@@ -76,9 +79,11 @@ def _tier(tmp_path, block_bytes=BLOCK, num_blocks=4, pool=None, **kwargs):
     if pool is None:
         pool = np.zeros((num_blocks, block_bytes), dtype=np.uint8)
     kwargs.setdefault("checkpoint_dir", str(tmp_path))
+    kwargs["parent_ctx"] = tiering_base.ParentContext(
+        threading.Lock(), memoryview(pool)
+    )
     return MetalFileSystemTierManager(
         offloading_spec=_fake_spec(block_bytes),
-        primary_kv_view=memoryview(pool),
         tier_type="fs",
         root_dir=str(tmp_path / "kv-store"),
         n_read_threads=2,
@@ -88,18 +93,24 @@ def _tier(tmp_path, block_bytes=BLOCK, num_blocks=4, pool=None, **kwargs):
 
 
 def _job(job_id, keys, chunk, promotion=False) -> TransferJob:
-    return TransferJob(
-        job_id=job_id,
-        keys=keys,
-        chunk_ids=np.array([chunk] * len(keys)),
-        is_promotion=promotion,
-        req_context=ReqContext(req_id=f"r-{job_id}"),
+    return make_tier_job(
+        job_id, keys, chunk, ReqContext(req_id=f"r-{job_id}"), promotion
     )
 
 
-def _finish(tier) -> list[tuple[int, bool]]:
-    tier.drain_jobs()
-    return [(r.job_id, r.success) for r in tier.get_finished_jobs()]
+_JOB_TIMEOUT_S = 10
+
+
+def _finish(tier, count=1) -> list[tuple[int, bool]]:
+    # Draining may cancel promotions before the load thread claims their slots.
+    deadline = time.monotonic() + _JOB_TIMEOUT_S
+    results = []
+    while len(results) < count:
+        results.extend((r.job_id, r.success) for r in tier.get_finished_jobs())
+        if len(results) < count:
+            assert time.monotonic() < deadline, "timed out waiting for tier jobs"
+            time.sleep(0.001)
+    return results
 
 
 def _store_keys(tier, keys, first_job_id: int = 100) -> None:
@@ -114,7 +125,7 @@ def _lookup(tier, key, ctx) -> LookupResult:
     result = tier.lookup(key, ctx)
     if result is not LookupResult.RETRY:
         return result
-    tier.on_schedule_end(ScheduleEndContext(set(), set()))
+    tier.on_schedule_end(ScheduleEndContext(set(), set(), live_plan_req_ids=set()))
     pending = tier._lookup_manager._pending_results
     pending.put(pending.get(timeout=10))
     return tier.lookup(key, ctx)
@@ -242,11 +253,18 @@ def test_restart_restores_only_the_loaded_weights(
     alias.symlink_to(q4)
     key = _key(b"same prompt")
 
-    def restart(weights: Path, expected: LookupResult) -> None:
+    def restart(
+        weights: Path,
+        expected: LookupResult,
+        *,
+        hf_overrides: dict[str, object] | None = None,
+    ) -> None:
         if checkpoint == "gguf":
-            source = {"gguf_weights_path": str(weights)}
+            source: dict[str, object] = {"gguf_weights_path": str(weights)}
         else:
             source = {"checkpoint_dir": str(weights.parent)}
+        if hf_overrides is not None:
+            source["hf_overrides"] = hf_overrides
         tier = _tier(tmp_path, **source)
         try:
             assert _lookup(tier, key, ReqContext(req_id="probe")) is expected
@@ -259,6 +277,16 @@ def test_restart_restores_only_the_loaded_weights(
         restart(weights, LookupResult.MISS)
     for weights in (alias, q8):
         restart(weights, LookupResult.HIT)
+    # Changing hf_overrides isolates disk blocks on the same weights;
+    # identical overrides (regardless of key order) restore them.
+    restart(
+        q8, LookupResult.MISS, hf_overrides={"rms_norm_eps": 0.5, "rope_theta": 50000}
+    )
+    restart(
+        q8, LookupResult.HIT, hf_overrides={"rope_theta": 50000, "rms_norm_eps": 0.5}
+    )
+    restart(q8, LookupResult.MISS, hf_overrides={"rms_norm_eps": 0.25})
+    restart(q8, LookupResult.HIT)
     q8.replace(q4)
     restart(alias, LookupResult.MISS)
     before = q4.stat()
@@ -300,15 +328,7 @@ def test_failed_load_overrides_cached_hit(tmp_path: Path) -> None:
         ctx = ReqContext(req_id="r-hit")
         assert _lookup(tier, key, ctx) is LookupResult.HIT
         path.write_bytes(b"x" * 10)  # corrupt after the cached HIT
-        tier.submit_load(
-            TransferJob(
-                job_id=2,
-                keys=[key],
-                chunk_ids=np.array([1]),
-                is_promotion=True,
-                req_context=ctx,
-            )
-        )
+        tier.submit_load(make_tier_job(2, [key], 1, ctx, promotion=True))
         assert _finish(tier) == [(2, False)]
         assert tier.lookup(key, ctx) is LookupResult.MISS
         # Upstream deleted the short-read file; the cap stops counting it.
@@ -318,6 +338,31 @@ def test_failed_load_overrides_cached_hit(tmp_path: Path) -> None:
 
         _store_keys(tier, [key], first_job_id=3)
         assert _lookup(tier, key, ReqContext(req_id="r-4")) is LookupResult.HIT
+    finally:
+        tier.shutdown()
+
+
+def test_partial_promotion_failure_touches_the_loaded_key(tmp_path: Path) -> None:
+    """A requested key the claim skips is not taken for the one that loaded."""
+    tier = _tier(tmp_path, max_size_gib=0)
+    try:
+        a, b, c = _key(b"A"), _key(b"B"), _key(b"C")
+        _store_keys(tier, [a, b, c])
+        pa, pb, pc = (tier.file_mapper.get_file_name(k) for k in (a, b, c))
+        Path(pc).write_bytes(b"x" * 10)
+        ids = np.array([1, 2], dtype=np.int64)
+        job = tiering_manager.TieringTransferJob(
+            2,
+            ReqContext(req_id="r-partial"),
+            [a, b, c],
+            True,
+            alloc_fn=lambda requested, _ctx: (list(requested)[1:], ids),
+        )
+
+        tier.submit_load(job)
+
+        assert _finish(tier) == [(2, False)]
+        assert list(tier._store_index) == [pa, pb]
     finally:
         tier.shutdown()
 
@@ -422,7 +467,7 @@ def test_concurrent_store_reservations_count_each_new_path(
         assert not Path(pa).exists()
 
         release.set()
-        assert sorted(_finish(tier)) == [(200, True), (201, True)]
+        assert sorted(_finish(tier, count=2)) == [(200, True), (201, True)]
         assert tier._store_bytes == 2 * BLOCK <= tier._max_store_bytes
         assert all(Path(tier.file_mapper.get_file_name(key)).exists() for key in (b, c))
     finally:
@@ -460,19 +505,71 @@ def test_eviction_overrides_cached_hit(tmp_path: Path) -> None:
         tier.shutdown()
 
 
-def test_eviction_skips_files_of_in_flight_jobs(tmp_path: Path) -> None:
-    tier = _tier(tmp_path, max_size_gib=1.5 * BLOCK / (1 << 30))
+def test_store_checks_pinned_bytes_before_evicting(tmp_path: Path) -> None:
+    tier = _tier(tmp_path, max_size_gib=2 * BLOCK / (1 << 30))
+    try:
+        a, b, c, d = map(_key, (b"A", b"B", b"C", b"D"))
+        _store_keys(tier, [a, b])
+        tier.submit_load(_job(1, [a], 1, promotion=True))
+
+        # A is pinned. Evicting B alone cannot make room for C and D.
+        tier.submit_store(_job(2, [c, d], 0))
+        assert Path(tier.file_mapper.get_file_name(b)).exists()
+
+        # A smaller store fits by evicting B. Don't wait for the load to finish.
+        tier.submit_store(_job(3, [c], 0))
+        assert sorted(_finish(tier, count=3)) == [(1, True), (2, False), (3, True)]
+        assert set(tmp_path.rglob("*.bin")) == {
+            Path(tier.file_mapper.get_file_name(k)) for k in (a, c)
+        }
+    finally:
+        tier.shutdown()
+
+
+def test_pending_stores_reserve_each_new_file_once(tmp_path: Path) -> None:
+    tier = _tier(tmp_path, max_size_gib=2 * BLOCK / (1 << 30))
+    try:
+        a, b, c = _key(b"A"), _key(b"B"), _key(b"C")
+        tier.submit_store(_job(1, [a], 0))
+        tier.submit_store(_job(2, [a, b], 0))
+        tier.submit_store(_job(3, [c], 0))
+        assert sorted(_finish(tier, count=3)) == [(1, True), (2, True), (3, False)]
+        assert tier._store_bytes == 2 * BLOCK
+        assert not Path(tier.file_mapper.get_file_name(c)).exists()
+    finally:
+        tier.shutdown()
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        (b"A", b"C", b"D"),  # The store pins A, so only B can be evicted.
+        (b"C", b"D", b"E"),  # Even an empty cache is too small.
+    ],
+)
+def test_store_that_cannot_fit_preserves_existing_files(tmp_path: Path, keys) -> None:
+    tier = _tier(tmp_path, max_size_gib=2 * BLOCK / (1 << 30))
     try:
         a, b = _key(b"A"), _key(b"B")
-        _store_keys(tier, [a])
-        pa = tier.file_mapper.get_file_name(a)
-        tier._load_job_paths[999] = [pa]  # an in-flight load reading A
-        _store_keys(tier, [b], first_job_id=200)
-        assert os.path.exists(pa)
-        assert next(iter(tier._store_index)) == pa  # still the oldest
+        _store_keys(tier, [a, b])
+        tier.submit_store(_job(1, [_key(k) for k in keys], 0))
+        assert _finish(tier) == [(1, False)]
+        assert set(tmp_path.rglob("*.bin")) == {
+            Path(tier.file_mapper.get_file_name(k)) for k in (a, b)
+        }
     finally:
-        tier._load_job_paths.pop(999, None)
         tier.shutdown()
+
+
+def _deny_remove(monkeypatch, blocked_path: str) -> None:
+    real_remove = os.remove
+
+    def remove(path, *args, **kwargs):
+        if path == blocked_path:
+            raise PermissionError("denied")
+        return real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "remove", remove)
 
 
 def test_eviction_keeps_index_entry_when_remove_fails(
@@ -485,14 +582,7 @@ def test_eviction_keeps_index_entry_when_remove_fails(
         _store_keys(tier, [a, b])
         pa = tier.file_mapper.get_file_name(a)
         pb = tier.file_mapper.get_file_name(b)
-        real_remove = os.remove
-
-        def fail_on_a(path, *args, **kwargs):
-            if path == pa:
-                raise PermissionError("denied")
-            return real_remove(path, *args, **kwargs)
-
-        monkeypatch.setattr(os, "remove", fail_on_a)
+        _deny_remove(monkeypatch, pa)
         _store_keys(tier, [c], first_job_id=200)
 
         # A could not be deleted: it keeps its index entry (and its bytes in
@@ -502,6 +592,26 @@ def test_eviction_keeps_index_entry_when_remove_fails(
         assert not os.path.exists(pb)
         assert _removed_keys(tier) == [b]
         assert tier._store_bytes == 2 * BLOCK
+    finally:
+        tier.shutdown()
+
+
+def test_store_rejected_after_partial_eviction(tmp_path: Path, monkeypatch) -> None:
+    tier = _tier(tmp_path, max_size_gib=2 * BLOCK / (1 << 30))
+    try:
+        a, b, c, d = map(_key, (b"A", b"B", b"C", b"D"))
+        _store_keys(tier, [a, b])
+        pb = tier.file_mapper.get_file_name(b)
+        _deny_remove(monkeypatch, pb)
+        tier.submit_store(_job(1, [c, d], 0))
+
+        # A was deleted, but B still takes up one of the two slots we need.
+        (result,) = tier.get_finished_jobs()
+        assert (result.job_id, result.success, result.transfer_bytes) == (1, False, 0)
+        assert not tier._store_job_paths
+        assert list(tier._store_index) == [pb]
+        assert tier._store_bytes == BLOCK
+        assert set(tmp_path.rglob("*.bin")) == {Path(pb)}
     finally:
         tier.shutdown()
 
@@ -529,17 +639,44 @@ def test_store_cap_seeds_from_a_previous_run(tmp_path: Path) -> None:
         second.shutdown()
 
 
-def test_hybrid_layout_keeps_previous_files_under_the_cap(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ({"hybrid_layout": "old-layout"}, {"hybrid_layout": "new-layout"}),
+        ({}, {"longrope_short": True}),
+        ({}, {"hf_overrides": {"rms_norm_eps": 0.5}}),
+        ({}, {"weight_variant": "mlx-lm"}),
+        ({"weight_variant": "mlx-lm"}, {"weight_variant": "mlx-vlm-mxfp8"}),
+        ({"k_quant": "q8_0"}, {"k_quant": "q4_0"}),
+    ],
+    ids=["hybrid", "longrope", "hf_overrides", "legacy", "weight_variant", "tq"],
+)
+def test_layout_change_keeps_previous_files_under_the_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old: dict[str, object],
+    new: dict[str, object],
+) -> None:
     cap = BLOCK / (1 << 30)
     key = _key(b"same prompt")
-    first = _tier(tmp_path, max_size_gib=cap, hybrid_layout="old-layout")
+
+    def open_tier(
+        k_quant: str | None = None, **kwargs: object
+    ) -> MetalFileSystemTierManager:
+        if k_quant is not None:
+            config = fs_tier.get_config()
+            monkeypatch.setattr(config, "turboquant", True)
+            monkeypatch.setattr(config, "k_quant", k_quant)
+        return _tier(tmp_path, max_size_gib=cap, **kwargs)
+
+    first = open_tier(**old)
     try:
         _store_keys(first, [key])
         old_path = Path(first.file_mapper.get_file_name(key))
     finally:
         first.shutdown()
 
-    second = _tier(tmp_path, max_size_gib=cap, hybrid_layout="new-layout")
+    second = open_tier(**new)
     try:
         assert _lookup(second, key, ReqContext(req_id="old")) is LookupResult.MISS
         _store_keys(second, [key])
@@ -609,12 +746,13 @@ def test_store_cap_zero_is_unbounded(tmp_path: Path) -> None:
         tier.shutdown()
 
 
-def test_only_stale_temp_files_are_reaped(tmp_path: Path) -> None:
-    """A fresh temp file may be another live instance's in-flight write."""
+def test_store_cleanup_respects_access_mode(tmp_path: Path) -> None:
+    """Only a writer may evict blocks or reap stale temp files on startup."""
     first = _tier(tmp_path, max_size_gib=0)
     try:
         _store_keys(first, [_key(b"kept")])
-        store_dir = Path(first.file_mapper.get_file_name(_key(b"kept"))).parent
+        block = Path(first.file_mapper.get_file_name(_key(b"kept")))
+        store_dir = block.parent
     finally:
         first.shutdown()
     stale = store_dir / "dead.bin_1.tmp"
@@ -623,6 +761,15 @@ def test_only_stale_temp_files_are_reaped(tmp_path: Path) -> None:
     fresh.write_bytes(b"x" * 100)
     old = time.time() - TMP_REAP_AGE_S - 1
     os.utime(stale, (old, old))
+
+    # The block exceeds the reader's cap, but it still belongs to the writer.
+    reader = _tier(tmp_path, access_mode="read", max_size_gib=(BLOCK // 2) / 2**30)
+    try:
+        assert block.exists()
+        assert stale.exists()
+        assert fresh.exists()
+    finally:
+        reader.shutdown()
 
     second = _tier(tmp_path, max_size_gib=0)
     try:
@@ -678,5 +825,29 @@ def test_store_metrics_are_defined_and_reported(tmp_path: Path) -> None:
         assert stats._values[EVICTED_BLOCKS_METRIC][()] == 1
         # Counters are deltas: nothing new since the last report.
         assert EVICTED_BLOCKS_METRIC not in tier.get_stats()._values
+    finally:
+        tier.shutdown()
+
+
+def test_weights_namespace_ignores_dangling_safetensors_symlink(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unrelated dangling *.safetensors symlink must not crash startup or alter the namespace."""
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "model.safetensors").write_bytes(b"real weights")
+    baseline = fs_tier._weights_namespace(None, str(model_dir))
+
+    dangling = model_dir / "stale.safetensors"
+    dangling.symlink_to(tmp_path / "deleted.safetensors")
+    with caplog.at_level("WARNING", logger=fs_tier.logger.name):
+        assert fs_tier._weights_namespace(None, str(model_dir)) == baseline
+    assert f"Skipping unreadable weight entry {dangling}" in caplog.text
+
+    tier = _tier(tmp_path, checkpoint_dir=str(model_dir), max_size_gib=0)
+    try:
+        key = _key(b"dangling-symlink-block")
+        _store_keys(tier, [key])
+        assert _lookup(tier, key, ReqContext(req_id="probe")) is LookupResult.HIT
     finally:
         tier.shutdown()

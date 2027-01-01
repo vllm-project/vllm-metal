@@ -25,13 +25,13 @@ from tests.test_inkling2_dspark import (
     propose_after_prefixes,
 )
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
-from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
-from vllm_metal.v1.spec_decode.dflash2 import (
+from vllm_metal.v1.spec_decode.block.dflash2 import (
     DFlash2DraftModel,
     dflash2_spec,
     load_dflash2,
     parse_dflash2_config,
 )
+from vllm_metal.v1.spec_decode.block.proposer import BlockDraftProposer
 
 
 def _tiny_speculators_dflash2_raw(
@@ -231,7 +231,7 @@ def _assert_paged_matches_mlx_vlm(
 
 
 def test_parser_accepts_vllm_serialized_inkling2_target():
-    """vLLM 0.35 serializes the target as inkling2_model with an unpadded vocab_size."""
+    """vLLM serializes the target as inkling2_model with an unpadded vocab_size."""
     target = Inkling2LoopMMConfig(**_tiny_raw_config()).to_dict()
     assert target["text_config"]["model_type"] == "inkling2_model"
     assert target["text_config"]["vocab_size"] == 80

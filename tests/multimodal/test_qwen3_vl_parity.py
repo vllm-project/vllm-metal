@@ -22,6 +22,7 @@ import torch
 from PIL import Image
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
 
+from tests.multimodal.parity import local_checkpoint
 from vllm_metal.multimodal import (
     MultiModalFeatureSpec,
     PlaceholderRange,
@@ -32,38 +33,6 @@ from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 MODEL_ID = os.environ.get(
     "QWEN3_VL_PARITY_MODEL", "mlx-community/Qwen3-VL-4B-Instruct-4bit"
 )
-
-
-def _model_in_cache(model_id: str) -> bool:
-    from huggingface_hub import scan_cache_dir
-    from huggingface_hub.errors import CacheNotFound
-
-    try:
-        info = scan_cache_dir()
-    except CacheNotFound:
-        return False
-    for repo in info.repos:
-        if repo.repo_id != model_id:
-            continue
-        for rev in repo.revisions:
-            if rev.size_on_disk > 100 * 1024 * 1024:
-                return True
-    return False
-
-
-if not _model_in_cache(MODEL_ID):
-    pytest.skip(
-        f"{MODEL_ID} not in HF cache; pre-pull with `hf download {MODEL_ID}`",
-        allow_module_level=True,
-    )
-
-
-@pytest.fixture(scope="module")
-def loaded():
-    from mlx_vlm import load
-
-    model, processor = load(MODEL_ID)
-    return model, processor
 
 
 def _build_image_inputs(model, processor):
@@ -158,8 +127,10 @@ def _adapter_logits(model, input_ids, pixel_values, image_grid_thw) -> mx.array:
 
 
 @pytest.mark.slow
-def test_call_lm_logits_match_reference(loaded):
-    model, processor = loaded
+def test_call_lm_logits_match_reference() -> None:
+    from mlx_vlm import load
+
+    model, processor = load(str(local_checkpoint(MODEL_ID)))
     input_ids, pixel_values, image_grid_thw = _build_image_inputs(model, processor)
 
     ref = _reference_logits(model, input_ids, pixel_values, image_grid_thw)

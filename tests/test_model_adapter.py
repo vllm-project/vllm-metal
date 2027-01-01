@@ -41,87 +41,13 @@ def _reset_env(monkeypatch: pytest.MonkeyPatch):
     reset_config()
 
 
-class TestShouldForceTextBackbone:
-    """Tests for should_force_text_backbone()."""
-
-    def test_gemma4_model_type_is_overridden(self) -> None:
-        hf_config = SimpleNamespace(model_type="gemma4")
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is True
-
-    @pytest.mark.parametrize(
-        ("model_type", "architecture"),
-        [
-            ("qwen3_5", "Qwen3_5ForConditionalGeneration"),
-            ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
-        ],
+def _backbone_config(hf_config: SimpleNamespace | None) -> SimpleNamespace:
+    return SimpleNamespace(
+        hf_config=hf_config, multimodal_config=MultiModalConfig(), quantization=None
     )
-    def test_qwen35_fp8_conditional_generation_uses_auto_override(
-        self, model_type: str, architecture: str
-    ) -> None:
-        hf_config = SimpleNamespace(
-            model_type=model_type,
-            architectures=[architecture],
-            quantization_config={"quant_method": "fp8"},
-        )
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is True
 
-    def test_qwen36_fp8_conditional_generation_uses_auto_override(self) -> None:
-        hf_config = SimpleNamespace(
-            model_type="qwen3_6",
-            architectures=["Qwen3_6ForConditionalGeneration"],
-            quantization_config={"quant_method": "fp8"},
-        )
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is True
 
-    @pytest.mark.parametrize("bits", [4, 8])
-    @pytest.mark.parametrize(
-        ("model_type", "architecture"),
-        [
-            ("qwen3_5", "Qwen3_5ForConditionalGeneration"),
-            ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
-        ],
-    )
-    def test_mlx_quant_conditional_generation_keeps_native_path(
-        self, model_type: str, architecture: str, bits: int
-    ) -> None:
-        # mlx-vlm >=0.6.8 drives these wrappers with correct mRoPE state, so
-        # the auto-mode override no longer routes them to the text backbone.
-        hf_config = SimpleNamespace(
-            model_type=model_type,
-            architectures=[architecture],
-            quantization={"group_size": 64, "bits": bits, "mode": "affine"},
-        )
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is False
-
-    @pytest.mark.parametrize(
-        ("model_type", "architecture"),
-        [
-            ("qwen3_6", "Qwen3_6ForConditionalGeneration"),
-            ("qwen3_6_moe", "Qwen3_6MoeForConditionalGeneration"),
-        ],
-    )
-    def test_mlx_quant_wrapper_without_adapter_keeps_text_backbone(
-        self, model_type: str, architecture: str
-    ) -> None:
-        # `build_multimodal_adapter` has no adapter for these, so mlx_lm
-        # serves their text.
-        hf_config = SimpleNamespace(
-            model_type=model_type,
-            architectures=[architecture],
-            quantization={"group_size": 64, "bits": 4, "mode": "affine"},
-        )
-        adapter = DefaultModelAdapter()
-        assert adapter.should_force_text_backbone(hf_config) is True
-        assert adapter.build_multimodal_adapter(object(), hf_config) is None
-
+class TestAutoBackboneMode:
     def test_d3_decision_checkpoint_keeps_text_backbone(self) -> None:
         # The checkpoint ships a vision tower but the pooling runner scores
         # text only, so the multimodal load path has nothing to serve.
@@ -130,7 +56,10 @@ class TestShouldForceTextBackbone:
             architectures=["D3ForSequenceClassification"],
             vision_config={"depth": 24},
         )
-        assert DefaultModelAdapter().should_force_text_backbone(hf_config) is True
+        assert (
+            DefaultModelAdapter().multimodal_backbone_mode(_backbone_config(hf_config))
+            == "text_only"
+        )
 
     def test_muse_glimmer_serves_text_on_mlx_vlm(self) -> None:
         # No multimodal adapter, so auto mode serves text only, from the same
@@ -140,7 +69,9 @@ class TestShouldForceTextBackbone:
             architectures=["MuseGlimmerForConditionalGeneration"],
         )
         adapter = DefaultModelAdapter()
-        assert adapter.should_force_text_backbone(hf_config) is True
+        assert (
+            adapter.multimodal_backbone_mode(_backbone_config(hf_config)) == "text_only"
+        )
         assert adapter.build_multimodal_adapter(object(), hf_config) is None
         assert (
             adapter.generation_model_provider(hf_config, is_multimodal=False)
@@ -151,14 +82,14 @@ class TestShouldForceTextBackbone:
         ("text_type", "expected"),
         [
             # mlx_lm loads these text models, and there is no mistral3 adapter.
-            ("mistral", True),
-            ("ministral3", True),
+            ("mistral", "text_only"),
+            ("ministral3", "text_only"),
             # Mistral 4 text is MLA, which mlx_lm's mistral3 wrapper can't load.
-            ("mistral4", False),
+            ("mistral4", "native"),
         ],
     )
     def test_mistral3_uses_text_backbone_for_mlx_lm_text_models(
-        self, text_type: str, expected: bool
+        self, text_type: str, expected: str
     ) -> None:
         hf_config = SimpleNamespace(
             model_type="mistral3",
@@ -167,14 +98,17 @@ class TestShouldForceTextBackbone:
             text_config=SimpleNamespace(model_type=text_type),
         )
         adapter = DefaultModelAdapter()
-        assert adapter.should_force_text_backbone(hf_config) is expected
+        assert adapter.multimodal_backbone_mode(_backbone_config(hf_config)) == expected
         assert adapter.build_multimodal_adapter(object(), hf_config) is None
 
     def test_mistral3_without_text_config_keeps_native_path(self) -> None:
         hf_config = SimpleNamespace(
             model_type="mistral3", architectures=["Mistral3ForConditionalGeneration"]
         )
-        assert DefaultModelAdapter().should_force_text_backbone(hf_config) is False
+        assert (
+            DefaultModelAdapter().multimodal_backbone_mode(_backbone_config(hf_config))
+            == "native"
+        )
 
     def test_multimodal_native_mode_keeps_mistral3_native(self, monkeypatch) -> None:
         monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", "multimodal-native")
@@ -185,128 +119,28 @@ class TestShouldForceTextBackbone:
             architectures=["Mistral3ForConditionalGeneration"],
             text_config=SimpleNamespace(model_type="mistral"),
         )
-        assert DefaultModelAdapter().should_force_text_backbone(hf_config) is False
+        assert (
+            DefaultModelAdapter().multimodal_backbone_mode(_backbone_config(hf_config))
+            == "native"
+        )
 
     @pytest.mark.parametrize(
-        ("model_type", "architecture", "vision_config"),
+        "hf_config",
         [
-            # The flagship native-multimodal checkpoint family
-            # (mlx-community Qwen3-VL MLX conversions carry the same
-            # top-level quantization dict) must keep the native path.
-            (
-                "qwen3_vl",
-                "Qwen3VLForConditionalGeneration",
-                SimpleNamespace(spatial_merge_size=2),
+            None,
+            SimpleNamespace(model_type="qwen3_5", architectures=[]),
+            SimpleNamespace(
+                model_type="qwen3_5",
+                architectures=["Qwen3_5ForConditionalGeneration"],
+                quantization_config={"quant_method": "mxfp4"},
             ),
-            # An arbitrary non-allowlisted multimodal model.
-            ("llava", "LlavaForConditionalGeneration", None),
         ],
     )
-    def test_mlx_quant_natively_adapted_arch_skips_auto_override(
-        self, model_type: str, architecture: str, vision_config: object | None
+    def test_no_text_override_for_other_configs(
+        self, hf_config: SimpleNamespace | None
     ) -> None:
-        hf_config = SimpleNamespace(
-            model_type=model_type,
-            architectures=[architecture],
-            quantization={"group_size": 64, "bits": 4, "mode": "affine"},
-            vision_config=vision_config,
-        )
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is False
-
-    def test_mlx_quant_qwen35_wrapper_keeps_native_path_with_vision_config(
-        self,
-    ) -> None:
-        hf_config = SimpleNamespace(
-            model_type="qwen3_5",
-            architectures=["Qwen3_5ForConditionalGeneration"],
-            quantization={"group_size": 64, "bits": 4, "mode": "affine"},
-            vision_config=SimpleNamespace(spatial_merge_size=2),
-            text_config=SimpleNamespace(model_type="qwen3_5_text"),
-        )
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is False
-
-    def test_multimodal_native_mode_disables_mlx_quant_override(
-        self, monkeypatch
-    ) -> None:
-        monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", "multimodal-native")
-        reset_config()
-
-        hf_config = SimpleNamespace(
-            model_type="qwen3_6",
-            architectures=["Qwen3_6MoeForConditionalGeneration"],
-            quantization={"group_size": 64, "bits": 4, "mode": "affine"},
-        )
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is False
-
-    def test_omitted_quantization_key_skips_auto_override(self) -> None:
-        # The common dense-checkpoint case: no `quantization` key at all.
-        hf_config = SimpleNamespace(
-            model_type="qwen3_6",
-            architectures=["Qwen3_6ForConditionalGeneration"],
-        )
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is False
-
-    def test_non_dict_quantization_value_skips_auto_override(self) -> None:
-        hf_config = SimpleNamespace(
-            model_type="qwen3_6",
-            architectures=["Qwen3_6ForConditionalGeneration"],
-            quantization="int4",
-        )
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is False
-
-    def test_quantization_dict_without_bits_skips_auto_override(self) -> None:
-        hf_config = SimpleNamespace(
-            model_type="qwen3_6",
-            architectures=["Qwen3_6ForConditionalGeneration"],
-            quantization={"group_size": 64},
-        )
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is False
-
-    def test_qwen35_non_fp8_conditional_generation_skips_auto_override(self) -> None:
-        hf_config = SimpleNamespace(
-            model_type="qwen3_5",
-            architectures=["Qwen3_5ForConditionalGeneration"],
-            quantization_config={"quant_method": "mxfp4"},
-        )
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is False
-
-    def test_non_overridden_model_type_is_not_forced_in_auto_mode(self) -> None:
-        hf_config = SimpleNamespace(model_type="qwen3_5", architectures=[])
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is False
-
-    def test_multimodal_native_mode_disables_auto_override(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", "multimodal-native")
-        reset_config()
-
-        hf_config = SimpleNamespace(
-            model_type="qwen3_5",
-            architectures=["Qwen3_5ForConditionalGeneration"],
-            quantization_config={"quant_method": "fp8"},
-        )
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(hf_config)
-        assert result is False
-
-    def test_none_hf_config_is_not_forced_in_auto_mode(self) -> None:
-        adapter = DefaultModelAdapter()
-        result = adapter.should_force_text_backbone(None)
-        assert result is False
+        config = _backbone_config(hf_config)
+        assert DefaultModelAdapter().multimodal_backbone_mode(config) == "native"
 
 
 class TestTargetForward:
@@ -779,20 +613,40 @@ class TestNormalizeModelConfig:
 
         assert model_config.multimodal_config is None
 
-    def test_clears_multimodal_config_for_qwen35_fp8_in_auto_mode(self) -> None:
+    @pytest.mark.parametrize(
+        ("model_type", "quantization", "native"),
+        [
+            ("qwen3_5", {}, True),
+            ("qwen3_5_moe", {"fmt": "e4m3"}, True),
+            ("qwen3_5", {"scale_fmt": "ue8m0"}, False),
+            ("qwen3_5", {"weight_block_size": [32, 32]}, False),
+        ],
+    )
+    def test_auto_qwen_block_fp8_preserves_only_supported_media(
+        self,
+        model_type: str,
+        quantization: dict[str, Any],
+        native: bool,
+    ) -> None:
+        arch = {
+            "qwen3_5": "Qwen3_5ForConditionalGeneration",
+            "qwen3_5_moe": "Qwen3_5MoeForConditionalGeneration",
+        }[model_type]
+        quant = {"quant_method": "fp8", "weight_block_size": [128, 128], **quantization}
+        mm = MultiModalConfig()
         model_config = SimpleNamespace(
             quantization=None,
-            multimodal_config=SimpleNamespace(language_model_only=False),
+            multimodal_config=mm,
             hf_config=SimpleNamespace(
-                model_type="qwen3_5",
-                architectures=["Qwen3_5ForConditionalGeneration"],
-                quantization_config={"quant_method": "fp8"},
+                model_type=model_type,
+                architectures=[arch],
+                text_config=SimpleNamespace(quantization_config=quant),
             ),
         )
 
         DefaultModelAdapter().normalize_model_config(model_config)
 
-        assert model_config.multimodal_config is None
+        assert model_config.multimodal_config is (mm if native else None)
 
     def test_clears_multimodal_config_for_mistral3_in_auto_mode(self) -> None:
         # The frontend then rejects image input with a 400.
@@ -810,31 +664,29 @@ class TestNormalizeModelConfig:
 
         assert model_config.multimodal_config is None
 
+    @pytest.mark.parametrize("bits", [4, 8])
     @pytest.mark.parametrize(
         ("model_type", "architecture"),
         [
             ("qwen3_5", "Qwen3_5ForConditionalGeneration"),
+            ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
         ],
     )
     def test_preserves_multimodal_config_for_mlx_quant_wrapper_in_auto_mode(
-        self, model_type: str, architecture: str
+        self, model_type: str, architecture: str, bits: int
     ) -> None:
-        # These wrappers serve correctly on the multimodal path with the
-        # pinned mlx-vlm floor, so auto mode must leave their config alone.
-        sentinel = SimpleNamespace(language_model_only=False)
-        model_config = SimpleNamespace(
-            quantization=None,
-            multimodal_config=sentinel,
-            hf_config=SimpleNamespace(
+        config = _backbone_config(
+            SimpleNamespace(
                 model_type=model_type,
                 architectures=[architecture],
-                quantization={"group_size": 64, "bits": 4, "mode": "affine"},
-            ),
+                quantization={"group_size": 64, "bits": bits, "mode": "affine"},
+            )
         )
+        mm = config.multimodal_config
 
-        DefaultModelAdapter().normalize_model_config(model_config)
+        DefaultModelAdapter().normalize_model_config(config)
 
-        assert model_config.multimodal_config is sentinel
+        assert config.multimodal_config is mm
 
     def test_preserves_multimodal_config_for_other_models(self) -> None:
         sentinel = SimpleNamespace(language_model_only=False)
@@ -1941,31 +1793,35 @@ class TestMultimodalBackboneMode:
         # the least recently used, so "b" is probed again.
         assert probed == ["a", "b", "c", "b"]
 
-    def test_non_gemma4_follows_should_force_text_backbone(self) -> None:
-        config = SimpleNamespace(
-            model="x",
-            revision=None,
-            trust_remote_code=False,
-            mm_processor_kwargs=None,
-            quantization=None,
-            multimodal_config=SimpleNamespace(
-                language_model_only=False, limit_per_prompt={}
-            ),
-            hf_config=SimpleNamespace(
-                model_type="qwen3_5",
-                architectures=["Qwen3_5ForConditionalGeneration"],
-                quantization_config={"quant_method": "fp8"},
-            ),
-        )
-        assert DefaultModelAdapter().multimodal_backbone_mode(config) == "text_only"
-
-    def test_should_force_text_backbone_still_true_for_gemma4(self) -> None:
-        assert (
-            DefaultModelAdapter().should_force_text_backbone(
-                SimpleNamespace(model_type="gemma4")
+    def test_qwen_mtp_forces_text_only_and_rejects_multimodal_native(
+        self, monkeypatch
+    ) -> None:
+        config = _backbone_config(
+            SimpleNamespace(
+                model_type="qwen3_5_moe",
+                architectures=["Qwen3_5MoeForConditionalGeneration"],
+                quantization_config={
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128],
+                },
             )
-            is True
         )
+        qwen_mtp_spec = SimpleNamespace(
+            method="mtp",
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
+            ),
+        )
+        adapter = DefaultModelAdapter()
+        assert adapter.multimodal_backbone_mode(config) == "native"
+        assert (
+            adapter.multimodal_backbone_mode(config, speculative_config=qwen_mtp_spec)
+            == "text_only"
+        )
+        monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", "multimodal-native")
+        reset_config()
+        with pytest.raises(NotImplementedError, match="text-only"):
+            adapter.multimodal_backbone_mode(config, speculative_config=qwen_mtp_spec)
 
     def test_sidecar_uses_the_configured_cache_for_mode_and_weights(
         self, tmp_path: Path, monkeypatch

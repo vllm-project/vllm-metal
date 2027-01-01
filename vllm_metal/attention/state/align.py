@@ -97,8 +97,8 @@ class AlignStateManager:
             )
         num_groups = len(state_block_ids[0]) if state_block_ids else 0
 
-        # Prefix caching materializes checkpoints. Without it, compact decode
-        # updates stay pending until a slot is copied, reset, or released.
+        # Prefix caching materializes checkpoints. Without it, deferred state
+        # updates stay pending until a slot is decoded, copied, reset, or released.
         if self._prefix_caching:
             for state_cache in self._state_caches:
                 state_cache.apply_pending_states()
@@ -116,7 +116,8 @@ class AlignStateManager:
                         f"align state manager: request "
                         f"{req_ids[req_idx]!r} scheduled {num_scheduled} tokens"
                     )
-                dst_idx = (num_computed + num_scheduled - 1) // self._block_size
+                end = num_computed + num_scheduled
+                dst_idx = (end - 1) // self._block_size
                 if dst_idx >= len(row):
                     raise RuntimeError(
                         f"align state manager: request "
@@ -126,10 +127,14 @@ class AlignStateManager:
                     )
                 dst = row[dst_idx]
                 dst_ids.append(dst)
+                src_idx = (num_computed - 1) // self._block_size if num_computed else 0
+                if self._prefix_caching and (
+                    src_idx != dst_idx or end % self._block_size == 0
+                ):
+                    self._needs_materialize = True
                 if num_computed == 0:
                     zero_ids.append(dst)
                     continue
-                src_idx = (num_computed - 1) // self._block_size
                 src = row[src_idx]
                 if src != dst:
                     copy_src.append(src)
@@ -148,7 +153,6 @@ class AlignStateManager:
             group_mappings.append(dst_ids)
 
         ctx.state_group_slot_mappings = tuple(group_mappings)
-        self._needs_materialize |= self._prefix_caching
 
     def extend_forward_eval_outputs(self, outputs: list[mx.array]) -> None:
         """Append authoritative state arrays that the forward mutates."""
@@ -166,11 +170,13 @@ class AlignStateManager:
         self._needs_materialize = False
 
     def materialize_pending_state(self) -> None:
-        """Force stable state arrays out of the lazy graph between steps."""
+        # Publish before the connector queues saves. The next step can
+        # submit them before it plans any state movement.
+        if self._prefix_caching or self._needs_materialize:
+            for state_cache in self._state_caches:
+                state_cache.apply_pending_states()
         if not self._needs_materialize:
             return
-        for state_cache in self._state_caches:
-            state_cache.apply_pending_states()
         mx.eval(
             *(
                 array

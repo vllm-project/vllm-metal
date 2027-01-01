@@ -64,6 +64,7 @@ def _metal_shared_region() -> Iterator[None]:
 class MetalTieringOffloadingSpec(TieringOffloadingSpec):
     """Host pool plus optional ``fs`` disk tiers, on Metal."""
 
+    extra_config_keys = TieringOffloadingSpec.extra_config_keys | {AUTO_POOL_KEY}
     _storage: KVCacheStorage | None = None
     _metal_worker: MetalKVOffloadWorker | None = None
 

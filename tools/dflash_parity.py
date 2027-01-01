@@ -30,13 +30,13 @@ from vllm.v1.kv_cache_interface import (
 
 from tools.attention_bench_utils import compare, native_source_hashes, package_versions
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.v1.spec_decode.block_draft_paged import BlockDraftPagedCache
-from vllm_metal.v1.spec_decode.dflash import (
+from vllm_metal.v1.spec_decode.block.checkpoint import load_draft_weights
+from vllm_metal.v1.spec_decode.block.dflash import (
     DFlashTargetCapture,
     dflash_spec,
     load_dflash,
 )
-from vllm_metal.v1.spec_decode.draft_checkpoint import load_draft_weights
+from vllm_metal.v1.spec_decode.block.paged import BlockDraftPagedCache
 
 # Every function that decides which weights produce the numbers in a report.
 # load_dflash validates the target and the config; load_draft_weights applies

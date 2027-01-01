@@ -1250,14 +1250,15 @@ class TestV1SamplingBatch:
                 EngineCoreOutput(
                     request_id="req-1",
                     new_token_ids=[7],
-                    new_logprobs=LogprobsLists(
-                        logprob_token_ids=np.array([[7, 5, 3]], dtype=np.int32),
-                        logprobs=np.array([[-0.1, -1.0, -2.0]], dtype=np.float32),
-                        sampled_token_ranks=np.array([1], dtype=np.int32),
-                    ),
                     finish_reason=FinishReason.LENGTH,
                 )
-            ]
+            ],
+            packed_logprobs=LogprobsLists(
+                logprob_token_ids=np.array([[7, 5, 3]], dtype=np.int32),
+                logprobs=np.array([[-0.1, -1.0, -2.0]], dtype=np.float32),
+                sampled_token_ranks=np.array([1], dtype=np.int32),
+                cu_num_generated_tokens=[0],
+            ),
         )
 
         assert not result.reqs_to_abort

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import mlx.core as mx
@@ -17,14 +18,7 @@ logger = init_logger(__name__)
 
 
 class MLAPagedAttentionRuntime(PagedAttentionRuntimeBase):
-    """Paged attention runtime for MLA models.
-
-    Implements the PagedAttentionRuntime protocol. Uses MLX-native
-    scatter/gather (cache I/O only; attention is MLX SDPA by default
-    or an opt-in single-pass Metal kernel, RFC #360) because MLA
-    latents do not fit the standard (num_heads, head_dim) kernel
-    layout.
-    """
+    """Decode from paged latents, with MLX SDPA for unsupported layers."""
 
     def __init__(self) -> None:
         self._cache = None
@@ -101,23 +95,22 @@ class MLAPagedAttentionRuntime(PagedAttentionRuntimeBase):
 
     def warm_up(self) -> None:
         super().warm_up()
-        self._log_decode_path()
+        log_mla_decode_path(self._wrappers)
 
-    def _log_decode_path(self) -> None:
-        """Say at startup whether decode-only batches take the single-pass kernel."""
-        mismatches = [w.decode_kernel_mismatch() for w in self._wrappers]
-        if not mismatches:
-            return
-        on_sdpa = [m for m in mismatches if m is not None]
-        if not on_sdpa:
-            logger.info(
-                "Metal: MLA decode-only batches take the single-pass Metal kernel"
-            )
-            return
+
+def log_mla_decode_path(wrappers: Sequence[MLAPagedAttentionWrapper]) -> None:
+    if not wrappers:
+        return
+    on_sdpa = [m for w in wrappers if (m := w.decode_kernel_mismatch()) is not None]
+    if not on_sdpa:
         logger.info(
-            "Metal: MLA decode-only batches take the MLX SDPA path on %d of %d "
-            "layers (%s)",
-            len(on_sdpa),
-            len(mismatches),
-            "; ".join(sorted(set(on_sdpa))),
+            "Metal: MLA decode rows (pure and mixed batches) take the "
+            "paged MLA Metal kernel"
         )
+        return
+    logger.info(
+        "Metal: MLA decode rows take the MLX SDPA path on %d of %d layers (%s)",
+        len(on_sdpa),
+        len(wrappers),
+        "; ".join(sorted(set(on_sdpa))),
+    )

@@ -1,0 +1,39 @@
+meta:
+  date_updated: "2026-12-30"
+  hardware:
+    apple_128gb: verified
+    apple_256gb: supported
+    apple_512gb: supported
+
+variants:
+  mlx_fp8:
+    label: MLX MXFP8
+    model_id: Qwen/Qwen3.6-35B-A3B-FP8
+    description: MLX-VLM converts the official block-FP8 weights to MXFP8 for text, image and video input.
+    precision: fp8
+    # ceil(37,463,662,160 checkpoint bytes / 1e9 * 1.2), not a serving budget.
+    vram_minimum_gb: 45
+    supported_hardware: [apple_128gb, apple_256gb, apple_512gb]
+    min_vllm_version: "0.36.0"
+    install:
+      pip:
+        note: Requires Apple Silicon and macOS 15 or later. Install vLLM Metal.
+        command: |
+          curl -fsSL https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh | bash
+          source ~/.venv-vllm-metal/bin/activate
+      docker: false
+    supported_frontends: [python]
+    supported_features: [tool_calling, reasoning]
+    base_args:
+      - --host
+      - "127.0.0.1"
+      - --max-model-len
+      - "262144"
+      - --gpu-memory-utilization
+      - "0.92"
+
+strategy_hardware:
+  single_node_tep:
+    metal: unsupported
+  single_node_dep:
+    metal: unsupported

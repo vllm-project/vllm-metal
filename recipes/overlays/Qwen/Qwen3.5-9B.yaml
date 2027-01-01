@@ -1,9 +1,13 @@
 meta:
-  date_updated: "2026-10-27"
+  date_updated: "2026-12-29"
   hardware:
     apple_16gb: supported
     apple_32gb: supported
     apple_64gb: supported
+    apple_96gb: supported
+    apple_128gb: verified
+    apple_256gb: supported
+    apple_512gb: supported
 
 features:
   tool_calling:
@@ -14,6 +18,32 @@ features:
     hardware_overrides:
       metal:
         args: [--reasoning-parser, qwen3]
+  spec_decoding:
+    hardware_overrides:
+      metal:
+        args:
+          - --mamba-ssm-cache-dtype
+          - float32
+          - --speculative-config
+          - '{"method":"mtp","model":"mlx-community/Qwen3.5-9B-MTP-4bit","num_speculative_tokens":3}'
+
+presets:
+  metal_mtp_16gb: &metal_mtp
+    label: MTP (text only)
+    hardware: apple_16gb
+    default: true
+    variants: [mlx_int4]
+    source:
+      href: https://github.com/vllm-project/vllm-metal/pull/1266
+    select:
+      features:
+        spec_decoding: true
+  metal_mtp_32gb: {<<: *metal_mtp, hardware: apple_32gb}
+  metal_mtp_64gb: {<<: *metal_mtp, hardware: apple_64gb}
+  metal_mtp_96gb: {<<: *metal_mtp, hardware: apple_96gb}
+  metal_mtp_128gb: {<<: *metal_mtp, hardware: apple_128gb}
+  metal_mtp_256gb: {<<: *metal_mtp, hardware: apple_256gb}
+  metal_mtp_512gb: {<<: *metal_mtp, hardware: apple_512gb}
 
 variants:
   mlx_int4:
@@ -23,8 +53,9 @@ variants:
     precision: int4
     # ceil(5,950,062,560 checkpoint bytes / 1e9 * 1.2), not a serving budget.
     vram_minimum_gb: 8
-    supported_hardware: [apple_16gb, apple_32gb, apple_64gb]
-    min_vllm_version: "0.31.0"
+    supported_hardware: &macs
+      [apple_16gb, apple_32gb, apple_64gb, apple_96gb, apple_128gb, apple_256gb, apple_512gb]
+    min_vllm_version: "0.36.0"
     install:
       pip:
         note: Requires Apple Silicon and macOS 15 or later. Install vLLM Metal.
@@ -33,7 +64,7 @@ variants:
           source ~/.venv-vllm-metal/bin/activate
       docker: false
     supported_frontends: [python]
-    supported_features: [tool_calling, reasoning]
+    supported_features: [tool_calling, reasoning, spec_decoding]
     base_args:
       - --host
       - "127.0.0.1"
@@ -45,11 +76,14 @@ variants:
 notes:
   - title: Memory settings
     when:
-      hardware: [apple_16gb, apple_32gb, apple_64gb]
+      hardware: *macs
       variants: [mlx_int4]
     body: |
       - The first run downloads 6.0 GB.
       - `--max-num-batched-tokens 2048` reads long text in smaller steps, so the
         model needs less memory. Without it this model does not fit on 16 GB.
-      - `--max-model-len 8192` is sized for a real 16 GB Mac. If startup still
-        asks for a smaller max seq len, quit other apps or try `4096`.
+      - If the 8,192-token context does not fit on a 16 GB Mac, quit other
+        apps or try `--max-model-len 4096`.
+      - The text-only MTP preset adds a 137 MB draft head.
+        For images or video, choose **Baseline** or remove
+        `--speculative-config` and its value.

@@ -17,23 +17,17 @@ SWITCH_GLU_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 
 
 def can_wrap(module: Any) -> bool:
-    return isinstance(module, nn.Linear) and not isinstance(
-        module, getattr(nn, "QuantizedLinear", ())
-    )
+    return isinstance(module, nn.Linear)
 
 
 def can_wrap_qlora(module: Any) -> bool:
-    quantized_embedding_cls = getattr(nn, "QuantizedEmbedding", None)
-    if quantized_embedding_cls is not None and isinstance(
-        module, quantized_embedding_cls
-    ):
+    if isinstance(module, (nn.Linear, nn.QuantizedEmbedding)):
         return False
 
     weight = getattr(module, "weight", None)
     scales = getattr(module, "scales", None)
     return (
-        not isinstance(module, nn.Linear)
-        and getattr(weight, "ndim", None) == 2
+        getattr(weight, "ndim", None) == 2
         and getattr(scales, "ndim", None) == 2
         and hasattr(module, "bits")
         and hasattr(module, "group_size")
@@ -169,7 +163,6 @@ class _LoRALinearBase(_LoRASlots):
             x,
             self.lora_a_stacked,
             self.lora_b_stacked,
-            scale=1.0,
             lora_ranks=self._lora_ranks,
         )
         return output if output.shape == output_shape else output.reshape(output_shape)

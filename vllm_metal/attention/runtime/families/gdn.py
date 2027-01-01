@@ -118,7 +118,11 @@ GDN_STATE_KIND = StateKindSpec(
     layer_name="linear_attn",
 )
 
-GDN_FAMILY = StateFamilySpec(label="gdn", supports_prefix_caching=True)
+GDN_FAMILY = StateFamilySpec(
+    label="gdn",
+    supports_prefix_caching=True,
+    supports_spec_decode=True,
+)
 
 
 def build_gdn_hybrid_plan(

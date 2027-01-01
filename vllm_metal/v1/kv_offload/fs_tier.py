@@ -18,8 +18,9 @@ import stat
 import time
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from vllm.config.utils import hash_factors, normalize_value
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
@@ -32,12 +33,13 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     make_offload_key,
 )
+from vllm.v1.kv_offload.tiering.base import JobResult
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 
 from vllm_metal.config import get_config
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
+    from vllm.v1.kv_offload.tiering.base import ParentContext, TransferJob
 
 logger = init_logger(__name__)
 
@@ -101,18 +103,27 @@ def layout_signature() -> str:
 
 
 def _weights_namespace(
-    gguf_weights_path: str | None, checkpoint_dir: str | None
+    gguf_weights_path: str | None,
+    checkpoint_dir: str | None,
+    weight_variant: str | None = None,
 ) -> str:
     """Separate weights that upstream's mapper sees as the same model."""
     if gguf_weights_path is None:
         assert checkpoint_dir is not None  # set by ModelLifecycle.load
         shards = []
         for shard in Path(checkpoint_dir).glob("*.safetensors"):
-            path = os.path.realpath(shard, strict=True)
-            st = os.stat(path)
+            try:
+                path = os.path.realpath(shard, strict=True)
+                st = os.stat(path)
+            except OSError as exc:
+                logger.warning("Skipping unreadable weight entry %s: %s", shard, exc)
+                continue
             # No st_dev: macOS can renumber the same disk after a reboot.
             shards.append((path, st.st_ino, st.st_size, st.st_ctime_ns))
-        identity = json.dumps(sorted(shards)).encode()
+        shards.sort()
+        identity = json.dumps(
+            shards if weight_variant is None else [weight_variant, shards]
+        ).encode()
         return "native-" + hashlib.sha256(identity).hexdigest()
     path = os.path.realpath(gguf_weights_path, strict=True)
     st = os.stat(path)
@@ -134,26 +145,30 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     def __init__(
         self,
         offloading_spec,
+        parent_ctx: ParentContext,
         tier_type: str,
         root_dir: str,
         max_size_gib: float | None = None,
         *,
         gguf_weights_path: str | None = None,
         checkpoint_dir: str | None = None,
+        weight_variant: str | None = None,
         hybrid_layout: str = "",
+        longrope_short: bool = False,
+        hf_overrides: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
-        # kwargs carries the primary tier: primary_kv_view on vLLM 0.35,
-        # parent_ctx on 0.36.
-        # TODO: take parent_ctx by name when the pinned vLLM is 0.36.
         # The factory passes the class name; report "fs" like the CUDA path.
         tier_type = "fs"
-        store_dir = prepare_root_dir(root_dir)
+        store_root = prepare_root_dir(root_dir)
+        override_dir = ""
+        if hf_overrides:
+            factors = {k: normalize_value(v) for k, v in hf_overrides.items()}
+            override_dir = f"overrides-{hash_factors(factors)}"
         signature = layout_signature()
-        if signature:
-            store_dir = os.path.join(store_dir, signature)
+        format_dir = os.path.join(store_root, signature) if signature else store_root
         layout_dir = (
-            os.path.join(store_dir, hybrid_layout) if hybrid_layout else store_dir
+            os.path.join(format_dir, hybrid_layout) if hybrid_layout else format_dir
         )
         _make_private_dir(layout_dir)
         if layout_dir != root_dir:
@@ -162,9 +177,13 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             )
         super().__init__(
             offloading_spec,
+            parent_ctx,
             tier_type=tier_type,
             root_dir=os.path.join(
-                layout_dir, _weights_namespace(gguf_weights_path, checkpoint_dir)
+                layout_dir,
+                "longrope-short" if longrope_short else "",
+                override_dir,
+                _weights_namespace(gguf_weights_path, checkpoint_dir, weight_variant),
             ),
             **kwargs,
         )
@@ -175,14 +194,19 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         ] = collections.OrderedDict()
         self._store_bytes = 0
         self._store_job_paths: dict[int, dict[str, OffloadKey]] = {}
+        self._rejected_stores: list[JobResult] = []
         self._load_job_paths: dict[int, list[str]] = {}
         self._cap_announced = False
         self._evicted_since_stats = 0
+
+        # Writers share one disk budget across all TurboQuant formats.
+        store_dir = store_root if self.access_mode.can_write else format_dir
         self._index_existing_store(store_dir)
         self._max_store_bytes = self._resolve_store_cap(
             store_dir, max_size_gib, self._store_bytes
         )
-        self._evict_to(self._max_store_bytes)
+        if self.access_mode.can_write:
+            self._evict_to(self._max_store_bytes, pinned=set())
 
     @staticmethod
     def _resolve_store_cap(
@@ -230,7 +254,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 try:
                     st = os.stat(path)
                     if name.endswith(".tmp"):
-                        if st.st_mtime < cutoff:
+                        if self.access_mode.can_write and st.st_mtime < cutoff:
                             os.remove(path)
                             reaped += 1
                         continue
@@ -289,11 +313,48 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             pinned.update(paths)
         return pinned
 
-    def _evict_to(self, target_bytes: int) -> None:
-        """Delete oldest block files until the store is at or under target."""
-        if not self._max_store_bytes or self._store_bytes <= target_bytes:
-            return
+    def _make_room_for_store(self) -> bool:
+        """Return True if we have room to submit the current store.
+
+        submit_store() has already registered this job, so we count its
+        files along with those of every other pending store.
+
+        Check what we can free before deleting anything. For example,
+        suppose A and B fill a two-block cache and a load pins A. Evicting
+        B alone won't make room for C and D, so we reject the store and keep B.
+        """
+        # Two jobs writing the same block only need one file on disk.
+        new_paths = {
+            path
+            for paths in self._store_job_paths.values()
+            for path in paths
+            if path not in self._store_index
+        }
+        # target_bytes is the most we can keep from the existing cache
+        # after reserving space for all pending stores, including this one.
+        target_bytes = self._max_store_bytes - len(new_paths) * self._block_size
+        if self._store_bytes <= target_bytes:
+            return True
+
+        # Pending loads and stores pin their files. Count only indexed files
+        # here because we already reserved space for new ones above.
         pinned = self._pinned_paths()
+        pinned_bytes = sum(
+            self._store_index[path][0] for path in pinned if path in self._store_index
+        )
+        # Pinned files are the minimum we must keep. If they alone exceed
+        # the target, deleting everything else still wouldn't free enough space.
+        if pinned_bytes > target_bytes:
+            return False
+
+        # A failed deletion can still leave us short, even if other files
+        # were successfully evicted.
+        return self._evict_to(target_bytes, pinned)
+
+    def _evict_to(self, target_bytes: int, pinned: set[str]) -> bool:
+        """Evict the oldest unpinned files and report whether we met the target."""
+        if not self._max_store_bytes or self._store_bytes <= target_bytes:
+            return True
         evicted = 0
         removed: list[OffloadKey] = []
         skipped: list[tuple[str, tuple[int, OffloadKey | None]]] = []
@@ -332,6 +393,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 self._max_store_bytes / (1 << 30),
                 evicted,
             )
+        return self._store_bytes <= target_bytes
 
     @classmethod
     def build_metric_definitions(
@@ -385,42 +447,48 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 continue
             # Upstream keeps the blocks loaded before a failure
             # (successful_keys); the rest are a miss.
-            n_loaded = len(load_paths)
             if not result.success:
-                n_loaded = len(result.successful_keys or ())
+                loaded = {
+                    self.file_mapper.get_file_name(key)
+                    for key in result.successful_keys or ()
+                }
                 # Upstream deletes a short-read file; stop counting it.
                 removed: list[OffloadKey] = []
-                for path in load_paths[n_loaded:]:
+                for path in load_paths:
                     if path in self._store_index and not os.path.exists(path):
                         size, key = self._store_index.pop(path)
                         self._store_bytes -= size
                         if key is not None:
                             removed.append(key)
                 self._on_removed(removed)
-            self._on_loaded(load_paths[:n_loaded])
+                load_paths = [path for path in load_paths if path in loaded]
+            self._on_loaded(load_paths)
+        results.extend(self._rejected_stores)
+        self._rejected_stores.clear()
         return results
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         paths = {self.file_mapper.get_file_name(key): key for key in job_metadata.keys}
         self._store_job_paths[job_metadata.job_id] = paths
-        if self._max_store_bytes:
-            reserved_blocks = sum(
-                path not in self._store_index
-                for job_paths in self._store_job_paths.values()
-                for path in job_paths
+        if self._max_store_bytes and not self._make_room_for_store():
+            del self._store_job_paths[job_metadata.job_id]
+            # The parent still needs a completion to release the host blocks.
+            self._rejected_stores.append(
+                JobResult(job_id=job_metadata.job_id, success=False, transfer_bytes=0)
             )
-            self._evict_to(self._max_store_bytes - reserved_blocks * self._block_size)
-        super().submit_store(job_metadata)
+            return
+        try:
+            super().submit_store(job_metadata)
+        except BaseException:
+            # No completion will arrive to release this reservation.
+            self._store_job_paths.pop(job_metadata.job_id, None)
+            raise
 
     def submit_load(self, job_metadata: TransferJob) -> None:
-        # vLLM 0.36 claims a promotion's chunks on the load thread, so its keys
+        # vLLM claims a promotion's chunks on the load thread, so its keys
         # are known only then. Pin every requested key until the job finishes;
         # a key the claim drops only gets an LRU touch.
-        # TODO: read requested_keys directly when the pinned vLLM is 0.36.
-        keys = getattr(job_metadata, "requested_keys", None)
-        if keys is None:
-            keys = job_metadata.keys
         self._load_job_paths[job_metadata.job_id] = [
-            self.file_mapper.get_file_name(key) for key in keys
+            self.file_mapper.get_file_name(key) for key in job_metadata.requested_keys
         ]
         super().submit_load(job_metadata)

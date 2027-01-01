@@ -25,17 +25,17 @@ from vllm_metal.patches.aux_hidden_states import (
     _Output,
     _resolve_native_capture_owner,
 )
-from vllm_metal.v1.spec_decode.block_draft_paged import (
-    BlockDraftGeometry,
-    BlockDraftSpec,
-    ConcatLinearMixer,
-)
-from vllm_metal.v1.spec_decode.draft_checkpoint import (
+from vllm_metal.v1.spec_decode.block.checkpoint import (
     default_rope_theta,
     load_draft_weights,
     load_nvfp4_draft_weights,
     validate_anchor_metadata,
     validate_num_draft_tokens,
+)
+from vllm_metal.v1.spec_decode.block.paged import (
+    BlockDraftGeometry,
+    BlockDraftSpec,
+    ConcatLinearMixer,
 )
 
 _DFLASH2_SKIP_KEYS = frozenset(

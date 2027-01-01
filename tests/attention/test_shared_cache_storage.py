@@ -17,16 +17,14 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheTensor,
     MambaSpec,
-    ManagerConfig,
 )
 
+from tests.stub_runner import make_cache_groups
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
-from vllm_metal.attention.impls.gdn_lazy import (
-    GDNLazyKernels,
-    GDNRecurrentPrefillRequest,
-)
+from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
+from vllm_metal.attention.impls.recurrent_scan import recurrent_scan
 from vllm_metal.metal import get_ops
 
 
@@ -56,30 +54,8 @@ def make_storage(num_blocks=4, *, with_state=True):
     attention = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
     )
-    state = MambaSpec(
-        block_size=16,
-        shapes=((2, 4), (1, 4, 32)),
-        dtypes=(torch.float16, torch.float32),
-        page_size_padded=attention.page_size_bytes,
-    )
     page = attention.page_size_bytes
-    groups = [
-        KVCacheGroup(
-            dict.fromkeys(["a0", "a1"], attention),
-            ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
-            attention.block_size,
-        )
-    ]
-    if with_state:
-        groups.append(
-            KVCacheGroup(
-                dict.fromkeys(["s0", "s1"], state),
-                ManagerConfig(
-                    MambaManager, MambaManager.Params(enable_prefix_caching=True)
-                ),
-                state.block_size,
-            )
-        )
+    groups = make_cache_groups(attention, ("a0", "a1"), with_state=with_state)
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_groups=groups,
@@ -93,6 +69,7 @@ def make_storage(num_blocks=4, *, with_state=True):
             for group in groups
         ],
         kv_cache_layout="LBNHC",
+        needs_kv_cache_zeroing=with_state,
     )
     return KVCacheStorage(config)
 
@@ -119,22 +96,19 @@ def test_gdn_state_write_reaches_shared_state_readers(reader):
     storage = make_storage()
     cache = PagedStateCache(storage.state_views(["s0", "s1"]))
     mx.eval(*storage.buffers)
-    q = mx.broadcast_to(mx.array([1.0] + [0.0] * 31), (1, 2, 1, 32))
-    output = GDNLazyKernels().try_recurrent_prefill(
-        GDNRecurrentPrefillRequest(
-            q=q,
-            k=q,
-            v=mx.full((1, 2, 1, 4), 2, dtype=mx.float32),
-            g=mx.ones((1, 2, 1)),
-            beta=mx.full((1, 2, 1), 0.5),
-            state_cache=cache,
-            cache_idx=0,
-            slot_ids=[2, 0],
-            output_dtype=mx.float32,
-            cu_seqlens=[0, 1, 2],
-        )
+    q = mx.broadcast_to(mx.array([1.0] + [0.0] * 31), (2, 1, 32))
+    output = recurrent_scan(
+        cache,
+        0,
+        [2, 0],
+        [0, 1, 2],
+        q=q,
+        k=q,
+        v=mx.full((2, 1, 4), 2, dtype=mx.float32),
+        g=mx.ones((2, 1)),
+        beta=mx.full((2, 1), 0.5),
+        read_back=True,
     )
-    assert output is not None
     expected = np.zeros((4, 1, 4, 32), dtype=np.float32)
     expected[[2, 0], ..., 0] = 1
     if reader == "storage":
@@ -460,7 +434,6 @@ def test_state_gathers_read_slots_past_32_bit_offsets():
     as #1081 found for KV rows. The backing is uncommitted, as
     ``KVCacheStorage`` allocates it, so only the written slots are resident.
     """
-    from vllm_metal.attention.caches.state_cache import StateSlotArraysCache
     from vllm_metal.attention.caches.storage import CacheViews
     from vllm_metal.tensor_bridge import torch_to_mlx
 
@@ -481,12 +454,12 @@ def test_state_gathers_read_slots_past_32_bit_offsets():
         raw[slot, 64:96] = value + 1
 
     ids = mx.array([low, high], dtype=mx.int32)
-    arrays = StateSlotArraysCache(cache, 0, ids)
-    for component, rows in ((0, (5, 9)), (1, (6, 10))):
-        expected = np.stack(
-            [np.full(arrays[component].shape[1:], v, np.uint8) for v in rows]
-        )
-        np.testing.assert_array_equal(np.array(arrays[component]), expected)
+    for gathered, rows in (
+        (cache.gather_conv_rows(0, ids), (5, 9)),
+        (cache.gather_recurrent_rows(0, ids), (6, 10)),
+    ):
+        expected = np.stack([np.full(gathered.shape[1:], v, np.uint8) for v in rows])
+        np.testing.assert_array_equal(np.array(gathered), expected)
 
     # Slot copies read their sources through the same gather.
     cache.copy_slots([high], [1], [0])

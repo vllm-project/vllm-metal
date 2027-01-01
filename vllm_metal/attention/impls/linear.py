@@ -2,13 +2,14 @@
 """Linear attention (Gated DeltaNet) with paged Metal state dispatch.
 
 Decomposes the mlx_lm GDN module's forward pass and runs the recurrence through
-lazy Metal GDN kernels.  Conv batches the lazy kernels skip use the eager
-per-request conv path.
+the scan it shares with Mamba-2.  Conv batches the lazy kernels skip use the
+eager per-request conv path.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import mlx.core as mx
@@ -17,20 +18,16 @@ from mlx_lm.models.gated_delta import compute_g
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context
-from vllm_metal.attention.impls.gdn_lazy import (
-    GDNLazyKernels,
-    GDNRecurrentDecodeRequest,
-    GDNRecurrentPrefillRequest,
-    supports_recurrent_key_head_dim,
-)
+from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
 from vllm_metal.attention.impls.gdn_spec import (
     GDNSpecVerifyStep,
     is_spec_verify_batch,
     stash_spec_verify_layer,
 )
-
-_DEFAULT_RECURRENT_DECODE_THREADGROUP_DV = 4
-_EXPANDED_RECURRENT_DECODE_THREADGROUP_DV = 8
+from vllm_metal.attention.impls.recurrent_scan import (
+    recurrent_scan,
+    supports_recurrent_key_head_dim,
+)
 
 
 def is_linear_attention(module: nn.Module) -> bool:
@@ -44,6 +41,14 @@ def is_linear_attention(module: nn.Module) -> bool:
     )
 
 
+# Compiled so that beta's cast does not become a launch of its own.
+@partial(mx.compile, shapeless=True)
+def _decay_and_beta(
+    a_log: mx.array, a: mx.array, dt_bias: mx.array, b: mx.array
+) -> tuple[mx.array, mx.array]:
+    return compute_g(a_log, a, dt_bias), mx.sigmoid(b).astype(mx.float32)
+
+
 @dataclass(frozen=True)
 class _GDNForwardState:
     x: mx.array
@@ -55,53 +60,6 @@ class _GDNForwardState:
     is_spec_verify: bool = False
 
 
-@dataclass(frozen=True)
-class _GDNLazyPolicy:
-    """Named lazy-kernel policy derived from the GDN module layout.
-
-    The lazy kernels are gated by structural capabilities rather than by model
-    name.  Keeping those decisions in one object makes the supported layouts
-    explicit:
-
-    - combined QKVZ projection: Qwen3-Next style, cheapest handoff path
-    - separate projection with expanded value state: Qwen3.6 style, use the
-      conservative fp32/stable-pool handoff policy
-    - separate projection with compact value state: Qwen3.5 style, avoid the
-      extra conv-prefill launch but keep lazy recurrent prefill
-    """
-
-    combined_qkvz_projection: bool
-    expanded_recurrent_value_state: bool
-
-    @classmethod
-    def from_module(cls, inner: nn.Module) -> _GDNLazyPolicy:
-        return cls(
-            combined_qkvz_projection=hasattr(inner, "in_proj_qkvz"),
-            expanded_recurrent_value_state=inner.num_v_heads > inner.num_k_heads,
-        )
-
-    def should_try_conv_prefill_lazy(self) -> bool:
-        return self.combined_qkvz_projection or self.expanded_recurrent_value_state
-
-    def recurrent_decode_threadgroup_dv(self) -> int:
-        if self.uses_conservative_recurrent_prefill_policy():
-            return _EXPANDED_RECURRENT_DECODE_THREADGROUP_DV
-        return _DEFAULT_RECURRENT_DECODE_THREADGROUP_DV
-
-    def recurrent_prefill_compute_dtype(self) -> mx.Dtype | None:
-        if self.uses_conservative_recurrent_prefill_policy():
-            return mx.float32
-        return None
-
-    def should_defer_recurrent_prefill_state(self, num_requests: int) -> bool:
-        return (
-            num_requests > 1 and not self.uses_conservative_recurrent_prefill_policy()
-        )
-
-    def uses_conservative_recurrent_prefill_policy(self) -> bool:
-        return not self.combined_qkvz_projection and self.expanded_recurrent_value_state
-
-
 class GDNPagedAttentionWrapper(nn.Module):
     """Wraps a GDN linear attention module for paged state dispatch.
 
@@ -109,7 +67,7 @@ class GDNPagedAttentionWrapper(nn.Module):
     1. Projections (in_proj_qkv, z, a, b) — stateless, batched
     2. Conv1d with state management — per-request (stateful)
     3. Q/K/V split + RMS norm + gating — stateless, batched
-    4. Recurrent update — lazy Metal decode/prefill kernels
+    4. Recurrent update — one Metal scan, batched
     5. Output norm + projection — stateless, batched
 
     When no ``PagedAttentionContext`` is active, delegates to the original
@@ -127,14 +85,20 @@ class GDNPagedAttentionWrapper(nn.Module):
         if not supports_recurrent_key_head_dim(inner.head_k_dim):
             raise ValueError(
                 f"GDN key head dim {inner.head_k_dim} is unsupported: the Metal "
-                "recurrent kernels need a positive multiple of 32, at most 256."
+                "recurrent scan needs a positive multiple of 32, at most 256."
             )
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_gdn_layer_idx", layer_idx)
         object.__setattr__(self, "_gdn_cache_idx", cache_idx)
         object.__setattr__(self, "_gdn_state_cache", state_cache)
-        object.__setattr__(self, "_gdn_lazy", GDNLazyKernels.shared())
-        object.__setattr__(self, "_gdn_lazy_policy", _GDNLazyPolicy.from_module(inner))
+        object.__setattr__(self, "_gdn_lazy", GDNLazyKernels())
+        # Compact separate projections (Qwen3.5) are small enough that the extra
+        # Metal launch can dominate long prompts, so they keep the eager conv path.
+        object.__setattr__(
+            self,
+            "_gdn_lazy_conv_prefill",
+            hasattr(inner, "in_proj_qkvz") or inner.num_v_heads > inner.num_k_heads,
+        )
 
     def rebind_state_cache(
         self, state_cache: PagedStateCache, *, cache_idx: int
@@ -160,7 +124,7 @@ class GDNPagedAttentionWrapper(nn.Module):
         mixed_qkv, z, a, b = self._project_inputs(state)
         conv_packed = self._run_conv(mixed_qkv, state)
         q, k, v = self._split_and_normalize(conv_packed, state)
-        g, beta = self._compute_gates(a, b, state)
+        g, beta = self._compute_gates(a, b)
         y_flat = self._run_recurrent(q, k, v, g, beta, state)
         if state.is_spec_verify:
             self._stash_spec_verify(state, mixed_qkv, q, k, v, g, beta)
@@ -188,8 +152,6 @@ class GDNPagedAttentionWrapper(nn.Module):
             slot_ids=state.slot_ids,
             cu_seqlens=state.cu_seqlens,
             num_decode_requests=state.num_decode_requests,
-            compute_dtype=self._recurrent_prefill_compute_dtype(),
-            decode_threadgroup_dv=self._recurrent_decode_threadgroup_dv(),
             q=q,
             k=k,
             v=v,
@@ -266,7 +228,7 @@ class GDNPagedAttentionWrapper(nn.Module):
             )
             if conv_packed is not None:
                 return conv_packed
-        elif self._should_try_conv_prefill_containing_lazy(state):
+        elif self._gdn_lazy_conv_prefill:
             conv_packed = self._gdn_lazy.try_conv_prefill(
                 mixed_qkv, inner, state_cache, cache_idx, slot_ids, state.cu_seqlens
             )
@@ -334,17 +296,11 @@ class GDNPagedAttentionWrapper(nn.Module):
         k = inv_scale * mx.fast.rms_norm(k, None, rms_eps)
         return q, k, v
 
-    def _compute_gates(
-        self, a: mx.array, b: mx.array, state: _GDNForwardState
-    ) -> tuple[mx.array, mx.array]:
+    def _compute_gates(self, a: mx.array, b: mx.array) -> tuple[mx.array, mx.array]:
         # === Step 4: Gating (stateless) ===
-        # compute_g returns FP32. Keep it: a near-one decay rounds to 1 in half
-        # precision, even when the recurrent cache is half. The lazy kernels
-        # read g as float.
-        # beta keeps the activation dtype.
-        g = compute_g(self._inner.A_log, a, self._inner.dt_bias)
-        beta = mx.sigmoid(b).astype(state.x.dtype)
-        return g, beta
+        # The scan reads both in FP32: a near-one decay rounds to 1 in half
+        # precision, even when the recurrent cache is half.
+        return _decay_and_beta(self._inner.A_log, a, self._inner.dt_bias, b)
 
     def _run_recurrent(
         self,
@@ -356,78 +312,27 @@ class GDNPagedAttentionWrapper(nn.Module):
         state: _GDNForwardState,
     ) -> mx.array:
         # === Step 5: Batched recurrent update ===
-        if state.num_decode_requests == state.num_requests and not state.is_spec_verify:
-            request = GDNRecurrentDecodeRequest(
-                q=q,
-                k=k,
-                v=v,
-                g=g,
-                beta=beta,
-                state_cache=self._gdn_state_cache,
-                cache_idx=self._gdn_cache_idx,
-                slot_ids=state.slot_ids,
-                output_dtype=state.x.dtype,
-                threadgroup_dv=self._recurrent_decode_threadgroup_dv(),
-            )
-            y_flat = self._gdn_lazy.try_recurrent_decode(request)
-        else:
-            request = GDNRecurrentPrefillRequest(
-                q=q,
-                k=k,
-                v=v,
-                g=g,
-                beta=beta,
-                state_cache=self._gdn_state_cache,
-                cache_idx=self._gdn_cache_idx,
-                slot_ids=state.slot_ids,
-                output_dtype=state.x.dtype,
-                cu_seqlens=state.cu_seqlens,
-                compute_dtype=self._recurrent_prefill_compute_dtype(),
-                defer_state_scatter=self._should_defer_recurrent_prefill_state(state),
-            )
-            y_flat = self._gdn_lazy.try_recurrent_prefill(request)
-        if y_flat is None:
-            raise RuntimeError(
-                "No Metal recurrent kernel accepts this GDN batch "
-                f"(cu_seqlens={state.cu_seqlens}, "
-                f"num_decode_requests={state.num_decode_requests})"
-            )
-        return y_flat
+        # Acceptance re-scans a verify step from the state before it, so that
+        # state has to stay in the pool.
+        y = recurrent_scan(
+            self._gdn_state_cache,
+            self._gdn_cache_idx,
+            state.slot_ids,
+            state.cu_seqlens,
+            q=q.squeeze(0),
+            k=k.squeeze(0),
+            v=v.squeeze(0),
+            g=g.squeeze(0),
+            beta=beta.squeeze(0),
+            read_back=True,
+            in_place=not state.is_spec_verify,
+        )
+        return y.astype(state.x.dtype)
 
     def _should_defer_conv_prefill_containing_state(
         self, state: _GDNForwardState
     ) -> bool:
         return state.num_decode_requests < state.num_requests or state.is_spec_verify
-
-    def _should_try_conv_prefill_containing_lazy(self, state: _GDNForwardState) -> bool:
-        # The prefill conv kernel removes per-request Python dispatch, but
-        # compact separate-projection variants are small enough that the extra
-        # Metal launch can dominate long prompts.  Keep those on the existing
-        # eager conv path while enabling the lazy conv path for combined-QKVZ
-        # and expanded-value-state variants where measured handoff cost is
-        # larger.
-        return (
-            state.num_decode_requests < state.num_requests or state.is_spec_verify
-        ) and self._gdn_lazy_policy.should_try_conv_prefill_lazy()
-
-    def _recurrent_decode_threadgroup_dv(self) -> int:
-        # Expanded separate-projection variants have more value-state work per
-        # decode step and benefit from grouping more Dv rows per threadgroup.
-        # Compact separate-projection and combined-QKVZ variants stay on the
-        # original launch shape, which benchmarks better for those layouts.
-        return self._gdn_lazy_policy.recurrent_decode_threadgroup_dv()
-
-    def _recurrent_prefill_compute_dtype(self) -> mx.Dtype | None:
-        return self._gdn_lazy_policy.recurrent_prefill_compute_dtype()
-
-    def _should_defer_recurrent_prefill_state(self, state: _GDNForwardState) -> bool:
-        # Verify spans always defer: the pre-forward state in the stable pool
-        # is the depth-0 rollback point the acceptance fixup re-scans from.
-        return state.is_spec_verify or (
-            self._gdn_lazy_policy.should_defer_recurrent_prefill_state(
-                state.num_requests
-            )
-        )
 
     def _project_output(
         self, y_flat: mx.array, z: mx.array, state: _GDNForwardState

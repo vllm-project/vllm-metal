@@ -11,17 +11,14 @@ import pytest
 
 from tests.stub_runner import make_state_cache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
-from vllm_metal.attention.impls.gdn_lazy import (
-    GDNLazyKernels,
-    GDNRecurrentDecodeRequest,
-    GDNRecurrentPrefillRequest,
-)
+from vllm_metal.attention.impls import gdn_spec
 from vllm_metal.attention.impls.gdn_spec import (
     GDNSpecVerifyStep,
     apply_spec_decode_acceptance,
     is_spec_verify_batch,
     stash_spec_verify_layer,
 )
+from vllm_metal.attention.impls.recurrent_scan import recurrent_scan
 
 
 def _require_metal() -> None:
@@ -51,24 +48,21 @@ def _inputs(total_tokens: int, *, n_hk=2, n_hv=4, d_k=32, d_v=8):
     return q, k, v, g, beta
 
 
-def _scan(lazy, cache, slot_ids, cu, q, k, v, g, beta, *, defer=True):
-    request = GDNRecurrentPrefillRequest(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        state_cache=cache,
-        cache_idx=0,
-        slot_ids=list(slot_ids),
-        output_dtype=q.dtype,
-        cu_seqlens=list(cu),
-        compute_dtype=None,
-        defer_state_scatter=defer,
+def _scan(cache, slot_ids, cu, q, k, v, g, beta):
+    out = recurrent_scan(
+        cache,
+        0,
+        slot_ids,
+        cu,
+        q=q[0],
+        k=k[0],
+        v=v[0],
+        g=g[0],
+        beta=beta[0],
+        read_back=True,
+        in_place=False,
     )
-    out = lazy.try_recurrent_prefill(request)
-    assert out is not None
-    mx.eval(out, cache.pending_recurrent_states[0])
+    mx.eval(out, *cache.updated_state_arrays())
     return out
 
 
@@ -101,8 +95,6 @@ class TestVerifyStash:
             slot_ids=[5, 2, 6, 0, 3, 1],
             cu_seqlens=[0, 1, 5, 7, 8, 11, 18],
             num_decode_requests=5,
-            compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=arrays[0],
             k=arrays[1],
             v=arrays[2],
@@ -135,8 +127,6 @@ class TestVerifyStash:
             slot_ids=[3, 1],
             cu_seqlens=[0, 3, 6],
             num_decode_requests=2,
-            compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=arrays[0],
             k=arrays[1],
             v=arrays[2],
@@ -175,7 +165,6 @@ class TestAcceptanceFixup:
         """Keep other requests' states across two mixed chunks."""
         _require_metal()
         mx.random.seed(0)
-        lazy = GDNLazyKernels()
         cache = _state_cache(max_seqs=7)
         reference = _state_cache(max_seqs=7)
         cache.conv_states[0] = mx.random.normal(cache.conv_states[0].shape).astype(
@@ -190,7 +179,7 @@ class TestAcceptanceFixup:
             reference.recurrent_states[0] = cache.recurrent_states[0]
             arrays = _inputs(cu[-1])
             mixed = mx.random.normal((1, cu[-1], 64))
-            _scan(lazy, cache, slots, cu, *arrays)
+            _scan(cache, slots, cu, *arrays)
 
             def tails(lengths, mixed=mixed):
                 return mx.stack(
@@ -212,7 +201,6 @@ class TestAcceptanceFixup:
                 for r in range(start, start + n)
             ]
             _scan(
-                lazy,
                 reference,
                 slots,
                 np.cumsum([0, *committed]).tolist(),
@@ -227,8 +215,6 @@ class TestAcceptanceFixup:
                 slot_ids=slots,
                 cu_seqlens=cu,
                 num_decode_requests=5,
-                compute_dtype=None,
-                decode_threadgroup_dv=4,
                 q=arrays[0],
                 k=arrays[1],
                 v=arrays[2],
@@ -237,19 +223,14 @@ class TestAcceptanceFixup:
                 mixed_qkv=mixed,
             )
             mx.eval(*cache.updated_state_arrays())
-            with (
-                patch.object(
-                    lazy, "try_recurrent_prefill", wraps=lazy.try_recurrent_prefill
-                ) as prefill_scan,
-                patch.object(
-                    lazy, "try_recurrent_decode", wraps=lazy.try_recurrent_decode
-                ) as decode_scan,
-            ):
-                rescanned = apply_spec_decode_acceptance(cache, lazy, committed[:5])
+            with patch.object(
+                gdn_spec, "recurrent_scan", wraps=recurrent_scan
+            ) as rescan:
+                rescanned = apply_spec_decode_acceptance(cache, committed[:5])
 
             calls = [
-                (call.args[0].slot_ids, call.args[0].q.shape[1])
-                for call in prefill_scan.call_args_list + decode_scan.call_args_list
+                (call.args[2], call.kwargs["q"].shape[0])
+                for call in rescan.call_args_list
             ]
             assert calls == expected_calls
             assert rescanned is expected_rescanned
@@ -282,7 +263,6 @@ class TestAcceptanceFixup:
     def test_partial_accept_rescans_to_accepted_depth(self) -> None:
         _require_metal()
         mx.random.seed(0)
-        lazy = GDNLazyKernels()
         cache = _state_cache()
         slot_ids = [1, 3]
         span = 5  # [last, d1..d4]
@@ -291,7 +271,7 @@ class TestAcceptanceFixup:
         mixed_qkv = mx.random.normal((1, 2 * span, 64))
 
         # Verify forward: full-span scan defers its state update.
-        _scan(lazy, cache, slot_ids, cu, q, k, v, g, beta)
+        _scan(cache, slot_ids, cu, q, k, v, g, beta)
         full_pending = cache.pending_recurrent_states[0]
         assert full_pending is not None
 
@@ -307,7 +287,6 @@ class TestAcceptanceFixup:
         rows = [0, 1, 2, 5, 6, 7]
         cu_ref = [0, keep, 2 * keep]
         _scan(
-            lazy,
             cache2,
             slot_ids,
             cu_ref,
@@ -328,8 +307,6 @@ class TestAcceptanceFixup:
             slot_ids=slot_ids,
             cu_seqlens=cu,
             num_decode_requests=2,
-            compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=q,
             k=k,
             v=v,
@@ -337,7 +314,7 @@ class TestAcceptanceFixup:
             beta=beta,
             mixed_qkv=mixed_qkv,
         )
-        assert apply_spec_decode_acceptance(cache, lazy, [keep, keep])
+        assert apply_spec_decode_acceptance(cache, [keep, keep])
 
         fixed = cache.pending_recurrent_states[0]
         assert fixed is not None
@@ -350,7 +327,6 @@ class TestAcceptanceFixup:
     def test_full_accept_keeps_staged_state(self) -> None:
         _require_metal()
         mx.random.seed(1)
-        lazy = GDNLazyKernels()
         cache = _state_cache()
         slot_ids = [0]
         span = 4
@@ -359,7 +335,7 @@ class TestAcceptanceFixup:
         mixed_qkv = mx.random.normal((1, span, 64))
         base = cache.recurrent_states[0]
 
-        _scan(lazy, cache, slot_ids, cu, q, k, v, g, beta)
+        _scan(cache, slot_ids, cu, q, k, v, g, beta)
         full_pending = cache.pending_recurrent_states[0]
         state_len = cache.conv_states[0].shape[1]
         full_conv_pending = mixed_qkv[:, -state_len:].astype(cache.dtype)
@@ -373,8 +349,6 @@ class TestAcceptanceFixup:
             slot_ids=slot_ids,
             cu_seqlens=cu,
             num_decode_requests=1,
-            compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=q,
             k=k,
             v=v,
@@ -383,7 +357,7 @@ class TestAcceptanceFixup:
             mixed_qkv=mixed_qkv,
         )
         # All drafts accepted: committed rows equal the span; no re-scan.
-        assert not apply_spec_decode_acceptance(cache, lazy, [span])
+        assert not apply_spec_decode_acceptance(cache, [span])
         assert cache.pending_recurrent_states[0] is full_pending
         assert cache.pending_conv_states[0] is full_conv_pending
         assert cache.recurrent_states[0] is base  # pool untouched
@@ -391,7 +365,6 @@ class TestAcceptanceFixup:
     def test_conv_tail_rolls_back_by_slicing(self) -> None:
         _require_metal()
         mx.random.seed(2)
-        lazy = GDNLazyKernels()
         cache = _state_cache()
         slot = 2
         slot_ids = [slot]
@@ -400,7 +373,7 @@ class TestAcceptanceFixup:
         q, k, v, g, beta = _inputs(span)
         mixed_qkv = mx.random.normal((1, span, 64))
 
-        _scan(lazy, cache, slot_ids, cu, q, k, v, g, beta)
+        _scan(cache, slot_ids, cu, q, k, v, g, beta)
 
         stash = GDNSpecVerifyStep()
         cache.spec_verify_stash = stash
@@ -410,8 +383,6 @@ class TestAcceptanceFixup:
             slot_ids=slot_ids,
             cu_seqlens=cu,
             num_decode_requests=1,
-            compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=q,
             k=k,
             v=v,
@@ -420,7 +391,7 @@ class TestAcceptanceFixup:
             mixed_qkv=mixed_qkv,
         )
         keep = 2
-        assert apply_spec_decode_acceptance(cache, lazy, [keep])
+        assert apply_spec_decode_acceptance(cache, [keep])
 
         state_len = cache.conv_states[0].shape[1]
         window = mx.concatenate(
@@ -434,14 +405,13 @@ class TestAcceptanceFixup:
     def test_mixed_accept_depths_rescan_batched(self) -> None:
         _require_metal()
         mx.random.seed(3)
-        lazy = GDNLazyKernels()
         cache = _state_cache()
         slot_ids = [0, 1]
         cu = [0, 4, 6]
         q, k, v, g, beta = _inputs(6)
         mixed_qkv = mx.random.normal((1, 6, 64))
 
-        _scan(lazy, cache, slot_ids, cu, q, k, v, g, beta)
+        _scan(cache, slot_ids, cu, q, k, v, g, beta)
 
         # Reference per-request truncated scans from the same base.
         cache2 = _state_cache()
@@ -449,7 +419,6 @@ class TestAcceptanceFixup:
         cache2.recurrent_states[0] = cache.recurrent_states[0]
         keep = (3, 1)
         _scan(
-            lazy,
             cache2,
             slot_ids,
             [0, 3, 4],
@@ -469,8 +438,6 @@ class TestAcceptanceFixup:
             slot_ids=slot_ids,
             cu_seqlens=cu,
             num_decode_requests=2,
-            compute_dtype=None,
-            decode_threadgroup_dv=4,
             q=q,
             k=k,
             v=v,
@@ -478,80 +445,6 @@ class TestAcceptanceFixup:
             beta=beta,
             mixed_qkv=mixed_qkv,
         )
-        assert apply_spec_decode_acceptance(cache, lazy, list(keep))
+        assert apply_spec_decode_acceptance(cache, list(keep))
         got = cache.pending_recurrent_states[0]
         np.testing.assert_allclose(np.array(got), np.array(expected), atol=1e-4)
-
-    def test_all_first_reject_rescans_via_decode_kernel(self) -> None:
-        _require_metal()
-        mx.random.seed(4)
-        lazy = GDNLazyKernels()
-        cache = _state_cache()
-        slot_ids = [1, 3]
-        span = 4
-        cu = [0, span, 2 * span]
-        q, k, v, g, beta = _inputs(2 * span)
-        mixed_qkv = mx.random.normal((1, 2 * span, 64))
-
-        _scan(lazy, cache, slot_ids, cu, q, k, v, g, beta)
-
-        # Every request rejected its first draft: the accepted state is one
-        # row per request, which routes the fixup to the T=1 decode kernel
-        # (the prefill scan requires total > num_requests). Reference: a
-        # direct decode scan over each request's kept first span row (rows 0
-        # and span) from the same untouched base state.
-        cache2 = _state_cache()
-        cache2.conv_states[0] = cache.conv_states[0]
-        cache2.recurrent_states[0] = cache.recurrent_states[0]
-        kept = [0, span]
-        reference = lazy.try_recurrent_decode(
-            GDNRecurrentDecodeRequest(
-                q=q[:, kept],
-                k=k[:, kept],
-                v=v[:, kept],
-                g=g[:, kept],
-                beta=beta[:, kept],
-                state_cache=cache2,
-                cache_idx=0,
-                slot_ids=slot_ids,
-                output_dtype=q.dtype,
-            )
-        )
-        assert reference is not None
-        expected = cache2.pending_recurrent_states[0]
-        assert expected is not None
-
-        stash = GDNSpecVerifyStep()
-        cache.spec_verify_stash = stash
-        stash_spec_verify_layer(
-            stash,
-            cache_idx=0,
-            slot_ids=slot_ids,
-            cu_seqlens=cu,
-            num_decode_requests=2,
-            compute_dtype=None,
-            decode_threadgroup_dv=4,
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            mixed_qkv=mixed_qkv,
-        )
-        assert apply_spec_decode_acceptance(cache, lazy, [1, 1])
-        got = cache.pending_recurrent_states[0]
-        np.testing.assert_allclose(np.array(got), np.array(expected), atol=1e-4)
-
-        # The conv tail at depth 1 is the last (kernel - 1) rows of
-        # (depth-0 conv state + the kept first span row).
-        state_len = cache.conv_states[0].shape[1]
-        for row, (slot, start) in enumerate(zip(slot_ids, kept, strict=True)):
-            window = mx.concatenate(
-                [cache.conv_states[0][slot], mixed_qkv[0, start : start + 1]], axis=0
-            )
-            expected_tail = window[-state_len:].astype(cache.conv_states[0].dtype)
-            np.testing.assert_allclose(
-                np.array(cache.pending_conv_states[0][row]),
-                np.array(expected_tail),
-                atol=1e-3,
-            )

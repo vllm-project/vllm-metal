@@ -13,6 +13,11 @@ binds its buffers.
 names and grid calculations. Keep both launchers in sync with the shader
 when changing buffer indices, function constants or tile sizes.
 
+For [MLA decode](kernels_v2/mla.metal), keep kernel geometry, function
+constant indices and split selection in the shared header. The MLX launcher
+in [mla.cpp](mla.cpp) supplies device limits and builds the per-query rows
+and compact workspace from exact context lengths. MLA runs on MLX only.
+
 ## Packed NAX prefill
 
 [pagedattention_nax.metal](kernels_v2/pagedattention_nax.metal) uses Metal
@@ -38,12 +43,12 @@ threadgroup handles one KV head (x) and one tile of `BQ = 64 / W` rows (y)
 `(token, local head)` pair. If `G` does not divide `BQ`, the heads of one token
 can span two tiles.
 
-The host's `nax_pair_blocks` and the shader's `first_q_block` in
-[utils.metal](kernels_v2/utils.metal) use the same formula. Sequence `i`
-starts at block `floor(cu_seqlens_q[i] * G / BQ) + i`. The extra block per
-sequence keeps partial tiles disjoint. The final boundary gives the grid
-height. The shader uses `find_seq_idx<BQ>` to map each block back to its
-sequence.
+For single-pass launches, the host's `nax_pair_blocks` and the shader's
+`first_q_block` in [utils.metal](kernels_v2/utils.metal) use the same formula.
+Sequence `i` starts at block `floor(cu_seqlens_q[i] * G / BQ) + i`.
+The extra block per sequence keeps partial tiles disjoint. The final
+boundary gives the grid height. The shader uses `find_seq_idx<BQ>` to map
+each block back to its sequence.
 
 When estimating parallelism, count only active tiles. When a sequence's
 pairs are an exact multiple of `BQ`, its trailing block exits before loading
@@ -61,6 +66,19 @@ Q or KV.
   256-dim halves). Each team exchanges FP32 scores in 4 KiB of threadgroup
   memory, computes QK once, and writes disjoint 128-column output slices.
 
+### Adaptive KV splitting
+
+MLX and MPS use `plan_nax_prefill` to choose a common KV chunk size from
+host length bounds. Each request gets its own partition count. The planner
+budgets four threadgroups per GPU core for split work, counting
+`ceil(query_tokens * G / BQ) * kv_heads` active threadgroups per partition.
+Single-pass requests write directly and consume none of this budget.
+
+The shader divides each query tile's visible KV range across its partitions.
+Only split requests write FP32 partials. The reducer rescales them to a
+shared softmax maximum before normalizing. With an unknown GPU core count
+or missing multi-request length metadata, the batch runs in one pass.
+
 ## Finding a shader
 
 The [source builders](./__init__.py) strip local includes and concatenate
@@ -74,20 +92,32 @@ for shared build parameters.
 | `paged_attention_v2_kern` | KV scatter, decode, verification windows and tiled prefill | `reshape_and_cache.metal`, `pagedattention.metal`, `pagedattention_tiled.metal` |
 | `paged_attention_nax_kern` | Optional packed prefill | `pagedattention_nax.metal` |
 | `turboquant_kern` | Quantized KV writes, attention and reduction | `turboquant.metal` |
-| `gdn_kern` | Convolution, recurrence, state updates and Inkling short convolution | `gdn_conv1d_update.metal`, `gdn_linear_attention.metal`, `gdn_state_scatter.metal`, `inkling_short_conv.metal` |
-| `paged_mla_kern` | Paged multi-head latent attention | `mla.metal` |
+| `gdn_kern` | Convolution, recurrence, state updates and Inkling short convolution | `gdn_conv1d_update.metal`, `recurrent_scan.metal`, `gdn_linear_attention.metal`, `gdn_state_scatter.metal`, `inkling_short_conv.metal` |
+| `paged_mla_kern` | Head-tiled paged MLA decode with optional split-KV reduction | `mla.metal` |
 | `rope_kern` | Q and K rotation | `rope.metal` |
 | `normalization_kern` | RMS normalization and residual addition | `normalization.metal` |
 | `sampling_kern` | Sampling and filtering | `sampling.metal`, `sampling_filter.metal` |
+| `grouped_experts_kern` | Quantized MoE route packing and grouped projections | `expert_tiles.metal`, `grouped_projection.metal` |
+
+`recurrent_scan.metal` holds the scan that GDN and Mamba-2 share. MLX fixes the
+sizes with function constants, because reading them at run time slows one-token
+steps. PyTorch-MPS launches GDN with `torch.mps.load_metallib`, which cannot set
+function constants, so it enters through `gdn_linear_attention.metal`. On MLX, a
+step in which some request brings more than one token packs eight value rows per
+SIMD group when the key dimension is 128 and the value dimension is divisible by
+eight. Every other launch uses one row.
 
 MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
 
-- [gdn_lazy.py](../attention/impls/gdn_lazy.py) loads `gdn_conv1d_silu_prefill.metal`,
-  `gdn_recurrent_decode.metal` and `gdn_recurrent_prefill.metal`. Recurrent
-  prefill packs eight value rows per SIMD group when the key dimension is
-  128 and the value dimension is divisible by eight. Other shapes use one row.
-- [qsa.py](../attention/impls/qsa.py) uses `qsa_sparse_attention.metal` for
-  attention over selected key groups.
+- [packed_conv.py](../attention/impls/packed_conv.py) loads `packed_conv1d.metal`
+  with `utils.metal` for GDN prefill and Mamba-2 (SiLU) and LFM ShortConv (B and
+  C gates).
+- [qsa.py](../attention/impls/qsa.py) uses the same head-tiled MMA kernel
+  (`qsa_sparse_attention.metal`) for prefill, mixed batches and decode.
+  Small grids with enough active KV tiles split the work across threadgroups.
+  Only these launches need `qsa_sparse_attention_reduce.metal` to merge FP32
+  partials. MMA and partitioning change the reduction order, so the tests
+  compare the result with FP64 attention using dtype-specific tolerances.
 - [raw_block.py](../gguf/raw_block.py) uses `gguf_raw_block.metal` for
   dequantization and matrix-vector products, including gathered experts.
 
@@ -122,6 +152,6 @@ Inc.). `pagedattention.metal` also adapts portions of the
 `turboquant.metal`, `pagedattention_tiled.metal`, and `mla.metal` are
 vLLM-project Apache-2.0 sources. `pagedattention_nax.metal` adapts MLX's
 `steel_attention_nax` (MIT, © 2025 Apple Inc.).
-`gdn_recurrent_prefill.metal` adapts mlx-lm's packed recurrence layout
+`recurrent_scan.metal` adapts mlx-lm's packed recurrence layout
 (MIT, © 2025 Apple Inc.). `qsa_sparse_attention.metal` adapts mlx-vlm's indexed
 QSA kernel (MIT, © 2025 Prince Canuma).

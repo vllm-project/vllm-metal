@@ -15,13 +15,23 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
 
 Release wheels include both native launchers and the shared Metal shaders;
 no compiler is needed. Source checkouts use the [development setup](CONTRIBUTING.md#development-setup).
-Use unquantized FP16/BF16 checkpoints.
-MoE models with SiLU experts and softmax top-k routing run their experts in
-PyTorch operations; decode is slower than on MLX.
+Use FP16/BF16 checkpoints, or dense FP8 models with per-tensor or per-channel
+scaling (`fp8`, `modelopt`, `compressed-tensors`, or online `--quantization
+fp8_per_tensor` / `fp8_per_channel`).
+MoE models with softmax top-k routing and bias-free SwiGLU experts can use
+packed `compressed-tensors` W4A16 weights. The shared Metal kernels read the
+INT4 codes directly with symmetric scales per group of 32, 64 or 128 weights.
+Only routed experts can be packed. Use FP16 or BF16 for the rest of the model.
+Unquantized SiLU experts use PyTorch operations and decode more slowly than on MLX.
+The KV cache is split across Metal buffers at layer boundaries, so an explicit
+`--kv-cache-memory-bytes` may exceed one Metal buffer's limit when it fits the
+working set. One layer's full cache must still fit in a single buffer; startup
+reports the layer and size otherwise.
 Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,
 `allowed_token_ids`, `logit_bias`, `min_tokens`, `repetition_penalty`,
-`frequency_penalty`, and `presence_penalty` are supported. Output-token and
-prompt logprobs are supported; explicit token-ID scoring is not yet supported.
+`frequency_penalty`, and `presence_penalty` are supported. Structured outputs
+(JSON schema, regex, and choice) are supported. Output-token and prompt logprobs
+are supported; explicit token-ID scoring is not yet supported.
 
 For speech and image generation and duplex conversations, see [Omni](omni.md).
 
@@ -35,9 +45,9 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
   --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"use_local_argmax_reduction":true}'
 ```
 
-Output logprobs are supported. Parallel drafting, probabilistic sampling, and
-hybrid recurrent targets are not supported. Measure draft length on your workload;
-more draft tokens do not always improve throughput.
+Output logprobs and structured outputs are supported. Parallel drafting,
+probabilistic sampling, and hybrid recurrent targets are not supported. Measure
+draft length on your workload; more draft tokens do not always improve throughput.
 
 ## Speech-to-text (Whisper and Qwen3-ASR)
 

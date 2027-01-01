@@ -66,7 +66,7 @@ def _serve_scheduled(
         "injected_rejection": 0,
     }
     propose = proposer.propose
-    verify = runner._spec_decode_controller.verify_greedy
+    verify = runner._spec_decode_controller.verify
 
     def record_propose(ctx):
         result = propose(ctx)
@@ -106,7 +106,7 @@ def _serve_scheduled(
 
     proposer.propose = record_propose
     track_preemptions_and_resumptions(scheduler, stats)
-    runner._spec_decode_controller.verify_greedy = record_verify
+    runner._spec_decode_controller.verify = record_verify
 
     def step_until(predicate):
         outputs = {}

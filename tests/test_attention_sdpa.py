@@ -668,6 +668,9 @@ class _PagedRoutingOpsSpy:
         self.calls: list[SimpleNamespace] = []
         self.length_plans: list[tuple[int, ...]] = []
 
+    def nax_ready(self) -> bool:
+        return False
+
     def gqa_decode_length_plan(self, lengths):
         plan = tuple(lengths)
         self.length_plans.append(plan)
@@ -873,6 +876,33 @@ class TestSDPAForward:
         ):
             sdpa_forward(inner, x, ctx, cache, layer_idx=0)
         assert spy.calls[-1].num_decode_requests == 1
+
+    @pytest.mark.parametrize("decode_prefix", [False, True])
+    def test_nax_mixed_prefill_keeps_row_order(self, nax_prefill, decode_prefix):
+        """The reducer must skip fresh rows and any leading decode prefix."""
+        inner = _make_qkv_inner(n_heads=16, n_kv_heads=4)
+        cache = make_kv_cache(1, 4, _HEAD_DIM, 275, 16)
+        decode = [([[0]], 1)] if decode_prefix else []
+        prefill = [
+            ([list(range(1, 9))], 128, 0),
+            ([list(range(9, 266))], 13, 4096),
+            ([list(range(266, 274))], 128, 0),
+        ]
+        prepare_grouped(decode, prefill, (16,))
+        x = mx.random.normal((1, len(decode) + 269, _HIDDEN)) * 0.1
+        ctx = get_context()
+        assert ctx is not None
+        out, _ = sdpa_forward(inner, x, ctx, cache, 0)
+        mx.eval(out)
+        expected = "mixed_nax_prefill_decode" if decode_prefix else "nax_prefill"
+        assert nax_prefill.last_paged_dispatch() == expected
+        nax_prefill.set_nax_enabled(False)
+        try:
+            ref, _ = sdpa_forward(inner, x, ctx, cache, 0)
+            mx.eval(ref)
+        finally:
+            nax_prefill.set_nax_enabled(True)
+        assert mx.allclose(out, ref, rtol=0.02, atol=0.03)
 
     @pytest.mark.parametrize(
         "kind", ["decode", "mixed", "merged_verify", "expanded_verify"]

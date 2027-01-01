@@ -26,12 +26,12 @@ from vllm.config.multimodal import MultiModalConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
 from vllm.pooling_params import LateInteractionParams, PoolingParams
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig
 from vllm.v1.core.kv_cache_planning import (
     get_global_kv_cache_groups,
-    get_kv_cache_configs,
+    plan_kv_cache,
 )
 from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -93,8 +93,7 @@ _TINY_QWEN3_5_TEXT_CONFIG = {
 }
 
 
-# A shrunken qwen4_moe checkpoint config: vllm-metal's shim maps it onto
-# vLLM's Qwen4Exp model, as vllm#71659 does upstream.
+# A shrunken qwen4_moe checkpoint config, which vLLM maps onto its Qwen4Exp model.
 _TINY_QWEN4_MOE_CONFIG = {
     "architectures": ["Qwen4MoeForConditionalGeneration"],
     "model_type": "qwen4_moe",
@@ -595,6 +594,13 @@ class TestMetalPlatform:
                 MetalPlatform.validate_request({}, params)
         else:
             MetalPlatform.validate_request({}, params)
+
+    def test_mps_accepts_structured_outputs(self, monkeypatch) -> None:
+        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mps")
+        params = SamplingParams(
+            temperature=0, structured_outputs=StructuredOutputsParams(choice=["a"])
+        )
+        MetalPlatform.validate_request({}, params)
 
     def test_sleep_mode_is_available(self) -> None:
         assert MetalPlatform.is_sleep_mode_available()
@@ -1139,15 +1145,8 @@ class TestMetalPlatform:
     def test_check_and_update_config_allows_dp_for_text_only_backbone(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A model whose multimodal_config is cleared by normalize (served on the
-        text-only backbone) is NOT rejected under DP — the DP multimodal guard runs
-        AFTER normalize_model_config, not before."""
+        """DP must still serve dense FP8 checkpoints on the text backbone."""
         self._stub_ray(monkeypatch)
-        # normalize clears multimodal_config (text-only backbone).
-        monkeypatch.setattr(
-            "vllm_metal.v1.model_adapter.DefaultModelAdapter.normalize_model_config",
-            lambda _self, mc, **_kwargs: setattr(mc, "multimodal_config", None),
-        )
         reset_config()
         try:
             vllm_config = self._dp_vllm_config(
@@ -1155,10 +1154,20 @@ class TestMetalPlatform:
                     "distributed_executor_backend": "ray",
                     "ray_runtime_env": None,
                 },
-                model={"multimodal_config": SimpleNamespace()},
+                model={
+                    "multimodal_config": MultiModalConfig(language_model_only=True),
+                    "hf_config": SimpleNamespace(
+                        model_type="qwen3_5",
+                        architectures=["Qwen3_5ForConditionalGeneration"],
+                        quantization_config={
+                            "quant_method": "fp8",
+                            "weight_block_size": [128, 128],
+                        },
+                    ),
+                },
             )
-            # Does not raise: multimodal_config is None after normalize.
             MetalPlatform.check_and_update_config(vllm_config)
+            assert vllm_config.model_config.multimodal_config is None
         finally:
             reset_config()
 
@@ -1376,7 +1385,7 @@ class TestMetalPlatform:
                 },
                 model={"multimodal_config": MultiModalConfig()},
             )
-            with pytest.raises(NotImplementedError, match="multimodal models"):
+            with pytest.raises(NotImplementedError, match="--language-model-only"):
                 MetalPlatform.check_and_update_config(vllm_config)
             # Fail fast before any ray.init side effect.
             assert init_calls == []
@@ -1729,17 +1738,16 @@ class TestMetalPlatform:
 
         assert vllm_config.scheduler_config.async_scheduling is False
 
-    def test_check_and_update_config_rejects_non_ngram_hybrid_speculation(
+    @pytest.mark.parametrize(
+        ("method", "draft_model_type"),
+        [("draft_model", None), ("mtp", "gemma4_assistant")],
+    )
+    def test_check_and_update_config_rejects_unsupported_hybrid_speculation(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        method: str,
+        draft_model_type: str | None,
     ) -> None:
-        """Hybrid targets reject non-ngram speculators at config time.
-
-        Verify-span staging and acceptance rollback exist only for the ngram
-        method on GDN-family targets; any other pairing must fail fast here
-        rather than at the first verify forward. Rejecting (not downgrading)
-        is safe: no hybrid+speculative configuration ran before.
-        """
         reset_config()
         try:
             vllm_config = self._hybrid_vllm_config(
@@ -1750,15 +1758,18 @@ class TestMetalPlatform:
                     mamba_ssm_cache_dtype="float32",
                 ),
                 speculative_config=SimpleNamespace(
-                    method="draft_model",
+                    method=method,
                     custom_method=None,
                     num_speculative_tokens=2,
+                    draft_model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(model_type=draft_model_type)
+                    ),
                 ),
             )
             vllm_config.cache_config.mamba_block_size = 16
             with pytest.raises(
                 NotImplementedError,
-                match="ngram method on GDN-family targets only",
+                match="Speculative decoding on hybrid models",
             ):
                 MetalPlatform.check_and_update_config(vllm_config)
         finally:
@@ -1791,21 +1802,23 @@ class TestMetalPlatform:
             )
             with pytest.raises(
                 NotImplementedError,
-                match="ngram method on GDN-family targets only",
+                match="GDN-family targets only",
             ):
                 MetalPlatform.check_and_update_config(vllm_config)
         finally:
             reset_config()
 
-    def test_check_and_update_config_accepts_hybrid_ngram_align_prefix_caching(
+    @pytest.mark.parametrize(
+        ("method", "draft_model_type"),
+        [("ngram", None), ("mtp", "qwen3_5_mtp")],
+        ids=["ngram", "qwen3_5_mtp"],
+    )
+    def test_check_and_update_config_accepts_hybrid_gdn_spec_align_prefix_caching(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        method: str,
+        draft_model_type: str | None,
     ) -> None:
-        """ngram on a GDN hybrid keeps align-mode prefix caching enabled.
-
-        Verification stages GDN state per verify span and caps drafts at the
-        state-block boundary (gdn_spec), keeping align checkpoints exact.
-        """
         reset_config()
         try:
             vllm_config = self._hybrid_vllm_config(
@@ -1816,9 +1829,12 @@ class TestMetalPlatform:
                     mamba_ssm_cache_dtype="float32",
                 ),
                 speculative_config=SimpleNamespace(
-                    method="ngram",
+                    method=method,
                     custom_method=None,
                     num_speculative_tokens=3,
+                    draft_model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(model_type=draft_model_type)
+                    ),
                 ),
             )
             vllm_config.cache_config.mamba_block_size = 16
@@ -1827,7 +1843,6 @@ class TestMetalPlatform:
             reset_config()
 
         cache_config = vllm_config.cache_config
-        assert cache_config.enable_prefix_caching is True
         assert cache_config.enable_prefix_caching is True
         assert cache_config.mamba_block_size == 16
 
@@ -2707,7 +2722,7 @@ class TestAutoFitMaxModelLenChain:
     """The -1 sentinel drives the null-block auto-fit contract on Metal shapes.
 
     Builds the gemma-4-31B mixed-attention KV shape and runs vLLM's
-    ``get_kv_cache_configs`` against fixed synthetic memory budgets: the
+    ``plan_kv_cache`` against fixed synthetic memory budgets: the
     fitted length leaves the null block free, a too-small pool fails, and
     the mixed layout keeps its budget shape (issue #505).
     """
@@ -2742,12 +2757,12 @@ class TestAutoFitMaxModelLenChain:
         available = num_pool_blocks * self._PACKED_BLOCK_BYTES
         vllm_config, specs = self.gemma4_config_and_specs(original_max_model_len=-1)
 
-        config = get_kv_cache_configs(
+        config = plan_kv_cache(
             vllm_config,
             [specs],
             [available],
             get_global_kv_cache_groups(vllm_config, [specs]),
-        )[0]
+        )[1][0]
 
         capacity, _ = get_kv_cache_capacity(vllm_config, config)
         assert vllm_config.model_config.max_model_len < self._DERIVED_MAX_LEN
@@ -2759,12 +2774,12 @@ class TestAutoFitMaxModelLenChain:
             original_max_model_len=self._DERIVED_MAX_LEN
         )
 
-        config = get_kv_cache_configs(
+        config = plan_kv_cache(
             vllm_config,
             [specs],
             [available],
             get_global_kv_cache_groups(vllm_config, [specs]),
-        )[0]
+        )[1][0]
 
         full_groups = [
             group
@@ -2795,4 +2810,4 @@ class TestAutoFitMaxModelLenChain:
         groups = get_global_kv_cache_groups(vllm_config, [specs])
 
         with pytest.raises(ValueError, match="Cannot auto-fit max_model_len"):
-            get_kv_cache_configs(vllm_config, [specs], [available], groups)
+            plan_kv_cache(vllm_config, [specs], [available], groups)
