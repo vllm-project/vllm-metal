@@ -138,11 +138,7 @@ def draft_autoregressive[H: (mx.array, None)](
     limits: Sequence[int],
     advance: Callable[[mx.array, H, int, Sequence[int]], tuple[mx.array, H]],
 ) -> mx.array:
-    """Advance draft tokens and optional hidden states for active rows only.
-
-    A row leaves the batch at its limit. Restore the original request order
-    in each column for the scheduler.
-    """
+    """Drop rows at their limits and restore request order in each output column."""
     batch = tokens.shape[0]
     active: Sequence[int] = range(batch)
     columns = [tokens]

@@ -5068,10 +5068,12 @@ class TestRequestAdmission:
         self, monkeypatch: pytest.MonkeyPatch, min_tokens: int
     ) -> None:
         """Recompute may reset the phase counter, but must preserve seed positions."""
+        total = min_tokens + 1 if min_tokens else 8
         sync_runner, expected = self._seeded_chunked_prefill(
             monkeypatch, deferred=False, min_tokens=min_tokens
         )
-        expected.extend(self._seeded_decode_tokens(sync_runner, 7, deferred=False))
+        steps = total - len(expected)
+        expected.extend(self._seeded_decode_tokens(sync_runner, steps, deferred=False))
         runner, tokens = self._seeded_chunked_prefill(
             monkeypatch, deferred=True, min_tokens=min_tokens
         )
@@ -5111,14 +5113,13 @@ class TestRequestAdmission:
         assert output.sampled_token_ids == discarded
         tokens.extend(output.sampled_token_ids[0])
         assert state.generated_tokens == len(tokens)
-        tokens.extend(self._seeded_decode_tokens(runner, 5, deferred=True))
+        steps = total - len(tokens)
+        tokens.extend(self._seeded_decode_tokens(runner, steps, deferred=True))
 
         assert tokens == expected
         assert state.token_ids[4:] == tokens
         assert state.generated_tokens == len(tokens)
         if min_tokens:
-            # Two outputs survived preemption. Resumed prefill must use this
-            # committed count even before generated_tokens is restored.
             assert tokens.index(0) == min_tokens
         assert len(set(tokens)) > 1
 

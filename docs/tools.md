@@ -74,14 +74,10 @@ Measure speed separately with the [DSpark serving benchmark](https://github.com/
 
 Parity runs daily at 07:17 UTC on `main`. Users with repository write access can also comment `/ci parity` on an open PR once the workflow is on the default branch.
 
-Each job compares native MLX, target-only decoding and speculative decoding on
-40 prompts at batch sizes 1 and 2, with 20 output tokens and mutual top-5
-comparison. Qwen3.5-0.8B uses its bundled MTP head with two draft positions
-and checks that `min_tokens` blocks a period (token 13) during verification.
-Qwen3-0.6B uses a same-model draft with three positions and also checks FP32 acceptance, rejection recovery and prefix reuse.
-
-HTTP parity covers Qwen3-0.6B at top-5 and the pinned Qwen3.5-0.8B Q6_K GGUF
-against its dense reference at top-8.
+CI compares native MLX, target-only and speculative decoding. Qwen3.5-0.8B
+checks `min_tokens` during MTP verification. Qwen3-0.6B checks same-model
+drafting, rejection recovery and prefix reuse. HTTP parity covers Qwen3-0.6B
+and the Qwen3.5-0.8B Q6_K GGUF against its dense reference.
 
 The `Parity` check links to summary tables and diagnostic artifacts, retained
 for 14 days. Regular PR CI runs fast tests without starting model servers.

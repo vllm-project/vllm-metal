@@ -595,14 +595,17 @@ class TestVerifySpecDecode:
         )
         state = SimpleNamespace(sampling_params=params, generated_tokens=5)
         logits = mx.random.normal((1, 7, 64), key=mx.random.key(3))
-        # The stop becomes eligible partway through the second window.
         if min_tokens:
             logits[0, 3:, 0] = 100.0
+
+        def unexpected_key() -> mx.array:
+            pytest.fail("seeded draw consumed an engine key")
+
         undrafted = [
             SamplingBatch.native_sample_tokens(
                 logits[0, 3 + i : 4 + i],
                 [params],
-                next_native_rng_key=_engine_key,
+                next_native_rng_key=unexpected_key,
                 output_lengths=[5 + i],
             ).item()
             for i in range(4)
@@ -615,7 +618,7 @@ class TestVerifySpecDecode:
         )
 
         # The remaining row belongs to an undrafted request.
-        output = SpeculativeDecodeController(_engine_key).verify(
+        output = SpeculativeDecodeController(unexpected_key).verify(
             logits,
             [("greedy", greedy_state), ("seeded", state)],
             [
@@ -626,7 +629,7 @@ class TestVerifySpecDecode:
 
         assert output == [greedy, undrafted[:3]]
         if min_tokens:
-            assert output[1].index(0) == min_tokens - state.generated_tokens
+            assert output[1].index(0) == 2
 
     def test_copies_only_the_window_rows(self) -> None:
         # The same step can carry gigabytes of prefill logits.

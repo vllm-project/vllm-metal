@@ -89,7 +89,6 @@ class NativeSamplingPlan:
 
     @staticmethod
     def supports(sp: SamplingParams, *, allow_random: bool) -> bool:
-        """Check a request before drafting or including it in a native batch."""
         # Greedy grammar rows already have the runner's bitmask applied.
         return (
             (
@@ -147,28 +146,27 @@ class NativeSamplingPlan:
         if self.greedy:
             return mx.argmax(logits, axis=-1)
 
-        # Only random draws need per-position filter parameters and keys.
+        row_keys = None
+        if any(sp.seed is not None for sp in params):
+            row_keys = [
+                None
+                if sp.seed is None
+                else native_sampling_key(sp.seed, length + offset)
+                for i, (sp, length) in enumerate(
+                    zip(params, output_lengths, strict=True)
+                )
+                for offset in range(1 if row_counts is None else row_counts[i])
+            ]
+        needs_engine_key = any(
+            sp.seed is None and sp.temperature >= GREEDY_TEMPERATURE_EPS
+            for sp in params
+        )
         if row_counts is not None:
             params = [
                 sp
                 for sp, width in zip(params, row_counts, strict=True)
                 for _ in range(width)
             ]
-            output_lengths = [
-                length + offset
-                for length, width in zip(output_lengths, row_counts, strict=True)
-                for offset in range(width)
-            ]
-        row_keys = None
-        if any(sp.seed is not None for sp in params):
-            row_keys = [
-                None if sp.seed is None else native_sampling_key(sp.seed, n)
-                for sp, n in zip(params, output_lengths, strict=True)
-            ]
-        needs_engine_key = any(
-            sp.seed is None and sp.temperature >= GREEDY_TEMPERATURE_EPS
-            for sp in params
-        )
         assert next_native_rng_key is not None
         return SamplingBatch._native_random_tokens(
             logits,
@@ -234,13 +232,6 @@ class SamplingBatch:
             sampling_params.frequency_penalty == 0.0
             and sampling_params.presence_penalty == 0.0
             and sampling_params.repetition_penalty == 1.0
-            for sampling_params in self.sampling_params_list
-        )
-
-    @property
-    def needs_logprobs(self) -> bool:
-        return any(
-            sampling_params.num_logprobs is not None
             for sampling_params in self.sampling_params_list
         )
 
@@ -319,7 +310,6 @@ class SamplingBatch:
         *,
         next_native_rng_key: Callable[[], mx.array] | None,
         output_lengths: Sequence[int],
-        row_counts: Sequence[int] | None = None,
     ) -> mx.array:
         """Lazy draw for paths that already required native eligibility."""
         plan = NativeSamplingPlan.select(
@@ -330,7 +320,6 @@ class SamplingBatch:
         return plan.sample(
             logits_2d,
             output_lengths=output_lengths,
-            row_counts=row_counts,
             next_native_rng_key=next_native_rng_key,
         )
 

@@ -229,9 +229,6 @@ class TargetDependentARProposer:
     ) -> PendingDraftTokens | None:
         assert self._storage is not None
         buffers = self._storage.buffers
-        if not seeds:
-            mx.async_eval(*buffers)
-            return None
 
         pending_stop = False
         plans: list[_DraftPlan] = []
@@ -261,7 +258,6 @@ class TargetDependentARProposer:
         def stop_mask(step: int, active: Sequence[int]) -> LogitsProcessorFn | None:
             if not pending_stop:
                 return None
-            # Shorter plans leave the batch between draft steps.
             states = (ctx.request_states[plans[i].req_id] for i in active)
             return min_tokens_mask(
                 (state.sampling_params, state.generated_tokens + step)

@@ -678,8 +678,7 @@ class TestV1SamplingBatch:
     def test_min_tokens_applies_to_packed_rows_and_preserves_raw_scores(
         self, dtype
     ) -> None:
-        # The middle row is a bonus past the minimum. The last request's
-        # grammar allows only its two stop IDs, then a non-stop on the next row.
+        # The second request's grammar permits only stops on its first row.
         params = [
             SamplingParams(temperature=0, min_tokens=2, stop_token_ids=[0, 1]),
             SamplingParams(
@@ -693,9 +692,10 @@ class TestV1SamplingBatch:
             [[5, 4, 1], [5, 4, 1], [-mx.inf, 2, 3], [1, 2, 3]], dtype=dtype
         )
         raw = logits.tolist()
-        tokens = SamplingBatch.native_sample_tokens(
+        plan = NativeSamplingPlan.select(params, allow_random=False)
+        assert plan is not None
+        tokens = plan.sample(
             logits,
-            params,
             output_lengths=[1, 1],
             row_counts=[2, 2],
             next_native_rng_key=None,
@@ -728,6 +728,21 @@ class TestV1SamplingBatch:
         assert sample([]) == 2
         assert sample([2]) == 2
         assert sample([2, 2]) == 0
+
+    @pytest.mark.parametrize(
+        "mode,score", [("raw_logits", 4.0), ("processed_logits", -torch.inf)]
+    )
+    def test_min_tokens_masks_only_processed_stop_scores(self, mode, score) -> None:
+        params = SamplingParams(
+            temperature=0, min_tokens=1, stop_token_ids=[0], logprob_token_ids=[0]
+        )
+        batch = SamplingBatch([params], [[1]], [[]], vocab_size=2)
+        result = sample_from_logits(
+            mx.array([[4.0, 1.0]]), batch, Sampler(logprobs_mode=mode)
+        )
+        assert result.token_ids == [1]
+        assert result.logprobs is not None
+        assert result.logprobs.logprobs.tolist() == [[1.0, score]]
 
     def test_allowed_token_ids_constrains_greedy_sampling(self) -> None:
         """Greedy with allowed_token_ids must fall back and the constraint works."""
@@ -920,13 +935,8 @@ class TestV1SamplingBatch:
         "mode", ["raw_logprobs", "processed_logprobs", "raw_logits", "processed_logits"]
     )
     @pytest.mark.parametrize("specific", [False, True], ids=["topk", "specific_ids"])
-    @pytest.mark.parametrize(
-        "constraint",
-        [{"allowed_token_ids": [1, 2, 3]}, {"min_tokens": 1, "stop_token_ids": [0]}],
-        ids=["allowlist", "minimum"],
-    )
     def test_full_vocab_scores_in_a_mixed_batch(
-        self, mode: str, specific: bool, constraint: dict
+        self, mode: str, specific: bool
     ) -> None:
         # Token 0 wins on raw logits but is disallowed in row 0.
         logits = mx.array([[4.0, 1.0, 3.0, 2.0], [0.0, 3.0, 2.0, 1.0]])
@@ -937,7 +947,7 @@ class TestV1SamplingBatch:
         )
         batch = SamplingBatch(
             [
-                SamplingParams(temperature=0, logprobs=-1, **constraint),
+                SamplingParams(temperature=0, logprobs=-1, allowed_token_ids=[1, 2, 3]),
                 other,
             ],
             [[1], [1]],

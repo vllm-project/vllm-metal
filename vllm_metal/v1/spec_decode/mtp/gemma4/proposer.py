@@ -25,7 +25,6 @@ if TYPE_CHECKING:
 def build_draft_seeds(
     ctx: ProposeContext, controller: SpeculativeDecodeController
 ) -> tuple[list[Gemma4MTPDraftSeed], list[int]]:
-    """Pair each eligible target row with its draft budget."""
     spans = {span.req_id: span for span in ctx.committed_spans()}
     seeds, limits = [], []
     for req_id, state, limit in controller.draft_eligible_requests(ctx):

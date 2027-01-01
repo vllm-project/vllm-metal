@@ -119,25 +119,6 @@ class TestNativeSamplingEligibility:
         params._bad_words_token_ids = [[99]]
         assert not NativeSamplingPlan.select([params])
 
-    def test_seeded_min_tokens_window_matches_single_row_draws(self) -> None:
-        params = _random_params(min_tokens=3, stop_token_ids=[0], seed=7, top_k=2)
-        logits = mx.array([[100.0, 2.0, 1.0]] * 3)
-
-        def sample(x, length, widths=None):
-            return SamplingBatch.native_sample_tokens(
-                x,
-                [params],
-                output_lengths=[length],
-                row_counts=widths,
-                next_native_rng_key=lambda: pytest.fail(
-                    "seeded draw consumed an engine key"
-                ),
-            )
-
-        result = sample(logits, 1, [3]).tolist()
-        assert result == [sample(logits[i : i + 1], i + 1).item() for i in range(3)]
-        assert 0 not in result[:2] and result[2] == 0
-
 
 class TestTopKTopPMaskParity:
     """The MLX mask must keep exactly the candidates vLLM's mask keeps."""

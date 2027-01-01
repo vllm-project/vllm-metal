@@ -304,7 +304,6 @@ class SpeculativeDecodeController:
         sampled_ids: Sequence[int],
         limit: int,
     ) -> int:
-        """How many drafts the target can verify after this step."""
         params = state.sampling_params
         # vLLM resolves max_tokens before scheduling. Reserve one output
         # for the next correction or bonus token.
@@ -329,7 +328,6 @@ class SpeculativeDecodeController:
         self,
         ctx: ProposeContext,
     ) -> Iterator[tuple[str, RequestState, int]]:
-        """Yield only requests with a positive draft budget."""
         if ctx.num_speculative_tokens <= 0:
             return
         for req_id, state, sampled_ids in ctx.sampled_requests():
