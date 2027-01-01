@@ -238,6 +238,15 @@ def summarize(directory: Path, *, model: str, revision: str, sha: str) -> str:
         for batch in (1, 2):
             row(label, batch, comparisons.get(f"{name}-b{batch}"))
 
+    if method == "mtp":
+        for batch in (1, 2):
+            path = directory / f"speculative/mtp-b{batch}.json"
+            if path.exists():
+                count = json.loads(path.read_text())["stats"]["masked_verifications"]
+                lines.append(
+                    f"\nMTP B={batch} suppressed the winning period on {count} verification rows."
+                )
+
     if model == "Qwen/Qwen3-0.6B":
         lines.extend(
             [

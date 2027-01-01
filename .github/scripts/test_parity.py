@@ -144,9 +144,13 @@ def test_summary_preserves_parity_counts_and_missing_batches(tmp_path):
     (tmp_path / "speculative/summary.json").write_text(
         json.dumps({"comparisons": {"target-vs-mtp-b1": report}})
     )
+    (tmp_path / "speculative/mtp-b1.json").write_text(
+        json.dumps({"stats": {"masked_verifications": 6}})
+    )
     text = parity.summarize(
         tmp_path, model="Qwen/Qwen3.5-0.8B", revision="rev", sha="head"
     )
+    assert "MTP B=1 suppressed the winning period on 6 verification rows" in text
     assert "Commit: `head`" in text and "Checkpoint revision: `rev`" in text
     assert "| Engine target → MTP | 1 | 30 | 9 | 1 | FAIL |" in text
     assert "| Engine target → MTP | 2 | — | — | — | Missing |" in text

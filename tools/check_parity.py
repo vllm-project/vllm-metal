@@ -45,7 +45,7 @@ def mlx_generate(
     top_k: int | None = None,
     trust_remote_code: bool = False,
     reference_backend: str = "mlx-lm",
-    min_tokens: int = 0,
+    masked_stop_id: int | None = None,
 ) -> list[dict]:
     import mlx.core as mx
     import numpy as np
@@ -81,19 +81,26 @@ def mlx_generate(
         model, tokenizer = load(
             model_path, tokenizer_config={"trust_remote_code": trust_remote_code}
         )
-        eos_ids = []
-        if min_tokens:
+        processors = None
+        if masked_stop_id is not None:
             # The text config and tokenizer can name different EOS tokens.
             from vllm import SamplingParams
             from vllm.transformers_utils.config import try_get_generation_config
 
             config = try_get_generation_config(model_path, trust_remote_code)
-            params = SamplingParams(ignore_eos=True)
+            params = SamplingParams(ignore_eos=True, stop_token_ids=[masked_stop_id])
             params.update_from_generation_config(
                 config.to_diff_dict() if config is not None else {},
                 tokenizer.eos_token_id,
             )
-            eos_ids = list(params.all_stop_token_ids)
+            stop_ids = list(params.all_stop_token_ids)
+
+            def mask_stops(history, logits):
+                logits[:, stop_ids] = -mx.inf
+                return logits
+
+            processors = [mask_stops]
+
     results = []
     for prompt in prompts:
         input_ids = tokenizer.encode(prompt)
@@ -114,18 +121,12 @@ def mlx_generate(
                 top_p=1.0,
             )
         else:
-
-            def mask_eos(history, logits, prompt_ids=input_ids):
-                if history.size - len(prompt_ids) < min_tokens:
-                    logits[:, eos_ids] = -mx.inf
-                return logits
-
             steps = generate_step(
                 mx.array(input_ids),
                 model,
                 max_tokens=max_tokens,
                 sampler=make_sampler(temp=0),
-                logits_processors=[mask_eos] if eos_ids else None,
+                logits_processors=processors,
             )
         for token, logprobs in steps:
             tokens.append(int(token))
@@ -474,10 +475,11 @@ def main() -> None:
     )
     parser.add_argument("--max-tokens", type=int, default=10)
     parser.add_argument(
-        "--min-tokens",
+        "--require-masked-stop",
+        dest="masked_stop_id",
+        metavar="TOKEN_ID",
         type=int,
-        default=0,
-        help="Suppress EOS below this length for --method parity",
+        help="Set min_tokens=max_tokens and require this stop to win before masking during verification",
     )
     parser.add_argument(
         "--top-k",
@@ -541,15 +543,13 @@ def main() -> None:
     args = parser.parse_args()
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
-    if not 0 <= args.min_tokens <= args.max_tokens:
-        parser.error("--min-tokens must be between 0 and --max-tokens")
-    if args.min_tokens and (
+    if args.masked_stop_id is not None and (
         not args.method
         or args.reference_backend != "mlx-lm"
         or args.audit_continuations
     ):
         parser.error(
-            "--min-tokens requires --method with mlx-lm and no continuation audit"
+            "--require-masked-stop requires --method with mlx-lm and no continuation audit"
         )
     if args.top_k is not None and args.top_k < 1:
         parser.error("--top-k must be positive")

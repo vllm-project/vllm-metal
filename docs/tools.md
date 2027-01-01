@@ -49,8 +49,10 @@ keeps `EXACT`, `TOP_K_MATCH`, and `FAIL` counts separate for every comparison.
 
 With `--method`, `--additional-config` applies to both the target-only and
 speculative engines. Use `--dspark-draft-quantization` for the DSpark draft alone.
-For mlx-lm parity, `--min-tokens` suppresses EOS in all three runs up to the
-requested length. This option requires `--method` and excludes continuation audits.
+With mlx-lm and `--method`, `--require-masked-stop TOKEN_ID` sets
+`min_tokens=max_tokens` and adds the given stop ID. Each batch size with
+drafting enabled must suppress that ID on at least one emitted verification
+row where it would have won. This option excludes continuation audits.
 
 Workers run serially in separate processes. The speculative worker observes the
 actual target verification rows instead of requesting sample logprobs, which
@@ -75,8 +77,8 @@ Parity runs daily at 07:17 UTC on `main`. Users with repository write access can
 Each job compares native MLX, target-only decoding and speculative decoding on
 40 prompts at batch sizes 1 and 2, with 20 output tokens and mutual top-5
 comparison. Qwen3.5-0.8B uses its bundled MTP head with two draft positions
-and `min_tokens=max_tokens=20`. Qwen3-0.6B uses a same-model draft with three
-positions and also checks FP32 acceptance, rejection recovery and prefix reuse.
+and checks that `min_tokens` blocks a period (token 13) during verification.
+Qwen3-0.6B uses a same-model draft with three positions and also checks FP32 acceptance, rejection recovery and prefix reuse.
 
 HTTP parity covers Qwen3-0.6B at top-5 and the pinned Qwen3.5-0.8B Q6_K GGUF
 against its dense reference at top-8.

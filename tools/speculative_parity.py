@@ -81,7 +81,14 @@ def run_engine(args):
     sample = runner._sample_paged_batch
     records, prompts, decisions = {}, {}, {}
     request_ids = {}
-    stats = {"drafted": 0, "accepted": 0, "scheduled_widths": {}}
+    stop_id = args.masked_stop_id
+    params = SamplingParams(
+        temperature=0,
+        min_tokens=args.max_tokens if stop_id is not None else 0,
+        max_tokens=args.max_tokens,
+        stop_token_ids=[stop_id] if stop_id is not None else None,
+        ignore_eos=True,
+    )
     if runner._drafter is not None:
         propose = runner._drafter.propose
 
@@ -95,13 +102,21 @@ def run_engine(args):
 
     def record(req_id, row, token, kind, query_tokens):
         scores = np.array(row.astype(mx.float32))
-        if len(records[req_id]) < args.min_tokens:
+        if stop_id is not None:
+            # Only count committed verification rows, before masking the reference.
+            if (
+                kind in {"accepted", "correction", "bonus"}
+                and scores.argmax() == stop_id
+            ):
+                stats["masked_verifications"] += 1
             stops = runner._request_states[req_id].sampling_params.all_stop_token_ids
-            if token in stops:
+            if token == stop_id or token in stops:
                 raise AssertionError("Emitted a stop token below min_tokens")
             # score_token requires finite logits. Rank only eligible candidates.
             scores[list(stops)] = np.finfo(scores.dtype).min
         decision = score_token(scores, token, top_k=args.top_k)
+        if stop_id is not None and token != decision["argmax"]:
+            raise AssertionError("Expected the highest-scoring eligible token")
         records[req_id].append(decision["top_logprobs"])
         if args.audit_continuations:
             decision.update(kind=kind, query_tokens=query_tokens)
@@ -122,6 +137,8 @@ def run_engine(args):
         ):
             count = len(req.token_ids) - lengths[req_id]
             if segment.draft_token_ids:
+                if len(records[req_id]) + segment.num_query_tokens > args.max_tokens:
+                    raise AssertionError("Verification window exceeds max_tokens")
                 stats["drafted"] += len(segment.draft_token_ids)
                 stats["accepted"] += count - 1
             emitted = req.token_ids[lengths[req_id] :]
@@ -152,7 +169,9 @@ def run_engine(args):
     runner._sample_paged_batch = observe
     try:
         for batch_size in args.batch_size:
-            stats.update(drafted=0, accepted=0, scheduled_widths={})
+            stats = {"drafted": 0, "accepted": 0, "scheduled_widths": {}}
+            if stop_id is not None:
+                stats["masked_verifications"] = 0
             outputs = []
             for start in range(0, len(reference), batch_size):
                 records.clear()
@@ -162,12 +181,7 @@ def run_engine(args):
                 refs = reference[start : start + batch_size]
                 results = llm.generate(
                     [{"prompt_token_ids": r["input_ids"]} for r in refs],
-                    SamplingParams(
-                        temperature=0,
-                        min_tokens=args.min_tokens,
-                        max_tokens=args.max_tokens,
-                        ignore_eos=True,
-                    ),
+                    params,
                     use_tqdm=False,
                 )
                 for ref, result in zip(refs, results, strict=True):
@@ -175,9 +189,9 @@ def run_engine(args):
                     if prompts[req_id] != ref["input_ids"]:
                         raise ValueError("Serving changed the input token IDs")
                     output = result.outputs[0]
-                    rows = records[req_id][: args.max_tokens]
+                    rows = records[req_id]
                     if len(rows) != len(output.token_ids):
-                        raise AssertionError("Missing target verification rows")
+                        raise AssertionError("Target rows and output length disagree")
                     outputs.append(
                         {
                             "input_ids": prompts[req_id],
@@ -185,7 +199,7 @@ def run_engine(args):
                             "text": output.text,
                             "top_logprobs": rows,
                             **(
-                                {"decisions": decisions[req_id][: args.max_tokens]}
+                                {"decisions": decisions[req_id]}
                                 if args.audit_continuations
                                 else {}
                             ),
@@ -193,12 +207,14 @@ def run_engine(args):
                     )
             path = args.output_dir / f"{args.worker}-b{batch_size}.json"
             path.write_text(json.dumps({"outputs": outputs, "stats": stats}))
-            if (
-                args.worker == args.method
-                and args.schedule_lookup[batch_size] > 0
-                and not stats["drafted"]
-            ):
-                raise AssertionError("Parity run did not exercise drafting")
+            if args.worker == args.method and args.schedule_lookup[batch_size] > 0:
+                if not stats["drafted"]:
+                    raise AssertionError("Parity run did not exercise drafting")
+                if stop_id is not None and not stats["masked_verifications"]:
+                    raise AssertionError(
+                        f"Stop token {stop_id} never won a verification row "
+                        f"before masking at batch size {batch_size}"
+                    )
     finally:
         llm.llm_engine.engine_core.shutdown()
 
@@ -273,7 +289,7 @@ def run(args) -> bool:
             args.max_tokens,
             args.top_k,
             reference_backend=getattr(args, "reference_backend", "mlx-lm"),
-            min_tokens=args.min_tokens,
+            masked_stop_id=args.masked_stop_id,
         )
         (args.output_dir / "native.json").write_text(json.dumps(reference))
         return True
@@ -315,7 +331,7 @@ def run(args) -> bool:
                 "dspark_draft_topk": args.dspark_draft_topk,
                 "dspark_draft_quantization": args.dspark_draft_quantization,
                 "max_tokens": args.max_tokens,
-                "min_tokens": args.min_tokens,
+                "masked_stop_id": args.masked_stop_id,
                 "top_k": args.top_k,
                 "batch_sizes": args.batch_size,
                 "draft_schedule": args.draft_schedule,

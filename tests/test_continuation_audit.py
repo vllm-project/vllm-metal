@@ -565,7 +565,7 @@ def test_duplicate_prompts_keep_their_own_internal_verification_rows(
             target="target",
             draft="draft",
             batch_size=[2],
-            min_tokens=0,
+            masked_stop_id=None,
             max_tokens=1,
             top_k=2,
             output_dir=tmp_path,
