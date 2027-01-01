@@ -48,7 +48,7 @@ def _random_params(**overrides) -> SamplingParams:
     return SamplingParams(**defaults)
 
 
-class TestNativeRandomEligibility:
+class TestNativeSamplingEligibility:
     def test_plain_temperature_top_k_top_p_batch_is_eligible(self) -> None:
         params = [
             _random_params(temperature=0.7),
@@ -94,31 +94,29 @@ class TestNativeRandomEligibility:
         assert NativeSamplingPlan.select(params_list)
 
     @pytest.mark.parametrize(
-        ("label", "params_list"),
+        "overrides",
         [
-            ("empty batch", []),
-            ("frequency penalty", [_random_params(frequency_penalty=0.5)]),
-            ("presence penalty", [_random_params(presence_penalty=0.5)]),
-            ("repetition penalty", [_random_params(repetition_penalty=1.2)]),
-            ("sample logprobs", [_random_params(logprobs=1)]),
-            (
-                "logprob token ids",
-                [_random_params(logprob_token_ids=[1, 2])],
-            ),
-            (
-                "allowed token ids",
-                [_random_params(allowed_token_ids=[1, 2])],
-            ),
-            ("logit bias", [_random_params(logit_bias={1: 5.0})]),
+            {"frequency_penalty": 0.5},
+            {"presence_penalty": 0.5},
+            {"repetition_penalty": 1.2},
+            {"logprobs": 1},
+            {"logprob_token_ids": [1, 2]},
+            {"allowed_token_ids": [1, 2]},
+            {"logit_bias": {1: 5.0}},
         ],
     )
-    def test_ineligible_batches_fall_back(self, label, params_list) -> None:
-        assert not NativeSamplingPlan.select(params_list)
+    @pytest.mark.parametrize("temperature", [0.0, 0.7])
+    def test_unsupported_options_fall_back(self, temperature, overrides) -> None:
+        params = SamplingParams(temperature=temperature, **overrides)
+        assert not NativeSamplingPlan.select([params])
 
-    def test_bad_words_fall_back(self) -> None:
-        params = _random_params()
+    def test_empty_batch_has_no_plan(self) -> None:
+        assert not NativeSamplingPlan.select([])
+
+    @pytest.mark.parametrize("temperature", [0.0, 0.7])
+    def test_bad_words_fall_back(self, temperature) -> None:
+        params = SamplingParams(temperature=temperature)
         params._bad_words_token_ids = [[99]]
-
         assert not NativeSamplingPlan.select([params])
 
     def test_seeded_min_tokens_window_matches_single_row_draws(self) -> None:

@@ -389,15 +389,6 @@ class TestSamplerDevicePolicy:
 
 
 class TestV1SamplingBatch:
-    @staticmethod
-    def _batch(params_list: list[SamplingParams]) -> SamplingBatch:
-        return SamplingBatch(
-            params_list,
-            [[1]] * len(params_list),
-            [[]] * len(params_list),
-            vocab_size=VOCAB_SIZE,
-        )
-
     @pytest.mark.parametrize("temperatures", [(0.0, 0.0), (0.7, 1.0), (0.0, 1.0)])
     def test_enabled_native_sampling_advances_counter_only_for_random_rows(
         self, temperatures
@@ -676,49 +667,12 @@ class TestV1SamplingBatch:
         assert torch.equal(generator.get_state(), before)
         assert torch.equal(torch.random.get_rng_state(), global_before)
 
-    def test_can_use_native_greedy_requires_greedy_without_filters(self) -> None:
-        assert self._batch([SamplingParams(temperature=0.0)]).can_use_native_greedy()
-        assert not self._batch(
-            [SamplingParams(temperature=0.8)]
-        ).can_use_native_greedy()
-        # vLLM normalizes top-k/top-p back to no-op under greedy decoding.
-        assert self._batch(
-            [SamplingParams(temperature=0.0, top_k=5)]
-        ).can_use_native_greedy()
-        assert self._batch(
-            [SamplingParams(temperature=0.0, top_p=0.9)]
-        ).can_use_native_greedy()
-        assert not self._batch(
-            [SamplingParams(temperature=0.8, top_k=5)]
-        ).can_use_native_greedy()
-        assert not self._batch(
-            [SamplingParams(temperature=0.8, top_p=0.9)]
-        ).can_use_native_greedy()
-        assert not self._batch(
-            [SamplingParams(temperature=0.0, presence_penalty=0.5)]
-        ).can_use_native_greedy()
-        assert not self._batch(
-            [SamplingParams(temperature=0.0, repetition_penalty=1.1)]
-        ).can_use_native_greedy()
-        assert not self._batch(
-            [SamplingParams(temperature=0.0, logprobs=1)]
-        ).can_use_native_greedy()
-        assert not self._batch(
-            [SamplingParams(temperature=0.0, logprob_token_ids=[1, 2])]
-        ).can_use_native_greedy()
-        assert not self._batch(
-            [SamplingParams(temperature=0.0, allowed_token_ids=[1, 2])]
-        ).can_use_native_greedy()
-        bad_sp = SamplingParams(temperature=0.0)
-        bad_sp._bad_words_token_ids = [[99]]
-        assert not self._batch([bad_sp]).can_use_native_greedy()
-        assert not self._batch(
-            [SamplingParams(temperature=0.0, logit_bias={1: 5.0})]
-        ).can_use_native_greedy()
-
-    def test_logit_bias_leaves_native_random(self) -> None:
-        params = SamplingParams(temperature=1.0, logit_bias={1: 5.0})
-        assert not NativeSamplingPlan.select([params])
+    def test_greedy_only_plan_requires_every_request_to_be_greedy(self) -> None:
+        # vLLM normalizes top-k and top-p for greedy requests.
+        greedy = SamplingParams(temperature=0.0, top_k=5, top_p=0.9)
+        random = SamplingParams(temperature=0.8)
+        assert NativeSamplingPlan.select([greedy, greedy], allow_random=False)
+        assert not NativeSamplingPlan.select([greedy, random], allow_random=False)
 
     @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
     def test_min_tokens_applies_to_packed_rows_and_preserves_raw_scores(
@@ -892,17 +846,6 @@ class TestV1SamplingBatch:
         result = sample_from_logits(logits, batch, Sampler())
         assert result.token_ids[0] != 0  # token 0 should be blocked
 
-    def test_can_use_native_greedy_requires_every_request_to_match(self) -> None:
-        assert self._batch(
-            [SamplingParams(temperature=0.0), SamplingParams(temperature=0.0)]
-        ).can_use_native_greedy()
-        assert not self._batch(
-            [SamplingParams(temperature=0.0), SamplingParams(temperature=0.3)]
-        ).can_use_native_greedy()
-        assert not self._batch(
-            [SamplingParams(temperature=0.0), SamplingParams(temperature=0.8, top_k=4)]
-        ).can_use_native_greedy()
-
     def test_sampling_metadata_skips_penalty_allocation_when_no_penalties(
         self,
     ) -> None:
@@ -1061,7 +1004,7 @@ class TestV1SamplingBatch:
         batch = SamplingBatch([params], [[1, 2, 3]], [[]], vocab_size=4)
 
         assert params.num_logprobs is None
-        assert batch.can_use_native_greedy()
+        assert NativeSamplingPlan.select([params], allow_random=False)
         assert batch.make_sampling_metadata().logprob_token_ids is None
         assert (
             sample_from_logits(

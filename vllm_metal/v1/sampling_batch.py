@@ -87,6 +87,24 @@ class NativeSamplingPlan:
     greedy: bool
     has_min_tokens: bool
 
+    @staticmethod
+    def supports(sp: SamplingParams, *, allow_random: bool) -> bool:
+        """Check a request before drafting or including it in a native batch."""
+        # Greedy grammar rows already have the runner's bitmask applied.
+        return (
+            (
+                sp.temperature < GREEDY_TEMPERATURE_EPS
+                or (allow_random and sp.structured_outputs is None)
+            )
+            and sp.frequency_penalty == 0.0
+            and sp.presence_penalty == 0.0
+            and sp.repetition_penalty == 1.0
+            and sp.num_logprobs is None
+            and not sp.allowed_token_ids
+            and not sp.bad_words_token_ids
+            and not sp.logit_bias
+        )
+
     @classmethod
     def select(
         cls, params: Sequence[SamplingParams], *, allow_random: bool = True
@@ -97,21 +115,9 @@ class NativeSamplingPlan:
         greedy = True
         has_min_tokens = False
         for sp in params:
-            if (
-                sp.frequency_penalty != 0.0
-                or sp.presence_penalty != 0.0
-                or sp.repetition_penalty != 1.0
-                or sp.num_logprobs is not None
-                or sp.allowed_token_ids
-                or sp.bad_words_token_ids
-                or sp.logit_bias
-            ):
+            if not cls.supports(sp, allow_random=allow_random):
                 return None
-            # Greedy grammar rows already have the runner's bitmask applied.
-            if sp.temperature >= GREEDY_TEMPERATURE_EPS:
-                if not allow_random or sp.structured_outputs is not None:
-                    return None
-                greedy = False
+            greedy &= sp.temperature < GREEDY_TEMPERATURE_EPS
             has_min_tokens |= sp.min_tokens > 0
         return cls(params, greedy, has_min_tokens)
 
@@ -139,7 +145,7 @@ class NativeSamplingPlan:
             if mask is not None:
                 logits = mask(logits)
         if self.greedy:
-            return mlx_greedy_tokens(logits)
+            return mx.argmax(logits, axis=-1)
 
         # Only random draws need per-position filter parameters and keys.
         if row_counts is not None:
@@ -306,15 +312,8 @@ class SamplingBatch:
             for i in self.generators
         )
 
-    def can_use_native_greedy(self) -> bool:
-        return (
-            NativeSamplingPlan.select(self.sampling_params_list, allow_random=False)
-            is not None
-        )
-
-    @classmethod
+    @staticmethod
     def native_sample_tokens(
-        cls,
         logits_2d: mx.array,
         sampling_params_list: Sequence[SamplingParams],
         *,
@@ -779,15 +778,6 @@ def native_sampling_key(
     return mx.random.key(int.from_bytes(digest, "little"))
 
 
-def mlx_greedy_tokens(logits_2d: mx.array) -> mx.array:
-    """Lazy native-greedy token ids for pre-sliced 2D logits.
-
-    Pure graph construction — callers own evaluation, which lets the decode
-    pipeline submit the argmax asynchronously and defer the sync one step.
-    """
-    return mx.argmax(logits_2d, axis=-1)
-
-
 def sample_from_logits(
     logits_2d: mx.array,
     batch: SamplingBatch,
@@ -797,9 +787,8 @@ def sample_from_logits(
 ) -> _SamplingResult:
     """Sample tokens from pre-sliced 2D logits ``(batch_size, vocab)``.
 
-    Single entry point for all sampling paths. Chooses native MLX greedy
-    when possible, or eligible native random sampling with a live ``next_native_rng_key``.
-    Otherwise bridges to the vLLM torch sampler on
+    Prefill and ordinary decode use the native plan when eligible.
+    Otherwise this bridges to the vLLM torch sampler on
     ``SamplingBatch.SAMPLER_DEVICE``. Requests that need sample logprobs must
     use the vLLM sampler so ``ModelRunnerOutput`` can satisfy the OpenAI
     serving contract.

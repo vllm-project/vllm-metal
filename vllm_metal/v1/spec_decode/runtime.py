@@ -21,6 +21,14 @@ if TYPE_CHECKING:
     from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
+_UNSUPPORTED_SAMPLING = (
+    "Speculative decode verification on Metal supports greedy "
+    "requests and, with native sampling, temperature, top-k, "
+    "top-p and min-p. It does not support penalties, token "
+    "constraints, sample logprobs, or logit_bias."
+)
+
+
 def is_supported_hybrid_spec_method(
     speculative_config: SpeculativeConfig | None,
 ) -> bool:
@@ -126,11 +134,7 @@ class SpeculativeDecodeController:
         if not spec_tokens:
             return
 
-        active_spec_tokens = {
-            req_id: tuple(tokens) for req_id, tokens in spec_tokens.items() if tokens
-        }
-
-        if active_spec_tokens and is_hybrid:
+        if is_hybrid and any(spec_tokens.values()):
             if not hybrid_supports_spec_decode:
                 raise NotImplementedError(
                     "Speculative decode verification for hybrid models on "
@@ -145,20 +149,17 @@ class SpeculativeDecodeController:
                     "validated on hybrid GDN targets yet)."
                 )
 
-        decode_req_ids = {req_id for req_id, _ in decode_reqs}
-        unexpected_req_ids = sorted(set(spec_tokens) - decode_req_ids)
-        if unexpected_req_ids:
+        request_by_id = dict(decode_reqs)
+        unexpected = spec_tokens.keys() - request_by_id.keys()
+        if unexpected:
             raise ValueError(
                 "Speculative decode scheduler handoff referenced requests "
-                f"outside the current decode set: {unexpected_req_ids}"
+                f"outside the current decode set: {sorted(unexpected)}"
             )
 
-        if not active_spec_tokens:
-            return
-
-        request_by_id = dict(decode_reqs)
-        draft_reqs: list[tuple[str, _SpecDecodeRequestStateLike]] = []
-        for req_id, draft_token_ids in active_spec_tokens.items():
+        for req_id, draft_token_ids in spec_tokens.items():
+            if not draft_token_ids:
+                continue
             if any(token_id < 0 for token_id in draft_token_ids):
                 raise NotImplementedError(
                     "Speculative decode verification on Metal does not support "
@@ -173,9 +174,11 @@ class SpeculativeDecodeController:
                     f"token accounting for {req_id!r}: expected "
                     f"{expected_num_scheduled}, got {actual_num_scheduled}"
                 )
-            draft_reqs.append((req_id, request_by_id[req_id]))
-
-        self._validate_sampling(draft_reqs)
+            if not NativeSamplingPlan.supports(
+                request_by_id[req_id].sampling_params,
+                allow_random=self._next_native_rng_key is not None,
+            ):
+                raise NotImplementedError(_UNSUPPORTED_SAMPLING)
 
     def build_decode_segments(
         self,
@@ -185,13 +188,13 @@ class SpeculativeDecodeController:
     ) -> tuple[PagedDecodeSegment, ...]:
         """Build row-span metadata for paged decode requests."""
         spec_tokens = scheduled_spec_decode_tokens or {}
-        decode_req_ids = {req_id for req_id, _ in decode_reqs}
-        unexpected_req_ids = sorted(set(spec_tokens) - decode_req_ids)
-        if unexpected_req_ids:
-            raise ValueError(
-                "Speculative decode scheduler handoff referenced requests "
-                f"outside the current decode set: {unexpected_req_ids}"
-            )
+        if spec_tokens:
+            unexpected = spec_tokens.keys() - {req_id for req_id, _ in decode_reqs}
+            if unexpected:
+                raise ValueError(
+                    "Speculative decode scheduler handoff referenced requests "
+                    f"outside the current decode set: {sorted(unexpected)}"
+                )
 
         segments: list[PagedDecodeSegment] = []
         start_row = 0
@@ -247,7 +250,13 @@ class SpeculativeDecodeController:
                     f"metadata: {req_id!r} != {segment.req_id!r}"
                 )
 
-        plan = self._validate_sampling(decode_reqs)
+        plan = NativeSamplingPlan.select(
+            [state.sampling_params for _, state in decode_reqs],
+            allow_random=self._next_native_rng_key is not None,
+        )
+        if plan is None:
+            raise NotImplementedError(_UNSUPPORTED_SAMPLING)
+
         # Slice whole windows when adjacent. Only gaps left by undrafted
         # requests need a gather and an explicit list of row indices.
         first = decode_segments[0].start_row
@@ -305,15 +314,13 @@ class SpeculativeDecodeController:
             return 0
 
         # A stop can precede the bonus token in the accepted window.
-        if params.eos_token_id in sampled_ids or any(
-            token in (params.stop_token_ids or ()) for token in sampled_ids
+        if (
+            params.eos_token_id in sampled_ids
+            or not params.stop_token_ids_set.isdisjoint(sampled_ids)
         ):
             return 0
-        if (
-            NativeSamplingPlan.select(
-                [params], allow_random=self._next_native_rng_key is not None
-            )
-            is None
+        if not NativeSamplingPlan.supports(
+            params, allow_random=self._next_native_rng_key is not None
         ):
             return 0
         return limit
@@ -332,23 +339,6 @@ class SpeculativeDecodeController:
             limit = self.draft_limit(state, sampled_ids, limit)
             if limit:
                 yield req_id, state, limit
-
-    def _validate_sampling(
-        self,
-        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
-    ) -> NativeSamplingPlan:
-        plan = NativeSamplingPlan.select(
-            [state.sampling_params for _, state in decode_reqs],
-            allow_random=self._next_native_rng_key is not None,
-        )
-        if plan is None:
-            raise NotImplementedError(
-                "Speculative decode verification on Metal supports greedy "
-                "requests and, with native sampling, temperature, top-k, "
-                "top-p and min-p. It does not support penalties, token "
-                "constraints, sample logprobs, or logit_bias."
-            )
-        return plan
 
 
 __all__ = [
