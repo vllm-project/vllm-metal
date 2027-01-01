@@ -271,43 +271,49 @@ def mps_memory(monkeypatch):
         override(-1)
 
 
-@pytest.mark.parametrize(
-    ("config_name", "fields", "width"),
-    [
-        ("Qwen3Config", {"hidden_size": 64, "intermediate_size": 192}, 192),
-        ("OPTConfig", {"hidden_size": 64, "ffn_dim": 192}, 192),
-        ("GPT2Config", {"n_embd": 64, "n_inner": 192}, 192),
-        ("GPT2Config", {"n_embd": 64}, 256),
-        ("WhisperConfig", {"d_model": 64, "decoder_ffn_dim": 192}, 192),
-        ("PretrainedConfig", {"hidden_size": 64}, None),
-    ],
-)
-def test_cache_budget_handles_model_dimensions(mps_memory, config_name, fields, width):
-    import transformers
-
+def test_cache_budget_uses_activation_profile_unless_explicit(mps_memory):
     from vllm_metal.pytorch_backend.worker import MPSWorker
 
     mps_memory(1 << 30)  # Both budgets below exceed one Metal buffer.
-    hf = getattr(transformers, config_name)(**fields)
     worker = SimpleNamespace(
         cache_config=SimpleNamespace(
             kv_cache_memory_bytes=None, resolved_gpu_memory_utilization=0.5
         ),
-        model_config=SimpleNamespace(
-            hf_text_config=hf, get_hidden_size=lambda: hf.hidden_size
-        ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        model_runner=SimpleNamespace(profile_activation_memory=lambda: 192 << 20),
     )
-    if width is None:
-        with pytest.raises(ValueError, match="--kv-cache-memory-bytes"):
-            MPSWorker.determine_available_memory(worker)
-    else:
-        expected = (2 << 30) - (128 << 20) - (512 << 20) - 8 * (width * 2 + 64 * 8) * 4
-        assert MPSWorker.determine_available_memory(worker) == expected
-    # Explicit budgets bypass dimension introspection, including unknown layouts.
+    assert (
+        MPSWorker.determine_available_memory(worker) == (2048 - 128 - 512 - 192) << 20
+    )
+    worker.model_runner.profile_activation_memory = lambda: 2 << 30
+    with pytest.raises(ValueError, match="exceed the memory budget"):
+        MPSWorker.determine_available_memory(worker)
     worker.cache_config.kv_cache_memory_bytes = 2 << 30
-    worker.model_config = None
+    worker.model_runner = None
     assert MPSWorker.determine_available_memory(worker) == 2 << 30
+
+
+def test_mps_profile_scales_only_transient_prefill_memory():
+    from vllm_metal.pytorch_backend.runner import MPSModelRunner
+
+    def forward(tokens, **kwargs):
+        # The temporary is gone by the time the worker reads the peak.
+        torch.empty((tokens, 4096), device="mps", dtype=torch.uint8)
+        hidden = torch.empty((tokens, 16), device="mps")
+        return hidden, hidden[:1]
+
+    def logits(hidden):
+        return torch.empty((len(hidden), 2048), device="mps", dtype=torch.bfloat16)
+
+    runner = MPSModelRunner.__new__(MPSModelRunner)
+    runner._dummy_run = forward
+    runner.model_state = SimpleNamespace(compute_sample_logits=logits)
+    runner.max_num_tokens = 256
+    runner.max_model_len = 128
+    runner.decode_query_len = 1
+    torch.empty(4 << 20, device="mps")  # An earlier peak must not count.
+    assert runner._measure_activations(2) == 256 * 4096
+    # BF16 logits and their FP32 sampling copy coexist, without prefill scaling.
+    assert 3 << 20 <= runner._measure_activations(256) < 4 << 20
 
 
 _ATTENTION_LAYERS = ("a0", "a1", "a2")
