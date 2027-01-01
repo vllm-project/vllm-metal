@@ -501,11 +501,10 @@ class DraftModelProposer(NoOwnKVProposer):
             elif self._context_limit_logged.get(req_id) is not state:
                 logger.info(
                     "Draft-model context limit reached for request %r: "
-                    "input_tokens=%d, min_draft_tokens=%d, max_model_len=%d. "
+                    "input_tokens=%d, max_model_len=%d. "
                     "Continuing with target-only decoding.",
                     req_id,
                     input_len,
-                    self._min_speculative_tokens,
                     self._max_model_len,
                 )
                 self._context_limit_logged[req_id] = state

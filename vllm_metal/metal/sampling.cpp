@@ -175,13 +175,16 @@ StopTokenMask make_stop_token_mask(const std::vector<StopSpan>& spans) {
       throw std::invalid_argument("expected ordered, disjoint, nonempty stop spans");
     end = first + count;
     width = std::max(width, count);
-    int n = static_cast<int>(ids.size());
-    windows.insert(windows.end(), {first, count, static_cast<int>(tokens.size()), restore ? -n : n});
-    for (int id : ids) {
-      if (id < 0) throw std::invalid_argument("negative stop token ID");
-      max_id = std::max(max_id, id);
-      tokens.push_back(id);
-    }
+    // Grammar restore counts distinct finite stop columns in each span.
+    int offset = static_cast<int>(tokens.size());
+    tokens.insert(tokens.end(), ids.begin(), ids.end());
+    auto begin = tokens.begin() + offset;
+    std::sort(begin, tokens.end());
+    tokens.erase(std::unique(begin, tokens.end()), tokens.end());
+    if (tokens[offset] < 0) throw std::invalid_argument("negative stop token ID");
+    max_id = std::max(max_id, tokens.back());
+    int n = static_cast<int>(tokens.size()) - offset;
+    windows.insert(windows.end(), {first, count, offset, restore ? -n : n});
   }
   return {array(windows.data(), {static_cast<int>(spans.size()), 4}, int32),
           array(tokens.data(), {static_cast<int>(tokens.size())}, int32),

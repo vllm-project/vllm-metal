@@ -519,10 +519,17 @@ def test_duplicate_prompts_keep_their_own_internal_verification_rows(
         logits_cu_seqlens=[0, 1, 2],
         logits=mx.array([[[0.0, 0.0, 3.0], [0.0, 3.0, 0.0]]]),
     )
+
+    def sample():
+        # Simulate an in-place global ban without a min_tokens stop audit.
+        state.logits[:, :, 0] = -mx.inf
+        mx.eval(state.logits)
+
     runner = SimpleNamespace(
         _drafter=None,
+        _masked_token_ids=frozenset({0}),
         _execute_model_state=state,
-        _sample_paged_batch=lambda: None,
+        _sample_paged_batch=sample,
         _request_states={
             key: SimpleNamespace(token_ids=[8, token])
             for key, token in zip(internal_ids, [2, 1], strict=True)

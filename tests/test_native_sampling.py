@@ -120,6 +120,11 @@ class TestNativeSamplingEligibility:
         assert not NativeSamplingPlan.select([params])
 
 
+def test_duplicate_stop_ids_do_not_restore_a_blocked_grammar_token() -> None:
+    mask = get_ops().make_stop_token_mask([(0, 1, True, [0, 0])])
+    assert mask(mx.array([[3.0, 2.0]])).tolist() == [[-mx.inf, 2.0]]
+
+
 class TestTopKTopPMaskParity:
     """The MLX mask must keep exactly the candidates vLLM's mask keeps."""
 

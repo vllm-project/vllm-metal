@@ -82,6 +82,7 @@ def run_engine(args):
     records, prompts, decisions = {}, {}, {}
     request_ids = {}
     stop_id = args.masked_stop_id
+    snapshot_logits = stop_id is not None or bool(runner._masked_token_ids)
     params = SamplingParams(
         temperature=0,
         min_tokens=args.max_tokens if stop_id is not None else 0,
@@ -133,7 +134,7 @@ def run_engine(args):
         lengths = {req_id: len(req.token_ids) for req_id, req in state.decode_reqs}
         # Sampling consumes these rows. Keep the unmasked winner for the audit.
         logits = state.logits
-        if stop_id is not None and logits is not None:
+        if snapshot_logits and logits is not None:
             logits = mx.array(logits)
             mx.eval(logits)
         result = sample(*positional, **keywords)

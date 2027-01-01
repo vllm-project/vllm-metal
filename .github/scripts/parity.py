@@ -219,14 +219,18 @@ def summarize(directory: Path, *, model: str, revision: str, sha: str) -> str:
             f"| {counts['FAIL']} | {status} |"
         )
 
+    method, draft = "draft_model", "same-model draft"
+    http_checks = [(directory, "HTTP target")]
     if model == "Qwen/Qwen3.5-0.8B":
-        http_label, method, draft = "HTTP GGUF Q6_K (top-8)", "mtp", "MTP"
-    else:
-        http_label, method, draft = "HTTP target", "draft_model", "same-model draft"
-    for batch in (1, 2):
-        path = directory / f"batch-{batch}.json"
-        report = json.loads(path.read_text())["comparison"] if path.exists() else None
-        row(f"Native → {http_label}", batch, report)
+        method, draft = "mtp", "MTP"
+        http_checks.append((directory / "gguf", "HTTP GGUF Q6_K (top-8)"))
+    for folder, label in http_checks:
+        for batch in (1, 2):
+            path = folder / f"batch-{batch}.json"
+            report = (
+                json.loads(path.read_text())["comparison"] if path.exists() else None
+            )
+            row(f"Native → {label}", batch, report)
 
     path = directory / "speculative/summary.json"
     comparisons = json.loads(path.read_text())["comparisons"] if path.exists() else {}

@@ -122,15 +122,21 @@ jobs:
       - name: Compare parity through HTTP serving
         run: |
           source .venv-vllm-metal/bin/activate
-          output="$RUNNER_TEMP/parity"
-          if [[ -n "$GGUF_FILE" ]]; then
-            printf 'gguf=%s\n' "$GGUF_PATH" >> "$output/environment.txt"
-            args=(--model "$GGUF_PATH" --reference-model "$MODEL_PATH" --top-k 8)
-          else
-            args=(--model "$MODEL_PATH" --top-k 5)
-          fi
-          python tools/check_parity.py "${args[@]}" --max-tokens 20 --batch-size 1 2 \
-            --output-dir "$output" \
+          python tools/check_parity.py --model "$MODEL_PATH" --top-k 5 --max-tokens 20 \
+            --batch-size 1 2 --output-dir "$RUNNER_TEMP/parity" \
+            --gpu-memory-utilization "$PARITY_GPU_MEMORY_UTILIZATION"
+      - name: Compare GGUF parity through HTTP serving
+        # Does not depend on the parity results, so it also runs when they fail.
+        if: >-
+          !cancelled() && matrix.model.name == 'qwen35-0.8b'
+          && steps.install.outcome == 'success'
+          && steps.checkpoint.outcome == 'success'
+        run: |
+          source .venv-vllm-metal/bin/activate
+          printf 'gguf=%s\n' "$GGUF_PATH" >> "$RUNNER_TEMP/parity/environment.txt"
+          # A quantized file against its dense source, so top-8 as in vllm-gguf-plugin.
+          python tools/check_parity.py --model "$GGUF_PATH" --reference-model "$MODEL_PATH" \
+            --top-k 8 --max-tokens 20 --batch-size 1 2 --output-dir "$RUNNER_TEMP/parity/gguf" \
             --gpu-memory-utilization "$PARITY_GPU_MEMORY_UTILIZATION"
       - name: Compare target-only and speculative parity
         if: >-

@@ -174,6 +174,8 @@ def propose_after_prefixes(
     features_by_req: list[list[mx.array]],
     anchors: list[int],
     width: int,
+    *,
+    draft_caps: dict[str, int] | None = None,
 ):
     """Commit each request's prefix as one decode segment, then draft once."""
     req_ids = [f"r{i}" for i in range(len(anchors))]
@@ -220,6 +222,7 @@ def propose_after_prefixes(
             cu_seqlens=[0, *np.cumsum(lengths).tolist()],
             num_decode_segments=len(segments),
             num_speculative_tokens=width,
+            draft_caps=draft_caps,
             finished_req_ids=set(),
         )
     )
@@ -279,9 +282,16 @@ def test_request_without_full_block_room_stays_target_only(tiny_inkling2_pair):
     num_groups = bind_to_inkling2_groups(proposer, raw, torch.bfloat16)
     # 60 + K + 1 fits max_model_len=64, but the 6-slot block does not.
     proposed = propose_after_prefixes(
-        proposer, num_groups, _features(cfg, [60, 11]), [17, 42], 2
+        proposer,
+        num_groups,
+        _features(cfg, [60, 11]),
+        [17, 42],
+        2,
+        draft_caps={"r1": 1},
     )
     assert proposed is not None and proposed.req_ids == ["r1"]
+    # The rejected request must not trigger a second Markov step for r1.
+    assert proposed._tokens.shape == (1, 1)
 
 
 def test_vllm_dspark_config_reserves_full_block_lookahead():

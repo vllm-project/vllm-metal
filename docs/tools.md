@@ -76,8 +76,8 @@ Parity runs daily at 07:17 UTC on `main`. Users with repository write access can
 
 CI compares native MLX, target-only and speculative decoding. Qwen3.5-0.8B
 checks `min_tokens` during MTP verification. Qwen3-0.6B checks same-model
-drafting, rejection recovery and prefix reuse. HTTP parity covers Qwen3-0.6B
-and the Qwen3.5-0.8B Q6_K GGUF against its dense reference.
+drafting, rejection recovery and prefix reuse. HTTP parity covers both dense
+models and compares the Qwen3.5-0.8B Q6_K GGUF with its dense reference.
 
 The `Parity` check links to summary tables and diagnostic artifacts, retained
 for 14 days. Regular PR CI runs fast tests without starting model servers.

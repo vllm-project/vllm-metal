@@ -59,7 +59,7 @@ def test_smaller_final_target_limit_logs_once_and_bounds_ingest(prefill, info):
     assert proposer.get_stats()["num_context_limit_fallback_requests"] == 1
     message = info.call_args.args[0] % info.call_args.args[1:]
     assert "request 'r'" in message
-    assert "input_tokens=32, min_draft_tokens=3, max_model_len=32" in message
+    assert "input_tokens=32, max_model_len=32" in message
     assert "target-only" in message
     assert proposer._draft_seq_lens["r"] == 32
     assert model.input_lens == [30, 1, 1, 1, 1, 1]

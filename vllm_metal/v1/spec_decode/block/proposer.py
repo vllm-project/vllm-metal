@@ -522,9 +522,9 @@ class BlockDraftProposer:
             if limit > 0:
                 candidates.append((req_id, state, end, limit))
 
-        width = max((limit for _, _, _, limit in candidates), default=0)
+        widest = max((limit for _, _, _, limit in candidates), default=0)
         # Fixed-width heads still issue their entire block for a short prefix.
-        required = self.spec.head.block_width(width) if width else 0
+        required = self.spec.head.block_width(widest) if widest else 0
         req_ids, anchors, rows, limits, anchor_row_ids = [], [], [], [], []
         for req_id, state, end, limit in candidates:
             if end + required > cache.max_model_len:
@@ -543,6 +543,8 @@ class BlockDraftProposer:
             if spans:
                 mx.async_eval(*cache.storage.buffers)
             return None
+        # A fixed-width head can drop the request with the largest budget.
+        width = max(limits)
         if width not in self._drafts:
             self._drafts[width] = self._compile_draft(width)
         anchor_array = mx.array(anchors, dtype=mx.int32)

@@ -157,20 +157,19 @@ def test_summary_preserves_parity_counts_and_missing_batches(tmp_path):
     assert "same-model" not in text
 
 
-def test_summary_reports_gguf_parity_and_missing_batches(tmp_path):
-    (tmp_path / "batch-1.json").write_text(
-        json.dumps(
-            {
-                "comparison": {
-                    "counts": {"EXACT": 24, "TOP_K_MATCH": 16, "FAIL": 0},
-                    "passed": True,
-                }
-            }
-        )
-    )
+def test_summary_distinguishes_dense_and_gguf_http_parity(tmp_path):
+    (tmp_path / "gguf").mkdir()
+    for folder, exact in [(tmp_path, 40), (tmp_path / "gguf", 24)]:
+        report = {
+            "counts": {"EXACT": exact, "TOP_K_MATCH": 40 - exact, "FAIL": 0},
+            "passed": True,
+        }
+        (folder / "batch-1.json").write_text(json.dumps({"comparison": report}))
+
     text = parity.summarize(
         tmp_path, model="Qwen/Qwen3.5-0.8B", revision="rev", sha="head"
     )
+    assert "| Native → HTTP target | 1 | 40 | 0 | 0 | PASS |" in text
     assert "| Native → HTTP GGUF Q6_K (top-8) | 1 | 24 | 16 | 0 | PASS |" in text
     assert "| Native → HTTP GGUF Q6_K (top-8) | 2 | — | — | — | Missing |" in text
 
