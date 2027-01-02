@@ -67,12 +67,15 @@ def _install_input_ops():
 
 def _install_speculative_ops():
     from vllm.v1.worker.gpu.spec_decode import rejection_sampler
+    from vllm.v1.worker.gpu.spec_decode.ngram import speculator as ngram_speculator
     from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator
 
     from vllm_metal.pytorch_backend import input_ops, speculative_ops
 
     speculator.prepare_prefill_inputs = speculative_ops.prepare_prefill_inputs
     speculator.update_draft_inputs = speculative_ops.update_draft_inputs
+    ngram_speculator.NgramGPUSpeculator.__init__ = speculative_ops.ngram_init
+    ngram_speculator.NgramGPUSpeculator.propose = speculative_ops.ngram_propose
     rejection_sampler.rejection_sample = speculative_ops.rejection_sample
     rejection_sampler.get_num_sampled_and_rejected = (
         input_ops.get_num_sampled_and_rejected

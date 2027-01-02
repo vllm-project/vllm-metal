@@ -35,14 +35,21 @@ are supported; explicit token-ID scoring is not yet supported.
 
 For speech and image generation and duplex conversations, see [Omni](omni.md).
 
-## EAGLE3 speculative decoding
+## Speculative decoding
 
-Use a matching EAGLE3 draft with a dense FP16/BF16 text target and greedy requests:
+Use a matching EAGLE3 draft or n-gram prompt lookup with a dense FP16/BF16 text
+target and greedy requests:
 
 ```bash
 VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
   vllm serve Qwen/Qwen3-8B --dtype bfloat16 \
   --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"use_local_argmax_reduction":true}'
+```
+
+```bash
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
+  vllm serve Qwen/Qwen3-0.6B --dtype bfloat16 \
+  --speculative-config '{"method":"ngram","num_speculative_tokens":3,"prompt_lookup_min":2,"prompt_lookup_max":3}'
 ```
 
 Output logprobs and structured outputs are supported. Parallel drafting,
