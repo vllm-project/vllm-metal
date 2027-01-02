@@ -185,13 +185,6 @@ class TestV1SamplingBatch:
         params = SamplingParams(temperature=0.8, prompt_logprobs=prompt_logprobs)
         assert NativeSamplingPlan.supports(params, allow_random=True)
 
-    def test_native_random_rejects_structured_outputs(self) -> None:
-        params = SamplingParams(
-            temperature=0.8,
-            structured_outputs=StructuredOutputsParams(choice=["yes", "no"]),
-        )
-        assert not NativeSamplingPlan.supports(params, allow_random=True)
-
     def test_explicit_generator_uses_torch_without_advancing_native_counter(
         self,
     ) -> None:

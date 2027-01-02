@@ -95,12 +95,8 @@ class NativeSamplingPlan:
 
     @staticmethod
     def supports(sp: SamplingParams, *, allow_random: bool) -> bool:
-        # Greedy grammar rows already have the runner's bitmask applied.
         return (
-            (
-                sp.temperature < GREEDY_TEMPERATURE_EPS
-                or (allow_random and sp.structured_outputs is None)
-            )
+            (sp.temperature < GREEDY_TEMPERATURE_EPS or allow_random)
             and sp.frequency_penalty == 0.0
             and sp.presence_penalty == 0.0
             and sp.repetition_penalty == 1.0

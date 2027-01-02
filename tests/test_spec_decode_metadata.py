@@ -260,10 +260,15 @@ class TestSpecDecodePolicy:
             is_hybrid=True,
         )
 
-    def test_sampled_scheduled_tokens_are_accepted(self) -> None:
-        SpeculativeDecodeController(_engine_key).validate_supported(
+    @pytest.mark.parametrize("grammar", [None, StructuredOutputsParams(regex="a*")])
+    def test_sampled_scheduled_tokens_are_accepted(self, grammar) -> None:
+        state = _request_state(0.7)
+        state.sampling_params.structured_outputs = grammar
+        controller = SpeculativeDecodeController(_engine_key)
+        assert controller.draft_limit(state, [1], 2) == 2
+        controller.validate_supported(
             _scheduler_output(scheduled_spec_decode_tokens={"r0": [7, 8]}),
-            [("r0", _request_state(0.7))],
+            [("r0", state)],
             is_hybrid=False,
         )
 
@@ -569,11 +574,14 @@ class TestVerifySpecDecode:
             top_k=12,
             top_p=0.95,
             seed=7,
+            structured_outputs=StructuredOutputsParams(regex="a*"),
             min_tokens=min_tokens,
             stop_token_ids=[0],
         )
         state = SimpleNamespace(sampling_params=params, generated_tokens=5)
         logits = mx.random.normal((1, 7, 64), key=mx.random.key(3))
+        # The grammar rejects the third draft. The bonus row stays unmasked.
+        logits[0, 5, 63] = -mx.inf
         if min_tokens:
             logits[0, 3:, 0] = 100.0
 
@@ -587,11 +595,10 @@ class TestVerifySpecDecode:
                 next_native_rng_key=unexpected_key,
                 output_lengths=[5 + i],
             ).item()
-            for i in range(4)
+            for i in range(3)
         ]
         greedy = mx.argmax(logits[0, greedy_row : greedy_row + 2], axis=-1).tolist()
         greedy_state = _request_state()
-        # Sampled requests are not drafted under a grammar, but greedy ones are.
         greedy_state.sampling_params.structured_outputs = StructuredOutputsParams(
             regex="a*"
         )
@@ -602,11 +609,11 @@ class TestVerifySpecDecode:
             [("greedy", greedy_state), ("seeded", state)],
             [
                 _segment("greedy", greedy_row, [greedy[0]]),
-                _segment("seeded", 3, [*undrafted[:2], undrafted[2] ^ 1]),
+                _segment("seeded", 3, [*undrafted[:2], 63]),
             ],
         )
 
-        assert output == [greedy, undrafted[:3]]
+        assert output == [greedy, undrafted]
         if min_tokens:
             assert output[1].index(0) == 2
 
