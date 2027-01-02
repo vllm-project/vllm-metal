@@ -38,6 +38,7 @@ from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.distributed.pipeline import PipelineGroup
 from vllm_metal.v1.sampling import Sampler
+from vllm_metal.v1.sampling.ops import topk_topp_sampler
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPDraftSeed
@@ -218,6 +219,7 @@ class TestV1MetalModelRunnerGenerate:
                 logits_processors=None,
                 runner_type="generate",
                 logprobs_mode="raw_logprobs",
+                use_fp64_gumbel=False,
                 supports_multimodal_inputs=False,
                 seed=0,
                 is_diffusion=False,
@@ -273,6 +275,53 @@ class TestV1MetalModelRunnerGenerate:
         runner = mr.MetalModelRunner(runner_config)
 
         assert runner._sampler.logprobs_mode == logprobs_mode
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_fp64_gumbel_controls_random_sampling_path(
+        self, monkeypatch: pytest.MonkeyPatch, runner_config, enabled: bool
+    ) -> None:
+        monkeypatch.setattr(mr, "entry_points", lambda **_: (), raising=False)
+        monkeypatch.setenv("VLLM_METAL_NATIVE_SAMPLING", "1")
+        runner_config.model_config.use_fp64_gumbel = enabled
+        runner = mr.MetalModelRunner(runner_config)
+
+        assert runner._sampler.use_fp64_gumbel is enabled
+        assert runner._native_sampling_enabled is not enabled
+        state = mr.RequestState(
+            token_ids=[1, 2],
+            prompt_len=1,
+            sampling_params=SamplingParams(temperature=0.7, max_tokens=4),
+            generated_tokens=1,
+        )
+        assert runner._spec_decode_controller.draft_limit(state, [1], 1) == int(
+            not enabled
+        )
+
+        if enabled:
+            noise_dtypes = []
+            allocate_noise = topk_topp_sampler.empty_exponential_noise_like
+
+            def record_noise(probs, use_fp64_gumbel):
+                noise = allocate_noise(probs, use_fp64_gumbel)
+                noise_dtypes.append(noise.dtype)
+                return noise
+
+            monkeypatch.setattr(
+                topk_topp_sampler, "empty_exponential_noise_like", record_noise
+            )
+            result = mr.sample_from_logits(
+                mx.array([[0.0, 1.0, 2.0, 3.0]]),
+                [state],
+                runner._sampler,
+                vocab_size=4,
+                next_native_rng_key=(
+                    runner._next_native_sample_key
+                    if runner._native_sampling_enabled
+                    else None
+                ),
+            )
+            assert 0 <= result.token_ids[0] < 4
+            assert noise_dtypes == [torch.float64]
 
     def test_init_reads_masked_token_ids(self, monkeypatch, runner_config) -> None:
         monkeypatch.setattr(mr, "entry_points", lambda **_: (), raising=False)
