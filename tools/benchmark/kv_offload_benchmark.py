@@ -387,7 +387,13 @@ def bench_serve(
             f"result file\nstdout:\n{proc.stdout[-2000:]}\n"
             f"stderr:\n{proc.stderr[-2000:]}"
         )
-    return json.loads(out_json.read_text())
+    # vllm bench serve can exit 0 even when individual requests fail.
+    result = json.loads(out_json.read_text())
+    if failed := result["failed"]:
+        raise RuntimeError(
+            f"{out_json.name}: {failed} of {result['completed'] + failed} requests failed"
+        )
+    return result
 
 
 def affordable_spill(
