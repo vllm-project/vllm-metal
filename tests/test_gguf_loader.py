@@ -2029,7 +2029,8 @@ def _build_qwen35_hadamard_fixture(
         signs_by_width,
         block_size=block_size,
         sign_mode=sign_mode,
-        gdn_v_grouped=True,
+        # llama.cpp's converter sets the flag only when the head counts differ.
+        gdn_v_grouped=geometry.num_k_heads != geometry.num_v_heads,
     )
     gguf_path = Path(cfg_dir) / "hadamard.gguf"
     _write_gguf(
@@ -2209,10 +2210,11 @@ def test_qwen35_ssm_out_reads_hf_order_columns(tmp_path, ssm_out_type, geometry)
         assert not np.allclose(out[i], untransformed[i], rtol=0, atol=atol)
 
 
-def test_qwen35_hadamard_tq1_0_matches_unfolded_source(tmp_path):
-    gguf_path, cfg_dir, hf, info = _build_qwen35_hadamard_fixture(tmp_path, _GDN_R2)
+@pytest.mark.parametrize("geometry", [_GDN_R1, _GDN_R2], ids=["r1", "r2"])
+def test_qwen35_hadamard_tq1_0_matches_unfolded_source(tmp_path, geometry):
+    gguf_path, cfg_dir, hf, info = _build_qwen35_hadamard_fixture(tmp_path, geometry)
     tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
-    hf_ref = _qwen35_hadamard_reference_weights(gguf_path, hf, info, _GDN_R2)
+    hf_ref = _qwen35_hadamard_reference_weights(gguf_path, hf, info, geometry)
     expected = np.array(_qwen35_source_model(cfg_dir, hf_ref)(tokens))
 
     model = GGUFModelLoader(
@@ -2232,7 +2234,7 @@ def test_qwen35_hadamard_rejects_tiled_folded_ssm_out(tmp_path):
         {256: np.ones(256, dtype=np.float32)},
         gdn_v_grouped=False,
     )
-    gguf_path, cfg_dir, _ = _build_qwen35_fixture(tmp_path, _GDN_R1, metadata=metadata)
+    gguf_path, cfg_dir, _ = _build_qwen35_fixture(tmp_path, _GDN_R2, metadata=metadata)
 
     with pytest.raises(GGUFLoadError, match="requires prism.hadamard.gdn_v_grouped"):
         GGUFModelLoader(gguf_path, config_dir=cfg_dir, target_dtype=mx.float32).load()
