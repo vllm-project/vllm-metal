@@ -1,6 +1,6 @@
 # Speech-to-Text (STT)
 
-Whisper and Qwen3-ASR use PyTorch MPS for speech-to-text on Apple Silicon.
+Whisper, Qwen3-ASR, and Voxtral use PyTorch MPS for speech-to-text on Apple Silicon.
 Set `VLLM_METAL_BACKEND=mps` when starting the server. MLX remains the default.
 
 ## Quick Start
@@ -43,6 +43,27 @@ Quantized / MLX-format Whisper checkpoints (e.g. `mlx-community`) are not suppor
 > Qwen3-ASR is transcription-only: translation (`/v1/audio/translations`) is not supported.
 > The model auto-detects language; `language` and `prompt` parameters are ignored.
 
+### Voxtral and Voxtral Realtime
+
+| Model | Parameters | HuggingFace ID | Endpoints |
+|-------|-----------|----------------|-----------|
+| Voxtral Mini 3B | 3B | `mistralai/Voxtral-Mini-3B-2507` | `/v1/audio/transcriptions`, `/v1/chat/completions` |
+| Voxtral Mini 4B Realtime | 4B | `mistralai/Voxtral-Mini-4B-Realtime-2602` | `WS /v1/realtime`, `/v1/audio/transcriptions` |
+
+`Voxtral-Mini-4B-Realtime-2602` uses a 4x block-pooled causal Whisper encoder
+(80 ms streaming frames, `block_size=8` selected automatically) and defaults to
+`max_model_len=131072`. Cap `--max-model-len` and `--kv-cache-memory-bytes` so
+the KV pool does not claim your whole unified memory budget:
+
+```bash
+# ~14 GiB total footprint (up to 4 concurrent sessions, 4K max context)
+VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
+  vllm serve mistralai/Voxtral-Mini-4B-Realtime-2602 \
+  --dtype bfloat16 --max-model-len 4096 --max-num-seqs 4 \
+  --max-num-batched-tokens 1024 --kv-cache-memory-bytes 4294967296 \
+  --port 8000
+```
+
 LoRA, sleep mode, MoE expert offloading, TurboQuant, KV offloading, and pipeline
 or data parallelism are refused at startup. Whisper also rejects speculative decoding.
 
@@ -71,6 +92,14 @@ carry `logit_bias` or `min_tokens`.
 ### `POST /v1/audio/translations`
 
 Translate audio to English. Same parameters as transcriptions (except `language`).
+
+### `WS /v1/realtime`
+
+Stream live 16 kHz mono PCM16 audio chunks over WebSocket and receive incremental
+`transcription.delta` events followed by `transcription.done` (for example with
+upstream vLLM's `examples/speech_to_text/realtime/openai_realtime_client.py`
+against `mistralai/Voxtral-Mini-4B-Realtime-2602`). The endpoint decodes
+greedily (`temperature=0.0`).
 
 ## Response Formats
 

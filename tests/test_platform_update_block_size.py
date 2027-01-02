@@ -61,6 +61,54 @@ class TestMetalPreferredBlockSize:
 
         assert cache_config.block_size == expected
 
+    def test_mps_block_pooled_encoder_negotiates_block_size_8(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+        from vllm.model_executor.models import whisper_causal
+
+        from vllm_metal import envs
+        from vllm_metal.pytorch_backend.attention import MPSAttentionBackend
+        from vllm_metal.pytorch_backend.bindings import install
+
+        install()
+        monkeypatch.setattr(envs, "VLLM_METAL_BACKEND", "mps")
+        pooled_backend = (
+            whisper_causal.create_whisper_attention_backend_with_block_pooling(
+                MPSAttentionBackend, 4
+            )
+        )
+
+        class _FakeLayer(AttentionLayerBase):
+            def __init__(self, backend):
+                super().__init__()
+                self._backend = backend
+
+            def get_attn_backend(self):
+                return self._backend
+
+            def get_kv_cache_config(self, vllm_config):
+                raise NotImplementedError
+
+        cache_config = CacheConfig(block_size=None)
+        cache_config.block_size = 16
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(is_hybrid=False),
+            cache_config=cache_config,
+            compilation_config=SimpleNamespace(
+                static_forward_context={
+                    "encoder.attn": _FakeLayer(pooled_backend),
+                    "decoder.attn": _FakeLayer(MPSAttentionBackend),
+                }
+            ),
+        )
+
+        MetalPlatform.update_block_size_for_backend(vllm_config)  # type: ignore[arg-type]
+
+        assert cache_config.block_size == 8
+
 
 class TestUpdateBlockSizeForBackend:
     """Test suite for update_block_size_for_backend() method."""
