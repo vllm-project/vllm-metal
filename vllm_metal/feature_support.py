@@ -32,6 +32,7 @@ class Mode(Enum):
     TURBOQUANT = "TurboQuant"
     KV_OFFLOAD = "KV offloading"
     MASKED_TOKEN_IDS = "masked token ids"
+    VIDEO_PRUNING = "video token pruning"
     # Both a feature of the generate runner and a path for the features above.
     PIPELINE_PARALLEL = "pipeline parallelism"
     DATA_PARALLEL = "data parallelism"
@@ -84,6 +85,10 @@ SERVED_ON: dict[Mode, frozenset[Mode]] = {
     # The diffusion sampler does not apply the mask, and pipeline parallelism
     # is untested with it.
     Mode.MASKED_TOKEN_IDS: frozenset({Mode.MPS, Mode.DATA_PARALLEL}),
+    # Only the generate runner's native multimodal path places the pruned
+    # videos' embeddings and M-RoPE positions; the model family is checked
+    # once the backbone mode is known.
+    Mode.VIDEO_PRUNING: frozenset(),
     # Stages slice the generate runner's layers; no other runner has a split
     # path. Under data parallelism each replica would need its own ring
     # bootstrap and ports.
@@ -114,6 +119,7 @@ def active_modes(
         Mode.TURBOQUANT: turboquant,
         Mode.KV_OFFLOAD: kv_offloading_requested(vllm_config),
         Mode.MASKED_TOKEN_IDS: bool(getattr(model_config, "masked_token_ids", None)),
+        Mode.VIDEO_PRUNING: _video_pruning_requested(model_config),
         Mode.PIPELINE_PARALLEL: parallel_config.pipeline_parallel_size > 1,
         Mode.DATA_PARALLEL: parallel_config.data_parallel_size > 1,
         Mode.DIFFUSION: serves_diffusion,
@@ -123,6 +129,13 @@ def active_modes(
         Mode.MPS: backend == "mps",
     }
     return {mode for mode, on in is_on.items() if on}
+
+
+def _video_pruning_requested(model_config: object | None) -> bool:
+    multimodal_config = getattr(model_config, "multimodal_config", None)
+    return multimodal_config is not None and bool(
+        multimodal_config.is_multimodal_pruning_enabled()
+    )
 
 
 def refuse_unserved(active: Collection[Mode]) -> None:

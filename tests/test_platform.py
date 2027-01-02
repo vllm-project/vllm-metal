@@ -2366,6 +2366,138 @@ class TestMetalPlatform:
 
         assert multimodal_config.merge_mm_processor_kwargs({}) == {}
 
+    @pytest.mark.parametrize(
+        ("model_type", "accepted"),
+        [
+            ("qwen3_vl", True),
+            ("paddleocr_vl", False),
+        ],
+    )
+    def test_video_pruning_needs_the_native_qwen3_vl_adapter(
+        self, model_type: str, accepted: bool
+    ) -> None:
+        """Pruned placeholders only match the native Qwen3-VL adapter's rows."""
+        model_config = SimpleNamespace(
+            quantization=None,
+            enable_sleep_mode=False,
+            model="test-model",
+            tokenizer=None,
+            max_model_len=128,
+            multimodal_config=MultiModalConfig(video_pruning_rate=0.5),
+            hf_config=SimpleNamespace(model_type=model_type, architectures=[]),
+            is_hybrid=False,
+        )
+        reset_config()
+        try:
+            vllm_config = self._platform_config(
+                model_config=model_config,
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+            )
+            if accepted:
+                MetalPlatform.check_and_update_config(vllm_config)
+            else:
+                with pytest.raises(NotImplementedError, match="video-pruning-rate"):
+                    MetalPlatform.check_and_update_config(vllm_config)
+        finally:
+            reset_config()
+
+    def _video_pruning_model_config(
+        self,
+        model_type: str,
+        *,
+        hf_fields: dict[str, object] | None = None,
+        **fields: object,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            quantization=None,
+            enable_sleep_mode=False,
+            model="test-model",
+            tokenizer=None,
+            max_model_len=128,
+            multimodal_config=MultiModalConfig(video_pruning_rate=0.5),
+            hf_config=SimpleNamespace(
+                model_type=model_type,
+                **({"architectures": []} | (hf_fields or {})),
+            ),
+            is_hybrid=False,
+            **fields,
+        )
+
+    @pytest.mark.parametrize(
+        ("model_type", "hf_fields"),
+        [
+            ("qwen3_vl", None),
+            ("qwen3_5", None),
+            # An FP8 Qwen3.5 wrapper resolves to the text-only backbone.
+            (
+                "qwen3_5",
+                {
+                    "architectures": ["Qwen3_5ForConditionalGeneration"],
+                    "quantization_config": {"quant_method": "fp8"},
+                },
+            ),
+            ("gemma4", None),
+            ("mistral3", None),
+        ],
+        ids=["qwen3_vl", "qwen3_5", "qwen3_5-fp8", "gemma4", "mistral3"],
+    )
+    def test_video_pruning_is_refused_on_the_mps_backend(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model_type: str,
+        hf_fields: dict[str, object] | None,
+    ) -> None:
+        """MPS refuses pruning whatever backbone mode the model resolves to."""
+        monkeypatch.setattr("vllm_metal.envs.VLLM_METAL_BACKEND", "mps")
+        reset_config()
+        try:
+            vllm_config = self._platform_config(
+                model_config=self._video_pruning_model_config(
+                    model_type, hf_fields=hf_fields
+                ),
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+            )
+            with pytest.raises(
+                NotImplementedError,
+                match="video token pruning with the PyTorch MPS backend",
+            ):
+                MetalPlatform.check_and_update_config(vllm_config)
+        finally:
+            reset_config()
+
+    @pytest.mark.parametrize(
+        ("model_fields", "parallel_config", "path"),
+        [
+            ({}, SimpleNamespace(pipeline_parallel_size=2), "pipeline parallelism"),
+            ({}, SimpleNamespace(data_parallel_size=2), "data parallelism"),
+            ({"runner_type": "pooling"}, None, "pooling models"),
+            ({"is_diffusion": True}, None, "diffusion models"),
+        ],
+        ids=["pipeline-parallel", "data-parallel", "pooling", "diffusion"],
+    )
+    def test_video_pruning_is_refused_outside_the_generate_runner(
+        self,
+        model_fields: dict[str, object],
+        parallel_config: SimpleNamespace | None,
+        path: str,
+    ) -> None:
+        """Only the single-process MLX generate runner places pruned videos."""
+        reset_config()
+        try:
+            vllm_config = self._platform_config(
+                model_config=self._video_pruning_model_config(
+                    "qwen3_vl", **model_fields
+                ),
+                cache_config=SimpleNamespace(enable_prefix_caching=False),
+                parallel_config=parallel_config,
+            )
+            with pytest.raises(
+                NotImplementedError, match=f"video token pruning with {path}"
+            ):
+                MetalPlatform.check_and_update_config(vllm_config)
+        finally:
+            reset_config()
+
     def test_synchronize_runs_mlx_barrier(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
