@@ -48,10 +48,17 @@ def _policy(
         num_kv_heads=num_kv_heads,
         head_dim=head_dim,
         kv_cache_dtype=mx.bfloat16,
-        cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
+        cache_config=SimpleNamespace(
+            block_size=BLOCK_SIZE,
+            num_gpu_blocks_override=None,
+            kv_offloading_size=None,
+        ),
         kv_heads_per_layer=None,
         head_dim_per_layer=None,
         sliding_window_per_layer=sliding_window_per_layer,
+    )
+    runner.vllm_config.scheduler_config = SimpleNamespace(
+        disable_hybrid_kv_cache_manager=False
     )
     return runner._cache_policy
 
