@@ -241,6 +241,11 @@ def _fake_gemma4_text_model():
                     "cu_seqlens": tuple(ctx.cu_seqlens),
                     "offsets": tuple(ctx.offsets),
                     "state_slot_mapping": ctx.state_slot_mapping,
+                    "decode_marking": (
+                        ctx.num_decode_requests,
+                        ctx.num_decode_tokens,
+                        ctx.max_decode_context_len,
+                    ),
                     "kv_groups": (
                         tuple(
                             (
@@ -380,6 +385,51 @@ def test_yoco_fast_prefill_runs_full_forward_when_all_rows_are_consumed() -> Non
     assert enabled
     assert [layer.calls for layer in text_model.layers] == [[], [], [], []]
     assert out[0, :, 0].tolist() == [100.0] * 5
+
+
+@pytest.mark.parametrize(
+    ("decode_requests", "rows", "shared_marking"),
+    [
+        # Ordinary decode rows stay marked, so shared layers can route them
+        # to the GQA decode producer like the self-decoder layers.
+        ([([[0, 1]], 9), ([[2, 3]], 20)], 5, (2, 2, 21)),
+        # An expanded verify window is not ordinary decode; it stays unmarked.
+        ([([[0, 1]], 9, 3)], 6, (0, 0, 0)),
+    ],
+)
+def test_yoco_shared_layers_keep_ordinary_decode_marking(
+    decode_requests, rows, shared_marking
+) -> None:
+    import mlx.core as mx
+
+    from vllm_metal.attention.context import (
+        clear_context,
+        get_context,
+        prepare_grouped,
+    )
+
+    text_model = _fake_gemma4_text_model()
+    top_model = type("_TopModel", (), {"model": text_model})()
+    assert try_enable_gemma4_yoco_fast_prefill(
+        top_model,
+        _FAKE_GEMMA4_MODEL_ARGS,
+        num_paged_layers=4,
+    )
+    prepare_grouped(decode_requests, [([[4, 5]], 3, 0)], (16,))
+    try:
+        full_marking = (
+            get_context().num_decode_requests,
+            get_context().num_decode_tokens,
+            get_context().max_decode_context_len,
+        )
+        inputs = mx.zeros((1, rows, 2), dtype=mx.float32)
+        mx.eval(text_model(input_embeddings=inputs, cache=[object()] * 4))
+    finally:
+        clear_context()
+
+    assert text_model.layers[0].calls[0]["decode_marking"] == full_marking
+    assert text_model.layers[2].calls[0]["decode_marking"] == shared_marking
+    assert text_model.layers[3].calls[0]["decode_marking"] == shared_marking
 
 
 @pytest.mark.parametrize(
