@@ -176,36 +176,16 @@ class DraftModelProposer(NoOwnKVProposer):
         # (head_dim <= PA_WINDOW_MAX_HEAD_SIZE) merge committed-token ingest
         # independently of the target's verify layout.
         self._merge_ingest_windows = merge_ingest_windows
-        # Resolve once during drafter construction so invalid values fail before serving.
         self._ingest_chunk = envs.VLLM_METAL_SPEC_INGEST_CHUNK
-        # Stateless RoPE/mask shims for the draft forward (one per layer). The
-        # real per-request offsets come from the paged context, so these carry
-        # no state — allocate once and reuse across steps, not per propose().
+        # Per-request offsets live in the paged context.
         self._offset_caches = [OffsetCache(0) for _ in range(num_layers)]
-        # Committed positions actually written into the draft cache, per
-        # request. Self-tracked so it only advances when we actually ran a
-        # forward pass; seeded from the scheduler's cache-hit boundary the
-        # first time a request is seen (see _make_decode_plan), so a
-        # resubmitted/shared prefix skips re-ingest (#482).
+        # Draft KV may trail the committed target prefix while K is zero.
         self._draft_seq_lens: dict[str, int] = {}
-        # Speculative KV written by past lookahead draft steps, per request:
-        # position -> (block_id, drafted token). Lets the next round's ingest
-        # skip re-ingesting accepted drafts whose KV the lookahead already
-        # wrote (#482 direction 2). Entries are replaced wholesale each time
-        # a request drafts, and survive non-drafting rounds in between --
-        # each position is re-validated against the current committed tokens
-        # and block table before use, so staleness can only cost performance,
-        # never correctness.
+        # Position to (physical block, token) from the last lookahead for each request.
         self._spec_kv_writes: dict[str, dict[int, tuple[int, int]]] = {}
-        # Scheduler-owned KV-cache group for committed tokens and lookahead.
-        # Unknown at construction time -- the engine decides kv_cache_config
-        # after weights load -- so bind_paged_cache() sets both once the
-        # shared storage exists.
         self._scheduler_group_index: int | None = None
         self._dims: DraftDims | None = None
         self._draft_model_name: str | None = None
-
-    # -- construction --------------------------------------------------------
 
     @classmethod
     def build(
@@ -344,8 +324,6 @@ class DraftModelProposer(NoOwnKVProposer):
             "max_model_len": self._max_model_len,
         }
 
-    # -- MetalProposer protocol ---------------------------------------------
-
     def needs_target_hidden_states(
         self,
         decode_segments: Any,
@@ -437,7 +415,6 @@ class DraftModelProposer(NoOwnKVProposer):
         def advance(
             tokens: mx.array, _hidden: None, step: int, active: Sequence[int]
         ) -> tuple[mx.array, None]:
-            # Submit the current step while building the next one.
             mx.async_eval(tokens)
             return self._draft_step(plans, tokens, step, active), None
 
@@ -478,8 +455,6 @@ class DraftModelProposer(NoOwnKVProposer):
             self._draft_seq_lens.pop(req_id, None)
             self._spec_kv_writes.pop(req_id, None)
 
-    # -- internals -----------------------------------------------------------
-
     def _prune_finished(self, request_states: Mapping[str, RequestState]) -> None:
         for req_id in set(self._context_limit_logged).difference(request_states):
             self._context_limit_logged.pop(req_id, None)
@@ -491,7 +466,6 @@ class DraftModelProposer(NoOwnKVProposer):
                 del self._spec_kv_writes[req_id]
 
     def _collect_draft_plans(self, ctx: ProposeContext) -> list[_DraftPlan]:
-        # All active rows ingest committed KV, including those with no drafts.
         limits: dict[str, int] = {}
         for req_id, state, limit in self._controller.draft_eligible_requests(ctx):
             input_len = len(state.token_ids) - 1
@@ -518,7 +492,6 @@ class DraftModelProposer(NoOwnKVProposer):
         for i, prefill in enumerate(ctx.prefill_reqs):
             limit = limits.get(prefill.req_id, 0)
             if limit:
-                # Ingest the first target output to predict the following token.
                 prefill = prefill._replace(
                     token_ids=[*prefill.token_ids, ctx.prefill_token_ids[i]]
                 )
@@ -544,17 +517,10 @@ class DraftModelProposer(NoOwnKVProposer):
             req_id, state.num_computed_tokens
         )
         if draft_seq_len >= committed_len:
-            # No newly committed tokens to ingest (should not happen for an
-            # accepted decode step); skip rather than emit an empty forward.
             return None
         assert self._scheduler_group_index is not None
         scheduler_block_ids = state.block_ids[self._scheduler_group_index]
-        # Skip the leading accepted drafts whose KV the previous round's
-        # lookahead steps already wrote (#482 direction 2); the walk stops at
-        # the first position whose recorded token or block no longer matches
-        # what is now committed. Capped one short of committed_len: the last
-        # committed token's row must still run (its logits predict this
-        # round's first draft token), so the ingest is never empty.
+        # Recompute the last committed row even on a KV hit. It predicts the first draft.
         draft_seq_len = min(
             self._speculative_kv_valid_through(
                 req_id,
@@ -588,11 +554,7 @@ class DraftModelProposer(NoOwnKVProposer):
     ) -> list[int]:
         """Select the contiguous prefill range missing from the draft KV."""
         if draft_seq_len < prefill.start_pos:
-            # K may have been zero for earlier prefill chunks. The packed
-            # continuation carries the full original prompt, allowing
-            # reconstruction before this chunk. Slice only through
-            # committed_len because the full prompt may also contain future,
-            # unscheduled prompt tokens.
+            # Earlier K=0 chunks may be missing. The full prompt can include unscheduled tokens.
             full_prompt_token_ids = prefill.full_prompt_token_ids
             if full_prompt_token_ids is None:
                 raise RuntimeError(
@@ -603,9 +565,7 @@ class DraftModelProposer(NoOwnKVProposer):
                 )
             catch_up_token_ids = list(full_prompt_token_ids)
             if committed_len > len(catch_up_token_ids):
-                # A final prefill plan includes the target's just-sampled
-                # output token after the prompt chunk (#721). Preserve it when
-                # rebuilding an ingest range that starts in an older chunk.
+                # The final chunk can also include the first sampled token (#721).
                 current_chunk_offset = len(catch_up_token_ids) - prefill.start_pos
                 catch_up_token_ids.extend(prefill.token_ids[current_chunk_offset:])
             ingest_tokens = catch_up_token_ids[draft_seq_len:committed_len]
@@ -671,18 +631,7 @@ class DraftModelProposer(NoOwnKVProposer):
         draft_seq_len: int,
         committed_len: int,
     ) -> int:
-        """First position in ``[draft_seq_len, committed_len)`` whose committed
-        KV is not already valid in the draft cache.
-
-        Consults the speculative-write ledger from the last round that
-        drafted this request. A position is skippable only when its committed
-        token equals the recorded drafted token AND the position still maps
-        to the same scheduler-owned committed block the speculative write
-        landed in; anything else (rejected draft, re-allocated block table,
-        no ledger) stops the walk, because the
-        ingest forward must be one contiguous range of positions whose KV is
-        valid up to its start.
-        """
+        """Reuse a contiguous KV prefix only while both token IDs and physical blocks match."""
         writes = self._spec_kv_writes.get(req_id)
         if not writes:
             return draft_seq_len
@@ -705,13 +654,7 @@ class DraftModelProposer(NoOwnKVProposer):
     def _ingest_and_draft_first(
         self, plans: list[_DraftPlan], offset_caches: list[OffsetCache]
     ) -> mx.array:
-        # The steady-state ingest (K+1 committed tokens per accepted round)
-        # rides the decode path as one single-query segment per token — the
-        # same shape the target's verify rows use. Submitting it as a prefill
-        # segment routes the whole forward to the tiled prefill kernel, which
-        # reads the entire context regardless of query size: ~70 ms vs ~11 ms
-        # per pass at an 8k prefix (#482, Problem 2). Large ingests (the
-        # first-propose catch-up) stay on the tiled path, where it wins.
+        # Use decode for short ingests to avoid scanning the whole context in tiled prefill (#482).
         if max(len(plan.ingest_tokens) for plan in plans) <= _DECODE_INGEST_MAX_TOKENS:
             packed: list[int] = []
             last_rows: list[int] = []
@@ -723,9 +666,7 @@ class DraftModelProposer(NoOwnKVProposer):
                 (plan.block_ids, plan.draft_seq_len, len(plan.ingest_tokens))
                 for plan in plans
             ]
-            # When the draft fits the window kernel, keep each plan's ingest as
-            # ONE merged segment so K/V block loads are shared across its rows;
-            # wider heads fall back to the expanded per-token layout.
+            # Merged windows share KV reads across queries.
             prepare_unified(
                 decode_specs,
                 [],
@@ -743,15 +684,7 @@ class DraftModelProposer(NoOwnKVProposer):
 
             return mx.argmax(last, axis=-1)
 
-        # Cold ingest: a fresh prefix re-ingests the whole prompt into the
-        # draft cache in one tiled prefill forward, stalling the engine for
-        # the full prompt length (#482, direction 3). Run it in chunks so
-        # each dispatch is bounded (default 1024 tokens, ~2 ms of draft-model
-        # work) and the logits peak allocation scales with the chunk, not the
-        # prompt. The chunk start maps to draft position
-        # ``draft_seq_len + start``, and the final row of each plan's last
-        # chunk is the last ingested token, whose logits predict the plan's
-        # first draft token — identical to the single-forward path.
+        # Chunk long prefills to bound dispatch time and peak logits memory.
         max_len = max(len(plan.ingest_tokens) for plan in plans)
         chunk_size = self._ingest_chunk
         if chunk_size <= 0:

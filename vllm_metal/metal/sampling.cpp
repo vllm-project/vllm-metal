@@ -143,8 +143,7 @@ class StopMaskPrimitive : public Primitive {
     auto& device = metal::device(stream().device);
     auto* lib = device.get_library("sampling_kern");
     auto& enc = metal::get_command_encoder(stream());
-    // The sampler consumes these rows. Bind the result so later draws
-    // depend on the writes even when the runner still holds the step buffer.
+    // Alias the input even when the runner retains the step buffer.
     out.copy_shared_buffer(logits);
     auto name = "mask_stops_" + dtype_to_metal(logits.dtype());
     enc.set_compute_pipeline_state(device.get_kernel(name, lib, name, {}));
@@ -175,7 +174,7 @@ StopTokenMask make_stop_token_mask(const std::vector<StopSpan>& spans) {
       throw std::invalid_argument("expected ordered, disjoint, nonempty stop spans");
     end = first + count;
     width = std::max(width, count);
-    // Grammar restore counts distinct finite stop columns in each span.
+    // Duplicate IDs would overcount blocked vocabulary columns.
     int offset = static_cast<int>(tokens.size());
     tokens.insert(tokens.end(), ids.begin(), ids.end());
     auto begin = tokens.begin() + offset;

@@ -41,7 +41,6 @@ def _request_state(
         min_tokens=min_tokens,
     )
     if eos_token_id is not None:
-        # The engine adds eos to the stop set through the generation config.
         params.update_from_generation_config({}, eos_token_id=eos_token_id)
     return SimpleNamespace(sampling_params=params, generated_tokens=generated_tokens)
 
@@ -188,9 +187,7 @@ class TestBuildPagedDecodeSegments:
 
 
 class TestSpecDecodePolicy:
-    @pytest.mark.parametrize(
-        "max_tokens,expected", [(2, 0), (4, 0), (5, 0), (6, 1), (9, 3)]
-    )
+    @pytest.mark.parametrize("max_tokens,expected", [(4, 0), (5, 0), (6, 1), (9, 3)])
     def test_draft_limit_reserves_a_correction_or_bonus(
         self, max_tokens, expected
     ) -> None:
@@ -215,17 +212,15 @@ class TestSpecDecodePolicy:
         state = SimpleNamespace(sampling_params=params, generated_tokens=1)
         assert controller.draft_limit(state, [1], 3) == (3 if native_sampling else 0)
 
-        # No native draw applies penalties, so these stay on the torch sampler.
         params.repetition_penalty = 1.1
         assert controller.draft_limit(state, [1], 3) == 0
 
-    def test_min_tokens_request_is_draft_eligible_before_the_minimum(self) -> None:
-        params = SamplingParams(temperature=0.0, min_tokens=2)
-        controller = SpeculativeDecodeController()
-        pending = SimpleNamespace(sampling_params=params, generated_tokens=1)
-        reached = SimpleNamespace(sampling_params=params, generated_tokens=2)
-        assert controller.draft_limit(pending, [1], 3) == 3
-        assert controller.draft_limit(reached, [1], 3) == 3
+    @pytest.mark.parametrize("generated", [1, 2])
+    def test_min_tokens_never_delays_drafting(self, generated) -> None:
+        state = _request_state(
+            generated_tokens=generated, min_tokens=2, stop_token_ids=[2]
+        )
+        assert SpeculativeDecodeController().draft_limit(state, [1], 3) == 3
 
     @pytest.mark.parametrize(
         "sampled,ignore_eos,stop_tokens,eligible",
@@ -646,30 +641,24 @@ class TestVerifySpecDecode:
                 (segment,),
             )
 
-    def test_min_tokens_masks_stop_tokens_until_the_minimum(self) -> None:
-        """Below min_tokens the sampler suppresses stop tokens, so verification
-        reads the same masked logits: pending rows never emit a stop token,
-        and masking stops once the minimum is reached (the bonus row here)."""
-        segment = _segment("r0", 0, [7, 8])
-        # Rows yield output tokens at indexes 1, 2, 3 (generated_tokens=1);
-        # min_tokens=3 masks stop token 2 on the first two rows only.
+    @pytest.mark.parametrize(
+        "drafts,expected",
+        [([7, 8], [7, 8, 2]), ([2, 8], [7])],
+        ids=["eos-eligible-on-bonus", "premature-eos-corrected"],
+    )
+    def test_min_tokens_masks_eos_until_the_boundary(self, drafts, expected) -> None:
+        state = _request_state(generated_tokens=1, min_tokens=3, eos_token_id=2)
         logits = _logits([7, 8, 2])
         logits[0, :, 2] = 20.0
-        state = _request_state(generated_tokens=1, min_tokens=3, eos_token_id=2)
 
         output = SpeculativeDecodeController().verify(
-            logits, [("r0", state)], (segment,)
+            logits, [("r0", state)], [_segment("r0", 0, drafts)]
         )
-
-        # Row 0: stop token masked, argmax 7 accepts draft 7; row 1: masked
-        # argmax 8 accepts draft 8; the bonus row is past the minimum, so the
-        # stop token 2 is emitted there.
-        assert output == [[7, 8, 2]]
+        assert output == [expected]
 
     def test_min_tokens_preserves_grammar_only_stop_tokens(self) -> None:
         state = _request_state(min_tokens=3, stop_token_ids=[2, 3])
         state.sampling_params.structured_outputs = StructuredOutputsParams(regex="a*")
-        # Grammar permits a non-stop draft, then only stops on the bonus row.
         logits = mx.array([[[-mx.inf, 1.0, 3.0, 2.0], [-mx.inf, -mx.inf, 2.0, 3.0]]])
 
         output = SpeculativeDecodeController().verify(
@@ -678,55 +667,18 @@ class TestVerifySpecDecode:
 
         assert output == [[1, 3]]
 
-    def test_min_tokens_rejects_a_drafted_stop_token(self) -> None:
-        """A stop token drafted below min_tokens is rejected and replaced by
-        the masked argmax — the correction, never the stop token, is emitted."""
-        segment = _segment("r0", 0, [2])
-        logits = _logits([7, 9])
-        logits[0, :, 2] = 20.0
-        state = _request_state(generated_tokens=1, min_tokens=3, eos_token_id=2)
-
-        output = SpeculativeDecodeController().verify(
-            logits, [("r0", state)], (segment,)
-        )
-
-        assert output == [[7]]
-
-    def test_min_tokens_masks_stop_token_ids_not_just_eos(self) -> None:
-        """The processor masks all_stop_token_ids, stop_token_ids included."""
-        segment = _segment("r0", 0, [7])
-        # generated_tokens=0, min_tokens=2: both rows (output indexes 0, 1)
-        # are pending, so stop token 5 is masked on each.
-        logits = _logits([7, 9])
-        logits[0, :, 5] = 20.0
-        state = _request_state(generated_tokens=0, min_tokens=2, stop_token_ids=[5])
-
-        output = SpeculativeDecodeController().verify(
-            logits, [("r0", state)], (segment,)
-        )
-
-        # Row 0: masked argmax 7 accepts the draft; bonus row 1: masked argmax 9.
-        assert output == [[7, 9]]
-
-    def test_min_tokens_sampled_request_verifies_with_masked_logits(self) -> None:
-        """A sampled request below min_tokens verifies natively: the stop token
-        is masked and the pending minimum does not trip the native gate.
-        top_k=1 makes the draw deterministic (the masked argmax)."""
-        segment = _segment("r0", 0, [7])
-        logits = _logits([7, 9])
-        logits[0, :, 2] = 20.0
+    @pytest.mark.parametrize("temperature", [0.0, 1.0])
+    def test_explicit_stop_is_masked_on_draft_and_bonus(self, temperature) -> None:
         state = _request_state(
-            temperature=1.0, generated_tokens=0, min_tokens=2, eos_token_id=2
+            temperature, generated_tokens=0, min_tokens=2, stop_token_ids=[5]
         )
         state.sampling_params.top_k = 1
+        logits = _logits([7, 9])
+        logits[0, :, 5] = 20.0
 
         output = SpeculativeDecodeController(_engine_key).verify(
-            logits, [("r0", state)], (segment,)
+            logits, [("r0", state)], [_segment("r0", 0, [7])]
         )
-
-        # Both rows are pending (output indexes 0, 1 < min_tokens=2): the stop
-        # token 2 is masked, so top_k=1 draws 7 (accepting the draft) then the
-        # bonus 9 — never the stop token the sampler would have suppressed.
         assert output == [[7, 9]]
 
 

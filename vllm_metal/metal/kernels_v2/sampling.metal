@@ -90,11 +90,16 @@ kernel void gumbel_sample(
     }
 }
 
-// A span covers just the pending prefix of one request's logits window.
-// One SIMD group handles one row. The common path touches only the stop IDs.
+struct StopWindow {
+    int first_row;
+    int row_count;
+    int id_offset;
+    int signed_count;  // Negative when a grammar can leave only stops.
+};
+
 #define MASK_STOPS_ARGS(T) \
     device T* logits [[buffer(0)]], \
-    const device int4* spans [[buffer(1)]], \
+    const device StopWindow* spans [[buffer(1)]], \
     const device int* ids [[buffer(2)]], \
     constant uint& vocab [[buffer(3)]], \
     uint2 group [[threadgroup_position_in_grid]], \
@@ -102,15 +107,13 @@ kernel void gumbel_sample(
 
 template <typename T>
 kernel void mask_stops(MASK_STOPS_ARGS(T)) {
-    int4 span = spans[group.x];  // first row, width, ID offset, signed count
-    if (group.y >= uint(span.y)) return;
-    device T* row = logits + size_t(uint(span.x) + group.y) * vocab;
-    const device int* stops = ids + span.z;
-    uint count = abs(span.w);
+    StopWindow span = spans[group.x];
+    if (group.y >= uint(span.row_count)) return;
+    device T* row = logits + size_t(uint(span.first_row) + group.y) * vocab;
+    const device int* stops = ids + span.id_offset;
+    uint count = abs(span.signed_count);
     bool restore = false;
-    if (span.w < 0) {
-        // A grammar may leave only stops. Count before overwriting so the
-        // finite stop scores can stay in place without a second scatter.
+    if (span.signed_count < 0) {
         uint available = 0;
         for (uint i = lane; i < vocab; i += 32)
             available += float(row[i]) != -INFINITY;

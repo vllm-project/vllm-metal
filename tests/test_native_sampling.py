@@ -49,49 +49,13 @@ def _random_params(**overrides) -> SamplingParams:
 
 
 class TestNativeSamplingEligibility:
-    def test_plain_temperature_top_k_top_p_batch_is_eligible(self) -> None:
+    def test_mixed_filters_and_seeds_can_share_a_native_draw(self) -> None:
         params = [
-            _random_params(temperature=0.7),
-            _random_params(temperature=1.0),
+            _random_params(temperature=0.0),
+            _random_params(seed=7, min_p=0.1),
+            _random_params(temperature=1.0, top_k=40, top_p=0.8, logprob_token_ids=[]),
         ]
-
-        assert NativeSamplingPlan.select(params)
-
-    def test_empty_specific_token_list_is_eligible(self) -> None:
-        assert NativeSamplingPlan.select([_random_params(logprob_token_ids=[])])
-
-    @pytest.mark.parametrize(
-        ("label", "params_list"),
-        [
-            ("greedy request", [_random_params(temperature=0.0)]),
-            (
-                "mixed greedy and random",
-                [_random_params(), _random_params(temperature=0.0)],
-            ),
-            (
-                "mixed top_k",
-                [_random_params(top_k=20), _random_params(top_k=40)],
-            ),
-            (
-                "mixed top_p",
-                [_random_params(top_p=0.95), _random_params(top_p=0.8)],
-            ),
-            (
-                "mixed min_p",
-                [_random_params(min_p=0.1), _random_params(min_p=0.0)],
-            ),
-            (
-                "seeded request",
-                [_random_params(seed=7), _random_params()],
-            ),
-        ],
-    )
-    def test_per_row_masks_keep_mixed_batches_eligible(
-        self, label, params_list
-    ) -> None:
-        """Masks are per row: one request must never push the whole batch
-        onto the torch sampler (that serialises every decode step)."""
-        assert NativeSamplingPlan.select(params_list)
+        assert NativeSamplingPlan.select(params, lambda: mx.random.key(0))
 
     @pytest.mark.parametrize(
         "overrides",
@@ -108,16 +72,16 @@ class TestNativeSamplingEligibility:
     @pytest.mark.parametrize("temperature", [0.0, 0.7])
     def test_unsupported_options_fall_back(self, temperature, overrides) -> None:
         params = SamplingParams(temperature=temperature, **overrides)
-        assert not NativeSamplingPlan.select([params])
+        assert not NativeSamplingPlan.supports(params, allow_random=True)
 
     def test_empty_batch_has_no_plan(self) -> None:
-        assert not NativeSamplingPlan.select([])
+        assert not NativeSamplingPlan.select([], None)
 
     @pytest.mark.parametrize("temperature", [0.0, 0.7])
     def test_bad_words_fall_back(self, temperature) -> None:
         params = SamplingParams(temperature=temperature)
         params._bad_words_token_ids = [[99]]
-        assert not NativeSamplingPlan.select([params])
+        assert not NativeSamplingPlan.supports(params, allow_random=True)
 
 
 def test_duplicate_stop_ids_do_not_restore_a_blocked_grammar_token() -> None:
@@ -538,7 +502,6 @@ class TestMlxRandomTokens:
             _random_params(temperature=1.5, top_k=4, top_p=1.0),
             _random_params(temperature=2.0, top_k=0, top_p=1.0),
         ]
-        assert NativeSamplingPlan.select(params)
 
         greedy_row, narrow_row, wide_row = set(), set(), set()
         key = mx.random.key(1)

@@ -426,9 +426,7 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     _assert_entries(storage, [0, 1], k_a, v_a)
 
 
-def test_min_tokens_masks_stop_tokens_in_drafts() -> None:
-    """Below min_tokens the drafter masks stop tokens like the sampler does,
-    so verification never has to reject a stop token the target suppressed."""
+def test_draft_stop_mask_tracks_remaining_rows_until_the_minimum() -> None:
     drafter = _drafter()
     preferred = mx.zeros((VOCAB_SIZE,))
     preferred[5] = 10.0
@@ -453,7 +451,6 @@ def test_min_tokens_masks_stop_tokens_in_drafts() -> None:
         )
     )
 
-    # r0 moves to row zero on step two, then reaches its minimum on step three.
     assert _drafts_of(out) == {"short": [5], "r0": [7, 7, 5]}
 
 

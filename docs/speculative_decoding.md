@@ -135,11 +135,10 @@ Follow the upstream [draft-model guide](https://docs.vllm.ai/en/latest/features/
 for configuration details. The draft must use the target vocabulary and full
 attention. Sliding-window and hybrid draft models are rejected at startup.
 Its committed KV and speculative lookahead share the Metal KV memory budget
-with the target. The scheduler allocates both; no separate draft scratch pool
-is reserved. The runner shortens the draft to fit the smaller of the draft
-model's context limit and the engine's final target context limit. When no
-draft token fits, the engine logs the request and effective limit once and
-continues with target-only decoding. Steps with K=0 do not trigger this message.
+with the target. The scheduler allocates both. The runner shortens drafts
+to fit both models' context limits. If the draft model runs out of context
+while the target can still generate, the engine logs the fallback once per
+request and continues with the target alone. Steps with K=0 skip this check.
 
 For benchmark diagnostics, read one statistics snapshot per worker. The RPC
 returns a list with one entry per worker (`None` for non-draft-model workers):

@@ -270,8 +270,9 @@ def test_paged_dspark_matches_mlx_vlm_reference(tiny_inkling2_pair):
             np.testing.assert_array_equal(got, want)
 
 
-def test_request_without_full_block_room_stays_target_only(tiny_inkling2_pair):
-    """Inkling 2 drafts every trained block slot, even for a narrower K."""
+def test_rows_without_block_room_do_not_inflate_the_projection(
+    tiny_inkling2_pair, monkeypatch
+):
     raw, target, draft = tiny_inkling2_pair
     cfg = draft.config
     proposer = BlockDraftProposer(
@@ -280,7 +281,16 @@ def test_request_without_full_block_room_stays_target_only(tiny_inkling2_pair):
         controller=SpeculativeDecodeController(),
     )
     num_groups = bind_to_inkling2_groups(proposer, raw, torch.bfloat16)
-    # 60 + K + 1 fits max_model_len=64, but the 6-slot block does not.
+    lm_head = target.lm_head
+    projected = 0
+
+    def project(x):
+        nonlocal projected
+        projected += x.size // x.shape[-1]
+        return lm_head(x)
+
+    monkeypatch.setattr(target, "lm_head", project)
+    # The six-slot block cannot fit r0's four remaining positions.
     proposed = propose_after_prefixes(
         proposer,
         num_groups,
@@ -290,8 +300,8 @@ def test_request_without_full_block_room_stays_target_only(tiny_inkling2_pair):
         draft_caps={"r1": 1},
     )
     assert proposed is not None and proposed.req_ids == ["r1"]
-    # The rejected request must not trigger a second Markov step for r1.
-    assert proposed._tokens.shape == (1, 1)
+    assert len(proposed.draft_token_ids[0]) == 1
+    assert projected == 1
 
 
 def test_vllm_dspark_config_reserves_full_block_lookahead():

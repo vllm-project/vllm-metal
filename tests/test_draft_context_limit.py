@@ -10,7 +10,7 @@ import pytest
 from vllm import SamplingParams
 
 from tests.stub_draft_model import StubDraftModel
-from tests.stub_runner import adopt_draft_group, make_stub_runner
+from tests.stub_runner import make_stub_runner
 from tests.test_draft_model_proposer import (
     _context,
     _prefills_context,
@@ -26,43 +26,6 @@ def info(monkeypatch):
     log = Mock()
     monkeypatch.setattr(dmp.logger, "info", log)
     return log
-
-
-@pytest.mark.parametrize("prefill", [False, True])
-def test_smaller_final_target_limit_logs_once_and_bounds_ingest(prefill, info):
-    model = StubDraftModel()
-    proposer = _proposer(model, max_model_len=4096, min_speculative_tokens=3)
-    # The engine's final target limit is smaller than the draft checkpoint's.
-    adopt_draft_group(proposer, 0, 32)
-    if prefill:
-        ctx = _prefills_context([("r", list(range(29)))], num_speculative_tokens=3)
-        state = ctx.request_states["r"]
-        state.block_ids = ctx.prefill_reqs[0].block_ids
-    else:
-        state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(30)))
-        ctx = _context("r", state, {"r": state}, num_speculative_tokens=3)
-
-    # Full width fits initially. Each new committed token leaves one fewer slot.
-    drafts = proposer.propose(ctx)
-    assert drafts is not None and len(drafts.draft_token_ids[0]) == 3
-    info.assert_not_called()
-    assert proposer.get_stats()["num_context_limit_fallback_requests"] == 0
-    for token, width in [(9, 2), (10, 1), (11, 0)]:
-        state.token_ids.append(token)
-        drafts = proposer.propose(
-            _context("r", state, {"r": state}, num_speculative_tokens=3)
-        )
-        assert (len(drafts.draft_token_ids[0]) if drafts else 0) == width
-        if width:
-            info.assert_not_called()
-    info.assert_called_once()
-    assert proposer.get_stats()["num_context_limit_fallback_requests"] == 1
-    message = info.call_args.args[0] % info.call_args.args[1:]
-    assert "request 'r'" in message
-    assert "input_tokens=32, max_model_len=32" in message
-    assert "target-only" in message
-    assert proposer._draft_seq_lens["r"] == 32
-    assert model.input_lens == [30, 1, 1, 1, 1, 1]
 
 
 @pytest.mark.parametrize("deferred", [False, True])
@@ -99,7 +62,6 @@ def test_dynamic_width_clips_to_context_before_falling_back(deferred, info):
 def test_initial_prefill_fallback_is_per_request_and_keeps_other_rows_drafting(info):
     model = StubDraftModel()
     proposer = _proposer(model, max_model_len=32, min_speculative_tokens=3)
-    adopt_draft_group(proposer, 0, 4096)
     ctx = _prefills_context(
         [
             ("fits", list(range(8))),

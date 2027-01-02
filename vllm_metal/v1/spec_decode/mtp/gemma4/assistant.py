@@ -100,11 +100,7 @@ class Gemma4MTPAssistantRuntime:
         embed_target_tokens: Callable[[mx.array], mx.array],
         limits: Sequence[int],
     ) -> mx.array:
-        """Keep each request's target KV fixed across draft steps.
-
-        The assistant reads the target's KV without appending to it. Each
-        step embeds the previous token with the target's embedding table.
-        """
+        """Each draft step reads the same target KV and embeds the preceding token."""
         sharing = self.kv_sharing
         if sharing is None:
             raise RuntimeError("Gemma4 MTP assistant requires target KV sharing")
@@ -113,8 +109,7 @@ class Gemma4MTPAssistantRuntime:
             target_hidden_states, [s.target_hidden_row for s in seeds]
         )
         ids = mx.array([s.token_id for s in seeds], dtype=mx.int32)
-        # Active rows only leave the batch. Rebind their shared KV when
-        # the batch shrinks, keeping the same context on uniform steps.
+        # Active rows can only drop out, so equal sizes imply identical KV bindings.
         context_size = 0
 
         def advance(

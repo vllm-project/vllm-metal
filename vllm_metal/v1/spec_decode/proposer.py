@@ -60,12 +60,7 @@ class CommittedSpan:
 
 @dataclass(frozen=True, slots=True)
 class ProposeContext:
-    """Per-step state a proposer may consume to draft the next tokens.
-
-    Carries everything computed during target sampling that a drafter needs.
-    Long-lived collaborators (models, caches, the assistant runtime) are held
-    by the proposer implementation itself, not here.
-    """
+    """Target rows and committed tokens available to the next draft."""
 
     target_hidden_states: mx.array | None
     decode_reqs: Sequence[tuple[str, RequestState]]
@@ -78,11 +73,7 @@ class ProposeContext:
     cu_seqlens: Sequence[int]
     num_decode_segments: int
     num_speculative_tokens: int
-    # Request ids the scheduler finished this step. vLLM can hand a finished
-    # id straight back out to a new request in the same step, so a proposer
-    # that keeps its own per-request state must clear against this, not
-    # against absence from request_states (which the new request repopulates
-    # under the same id).
+    # vLLM may reissue a finished ID in this same step. Clear old state first.
     finished_req_ids: set[str]
     target_aux_hidden_states: tuple[mx.array, ...] = ()
     # Hybrid targets cap the next verification span at a state checkpoint.
@@ -167,7 +158,7 @@ def draft_autoregressive[H: (mx.array, None)](
 
 
 class PendingDraftTokens:
-    """Submit a GPU proposal now and read it once at the runner hand-off."""
+    """Schedule a device proposal and materialize it once at handoff."""
 
     def __init__(
         self,
@@ -235,22 +226,11 @@ class MetalProposer(Protocol):
         group_index: Sequence[int],
         max_model_len: int,
     ) -> None:
-        """Attach the scheduler-owned KV pool for the proposer's own layers.
-
-        ``group_index`` lists the scheduler cache groups of those layers in
-        layer order. Called only when :meth:`kv_specs` reported a non-empty
-        set; no-op otherwise.
-        """
+        """Attach the scheduler's draft KV pool, if any."""
         ...
 
     def profile_warmup(self, runner: MetalModelRunner, tokens: mx.array) -> None:
-        """Materialize the proposer's own allocations during memory profiling.
-
-        No-op for proposers whose memory is already covered by the target's
-        warmup; a proposer that builds extra buffers on first use (DFlash's
-        captured-feature projection and block drafting) realizes them here so
-        the profile sees them.
-        """
+        """Include proposer allocations in the runner's memory profile."""
         ...
 
 

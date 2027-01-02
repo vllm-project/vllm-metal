@@ -1841,7 +1841,6 @@ class MetalModelRunner:
         logits_cu_seqlens = paged_state.logits_cu_seqlens
         decode_segments = paged_state.decode_segments
         num_decode_segments = len(decode_segments)
-        num_decode_tokens = paged_state.num_decode_tokens
         mm_prefill_deltas = paged_state.mm_prefill_deltas
         has_scheduled_drafts = any(
             segment.draft_token_ids for segment in decode_segments
@@ -1871,7 +1870,6 @@ class MetalModelRunner:
                 batch.set_output(entry.output_idx, [], None, pooler_output)
             return batch, scheduler_output
 
-        # Score raw prompt rows before the sampler consumes the logits.
         self._gather_prefill_prompt_logprobs(
             batch, prefill_reqs, logits, logits_cu_seqlens, num_decode_segments
         )
@@ -1912,8 +1910,6 @@ class MetalModelRunner:
 
         # ---- sample tokens ----
         vocab_size = self._vocab_size
-        # Drafted rows sample in the verifier below. This key serves the plain
-        # decode rows and completed prefills.
         next_native_rng_key = (
             self._next_native_sample_key
             if self._native_sampling_enabled
@@ -1973,7 +1969,6 @@ class MetalModelRunner:
             decode_result = sample_decode_tokens(
                 logits,
                 decode_reqs,
-                num_decode_tokens,
                 self._sampler,
                 vocab_size=vocab_size,
                 next_native_rng_key=next_native_rng_key,
@@ -3230,9 +3225,7 @@ class MetalModelRunner:
             ),
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
         )
-        # Submit now: the token buffer is scheduled right after this step's
-        # forward and ahead of the next step's encode, so the deferred
-        # resolve is a pure wait on already-queued GPU work.
+        # Queue the draw before encoding the next forward.
         mx.async_eval(tokens)
 
         entries: list[PendingBackfillEntry] = []

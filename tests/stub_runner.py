@@ -787,13 +787,3 @@ def make_mla_runtime(*, num_layers, latent_dim, num_blocks, block_size, dtype):
         dtype=dtype,
     )
     return runtime
-
-
-def adopt_draft_group(proposer, group_index, target_max_model_len):
-    """Hand a draft proposer its scheduler group without a storage bind.
-
-    Serving resolves both inside ``bind_paged_cache``; proposer unit fixtures
-    wire their own caches and only need the group and context limit.
-    """
-    proposer._scheduler_group_index = group_index
-    proposer._max_model_len = min(proposer._max_model_len, target_max_model_len)

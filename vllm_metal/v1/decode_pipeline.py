@@ -1,30 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""One-step-ahead decode pipelining for the Metal model runner.
+"""Overlap the current draw with submission of the next decode step.
 
-Fully serial decode pays graph build + ``mx.async_eval`` encode while the GPU
-idles, then blocks on the sampling eval while the CPU idles. This module
-defers the sampling sync one step, the same overlap mlx_lm's generate loop
-uses: step ``k`` submits a lazy sample over its logits (greedy argmax, or a
-native temperature/top-k/top-p graph when ``VLLM_METAL_NATIVE_SAMPLING``
-admits the batch) and returns an
-:class:`AsyncModelRunnerOutput`; step ``k+1`` builds its graph with the lazy
-sampled tokens as decode input (a device gather, no host round-trip) while
-the GPU still executes step ``k``; the engine's deferred ``get_output()``
-then resolves step ``k`` with a pure wait.
-
-Invariants the runner must keep (pinned by tests):
-
-- ``submit()`` happens only on gate-eligible steps: pure decode, batch-wide
-  native greedy or native random sampling (including seeded requests), no
-  spec/structured-output/pooling/PP work or encoder inputs in flight.
-- All value-independent bookkeeping (placeholder append, ``generated_tokens``,
-  seq-len advance) is done by the runner BEFORE ``submit()``; ``resolve()``
-  only backfills token values through direct ``RequestState`` references and
-  never touches runner-owned dicts (a request evicted between submit and
-  resolve must not be re-inserted).
-- Any ineligible step calls ``begin_step()`` first, which resolves the
-  pending step before the runner mutates request state, so the synchronous
-  path never observes a ``PENDING_TOKEN_PLACEHOLDER``.
+The runner advances lengths at submit. Resolution only replaces placeholders
+on the original requests, which may already have been evicted.
 """
 
 from __future__ import annotations
@@ -46,9 +24,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Appended to ``RequestState.token_ids`` at submit time and backfilled at
-# resolve time. Legal token ids are non-negative, so a leaked placeholder is
-# detectable everywhere it could surface.
 PENDING_TOKEN_PLACEHOLDER: Final[int] = -1
 
 
@@ -73,9 +48,7 @@ class RunnerCapabilities:
             (self.is_pooling, "pooling model"),
             (self.pp_active, "pipeline parallelism"),
             (self.spec_decode_configured, "speculative decode"),
-            # Positive check: the pipeline's pending-step state assumes the
-            # in-process uniproc executor's single-threaded output ordering;
-            # mp/ray/custom executors do not share that contract.
+            # Pending outputs require the uniproc executor's single-threaded ordering.
             (not self.uniproc_executor, "non-uniproc executor"),
         )
         for blocked, reason in blockers:
@@ -95,9 +68,7 @@ class SchedulerStepShape:
     has_spec_tokens: bool
     has_structured_output: bool
     native_sampling: bool
-    # Decode-phase membership of this step: the pipeline cross-checks it
-    # against its pending rows (a cached request can re-enter after being
-    # absent from the previous step and then has no pending row).
+    # A returning request can lack a pending row even when its KV is cached.
     decode_req_ids: tuple[str, ...]
 
     def block_reason(self) -> str | None:
@@ -130,8 +101,6 @@ class PendingBackfillEntry:
     """Where one deferred token value lands once resolved."""
 
     req_id: str
-    # Direct reference: backfill must work even after the runner evicted the
-    # request from its dicts (resolve never re-inserts runner state).
     state: RequestState
     row: int
     token_index: int
@@ -173,12 +142,7 @@ class MetalAsyncModelRunnerOutput(AsyncModelRunnerOutput):
 
 
 class DecodePipeline:
-    """Owner of one-step-ahead decode pipeline state and policy.
-
-    Holds at most one pending step: ``submit()`` resolves the previous
-    pending step first (the engine pops its ``AsyncModelRunnerOutput`` only
-    after the next step was submitted, so resolution is cached until then).
-    """
+    """Hold one pending draw and one resolved output awaiting collection."""
 
     def __init__(
         self,
@@ -255,13 +219,7 @@ class DecodePipeline:
     def assemble_decode_input_ids(
         self, decode_segments: Sequence[PagedDecodeSegment]
     ) -> mx.array | None:
-        """Build the decode input row from the pending lazy tokens.
-
-        Returns ``None`` when there is no pending step or the current step is
-        ineligible — the caller then assembles host token ids as before. On an
-        eligible step with a pending predecessor, every decode segment must map
-        to a pending row (the gate guarantees membership can only shrink).
-        """
+        """Return pending tokens in decode order, or None to use host inputs."""
         pending = self._pending
         if pending is None or not self._step_eligible or not decode_segments:
             return None

@@ -49,13 +49,7 @@ class _SpecDecodeRequestStateLike(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class PagedDecodeSegment:
-    """Logits-row metadata for one paged decode request.
-
-    ``input_token_ids`` is the target-model verification span:
-    ``[last_token, *draft_token_ids]``. Each input token produces one logits
-    row; draft rows verify scheduled draft tokens, and the final row is the
-    bonus token if all drafts are accepted.
-    """
+    """Each row predicts a draft token or the final bonus from [last_token, *drafts]."""
 
     req_id: str
     input_token_ids: tuple[int, ...]
@@ -77,11 +71,7 @@ class PagedDecodeSegment:
 
 
 class SpeculativeDecodeController:
-    """Owns Metal's current target-side speculative decode contract.
-
-    ``next_native_rng_key`` is the runner's native sampling key source. Without
-    one, native sampling is off and only greedy requests are drafted.
-    """
+    """Without an RNG key source only greedy requests can draft."""
 
     def __init__(
         self, next_native_rng_key: Callable[[], mx.array] | None = None
@@ -219,11 +209,7 @@ class SpeculativeDecodeController:
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
         decode_segments: Sequence[PagedDecodeSegment],
     ) -> list[list[int]]:
-        """Consume the target rows in each window and accept matching drafts.
-
-        Every returned token is the target's own sample for its position, so
-        drafting does not bias a request's output.
-        """
+        """Return matching target draws through the first correction or bonus."""
         if len(decode_reqs) != len(decode_segments):
             raise ValueError("decode_reqs and decode_segments must have equal length")
 
@@ -239,13 +225,12 @@ class SpeculativeDecodeController:
 
         plan = NativeSamplingPlan.select(
             [state.sampling_params for _, state in decode_reqs],
-            allow_random=self._next_native_rng_key is not None,
+            self._next_native_rng_key,
         )
         if plan is None:
             raise NotImplementedError(_UNSUPPORTED_SAMPLING)
 
-        # Slice whole windows when adjacent. Only gaps left by undrafted
-        # requests need a gather and an explicit list of row indices.
+        # Undrafted requests can leave gaps between verification windows.
         first = decode_segments[0].start_row
         widths = [segment.num_query_tokens for segment in decode_segments]
         end = first
@@ -263,7 +248,6 @@ class SpeculativeDecodeController:
             packed = logits[0, first:end]
         target_tokens = plan.sample(
             packed,
-            next_native_rng_key=self._next_native_rng_key,
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
             row_counts=widths,
         )
@@ -292,8 +276,7 @@ class SpeculativeDecodeController:
         limit: int,
     ) -> int:
         params = state.sampling_params
-        # vLLM resolves max_tokens before scheduling. Reserve one output
-        # for the next correction or bonus token.
+        # vLLM resolves max_tokens before scheduling. Reserve one correction or bonus.
         remaining = cast(int, params.max_tokens) - state.generated_tokens
         limit = min(limit, remaining - 1)
         if limit <= 0:

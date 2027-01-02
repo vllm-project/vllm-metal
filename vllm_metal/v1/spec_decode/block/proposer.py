@@ -446,10 +446,6 @@ class BlockDraftProposer:
             )
         mx.eval(head.extract_tokens(decoded))
 
-    def _compile_draft(self, width: int) -> DraftForward:
-        assert self.cache is not None
-        return self.cache.compile_tokens(num_draft_tokens=width)
-
     def propose(self, ctx: ProposeContext) -> PendingDraftTokens | None:
         cache = self.cache
         if cache is None:
@@ -480,10 +476,7 @@ class BlockDraftProposer:
             end = min(span.end_pos, cache.max_model_len)
             if start >= end:
                 continue
-            # New/resumed prefills start at the scheduler's reconciled cache
-            # hit, which covers draft layers too. Only this first span may
-            # adopt existing coverage; later gaps must still fail. Cleanup
-            # discards request metadata, not scheduler-owned cached pages.
+            # Only the first span may adopt a scheduler prefix hit for the draft layers.
             initial_end = start if span.is_prefill and self.enable_prefix_caching else 0
             if start != self._valid_ends.get(req_id, initial_end):
                 raise RuntimeError(
@@ -497,7 +490,6 @@ class BlockDraftProposer:
             last_rows[req_id] = row_end - 1
 
         if spans:
-            # The committed slices are ordered and do not overlap.
             committed_row_count = sum(row_count for _, _, row_count in spans)
             committed_features: Sequence[mx.array] = features
 
@@ -510,8 +502,6 @@ class BlockDraftProposer:
             cache.write_context(committed_features, spans)
             self._valid_ends.update(updates)
 
-        # A block runs at one width. Choose it from the actual budgets before
-        # checking which rows can hold that rectangular block.
         candidates = []
         for req_id, state, limit in self.controller.draft_eligible_requests(ctx):
             if state.sampling_params.structured_outputs is not None:
@@ -522,9 +512,9 @@ class BlockDraftProposer:
             if limit > 0:
                 candidates.append((req_id, state, end, limit))
 
-        widest = max((limit for _, _, _, limit in candidates), default=0)
-        # Fixed-width heads still issue their entire block for a short prefix.
-        required = self.spec.head.block_width(widest) if widest else 0
+        candidate_width = max((limit for _, _, _, limit in candidates), default=0)
+        # Fixed-width heads need room for the full block even for one draft.
+        required = self.spec.head.block_width(candidate_width) if candidate_width else 0
         req_ids, anchors, rows, limits, anchor_row_ids = [], [], [], [], []
         for req_id, state, end, limit in candidates:
             if end + required > cache.max_model_len:
@@ -543,10 +533,9 @@ class BlockDraftProposer:
             if spans:
                 mx.async_eval(*cache.storage.buffers)
             return None
-        # A fixed-width head can drop the request with the largest budget.
         width = max(limits)
         if width not in self._drafts:
-            self._drafts[width] = self._compile_draft(width)
+            self._drafts[width] = cache.compile_tokens(num_draft_tokens=width)
         anchor_array = mx.array(anchors, dtype=mx.int32)
         if self.spec.head.needs_anchor_features:
             indices = mx.array(anchor_row_ids, dtype=mx.int32)

@@ -42,6 +42,25 @@ def proposer(request):
     return proposer
 
 
+@pytest.fixture
+def draft_batches(proposer, monkeypatch):
+    """Record work submitted to the paged model, before per-request truncation."""
+    batches = []
+    compile_tokens = proposer.cache.compile_tokens
+
+    def compile_tracked(*, num_draft_tokens):
+        forward = compile_tokens(num_draft_tokens=num_draft_tokens)
+
+        def track(anchors, rows):
+            batches.append((num_draft_tokens, anchors.tolist(), rows))
+            return forward(anchors, rows)
+
+        return track
+
+    monkeypatch.setattr(proposer.cache, "compile_tokens", compile_tracked)
+    return batches
+
+
 def _dense_tokens(proposer, anchors, features, width):
     head = proposer.spec.head
     embeddings = head.embed_block(anchors, width)
@@ -112,6 +131,30 @@ def _prefill(state, features, start, final):
     )
 
 
+def _commit_decode(state, drafts, sampled, features, next_width=3):
+    requests = [("r", state)]
+    segments = SpeculativeDecodeController().build_decode_segments(
+        requests, {"r": drafts}, {}
+    )
+    state.token_ids.extend(sampled)
+    state.generated_tokens = len(state.token_ids) - state.prompt_len
+    return ProposeContext(
+        target_hidden_states=None,
+        target_aux_hidden_states=features,
+        decode_reqs=requests,
+        decode_segments=segments,
+        decode_token_ids=[sampled],
+        prefill_reqs=[],
+        prefill_token_ids=[],
+        prefill_result_modes=[],
+        request_states={"r": state},
+        cu_seqlens=[0, len(drafts) + 1],
+        num_decode_segments=1,
+        num_speculative_tokens=next_width,
+        finished_req_ids=set(),
+    )
+
+
 @pytest.mark.parametrize("accepted", [0, 1, 3])
 def test_chunked_prefill_then_rejection_overwrites_temporary_kv(accepted, proposer):
     state = RequestState(
@@ -126,41 +169,14 @@ def test_chunked_prefill_then_rejection_overwrites_temporary_kv(accepted, propos
     assert drafts is not None
     tokens = drafts.draft_token_ids[0]
     sampled = tokens[:accepted] + [4]
-    state.token_ids.extend(sampled)
     feature = _features(4)
-    ctx = ProposeContext(
-        target_hidden_states=None,
-        target_aux_hidden_states=feature,
-        decode_reqs=[("r", state)],
-        decode_segments=[
-            PagedDecodeSegment(
-                req_id="r",
-                input_token_ids=(2, *tokens),
-                start_row=0,
-                num_query_tokens=4,
-                draft_token_ids=tuple(tokens),
-                cache_start_pos=15,
-                block_ids=tuple(tuple(g) for g in state.block_ids),
-            )
-        ],
-        decode_token_ids=[sampled],
-        prefill_reqs=[],
-        prefill_token_ids=[],
-        prefill_result_modes=[],
-        request_states={"r": state},
-        cu_seqlens=[0, 4],
-        num_decode_segments=1,
-        num_speculative_tokens=3,
-        finished_req_ids=set(),
-    )
-    actual = proposer.propose(ctx)
+    actual = proposer.propose(_commit_decode(state, tokens, sampled, feature))
     features = [
         mx.concatenate([a, b, c[: accepted + 1]])
         for a, b, c in zip(first, second, feature, strict=True)
     ]
     expected = _dense_tokens(proposer, mx.array([4]), [f[None] for f in features], 3)
     assert actual.draft_token_ids == expected.tolist()
-    assert proposer._valid_ends == {"r": 16 + accepted}
     # Assert the committed KV itself, not just argmax IDs: random residual
     # logits can retain an argmax even if rejected feature rows leak in.
     _assert_committed(proposer, state.block_ids[1], features)
@@ -214,7 +230,7 @@ def test_compiled_draft_follows_storage_recreated_by_sleep(proposer):
         "stop_token",
     ],
 )
-def test_non_drafting_rows_still_commit_features(kind, proposer):
+def test_non_drafting_rows_still_commit_features(kind, proposer, draft_batches):
     params = SamplingParams(
         temperature=0.7 if kind == "sampled" else 0,
         max_tokens={"output_budget": 1, "last_output": 2}.get(kind, 16),
@@ -239,14 +255,13 @@ def test_non_drafting_rows_still_commit_features(kind, proposer):
     if kind == "context_limit":
         proposer.cache.max_model_len = 15
     assert proposer.propose(ctx) is None
-    assert not proposer._drafts
-    assert proposer._valid_ends == {"r": 15}
+    assert not draft_batches
     _assert_committed(proposer, state.block_ids[1], ctx.target_aux_hidden_states)
 
 
-@pytest.mark.parametrize("max_tokens", [4, 2])
-def test_exhausted_output_budget_commits_features_without_drafting(
-    proposer, monkeypatch, max_tokens
+@pytest.mark.parametrize("max_tokens", [2, 4])
+def test_final_decode_commits_features_without_more_drafts(
+    proposer, draft_batches, max_tokens
 ):
     state = RequestState(
         token_ids=[1] * 15 + [2],
@@ -258,48 +273,22 @@ def test_exhausted_output_budget_commits_features_without_drafting(
     prefix = _features(15)
     ctx = _prefill(state, prefix, 0, True)
     result = proposer.propose(ctx)
-    assert (result is not None) == (max_tokens > 2)
-    state.token_ids.extend([3] * 3)
-    state.generated_tokens = 4
-    # The final verification can emit more tokens than the output budget;
-    # the scheduler will truncate them after this worker step.
-    tail = _features(3)
-    ctx = replace(
-        ctx,
-        target_aux_hidden_states=tail,
-        decode_reqs=[("r", state)],
-        decode_segments=[
-            PagedDecodeSegment(
-                req_id="r",
-                input_token_ids=(2, 3, 3),
-                start_row=0,
-                num_query_tokens=3,
-                draft_token_ids=(3, 3),
-                cache_start_pos=15,
-                block_ids=tuple(tuple(group) for group in state.block_ids),
-            )
-        ],
-        decode_token_ids=[[3] * 3],
-        prefill_reqs=[],
-        prefill_token_ids=[],
-        prefill_result_modes=[],
-        cu_seqlens=[0, 3],
-        num_decode_segments=1,
-    )
+    drafts = result.draft_token_ids[0] if result else []
+    assert len(drafts) == max_tokens - 2
+    draft_batches.clear()
+
+    sampled = [*drafts, 3]
+    tail = _features(len(sampled))
+    assert proposer.propose(_commit_decode(state, drafts, sampled, tail)) is None
+    assert not draft_batches
     features = [mx.concatenate([a, b]) for a, b in zip(prefix, tail, strict=True)]
-
-    def unexpected_draft(*args):
-        pytest.fail("An exhausted request must not execute another draft forward")
-
-    monkeypatch.setattr(proposer, "_compile_draft", unexpected_draft)
-    monkeypatch.setitem(proposer._drafts, 3, unexpected_draft)
-    assert proposer.propose(ctx) is None
-    assert proposer._valid_ends == {"r": len(features[0])}
     _assert_committed(proposer, state.block_ids[1], features)
 
 
 @pytest.mark.parametrize("stop_token", [False, True])
-def test_exhausted_row_does_not_suppress_live_drafts(proposer, monkeypatch, stop_token):
+def test_exhausted_row_does_not_suppress_live_drafts(
+    proposer, draft_batches, stop_token
+):
     finished = RequestState(
         token_ids=[1] * 15 + [2],
         prompt_len=15,
@@ -333,22 +322,13 @@ def test_exhausted_row_does_not_suppress_live_drafts(proposer, monkeypatch, stop
         request_states={"r": finished, "live": live},
         cu_seqlens=[0, 15, 30],
     )
-    forward = proposer._compile_draft(3)
-    calls = []
-
-    def record_forward(anchors, rows):
-        calls.append((anchors.tolist(), rows))
-        return forward(anchors, rows)
-
-    monkeypatch.setitem(proposer._drafts, 3, record_forward)
     result = proposer.propose(ctx)
     assert result is not None and result.req_ids == ["live"]
-    assert calls == [([2], [((live.block_ids[1],), 15)])]
+    assert draft_batches == [(3, [2], [((live.block_ids[1],), 15)])]
     expected = _dense_tokens(
         proposer, mx.array([2]), [f[None, 15:] for f in features], 3
     )
     assert result.draft_token_ids == expected.tolist()
-    assert proposer._valid_ends == {"r": 15, "live": 15}
     _assert_committed(proposer, finished.block_ids[1], [f[:15] for f in features])
     _assert_committed(proposer, live.block_ids[1], [f[15:] for f in features])
 
@@ -357,7 +337,7 @@ def test_exhausted_row_does_not_suppress_live_drafts(proposer, monkeypatch, stop
     "max_tokens,expected_width", [(1, 0), (2, 0), (3, 1), (4, 2), (8, 3)]
 )
 def test_remaining_output_budget_bounds_draft_forward(
-    proposer, monkeypatch, max_tokens, expected_width
+    proposer, draft_batches, max_tokens, expected_width
 ):
     state = RequestState(
         token_ids=[1] * 15 + [2],
@@ -367,20 +347,12 @@ def test_remaining_output_budget_bounds_draft_forward(
         block_ids=[[0], [5, 2, 7, 1]],
     )
     features = _features(15)
-    widths = []
-    compile_draft = proposer._compile_draft
-
-    def record_compile(width):
-        widths.append(width)
-        return compile_draft(width)
-
-    monkeypatch.setattr(proposer, "_compile_draft", record_compile)
     result = proposer.propose(_prefill(state, features, 0, True))
     _assert_committed(proposer, state.block_ids[1], features)
     if not expected_width:
-        assert result is None and not widths
+        assert result is None and not draft_batches
         return
-    assert widths == [expected_width]
+    assert draft_batches == [(expected_width, [2], [((state.block_ids[1],), 15)])]
     expected = _dense_tokens(
         proposer, mx.array([2]), [f[None] for f in features], expected_width
     )
@@ -392,7 +364,7 @@ def test_remaining_output_budget_bounds_draft_forward(
     "long_budget,draft_caps,width", [(4, None, 2), (8, None, 3), (8, {"long": 2}, 2)]
 )
 def test_mixed_output_budgets_share_one_bounded_draft_batch(
-    proposer, monkeypatch, long_budget, draft_caps, width
+    proposer, draft_batches, long_budget, draft_caps, width
 ):
     states = {
         name: RequestState(
@@ -424,23 +396,10 @@ def test_mixed_output_budgets_share_one_bounded_draft_batch(
         cu_seqlens=[0, 15, 30, 45],
         draft_caps=draft_caps,
     )
-    calls = []
-    compile_draft = proposer._compile_draft
-
-    def record_compile(selected_width):
-        forward = compile_draft(selected_width)
-
-        def record_forward(anchors, rows):
-            calls.append((selected_width, anchors.tolist(), rows))
-            return forward(anchors, rows)
-
-        return record_forward
-
-    monkeypatch.setattr(proposer, "_compile_draft", record_compile)
     result = proposer.propose(ctx)
     assert isinstance(result, PendingDraftTokens)
     assert result.req_ids == ["short", "long"]
-    assert calls == [(width, [3, 4], [(([2, 3],), 15), (([4, 5],), 15)])]
+    assert draft_batches == [(width, [3, 4], [(([2, 3],), 15), (([4, 5],), 15)])]
     expected = _dense_tokens(
         proposer, mx.array([3, 4]), [f[15:].reshape(2, 15, 64) for f in features], width
     ).tolist()
@@ -500,7 +459,7 @@ def test_prefix_caching_cannot_adopt_unknown_decode_coverage(proposer):
 
 @pytest.mark.parametrize("start", [0, 16])
 def test_first_prefill_draft_uses_sampled_anchor_at_absolute_position(
-    proposer, monkeypatch, start
+    proposer, draft_batches, start
 ):
     proposer.enable_prefix_caching = True
     state = RequestState(
@@ -514,27 +473,11 @@ def test_first_prefill_draft_uses_sampled_anchor_at_absolute_position(
         proposer.cache.write_context(
             [f[:start] for f in features], [((state.block_ids[1],), 0, start)]
         )
-    compile_draft = proposer._compile_draft
-    calls = []
-
-    def record_compile(width):
-        forward = compile_draft(width)
-
-        def record_forward(anchors, rows):
-            calls.append((anchors.tolist(), rows))
-            return forward(anchors, rows)
-
-        return record_forward
-
-    monkeypatch.setattr(proposer, "_compile_draft", record_compile)
     result = proposer.propose(
         _prefill(state, [f[start:] for f in features], start, True)
     )
     assert result is not None
-    # The final prompt token is 1; the target has already emitted anchor 2 at
-    # position 31. A cached suffix must preserve that absolute position and
-    # must not draft from the final prompt token or ingest anchor 2 twice.
-    assert calls == [([2], [((state.block_ids[1],), 31)])]
+    assert draft_batches == [(3, [2], [((state.block_ids[1],), 31)])]
 
 
 @pytest.mark.parametrize("prefix_caching", [False, True])
@@ -678,39 +621,15 @@ def test_width_changes_commit_verified_rows_and_reuse_compiled_callables(
         previous = result.draft_token_ids[0] if result is not None else []
         accepted = min(step % 4, len(previous))
         sampled = previous[:accepted] + [4]
-        start = len(state.token_ids) - 1
-        segment = PagedDecodeSegment(
-            req_id="r",
-            input_token_ids=(state.token_ids[-1], *previous),
-            start_row=0,
-            num_query_tokens=1 + len(previous),
-            draft_token_ids=tuple(previous),
-            cache_start_pos=start,
-            block_ids=tuple(tuple(g) for g in state.block_ids),
-        )
-        state.token_ids.extend(sampled)
-        feature = _features(segment.num_query_tokens)
+        feature = _features(len(previous) + 1)
         result = proposer.propose(
-            replace(
-                _prefill(state, feature, 0, False),
-                decode_reqs=[("r", state)],
-                decode_segments=[segment],
-                decode_token_ids=[sampled],
-                prefill_reqs=[],
-                prefill_token_ids=[],
-                prefill_result_modes=[],
-                num_decode_segments=1,
-                num_speculative_tokens=width,
-            )
+            _commit_decode(state, previous, sampled, feature, width)
         )
         committed = tuple(
             mx.concatenate([old, new[: len(sampled)]])
             for old, new in zip(committed, feature, strict=True)
         )
-        end = len(state.token_ids) - 1
-        assert proposer._valid_ends == {"r": end}
         full_features = [f[None] for f in committed]
-        # Inspect actual KV: argmax agreement alone can hide a bad ingest.
         _assert_committed(proposer, state.block_ids[1], committed)
         if width == 0:
             assert result is None
