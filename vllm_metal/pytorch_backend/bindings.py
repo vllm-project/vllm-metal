@@ -112,6 +112,11 @@ def install():
         # Reuse upstream Torch ops without its CPU/CUDA custom-op wrapper.
         forward = ShortConv.forward_native
 
+        def get_cache_checkpoint_alignment(self) -> int | None:
+            # forward_native saves no state inside a prompt chunk.
+            # SCAFFOLDING: remove when the pinned vLLM includes vllm#69840.
+            return None
+
     install_qwen3_5()
 
     # Vision encoders call this op. Upstream registers it for the platform's

@@ -616,6 +616,24 @@ def test_shortconv_checkpoint_survives_resume(hybrid_state):
     assert torch.equal(cache[2], checkpoint)
 
 
+def test_shortconv_claims_no_state_inside_a_prompt_chunk():
+    from vllm.config import CacheConfig
+    from vllm.model_executor.layers.mamba.abstract import (
+        get_kv_cache_checkpoint_alignment,
+    )
+    from vllm.model_executor.layers.mamba.short_conv import ShortConv
+
+    install()
+    # The constructor needs a model config; only the class matters here.
+    layer = ShortConv.__new__(ShortConv)
+    config = SimpleNamespace(
+        cache_config=CacheConfig(enable_prefix_caching=True),
+        compilation_config=SimpleNamespace(static_forward_context={"conv": layer}),
+    )
+
+    assert get_kv_cache_checkpoint_alignment(config) is None
+
+
 @pytest.mark.parametrize("logits_mode", [False, True])
 @pytest.mark.parametrize("num_logprobs", [0, 2])
 def test_mps_logprobs(mps_worker, num_logprobs, logits_mode):
