@@ -20,6 +20,7 @@ from functools import cache
 import torch
 from vllm.utils.math_utils import cdiv
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+from vllm.v1.worker.gpu.sample import logprob
 
 from vllm_metal import envs
 from vllm_metal.metal.build import prepare_metallib
@@ -291,6 +292,57 @@ def compute_token_logprobs(logits, token_ids):
             .gather(-1, token_ids[row_start:row_end])
         )
     return scores
+
+
+def compute_topk_scores(
+    logits,
+    num_logprobs,
+    sampled_token_ids,
+    cu_num_logits=None,
+    logprob_token_ids_state=None,
+    expanded_idx_mapping=None,
+    max_per_req_token_ids=0,
+    logits_mode=False,
+):
+    # Upstream's logprob_token_ids branch sizes its fill kernel with
+    # triton.next_power_of_2, which the Triton placeholder lacks. Reuse
+    # upstream for the sampled column and ranks, then fill the rest here.
+    if max_per_req_token_ids == 0:
+        return logprob.compute_topk_scores(
+            logits,
+            num_logprobs,
+            sampled_token_ids,
+            cu_num_logits,
+            logits_mode=logits_mode,
+        )
+    result = logprob.compute_topk_scores(
+        logits, 0, sampled_token_ids, cu_num_logits, logits_mode=logits_mode
+    )
+    num_rows = logits.shape[0]
+    num_cols = max(num_logprobs, max_per_req_token_ids)
+    cols = torch.arange(num_cols, device=logits.device)
+    reqs = expanded_idx_mapping.long()
+    num_custom = logprob_token_ids_state.num_token_ids.gpu[reqs, None]
+    custom_ids = logprob_token_ids_state.token_ids.gpu[reqs]
+    custom = custom_ids.gather(
+        1, cols.clamp(max=custom_ids.shape[1] - 1).expand(num_rows, -1)
+    )
+    topk = torch.zeros(num_rows, num_cols, dtype=torch.long, device=logits.device)
+    if num_logprobs > 0:
+        topk[:, :num_logprobs] = torch.topk(logits, num_logprobs, dim=-1).indices
+
+    use_custom = num_custom > 0
+    valid = cols < torch.where(use_custom, num_custom, num_logprobs)
+    ids = torch.where(valid, torch.where(use_custom, custom.long(), topk), 0)
+    ids = torch.cat((result.logprob_token_ids, ids), dim=1)
+    if logits_mode:
+        scores = logits.gather(-1, ids).to(torch.float32)
+    else:
+        scores = compute_token_logprobs(logits, ids)
+    valid = torch.cat((torch.ones_like(valid[:, :1]), valid), dim=1)
+    return result._replace(
+        logprob_token_ids=ids, logprobs=scores.masked_fill(~valid, -float("inf"))
+    )
 
 
 def ranks(output, logits, logits_stride, token_ids, vocab_size, BLOCK_SIZE):
