@@ -14,6 +14,8 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 
 # One thread per route or expert in the shared tile packer.
 _MAX_ROUTES = 1024
+_MATRIX_ROWS = 16
+_MIN_PREFILL_ROWS = 128
 
 
 @cache
@@ -27,16 +29,34 @@ def _kernels(dtype, group_size):
     lib = torch.mps.load_metallib(path)
     suffix = {torch.float16: "half", torch.bfloat16: "bfloat16_t"}[dtype]
     proj = getattr(lib, f"grouped_projection_affine_g{group_size}_p16_{suffix}")
-    return lib, lib.pack_expert_tiles_r2, proj
+    matrix = getattr(lib, f"grouped_int4_m16_g{group_size}_{suffix}")
+    mixed = lib.pack_expert_tiles_m16_r2, matrix
+    return lib, proj, (lib.pack_expert_tiles_r2, None), mixed
 
 
-def _project(kernel, tiles, x, weight, scale, offset, rows_per_input):
+def _project(kernel, matrix, tiles, x, weight, scale, offset, rows_per_input):
     routes = x.shape[0] * rows_per_input
     channels = weight.shape[1]
     out = x.new_empty(routes, channels)
+    x = x.contiguous()
+    if matrix is not None:
+        # The GPU bounds both grids by their tile counts. They write disjoint rows.
+        matrix(
+            x,
+            tiles,
+            weight,
+            scale,
+            out,
+            x.shape[1],
+            channels,
+            rows_per_input,
+            routes,
+            threads=(64 * (channels // 32), routes // _MATRIX_ROWS, 1),
+            group_size=(64, 1, 1),
+        )
     # Each threadgroup handles up to two routes and eight output channels.
     kernel(
-        x.contiguous(),
+        x,
         tiles,
         weight,
         scale,
@@ -91,7 +111,7 @@ class MPSW4A16MoEMethod(compressed_tensors_moe_wna16.CompressedTensorsWNA16MoEMe
     def apply(
         self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
     ):
-        _, pack, project = _kernels(x.dtype, self.group_size)
+        _, project, pairs, mixed = _kernels(x.dtype, self.group_size)
         rows, hidden = x.shape
         topk = topk_ids.shape[1]
         out = x.new_empty(rows, hidden)
@@ -100,7 +120,10 @@ class MPSW4A16MoEMethod(compressed_tensors_moe_wna16.CompressedTensorsWNA16MoEMe
             chunk = slice(start, start + chunk_size)
             ids = topk_ids[chunk].to(torch.int32).contiguous()
             routes = ids.numel()
-            tiles = ids.new_empty(1 + 3 * routes)
+            use_matrix = rows >= _MIN_PREFILL_ROWS and ids.shape[0] >= _MATRIX_ROWS
+            pack, matrix = mixed if use_matrix else pairs
+            blocks = 1 + 17 * (routes // _MATRIX_ROWS) if use_matrix else 0
+            tiles = ids.new_empty(1 + 3 * routes + blocks)
             threads = (max(routes, self.moe.num_experts) + 31) // 32 * 32
             pack(
                 ids,
@@ -112,6 +135,7 @@ class MPSW4A16MoEMethod(compressed_tensors_moe_wna16.CompressedTensorsWNA16MoEMe
             )
             gate_up = _project(
                 project,
+                matrix,
                 tiles,
                 x[chunk],
                 layer.w13_weight_packed,
@@ -122,6 +146,7 @@ class MPSW4A16MoEMethod(compressed_tensors_moe_wna16.CompressedTensorsWNA16MoEMe
             gate, up = gate_up.chunk(2, dim=-1)
             down = _project(
                 project,
+                matrix,
                 tiles,
                 silu(gate) * up,
                 layer.w2_weight_packed,
