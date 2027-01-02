@@ -38,11 +38,13 @@ def _install_input_ops():
     from vllm.v1.worker.gpu.mm.rope import RopeState
     from vllm.v1.worker.gpu.model_states import mamba_hybrid
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+    from vllm.v1.worker.gpu.model_states.prompt_embeds import PromptEmbedsState
     from vllm.v1.worker.gpu.sample import sampler
 
     from vllm_metal.pytorch_backend import input_ops
 
     RopeState.prepare_positions = input_ops.prepare_rope_positions
+    PromptEmbedsState.apply = input_ops.apply_prompt_embeds
 
     for name in (
         "prepare_prefill_inputs",

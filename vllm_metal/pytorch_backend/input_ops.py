@@ -322,3 +322,35 @@ def prepare_rope_positions(self, mapping, cu, prefill, input_positions):
     self.positions[:, : input_positions.numel()].copy_(
         torch.where(offsets[None, :] < cu[-1], positions, 0)
     )
+
+
+def apply_prompt_embeds(self, input_batch, num_computed_tokens, inputs_embeds):
+    """Overlay scheduled prompt rows using MRv2's batch-ordered CPU metadata."""
+    if not self.tensors:
+        return
+    for i in range(input_batch.num_reqs):
+        req_id = input_batch.req_ids[i]
+        req_idx = input_batch.idx_mapping_np[i]
+        if req_idx < 0 or req_id not in self.tensors:
+            continue
+        embeds, mask = self.tensors[req_id]
+        if embeds.shape[-1] != inputs_embeds.shape[-1]:
+            raise ValueError(
+                f"prompt_embeds hidden size {embeds.shape[-1]} does not match "
+                f"inputs_embeds hidden size {inputs_embeds.shape[-1]}"
+            )
+        start, end = input_batch.query_start_loc_np[i : i + 2]
+        remaining = self.embeds_lens.np[req_idx] - input_batch.num_computed_tokens_np[i]
+        num_rows = min(end - start, remaining)
+        if num_rows > 0:
+            # vLLM may strip a cached prefix from both the embeddings and the mask.
+            first = len(embeds) - remaining
+            rows = slice(first, first + num_rows)
+            dst = inputs_embeds[start : start + num_rows]
+            src = embeds[rows].to(dst)
+            if mask is not None:
+                src = torch.where(mask[rows, None].to(dst.device).bool(), dst, src)
+            dst.copy_(src)
+        if self.free_after_prefill and remaining <= end - start:
+            self.tensors.pop(req_id, None)
+            self.embeds_lens.np[req_idx] = 0

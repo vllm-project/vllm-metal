@@ -32,6 +32,8 @@ Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,
 `frequency_penalty`, and `presence_penalty` are supported. Structured outputs
 (JSON schema, regex, and choice) are supported. Output-token and prompt logprobs
 are supported; explicit token-ID scoring is not yet supported.
+Use `--enable-prompt-embeds` to pass prompt embeddings alone or alongside token
+IDs. Chunked prefill is supported.
 
 For speech and image generation and duplex conversations, see [Omni](omni.md).
 

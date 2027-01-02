@@ -606,14 +606,12 @@ class MetalPlatform(Platform):
             )
         unsupported = [
             name
-            for name in (
-                "enable_trace_replay",
-                "return_sampling_mask",
-                # MLX ignores the embeds; MPS hits MRv2's Triton overlay kernel.
-                "enable_prompt_embeds",
-            )
+            for name in ("enable_trace_replay", "return_sampling_mask")
             if getattr(model_config, name, False)
         ]
+        # MLX ignores prompt embeds; MPS overlays them via input_ops.
+        if backend != "mps" and getattr(model_config, "enable_prompt_embeds", False):
+            unsupported.append("enable_prompt_embeds")
         if unsupported:
             raise NotImplementedError(
                 f"Metal does not support {', '.join(unsupported)}."
