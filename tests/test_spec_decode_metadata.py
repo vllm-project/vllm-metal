@@ -595,7 +595,7 @@ class TestVerifySpecDecode:
                 next_native_rng_key=unexpected_key,
                 output_lengths=[5 + i],
             ).item()
-            for i in range(4)
+            for i in range(3)
         ]
         greedy = mx.argmax(logits[0, greedy_row : greedy_row + 2], axis=-1).tolist()
         greedy_state = _request_state()
@@ -613,7 +613,7 @@ class TestVerifySpecDecode:
             ],
         )
 
-        assert output == [greedy, undrafted[:3]]
+        assert output == [greedy, undrafted]
         if min_tokens:
             assert output[1].index(0) == 2
 
