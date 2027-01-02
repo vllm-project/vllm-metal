@@ -99,7 +99,7 @@ for shared build parameters.
 | `sampling_kern` | Sampling and filtering | `sampling.metal`, `sampling_filter.metal` |
 | `grouped_experts_kern` | Quantized MoE route packing and grouped projections | `expert_tiles.metal`, `grouped_projection.metal` |
 
-`recurrent_scan.metal` holds the scan that GDN and Mamba-2 share. MLX fixes the
+`recurrent_scan.metal` holds the scan that GDN, KDA and Mamba-2 share. MLX fixes the
 sizes with function constants, because reading them at run time slows one-token
 steps. PyTorch-MPS launches GDN with `torch.mps.load_metallib`, which cannot set
 function constants, so it enters through `gdn_linear_attention.metal`. On MLX, a

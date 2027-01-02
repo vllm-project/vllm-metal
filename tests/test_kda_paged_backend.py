@@ -5,6 +5,7 @@ import itertools
 
 import mlx.core as mx
 import numpy as np
+import pytest
 from mlx_lm.models.bailing_moe_v3 import BailingKDA, ModelArgs
 from mlx_lm.models.cache import ArraysCache
 
@@ -17,12 +18,16 @@ from vllm_metal.attention.context import (
 from vllm_metal.attention.impls.kda import KDAPagedAttentionWrapper
 
 
-def test_kda_paged_state_matches_mlx_lm_with_reordering_and_mixed_steps() -> None:
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("head_dim", [32, 128])  # one and eight rows per SIMD-group
+def test_kda_paged_state_matches_mlx_lm_with_reordering_and_mixed_steps(
+    head_dim: int,
+) -> None:
     mx.random.seed(17)
     args = ModelArgs(
         hidden_size=16,
         num_attention_heads=2,
-        head_dim=4,
+        head_dim=head_dim,
         short_conv_kernel_size=3,
     )
     inner = BailingKDA(args)
@@ -79,6 +84,7 @@ def test_kda_paged_state_matches_mlx_lm_with_reordering_and_mixed_steps() -> Non
             np.array(actual), np.array(expected), rtol=1e-5, atol=1e-5
         )
 
+    state_cache.apply_pending_states()
     expected_conv = mx.concatenate(
         [mx.concatenate(reference.cache[:3], axis=-1) for reference in references]
     )

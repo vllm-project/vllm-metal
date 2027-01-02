@@ -54,7 +54,7 @@ template <typename T, typename S, typename O>
     scan_lane<false>(
         q + key_start, k + key_start, v + value_start, g + head_start,
         beta + head_start, state_ptr, state_ptr, y + value_start, seq_len,
-        lane_values, Hk * Dk, Hv * Dv, Hv,
+        lane_values, Hk * Dk, Hv * Dv, Hv, /*vector_gate=*/false,
         has_initial_state[req_idx], /*writes_output=*/tid == 0,
         /*read_back=*/true, /*has_skip=*/false, /*skip=*/0.0f);
 }

@@ -162,7 +162,7 @@ array gdn_state_scatter_primitive_fn(
 }
 
 // ---------------------------------------------------------------------------
-// Recurrent scan — in-place paged state of GDN and Mamba-2
+// Recurrent scan — in-place paged state of GDN, KDA and Mamba-2
 // ---------------------------------------------------------------------------
 
 // Each request's tokens advance the state in its own pool slot. Like the decode
@@ -186,7 +186,7 @@ class RecurrentScanPrimitive : public Primitive {
   }
 
   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
-    // inputs:  0=q, 1=k [L,Hk,Dk]; 2=v [L,Hv,Dv]; 3=g, 4=beta [L,Hv];
+    // inputs:  0=q, 1=k [L,Hk,Dk]; 2=v [L,Hv,Dv]; 3=g [L,Hv] or [L,Hk,Dk], 4=beta [L,Hv];
     //          5=pool [slot,Hv,Dv,Dk], with physical page gaps;
     //          6=cu_seqlens [B+1]; 7=slots [B]; 8=skip [Hv], optional.
     // outputs: 0=y [L,Hv,Dv]; 1=pool (aliases input 5) or rows [B,Hv,Dv,Dk]
@@ -202,6 +202,7 @@ class RecurrentScanPrimitive : public Primitive {
     if (num_requests == 0) return;
     int Hk = q.shape(1), Dk = q.shape(2), Hv = v.shape(1), Dv = v.shape(2);
     bool has_skip = inputs.size() > 8;
+    bool vector_gate = inputs[3].ndim() == 3;
     bool one_token = q.shape(0) == num_requests;  // no request is empty
     // Packing gains nothing at one token each.
     bool packed =
@@ -211,7 +212,7 @@ class RecurrentScanPrimitive : public Primitive {
         dtype_to_metal(pool.dtype()) + (packed ? "_packed" : "");
     auto hash_name = name;
     for (int value : {Hk, Hv, Dk, Dv, int(read_back_), int(in_place_),
-                      int(one_token), int(has_skip)})
+                      int(one_token), int(has_skip), int(vector_gate)})
       hash_name += "_" + std::to_string(value);
     auto s = stream();
     auto& device = metal::device(s.device);
@@ -225,7 +226,8 @@ class RecurrentScanPrimitive : public Primitive {
          {&read_back_, MTL::DataType::DataTypeBool, 24},
          {&in_place_, MTL::DataType::DataTypeBool, 25},
          {&one_token, MTL::DataType::DataTypeBool, 26},
-         {&has_skip, MTL::DataType::DataTypeBool, 27}});
+         {&has_skip, MTL::DataType::DataTypeBool, 27},
+         {&vector_gate, MTL::DataType::DataTypeBool, 28}});
     auto& enc = kv_cache_command_encoder(s);
     enc.set_compute_pipeline_state(kernel);
     for (int i = 0; i < 6; ++i) enc.set_input_array(inputs[i], i);
@@ -263,14 +265,17 @@ std::tuple<array, array> recurrent_scan_primitive_fn(
     const array& beta, const array& pool, const array& cu_seqlens,
     const array& slots, bool read_back, const std::optional<array>& skip,
     bool in_place) {
+  const bool vector_gate = g.ndim() == 3;  // one decay per key element, as in KDA
   if (q.ndim() != 3 || k.shape() != q.shape() || v.ndim() != 3 ||
       v.shape(0) != q.shape(0) || pool.ndim() != 4 ||
-      g.shape() != Shape{v.shape(0), v.shape(1)} || beta.shape() != g.shape() ||
+      beta.shape() != Shape{v.shape(0), v.shape(1)} ||
+      g.shape() != (vector_gate ? q.shape() : beta.shape()) ||
       slots.ndim() != 1 || slots.dtype() != int32 ||
       cu_seqlens.shape() != Shape{slots.shape(0) + 1} ||
       cu_seqlens.dtype() != int32 || (skip && skip->shape() != Shape{v.shape(1)}))
     throw std::invalid_argument(
-        "recurrent_scan: expected q/k [L,Hk,Dk], v [L,Hv,Dv], g/beta [L,Hv], "
+        "recurrent_scan: expected q/k [L,Hk,Dk], v [L,Hv,Dv], beta [L,Hv], "
+        "g [L,Hv] or [L,Hk,Dk], "
         "pool [slot,Hv,Dv,Dk], int32 cu_seqlens [B+1] and slots [B], skip [Hv]");
   int Hk = q.shape(1), Dk = q.shape(2), Hv = v.shape(1), Dv = v.shape(2);
   if (Dk <= 0 || Dk > kScanMaxKeyDim || Dk % kScanSimdWidth != 0 || Hk <= 0 ||
