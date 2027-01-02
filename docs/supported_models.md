@@ -199,7 +199,7 @@ and refuses image, video and audio input.
 | Gemma 4 | ✅ | | GQA + per-layer sliding window + YOCO | ✅ | `mlx-community/gemma-4-e2b-it-4bit` |
 | Gemma 3 | ✅ | | GQA + per-layer sliding window (paged) | ✅ | `mlx-community/gemma-3-1b-it-qat-4bit` |
 | Llama 3 | ✅ | | GQA (paged) | ✅ | `mlx-community/Meta-Llama-3.1-8B-Instruct-4bit` |
-| Mistral-7B | ✅ | | GQA (paged) | ✅ | `mlx-community/Mistral-7B-Instruct-v0.3-4bit` |
+| Mistral-7B | ✅ | 🔵 | GQA (paged) | ✅ | `mlx-community/Mistral-7B-Instruct-v0.3-4bit` |
 | Mistral-Small-24B | 🔵 | | GQA (paged) | ✅ | `mlx-community/Mistral-Small-24B-Instruct-2501-4bit` |
 | StableLM 2 | ✅ | | MHA + partial RoPE (paged) | ✅ | `mlx-community/stablelm-2-zephyr-1_6b-4bit` |
 | Phi 1.5 / Phi 2 | ✅ | | MHA + partial RoPE (paged) | ✅ | `mlx-community/phi-2-hf-4bit-mlx` |
@@ -212,7 +212,7 @@ and refuses image, video and audio input.
 | GLM-4.7-Flash | 🔵 | | MLA (paged latent cache) | ✅ | `mlx-community/GLM-4.7-Flash-4bit` |
 | DeepSeek-R1-Distill-Qwen | ✅ | | GQA (paged) | ✅ | `mlx-community/DeepSeek-R1-Distill-Qwen-7B-3bit` |
 | Phi-4-mini | ✅ | | GQA packed qkv (paged) | ✅ | `microsoft/Phi-4-mini-instruct` |
-| Phi-3.5-mini | ✅ | | MHA packed qkv (paged) | ✅ | `mlx-community/Phi-3.5-mini-instruct-4bit` |
+| Phi-3.5-mini | ✅ | 🔵 | MHA packed qkv (paged) | ✅ | `mlx-community/Phi-3.5-mini-instruct-4bit` |
 | Qwen2.5 | ✅ | 🔵 | GQA (paged) | ✅ | `mlx-community/Qwen2.5-7B-Instruct-4bit` |
 | Qwen2-7B | ✅ | | GQA (paged) | ✅ | `mlx-community/Qwen2-7B-Instruct-4bit` |
 | Yi-1.5-9B | ✅ | | GQA (paged, LlamaForCausalLM) | ✅ | `mlx-community/Yi-1.5-9B-Chat-4bit` |

@@ -1,0 +1,83 @@
+meta:
+  title: Mistral-7B-Instruct-v0.3
+  slug: mistral-7b-instruct-v0.3
+  provider: Mistral AI
+  description: Run Mistral's 7B v0.3 text model on Apple Silicon.
+  date_added: "2027-01-02"
+  date_updated: "2027-01-02"
+  tasks:
+    - text
+  hardware:
+    apple_32gb: verified
+
+model:
+  model_id: mistralai/Mistral-7B-Instruct-v0.3
+  min_vllm_version: "0.36.0"
+  architecture: dense
+  parameter_count: 7.2B
+  active_parameters: 7.2B
+  context_length: 32768
+  base_args:
+    - --host
+    - "127.0.0.1"
+    - --max-model-len
+    - "4096"
+    - --gpu-memory-utilization
+    - "0.75"
+    - --config-format
+    - hf
+    - --load-format
+    - hf
+    - --tokenizer-mode
+    - hf
+  install:
+    pip:
+      note: Requires Apple Silicon and macOS 15 or later. Install vLLM Metal.
+      command: |
+        curl -fsSL https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh | bash
+        source ~/.venv-vllm-metal/bin/activate
+    docker: false
+
+variants:
+  default:
+    label: MLX BF16
+    precision: bf16
+    vram_minimum_gb: 18
+    description: The original BF16 weights on the default MLX backend.
+    supported_hardware: [apple_32gb]
+  mps_bf16:
+    label: PyTorch MPS BF16
+    precision: bf16
+    vram_minimum_gb: 18
+    description: The same weights on the experimental PyTorch MPS backend.
+    supported_hardware: [apple_32gb]
+    extra_args: [--dtype, bfloat16]
+    extra_env:
+      VLLM_METAL_BACKEND: mps
+      PYTORCH_ENABLE_MPS_FALLBACK: "0"
+
+compatible_strategies:
+  - single_node_tp
+
+notes:
+  - title: Serving on Metal
+    when:
+      hardware: [apple_32gb]
+    body: |
+      - The first run downloads about 14.5 GB.
+      - The repository also holds the weights in Mistral's own format. The
+        `hf` options pick the Hugging Face files, so both backends load the
+        same weights and only one copy is downloaded.
+      - The weights take most of the memory on a 32 GB Mac. Quit other large
+        apps first.
+
+guide: |
+  ## Prerequisites
+
+  - Apple Silicon Mac with 32 GB of memory and macOS 15 or later
+  - vLLM Metal with vLLM >= 0.36.0
+
+  ## References
+
+  - [Model card](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3)
+  - [PyTorch MPS backend](https://docs.vllm.ai/projects/vllm-metal/en/latest/pytorch-mps/)
