@@ -7,8 +7,10 @@ the later general-plugin hook. Unexpected runtime errors remain visible.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
+import math
 import os
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -127,6 +129,7 @@ def apply_compat_patches() -> None:
     _patch_mlx_lm_d3_weight_layout()
     _patch_mlx_lm_minicpm4_model_type()
     _patch_mlx_lm_qwen35_text_model_type()
+    _patch_mlx_lm_rope_parameters()
     _patch_transformers_exaone4_config()
     _patch_transformers_roberta_position_embedding_type()
 
@@ -1172,6 +1175,68 @@ def _patch_mlx_lm_qwen35_text_model_type() -> None:
 
     MODEL_REMAPPING.setdefault("qwen3_5_text", "qwen3_5")
     MODEL_REMAPPING.setdefault("qwen3_5_moe_text", "qwen3_5_moe")
+
+
+def _rope_parameters_to_mlx_lm_args(rope_parameters: Any) -> dict[str, Any]:
+    """Convert Transformers 5 ``rope_parameters`` to the keys mlx_lm reads."""
+    if not isinstance(rope_parameters, Mapping):
+        return {}
+    args: dict[str, Any] = {}
+    if "full_attention" in rope_parameters:
+        # One entry per layer type (Gemma 3, OLMo 3). In mlx_lm the scaling applies
+        # to full attention only, and Gemma 3 has a second base for the other layers.
+        sliding = rope_parameters.get("sliding_attention") or {}
+        if "rope_theta" in sliding:
+            args["rope_local_base_freq"] = sliding["rope_theta"]
+        rope_parameters = rope_parameters["full_attention"]
+    scaling = dict(rope_parameters)
+    for key in ("rope_theta", "partial_rotary_factor"):
+        if key in scaling:
+            args[key] = scaling.pop(key)
+    rope_type = scaling.get("rope_type", "default")
+    attention_factor = scaling.get("attention_factor")
+    factor = scaling.get("factor") or 1.0
+    if rope_type == "yarn" and attention_factor is not None and factor > 1.0:
+        # mlx_lm has no attention_factor, it uses 0.1 * mscale * ln(factor) + 1.
+        scaling["mscale"] = (attention_factor - 1.0) / (0.1 * math.log(factor))
+    # Some mlx_lm models still look up the older "type" key.
+    args["rope_scaling"] = (
+        None if rope_type == "default" else {**scaling, "type": rope_type}
+    )
+    return args
+
+
+def _patch_mlx_lm_rope_parameters() -> None:
+    """Honor the RoPE settings of checkpoints saved by Transformers 5.
+
+    Transformers 5 writes ``rope_theta``, ``rope_scaling`` and
+    ``partial_rotary_factor`` inside ``rope_parameters`` only. Most mlx_lm models
+    read the old top-level keys, so such a checkpoint runs with mlx_lm's default
+    base and without scaling, or fails to load if the base has no default.
+
+    TODO: remove when the pinned mlx_lm reads ``rope_parameters`` for these
+    models (ml-explore/mlx-lm#1964).
+    """
+    try:
+        from mlx_lm.models.base import BaseModelArgs
+    except ImportError as exc:
+        logger.warning("Could not install the mlx_lm rope_parameters patch: %s", exc)
+        return
+
+    upstream_from_dict = BaseModelArgs.from_dict.__func__
+    if getattr(upstream_from_dict, "_vllm_metal_rope_parameters_patch", False):
+        return
+
+    @wraps(upstream_from_dict)
+    def from_dict(cls: Any, params: Mapping[str, Any]) -> Any:
+        # Models that declare rope_parameters read it themselves.
+        if "rope_parameters" not in inspect.signature(cls).parameters:
+            rope_args = _rope_parameters_to_mlx_lm_args(params.get("rope_parameters"))
+            params = {**rope_args, **params}
+        return upstream_from_dict(cls, params)
+
+    from_dict._vllm_metal_rope_parameters_patch = True  # type: ignore[attr-defined]
+    BaseModelArgs.from_dict = classmethod(from_dict)
 
 
 def _patch_mlx_lm_qwen3_flat_weight_prefix() -> bool:

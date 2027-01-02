@@ -693,6 +693,102 @@ class TestQwen35TextModelTypeCompatPatch:
         assert model_cls.__module__ == "mlx_lm.models.qwen3_5_moe"
 
 
+_LLAMA3_SCALING = {
+    "rope_type": "llama3",
+    "factor": 32.0,
+    "low_freq_factor": 1.0,
+    "high_freq_factor": 4.0,
+    "original_max_position_embeddings": 128,
+}
+_LINEAR_SCALING = {"rope_type": "linear", "factor": 8.0}
+_YARN_SCALING = {
+    "rope_type": "yarn",
+    "factor": 4.0,
+    "original_max_position_embeddings": 128,
+}
+
+
+class TestRopeParametersCompatPatch:
+    """Transformers 5 saves the RoPE settings only under ``rope_parameters``."""
+
+    @pytest.fixture(autouse=True)
+    def _patched(self, monkeypatch) -> None:
+        from mlx_lm.models.base import BaseModelArgs
+
+        monkeypatch.setattr(
+            BaseModelArgs, "from_dict", BaseModelArgs.__dict__["from_dict"]
+        )
+        compat._patch_mlx_lm_rope_parameters()
+
+    @pytest.mark.parametrize(
+        ("extra", "top_level", "rope_parameters"),
+        [
+            pytest.param(
+                {"model_type": "llama"},
+                {"rope_theta": 5e5, "rope_scaling": _LLAMA3_SCALING},
+                {"rope_theta": 5e5, **_LLAMA3_SCALING},
+                id="scaling",
+            ),
+            pytest.param(
+                {"model_type": "llama"},
+                {"rope_theta": 5e5, "rope_scaling": {**_YARN_SCALING, "mscale": 0.0}},
+                {"rope_theta": 5e5, **_YARN_SCALING, "attention_factor": 1.0},
+                id="yarn-attention-factor",
+            ),
+            pytest.param(
+                {"model_type": "glm4", "attention_bias": False, "head_dim": 64},
+                {"rope_theta": 2e4, "partial_rotary_factor": 0.5},
+                {
+                    "rope_type": "default",
+                    "rope_theta": 2e4,
+                    "partial_rotary_factor": 0.5,
+                },
+                id="partial-rotary",
+            ),
+            pytest.param(
+                {"model_type": "gemma3_text", "head_dim": 64, "sliding_window": 16}
+                | {"sliding_window_pattern": 2},
+                {"rope_theta": 5e5, "rope_scaling": _LINEAR_SCALING}
+                | {"rope_local_base_freq": 2e4},
+                {
+                    "full_attention": {"rope_theta": 5e5, **_LINEAR_SCALING},
+                    "sliding_attention": {"rope_type": "default", "rope_theta": 2e4},
+                },
+                id="per-layer-type",
+            ),
+        ],
+    )
+    def test_matches_the_model_built_from_top_level_keys(
+        self, extra, top_level, rope_parameters
+    ) -> None:
+        import mlx.core as mx
+        from mlx.utils import tree_map
+        from mlx_lm.utils import _get_classes
+
+        config = {
+            "hidden_size": 256,
+            "num_hidden_layers": 2,
+            "intermediate_size": 256,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-6,
+            "vocab_size": 32,
+            "max_position_embeddings": 1024,
+            **extra,
+        }
+        model_cls, args_cls = _get_classes(config)
+        expected = model_cls(args_cls.from_dict(config | top_level))
+        actual = model_cls(
+            args_cls.from_dict(config | {"rope_parameters": rope_parameters})
+        )
+        weights = tree_map(lambda p: mx.random.normal(p.shape), expected.parameters())
+        expected.update(weights)
+        actual.update(weights)
+
+        tokens = mx.arange(24)[None]
+        assert mx.array_equal(actual(tokens), expected(tokens))
+
+
 class TestQwen35Fp8CompatPatch:
     def test_logs_when_mlx_core_is_unavailable(self, monkeypatch) -> None:
         original_import = builtins.__import__
