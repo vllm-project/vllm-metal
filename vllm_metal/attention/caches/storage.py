@@ -103,6 +103,7 @@ class CacheViews(Sequence[mx.array]):
 
     def __init__(self, storage: KVCacheStorage, tensors: Sequence[torch.Tensor]):
         self.storage = storage
+        self._ops: object | None = None
         self.descriptors = []
         for t in tensors:
             byte_offset = t.storage_offset() * t.element_size()
@@ -121,10 +122,15 @@ class CacheViews(Sequence[mx.array]):
         return len(self.descriptors)
 
     def __getitem__(self, index: int) -> mx.array:
-        from vllm_metal.metal import get_ops
+        ops = self._ops
+        if ops is None:
+            from vllm_metal.metal import get_ops
+
+            ops = get_ops()
+            self._ops = ops
 
         region, shape, strides, offset, dtype = self.descriptors[index]
-        return get_ops().as_strided(
+        return ops.as_strided(
             self.storage.buffers[region].view(dtype), shape, strides, offset
         )
 
