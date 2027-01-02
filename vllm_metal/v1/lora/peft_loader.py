@@ -29,10 +29,12 @@ __all__ = [
 def default_weights_mapper(model: Any) -> WeightsMapper:
     """Land HF ``*ForConditionalGeneration`` adapter names on the wrapped tree.
 
-    PEFT names the text modules ``model.language_model.<x>``. mlx_lm's VLM
-    wrappers hold them at ``language_model.model.<x>``; a text sub-model or a
-    text-only model holds them at ``model.<x>``.
+    Keep the PEFT prefix when the model uses the checkpoint's layout.
+    Older wrappers use ``language_model.model.<x>``; text-only models use
+    ``model.<x>``.
     """
+    if hasattr(getattr(model, "model", None), "language_model"):
+        return WeightsMapper()
     inner = "language_model.model." if hasattr(model, "language_model") else "model."
     return WeightsMapper(orig_to_new_prefix={"model.language_model.": inner})
 
