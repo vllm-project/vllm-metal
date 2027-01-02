@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from mlx_lm.models import flint, gpt_oss
 from mlx_lm.models.rope_utils import (
     Llama3RoPE,
     ProportionalRoPE,
@@ -22,6 +23,7 @@ from mlx_vlm.models.qwen3_5.config import TextConfig as Qwen3_5TextConfig
 from mlx_vlm.models.qwen3_5.language import Qwen3_5Attention, Qwen3_5RotaryEmbedding
 from mlx_vlm.models.qwen3_vl.language import Qwen3VLRotaryEmbedding
 
+from tests.stub_runner import make_kv_cache
 from vllm_metal.attention.context import (
     OffsetCache,
     clear_context,
@@ -30,6 +32,51 @@ from vllm_metal.attention.context import (
     prepare_unified,
 )
 from vllm_metal.attention.impls.sdpa_wrapper import SDPAPagedAttentionWrapper
+
+
+def _gpt_oss_attention() -> gpt_oss.AttentionBlock:
+    """GPT-OSS attention: learned sinks in ``sinks``."""
+    return gpt_oss.AttentionBlock(
+        gpt_oss.ModelArgs(
+            hidden_size=64, num_attention_heads=2, num_key_value_heads=1, head_dim=64
+        )
+    )
+
+
+def _flint_attention() -> flint.Attention:
+    """Flint attention: learned sinks in ``softmax_offset``."""
+    args = flint.ModelArgs(
+        model_type="flint",
+        hidden_size=64,
+        num_hidden_layers=1,
+        intermediate_size=64,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        num_experts=2,
+        num_experts_per_tok=1,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        mlp_only_layers=[0],
+        layer_types=["full_attention"],
+        sliding_window=4,
+        rms_norm_eps=1e-6,
+        vocab_size=32,
+    )
+    return flint.Attention(args, 0)
+
+
+def _paged_cache(*, turboquant: bool):
+    return make_kv_cache(
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        num_blocks=1,
+        block_size=16,
+        turboquant=turboquant,
+        k_quant="q8_0" if turboquant else None,
+        v_quant="q3_0" if turboquant else None,
+    )
 
 
 def _tiny_qwen35_attention() -> Qwen3_5Attention:
@@ -125,12 +172,47 @@ class TestSDPAPagedAttentionWrapper:
         evaled = []
         monkeypatch.setattr(mx, "eval", lambda *args: evaled.extend(args))
 
-        SDPAPagedAttentionWrapper(inner, layer_idx=0, kv_cache=object(), block_size=16)
+        SDPAPagedAttentionWrapper(
+            inner,
+            layer_idx=0,
+            kv_cache=_paged_cache(turboquant=False),
+            block_size=16,
+        )
 
         original, cast = inner._vllm_metal_sinks_f32
         assert original is inner.sinks
         assert cast.dtype == mx.float32
         assert cast in evaled
+
+    @pytest.mark.parametrize(
+        "make_attention",
+        [_gpt_oss_attention, _flint_attention],
+        ids=["gpt_oss", "flint"],
+    )
+    def test_rejects_sinks_on_turboquant_cache(self, make_attention):
+        # The kernel cannot fold sinks into TurboQuant attention. Wrapping runs
+        # at startup, so refusing here keeps the server from reporting healthy
+        # and then dying on its first request.
+        with pytest.raises(NotImplementedError, match="TurboQuant does not support"):
+            SDPAPagedAttentionWrapper(
+                make_attention(),
+                layer_idx=0,
+                kv_cache=_paged_cache(turboquant=True),
+                block_size=16,
+            )
+
+    @pytest.mark.parametrize(
+        ("make_attention", "turboquant"),
+        [(_gpt_oss_attention, False), (object, True)],
+        ids=["sinks_plain_cache", "no_sinks_turboquant_cache"],
+    )
+    def test_wraps_sinks_or_turboquant_alone(self, make_attention, turboquant):
+        SDPAPagedAttentionWrapper(
+            make_attention(),
+            layer_idx=0,
+            kv_cache=_paged_cache(turboquant=turboquant),
+            block_size=16,
+        )
 
     def test_forwards_precomputed_rope_embeddings_without_context(self):
         class _Inner:
