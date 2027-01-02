@@ -3,6 +3,7 @@
 """MPS request mapping, cache sizing and normalization parity."""
 
 import mmap
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -632,6 +633,140 @@ def test_shortconv_claims_no_state_inside_a_prompt_chunk():
     )
 
     assert get_kv_cache_checkpoint_alignment(config) is None
+
+
+def _zeroer_groups(num_attention_layers):
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    from tests.stub_runner import make_cache_groups
+
+    spec = AttentionSpec(
+        block_size=32, num_kv_heads=2, head_size=64, dtype=torch.float16
+    )
+    names = [f"a{i}" for i in range(num_attention_layers)]
+    return make_cache_groups(spec, names, with_state=True)
+
+
+def _split_zeroer(mps_memory, groups, kernel_sizes, num_blocks, *, split_states=False):
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+    from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from tests.stub_runner import _grouping_config
+    from vllm_metal.pytorch_backend.attention import MPSAttentionBackend
+    from vllm_metal.pytorch_backend.kv_cache import allocate_kv_cache_split
+    from vllm_metal.pytorch_backend.runner import MPSModelRunner
+
+    mps_memory(4 << 20)  # Strict heap rounding leaves 2 MiB per buffer.
+    config = get_kv_cache_config_from_groups(
+        _grouping_config(32, num_blocks), groups, num_blocks
+    )
+    runner = MPSModelRunner.__new__(MPSModelRunner)
+    runner.device = torch.device("mps")
+    views = allocate_kv_cache_split(
+        config, runner.device, KVCacheLayout.LBNHC, kernel_sizes
+    )
+    runner.kv_cache_config = config
+    runner.kv_caches = list(views.values())
+    runner.kernel_block_sizes = kernel_sizes
+    context = {name: SimpleNamespace(kv_cache=view) for name, view in views.items()}
+    runner.compilation_config = SimpleNamespace(static_forward_context=context)
+    runner.attn_groups = []
+    for i, group in enumerate(groups):
+        spec = next(iter(group.kv_cache_specs.values()))
+        if split_states and isinstance(spec, MambaSpec):
+            for name in group.layer_names:
+                context[name].kv_cache = spec.split_states(views[name])
+        runner.attn_groups.append(
+            [AttentionGroup(MPSAttentionBackend, group.layer_names, spec, i)]
+        )
+    with patch.object(GPUModelRunner, "initialize_kv_cache"):
+        runner.initialize_kv_cache(config)
+    return runner.kv_block_zeroer, views
+
+
+def test_mps_runner_zeroer_skips_overlaid_mamba(mps_memory):
+    full, state = _zeroer_groups(8)
+    groups = [full]
+    for i in range(3):
+        specs = {f"s{i}.{j}": state.kv_cache_specs["s0"] for j in range(8)}
+        groups.append(replace(state, kv_cache_specs=specs))
+    sizes = [16, 32, 32, 32]
+    zeroer, views = _split_zeroer(mps_memory, groups, sizes, 64, split_states=True)
+    assert len({views[n].untyped_storage() for n in full.layer_names}) == 4
+    assert len(views) == 32
+    assert len(zeroer.pages) == 8
+    for j, name in enumerate(full.layer_names):
+        for i in range(3):
+            assert views[f"s{i}.{j}"].data_ptr() == views[name].data_ptr()
+        views[name].fill_(7)
+    zeroer.zero_block_ids([1, 3, 1])
+    for name in full.layer_names:
+        pages = views[name].unflatten(0, (64, 2))
+        assert torch.all(pages[[1, 3]] == 0)
+        assert torch.all(pages[[0, 2]] == 7)
+
+
+@pytest.mark.parametrize("narrow_first", [True, False])
+def test_mps_runner_zeroer_keeps_widest_overlay(mps_memory, narrow_first):
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    from vllm_metal.pytorch_backend.runner import MPSKVBlockZeroer
+
+    full, state = _zeroer_groups(1)
+    spec = full.kv_cache_specs["a0"]
+    narrow = replace(spec, block_size=16, page_size_padded=spec.page_size_bytes)
+    swa = SlidingWindowManager.layer_config(narrow, sliding_window=16)
+    window = KVCacheGroup.from_layers({"swa": swa})
+    groups = [window, full] if narrow_first else [full, window]
+    zeroer, views = _split_zeroer(mps_memory, [*groups, state], [16, 16, 32], 128)
+    dense = views["a0"].fill_(7)
+    standalone = views["s1"].fill_(7)
+    assert views["swa"].data_ptr() == dense.data_ptr()
+    assert dense.untyped_storage() != standalone.untyped_storage()
+    assert len(zeroer.pages) == 1
+    zeroer.zero_block_ids([1])
+    assert torch.all(dense[2:4] == 0)
+    assert torch.all(standalone == 7)
+    MPSKVBlockZeroer([standalone], 128).zero_block_ids([1])
+    assert torch.all(standalone[1] == 0)
+    assert torch.all(standalone[0] == 7)
+
+
+def test_mps_kv_block_zeroer_preserves_strided_padding():
+    from vllm_metal.pytorch_backend.runner import MPSKVBlockZeroer
+
+    backing = torch.full((8, 4, 6), 3.0, dtype=torch.bfloat16, device="mps")
+    view = backing[:, ::2, :4]
+    zeroer = MPSKVBlockZeroer([view], num_blocks=4)
+    zeroer.zero_block_ids([])
+    assert torch.all(backing == 3)
+    zeroer.zero_block_ids([1, 3, 1])
+    pages = view.unflatten(0, (4, 2))
+    assert torch.all(pages[[1, 3]] == 0)
+    assert torch.all(pages[[0, 2]] == 3)
+    assert torch.all(backing[:, 1::2] == 3)
+    assert torch.all(backing[:, ::2, 4:] == 3)
+
+
+def test_mps_kv_block_zeroer_handles_large_span():
+    """The view fits 32-bit numel but its last page starts at byte 2**31."""
+    from vllm_metal.pytorch_backend.runner import MPSKVBlockZeroer
+
+    if torch.mps.recommended_max_memory() < 4 << 30:
+        pytest.skip("large strided cache requires a 4 GiB working set")
+    backing = torch.empty((2049, 1 << 20), dtype=torch.int8, device="mps")
+    for idx in (0, 1, 2048):
+        backing[idx].fill_(7)
+    cache = backing[:, :1_000_000].view(2049, 1, 1, 1_000_000)
+    MPSKVBlockZeroer([cache], 2049).zero_block_ids([0, 2048, 0])
+    assert torch.all(cache[[0, 2048]] == 0)
+    assert torch.all(cache[1] == 7)
+    assert torch.all(backing[[0, 2048], 1_000_000:] == 7)
+    del backing, cache
+    torch.mps.empty_cache()
 
 
 @pytest.mark.parametrize("logits_mode", [False, True])
