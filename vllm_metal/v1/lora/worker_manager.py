@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -11,7 +12,14 @@ from vllm.lora.layers import LoRAMapping
 from vllm.lora.utils import get_adapter_absolute_path
 
 from .model_manager import EncoderLoRATarget, MLXLoRAModelManager
-from .peft_loader import LoadedLoRA, default_weights_mapper, load_peft_adapter
+from .peft_loader import (
+    LoadedLoRA,
+    default_weights_mapper,
+    has_split_shared_mlp,
+    load_peft_adapter,
+    split_shared_mlp_targets,
+    split_shared_mlp_weights,
+)
 
 if TYPE_CHECKING:
     import mlx.nn as nn
@@ -30,6 +38,12 @@ class MetalWorkerLoRAManager:
         encoder: EncoderLoRATarget | None = None,
         weights_mapper: WeightsMapper | None = None,
     ):
+        self._split_shared_mlp = has_split_shared_mlp(model)
+        if self._split_shared_mlp and lora_config.target_modules is not None:
+            lora_config = copy.copy(lora_config)
+            lora_config.target_modules = split_shared_mlp_targets(
+                lora_config.target_modules
+            )
         self.lora_config = lora_config
         self.max_position_embeddings = max_position_embeddings
         self.weights_mapper = (
@@ -66,6 +80,8 @@ class MetalWorkerLoRAManager:
             lora_config=self.lora_config,
             weights_mapper=self.weights_mapper,
         )
+        if self._split_shared_mlp:
+            adapter = split_shared_mlp_weights(adapter)
         self._mm.warn_disabled_embedding_modules(adapter)
         if already_loaded:
             self._mm.replace_adapter(adapter)

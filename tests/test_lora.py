@@ -2138,6 +2138,142 @@ def test_hf_vlm_adapter_loads_on_text_backbone(
     assert manager.list_adapters() == {1}
 
 
+def _tiny_granite(**overrides: object) -> nn.Module:
+    from mlx_lm.models import granitemoehybrid
+
+    return granitemoehybrid.Model(
+        granitemoehybrid.ModelArgs(
+            model_type="granitemoehybrid",
+            vocab_size=32,
+            hidden_size=8,
+            intermediate_size=12,
+            num_hidden_layers=1,
+            max_position_embeddings=32,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            attention_bias=False,
+            embedding_multiplier=1.0,
+            attention_multiplier=1.0,
+            logits_scaling=1.0,
+            residual_multiplier=1.0,
+            layer_types=["attention"],
+            rms_norm_eps=1e-5,
+            rope_theta=10000.0,
+            **overrides,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "target_modules,applied",
+    [
+        (None, {"input_linear", "output_linear"}),
+        (["input_linear", "output_linear"], {"input_linear", "output_linear"}),
+        (["output_linear"], {"output_linear"}),
+        (["model.layers.0.shared_mlp.input_linear"], {"input_linear"}),
+    ],
+)
+def test_dense_granite_adapter_applies_shared_mlp(
+    tmp_path: Path, target_modules: list[str] | None, applied: set[str]
+) -> None:
+    """mlx_lm splits dense Granite 4.0's ``shared_mlp`` into gate/up/down
+    projections; an adapter trained on the checkpoint's layers must still apply.
+    The reference merges the deltas before mlx_lm's own split."""
+    from safetensors.torch import save_file
+
+    model = _tiny_granite()
+    rng = np.random.default_rng(0)
+    rank, alpha = 2, 6
+    base, merged, tensors = {}, {}, {}
+    for proj, shape in {"input_linear": (24, 8), "output_linear": (8, 12)}.items():
+        name = f"model.layers.0.shared_mlp.{proj}"
+        weight = rng.normal(size=shape).astype(np.float32)
+        lora_a = rng.normal(size=(rank, shape[1])).astype(np.float32)
+        lora_b = rng.normal(size=(shape[0], rank)).astype(np.float32)
+        delta = alpha / rank * lora_b @ lora_a if proj in applied else 0
+        base[f"{name}.weight"] = mx.array(weight)
+        merged[f"{name}.weight"] = mx.array(weight + delta)
+        tensors[f"base_model.model.{name}.lora_A.weight"] = torch.from_numpy(lora_a)
+        tensors[f"base_model.model.{name}.lora_B.weight"] = torch.from_numpy(lora_b)
+    save_file(tensors, str(tmp_path / "adapter_model.safetensors"))
+    config = {
+        "peft_type": "LORA",
+        "r": rank,
+        "lora_alpha": alpha,
+        "target_modules": ["input_linear", "output_linear"],
+    }
+    (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+
+    x = mx.array(rng.normal(size=(3, 8)).astype(np.float32))
+    mlp = model.model.layers[0].mlp
+    model.load_weights(list(model.sanitize(merged).items()), strict=False)
+    expected = np.array(mlp(x))
+    model.load_weights(list(model.sanitize(base).items()), strict=False)
+
+    manager = worker_manager_mod.MetalWorkerLoRAManager(
+        model=model,
+        lora_config=_lora_config_stub(
+            max_loras=1, max_lora_rank=rank, target_modules=target_modules
+        ),
+        dtype=mx.float32,
+    )
+    request = LoRARequest("granite", 1, str(tmp_path))
+    manager.set_active_adapters(
+        {request},
+        LoRAMapping(index_mapping=(1, 1, 1), prompt_mapping=(1,), is_prefill=True),
+    )
+
+    np.testing.assert_allclose(np.array(mlp(x)), expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "moe,names",
+    [
+        (False, ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")),
+        (True, ("shared_mlp.input_linear", "shared_mlp.output_linear")),
+    ],
+    ids=["dense-mlx-names", "moe"],
+)
+def test_granite_adapter_keeps_names_the_model_already_has(
+    tmp_path: Path, moe: bool, names: tuple[str, ...]
+) -> None:
+    """Dense adapters saved with mlx_lm names, and MoE Granite, whose
+    ``shared_mlp`` mlx_lm leaves whole, must load without the split."""
+    from safetensors.torch import save_file
+
+    model = _tiny_granite(
+        **({"num_local_experts": 2, "num_experts_per_tok": 1} if moe else {}),
+        shared_intermediate_size=12,
+    )
+    tensors, modules = {}, {}
+    for name in names:
+        full = f"model.layers.0.{name}"
+        out_dim, in_dim = dict(model.named_modules())[full].weight.shape
+        modules[full] = (out_dim, in_dim)
+        tensors[f"base_model.model.{full}.lora_A.weight"] = torch.ones(1, in_dim)
+        tensors[f"base_model.model.{full}.lora_B.weight"] = torch.ones(out_dim, 1)
+    save_file(tensors, str(tmp_path / "adapter_model.safetensors"))
+    leaves = [name.rsplit(".", 1)[-1] for name in names]
+    config = {"peft_type": "LORA", "r": 1, "lora_alpha": 1, "target_modules": leaves}
+    (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+
+    manager = worker_manager_mod.MetalWorkerLoRAManager(
+        model=model,
+        lora_config=_lora_config_stub(
+            max_loras=1, max_lora_rank=1, target_modules=leaves
+        ),
+        dtype=mx.float32,
+    )
+    manager.add_adapter(LoRARequest("granite", 1, str(tmp_path)))
+
+    applied = {
+        name: (w.output_size, w.input_size)
+        for name, w in manager._mm.modules.items()
+        if mx.any(w.lora_b_stacked).item()
+    }
+    assert applied == modules
+
+
 def _make_encoder_manager() -> tuple[
     model_manager_mod.MLXLoRAModelManager, _TwoLinearModel, _TwoLinearModel
 ]:
