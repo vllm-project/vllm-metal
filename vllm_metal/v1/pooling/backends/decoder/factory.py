@@ -11,7 +11,7 @@ from vllm_metal.v1.pooling.backends.decoder.models.d3 import (
     D3ReadoutPooler,
 )
 from vllm_metal.v1.pooling.backends.decoder.models.qwen3 import (
-    Qwen3RerankerPooler,
+    RerankerPooler,
 )
 from vllm_metal.v1.pooling.backends.decoder.runtime import (
     DecoderModelView,
@@ -33,7 +33,7 @@ def build_decoder_pooling_backend(
     d3_pooler = D3ReadoutPooler(model_config, checkpoint_dir=checkpoint_dir)
     poolers = (
         LastTokenEmbeddingPooler(model_view, config),
-        Qwen3RerankerPooler(
+        RerankerPooler(
             model,
             model_view.sequence_model,
             model_config,
@@ -49,4 +49,16 @@ def build_decoder_pooling_backend(
             f"{checkpoint_dir if checkpoint_dir is not None else '<unresolved>'}: "
             "the classify head cannot score prompts without it."
         )
-    return MetalDecoderPoolingBackend(config, model_view, poolers)
+    backend = MetalDecoderPoolingBackend(config, model_view, poolers)
+    if config.converts_to_classifier and not backend.supported_tasks():
+        # Without a task the server would start and answer 404 on /score.
+        raise ValueError(
+            f"Metal pooling cannot serve {config.label} with convert_type="
+            "'classify'. It needs LAST pooling, an LM head, and "
+            "classifier_from_token entries that are single tokens: two with "
+            "method='from_2_way_softmax' or one with 'no_post_processing'; got "
+            f"method={getattr(config.hf_config, 'method', None)!r}, "
+            "classifier_from_token="
+            f"{getattr(config.hf_config, 'classifier_from_token', None)!r}."
+        )
+    return backend

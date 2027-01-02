@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen3 reranker ``classify`` pooling behavior."""
+"""``classify`` pooling for rerankers that vLLM converts from a causal LM."""
 
 from __future__ import annotations
 
@@ -17,49 +17,45 @@ from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1.pooling.contract import CLASSIFY_TASK, DecoderPoolingSpan
 from vllm_metal.v1.pooling.validation import PoolingConfigView
 
-QWEN3_RERANKER_TOKENS = ("no", "yes")
-QWEN3_RERANKER_ARCH = "Qwen3ForSequenceClassification"
-QWEN3_RERANKER_TASKS: tuple[PoolingTask | None, ...] = (None, CLASSIFY_TASK)
+RERANKER_TASKS: tuple[PoolingTask | None, ...] = (None, CLASSIFY_TASK)
+# vLLM's conversion methods and the number of classifier tokens Metal scores.
+RERANKER_METHOD_TOKENS = {"from_2_way_softmax": 2, "no_post_processing": 1}
 
 
 @dataclass(frozen=True, slots=True)
-class Qwen3ClassifierHead:
+class ClassifierHead:
     token_ids: mx.array
     logits: Callable[[mx.array], mx.array]
 
 
 @dataclass(frozen=True, slots=True)
-class Qwen3RerankerConfigView:
+class RerankerConfigView:
     config: PoolingConfigView
 
     @property
-    def classifier_tokens(self) -> tuple[str, str] | None:
+    def classifier_tokens(self) -> tuple[str, ...] | None:
         tokens = getattr(self.config.hf_config, "classifier_from_token", None)
-        if not isinstance(tokens, (list, tuple)) or len(tokens) != 2:
+        method = getattr(self.config.hf_config, "method", None)
+        if not isinstance(tokens, (list, tuple)):
             return None
-        return (str(tokens[0]), str(tokens[1]))
-
-    @property
-    def is_original_reranker(self) -> bool:
-        return (
-            getattr(self.config.hf_config, "is_original_qwen3_reranker", False) is True
-        )
+        if len(tokens) != RERANKER_METHOD_TOKENS.get(method):
+            return None
+        return tuple(str(token) for token in tokens)
 
     @property
     def is_supported(self) -> bool:
         return (
             self.config.is_text_only
-            and self.config.task in QWEN3_RERANKER_TASKS
+            and self.config.converts_to_classifier
+            and self.config.task in RERANKER_TASKS
             and self.config.uses_last_pooling
             and not self.config.chunked_processing_enabled
-            and QWEN3_RERANKER_ARCH in self.config.architectures
-            and self.is_original_reranker
-            and self.classifier_tokens == QWEN3_RERANKER_TOKENS
+            and self.classifier_tokens is not None
         )
 
 
-class Qwen3RerankerPooler:
-    """Pool Qwen3 reranker hidden states as yes-minus-no scores."""
+class RerankerPooler:
+    """Score the LAST token with the LM-head logits of the classifier tokens."""
 
     task: PoolingTask = CLASSIFY_TASK
 
@@ -72,8 +68,8 @@ class Qwen3RerankerPooler:
     ) -> None:
         self.model = model
         self.config = PoolingConfigView(model_config)
-        self.qwen_config = Qwen3RerankerConfigView(self.config)
-        if tokenizer is None and self.qwen_config.is_supported:
+        self.reranker_config = RerankerConfigView(self.config)
+        if tokenizer is None and self.reranker_config.is_supported:
             tokenizer = cached_get_tokenizer(
                 model_config.tokenizer,
                 runner_type=model_config.runner_type,
@@ -86,7 +82,7 @@ class Qwen3RerankerPooler:
         self.classifier_head = self._classifier_head()
 
     def is_supported(self) -> bool:
-        return self.qwen_config.is_supported and self.classifier_head is not None
+        return self.reranker_config.is_supported and self.classifier_head is not None
 
     def pool_one(
         self,
@@ -127,7 +123,10 @@ class Qwen3RerankerPooler:
             )
 
         token_logits = vocab_logits[self.classifier_head.token_ids]
-        score = token_logits[1] - token_logits[0]
+        # One token is its own score; two are (false, true).
+        score = token_logits[-1]
+        if token_logits.shape[0] == 2:
+            score = score - token_logits[0]
         if self.config.pooler_config.logit_mean is not None:
             score = score - float(self.config.pooler_config.logit_mean)
         if self.config.pooler_config.logit_sigma is not None:
@@ -188,23 +187,20 @@ class Qwen3RerankerPooler:
 
         return None
 
-    def _classifier_token_ids(self) -> tuple[int, int] | None:
-        tokens = self.qwen_config.classifier_tokens
+    def _classifier_token_ids(self) -> list[int] | None:
+        tokens = self.reranker_config.classifier_tokens
         if tokens is None:
             return None
-        token_ids = tuple(self._resolve_token_id(token) for token in tokens)
-        if any(token_id is None for token_id in token_ids):
-            return None
-        no_id, yes_id = token_ids
-        assert no_id is not None and yes_id is not None
-        return (no_id, yes_id)
+        token_ids = [self._resolve_token_id(token) for token in tokens]
+        resolved = [token_id for token_id in token_ids if token_id is not None]
+        return resolved if len(resolved) == len(tokens) else None
 
-    def _classifier_head(self) -> Qwen3ClassifierHead | None:
+    def _classifier_head(self) -> ClassifierHead | None:
         token_ids = self._classifier_token_ids()
         logits_fn = self._classifier_logits_fn()
         if token_ids is None or logits_fn is None:
             return None
-        return Qwen3ClassifierHead(mx.array(token_ids, dtype=mx.int32), logits_fn)
+        return ClassifierHead(mx.array(token_ids, dtype=mx.int32), logits_fn)
 
     def _classifier_use_activation(self, pooling_params: PoolingParams) -> bool:
         if pooling_params.use_activation is not None:

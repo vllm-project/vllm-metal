@@ -98,6 +98,10 @@ class PoolingConfigView:
         return None
 
     @property
+    def converts_to_classifier(self) -> bool:
+        return self.model_config.convert_type == "classify"
+
+    @property
     def embed_activation_allowed(self) -> bool:
         return self.pooler_config.use_activation is not False
 
@@ -109,6 +113,7 @@ class PoolingConfigView:
     def supports_decoder_embed_config(self) -> bool:
         return (
             self.is_text_only
+            and not self.converts_to_classifier
             and self.task in EMBED_CONFIG_TASKS
             and self.uses_last_pooling
             and self.embed_activation_allowed
