@@ -9,6 +9,8 @@ A run fails when any request fails.
     python -m tools.benchmark.serving_benchmark run --model Qwen/Qwen3-0.6B \
         --output-dir results/kv-8gib --kv-cache-memory-bytes 8589934592
     python -m tools.benchmark.serving_benchmark summary results --title Qwen3-0.6B
+    python -m tools.benchmark.serving_benchmark check --main results/main \
+        --pr results/pr --tolerance 0.10
 """
 
 import argparse
@@ -85,6 +87,83 @@ def run(model: str, output_dir: Path, kv_cache_memory_bytes: int) -> None:
         sys.exit(f"{result['failed']} of {result['num_prompts']} requests failed")
 
 
+def decode_tpot_ms(run_dir: Path) -> float:
+    result_path = run_dir / "result.json"
+    if not result_path.exists():
+        raise SystemExit(f"{result_path}: no result, so there is nothing to compare")
+    result = json.loads(result_path.read_text())
+    if result["failed"]:
+        raise SystemExit(
+            f"{run_dir}/result.json: {result['failed']} of {result['num_prompts']} "
+            "requests failed"
+        )
+    return result["median_tpot_ms"]
+
+
+def check(
+    main_dir: Path,
+    *,
+    pr_dir: Path | None,
+    baseline: Path | None,
+    model: str | None,
+    tolerance: float,
+    output: Path | None,
+    report_only: bool = False,
+) -> int:
+    """Fail when decode time per token is worse than the reference.
+
+    ``--pr`` compares the two arms of one `/ci bench` run, so both see the same
+    machine. ``--baseline`` compares a scheduled run against the recorded
+    limit, which needs a deliberate update whenever the numbers move for a
+    reason; ``report_only`` keeps that comparison out of the exit status.
+    """
+    tpot = decode_tpot_ms(main_dir)
+    if pr_dir is not None:
+        reference = tpot
+        candidate = decode_tpot_ms(pr_dir)
+        reference_name, candidate_name = "main", "the PR"
+    elif baseline is not None and model is not None:
+        limits = json.loads(baseline.read_text())["models"]
+        if model not in limits:
+            raise SystemExit(f"{baseline}: no entry for {model}")
+        reference = float(limits[model]["tpot_p50_ms"])
+        candidate = tpot
+        reference_name, candidate_name = "the recorded limit", "main"
+    else:
+        raise SystemExit("pass --pr or both --baseline and --model")
+
+    ratio = candidate / reference
+    worse = ratio > 1 + tolerance
+    if worse:
+        verdict = "**regression** (report only)" if report_only else "**regression**"
+    else:
+        verdict = "pass"
+    candidate_title = candidate_name[:1].upper() + candidate_name[1:]
+    lines = [
+        f"### Decode regression gate: {model or main_dir}",
+        "",
+        "| Arm | TPOT p50 (ms) | Ratio |",
+        "|---|---:|---:|",
+        f"| {reference_name} | {reference:.2f} | 1.000 |",
+        f"| {candidate_name} | {candidate:.2f} | {ratio:.3f} |",
+        "",
+        f"{candidate_title} is {ratio - 1:+.1%} against "
+        f"{reference_name}, tolerance {tolerance:.0%}: {verdict}.",
+        "",
+    ]
+    if worse and not report_only and pr_dir is not None:
+        lines.append(
+            "If the PR branch is behind `main`, merge `main` into it and rerun "
+            "before treating this as a regression.\n"
+        )
+    text = "\n".join(lines)
+    print(text)
+    if output is not None:
+        with output.open("a") as handle:
+            handle.write(text)
+    return 1 if worse and not report_only else 0
+
+
 def summarize(directory: Path, *, title: str) -> str:
     lines = [
         f"### {title}",
@@ -129,11 +208,40 @@ def main() -> None:
     summary_parser = actions.add_parser("summary")
     summary_parser.add_argument("directory", type=Path)
     summary_parser.add_argument("--title", required=True)
+    check_parser = actions.add_parser("check")
+    check_parser.add_argument("--main", type=Path, required=True, dest="main_dir")
+    check_parser.add_argument("--pr", type=Path, dest="pr_dir")
+    check_parser.add_argument("--baseline", type=Path)
+    check_parser.add_argument("--model")
+    check_parser.add_argument(
+        "--tolerance",
+        type=float,
+        default=0.10,
+        help="Allowed slowdown of decode time per token (default 0.10).",
+    )
+    check_parser.add_argument("--output", type=Path, help="Append the table here.")
+    check_parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Write the comparison without failing on a regression.",
+    )
     args = parser.parse_args()
     if args.action == "run":
         run(args.model, args.output_dir, args.kv_cache_memory_bytes)
-    else:
+    elif args.action == "summary":
         print(summarize(args.directory, title=args.title))
+    else:
+        sys.exit(
+            check(
+                args.main_dir,
+                pr_dir=args.pr_dir,
+                baseline=args.baseline,
+                model=args.model,
+                tolerance=args.tolerance,
+                output=args.output,
+                report_only=args.report_only,
+            )
+        )
 
 
 if __name__ == "__main__":

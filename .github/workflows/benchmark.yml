@@ -63,6 +63,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
       GLOO_SOCKET_IFNAME: lo0
       MODEL_ID: ${{ matrix.model.id }}
+      MODEL_NAME: ${{ matrix.model.name }}
       MODEL_REVISION: ${{ matrix.model.revision }}
       TESTED_SHA: ${{ needs.resolve.outputs.sha }}
     defaults:
@@ -119,6 +120,26 @@ jobs:
           source .venv-vllm-metal/bin/activate
           python -m tools.benchmark.serving_benchmark run --model "$MODEL_PATH" \
             --output-dir "$RUNNER_TEMP/benchmark/pr" --kv-cache-memory-bytes 8589934592
+      - name: Check for a decode regression
+        # /ci bench fails on a slower PR arm; a scheduled run only reports until
+        # the 2026-12-30 shift against the recorded baseline is understood.
+        if: >-
+          !cancelled() && steps.checkpoint.outcome == 'success'
+          && (github.event_name != 'issue_comment'
+              || steps.install-pr.outcome == 'success')
+        run: |
+          source .venv-vllm-metal/bin/activate
+          if [ "$GITHUB_EVENT_NAME" = issue_comment ]; then
+            python -m tools.benchmark.serving_benchmark check \
+              --main "$RUNNER_TEMP/benchmark/main" --pr "$RUNNER_TEMP/benchmark/pr" \
+              --tolerance 0.10 --output "$GITHUB_STEP_SUMMARY"
+          else
+            python -m tools.benchmark.serving_benchmark check \
+              --main "$RUNNER_TEMP/benchmark/main" \
+              --baseline tools/benchmark/serving_baseline.json \
+              --model "$MODEL_NAME" --tolerance 0.10 --report-only \
+              --output "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Summarize
         if: always()
         run: |
