@@ -1839,6 +1839,7 @@ class MetalModelRunner:
         logits_cu_seqlens = paged_state.logits_cu_seqlens
         decode_segments = paged_state.decode_segments
         num_decode_segments = len(decode_segments)
+        assert len(logits_cu_seqlens) == num_decode_segments + len(prefill_reqs) + 1
         mm_prefill_deltas = paged_state.mm_prefill_deltas
         has_scheduled_drafts = any(
             segment.draft_token_ids for segment in decode_segments

@@ -3358,6 +3358,9 @@ class TestDeferredDecodeSampleThreading:
         self, runner: mr.MetalModelRunner, decode_reqs, *, prefill_reqs=()
     ) -> mr._PagedForwardState:
         batch = mr._ExecutionBatch()
+        batch.paged_decode_reqs = list(decode_reqs)
+        num_rows = len(decode_reqs) + len(prefill_reqs)
+        ends = list(range(num_rows + 1))
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=[],
             scheduled_cached_reqs=CachedRequestData.make_empty(),
@@ -3372,15 +3375,16 @@ class TestDeferredDecodeSampleThreading:
         return mr._PagedForwardState(
             batch=batch,
             prefill_reqs=list(prefill_reqs),
-            decode_reqs=list(decode_reqs),
+            decode_reqs=batch.paged_decode_reqs,
             scheduler_output=scheduler_output,
-            logits=mx.array([[[0.0, 10.0, 0.0, 0.0]] * len(decode_reqs)]),
+            logits=mx.array([[[0.0, 10.0, 0.0, 0.0]] * num_rows]),
             target_hidden_states=None,
             pooling_hidden_states=None,
-            cu_seqlens=list(range(len(decode_reqs) + 1)),
-            # Decode-only batch: one row per request, so selection is a no-op.
-            logits_cu_seqlens=list(range(len(decode_reqs) + 1)),
-            decode_segments=[],
+            cu_seqlens=ends,
+            logits_cu_seqlens=ends,
+            decode_segments=runner._spec_decode_controller.build_decode_segments(
+                decode_reqs, {}, runner._paged_request_seq_lens
+            ),
             num_decode_tokens=len(decode_reqs),
             mm_prefill_deltas={},
         )
@@ -3424,8 +3428,6 @@ class TestDeferredDecodeSampleThreading:
         paged_state.scheduler_output.total_num_scheduled_tokens = 1
         runner._execute_model_state = paged_state._replace(
             logits=mx.array([[[0.0, 0.0, 10.0, 0.0]]]),
-            cu_seqlens=[0, 1],
-            logits_cu_seqlens=[0, 1],
         )
         result = runner.sample_tokens(grammar_output=None)
 
@@ -3464,7 +3466,6 @@ class TestDeferredDecodeSampleThreading:
         )
         decode_reqs = [("r0", state)]
         paged_state = self._paged_state(runner, decode_reqs, prefill_reqs=[prefill])
-        paged_state.batch.paged_decode_reqs = decode_reqs
         output_idx = paged_state.batch.add_output("p0", [])
         paged_state.batch.paged_prefill_entries = [
             mr._PendingPrefillEntry(output_idx, prefill, "final")
@@ -3478,19 +3479,6 @@ class TestDeferredDecodeSampleThreading:
         paged_state.scheduler_output.total_num_scheduled_tokens = 2
         runner._execute_model_state = paged_state._replace(
             logits=mx.array([[[0.0, 10.0, 0.0, 0.0], [0.0, 0.0, 10.0, 0.0]]]),
-            cu_seqlens=[0, 1, 2],
-            logits_cu_seqlens=[0, 1, 2],
-            decode_segments=(
-                mr.PagedDecodeSegment(
-                    req_id="r0",
-                    input_token_ids=(state.token_ids[-1],),
-                    start_row=0,
-                    num_query_tokens=1,
-                    draft_token_ids=(),
-                    cache_start_pos=len(state.token_ids) - 1,
-                    block_ids=((1,),),
-                ),
-            ),
         )
         result = runner.sample_tokens(grammar_output=None)
 
@@ -3578,7 +3566,6 @@ class TestDeferredDecodeSampleThreading:
                 paged_state = self._paged_state(runner, decode_reqs)._replace(
                     logits=mx.zeros((1, len(decode_reqs), 512))
                 )
-                paged_state.batch.paged_decode_reqs = paged_state.decode_reqs
                 runner._execute_model_state = paged_state
                 output = runner.sample_tokens(grammar_output=None)
                 expected_steps = 11 + (step + 1) * steps_per_call

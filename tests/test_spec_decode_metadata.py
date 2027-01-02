@@ -215,27 +215,6 @@ class TestSpecDecodePolicy:
         params.repetition_penalty = 1.1
         assert controller.draft_limit(state, [1], 3) == 0
 
-    def test_only_greedy_grammar_requests_can_draft(self) -> None:
-        controller = SpeculativeDecodeController(_engine_key)
-        greedy = _request_state()
-        sampled = _request_state(temperature=0.7)
-        for state in (greedy, sampled):
-            state.sampling_params.structured_outputs = StructuredOutputsParams(
-                regex="a*"
-            )
-
-        assert controller.draft_limit(greedy, [1], 3) == 3
-        assert controller.draft_limit(sampled, [1], 3) == 0
-        reqs = [("r0", sampled)]
-        with pytest.raises(NotImplementedError, match="structured output"):
-            controller.validate_supported(
-                _scheduler_output(scheduled_spec_decode_tokens={"r0": [7]}),
-                reqs,
-                is_hybrid=False,
-            )
-        with pytest.raises(NotImplementedError, match="structured output"):
-            controller.verify(_logits([7, 9]), reqs, [_segment("r0", 0, [7])])
-
     @pytest.mark.parametrize("generated", [1, 2])
     def test_min_tokens_never_delays_drafting(self, generated) -> None:
         state = _request_state(
@@ -281,10 +260,15 @@ class TestSpecDecodePolicy:
             is_hybrid=True,
         )
 
-    def test_sampled_scheduled_tokens_are_accepted(self) -> None:
-        SpeculativeDecodeController(_engine_key).validate_supported(
+    @pytest.mark.parametrize("grammar", [None, StructuredOutputsParams(regex="a*")])
+    def test_sampled_scheduled_tokens_are_accepted(self, grammar) -> None:
+        state = _request_state(0.7)
+        state.sampling_params.structured_outputs = grammar
+        controller = SpeculativeDecodeController(_engine_key)
+        assert controller.draft_limit(state, [1], 2) == 2
+        controller.validate_supported(
             _scheduler_output(scheduled_spec_decode_tokens={"r0": [7, 8]}),
-            [("r0", _request_state(0.7))],
+            [("r0", state)],
             is_hybrid=False,
         )
 
@@ -590,11 +574,14 @@ class TestVerifySpecDecode:
             top_k=12,
             top_p=0.95,
             seed=7,
+            structured_outputs=StructuredOutputsParams(regex="a*"),
             min_tokens=min_tokens,
             stop_token_ids=[0],
         )
         state = SimpleNamespace(sampling_params=params, generated_tokens=5)
         logits = mx.random.normal((1, 7, 64), key=mx.random.key(3))
+        # The grammar rejects the third draft. The bonus row stays unmasked.
+        logits[0, 5, 63] = -mx.inf
         if min_tokens:
             logits[0, 3:, 0] = 100.0
 
@@ -612,7 +599,6 @@ class TestVerifySpecDecode:
         ]
         greedy = mx.argmax(logits[0, greedy_row : greedy_row + 2], axis=-1).tolist()
         greedy_state = _request_state()
-        # Sampled requests are not drafted under a grammar, but greedy ones are.
         greedy_state.sampling_params.structured_outputs = StructuredOutputsParams(
             regex="a*"
         )
@@ -623,7 +609,7 @@ class TestVerifySpecDecode:
             [("greedy", greedy_state), ("seeded", state)],
             [
                 _segment("greedy", greedy_row, [greedy[0]]),
-                _segment("seeded", 3, [*undrafted[:2], undrafted[2] ^ 1]),
+                _segment("seeded", 3, [*undrafted[:2], 63]),
             ],
         )
 
