@@ -292,8 +292,17 @@ class TestSpecDecodePolicy:
                     hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
                 ),
             ),
+            SimpleNamespace(
+                method="dflash",
+                target_model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(model_type="qwen3_5")
+                ),
+                draft_model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=["DFlash2DraftModel"])
+                ),
+            ),
         ],
-        ids=["ngram", "qwen3_5_mtp"],
+        ids=["ngram", "qwen3_5_mtp", "qwen3_5_dflash2"],
     )
     def test_hybrid_scheduled_tokens_are_accepted(self, speculative_config) -> None:
         SpeculativeDecodeController().validate_supported(
@@ -313,6 +322,28 @@ class TestSpecDecodePolicy:
                 is_hybrid=True,
                 speculative_config=SimpleNamespace(method="ngram"),
                 hybrid_family=family,
+            )
+
+    @pytest.mark.parametrize(
+        ("target", "architecture"),
+        [("qwen3_5_moe", "DFlash2DraftModel"), ("qwen3_5", "DFlashDraftModel")],
+    )
+    def test_hybrid_rejects_other_dflash_pairs(self, target, architecture) -> None:
+        with pytest.raises(NotImplementedError, match="DFlash2"):
+            SpeculativeDecodeController().validate_supported(
+                _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
+                [("r0", _request_state())],
+                is_hybrid=True,
+                hybrid_supports_spec_decode=True,
+                speculative_config=SimpleNamespace(
+                    method="dflash",
+                    target_model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(model_type=target)
+                    ),
+                    draft_model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(architectures=[architecture])
+                    ),
+                ),
             )
 
     def test_hybrid_rejects_unsupported_speculator(self) -> None:

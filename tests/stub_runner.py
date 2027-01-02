@@ -108,6 +108,7 @@ def initialize_hybrid_runtime(
     prefix_caching=False,
     mla=False,
     qsa_pages=False,
+    draft_layer_names=(),
 ):
     """Build the test runtime from vLLM's real grouping and placement functions.
 
@@ -178,6 +179,13 @@ def initialize_hybrid_runtime(
         for name, spec in specs.items()
     }
     groups = get_kv_cache_groups(config, layers)
+    if draft_layer_names:
+        # Force a draft-only group after the recurrent groups.
+        target_name = f"layers.{plan.layers.attention_indices[0]}.self_attn"
+        target = next(group for group in groups if target_name in group.layer_names)
+        groups.append(
+            replace(target, kv_cache_specs=dict.fromkeys(draft_layer_names, attention))
+        )
     cache = get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
     cache.kv_cache_layout = "LBNHC"
     # plan_kv_cache resolves this; get_kv_cache_config_from_groups leaves it False.

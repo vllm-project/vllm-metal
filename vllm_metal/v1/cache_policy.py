@@ -815,6 +815,12 @@ class ModelCachePolicy:
             groups = self._scheduler_group_indices_for_layers(
                 kv_cache_config, tuple(drafter_specs)
             )
+            from vllm_metal.v1.spec_decode.block.proposer import BlockDraftProposer
+
+            if isinstance(drafter, BlockDraftProposer) and self._runner.is_hybrid:
+                # ProposeContext carries compact KV tables without state groups.
+                indices = self._runner._paged_scheduler_group_indices
+                groups = tuple(indices.index(group) for group in groups)
             drafter.bind_cache(
                 storage,
                 group_index=groups,

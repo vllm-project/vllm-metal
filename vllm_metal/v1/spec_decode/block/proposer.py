@@ -13,6 +13,7 @@ import mlx.nn as nn
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_metal.attention.block_tables import pick_kernel_block_size
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_KEY,
@@ -42,6 +43,7 @@ from vllm_metal.v1.spec_decode.block.paged import (
     BlockDraftSpec,
 )
 from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
+from vllm_metal.v1.spec_decode.runtime import is_supported_hybrid_spec_method
 
 if TYPE_CHECKING:
     from vllm_metal.v1.model_runner import MetalModelRunner
@@ -102,7 +104,7 @@ class BlockDraftProposer:
         assert spec is not None and spec.draft_model_config is not None
         name = "DFlash" if getattr(spec, "method", None) == "dflash" else "DSpark"
         if (
-            runner.is_hybrid
+            (runner.is_hybrid and not is_supported_hybrid_spec_method(spec))
             or runner.is_mla
             or runner._is_vlm
             or runner._is_pooling
@@ -117,7 +119,9 @@ class BlockDraftProposer:
 
         if get_config().turboquant:
             raise NotImplementedError(f"{name} on Metal does not support TurboQuant")
-        if config.cache_config.block_size not in KERNEL_BLOCK_SIZES:
+        if runner.is_hybrid:
+            pick_kernel_block_size(config.cache_config.block_size)
+        elif config.cache_config.block_size not in KERNEL_BLOCK_SIZES:
             raise NotImplementedError(
                 f"{name} on Metal requires a native attention block size"
             )

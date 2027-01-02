@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 import mlx.core as mx
 import mlx.nn as nn
 
-from vllm_metal.attention.block_tables import build_block_tables
+from vllm_metal.attention.block_tables import build_block_tables, pick_kernel_block_size
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.metal import get_ops
@@ -335,6 +335,8 @@ class BlockDraftPagedCache:
         if type(width) is not int or not 1 <= width <= cfg.block_size:
             raise ValueError("Block draft width must fit the trained block_size")
         table_width = (self.max_model_len + self.block_size - 1) // self.block_size
+        # Scatter uses physical token slots. Only attention reads use subpages.
+        kernel_block_size = pick_kernel_block_size(self.block_size)
         scale = cfg.head_dim**-0.5
         layer_group_slot = self._layer_group_slot
 
@@ -380,7 +382,7 @@ class BlockDraftPagedCache:
                     tables[group_slot],
                     lengths,
                     boundaries,
-                    self.block_size,
+                    kernel_block_size,
                     self.max_model_len,
                     -1 if window is None else window,
                     # A one-position block has no future block rows.
@@ -449,13 +451,7 @@ class BlockDraftPagedCache:
                 ranges.extend([(length, length + width - 1)] * width)
             built_tables = []
             for group_tables in tables_by_group:
-                block_tables, kernel_block_size = build_block_tables(
-                    group_tables, self.block_size
-                )
-                if kernel_block_size != self.block_size:
-                    raise ValueError(
-                        "Block draft currently requires a native cache block size"
-                    )
+                block_tables, _ = build_block_tables(group_tables, self.block_size)
                 built_tables.append(block_tables)
             args: list[Any] = [
                 anchors,

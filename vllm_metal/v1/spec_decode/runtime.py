@@ -34,6 +34,14 @@ def is_supported_hybrid_spec_method(
 ) -> bool:
     if speculative_config is None:
         return False
+    if speculative_config.method == "dflash":
+        target = getattr(speculative_config, "target_model_config", None)
+        draft = getattr(speculative_config, "draft_model_config", None)
+        target_hf = getattr(target, "hf_config", None)
+        draft_hf = getattr(draft, "hf_config", None)
+        return getattr(target_hf, "model_type", None) == "qwen3_5" and getattr(
+            draft_hf, "architectures", None
+        ) == ["DFlash2DraftModel"]
     return speculative_config.method == "ngram" or is_qwen_mtp(speculative_config)
 
 
@@ -134,9 +142,8 @@ class SpeculativeDecodeController:
             if not is_supported_hybrid_spec_method(speculative_config):
                 raise NotImplementedError(
                     "Speculative decode verification for hybrid models on "
-                    "Metal supports the ngram method and Qwen3.5 MTP only "
-                    "(draft-model, other MTP, and block drafts are not "
-                    "validated on hybrid GDN targets yet)."
+                    "Metal supports the ngram method, Qwen3.5 MTP and "
+                    "DFlash2 on dense Qwen3.5 only."
                 )
 
         request_by_id = dict(decode_reqs)
