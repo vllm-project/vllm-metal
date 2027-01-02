@@ -1,0 +1,74 @@
+meta:
+  title: Phi-3.5-mini-instruct
+  slug: phi-3.5-mini-instruct
+  provider: Microsoft
+  description: Run Microsoft's 3.8B Phi-3.5 text model on Apple Silicon.
+  date_added: "2027-01-02"
+  date_updated: "2027-01-02"
+  tasks:
+    - text
+  hardware:
+    apple_32gb: verified
+
+model:
+  model_id: microsoft/Phi-3.5-mini-instruct
+  min_vllm_version: "0.36.0"
+  architecture: dense
+  parameter_count: 3.8B
+  active_parameters: 3.8B
+  context_length: 131072
+  base_args:
+    - --host
+    - "127.0.0.1"
+    - --max-model-len
+    - "4096"
+    - --gpu-memory-utilization
+    - "0.65"
+  install:
+    pip:
+      note: Requires Apple Silicon and macOS 15 or later. Install vLLM Metal.
+      command: |
+        curl -fsSL https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh | bash
+        source ~/.venv-vllm-metal/bin/activate
+    docker: false
+
+variants:
+  default:
+    label: MLX BF16
+    precision: bf16
+    vram_minimum_gb: 10
+    description: The original BF16 weights on the default MLX backend.
+    supported_hardware: [apple_32gb]
+  mps_bf16:
+    label: PyTorch MPS BF16
+    precision: bf16
+    vram_minimum_gb: 10
+    description: The same weights on the experimental PyTorch MPS backend.
+    supported_hardware: [apple_32gb]
+    extra_args: [--dtype, bfloat16]
+    extra_env:
+      VLLM_METAL_BACKEND: mps
+      PYTORCH_ENABLE_MPS_FALLBACK: "0"
+
+compatible_strategies:
+  - single_node_tp
+
+notes:
+  - title: Serving on Metal
+    when:
+      hardware: [apple_32gb]
+    body: |
+      - The first run downloads about 7.6 GB.
+      - Up to `--max-model-len 4096` the model uses its short LongRoPE
+        factors. A larger value switches every request to the long ones.
+
+guide: |
+  ## Prerequisites
+
+  - Apple Silicon Mac with 32 GB of memory and macOS 15 or later
+  - vLLM Metal with vLLM >= 0.36.0
+
+  ## References
+
+  - [Model card](https://huggingface.co/microsoft/Phi-3.5-mini-instruct)
+  - [PyTorch MPS backend](https://docs.vllm.ai/projects/vllm-metal/en/latest/pytorch-mps/)
