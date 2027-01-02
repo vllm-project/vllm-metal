@@ -18,8 +18,9 @@ import pytest
 import torch
 from mlx_lm.models.nemotron_h import Model as NemotronHModel
 from mlx_lm.models.nemotron_h import ModelArgs as NemotronHModelArgs
-from transformers import AutoConfig, AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM, LlamaConfig
 from vllm.config import ModelConfig
+from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.models import ModelRegistry
 
 import vllm_metal.envs as envs
@@ -68,6 +69,7 @@ def _runner_model_config(**overrides: object) -> object:
         "hf_overrides": {},
         "multimodal_config": None,
         "is_multimodal_model": False,
+        "is_moe": False,
         "trust_remote_code": False,
         "dtype": torch.float16,
         "quantization": None,
@@ -240,6 +242,109 @@ def _make_lifecycle(
 
 
 class TestModelLifecycle:
+    @pytest.mark.parametrize("config_source", ["overrides", "callable", "config-path"])
+    def test_dummy_load_uses_resolved_model_config(
+        self, tmp_path: Path, config_source: str
+    ) -> None:
+        base = TINY_QWEN3_CONFIG | {
+            "dtype": "bfloat16",
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": True,
+            "rope_theta": 10000.0,
+        }
+        changes = {
+            "num_hidden_layers": 1,
+            "hidden_size": 128,
+            "intermediate_size": 192,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 64,
+            "vocab_size": 192,
+            "tie_word_embeddings": False,
+        }
+        (tmp_path / "config.json").write_text(json.dumps(base))
+        args = EngineArgs(model=str(tmp_path), load_format="dummy", max_model_len=64)
+        if config_source == "config-path":
+            alternate = tmp_path / "alternate"
+            alternate.mkdir()
+            (alternate / "config.json").write_text(json.dumps(base | changes))
+            args.hf_config_path = str(alternate)
+        elif config_source == "callable":
+
+            def override(config):
+                config.update(changes)
+                return config
+
+            args.hf_overrides = override
+        else:
+            args.hf_overrides = changes
+        model_config = args.create_model_config()
+        lifecycle, runner = _make_lifecycle(model_config=model_config)
+        runner.vllm_config.model_config = model_config
+        runner.vllm_config.load_config = args.create_load_config()
+
+        lifecycle.load()
+
+        model = runner.model
+        assert len(model.model.layers) == runner.num_layers == 1
+        assert model.model.embed_tokens.weight.shape == (192, 128)
+        assert model.lm_head.weight.shape == (192, 128)
+        assert model.lm_head.weight.dtype == mx.bfloat16
+        layer = model.model.layers[0]
+        assert layer.mlp.gate_proj.weight.shape == (192, 128)
+        assert layer.self_attn.q_proj.weight.shape == (128, 128)
+        assert layer.self_attn.k_proj.weight.shape == (64, 128)
+        assert runner.num_kv_heads == 1
+        assert runner.head_dim == 64
+
+    def test_dummy_load_ignores_existing_checkpoint(self, tmp_path: Path) -> None:
+        config = LlamaConfig(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=32,
+            rope_theta=25000.0,
+        )
+        config.save_pretrained(tmp_path)
+        (tmp_path / "model.safetensors").write_bytes(b"must never be opened")
+
+        lifecycle, runner = _make_lifecycle(
+            model_config=_runner_model_config(
+                model=str(tmp_path),
+                hf_config=config,
+                dtype=torch.bfloat16,
+            )
+        )
+        runner.vllm_config.model_config = runner.model_config
+        runner.vllm_config.load_config.load_format = "dummy"
+
+        lifecycle.load()
+
+        weight = runner.model.model.embed_tokens.weight
+        assert weight.shape == (32, 32)
+        assert weight.dtype == mx.bfloat16
+        assert mx.any(weight != 0).item()
+        assert runner.model.args.rope_theta == 25000.0
+
+    def test_dummy_load_rejects_mlx_quantization_in_model_config(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "llama", "quantization": {"bits": 4}})
+        )
+        lifecycle, runner = _make_lifecycle(
+            model_config=EngineArgs(
+                model=str(tmp_path), load_format="dummy"
+            ).create_model_config()
+        )
+        runner.vllm_config.model_config = runner.model_config
+        runner.vllm_config.load_config.load_format = "dummy"
+
+        with pytest.raises(NotImplementedError, match="quantized checkpoints"):
+            lifecycle.load()
+
     def test_cache_dimensions_come_from_nested_language_config(self):
         lifecycle, _ = _make_lifecycle()
         model = SimpleNamespace(

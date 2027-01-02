@@ -38,6 +38,23 @@ open /tmp/metal-trace/*.gputrace
 
 > The `--profiler-config.profiler=torch` value is mandatory for vLLM's config validation but ignored by vllm-metal — `MetalWorker.profile()` always uses Metal frame capture regardless of the value.
 
+## Profiling with dummy weights
+
+Use `--load-format dummy` to profile prefill, decode, KV cache, and serving
+startup on MLX without downloading or reading pretrained weights.
+
+```bash
+VLLM_METAL_BACKEND=mlx vllm serve Qwen/Qwen3-0.6B --load-format dummy
+```
+
+Use `load_format="dummy"` with the Python `LLM` API. Model configuration and
+tokenizer files are still required. For offline runs, cache those files in
+`HF_HUB_CACHE` or point to a local model directory. The initialized weights
+still occupy memory. Use a pretrained checkpoint to evaluate output quality.
+
+MLX dummy loading supports single-worker generation for unquantized dense text
+models. Speculative decoding and KV offloading are unsupported in this mode.
+
 ## Programmatic API
 
 ```python

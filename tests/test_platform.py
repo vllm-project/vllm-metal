@@ -8,6 +8,7 @@ import platform
 import re
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -1397,6 +1398,70 @@ class TestMetalPlatform:
         refuse_unserved({Mode.LORA, Mode.POOLING})
         with pytest.raises(NotImplementedError, match="LoRA with pipeline parallelism"):
             refuse_unserved({Mode.LORA, Mode.POOLING, Mode.PIPELINE_PARALLEL})
+
+    def test_dummy_weights_are_refused_for_mlx_pooling(self) -> None:
+        config = self._detection_platform_config(model="llama", model_type="llama")
+        config.model_config.runner_type = "pooling"
+        config.load_config.load_format = "dummy"
+
+        with pytest.raises(NotImplementedError, match="dummy with pooling models"):
+            MetalPlatform.check_and_update_config(config)
+
+    @pytest.mark.parametrize("dtype", ["auto", "float16"])
+    def test_dummy_model_config_skips_weight_headers_without_config_dtype(
+        self, tmp_path, dtype: str
+    ) -> None:
+        (tmp_path / "config.json").write_text(json.dumps(TINY_QWEN3_CONFIG))
+        (tmp_path / "model.safetensors").touch()
+        config = EngineArgs(
+            model=str(tmp_path), load_format="dummy", dtype=dtype
+        ).create_model_config()
+        expected = (
+            torch.float16 if dtype == "float16" else MetalPlatform().supported_dtypes[0]
+        )
+        assert config.dtype == expected
+
+    def test_dummy_dtype_probe_is_scoped_to_each_model_config(self, tmp_path):
+        from safetensors.torch import save_file
+
+        (tmp_path / "config.json").write_text(json.dumps(TINY_QWEN3_CONFIG))
+        save_file(
+            {"weight": torch.ones(1, dtype=torch.float16)},
+            tmp_path / "model.safetensors",
+        )
+
+        def normal_dtype():
+            return EngineArgs(model=str(tmp_path)).create_model_config().dtype
+
+        def override(config):
+            assert normal_dtype() == torch.float16
+            return config
+
+        dummy = EngineArgs(
+            model=str(tmp_path), load_format="dummy", hf_overrides=override
+        )
+        dummy.create_model_config()
+        assert normal_dtype() == torch.float16
+
+        dummy.dtype = "invalid"
+        with pytest.raises(ValueError, match="invalid"):
+            dummy.create_model_config()
+        assert normal_dtype() == torch.float16
+
+    def test_dummy_weights_refuse_multimodal_before_checkpoint_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = self._detection_platform_config(model="gemma4", model_type="gemma4")
+        config.model_config.is_multimodal_model = True
+        config.load_config.load_format = "dummy"
+        probe = Mock(side_effect=AssertionError("multimodal probe must not run"))
+        monkeypatch.setattr(
+            "vllm_metal.v1.model_adapter.DefaultModelAdapter.normalize_model_config",
+            probe,
+        )
+
+        with pytest.raises(NotImplementedError, match="unquantized dense MLX-LM"):
+            MetalPlatform.check_and_update_config(config)
 
     def test_register_dp_hook_is_idempotent(
         self, monkeypatch: pytest.MonkeyPatch

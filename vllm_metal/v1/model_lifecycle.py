@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
@@ -44,6 +46,7 @@ from vllm_metal.v1.model_adapter import (
     ModelAdapter,
     mlx_lm_overrides,
     qwen_fp8_config,
+    validate_dummy_model_config,
 )
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
@@ -82,6 +85,7 @@ class GenerationLoadRequest:
     target_dtype: Any
     gguf_source: GGUFLoadSource | None
     lazy_weights: bool
+    dummy_weights: bool = False
     backbone_mode: str = "native"
     sidecar_checkpoint: Path | None = None
     """Directory the vision sidecar loads from; set for ``text_sidecar`` only."""
@@ -96,6 +100,19 @@ class GenerationLoadRequest:
         # vLLM model_config shape varies across backends.
         hf_config = getattr(model_config, "hf_config", None)
         is_vlm = bool(getattr(model_config, "is_multimodal_model", False))
+        if runner.vllm_config.load_config.load_format == "dummy":
+            validate_dummy_model_config(model_config, model_adapter)
+            return cls(
+                model_name=model_config.model,
+                model_config=model_config,
+                hf_config=hf_config,
+                is_vlm=False,
+                target_dtype=TORCH_TO_MLX_DTYPE[model_config.dtype],
+                gguf_source=None,
+                lazy_weights=False,
+                dummy_weights=True,
+            )
+
         backbone_mode = model_adapter.multimodal_backbone_mode(
             model_config,
             speculative_config=runner.vllm_config.speculative_config,
@@ -298,14 +315,17 @@ class ModelLifecycle:
     ) -> LoadedGenerationModel:
         if request.backbone_mode == "text_sidecar" and request.is_vlm:
             return self._load_text_sidecar(request)
-        model = self._load_generation_model(
-            request.model_name,
-            request.is_vlm,
-            model_config=request.model_config,
-            target_dtype=request.target_dtype,
-            gguf_source=request.gguf_source,
-            lazy_weights=request.lazy_weights,
-        )
+        if request.dummy_weights:
+            model = self._load_dummy_text_model(request)
+        else:
+            model = self._load_generation_model(
+                request.model_name,
+                request.is_vlm,
+                model_config=request.model_config,
+                target_dtype=request.target_dtype,
+                gguf_source=request.gguf_source,
+                lazy_weights=request.lazy_weights,
+            )
         return LoadedGenerationModel(
             model=model,
             model_args=self._extract_model_args(model, request.is_vlm),
@@ -573,6 +593,32 @@ class ModelLifecycle:
                 cache_dir=cache_dir,
                 config_overrides=config_overrides,
             )
+
+    def _load_dummy_text_model(self, request: GenerationLoadRequest) -> Any:
+        config = request.hf_config.to_dict()
+        # The pinned MLX-LM Llama, Qwen2 and Gemma loaders still consume
+        # the legacy RoPE fields that Transformers 5 folds into a dict.
+        rope = config.get("rope_parameters") or {}
+        full_rope = rope.get("full_attention") or rope
+        if "rope_theta" in full_rope:
+            config.setdefault("rope_theta", full_rope["rope_theta"])
+        if full_rope.get("rope_type") not in (None, "default"):
+            config.setdefault("rope_scaling", full_rope)
+        sliding_rope = rope.get("sliding_attention") or {}
+        if "rope_theta" in sliding_rope:
+            config.setdefault("rope_local_base_freq", sliding_rope["rope_theta"])
+
+        # Share vLLM's resolved architecture and keep MLX-LM away from any
+        # shards already present in the model directory or Hub cache.
+        with TemporaryDirectory(prefix="vllm-metal-dummy-") as tmpdir:
+            path = Path(tmpdir)
+            (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            model, _ = mlx_lm_load_model(path, strict=False, lazy=True)
+
+        model.set_dtype(request.target_dtype)
+        mx.eval(model.parameters())
+        logger.info("Initialized dummy MLX-LM weights for %s", request.model_name)
+        return model
 
     def _load_mlx_lm_text_model(
         self,

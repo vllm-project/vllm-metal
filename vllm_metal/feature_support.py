@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 class Mode(Enum):
     """A feature or a path. The value is its name in refusal messages."""
 
+    DUMMY_WEIGHTS = "--load-format dummy"
     LORA = "LoRA"
     SPEC_DECODE = "speculative decoding"
     SLEEP = "sleep mode"
@@ -49,6 +50,7 @@ _PATHS = (
 )
 
 SERVED_ON: dict[Mode, frozenset[Mode]] = {
+    Mode.DUMMY_WEIGHTS: frozenset(),
     # Non-last pipeline stages rebuild request state without lora_id, so their
     # layers would run without the adapter. Diffusion and MPS runners have no
     # LoRA interface.
@@ -107,6 +109,10 @@ def active_modes(
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
     is_on = {
+        # The PyTorch MPS runner uses vLLM's own loader selection.
+        Mode.DUMMY_WEIGHTS: (
+            backend == "mlx" and vllm_config.load_config.load_format == "dummy"
+        ),
         Mode.LORA: vllm_config.lora_config is not None,
         Mode.SPEC_DECODE: vllm_config.speculative_config is not None,
         Mode.SLEEP: model_config is not None and model_config.enable_sleep_mode,

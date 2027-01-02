@@ -407,6 +407,35 @@ class ModelAdapter(Protocol):
         """Return per-layer sliding window sizes, or None for no enforcement."""
 
 
+def validate_dummy_model_config(
+    model_config: ModelConfig, adapter: ModelAdapter
+) -> None:
+    """Validate dummy loading before any checkpoint or multimodal probes."""
+    if (
+        model_config.is_multimodal_model
+        or model_config.is_moe
+        or model_config.quantization is not None
+        or adapter.generation_model_provider(
+            model_config.hf_config, is_multimodal=False
+        )
+        != "mlx-lm"
+    ):
+        raise NotImplementedError(
+            "Metal MLX --load-format dummy supports only unquantized "
+            "dense MLX-LM text models."
+        )
+    config = model_config.hf_config
+    if any(
+        getattr(cfg, "quantization", None) is not None
+        or getattr(cfg, "quantization_config", None) is not None
+        or getattr(cfg, "quantize_activations", False)
+        for cfg in (config, config.get_text_config())
+    ):
+        raise NotImplementedError(
+            "Metal MLX --load-format dummy does not support quantized checkpoints."
+        )
+
+
 # Mistral 3 text models that mlx_lm's mistral3 wrapper loads. mistral4 text is
 # MLA, which that wrapper does not load, so it keeps the native path.
 _MISTRAL3_TEXT_BACKBONE_TEXT_TYPES: frozenset[str] = frozenset(
