@@ -372,11 +372,6 @@ class MetalPlatform(Platform):
         if not isinstance(params, SamplingParams):
             return
 
-        if params.prompt_logprob_token_ids is not None:
-            raise VLLMValidationError(
-                "prompt_logprob_token_ids is not supported on Metal.",
-                parameter="prompt_logprob_token_ids",
-            )
         if params.logprobs == -1 and cls._serves_diffusion:
             raise VLLMValidationError(
                 "logprobs=-1 is not supported for diffusion models on Metal.",
@@ -400,6 +395,10 @@ class MetalPlatform(Platform):
                     ("temperature", params.temperature != 0 and cls._mps_speculative),
                     ("bad_words", bool(params.bad_words)),
                     ("logprob_token_ids", params.logprob_token_ids is not None),
+                    (
+                        "prompt_logprob_token_ids",
+                        params.prompt_logprob_token_ids is not None,
+                    ),
                 )
                 if enabled
             ]
@@ -415,6 +414,10 @@ class MetalPlatform(Platform):
         if cls._serves_diffusion:
             for name, enabled in (
                 ("prompt_logprobs", params.prompt_logprobs is not None),
+                (
+                    "prompt_logprob_token_ids",
+                    params.prompt_logprob_token_ids is not None,
+                ),
                 ("top_k", params.top_k > 0),
                 ("top_p", params.top_p < 1.0),
                 ("logit_bias", bool(params.logit_bias)),
