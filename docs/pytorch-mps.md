@@ -27,6 +27,18 @@ The KV cache is split across Metal buffers at layer boundaries, so an explicit
 `--kv-cache-memory-bytes` may exceed one Metal buffer's limit when it fits the
 working set. One layer's full cache must still fit in a single buffer; startup
 reports the layer and size otherwise.
+
+Automatic KV sizing runs the model warmup before allocating the serving cache.
+It measures peak live tensor memory during a single prefill of up to 64 tokens
+with attention on a temporary cache. The worker scales this peak to the largest
+scheduled batch. It also measures logits and their FP32 sampling copy at the
+configured sampling concurrency.
+It reserves the larger allowance plus 512 MiB of headroom for allocator and
+driver overhead. Larger batches can use different kernels, and Metal heaps can
+grow in large increments, so the budget is a target rather than a hard limit.
+An explicit `--kv-cache-memory-bytes` skips profiling and keeps the usual
+post-allocation warmup.
+
 Greedy decoding and seeded sampling with temperature, top-k, top-p, min-p,
 `allowed_token_ids`, `logit_bias`, `min_tokens`, `repetition_penalty`,
 `frequency_penalty`, and `presence_penalty` are supported. Structured outputs

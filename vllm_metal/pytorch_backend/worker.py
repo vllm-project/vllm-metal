@@ -4,7 +4,6 @@
 import os
 
 import torch
-from vllm.config.utils import getattr_iter
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -149,25 +148,8 @@ class MPSWorker(MetalWorker):
         requested = self.cache_config.kv_cache_memory_bytes
         if requested is not None:
             return requested
-        hf = self.model_config.hf_text_config
-        hidden_size = self.model_config.get_hidden_size()
-        intermediate_size = getattr_iter(
-            hf, ("intermediate_size", "ffn_dim", "n_inner", "decoder_ffn_dim")
-        )
-        if intermediate_size is None and hasattr(hf, "n_inner"):
-            # Upstream GPT-2/GPT-J use 4 * hidden_size when n_inner is None.
-            intermediate_size = 4 * hidden_size
-        if intermediate_size is None:
-            raise ValueError(
-                "Cannot estimate MPS activation memory from this model config; "
-                "set --kv-cache-memory-bytes explicitly."
-            )
-        # PoC estimate only; --kv-cache-memory-bytes bypasses this heuristic.
-        # TODO: measure execution overhead at the configured prefill/concurrency
-        # limits instead of estimating it from model dimensions.
-        reserve = self.scheduler_config.max_num_batched_tokens * (
-            intermediate_size * 2 + hidden_size * 8
-        ) * 4 + (512 << 20)
+        # Keep the existing headroom for heap rounding and non-tensor allocations.
+        reserve = self.model_runner.profile_activation_memory() + (512 << 20)
         # Like the MLX backend, budget against the GPU working set, not RAM.
         budget = int(
             torch.mps.recommended_max_memory()
