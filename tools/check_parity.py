@@ -45,6 +45,7 @@ def mlx_generate(
     top_k: int | None = None,
     trust_remote_code: bool = False,
     reference_backend: str = "mlx-lm",
+    masked_stop_id: int | None = None,
 ) -> list[dict]:
     import mlx.core as mx
     import numpy as np
@@ -80,6 +81,26 @@ def mlx_generate(
         model, tokenizer = load(
             model_path, tokenizer_config={"trust_remote_code": trust_remote_code}
         )
+        processors = None
+        if masked_stop_id is not None:
+            # The text config and tokenizer can name different EOS tokens.
+            from vllm import SamplingParams
+            from vllm.transformers_utils.config import try_get_generation_config
+
+            config = try_get_generation_config(model_path, trust_remote_code)
+            params = SamplingParams(ignore_eos=True, stop_token_ids=[masked_stop_id])
+            params.update_from_generation_config(
+                config.to_diff_dict() if config is not None else {},
+                tokenizer.eos_token_id,
+            )
+            stop_ids = list(params.all_stop_token_ids)
+
+            def mask_stops(history, logits):
+                logits[:, stop_ids] = -mx.inf
+                return logits
+
+            processors = [mask_stops]
+
     results = []
     for prompt in prompts:
         input_ids = tokenizer.encode(prompt)
@@ -105,6 +126,7 @@ def mlx_generate(
                 model,
                 max_tokens=max_tokens,
                 sampler=make_sampler(temp=0),
+                logits_processors=processors,
             )
         for token, logprobs in steps:
             tokens.append(int(token))
@@ -453,6 +475,13 @@ def main() -> None:
     )
     parser.add_argument("--max-tokens", type=int, default=10)
     parser.add_argument(
+        "--require-masked-stop",
+        dest="masked_stop_id",
+        metavar="TOKEN_ID",
+        type=int,
+        help="Set min_tokens=max_tokens and require this stop to win before masking during verification",
+    )
+    parser.add_argument(
         "--top-k",
         type=int,
         help="Accept mutual top-k membership at the first divergence (default: 5 with --method, exact otherwise)",
@@ -475,9 +504,10 @@ def main() -> None:
         default=0.65,
         help="KV budget fraction passed to the vLLM server (default: 0.65)",
     )
+    methods = ["dflash", "dspark", "draft_model", "mtp"]
     parser.add_argument(
         "--method",
-        choices=["dflash", "dspark", "draft_model"],
+        choices=methods,
         help="Compare speculative serving with native MLX and target-only serving",
     )
     parser.add_argument(
@@ -497,7 +527,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--worker",
-        choices=["native", "target", "dflash", "dspark", "draft_model", "replay"],
+        choices=["native", "target", *methods, "replay"],
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
@@ -513,6 +543,14 @@ def main() -> None:
     args = parser.parse_args()
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
+    if args.masked_stop_id is not None and (
+        not args.method
+        or args.reference_backend != "mlx-lm"
+        or args.audit_continuations
+    ):
+        parser.error(
+            "--require-masked-stop requires --method with mlx-lm and no continuation audit"
+        )
     if args.top_k is not None and args.top_k < 1:
         parser.error("--top-k must be positive")
     if min(args.batch_size) < 1 or len(set(args.batch_size)) != len(args.batch_size):

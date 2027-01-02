@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Authorize parity and benchmark runs, summarize results and report checks."""
+"""Authorize parity, benchmark and test runs, summarize results and report checks."""
 
 import argparse
 import json
@@ -15,10 +15,11 @@ REPOSITORY = "vllm-project/vllm-metal"
 COMMANDS = {
     "parity": (
         "Parity",
-        "summaries of EXACT, TOP_K_MATCH, and FAIL. Download the parity "
+        "per-model summaries of EXACT, TOP_K_MATCH, and FAIL. Download the parity "
         "artifacts for per-batch logs and environment versions.",
     ),
-    "bench": ("Benchmark", "TTFT, TPOT and memory tables."),
+    "bench": ("Benchmark", "per-model TTFT, TPOT and memory tables."),
+    "test": ("Self-hosted test", "the test and type check logs."),
 }
 
 
@@ -125,7 +126,7 @@ def finish(check_id: str, result: str, command: str = "parity") -> None:
         except (OSError, ValueError, KeyError) as error:
             print(f"::warning::Could not read current PR head: {error}")
             summary += "Freshness unknown: could not read the current PR head.\n\n"
-    summary += f"[View workflow run]({workflow_url()}) for per-model {details}"
+    summary += f"[View workflow run]({workflow_url()}) for {details}"
     github_api(
         f"check-runs/{int(check_id)}",
         method="PATCH",
@@ -218,29 +219,39 @@ def summarize(directory: Path, *, model: str, revision: str, sha: str) -> str:
             f"| {counts['FAIL']} | {status} |"
         )
 
-    for batch in (1, 2):
-        path = directory / f"batch-{batch}.json"
-        report = json.loads(path.read_text())["comparison"] if path.exists() else None
-        row("Native → HTTP target", batch, report)
+    method, draft = "draft_model", "same-model draft"
+    http_checks = [(directory, "HTTP target")]
     if model == "Qwen/Qwen3.5-0.8B":
+        method, draft = "mtp", "MTP"
+        http_checks.append((directory / "gguf", "HTTP GGUF Q6_K (top-8)"))
+    for folder, label in http_checks:
         for batch in (1, 2):
-            path = directory / f"gguf/batch-{batch}.json"
+            path = folder / f"batch-{batch}.json"
             report = (
                 json.loads(path.read_text())["comparison"] if path.exists() else None
             )
-            row("Native → HTTP GGUF Q6_K (top-8)", batch, report)
+            row(f"Native → {label}", batch, report)
+
+    path = directory / "speculative/summary.json"
+    comparisons = json.loads(path.read_text())["comparisons"] if path.exists() else {}
+    for name, label in (
+        ("native-vs-target", "Native → engine target"),
+        (f"native-vs-{method}", f"Native → {draft}"),
+        (f"target-vs-{method}", f"Engine target → {draft}"),
+    ):
+        for batch in (1, 2):
+            row(label, batch, comparisons.get(f"{name}-b{batch}"))
+
+    if method == "mtp":
+        for batch in (1, 2):
+            path = directory / f"speculative/mtp-b{batch}.json"
+            if path.exists():
+                count = json.loads(path.read_text())["stats"]["masked_verifications"]
+                lines.append(
+                    f"\nMTP B={batch} suppressed the winning period on {count} verification rows."
+                )
+
     if model == "Qwen/Qwen3-0.6B":
-        path = directory / "speculative/summary.json"
-        comparisons = (
-            json.loads(path.read_text())["comparisons"] if path.exists() else {}
-        )
-        for name, label in (
-            ("native-vs-target", "Native → engine target"),
-            ("native-vs-draft_model", "Native → same-model draft"),
-            ("target-vs-draft_model", "Engine target → same-model draft"),
-        ):
-            for batch in (1, 2):
-                row(label, batch, comparisons.get(f"{name}-b{batch}"))
         lines.extend(
             [
                 "\nFP32 engine checks, 3 draft positions, cold and cached prefixes. "

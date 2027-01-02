@@ -125,7 +125,7 @@ class TestSamplingMetadataWithPenalties:
         sched_out = _make_scheduler_output([new_req])
 
         with patch(
-            "vllm_metal.v1.sampling_batch.sample_from_logits",
+            "vllm_metal.v1.sampling_batch.sample_with_torch",
             return_value=_SamplingResult([99]),
         ) as sample:
             runner.execute_model(sched_out)

@@ -281,16 +281,14 @@ class TestRunnerWiring:
             return mr.PrefillRequest(
                 req_id="req-p",
                 token_ids=prompt[start:end],
-                sampling_params=params,
                 block_ids=[[0]],
-                generator=None,
                 prompt_len=prompt_len,
                 start_pos=start,
                 full_prompt_token_ids=prompt,
             )
 
         # Rows 0 and 1 are cached. Scoring starts at row 3, so skip only row 2.
-        admit_prefill_request(runner, _prefill(2, len(prompt), len(prompt)))
+        admit_prefill_request(runner, _prefill(2, len(prompt), len(prompt)), params)
         batch = mr._ExecutionBatch()
         logits = mx.eye(vocab)  # Each row's top token ID is its prompt position.
         chunk1 = logits[None, 2:4]
@@ -318,7 +316,6 @@ class TestRunnerWiring:
         assert replay.prompt_logprobs_dict == {}
 
     def test_paged_gather_rejects_pruned_segment_rows(self) -> None:
-        from vllm.sampling_params import SamplingParams
 
         import vllm_metal.v1.model_runner as mr
 
@@ -327,9 +324,7 @@ class TestRunnerWiring:
         prefill = mr.PrefillRequest(
             req_id="req-q",
             token_ids=prompt,
-            sampling_params=SamplingParams(temperature=0, prompt_logprobs=1),
             block_ids=[[0]],
-            generator=None,
             prompt_len=len(prompt),
             start_pos=0,
             full_prompt_token_ids=prompt,
@@ -344,7 +339,6 @@ class TestRunnerWiring:
             )
 
     def test_paged_gather_requires_full_prompt(self) -> None:
-        from vllm.sampling_params import SamplingParams
 
         import vllm_metal.v1.model_runner as mr
 
@@ -352,9 +346,7 @@ class TestRunnerWiring:
         prefill = mr.PrefillRequest(
             req_id="req-r",
             token_ids=[1, 2],
-            sampling_params=SamplingParams(temperature=0, prompt_logprobs=1),
             block_ids=[[0]],
-            generator=None,
             prompt_len=None,
             start_pos=0,
             full_prompt_token_ids=None,

@@ -19,6 +19,7 @@ def packed_conv_kernel() -> Any:
             "input",
             "conv_state_in",
             "weights",
+            "bias",
             "cu_seqlens",
             "slot_mapping",
             "num_requests",
@@ -40,6 +41,7 @@ def packed_conv(
     slots: mx.array,
     *,
     gated: bool,
+    bias: mx.array | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Return packed outputs and one replacement history per active slot."""
     _, tail, channels = state.shape
@@ -58,6 +60,7 @@ def packed_conv(
             mx.contiguous(x),
             state,
             mx.contiguous(weight),
+            weight if bias is None else bias,  # unread without a bias
             mx.array(boundaries, dtype=mx.int32),
             mx.contiguous(slots),
             count,
@@ -70,6 +73,7 @@ def packed_conv(
             ("CONV_DIM", channels),
             ("KERNEL_SIZE", tail + 1),
             ("Gated", gated),
+            ("Biased", bias is not None),
         ],
         grid=(grid, 1, 1),
         threadgroup=(min(256, grid), 1, 1),

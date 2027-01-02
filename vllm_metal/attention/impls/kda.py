@@ -145,10 +145,6 @@ class KDAPagedAttentionWrapper(nn.Module):
         return output
 
     def _slot_cache(self, slot_ids: mx.array) -> StateSlotArraysCache:
-        projection_size = int(self._inner.projection_size)
         return StateSlotArraysCache(
-            self._kda_state_cache,
-            self._kda_cache_idx,
-            slot_ids,
-            conv_widths=(projection_size,) * 3,
+            self._kda_state_cache, self._kda_cache_idx, slot_ids
         )

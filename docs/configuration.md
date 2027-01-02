@@ -15,9 +15,9 @@ vllm-metal validates these variables when the engine configuration is created an
 | `VLLM_USE_MODELSCOPE` | `False` | Set True to change model registry to <https://www.modelscope.cn/> |
 | `VLLM_METAL_MODELSCOPE_CACHE` | None | Specify the absolute path of the local model |
 | `VLLM_METAL_GGUF_FAST_QMV` | `1` | Use the SIMD raw-block kernels for GGUF `Q2_K`, `Q3_K`, and `Q6_K` matmul, MoE gather, and dequantization (prefill, embeddings, and dense MoE). Set to `0` before loading a model to restore the previous per-row kernels (temporary fallback switch). |
-| `VLLM_METAL_DECODE_PIPELINE` | `1` | One-step-ahead decode sampling pipeline: eligible pure-decode greedy or native-random steps (including seeded requests) defer the sampling sync one step so the next step's graph build and submit overlap the in-flight GPU forward. Greedy output is unchanged. Disabled automatically when speculative decoding is configured. Set to `0` to force the fully synchronous per-step sample path. |
+| `VLLM_METAL_DECODE_PIPELINE` | `1` | Overlap native sampling with the next decode step, including seeded requests. Speculative decoding disables this pipeline. Set to `0` to sample synchronously. |
 | `VLLM_METAL_COMPILED_MLP` | `0` | Opt-in compiled stateless-MLP dispatch: decode-shaped MLP/MoE block calls run through an `mx.compile` trace, fusing the per-layer elementwise glue and cutting the per-step op count. Outputs are bitwise identical to the eager dispatch for quantized checkpoints (unquantized fp16 fusion may differ at the ulp level). LoRA serves keep the eager path. Off by default while the dispatch gathers serve mileage; set to `1` to enable. |
-| `VLLM_METAL_NATIVE_SAMPLING` | `1` | Sample non-greedy requests (temperature, top-k, top-p, min-p) with MLX instead of torch, including prefill first tokens, mixed steps, and deferred decode; greedy output is unchanged, and random outputs can differ from torch for the same seed. Unseeded key derivation is stateless, but the runner keeps a global zero-based counter: random rows share a key hashed from the engine seed and counter in a separate domain from seeded requests. Unseeded draws depend on scheduling, sub-batch order, and batch composition, reproducible only for a fixed request schedule. Each native random sub-batch advances the counter once (decode, drafted rows and prefill separately), while greedy-only, seeded-only, and torch-fallback calls do not. Deferred decode advances it at graph construction, not resolution. Unseeded sequences change from the previous split-chain scheme; seeded request keys are unchanged. A seeded request draws from its own MLX key derived from the seed and its output position, so draws are reproducible given identical logits, sampling parameters, seed, and position. End-to-end token reproducibility also requires a compatible execution environment and batching conditions: batch shape can change logits numerics, and native and torch-fallback paths use different random streams. Seeded deferred decode uses the pre-submit generated-token count as its output position. A sub-batch falls back to torch when any request uses penalties, sample logprobs, allowed-token IDs, bad words, or `logit_bias`, or has not yet generated its `min_tokens`, and every sub-batch does when the step has structured output. With speculation configured, plain decode rows and completed prefills can still use native random sampling. Scheduled drafts are always verified natively, even in a step whose other rows fall back to torch. The shared Metal draw changes the random stream, so seeded token sequences can change on upgrade. The PyTorch MPS backend rejects `logit_bias` and `min_tokens`. Set to `0` to sample all non-greedy steps with torch; sampled requests are then not drafted. |
+| `VLLM_METAL_NATIVE_SAMPLING` | `1` | Use MLX for temperature, top-k, top-p and min-p sampling. Set to `0` to use Torch for random draws and disable drafting for sampled requests. Greedy sampling is unchanged. See [sampling and reproducibility](#scheduling-and-sampling). |
 | `VLLM_METAL_BUILD_FROM_SOURCE` | `0` | Compile the native `_paged_ops` Metal extension from source at runtime instead of loading the prebuilt artifact shipped in the wheel. For kernel developers / source installs; requires the Xcode command-line tools (`clang++`). Off by default — release wheels ship the `.so` prebuilt. See [Contributing](CONTRIBUTING.md). |
 | `VLLM_METAL_SPEC_INGEST_CHUNK` | `1024` | Maximum number of cold draft-model KV-ingest tokens processed per forward ([issue #482](https://github.com/vllm-project/vllm-metal/issues/482)). Chunking bounds each dispatch stall and the peak logits allocation; a multiple of the KV block size is recommended. Set to `0` to restore single-forward ingest; a non-integer or negative value fails the startup. |
 | `VLLM_METAL_VISIBLE_DEVICES` | — | Set automatically by the Ray executor per worker (the device-control var); not user-configurable. See [Distributed](distributed.md). |
@@ -51,12 +51,9 @@ Exporting either `PYTORCH_MPS_LOW_WATERMARK_RATIO` or
 
 ## Multimodal Serve Modes
 
-- `auto`: use the native multimodal path where it is supported. Qwen3.5/Qwen3.6
-  **FP8** wrappers use the text backbone because mlx-vlm does not sanitize their
-  `*_weight_scale_inv` tensors. Architectures without a matching adapter,
-  compatible Mistral 3, and Muse Glimmer also use the text backbone. Non-FP8
-  Qwen3.5 dense and MoE architectures, including those used by Qwen3.6
-  checkpoints, keep the native path. GGUF checkpoints use the text-only path
+- `auto` uses the native multimodal path where supported. Models without a
+  matching adapter, including Mistral 3 and Muse Glimmer, accept only text.
+  GGUF checkpoints use the text-only path
   because they contain no vision tower. Gemma 4 checkpoints serve images
   through the vision sidecar when they have vision weights, a loadable HF
   processor, and no speculative decoding; otherwise they stay text-only with a
@@ -64,9 +61,28 @@ Exporting either `PYTORCH_MPS_LOW_WATERMARK_RATIO` or
 - `multimodal-native`: disable the compatibility fallback and keep the native multimodal path active when validating or developing real multimodal support.
 - `text-only`: force the text-only backbone for every multimodal checkpoint, including Gemma 4 (the pre-sidecar behaviour).
 
+In `auto` mode, Qwen3.5 and Qwen3.6 support images and video with
+[supported block-FP8 weights](supported_models.md#multimodal-language-models).
+Use `--language-model-only` for BF16 text instead of MXFP8. Other FP8 formats
+and [Qwen MTP](speculative_decoding.md#qwen35-mtp) serve text only.
+
 The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler config so an image block stays inside one prefill step wherever the scheduler allows (the image-block rows need their whole block in the batch). A block that still ends up split falls back to causal attention for that request, with a `falling back to causal attention` warning; see [Supported Models](supported_models.md).
 
 ## Scheduling and sampling
+
+MLX suppresses stop tokens until `min_tokens`, including during speculative
+verification. If a grammar allows only stop tokens, they remain available.
+Structured requests can use MLX from the first token, including seeded draws.
+Grammar steps run synchronously. A sub-batch uses Torch if any request needs
+penalties, sample logprobs, allowed-token IDs, bad words or `logit_bias`.
+Draft verification stays native.
+
+MLX and Torch use different random streams. A fixed seed can produce different
+tokens when a request switches samplers, including after upgrading to native
+`min_tokens` or structured sampling. MLX keys seeded draws by output position.
+Reproducing the sequence requires identical logits and sampling parameters.
+Batch shape can change logits, and unseeded draws also depend on scheduling
+and batch order.
 
 The MLX backend supports `--async-scheduling-depth 2` (the default); larger
 depths are rejected. `--masked-token-ids` is not supported with pipeline

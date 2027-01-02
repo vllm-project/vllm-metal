@@ -1,77 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Structured output (grammar / JSON-schema bitmask) support for the Metal paged path.
-
-Applies xgrammar masks and maps requests to logit rows.
-``model_runner.py`` stays orchestration-only and delegates here via
-``MetalStructuredOutputApplier``.
-"""
+"""Map scheduler grammar masks to the packed logits used for sampling."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING
 
 import mlx.core as mx
-import numpy as np
+from vllm.v1.core.sched.output import GrammarOutput
+
+from vllm_metal.v1.spec_decode import PagedDecodeSegment
+
+if TYPE_CHECKING:
+    from vllm_metal.v1.model_runner import PrefillRequest
 
 try:
     from xgrammar.kernels.apply_token_bitmask_mlx import apply_token_bitmask_mlx
 except ImportError:
     apply_token_bitmask_mlx = None  # type: ignore[assignment]
 
-from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-
-from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
-
 
 class MetalStructuredOutputApplier:
-    """Applies grammar/structured-output bitmask constraints to paged-path logits.
-
-    Instantiate once on MetalModelRunner and call apply_paged() from
-    _sample_paged_batch(). The class boundary keeps future extensions
-    (e.g. xgrammar allocator caching) out of model_runner.py.
-    """
-
     def __init__(self, *, mask_stride: int) -> None:
-        # Bitmask rows each structured request owns, as vLLM lays them out.
         self._mask_stride = mask_stride
 
     def apply_paged(
         self,
-        scheduler_output: SchedulerOutput,
         grammar_output: GrammarOutput,
-        decode_reqs: list[tuple[str, Any]],
-        prefill_reqs: list[Any],
-        cu_seqlens: list[int],
-        num_decode: int,
+        decode_segments: Sequence[PagedDecodeSegment],
+        prefill_reqs: Sequence[PrefillRequest],
+        logits_cu_seqlens: Sequence[int],
         logits: mx.array,
-        *,
-        decode_segments: Sequence[PagedDecodeSegment] | None = None,
     ) -> mx.array:
-        """Apply grammar bitmask to paged-path logits of shape (1, total_tokens, vocab).
-
-        Only the sample positions are constrained:
-        - Decode request i  → row cu_seqlens[i] of logits[0]
-        - Prefill request j → last-token row per sequence (from cu_seqlens)
-
-        Only constrained rows are passed to xgrammar's MLX kernel.
-
-        Args:
-            scheduler_output: Used to guard against spec-decode requests when no
-                row-span metadata is available.
-            grammar_output: Grammar bitmask and structured-output request IDs.
-            decode_reqs: (req_id, RequestState) pairs in decode-batch order.
-            prefill_reqs: PrefillRequest objects in prefill order.
-            cu_seqlens: Cumulative token counts for decode verification spans
-                and prefill chunks. Used to locate sample rows.
-            num_decode: Number of decode requests/segments.
-            logits: Full paged logits, shape (1, total_tokens, vocab).
-            decode_segments: Optional row-span metadata produced by the paged
-                speculative decode path.
-
-        Returns:
-            Logits with forbidden token positions set to -inf, same shape and dtype.
-        """
         if apply_token_bitmask_mlx is None:
             raise RuntimeError(
                 "xgrammar is required for structured output. "
@@ -82,156 +42,49 @@ class MetalStructuredOutputApplier:
             f"apply_paged expects shape (1, T, V), got {logits.shape}"
         )
 
-        structured_req_ids = set(grammar_output.structured_output_request_ids)
-        spec_req_ids = {
-            req_id
-            for req_id, tokens in SpeculativeDecodeController.active_spec_decode_tokens(
-                scheduler_output
-            ).items()
-            if tokens
+        # Verification reads every draft row and the bonus. Prefill reads only
+        # the last row, even when the model projected the whole prompt.
+        targets = {
+            seg.req_id: range(seg.start_row, seg.start_row + seg.num_query_tokens)
+            for seg in decode_segments
         }
-        structured_spec_req_ids = spec_req_ids & structured_req_ids
-        if structured_spec_req_ids and decode_segments is None:
-            raise NotImplementedError(
-                "Grammar/structured-output constraints with speculative decoding "
-                "require paged decode row-span metadata on Metal."
-            )
+        for i, req in enumerate(prefill_reqs, start=len(decode_segments)):
+            end = logits_cu_seqlens[i + 1]
+            targets[req.req_id] = range(end - 1, end)
 
-        grammar_bitmask: np.ndarray = grammar_output.grammar_bitmask
+        # Each request owns a full block, including padded or absent requests.
+        req_ids = grammar_output.structured_output_request_ids
+        logit_rows: list[int] = []
+        bitmask_rows: list[int] = []
+        for i, req_id in enumerate(req_ids):
+            rows = targets.get(req_id)
+            if rows is None:
+                continue
+            if len(rows) > self._mask_stride:
+                raise ValueError(
+                    f"Grammar bitmask span is too small for request {req_id!r}: "
+                    f"{self._mask_stride} bitmask rows for {len(rows)} logits rows."
+                )
+            start = i * self._mask_stride
+            logit_rows.extend(rows)
+            bitmask_rows.extend(range(start, start + len(rows)))
 
-        # Fast path: if none of the structured-output request IDs appear in this
-        # batch, skip row-map construction and cu_seqlens validation entirely.
-        batch_req_ids = {req_id for req_id, _ in decode_reqs} | {
-            pr.req_id for pr in prefill_reqs
-        }
-        if not any(
-            rid in batch_req_ids for rid in grammar_output.structured_output_request_ids
-        ):
+        if not logit_rows:
             return logits
 
-        row_targets = self._build_paged_row_targets(
-            decode_reqs,
-            prefill_reqs,
-            cu_seqlens,
-            num_decode,
-            decode_segments=decode_segments,
-        )
-        constrained = self._build_constrained_rows(
-            grammar_output.structured_output_request_ids,
-            row_targets,
-            grammar_bitmask_row_count=grammar_bitmask.shape[0],
-        )
-
-        return self._apply_grammar_bitmask_to_rows(logits, grammar_bitmask, constrained)
-
-    def _build_paged_row_targets(
-        self,
-        decode_reqs: Sequence[tuple[str, Any]],
-        prefill_reqs: Sequence[Any],
-        cu_seqlens: Sequence[int],
-        num_decode: int,
-        *,
-        decode_segments: Sequence[PagedDecodeSegment] | None,
-    ) -> dict[str, tuple[int, ...]]:
-        """Build request-id -> constrained-logit-row mapping for paged SO."""
-        if num_decode != len(decode_reqs):
-            raise AssertionError(
-                f"num_decode={num_decode} must match decode_reqs={len(decode_reqs)}"
-            )
-        assert len(cu_seqlens) == num_decode + len(prefill_reqs) + 1, (
-            f"cu_seqlens length {len(cu_seqlens)}, "
-            f"expected num_decode={num_decode} + prefill_count={len(prefill_reqs)} + 1"
-        )
-
-        req_id_to_rows: dict[str, tuple[int, ...]] = {}
-        if decode_segments is None:
-            for i, (req_id, _) in enumerate(decode_reqs):
-                req_id_to_rows[req_id] = (cu_seqlens[i],)
-        else:
-            if len(decode_segments) != len(decode_reqs):
-                raise ValueError(
-                    "decode_segments must match decode_reqs one-to-one when provided"
-                )
-            for i, ((req_id, _), segment) in enumerate(
-                zip(decode_reqs, decode_segments, strict=True)
-            ):
-                if segment.req_id != req_id:
-                    raise ValueError(
-                        "decode_segments must be ordered with decode_reqs: "
-                        f"{segment.req_id!r} != {req_id!r}"
-                    )
-                if segment.start_row != cu_seqlens[i]:
-                    raise ValueError(
-                        "decode segment start_row must match cu_seqlens: "
-                        f"{segment.start_row} != {cu_seqlens[i]} for {req_id!r}"
-                    )
-                req_id_to_rows[req_id] = tuple(
-                    range(
-                        segment.start_row, segment.start_row + segment.num_query_tokens
-                    )
-                )
-
-        for j, pr in enumerate(prefill_reqs):
-            # cu_seqlens[num_decode + j + 1] is the exclusive end of prefill seq j.
-            req_id_to_rows[pr.req_id] = (cu_seqlens[num_decode + j + 1] - 1,)
-
-        return req_id_to_rows
-
-    def _build_constrained_rows(
-        self,
-        structured_output_request_ids: Sequence[str],
-        row_targets: dict[str, tuple[int, ...]],
-        *,
-        grammar_bitmask_row_count: int,
-    ) -> list[tuple[int, int]]:
-        """Pair target logits rows with grammar bitmask rows.
-
-        vLLM gives each request in structured_output_request_ids a block of
-        ``mask_stride`` bitmask rows: one per scheduled position, the
-        speculative draft rows first, then the bonus row. A request's logits
-        rows pair with its block from the front, and the rest of the block is
-        skipped, including the full span of a request the scheduler padded.
-        """
-        constrained: list[tuple[int, int]] = []
-        bitmask_row = 0
-        grammar_span = self._mask_stride
-        for req_id in structured_output_request_ids:
-            rows = row_targets.get(req_id, ())
-            if len(rows) > grammar_span:
-                raise ValueError(
-                    "Grammar bitmask span is smaller than the logits rows for "
-                    f"request {req_id!r}: {grammar_span} bitmask rows for "
-                    f"{len(rows)} logits rows."
-                )
-            for row_offset, row in enumerate(rows):
-                constrained.append((row, bitmask_row + row_offset))
-            bitmask_row += grammar_span
-
-        if bitmask_row != grammar_bitmask_row_count:
+        grammar_bitmask = grammar_output.grammar_bitmask
+        expected = len(req_ids) * self._mask_stride
+        if grammar_bitmask.shape[0] != expected:
             raise ValueError(
                 "Grammar bitmask row count must match the scheduled spans: "
-                f"consumed {bitmask_row}, got {grammar_bitmask_row_count}."
+                f"expected {expected}, got {grammar_bitmask.shape[0]}."
             )
 
-        return constrained
-
-    def _apply_grammar_bitmask_to_rows(
-        self,
-        logits: mx.array,
-        grammar_bitmask: np.ndarray,
-        constrained: Sequence[tuple[int, int]],
-    ) -> mx.array:
-        """Apply grammar bitmask rows to explicit logits rows."""
-        if not constrained:
-            return logits
-
-        logit_rows = [row for row, _ in constrained]
-        bitmask_rows = [row for _, row in constrained]
-        rows = logits[0, logit_rows, :]
         # Advanced indexing snapshots the scheduler buffer before lazy evaluation.
-        masked = apply_token_bitmask_mlx(
-            mx.array(grammar_bitmask[bitmask_rows]), rows, rows.shape[-1]
-        )
         result = logits[0]
-        result[logit_rows] = masked
+        result[logit_rows] = apply_token_bitmask_mlx(
+            mx.array(grammar_bitmask[bitmask_rows]),
+            result[logit_rows],
+            logits.shape[-1],
+        )
         return result[None]

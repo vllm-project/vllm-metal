@@ -112,6 +112,11 @@ def install():
         # Reuse upstream Torch ops without its CPU/CUDA custom-op wrapper.
         forward = ShortConv.forward_native
 
+        def get_cache_checkpoint_alignment(self) -> int | None:
+            # forward_native saves no state inside a prompt chunk.
+            # SCAFFOLDING: remove when the pinned vLLM includes vllm#69840.
+            return None
+
     install_qwen3_5()
 
     # Vision encoders call this op. Upstream registers it for the platform's
@@ -123,7 +128,7 @@ def install():
     import vllm._custom_ops as custom_ops
     from vllm.model_executor.layers.fused_moe.runner import moe_runner
 
-    from vllm_metal.pytorch_backend import fp8, moe
+    from vllm_metal.pytorch_backend import fp8, moe, w4a16
 
     custom_ops.topk_softmax = moe.topk_softmax
     torch.library.impl("vllm::moe_forward", "MPS")(moe_runner._moe_forward)
@@ -131,6 +136,7 @@ def install():
         moe_runner._moe_forward_shared
     )
     fp8.install()
+    w4a16.install()
 
     # MRV2 uses these CUDA names even with an MPS device. Use native
     # PyTorch objects; partial avoids duplicate Dynamo handler registration.
@@ -146,6 +152,8 @@ def install():
     buffer_utils.StagedWriteTensor.apply_write = runtime.staged_write
     buffer_utils.UvaBackedTensor.copy_to_uva = runtime.copy_changed_state
 
+    # vLLM's allocator callback returns a single tensor. Remove this patch
+    # once upstream supports multiple backing buffers.
     original = attn_utils.allocate_kv_cache
 
     def allocate_kv_cache(kv_cache_config, device, *args, **kwargs):

@@ -116,10 +116,13 @@ def test_nightly_uses_event_sha_and_does_not_run_in_forks(
     api.assert_not_called()
 
 
-def test_bench_comment_starts_only_the_benchmark_check(event, monkeypatch):
+@pytest.mark.parametrize(
+    ("command", "check"), [("bench", "Benchmark"), ("test", "Self-hosted test")]
+)
+def test_comment_starts_only_its_own_check(event, monkeypatch, command, check):
     event_path = Path(os.environ["GITHUB_EVENT_PATH"])
     payload = json.loads(event_path.read_text())
-    payload["comment"]["body"] = "/ci bench"
+    payload["comment"]["body"] = f"/ci {command}"
     event_path.write_text(json.dumps(payload))
     pr = {
         "state": "open",
@@ -127,47 +130,46 @@ def test_bench_comment_starts_only_the_benchmark_check(event, monkeypatch):
     }
     api = Mock(side_effect=[{"permission": "write"}, pr, {"id": 7}])
     monkeypatch.setattr(parity, "github_api", api)
-    assert parity.start("parity") is None
-    target = parity.start("bench")
+    assert all(
+        parity.start(other) is None for other in parity.COMMANDS.keys() - {command}
+    )
+    target = parity.start(command)
     assert (target["repository"], target["sha"]) == ("contributor/fork", "pr-sha")
-    assert api.call_args.kwargs["data"]["name"] == "Benchmark"
+    assert api.call_args.kwargs["data"]["name"] == check
 
 
 def test_summary_preserves_parity_counts_and_missing_batches(tmp_path):
-    (tmp_path / "batch-1.json").write_text(
-        json.dumps(
-            {
-                "comparison": {
-                    "counts": {"EXACT": 30, "TOP_K_MATCH": 9, "FAIL": 1},
-                    "passed": False,
-                }
-            }
-        )
+    (tmp_path / "speculative").mkdir()
+    report = {"counts": {"EXACT": 30, "TOP_K_MATCH": 9, "FAIL": 1}, "passed": False}
+    (tmp_path / "speculative/summary.json").write_text(
+        json.dumps({"comparisons": {"target-vs-mtp-b1": report}})
+    )
+    (tmp_path / "speculative/mtp-b1.json").write_text(
+        json.dumps({"stats": {"masked_verifications": 6}})
     )
     text = parity.summarize(
         tmp_path, model="Qwen/Qwen3.5-0.8B", revision="rev", sha="head"
     )
+    assert "MTP B=1 suppressed the winning period on 6 verification rows" in text
     assert "Commit: `head`" in text and "Checkpoint revision: `rev`" in text
-    assert "| Native → HTTP target | 1 | 30 | 9 | 1 | FAIL |" in text
-    assert "| Native → HTTP target | 2 | — | — | — | Missing |" in text
+    assert "| Engine target → MTP | 1 | 30 | 9 | 1 | FAIL |" in text
+    assert "| Engine target → MTP | 2 | — | — | — | Missing |" in text
     assert "same-model" not in text
 
 
-def test_summary_reports_gguf_parity_and_missing_batches(tmp_path):
+def test_summary_distinguishes_dense_and_gguf_http_parity(tmp_path):
     (tmp_path / "gguf").mkdir()
-    (tmp_path / "gguf/batch-1.json").write_text(
-        json.dumps(
-            {
-                "comparison": {
-                    "counts": {"EXACT": 24, "TOP_K_MATCH": 16, "FAIL": 0},
-                    "passed": True,
-                }
-            }
-        )
-    )
+    for folder, exact in [(tmp_path, 40), (tmp_path / "gguf", 24)]:
+        report = {
+            "counts": {"EXACT": exact, "TOP_K_MATCH": 40 - exact, "FAIL": 0},
+            "passed": True,
+        }
+        (folder / "batch-1.json").write_text(json.dumps({"comparison": report}))
+
     text = parity.summarize(
         tmp_path, model="Qwen/Qwen3.5-0.8B", revision="rev", sha="head"
     )
+    assert "| Native → HTTP target | 1 | 40 | 0 | 0 | PASS |" in text
     assert "| Native → HTTP GGUF Q6_K (top-8) | 1 | 24 | 16 | 0 | PASS |" in text
     assert "| Native → HTTP GGUF Q6_K (top-8) | 2 | — | — | — | Missing |" in text
 

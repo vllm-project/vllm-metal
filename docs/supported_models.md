@@ -56,13 +56,20 @@ unsupported; leave `--video-pruning-rate` unset.
 | Model | MLX | PyTorch MPS | Runner | Scope | Example checkpoint |
 | --- | --- | --- | --- | --- | --- |
 | Qwen3-VL | 🔵 | | native multimodal paged generation | image and video input | `mlx-community/Qwen3-VL-4B-Instruct-4bit` |
-| Qwen3.5 / 3.6 (dense and MoE) | 🔵 | | native multimodal paged generation | image and video input; FP8 and GGUF checkpoints stay text-only | `mlx-community/Qwen3.5-4B-MLX-4bit` |
+| Qwen3.5 / 3.6 (dense and MoE) | 🔵 | | native multimodal paged generation | image and video input, including block-FP8 checkpoints. GGUF stays text-only | `mlx-community/Qwen3.5-4B-MLX-4bit` |
 | Ternary-Bonsai 2 / 2.5 (PrismML) | 🔵 | | native multimodal paged generation | image input; `--language-model-only` supported; MLX packs only | `prism-ml/Ternary-Bonsai-2-2B-mlx-2bit` |
 | PaddleOCR-VL | 🔵 | | native multimodal paged generation | image input, no video | `PaddlePaddle/PaddleOCR-VL-1.6` |
 | LFM2-VL / LFM2.5-VL | 🔵 | 🔵 | native multimodal paged generation on the ShortConv text tower | image input, no video; one tile grid plus thumbnail per image; needs a checkpoint packaged for Transformers, which the MLX conversions are not | `LiquidAI/LFM2.5-VL-1.6B` |
 | LFM3-VL | 🔵 | | native multimodal paged generation on the LFM3 text tower | image input, no video; the image processor comes from mlx-vlm | `LiquidAI/LFM3-VL-2B-MLX-4bit` |
 | LFM3-Audio | 🔵 | | native multimodal paged generation on the LFM3 text tower | audio input to text, clips up to 30 seconds; no speech output | `LiquidAI/LFM3-Audio-2B-MLX-4bit` |
 | Gemma 4 | 🔵 | | mlx_lm text backbone + mlx-vlm encoder sidecar, paged generation | image input; audio and video input on E2B/E4B; bidirectional attention inside image blocks on sliding-window layers | `mlx-community/unsloth-gemma-4-26B-A4B-it-qat-oQ4`, `mlx-community/gemma-4-e2b-it-4bit` (audio, video) |
+
+Qwen3.5 and 3.6 checkpoints with the `qwen3_5` or `qwen3_5_moe` architecture,
+2D E4M3 weights, 128×128 blocks and floating-point inverse scales accept
+text, images and video by default. MLX-VLM converts these weights to MXFP8.
+Use `--language-model-only` to keep the MLX-LM BF16 text path for dense
+data parallelism, LoRA adapters targeting MoE experts or MLX-LM config
+overrides. Generated text can differ between the two loaders.
 
 Gemma 4 keeps its text path exactly as on the text-only table (mlx_lm model,
 selective logits, intermediate forward); only `vision_tower` and `embed_vision`
@@ -135,7 +142,9 @@ Qwen3.5 (`qwen35`), Qwen3.5 MoE (`qwen35moe`), Gemma 3 (`gemma3`), dense
 Gemma 4 (`gemma4`), Inkling 2 Mini (`inkling2_loop`) and Muse Glimmer
 (`muse_glimmer`) checkpoints load from a
 local `.gguf` (including llama.cpp's Q4_K_M and Q5_K_M exports) or a remote
-`repo_id:quant` reference and stay quantized in memory. See
+`repo_id:quant` reference and stay quantized in memory. Qwen3.5/3.8
+checkpoints with TQ1_0 ternary tensors and version-1 `prism.hadamard` folded
+weights, such as Loyal 6GB, load through the same GGUF path. See
 [GGUF](gguf.md) for the supported qtypes, exclusions, and serve examples.
 Verified end-to-end on Qwen3-0.6B, Llama-3.2-1B-Instruct, and
 Mistral-7B-Instruct-v0.3 in Q8_0 and Q4_K_M, on Qwen3.5-0.8B Q8_0, 4B
@@ -239,9 +248,9 @@ transfer, and TurboQuant are unsupported.
 
 Qwen4-35B-A3B supports text generation from MLX-VLM-layout checkpoints such as
 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` and MLX-LM-layout checkpoints such as
-`mlx-community/Qwen4-35B-A3B-4bit`. The oQ4e checkpoint ships no chat template,
-so chat requests to it need `--chat-template`, such as
-`tokenizer-compat/chat_template.jinja` from `Qwen/Qwen4-35B-A3B`. Images,
+`mlx-community/Qwen4-35B-A3B-4bit`. Chat requests need `--tokenizer-mode hf`. The
+oQ4e checkpoint ships no chat template, so it also needs `--chat-template`, such
+as `tokenizer-compat/chat_template.jinja` from `Qwen/Qwen4-35B-A3B`. Images,
 speculative decoding (including MTP) and KV offloading are unsupported, prefix
 caching is turned off, and TurboQuant needs `--max-model-len 2051` or less.
 

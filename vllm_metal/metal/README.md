@@ -92,22 +92,32 @@ for shared build parameters.
 | `paged_attention_v2_kern` | KV scatter, decode, verification windows and tiled prefill | `reshape_and_cache.metal`, `pagedattention.metal`, `pagedattention_tiled.metal` |
 | `paged_attention_nax_kern` | Optional packed prefill | `pagedattention_nax.metal` |
 | `turboquant_kern` | Quantized KV writes, attention and reduction | `turboquant.metal` |
-| `gdn_kern` | Convolution, recurrence, state updates and Inkling short convolution | `gdn_conv1d_update.metal`, `gdn_linear_attention.metal`, `gdn_state_scatter.metal`, `inkling_short_conv.metal` |
+| `gdn_kern` | Convolution, recurrence, state updates and Inkling short convolution | `gdn_conv1d_update.metal`, `recurrent_scan.metal`, `gdn_linear_attention.metal`, `gdn_state_scatter.metal`, `inkling_short_conv.metal` |
 | `paged_mla_kern` | Head-tiled paged MLA decode with optional split-KV reduction | `mla.metal` |
 | `rope_kern` | Q and K rotation | `rope.metal` |
 | `normalization_kern` | RMS normalization and residual addition | `normalization.metal` |
 | `sampling_kern` | Sampling and filtering | `sampling.metal`, `sampling_filter.metal` |
+| `grouped_experts_kern` | Quantized MoE route packing and grouped projections | `expert_tiles.metal`, `grouped_projection.metal` |
+
+`recurrent_scan.metal` holds the scan that GDN and Mamba-2 share. MLX fixes the
+sizes with function constants, because reading them at run time slows one-token
+steps. PyTorch-MPS launches GDN with `torch.mps.load_metallib`, which cannot set
+function constants, so it enters through `gdn_linear_attention.metal`. On MLX, a
+step in which some request brings more than one token packs eight value rows per
+SIMD group when the key dimension is 128 and the value dimension is divisible by
+eight. Every other launch uses one row.
 
 MLX also compiles individual shaders at runtime with `mx.fast.metal_kernel`.
 
 - [packed_conv.py](../attention/impls/packed_conv.py) loads `packed_conv1d.metal`
-  with `utils.metal` for GDN prefill (SiLU) and LFM ShortConv (B and C gates).
-- [gdn_lazy.py](../attention/impls/gdn_lazy.py) loads
-  `gdn_recurrent_decode.metal` and `gdn_recurrent_prefill.metal`. Recurrent
-  prefill packs eight value rows per SIMD group when the key dimension is
-  128 and the value dimension is divisible by eight. Other shapes use one row.
-- [qsa.py](../attention/impls/qsa.py) uses `qsa_sparse_attention.metal` for
-  attention over selected key groups.
+  with `utils.metal` for GDN prefill and Mamba-2 (SiLU) and LFM ShortConv (B and
+  C gates).
+- [qsa.py](../attention/impls/qsa.py) uses the same head-tiled MMA kernel
+  (`qsa_sparse_attention.metal`) for prefill, mixed batches and decode.
+  Small grids with enough active KV tiles split the work across threadgroups.
+  Only these launches need `qsa_sparse_attention_reduce.metal` to merge FP32
+  partials. MMA and partitioning change the reduction order, so the tests
+  compare the result with FP64 attention using dtype-specific tolerances.
 - [raw_block.py](../gguf/raw_block.py) uses `gguf_raw_block.metal` for
   dequantization and matrix-vector products, including gathered experts.
 
@@ -142,6 +152,6 @@ Inc.). `pagedattention.metal` also adapts portions of the
 `turboquant.metal`, `pagedattention_tiled.metal`, and `mla.metal` are
 vLLM-project Apache-2.0 sources. `pagedattention_nax.metal` adapts MLX's
 `steel_attention_nax` (MIT, © 2025 Apple Inc.).
-`gdn_recurrent_prefill.metal` adapts mlx-lm's packed recurrence layout
+`recurrent_scan.metal` adapts mlx-lm's packed recurrence layout
 (MIT, © 2025 Apple Inc.). `qsa_sparse_attention.metal` adapts mlx-vlm's indexed
 QSA kernel (MIT, © 2025 Prince Canuma).

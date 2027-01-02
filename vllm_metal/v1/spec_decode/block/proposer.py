@@ -25,21 +25,21 @@ from vllm_metal.patches.aux_hidden_states import TargetAuxCapture
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import get_model_download_path
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
-from vllm_metal.v1.spec_decode.block_draft_paged import (
-    BlockDraftPagedCache,
-    BlockDraftSpec,
-)
-from vllm_metal.v1.spec_decode.dflash import dflash_spec, load_dflash
-from vllm_metal.v1.spec_decode.dflash2 import (
+from vllm_metal.v1.spec_decode.block.checkpoint import validate_num_draft_tokens
+from vllm_metal.v1.spec_decode.block.dflash import dflash_spec, load_dflash
+from vllm_metal.v1.spec_decode.block.dflash2 import (
     dflash2_spec,
     is_dflash2_checkpoint,
     load_dflash2,
 )
-from vllm_metal.v1.spec_decode.draft_checkpoint import validate_num_draft_tokens
-from vllm_metal.v1.spec_decode.dspark import DSparkModel, dspark_spec, load_dspark
-from vllm_metal.v1.spec_decode.inkling2_dspark import (
+from vllm_metal.v1.spec_decode.block.dspark import DSparkModel, dspark_spec, load_dspark
+from vllm_metal.v1.spec_decode.block.inkling2_dspark import (
     inkling2_dspark_spec,
     load_inkling2_dspark,
+)
+from vllm_metal.v1.spec_decode.block.paged import (
+    BlockDraftPagedCache,
+    BlockDraftSpec,
 )
 from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 
@@ -446,10 +446,6 @@ class BlockDraftProposer:
             )
         mx.eval(head.extract_tokens(decoded))
 
-    def _compile_draft(self, width: int) -> DraftForward:
-        assert self.cache is not None
-        return self.cache.compile_tokens(num_draft_tokens=width)
-
     def propose(self, ctx: ProposeContext) -> PendingDraftTokens | None:
         cache = self.cache
         if cache is None:
@@ -475,56 +471,25 @@ class BlockDraftProposer:
         ) -> tuple[Sequence[int], ...]:
             return tuple(groups[g] for g in group_indices)
 
-        def ingest(
-            req_id: str,
-            groups: Sequence[Sequence[int]],
-            start: int,
-            count: int,
-            row: int,
-            *,
-            is_prefill: bool = False,
-        ) -> None:
-            end = min(start + count, cache.max_model_len)
+        for span in ctx.committed_spans():
+            req_id, start = span.req_id, span.start_pos
+            end = min(span.end_pos, cache.max_model_len)
             if start >= end:
-                return
-            # New/resumed prefills start at the scheduler's reconciled cache
-            # hit, which covers draft layers too. Only this first span may
-            # adopt existing coverage; later gaps must still fail. Cleanup
-            # discards request metadata, not scheduler-owned cached pages.
-            initial_end = start if is_prefill and self.enable_prefix_caching else 0
+                continue
+            # Only the first span may adopt a scheduler prefix hit for the draft layers.
+            initial_end = start if span.is_prefill and self.enable_prefix_caching else 0
             if start != self._valid_ends.get(req_id, initial_end):
                 raise RuntimeError(
                     f"{self.name} committed context is discontinuous for {req_id!r}"
                 )
             committed_count = end - start
-            spans.append((select_blocks(groups), start, committed_count))
-            slices.append(slice(row, row + committed_count))
+            spans.append((select_blocks(span.block_ids), start, committed_count))
+            row_end = span.start_row + committed_count
+            slices.append(slice(span.start_row, row_end))
             updates[req_id] = end
-            last_rows[req_id] = row + committed_count - 1
+            last_rows[req_id] = row_end - 1
 
-        for segment, tokens in zip(
-            ctx.decode_segments, ctx.decode_token_ids, strict=True
-        ):
-            # The anchor plus accepted drafts have committed target features;
-            # the last sampled token becomes the NEXT block's anchor.
-            ingest(
-                segment.req_id,
-                segment.block_ids,
-                segment.cache_start_pos,
-                len(tokens),
-                segment.start_row,
-            )
-        for i, prefill in enumerate(ctx.prefill_reqs):
-            ingest(
-                prefill.req_id,
-                prefill.block_ids,
-                prefill.start_pos,
-                len(prefill.token_ids),
-                ctx.cu_seqlens[ctx.num_decode_segments + i],
-                is_prefill=True,
-            )
         if spans:
-            # The committed slices are ordered and do not overlap.
             committed_row_count = sum(row_count for _, _, row_count in spans)
             committed_features: Sequence[mx.array] = features
 
@@ -537,48 +502,40 @@ class BlockDraftProposer:
             cache.write_context(committed_features, spans)
             self._valid_ends.update(updates)
 
-        eligible = self.controller.draft_eligible_requests(ctx)
+        candidates = []
+        for req_id, state, limit in self.controller.draft_eligible_requests(ctx):
+            if state.sampling_params.structured_outputs is not None:
+                continue
+            end = len(state.token_ids) - 1
+            capacity = cache.max_model_len - end
+            limit = min(limit, capacity - self.extra_slots)
+            if limit > 0:
+                candidates.append((req_id, state, end, limit))
+
+        candidate_width = max((limit for _, _, _, limit in candidates), default=0)
+        # Fixed-width heads need room for the full block even for one draft.
+        required = self.spec.head.block_width(candidate_width) if candidate_width else 0
         req_ids, anchors, rows, limits, anchor_row_ids = [], [], [], [], []
-        if width:
-            # The batch runs at its widest limit, so every row must fit that block.
-            required = self.spec.head.block_width(width)
-            for req_id, state in eligible:
-                # This stage does not qualify scheduler-invalid grammar drafts.
-                # Keep constrained requests on the target's grammar sampler.
-                if state.sampling_params.structured_outputs is not None:
-                    continue
-                limit = width
-                max_tokens = state.sampling_params.max_tokens
-                if max_tokens is not None:
-                    # Verification also emits a correction or bonus token.
-                    limit = min(limit, max_tokens - state.generated_tokens - 1)
-                if limit < 1:
-                    continue
-                # A fresh hit may already be beyond the draft's context
-                # limit and have no local coverage entry. It remains a
-                # target-only request without reading unwritten draft KV.
-                end = len(state.token_ids) - 1
-                if end + required > cache.max_model_len:
-                    continue
-                if end != self._valid_ends.get(req_id, 0):
-                    raise RuntimeError(
-                        f"{self.name} anchor does not follow committed target features"
-                    )
-                req_ids.append(req_id)
-                anchors.append(state.token_ids[-1])
-                rows.append((select_blocks(state.block_ids), end))
-                limits.append(limit)
-                if self.spec.head.needs_anchor_features:
-                    anchor_row_ids.append(last_rows[req_id])
+        for req_id, state, end, limit in candidates:
+            if end + required > cache.max_model_len:
+                continue
+            if end != self._valid_ends.get(req_id, 0):
+                raise RuntimeError(
+                    f"{self.name} anchor does not follow committed target features"
+                )
+            req_ids.append(req_id)
+            anchors.append(state.token_ids[-1])
+            rows.append((select_blocks(state.block_ids), end))
+            limits.append(limit)
+            if self.spec.head.needs_anchor_features:
+                anchor_row_ids.append(last_rows[req_id])
         if not rows:
             if spans:
                 mx.async_eval(*cache.storage.buffers)
             return None
-        # Keep one rectangular draft batch, bounded by its largest remaining
-        # budget. Shorter requests return only the prefix they can verify.
         width = max(limits)
         if width not in self._drafts:
-            self._drafts[width] = self._compile_draft(width)
+            self._drafts[width] = cache.compile_tokens(num_draft_tokens=width)
         anchor_array = mx.array(anchors, dtype=mx.int32)
         if self.spec.head.needs_anchor_features:
             indices = mx.array(anchor_row_ids, dtype=mx.int32)

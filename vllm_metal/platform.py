@@ -842,21 +842,21 @@ class MetalPlatform(Platform):
                 model_config.hf_text_config.model_type
             )
             if vllm_config.speculative_config is not None:
+                from vllm_metal.v1.spec_decode.runtime import (
+                    is_supported_hybrid_spec_method,
+                )
+
                 spec_method = vllm_config.speculative_config.method
-                if spec_method != "ngram" or state_family.label != "gdn":
-                    # The verify-span staging and acceptance rollback live in
-                    # the GDN state wrapper only; other hybrid state families
-                    # (mamba2, KDA, shortconv) would silently corrupt their
-                    # recurrent state on a partial accept, and the other
-                    # speculators are not validated on any hybrid target.
-                    # Reject at config time rather than at the first verify
-                    # forward.
+                if not state_family.supports_spec_decode or not (
+                    is_supported_hybrid_spec_method(vllm_config.speculative_config)
+                ):
+                    # Partial acceptance requires recurrent-state rollback.
                     raise NotImplementedError(
                         "Speculative decoding on hybrid models on Metal is "
-                        "implemented for the ngram method on GDN-family "
-                        "targets only; this configuration pairs method "
-                        f"{spec_method!r} with the {state_family.label!r} "
-                        "state family."
+                        "implemented for the ngram method and Qwen3.5 MTP on "
+                        "GDN-family targets only; this configuration pairs "
+                        f"method {spec_method!r} with the "
+                        f"{state_family.label!r} state family."
                     )
             if cache_config.enable_prefix_caching:
                 if not state_family.supports_prefix_caching:
@@ -865,12 +865,7 @@ class MetalPlatform(Platform):
                         f"the {state_family.label!r} state family does not "
                         "support prefix caching",
                     )
-                # ngram+GDN is the one hybrid speculative configuration that
-                # keeps align-mode prefix caching: verification stages GDN
-                # state per verify span and caps drafts at the state-block
-                # boundary (gdn_spec), keeping align-mode checkpoints exact.
-                # Every other hybrid+speculative combination was rejected
-                # above, so no APC downgrade for speculators remains here.
+                # Hybrid drafts stop at state-block boundaries for prefix reuse.
 
         # Pipeline parallelism is supported on Metal/MLX: each stage runs in its
         # own worker process and the inter-stage activations cross the
@@ -1045,7 +1040,8 @@ class MetalPlatform(Platform):
             ):
                 raise NotImplementedError(
                     "Metal does not support data parallelism for multimodal models "
-                    "(the multimodal tensor-IPC path is DP=1 only)."
+                    "(the multimodal tensor-IPC path is DP=1 only). "
+                    "For text-only serving, use --language-model-only."
                 )
 
         # The text AWQ and GGUF loaders materialize the full checkpoint before

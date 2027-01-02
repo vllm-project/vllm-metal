@@ -202,6 +202,11 @@ std::tuple<array, array> reshape_and_cache_primitive_fn(
     const array& slot_mapping);
 std::tuple<array, array> gdn_conv1d_update_primitive_fn(
     const array& x, const array& pool, const array& weight, const array& slots);
+std::tuple<array, array> recurrent_scan_primitive_fn(
+    const array& q, const array& k, const array& v, const array& g,
+    const array& beta, const array& pool, const array& cu_seqlens,
+    const array& slots, bool read_back, const std::optional<array>& skip,
+    bool in_place);
 array gdn_state_scatter_primitive_fn(
     const array& pool, const array& src, const array& dst_ids,
     bool zero = false, bool paged = false);
@@ -232,6 +237,15 @@ array mla_paged_attention_primitive_fn(
     const array& block_tables, const MlaDecodePlan& plan,
     float scale, bool head_major_out);
 
+// First row, pending row count, grammar fallback, unique stop IDs.
+using StopSpan = std::tuple<int, int, bool, std::vector<int>>;
+struct StopTokenMask {
+  array spans, ids;
+  int width, required_rows, max_id;
+  array apply(const array& logits) const;
+};
+StopTokenMask make_stop_token_mask(const std::vector<StopSpan>& spans);
+
 array gumbel_sample_primitive_fn(
     const array& logits, const array& seeds, const array& positions,
     const array& temperatures, const std::optional<array>& token_ids);
@@ -239,3 +253,21 @@ array gumbel_sample_primitive_fn(
 array sampling_filter_primitive_fn(
     const array& logits, const array& temperatures, const array& top_k,
     const array& top_p, const array& min_p);
+
+array pack_expert_tiles_primitive_fn(
+    const array& routes, int experts, int tile_rows);
+
+std::vector<array> grouped_projection_primitive_fn(
+    const array& x,
+    const array& tiles,
+    const array& w,
+    const array& scales,
+    int bits,
+    int group_size,
+    bool affine,
+    int rows_per_input,
+    int tile_rows,
+    const std::optional<array>& offsets,
+    const std::optional<array>& w2,
+    const std::optional<array>& scales2,
+    const std::optional<array>& offsets2);

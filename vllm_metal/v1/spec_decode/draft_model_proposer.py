@@ -32,10 +32,9 @@ in sync with the scheduler within the draft model's context limit, and only
 eligible subset. Ingest stops at the draft model's context limit; cached
 positions beyond it are never read by this proposer.
 
-Each step: ingest advances every row's committed KV to ``committed_len``,
-then ``num_speculative_tokens - 1`` single-token decode steps run for
-drafting rows only. Drafts are handed back via ``take_draft_token_ids`` and
-verified next step by ``SpeculativeDecodeController.verify``.
+Ingest advances each row's committed KV to ``committed_len`` and predicts
+its first draft token. Only rows with remaining draft budget participate in
+subsequent decode steps. The target verifies the returned drafts next step.
 
 **Skipping already-valid speculative KV (#482, direction 2).** The
 lookahead draft steps write KV for drafts ``d1..d(K-1)`` at positions
@@ -73,14 +72,14 @@ from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
 from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
 from vllm_metal.v1.spec_decode.proposer import (
-    _DECODE_INGEST_MAX_TOKENS,
     NoOwnKVProposer,
     PendingDraftTokens,
+    draft_autoregressive,
     validate_scheduler_blocks,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from vllm.config import ParallelConfig
     from vllm.config.speculative import SpeculativeConfig
@@ -97,6 +96,11 @@ if TYPE_CHECKING:
     from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 logger = init_logger(__name__)
+
+# Ingests at or below this size are submitted as expanded decode rows instead
+# of a prefill segment (see _ingest_and_draft_first). Keeps small steady-state
+# ingests on decode and full-prompt catch-up on the tiled prefill kernel.
+_DECODE_INGEST_MAX_TOKENS = 16
 
 # The ingest's head-bound reason, built once: it is read on every propose.
 _INGEST_HEAD_MISMATCH = (
@@ -124,7 +128,7 @@ class _DraftPlan:
     # matches -- see _speculative_kv_valid_through).
     draft_seq_len: int
     ingest_tokens: list[int]
-    is_drafting: bool
+    limit: int
 
 
 # Splitting the backbone and output head has no measurable advantage for tiny
@@ -172,36 +176,16 @@ class DraftModelProposer(NoOwnKVProposer):
         # (head_dim <= PA_WINDOW_MAX_HEAD_SIZE) merge committed-token ingest
         # independently of the target's verify layout.
         self._merge_ingest_windows = merge_ingest_windows
-        # Resolve once during drafter construction so invalid values fail before serving.
         self._ingest_chunk = envs.VLLM_METAL_SPEC_INGEST_CHUNK
-        # Stateless RoPE/mask shims for the draft forward (one per layer). The
-        # real per-request offsets come from the paged context, so these carry
-        # no state — allocate once and reuse across steps, not per propose().
+        # Per-request offsets live in the paged context.
         self._offset_caches = [OffsetCache(0) for _ in range(num_layers)]
-        # Committed positions actually written into the draft cache, per
-        # request. Self-tracked so it only advances when we actually ran a
-        # forward pass; seeded from the scheduler's cache-hit boundary the
-        # first time a request is seen (see _make_decode_plan), so a
-        # resubmitted/shared prefix skips re-ingest (#482).
+        # Draft KV may trail the committed target prefix while K is zero.
         self._draft_seq_lens: dict[str, int] = {}
-        # Speculative KV written by past lookahead draft steps, per request:
-        # position -> (block_id, drafted token). Lets the next round's ingest
-        # skip re-ingesting accepted drafts whose KV the lookahead already
-        # wrote (#482 direction 2). Entries are replaced wholesale each time
-        # a request drafts, and survive non-drafting rounds in between --
-        # each position is re-validated against the current committed tokens
-        # and block table before use, so staleness can only cost performance,
-        # never correctness.
+        # Position to (physical block, token) from the last lookahead for each request.
         self._spec_kv_writes: dict[str, dict[int, tuple[int, int]]] = {}
-        # Scheduler-owned KV-cache group for committed tokens and lookahead.
-        # Unknown at construction time -- the engine decides kv_cache_config
-        # after weights load -- so bind_paged_cache() sets both once the
-        # shared storage exists.
         self._scheduler_group_index: int | None = None
         self._dims: DraftDims | None = None
         self._draft_model_name: str | None = None
-
-    # -- construction --------------------------------------------------------
 
     @classmethod
     def build(
@@ -340,8 +324,6 @@ class DraftModelProposer(NoOwnKVProposer):
             "max_model_len": self._max_model_len,
         }
 
-    # -- MetalProposer protocol ---------------------------------------------
-
     def needs_target_hidden_states(
         self,
         decode_segments: Any,
@@ -387,7 +369,6 @@ class DraftModelProposer(NoOwnKVProposer):
         mx.eval(logits)
 
     def propose(self, ctx: ProposeContext) -> PendingDraftTokens | None:
-        num_speculative_tokens = ctx.num_speculative_tokens
         if self._scheduler_group_index is None:
             raise RuntimeError(
                 "DraftModelProposer.propose() called before "
@@ -398,7 +379,7 @@ class DraftModelProposer(NoOwnKVProposer):
         for req_id in ctx.finished_req_ids:
             self._context_limit_logged.pop(req_id, None)
         self._prune_finished(ctx.request_states)
-        if num_speculative_tokens <= 0 and self._allow_deferred_zero_k_ingest:
+        if ctx.num_speculative_tokens <= 0 and self._allow_deferred_zero_k_ingest:
             # Remember where lazy K=0 catch-up must start without running MLX.
             # The speculative-write ledger is retained and validated before
             # any later reuse. Block ownership remains with the scheduler.
@@ -409,7 +390,7 @@ class DraftModelProposer(NoOwnKVProposer):
 
             return None
 
-        plans = self._collect_draft_plans(ctx, num_speculative_tokens)
+        plans = self._collect_draft_plans(ctx)
         if not plans:
             return None
 
@@ -422,39 +403,35 @@ class DraftModelProposer(NoOwnKVProposer):
         for plan in plans:
             self._draft_seq_lens[plan.req_id] = plan.committed_len
 
-        drafting_plans = [plan for plan in plans if plan.is_drafting]
-        if not drafting_plans:
+        drafting_indices = [i for i, plan in enumerate(plans) if plan.limit]
+        if not drafting_indices:
             return None
-
-        drafting_indices = mx.array(
-            [i for i, plan in enumerate(plans) if plan.is_drafting],
-            dtype=mx.int32,
-        )
-        draft_cols: list[mx.array] = [mx.take(first_tokens, drafting_indices, axis=0)]
-        # Steps 2..K: single-token decode per drafting row.
-        for draft_index in range(1, num_speculative_tokens):
-            # Let the GPU run the current step while we build the next one.
-            mx.async_eval(draft_cols[-1])
-            draft_cols.append(
-                self._draft_step(
-                    drafting_plans,
-                    draft_cols[-1],
-                    draft_index,
-                    self._offset_caches,
-                )
+        if len(drafting_indices) != len(plans):
+            first_tokens = mx.take(
+                first_tokens, mx.array(drafting_indices, dtype=mx.int32), axis=0
             )
+            plans = [plans[i] for i in drafting_indices]
 
-        drafts = mx.stack(draft_cols, axis=1)  # [num_drafting, K]
+        def advance(
+            tokens: mx.array, _hidden: None, step: int, active: Sequence[int]
+        ) -> tuple[mx.array, None]:
+            mx.async_eval(tokens)
+            return self._draft_step(plans, tokens, step, active), None
+
+        limits = [plan.limit for plan in plans]
+        drafts = draft_autoregressive(
+            first_tokens, None, limits=limits, advance=advance
+        )
         # Snapshot the K-1 slots actually written by lookahead. A late read
         # must never populate a replacement request's ledger.
         ledgers = []
-        for plan in drafting_plans:
+        for plan in plans:
             writes: dict[int, tuple[int, int]] = {}
             self._spec_kv_writes[plan.req_id] = writes
             slots = [
                 (pos, plan.block_ids[pos // self._block_size])
                 for pos in range(
-                    plan.committed_len, plan.committed_len + num_speculative_tokens - 1
+                    plan.committed_len, plan.committed_len + plan.limit - 1
                 )
             ]
             ledgers.append((writes, slots))
@@ -465,7 +442,10 @@ class DraftModelProposer(NoOwnKVProposer):
                     writes[pos] = (block, token)
 
         return PendingDraftTokens(
-            [plan.req_id for plan in drafting_plans], drafts, on_ready=record_writes
+            [plan.req_id for plan in plans],
+            drafts,
+            limits=limits,
+            on_ready=record_writes,
         )
 
     def release_requests(self, req_ids: set[str]) -> None:
@@ -474,8 +454,6 @@ class DraftModelProposer(NoOwnKVProposer):
         for req_id in req_ids:
             self._draft_seq_lens.pop(req_id, None)
             self._spec_kv_writes.pop(req_id, None)
-
-    # -- internals -----------------------------------------------------------
 
     def _prune_finished(self, request_states: Mapping[str, RequestState]) -> None:
         for req_id in set(self._context_limit_logged).difference(request_states):
@@ -487,59 +465,37 @@ class DraftModelProposer(NoOwnKVProposer):
             if req_id not in request_states:
                 del self._spec_kv_writes[req_id]
 
-    def _collect_draft_plans(
-        self, ctx: ProposeContext, num_speculative_tokens: int
-    ) -> list[_DraftPlan]:
-        # can_draft/draft_eligible_requests decide *drafting* eligibility only
-        # here (non-intermediate prefill + verifiable sampling); ingest itself
-        # runs for every active row regardless -- see module docstring.
-        drafting_req_ids: set[str] = set()
-        for req_id, state in self._controller.draft_eligible_requests(ctx):
-            if num_speculative_tokens <= 0:
-                continue
-            # Apply upstream's input-fit bound per request: K positions beyond
-            # the target's computed suffix (the final token was just sampled).
+    def _collect_draft_plans(self, ctx: ProposeContext) -> list[_DraftPlan]:
+        limits: dict[str, int] = {}
+        for req_id, state, limit in self._controller.draft_eligible_requests(ctx):
             input_len = len(state.token_ids) - 1
-            if input_len + num_speculative_tokens <= self._max_model_len:
-                drafting_req_ids.add(req_id)
-            elif (
-                self._min_speculative_tokens > 0
-                and input_len + self._min_speculative_tokens > self._max_model_len
-                and self._context_limit_logged.get(req_id) is not state
-            ):
-                # A smaller dynamic K may still fit after a temporary skip.
-                # Report only when no configured positive width can fit again.
+            limit = min(limit, self._max_model_len - input_len)
+            if limit > 0:
+                limits[req_id] = limit
+            elif self._context_limit_logged.get(req_id) is not state:
                 logger.info(
                     "Draft-model context limit reached for request %r: "
-                    "input_tokens=%d, min_draft_tokens=%d, max_model_len=%d. "
+                    "input_tokens=%d, max_model_len=%d. "
                     "Continuing with target-only decoding.",
                     req_id,
                     input_len,
-                    self._min_speculative_tokens,
                     self._max_model_len,
                 )
                 self._context_limit_logged[req_id] = state
                 self._num_context_limit_fallback_requests += 1
         plans: list[_DraftPlan] = []
         for req_id, state in ctx.decode_reqs:
-            plan = self._make_decode_plan(
-                req_id, state, num_speculative_tokens, drafting_req_ids
-            )
+            plan = self._make_decode_plan(req_id, state, limits.get(req_id, 0))
             if plan is not None:
                 plans.append(plan)
 
-        for prefill_index, (prefill, result_mode) in enumerate(
-            zip(ctx.prefill_reqs, ctx.prefill_result_modes, strict=True)
-        ):
-            if prefill.req_id in drafting_req_ids:
-                # Target prefill already committed its first output token.
-                # Ingest it so the first draft predicts the following token.
+        for i, prefill in enumerate(ctx.prefill_reqs):
+            limit = limits.get(prefill.req_id, 0)
+            if limit:
                 prefill = prefill._replace(
-                    token_ids=[*prefill.token_ids, ctx.prefill_token_ids[prefill_index]]
+                    token_ids=[*prefill.token_ids, ctx.prefill_token_ids[i]]
                 )
-            plan = self._make_prefill_plan(
-                prefill, result_mode, num_speculative_tokens, drafting_req_ids
-            )
+            plan = self._make_prefill_plan(prefill, limit)
             if plan is not None:
                 plans.append(plan)
         return plans
@@ -548,8 +504,7 @@ class DraftModelProposer(NoOwnKVProposer):
         self,
         req_id: str,
         state: RequestState,
-        num_speculative_tokens: int,
-        drafting_req_ids: set[str],
+        limit: int,
     ) -> _DraftPlan | None:
         # state.token_ids already reflects this step's sampled token(s) by
         # the time propose() runs (mirrors the runner's own decode-state
@@ -562,18 +517,10 @@ class DraftModelProposer(NoOwnKVProposer):
             req_id, state.num_computed_tokens
         )
         if draft_seq_len >= committed_len:
-            # No newly committed tokens to ingest (should not happen for an
-            # accepted decode step); skip rather than emit an empty forward.
             return None
-        is_drafting = req_id in drafting_req_ids
         assert self._scheduler_group_index is not None
         scheduler_block_ids = state.block_ids[self._scheduler_group_index]
-        # Skip the leading accepted drafts whose KV the previous round's
-        # lookahead steps already wrote (#482 direction 2); the walk stops at
-        # the first position whose recorded token or block no longer matches
-        # what is now committed. Capped one short of committed_len: the last
-        # committed token's row must still run (its logits predict this
-        # round's first draft token), so the ingest is never empty.
+        # Recompute the last committed row even on a KV hit. It predicts the first draft.
         draft_seq_len = min(
             self._speculative_kv_valid_through(
                 req_id,
@@ -588,8 +535,7 @@ class DraftModelProposer(NoOwnKVProposer):
             req_id,
             scheduler_block_ids,
             self._block_size,
-            total_positions=committed_len
-            + (max(num_speculative_tokens - 1, 0) if is_drafting else 0),
+            total_positions=committed_len + max(limit - 1, 0),
         )
         return _DraftPlan(
             req_id=req_id,
@@ -597,7 +543,7 @@ class DraftModelProposer(NoOwnKVProposer):
             committed_len=committed_len,
             draft_seq_len=draft_seq_len,
             ingest_tokens=list(state.token_ids[draft_seq_len:committed_len]),
-            is_drafting=is_drafting,
+            limit=limit,
         )
 
     def _select_prefill_ingest_tokens(
@@ -608,11 +554,7 @@ class DraftModelProposer(NoOwnKVProposer):
     ) -> list[int]:
         """Select the contiguous prefill range missing from the draft KV."""
         if draft_seq_len < prefill.start_pos:
-            # K may have been zero for earlier prefill chunks. The packed
-            # continuation carries the full original prompt, allowing
-            # reconstruction before this chunk. Slice only through
-            # committed_len because the full prompt may also contain future,
-            # unscheduled prompt tokens.
+            # Earlier K=0 chunks may be missing. The full prompt can include unscheduled tokens.
             full_prompt_token_ids = prefill.full_prompt_token_ids
             if full_prompt_token_ids is None:
                 raise RuntimeError(
@@ -623,9 +565,7 @@ class DraftModelProposer(NoOwnKVProposer):
                 )
             catch_up_token_ids = list(full_prompt_token_ids)
             if committed_len > len(catch_up_token_ids):
-                # A final prefill plan includes the target's just-sampled
-                # output token after the prompt chunk (#721). Preserve it when
-                # rebuilding an ingest range that starts in an older chunk.
+                # The final chunk can also include the first sampled token (#721).
                 current_chunk_offset = len(catch_up_token_ids) - prefill.start_pos
                 catch_up_token_ids.extend(prefill.token_ids[current_chunk_offset:])
             ingest_tokens = catch_up_token_ids[draft_seq_len:committed_len]
@@ -647,9 +587,7 @@ class DraftModelProposer(NoOwnKVProposer):
     def _make_prefill_plan(
         self,
         prefill: PrefillRequest,
-        result_mode: str,
-        num_speculative_tokens: int,
-        drafting_req_ids: set[str],
+        limit: int,
     ) -> _DraftPlan | None:
         ingest_tokens = prefill.token_ids[
             : max(0, self._max_model_len - prefill.start_pos)
@@ -666,7 +604,6 @@ class DraftModelProposer(NoOwnKVProposer):
             prefill, draft_seq_len, committed_len
         )
 
-        is_drafting = result_mode != "intermediate" and req_id in drafting_req_ids
         assert self._scheduler_group_index is not None
         # The ingest includes the target's sampled token. Producing K drafts
         # then feeds only K-1 more tokens through the draft model.
@@ -675,18 +612,16 @@ class DraftModelProposer(NoOwnKVProposer):
             req_id,
             block_ids,
             self._block_size,
-            total_positions=committed_len
-            + (max(num_speculative_tokens - 1, 0) if is_drafting else 0),
+            total_positions=committed_len + max(limit - 1, 0),
         )
-        plan = _DraftPlan(
+        return _DraftPlan(
             req_id=req_id,
             block_ids=block_ids,
             committed_len=committed_len,
             draft_seq_len=draft_seq_len,
             ingest_tokens=ingest_tokens,
-            is_drafting=is_drafting,
+            limit=limit,
         )
-        return plan
 
     def _speculative_kv_valid_through(
         self,
@@ -696,18 +631,7 @@ class DraftModelProposer(NoOwnKVProposer):
         draft_seq_len: int,
         committed_len: int,
     ) -> int:
-        """First position in ``[draft_seq_len, committed_len)`` whose committed
-        KV is not already valid in the draft cache.
-
-        Consults the speculative-write ledger from the last round that
-        drafted this request. A position is skippable only when its committed
-        token equals the recorded drafted token AND the position still maps
-        to the same scheduler-owned committed block the speculative write
-        landed in; anything else (rejected draft, re-allocated block table,
-        no ledger) stops the walk, because the
-        ingest forward must be one contiguous range of positions whose KV is
-        valid up to its start.
-        """
+        """Reuse a contiguous KV prefix only while both token IDs and physical blocks match."""
         writes = self._spec_kv_writes.get(req_id)
         if not writes:
             return draft_seq_len
@@ -730,13 +654,7 @@ class DraftModelProposer(NoOwnKVProposer):
     def _ingest_and_draft_first(
         self, plans: list[_DraftPlan], offset_caches: list[OffsetCache]
     ) -> mx.array:
-        # The steady-state ingest (K+1 committed tokens per accepted round)
-        # rides the decode path as one single-query segment per token — the
-        # same shape the target's verify rows use. Submitting it as a prefill
-        # segment routes the whole forward to the tiled prefill kernel, which
-        # reads the entire context regardless of query size: ~70 ms vs ~11 ms
-        # per pass at an 8k prefix (#482, Problem 2). Large ingests (the
-        # first-propose catch-up) stay on the tiled path, where it wins.
+        # Use decode for short ingests to avoid scanning the whole context in tiled prefill (#482).
         if max(len(plan.ingest_tokens) for plan in plans) <= _DECODE_INGEST_MAX_TOKENS:
             packed: list[int] = []
             last_rows: list[int] = []
@@ -748,9 +666,7 @@ class DraftModelProposer(NoOwnKVProposer):
                 (plan.block_ids, plan.draft_seq_len, len(plan.ingest_tokens))
                 for plan in plans
             ]
-            # When the draft fits the window kernel, keep each plan's ingest as
-            # ONE merged segment so K/V block loads are shared across its rows;
-            # wider heads fall back to the expanded per-token layout.
+            # Merged windows share KV reads across queries.
             prepare_unified(
                 decode_specs,
                 [],
@@ -768,15 +684,7 @@ class DraftModelProposer(NoOwnKVProposer):
 
             return mx.argmax(last, axis=-1)
 
-        # Cold ingest: a fresh prefix re-ingests the whole prompt into the
-        # draft cache in one tiled prefill forward, stalling the engine for
-        # the full prompt length (#482, direction 3). Run it in chunks so
-        # each dispatch is bounded (default 1024 tokens, ~2 ms of draft-model
-        # work) and the logits peak allocation scales with the chunk, not the
-        # prompt. The chunk start maps to draft position
-        # ``draft_seq_len + start``, and the final row of each plan's last
-        # chunk is the last ingested token, whose logits predict the plan's
-        # first draft token — identical to the single-forward path.
+        # Chunk long prefills to bound dispatch time and peak logits memory.
         max_len = max(len(plan.ingest_tokens) for plan in plans)
         chunk_size = self._ingest_chunk
         if chunk_size <= 0:
@@ -844,17 +752,20 @@ class DraftModelProposer(NoOwnKVProposer):
         plans: list[_DraftPlan],
         prev_tokens: mx.array,
         draft_index: int,
-        offset_caches: list[OffsetCache],
+        active: Sequence[int],
     ) -> mx.array:
         # prev_tokens[i] sits at position committed_len_i + (draft_index - 1).
         decode_specs = [
-            (plan.block_ids, plan.committed_len + draft_index - 1, 1) for plan in plans
+            (plans[i].block_ids, plans[i].committed_len + draft_index - 1, 1)
+            for i in active
         ]
         input_ids = prev_tokens[None, :].astype(mx.int32)
 
         prepare_unified(decode_specs, [], self._block_size)
         try:
-            logits = self._extract_logits(self._model(input_ids, cache=offset_caches))
+            logits = self._extract_logits(
+                self._model(input_ids, cache=self._offset_caches)
+            )
         finally:
             clear_context()
 

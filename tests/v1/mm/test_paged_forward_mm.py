@@ -17,6 +17,10 @@ from vllm_metal.attention.context import get_context
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.multimodal import MultiModalFeatureSpec, PlaceholderRange
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLVisionEncodeResult
+from vllm_metal.v1.decode_pipeline import (
+    PENDING_TOKEN_PLACEHOLDER,
+    PipelineGateDecision,
+)
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_runner import (
     PrefillRequest,
@@ -189,9 +193,7 @@ def _mm_prefill(
     return PrefillRequest(
         req_id=req_id,
         token_ids=token_ids,
-        sampling_params=SamplingParams(temperature=0.0),
         block_ids=[[0]],
-        generator=None,
         prompt_len=prompt_len,
         start_pos=start_pos,
         full_prompt_token_ids=full_prompt,
@@ -583,6 +585,51 @@ class TestMmDecodeSegmentPositions:
         # No visual mask positions on a decode token.
         assert call["visual_pos_masks"].tolist() == [[False]]
 
+    def test_deferred_token_reaches_the_mm_forward(self) -> None:
+        # Step k+1 is built while step k's token is still a placeholder on the
+        # host. The mm forward must read the lazy token, at the next position.
+        adapter = _MmAdapter()
+        runner = _runner(adapter)
+        state = RequestState(
+            token_ids=[1, 2, 3, 4, 5, 6],
+            prompt_len=5,
+            sampling_params=SamplingParams(temperature=0.0),
+            generated_tokens=1,
+            mrope_position_delta=-3,
+        )
+        runner._request_states["req-mm"] = state
+
+        for cache_start_pos in (5, 6):
+            runner._decode_pipeline.begin_step(
+                PipelineGateDecision(eligible=True, reason="eligible")
+            )
+            segment = PagedDecodeSegment(
+                req_id="req-mm",
+                input_token_ids=(state.token_ids[-1],),
+                start_row=0,
+                num_query_tokens=1,
+                draft_token_ids=(),
+                cache_start_pos=cache_start_pos,
+                block_ids=((0,),),
+            )
+            runner._spec_decode_controller.build_decode_segments = MagicMock(
+                return_value=(segment,)
+            )
+            runner._start_paged_forward(
+                batch=_ExecutionBatch(),
+                prefill_reqs=[],
+                decode_reqs=[("req-mm", state)],
+                scheduler_output=_scheduler_output(),
+            )
+            if cache_start_pos == 5:
+                runner._submit_deferred_decode_sample()
+
+        assert state.token_ids[-1] == PENDING_TOKEN_PLACEHOLDER
+        deferred_call = adapter.call_lm_calls[1]
+        # The fake adapter returns zero logits, so argmax is token 0.
+        assert deferred_call["input_ids"].tolist() == [[0]]
+        assert deferred_call["position_ids"].tolist() == [[[3]], [[3]], [[3]]]
+
     @pytest.mark.parametrize("drafted", ["mm", "text", "forced"])
     def test_mm_step_neither_verifies_nor_proposes_drafts(self, drafted: str) -> None:
         """The mm forward cannot verify a window, whoever owns the drafts."""
@@ -682,9 +729,7 @@ class TestMixedMmAndText:
         text_prefill = PrefillRequest(
             req_id="req-text",
             token_ids=[1, 2, 3],
-            sampling_params=SamplingParams(temperature=0.0),
             block_ids=[[1]],
-            generator=None,
             prompt_len=3,
             start_pos=0,
             full_prompt_token_ids=None,

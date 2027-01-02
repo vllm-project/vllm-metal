@@ -30,10 +30,14 @@ from transformers import Qwen3Config
 
 from tools.attention_bench_utils import compare, native_source_hashes, package_versions
 from tools.dflash_parity import make_paged_cache
-from vllm_metal.v1.spec_decode.block_draft_paged import BlockDraftPagedCache
-from vllm_metal.v1.spec_decode.dflash import DFlashTargetCapture
-from vllm_metal.v1.spec_decode.draft_checkpoint import load_draft_weights
-from vllm_metal.v1.spec_decode.dspark import DSparkConfig, dspark_spec, load_dspark
+from vllm_metal.v1.spec_decode.block.checkpoint import load_draft_weights
+from vllm_metal.v1.spec_decode.block.dflash import DFlashTargetCapture
+from vllm_metal.v1.spec_decode.block.dspark import (
+    DSparkConfig,
+    dspark_spec,
+    load_dspark,
+)
+from vllm_metal.v1.spec_decode.block.paged import BlockDraftPagedCache
 
 # Every function that decides which weights produce the numbers in a report.
 NATIVE_SOURCES = (

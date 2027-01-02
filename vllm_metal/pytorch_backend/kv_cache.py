@@ -25,16 +25,13 @@ def allocate_kv_cache_split(
     layout: KVCacheLayout,
     kernel_block_sizes: list[int] | None = None,
     allocate=None,
-    *,
-    chunk_limit: int | None = None,
 ) -> dict[str, torch.Tensor]:
     tensors = kv_cache_config.kv_cache_tensors
     if not tensors:
         return {}
     if layout != KVCacheLayout.LBNHC or allocate is not None:
         raise NotImplementedError("MPS requires LBNHC and the default KV allocator")
-    if chunk_limit is None:
-        chunk_limit = max_buffer_bytes(_load_mps_module().max_buffer_length())
+    chunk_limit = max_buffer_bytes(_load_mps_module().max_buffer_length())
     if tensors[0].size <= chunk_limit:
         return allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 

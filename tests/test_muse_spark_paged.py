@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Paged-path regressions for Muse Spark."""
+"""Muse Spark attention and expert regressions."""
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 from mlx_lm.models import muse_spark
 from mlx_vlm.models.muse_spark import config, language
@@ -10,8 +11,8 @@ from tests.stub_runner import make_kv_cache
 from vllm_metal.attention.attention_contracts import attention_contract_for
 from vllm_metal.attention.context import PagedAttentionContext
 from vllm_metal.attention.impls.sdpa import sdpa_forward
+from vllm_metal.grouped_experts import install_grouped_experts
 
-# Minimal text config; the tests build one attention module at a time.
 _CONFIG = {
     "hidden_size": 128,
     "num_attention_heads": 4,
@@ -89,3 +90,20 @@ def test_paged_attention_matches_upstream(
     mx.eval(actual, expected)
 
     assert mx.allclose(actual, expected, atol=tol, rtol=tol).item()
+
+
+@pytest.mark.parametrize(
+    "block,args",
+    [(muse_spark.MoE, muse_spark.TextArgs), (language.MoE, config.TextConfig)],
+    ids=["mlx_lm", "mlx_vlm"],
+)
+def test_grouped_experts_preserve_post_expert_norm(block, args, grouped_projection):
+    moe = block(args.from_dict(_CONFIG))
+    moe.set_dtype(mx.bfloat16)
+    nn.quantize(moe.experts, group_size=16, bits=4, mode="nvfp4")
+    moe.eval()
+    x = mx.random.normal((2, 1, _CONFIG["hidden_size"])).astype(mx.bfloat16)
+    expected = moe(x)
+    install_grouped_experts(moe)
+    assert mx.array_equal(moe(x), expected)
+    assert grouped_projection.called

@@ -2,7 +2,7 @@
 picks:
   - recipe: Qwen/Qwen3.5-9B
     variant: mlx_int4
-    features: [tool_calling, reasoning]
+    features: [tool_calling, reasoning, spec_decoding]
     memory_tier_gb: 16
   - recipe: Qwen/Qwen3.5-27B
     variant: mlx_int4

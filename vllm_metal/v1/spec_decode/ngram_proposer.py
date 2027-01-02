@@ -16,7 +16,6 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
 
-    from vllm_metal.v1.model_runner import RequestState
     from vllm_metal.v1.spec_decode import (
         PagedDecodeSegment,
         SpeculativeDecodeController,
@@ -68,12 +67,9 @@ class NgramProposer(NoOwnKVProposer):
 
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
         self._update_throttle(ctx)
-        if ctx.num_speculative_tokens <= 0:
-            return None
-
         drafting = [
-            (req_id, state)
-            for req_id, state in self._controller.draft_eligible_requests(ctx)
+            (req_id, state, limit)
+            for req_id, state, limit in self._controller.draft_eligible_requests(ctx)
             if not self._on_cooldown(req_id)
         ]
         if not drafting:
@@ -81,20 +77,17 @@ class NgramProposer(NoOwnKVProposer):
 
         drafts = self._ngram.propose(
             ctx.num_speculative_tokens,
-            [state.token_ids for _, state in drafting],
+            [state.token_ids for _, state, _ in drafting],
         )
 
         req_ids: list[str] = []
         draft_token_ids: list[list[int]] = []
-        for (req_id, state), draft in zip(drafting, drafts, strict=True):
+        for (req_id, state, limit), draft in zip(drafting, drafts, strict=True):
             if not draft:
                 if len(state.token_ids) >= self._ngram.min_n:
                     self._record_miss(req_id)
                 continue
-            limit = self._draft_limit(ctx, req_id, state)
-            if limit == 0:
-                continue
-            if limit is not None and len(draft) > limit:
+            if len(draft) > limit:
                 draft = draft[:limit]
             req_ids.append(req_id)
             draft_token_ids.append(draft)
@@ -103,18 +96,6 @@ class NgramProposer(NoOwnKVProposer):
             return None
 
         return DraftTokenIds(req_ids=req_ids, draft_token_ids=draft_token_ids)
-
-    @staticmethod
-    def _draft_limit(
-        ctx: ProposeContext, req_id: str, state: RequestState
-    ) -> int | None:
-        cap = ctx.draft_caps.get(req_id) if ctx.draft_caps is not None else None
-        max_tokens = state.sampling_params.max_tokens
-        if max_tokens is None:
-            return cap
-        # Verification also emits a correction or bonus token (#1078).
-        remaining = max(0, max_tokens - state.generated_tokens - 1)
-        return remaining if cap is None else min(cap, remaining)
 
     def _update_throttle(self, ctx: ProposeContext) -> None:
         for req_id in ctx.finished_req_ids:

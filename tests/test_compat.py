@@ -516,6 +516,32 @@ class TestQwen4MoeCompat:
         assert config.text_config.ple_layer_ids == [2]
 
 
+@pytest.mark.parametrize(
+    ("model_type", "architecture"),
+    [("qwen3_5_text", "Qwen3_5MTP"), ("qwen3_5_moe_text", "Qwen3_5MoeMTP")],
+)
+def test_split_drafter_resolves_to_vllm_mtp_config(
+    tmp_path, metal_mlx_platform, monkeypatch, model_type, architecture
+) -> None:
+    from transformers import AutoConfig
+    from vllm.config import SpeculativeConfig
+
+    _hide_config_registration(monkeypatch, "qwen3_5_mtp")
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_5_mtp",
+                "text_config": {"model_type": model_type, "mtp_num_hidden_layers": 1},
+            }
+        )
+    )
+    compat.register_model_compat()
+    draft = SpeculativeConfig.hf_config_override(AutoConfig.from_pretrained(tmp_path))
+    assert draft.model_type == "qwen3_5_mtp"
+    assert draft.architectures == [architecture]
+    assert draft.n_predict == 1
+
+
 def _write_prism_hadamard_config(
     path,
     *,
@@ -581,7 +607,6 @@ def _install_fake_qwen35_modules(monkeypatch, *, include_moe: bool):
     mlx_core.from_fp8 = lambda weight, dtype=None: np.asarray(weight, dtype=np.float32)
     mlx_core.pad = lambda weight, pad_width: np.pad(weight, pad_width)
     mlx_core.stack = lambda arrays, axis=0: np.stack(arrays, axis=axis)
-    mlx_core.concatenate = lambda arrays, axis=0: np.concatenate(arrays, axis=axis)
     mlx_pkg.core = mlx_core
     monkeypatch.setitem(sys.modules, "mlx", mlx_pkg)
     monkeypatch.setitem(sys.modules, "mlx.core", mlx_core)
@@ -771,47 +796,47 @@ class TestQwen35Fp8CompatPatch:
         assert f"{gate_up_proj_prefix}.activation_scale" not in sanitized
         assert sanitized[f"{gate_up_proj_prefix}.weight"].shape == (2, 256, 128)
 
-    def test_per_expert_moe_tensors_stack_to_combined(self, monkeypatch) -> None:
-        # Qwen/Qwen3.6-35B-A3B-FP8 ships expert MLPs per-expert. The MoE
-        # sanitize wrapper must stack them along axis 0 and concatenate
-        # gate+up along the intermediate-dim axis, producing the combined
-        # form upstream sanitize already handles.
-        _, moe_module = _install_fake_qwen35_modules(monkeypatch, include_moe=True)
+    @pytest.mark.parametrize("with_combined", [False, True])
+    def test_per_expert_moe_weights_load_in_expert_order(
+        self, with_combined: bool
+    ) -> None:
+        import mlx.core as mx
+        from mlx.utils import tree_flatten
+        from mlx_lm.models.qwen3_5_moe import Model, ModelArgs
+
+        args = ModelArgs.from_dict(
+            {
+                "model_type": "qwen3_5_moe",
+                "hidden_size": 16,
+                "num_hidden_layers": 1,
+                "full_attention_interval": 1,
+                "num_attention_heads": 1,
+                "num_key_value_heads": 1,
+                "num_experts": 2,
+                "num_experts_per_tok": 1,
+                "moe_intermediate_size": 8,
+                "shared_expert_intermediate_size": 8,
+                "vocab_size": 32,
+            }
+        )
+        model = Model(args)
+        weights = dict(tree_flatten(model.parameters()))
         prefix = "model.language_model.layers.0.mlp.experts"
+        expected = {}
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            key = f"language_model.model.layers.0.mlp.switch_mlp.{proj}.weight"
+            expected[key] = weights.pop(key)
+            for i in (1, 0):
+                weights[f"{prefix}.{i}.{proj}.weight"] = expected[key][i]
+        if with_combined:
+            weights[f"{prefix}.gate_up_proj"] = mx.zeros((2, 16, 16))
+            weights[f"{prefix}.down_proj"] = mx.zeros((2, 16, 8))
 
-        compat._patch_mlx_lm_qwen35_fp8_sanitize()
-
-        per_expert = {
-            f"{prefix}.0.gate_proj.weight": np.full((6, 4), 1.0),
-            f"{prefix}.0.up_proj.weight": np.full((6, 4), 2.0),
-            f"{prefix}.0.down_proj.weight": np.full((4, 6), 3.0),
-            f"{prefix}.1.gate_proj.weight": np.full((6, 4), 4.0),
-            f"{prefix}.1.up_proj.weight": np.full((6, 4), 5.0),
-            f"{prefix}.1.down_proj.weight": np.full((4, 6), 6.0),
-        }
-        sanitized = moe_module.Model().sanitize(per_expert)
-
-        gate_up_key = f"{prefix}.gate_up_proj"
-        down_key = f"{prefix}.down_proj"
-        assert gate_up_key in sanitized
-        assert down_key in sanitized
-        # gate_up: (num_experts, 2*intermediate, hidden); down: (num_experts, hidden, intermediate)
-        assert sanitized[gate_up_key].shape == (2, 12, 4)
-        assert sanitized[down_key].shape == (2, 4, 6)
-        # Per-expert keys must not leak through after stacking.
-        assert all(".experts.0." not in k for k in sanitized)
-        assert all(".experts.1." not in k for k in sanitized)
-        # Stacking preserves per-expert content along axis 0; gate occupies
-        # the first half of axis -2, up occupies the second half.
-        np.testing.assert_array_equal(
-            sanitized[gate_up_key][0, :6, :], np.full((6, 4), 1.0)
-        )
-        np.testing.assert_array_equal(
-            sanitized[gate_up_key][0, 6:, :], np.full((6, 4), 2.0)
-        )
-        np.testing.assert_array_equal(
-            sanitized[down_key][1, :, :], np.full((4, 6), 6.0)
-        )
+        stacked = compat._stack_qwen36_moe_per_expert_weights(weights, mx)
+        sanitized = model.sanitize(stacked)
+        model.load_weights(list(sanitized.items()), strict=True)
+        for key, value in expected.items():
+            assert mx.array_equal(sanitized[key], value).item()
 
     def test_pre_stacked_moe_is_noop_for_per_expert_helper(self, monkeypatch) -> None:
         # Pre-stacked checkpoints (mlx-community redistributions, Qwen3.6 bf16

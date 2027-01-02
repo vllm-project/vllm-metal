@@ -142,11 +142,7 @@ class TestRangesReachTheContext:
         text = PrefillRequest(
             req_id="req-text",
             token_ids=[1, 2, 3],
-            sampling_params=_mm_prefill(
-                "x", token_ids=[1], prompt_len=1
-            ).sampling_params,
             block_ids=[[1]],
-            generator=None,
             prompt_len=3,
             start_pos=0,
             full_prompt_token_ids=[1, 2, 3],

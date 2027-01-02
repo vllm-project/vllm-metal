@@ -77,9 +77,7 @@ def _context(
             PrefillRequest(
                 req_id=req_id,
                 token_ids=state.token_ids[:-1],
-                sampling_params=state.sampling_params,
                 block_ids=state.block_ids,
-                generator=None,
                 prompt_len=state.prompt_len,
                 start_pos=0,
                 full_prompt_token_ids=None,
@@ -122,7 +120,13 @@ class TestNgramMatcher:
 
     def test_ragged_empty_and_max_model_len_sequences(self) -> None:
         """Ragged lists/ndarrays, empty histories, and max-length sequences match independently."""
-        matcher = _proposer(max_model_len=64)._ngram
+        config = SimpleNamespace(
+            speculative_config=SimpleNamespace(
+                prompt_lookup_min=2, prompt_lookup_max=3
+            ),
+            model_config=SimpleNamespace(max_model_len=64),
+        )
+        matcher = ngram_mod.NgramMatcher(config)
         assert matcher.propose(
             3,
             [
@@ -132,8 +136,9 @@ class TestNgramMatcher:
             ],
         ) == [[3, 1, 2], [], []]
 
-        at_limit = _proposer(max_model_len=5)._ngram
-        assert at_limit.propose(3, [[1, 2, 3, 1, 2]]) == [[]]
+        # Cache planning can shrink the context after proposer construction.
+        config.model_config.max_model_len = 5
+        assert matcher.propose(3, [[1, 2, 3, 1, 2]]) == [[]]
 
 
 class TestNgramProposer:
@@ -153,7 +158,7 @@ class TestNgramProposer:
         assert drafts.req_ids == ["r0"]
         assert drafts.draft_token_ids == [expected]
 
-    @pytest.mark.parametrize("positional_cap,max_tokens", [(1, None), (1, 5), (3, 3)])
+    @pytest.mark.parametrize("positional_cap,max_tokens", [(1, 5), (3, 3)])
     def test_draft_caps_take_the_tighter_bound(
         self, positional_cap, max_tokens
     ) -> None:

@@ -202,6 +202,11 @@ NB_MODULE(_paged_ops, m) {
         "[num_tokens, num_kv_heads, head_size]; caches are "
         "[num_blocks, block_size, num_kv_heads, head_size].");
 
+  nb::class_<StopTokenMask>(m, "StopTokenMask")
+      .def("__call__", &StopTokenMask::apply, nb::arg("logits"),
+           "Consume sampling rows in place. Read only the returned array after masking.");
+  m.def("make_stop_token_mask", &make_stop_token_mask, nb::arg("spans"),
+        "Pack disjoint logits windows with their stop IDs and grammar flags.");
   m.def("sampling_filter", &sampling_filter_primitive_fn,
         nb::arg("logits"), nb::arg("temperatures"), nb::arg("top_k"),
         nb::arg("top_p"), nb::arg("min_p"),
@@ -211,10 +216,30 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("temperatures"), nb::arg("token_ids") = nb::none(),
         "Return one int64 token ID per row. Divide logits by each positive temperature. "
         "Pass 1 for pre-scaled logits and 0 for greedy selection.");
+  m.def("pack_expert_tiles", &pack_expert_tiles_primitive_fn,
+        nb::arg("routes"), nb::arg("experts"), nb::arg("tile_rows"),
+        "Pack 1-D unmasked expert route IDs into GPU expert tiles.");
+  m.def("grouped_projection", &grouped_projection_primitive_fn,
+        nb::arg("x"), nb::arg("tiles"), nb::arg("w"), nb::arg("scales"),
+        nb::arg("bits"), nb::arg("group_size"), nb::arg("affine"),
+        nb::arg("rows_per_input"), nb::arg("tile_rows"),
+        nb::arg("offsets") = nb::none(),
+        nb::arg("w2") = nb::none(), nb::arg("scales2") = nb::none(),
+        nb::arg("offsets2") = nb::none(),
+        "Project routed inputs through one or two equal-shaped quantized expert "
+        "weights, returning one output array per projection in route order.");
   m.def("gdn_conv1d_update", &gdn_conv1d_update_primitive_fn,
         nb::arg("x"), nb::arg("pool"), nb::arg("weight"), nb::arg("slots"),
         "Decode one token per distinct, valid slot. Rebind the returned pool "
         "to order later reads of its in-place history update.");
+  m.def("recurrent_scan", &recurrent_scan_primitive_fn,
+        nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("g"), nb::arg("beta"),
+        nb::arg("pool"), nb::arg("cu_seqlens"), nb::arg("slots"), nb::kw_only(),
+        nb::arg("read_back"), nb::arg("skip") = nb::none(),
+        nb::arg("in_place") = true,
+        "Advance each distinct, valid slot's state over its request's tokens and "
+        "return (y, pool). Rebind the returned pool to order later reads of its "
+        "in-place state update. in_place=False returns compact rows instead.");
   m.def("gdn_state_scatter", &gdn_state_scatter_primitive_fn,
         nb::arg("pool"), nb::arg("src"), nb::arg("dst_ids"), nb::arg("zero") = false,
         nb::arg("paged") = false,

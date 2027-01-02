@@ -1,0 +1,87 @@
+name: Self-hosted test
+
+# The CI test job on the self-hosted Mac, for when hosted macOS runners are
+# unavailable. Users with write access comment `/ci test` on an open PR.
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  resolve:
+    if: >-
+      github.repository == 'vllm-project/vllm-metal' &&
+      github.event.issue.pull_request && github.event.comment.body == '/ci test'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+    outputs:
+      run: ${{ steps.target.outputs.run }}
+      sha: ${{ steps.target.outputs.sha }}
+      repository: ${{ steps.target.outputs.repository }}
+      key: ${{ steps.target.outputs.key }}
+      check_id: ${{ steps.target.outputs.check_id }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }} # Trusted default-branch code, not the PR checkout.
+          persist-credentials: false
+      - name: Resolve test target
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/parity.py resolve --command test
+
+  test:
+    needs: resolve
+    if: needs.resolve.outputs.run == 'true'
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    concurrency:
+      group: self-hosted-test-${{ needs.resolve.outputs.key }}
+      cancel-in-progress: false
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      VLLM_METAL_PYTHON: '3.12'
+      TESTED_SHA: ${{ needs.resolve.outputs.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: ${{ needs.resolve.outputs.repository }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - name: Test
+        run: |
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          scripts/test.sh
+      - name: Type check
+        run: .venv-vllm-metal/bin/mypy vllm_metal
+
+  report:
+    needs: [resolve, test]
+    if: always() && needs.resolve.outputs.check_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Report test result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PARITY_CHECK_ID: ${{ needs.resolve.outputs.check_id }}
+          PARITY_RESULT: ${{ needs.test.result }}
+          PARITY_TESTED_SHA: ${{ needs.resolve.outputs.sha }}
+        run: python3 .github/scripts/parity.py report --command test

@@ -59,7 +59,6 @@ from vllm_metal.attention.context import (
     get_context,
     prepare_grouped,
 )
-from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
 from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.mm_prefix import image_block_path
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
@@ -86,7 +85,6 @@ from vllm_metal.v1.decode_pipeline import (
     PendingSampleStep,
     PipelineGateDecision,
     RunnerCapabilities,
-    SamplingShape,
     SchedulerStepShape,
 )
 from vllm_metal.v1.diffusion import DiffusionGemmaRuntime, validate_diffusion_model
@@ -112,8 +110,10 @@ from vllm_metal.v1.prompt_logprobs import (
 )
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
+    NativeSamplingPlan,
     SamplingBatch,
     create_request_generator,
+    mask_token_ids,
     native_sampling_key,
     sample_decode_tokens,
     sample_from_logits,
@@ -125,15 +125,11 @@ from vllm_metal.v1.spec_decode import (
 )
 from vllm_metal.v1.spec_decode.draft_model_proposer import (
     DraftDims,
-    DraftModelProposer,
     resolve_draft_dims,
 )
-from vllm_metal.v1.spec_decode.gemma4_mtp import (
-    Gemma4MTPAssistantRuntime,
-    Gemma4MTPAssistantSource,
-)
+from vllm_metal.v1.spec_decode.factory import build_proposer
+from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPAssistantRuntime
 from vllm_metal.v1.spec_decode.proposer import (
-    Gemma4MTPProposer,
     MetalProposer,
     PendingDraftTokens,
     ProposeContext,
@@ -216,12 +212,10 @@ class PrefillRequest(NamedTuple):
 
     req_id: str
     token_ids: list[int]  # suffix slice forwarded through the model
-    sampling_params: SamplingParams
     block_ids: list[list[int]]
-    generator: torch.Generator | None
     prompt_len: int | None  # full prompt length (None for intermediate chunks)
     start_pos: int  # RoPE / slot offset (0 = fresh, >0 = continuation)
-    full_prompt_token_ids: list[int] | None  # full prompt for sampling metadata
+    full_prompt_token_ids: list[int] | None  # for draft KV, M-RoPE or prompt scores
     lora_id: int | None = None  # None = no LoRA adapter for this request
     pooling_params: PoolingParams | None = None
 
@@ -405,8 +399,7 @@ class MetalModelRunner:
 
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
-        masked = self.model_config.masked_token_ids
-        self._masked_token_ids = mx.array(masked, dtype=mx.int32) if masked else None
+        self._masked_token_ids = frozenset(self.model_config.masked_token_ids or ())
         self.cache_config = vllm_config.cache_config
         self.scheduler_config = vllm_config.scheduler_config
         self.use_async_scheduling = bool(self.scheduler_config.async_scheduling)
@@ -513,7 +506,6 @@ class MetalModelRunner:
         # when pp.size > 1; stays None on the single-stage path.
         self._pp_model: PipelinedModel | None = None
 
-        # Structured-output bitmask applier for the paged path.
         self._structured_output_applier = MetalStructuredOutputApplier(
             mask_stride=vllm_config.num_speculative_tokens
             + (0 if self.model_config.is_diffusion else 1)
@@ -593,14 +585,15 @@ class MetalModelRunner:
             # unrecoverable from cu_seqlens). Other hybrid state families have
             # no span staging.
             family = (
-                self.hybrid_runtime_plan.family.label
+                self.hybrid_runtime_plan.family
                 if self.hybrid_runtime_plan is not None
                 else None
             )
-            if family != "gdn":
+            if family is None or not family.supports_spec_decode:
+                label = family.label if family is not None else None
                 return (
                     "window mode does not support non-GDN hybrid state "
-                    f"families (this target is {family!r})"
+                    f"families (this target is {label!r})"
                 )
         else:
             if get_config().turboquant:
@@ -732,30 +725,8 @@ class MetalModelRunner:
         if self._is_pooling:
             self._model_lifecycle.install_pooling_backend()
 
-        spec = self.vllm_config.speculative_config
-        if spec is not None and spec.method in ("dflash", "dspark"):
-            from vllm_metal.v1.spec_decode.block_draft_proposer import (
-                BlockDraftProposer,
-            )
-
-            # Load before memory profiling so draft weights count against the
-            # same device budget. Cache views bind after scheduler planning.
-            self._drafter = BlockDraftProposer.build(self)
-            self._aux_capture = self._drafter.target_capture(self._forward_model)
-        elif spec is not None and spec.method == "draft_model":
-            self._drafter = DraftModelProposer.build(
-                hub=HubCache.from_config(self.vllm_config, draft=True),
-                speculative_config=spec,
-                parallel_config=self.vllm_config.parallel_config,
-                controller=self._spec_decode_controller,
-                model_adapter=self._model_adapter,
-                max_model_len=spec.draft_model_config.max_model_len,
-                max_num_seqs=self.scheduler_config.max_num_seqs,
-                block_size=self.cache_config.block_size,
-                allow_deferred_zero_k_ingest=(
-                    not self.vllm_config.cache_config.enable_prefix_caching
-                ),
-            )
+        # Profile all draft weights before the scheduler sizes and binds KV.
+        self._drafter, self._aux_capture = build_proposer(self)
 
     def _lora_encoder_target(
         self, lora_config: LoRAConfig | None
@@ -1355,42 +1326,6 @@ class MetalModelRunner:
             )
         return [list(block_ids[index]) for index in group_indices]
 
-    def install_drafter(self) -> None:
-        """Install or bind the configured drafter after cache planning."""
-        spec = self.vllm_config.speculative_config
-        if spec is None:
-            return
-        if Gemma4MTPAssistantSource.is_gemma4_mtp(spec):
-            self._drafter = Gemma4MTPProposer(self)
-        elif spec.method in ("dflash", "dspark"):
-            from vllm_metal.v1.spec_decode.block_draft_proposer import (
-                BlockDraftProposer,
-            )
-
-            if (
-                not isinstance(self._drafter, BlockDraftProposer)
-                or self._drafter.cache is None
-            ):
-                raise RuntimeError(
-                    f"{spec.method} was not loaded and bound to scheduler KV"
-                )
-        elif spec.method == "draft_model":
-            # Bound to the shared KV storage by _initialize_upstream_storage,
-            # immediately before this call.
-            pass
-        elif spec.method == "ngram":
-            from vllm_metal.v1.spec_decode.ngram_proposer import NgramProposer
-
-            self._drafter = NgramProposer(
-                vllm_config=self.vllm_config,
-                controller=self._spec_decode_controller,
-            )
-        else:
-            raise NotImplementedError(
-                f"Speculative method {spec.method!r} is not supported on Metal "
-                "(supported: Gemma4 MTP, draft_model, ngram, dflash, dspark)."
-            )
-
     def get_draft_model_stats(self) -> dict[str, int] | None:
         """Return ordinary draft-model statistics, or None for other methods."""
         get_stats = getattr(self._drafter, "get_stats", None)
@@ -1763,6 +1698,10 @@ class MetalModelRunner:
             self._submit_paged_forward_outputs(pp_send_handle)
         else:
             assert logits is not None
+            if decode_reqs and prefill_reqs:
+                # Decode consumes its rows before prefill. Separate broadcast
+                # rows before slicing off any vocabulary padding.
+                logits = mx.contiguous(logits)
             if logits.shape[-1] > self._vocab_size:
                 logits = logits[..., : self._vocab_size]
             # Runtime-owned forward side effects may not be forced by
@@ -1798,30 +1737,6 @@ class MetalModelRunner:
         self, scheduler_output: SchedulerOutput
     ) -> PipelineGateDecision:
         """Collect value-independent step facts and gate the decode pipeline."""
-        cached_reqs = scheduler_output.scheduled_cached_reqs
-        has_prefill_phase = False
-        has_mm_decode = False
-        states_missing = False
-        decode_req_ids: list[str] = []
-        decode_params: list[SamplingParams] = []
-        decode_output_lengths: list[int] = []
-        for req_id in cached_reqs.req_ids:
-            state = self._request_states.get(req_id)
-            if state is None:
-                states_missing = True
-                break
-            if state.generated_tokens == 0:
-                has_prefill_phase = True
-                continue
-            if state.mrope_position_delta is not None:
-                has_mm_decode = True
-            decode_req_ids.append(req_id)
-            if state.sampling_params is not None:
-                decode_params.append(state.sampling_params)
-                decode_output_lengths.append(len(state.token_ids) - state.prompt_len)
-
-        adapter = self._multimodal_adapter
-        mm_forward_forced = self._mm_forward_forced(adapter)
         capabilities = RunnerCapabilities(
             pipeline_enabled=envs.VLLM_METAL_DECODE_PIPELINE,
             use_async_scheduling=self.use_async_scheduling,
@@ -1836,6 +1751,27 @@ class MetalModelRunner:
                 self.vllm_config.parallel_config.distributed_executor_backend == "uni"
             ),
         )
+        if reason := capabilities.block_reason():
+            return PipelineGateDecision(eligible=False, reason=reason)
+
+        cached_reqs = scheduler_output.scheduled_cached_reqs
+        has_prefill_phase = False
+        states_missing = False
+        decode_req_ids: list[str] = []
+        native_sampling = True
+        for req_id in cached_reqs.req_ids:
+            state = self._request_states.get(req_id)
+            if state is None:
+                states_missing = True
+                break
+            if state.generated_tokens == 0:
+                has_prefill_phase = True
+                continue
+            decode_req_ids.append(req_id)
+            native_sampling = native_sampling and NativeSamplingPlan.supports(
+                state.sampling_params, allow_random=self._native_sampling_enabled
+            )
+
         step = SchedulerStepShape(
             has_new_requests=(
                 bool(scheduler_output.scheduled_new_reqs) or states_missing
@@ -1847,25 +1783,10 @@ class MetalModelRunner:
                 self._spec_decode_controller.active_spec_decode_tokens(scheduler_output)
             ),
             has_structured_output=scheduler_output.has_structured_output_requests,
-            has_mm_decode=has_mm_decode or mm_forward_forced,
             decode_req_ids=tuple(decode_req_ids),
+            native_sampling=native_sampling,
         )
-        sampling = SamplingShape(
-            native_greedy=(
-                not states_missing
-                and SamplingBatch.params_allow_native_greedy(
-                    decode_params, decode_output_lengths
-                )
-            ),
-            native_random=(
-                self._native_sampling_enabled
-                and not states_missing
-                and SamplingBatch.params_allow_native_random(
-                    decode_params, decode_output_lengths
-                )
-            ),
-        )
-        return self._decode_pipeline.evaluate_gate(capabilities, step, sampling)
+        return self._decode_pipeline.evaluate_gate(step)
 
     def _next_native_sample_key(self) -> mx.array:
         """Derive a fresh key without retaining a lazy MLX RNG dependency.
@@ -1888,15 +1809,10 @@ class MetalModelRunner:
         return key
 
     def _mask_sampling_logits(self, logits: mx.array) -> mx.array:
-        """Set the ``--masked-token-ids`` columns to -inf in a new array.
-
-        Assigning in place would also change the rows prompt logprobs read.
-        """
-        if self._masked_token_ids is None:
+        """Set the ``--masked-token-ids`` columns to -inf for sampling."""
+        if not self._masked_token_ids:
             return logits
-        banned = mx.zeros((logits.shape[-1],), dtype=mx.bool_)
-        banned[self._masked_token_ids] = True
-        return mx.where(banned, -float("inf"), logits)
+        return mask_token_ids(logits, self._masked_token_ids)
 
     def _sample_paged_batch(
         self,
@@ -1923,7 +1839,6 @@ class MetalModelRunner:
         logits_cu_seqlens = paged_state.logits_cu_seqlens
         decode_segments = paged_state.decode_segments
         num_decode_segments = len(decode_segments)
-        num_decode_tokens = paged_state.num_decode_tokens
         mm_prefill_deltas = paged_state.mm_prefill_deltas
         has_scheduled_drafts = any(
             segment.draft_token_ids for segment in decode_segments
@@ -1953,6 +1868,9 @@ class MetalModelRunner:
                 batch.set_output(entry.output_idx, [], None, pooler_output)
             return batch, scheduler_output
 
+        self._gather_prefill_prompt_logprobs(
+            batch, prefill_reqs, logits, logits_cu_seqlens, num_decode_segments
+        )
         if paged_state.intermediate_only:
             # Intermediate-only prefill step: nothing to sample — outputs were
             # pre-filled empty, and skipping the sample applies even when the
@@ -1966,67 +1884,28 @@ class MetalModelRunner:
                     "Intermediate-only step has rows that must sample — "
                     "routing desynced."
                 )
-            self._gather_prefill_prompt_logprobs(
-                batch,
-                prefill_reqs,
-                logits,
-                logits_cu_seqlens,
-                num_decode_segments,
-            )
             for pr in prefill_reqs:
                 self._paged_request_seq_lens[pr.req_id] = pr.start_pos + len(
                     pr.token_ids
                 )
             return batch, scheduler_output
 
-        # ---- wait for MLX forward to complete ----
-        # Only force logits here when something before sampling consumes them
-        # eagerly: the Gemma4 MTP drafter (target_hidden_states). Otherwise the
-        # sampler's own eval pulls the forward through, so a separate wait here
-        # is a redundant per-step sync.
-        if target_hidden_states is not None:
-            mx.eval(logits, target_hidden_states)
-
+        # Sampling waits for the forward already submitted by _start_paged_forward.
         logits = self._mask_sampling_logits(logits)
 
-        # ---- apply structured output bitmask if present ----
+        # Mask before splitting rows for verification, decode and prefill.
         if grammar_output is not None:
             logits = self._structured_output_applier.apply_paged(
-                scheduler_output,
-                grammar_output,
-                decode_reqs,
-                prefill_reqs,
-                logits_cu_seqlens,
-                num_decode_segments,
-                logits,
-                decode_segments=decode_segments,
+                grammar_output, decode_segments, prefill_reqs, logits_cu_seqlens, logits
             )
 
-        # ---- sample tokens ----
         vocab_size = self._vocab_size
-        # Drafted rows sample in the verifier below. This key serves the plain
-        # decode rows and completed prefills.
-        masked_decode = (
-            grammar_output is not None
-            and scheduler_output.has_structured_output_requests
-            and not prefill_reqs
-            and len(decode_reqs) == 1
-            and not has_scheduled_drafts
-            and grammar_output.structured_output_request_ids == [decode_reqs[0][0]]
-            and decode_reqs[0][1].sampling_params.seed is None
+        next_native_rng_key = (
+            self._next_native_sample_key if self._native_sampling_enabled else None
         )
-        next_native_rng_key = None
-        if self._native_sampling_enabled and (
-            masked_decode
-            or (
-                grammar_output is None
-                and not scheduler_output.has_structured_output_requests
-            )
-        ):
-            next_native_rng_key = self._next_native_sample_key
-        decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
-        decode_logprobs_rows: list[LogprobsLists | None] = [None for _ in decode_reqs]
         if has_scheduled_drafts:
+            decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
+            decode_logprobs_rows: list[LogprobsLists | None] = [None] * len(decode_reqs)
             spec_items = [
                 (i, req, segment)
                 for i, (req, segment) in enumerate(
@@ -2034,18 +1913,17 @@ class MetalModelRunner:
                 )
                 if segment.draft_token_ids
             ]
-            if spec_items:
-                spec_token_ids = self._spec_decode_controller.verify(
-                    logits,
-                    [req for _, req, _ in spec_items],
-                    [segment for _, _, segment in spec_items],
-                )
-                for (decode_index, _, _), sampled_ids in zip(
-                    spec_items,
-                    spec_token_ids,
-                    strict=True,
-                ):
-                    decode_token_ids[decode_index] = sampled_ids
+            spec_token_ids = self._spec_decode_controller.verify(
+                logits,
+                [req for _, req, _ in spec_items],
+                [segment for _, _, segment in spec_items],
+            )
+            for (decode_index, _, _), sampled_ids in zip(
+                spec_items,
+                spec_token_ids,
+                strict=True,
+            ):
+                decode_token_ids[decode_index] = sampled_ids
 
             plain_items = [
                 (i, req, segment)
@@ -2055,35 +1933,13 @@ class MetalModelRunner:
                 if not segment.draft_token_ids
             ]
             if plain_items:
-                plain_logits = mx.stack(
-                    [logits[0, segment.start_row, :] for _, _, segment in plain_items]
-                )
-                plain_reqs = [req for _, req, _ in plain_items]
-                sampling_params_list = [
-                    state.sampling_params for _, state in plain_reqs
-                ]
-                prompt_token_ids_list = [
-                    state.token_ids[: state.prompt_len] for _, state in plain_reqs
-                ]
-                output_tokens_list = [
-                    state.token_ids[state.prompt_len :] for _, state in plain_reqs
-                ]
-                generators = {
-                    i: state.generator
-                    for i, (_, state) in enumerate(plain_reqs)
-                    if state.generator is not None
-                }
-                plain_batch = SamplingBatch(
-                    sampling_params_list,
-                    prompt_token_ids_list,
-                    output_tokens_list,
-                    vocab_size=vocab_size,
-                    generators=generators,
-                )
                 plain_result = sample_from_logits(
-                    plain_logits,
-                    plain_batch,
+                    logits[
+                        0, mx.array([seg.start_row for _, _, seg in plain_items]), :
+                    ],
+                    [state for _, (_, state), _ in plain_items],
                     self._sampler,
+                    vocab_size=vocab_size,
                     next_native_rng_key=next_native_rng_key,
                 )
                 for plain_index, (decode_index, _, _) in enumerate(plain_items):
@@ -2099,17 +1955,20 @@ class MetalModelRunner:
             decode_result = sample_decode_tokens(
                 logits,
                 decode_reqs,
-                num_decode_tokens,
                 self._sampler,
                 vocab_size=vocab_size,
                 next_native_rng_key=next_native_rng_key,
-                grammar_applied=masked_decode,
             )
             decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
             decode_logprobs = decode_result.logprobs
         prefill_result = sample_prefill_tokens(
             logits,
-            prefill_reqs,
+            [
+                self._request_states[entry.prefill.req_id]
+                if entry.result_mode == "final"
+                else None
+                for entry in batch.paged_prefill_entries
+            ],
             logits_cu_seqlens,
             num_decode_segments,
             self._sampler,
@@ -2142,18 +2001,7 @@ class MetalModelRunner:
             committed_rows = [len(ids) for ids in decode_token_ids]
             for state_cache in hybrid_runtime.state_caches:
                 if state_cache.spec_verify_stash is not None:
-                    apply_spec_decode_acceptance(
-                        state_cache, GDNLazyKernels.shared(), committed_rows
-                    )
-
-        # ---- prompt logprobs for requests that asked for them ----
-        self._gather_prefill_prompt_logprobs(
-            batch,
-            prefill_reqs,
-            paged_state.logits,  # unmasked, as upstream scores them
-            logits_cu_seqlens,
-            num_decode_segments,
-        )
+                    apply_spec_decode_acceptance(state_cache, committed_rows)
 
         # ---- postprocess: write results back into batch ----
         for i, entry in enumerate(batch.paged_prefill_entries):
@@ -2406,6 +2254,10 @@ class MetalModelRunner:
                 self.hybrid_runtime_plan.family.label
                 if self.hybrid_runtime_plan is not None
                 else None
+            ),
+            hybrid_supports_spec_decode=(
+                self.hybrid_runtime_plan is not None
+                and self.hybrid_runtime_plan.family.supports_spec_decode
             ),
         )
 
@@ -2931,10 +2783,8 @@ class MetalModelRunner:
                 prefill=PrefillRequest(
                     req_id=req_id,
                     token_ids=state.token_ids[computed_tokens:target_len],
-                    sampling_params=state.sampling_params,
                     pooling_params=state.pooling_params,
                     block_ids=state.block_ids,
-                    generator=state.generator,
                     prompt_len=state.prompt_len if not is_intermediate else None,
                     start_pos=computed_tokens,
                     full_prompt_token_ids=None,
@@ -2981,8 +2831,7 @@ class MetalModelRunner:
     ) -> list[PrefillRequest]:
         """Reconstruct full prompt context for paged prefill requests.
 
-        Continuation chunks (``start_pos > 0``) need the full prompt so
-        sampling metadata reflects the whole prefix, not just this chunk.
+        A drafter may need earlier chunks to catch up deferred KV writes.
         Multimodal requests need it at every chunk including the first —
         ``adapter.get_mrope_input_positions`` must see the whole prompt
         to compute correct M-RoPE positions for image placeholders before
@@ -2998,7 +2847,7 @@ class MetalModelRunner:
             full_prompt = None
 
             needs_full_prompt = (
-                prefill.start_pos > 0
+                (prefill.start_pos > 0 and self._drafter is not None)
                 or self._is_mm_request(prefill.req_id)
                 or self._prompt_logprobs_tracker.wants(prefill.req_id)
             )
@@ -3242,12 +3091,7 @@ class MetalModelRunner:
                 return self._attach_kv_connector_output(batch.to_model_runner_output())
             return None
 
-        # Defensive invariant: the vLLM scheduler sets has_structured_output_requests
-        # only when at least one SO request is present in the *current* scheduled
-        # batch (not the global queue). Any such request on the paged path must
-        # contribute a paged decode or prefill entry, so has_paged_work() must be
-        # True. If this fires, a scheduler change broke that contract and the
-        # bitmask would have been silently skipped on the synchronous tail.
+        # The synchronous tail has no logits to mask.
         if (
             self._paged_attention_runtime is not None
             and scheduler_output.has_structured_output_requests
@@ -3360,9 +3204,7 @@ class MetalModelRunner:
             ),
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
         )
-        # Submit now: the token buffer is scheduled right after this step's
-        # forward and ahead of the next step's encode, so the deferred
-        # resolve is a pure wait on already-queued GPU work.
+        # Queue the draw before encoding the next forward.
         mx.async_eval(tokens)
 
         entries: list[PendingBackfillEntry] = []
