@@ -404,7 +404,11 @@ class MetalModelRunner:
         self.scheduler_config = vllm_config.scheduler_config
         self.use_async_scheduling = bool(self.scheduler_config.async_scheduling)
         self.metal_config = get_config()
-        self._native_sampling_enabled = envs.VLLM_METAL_NATIVE_SAMPLING
+        # The native Gumbel kernel uses FP32 noise. Keep random draws on the
+        # Torch sampler when FP64 noise is requested. Native greedy still works.
+        self._native_sampling_enabled = (
+            envs.VLLM_METAL_NATIVE_SAMPLING and not self.model_config.use_fp64_gumbel
+        )
         self._native_sampling_step = 0
         self._model_adapter: ModelAdapter = DefaultModelAdapter(
             HubCache.from_config(vllm_config)
@@ -452,7 +456,10 @@ class MetalModelRunner:
 
         # vLLM Sampler for token sampling with temperature, top_k, top_p support.
         # It takes the configured logprobs mode, as vLLM's GPU runner does.
-        self._sampler = Sampler(logprobs_mode=self.model_config.logprobs_mode)
+        self._sampler = Sampler(
+            logprobs_mode=self.model_config.logprobs_mode,
+            use_fp64_gumbel=self.model_config.use_fp64_gumbel,
+        )
 
         self._draft_token_ids: DraftTokenIds | PendingDraftTokens | None = None
         # KV connector driver, built by register_kv_connector_caches.
