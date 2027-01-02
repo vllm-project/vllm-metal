@@ -184,24 +184,29 @@ class MetalDecoderPoolingBackend:
         hidden_states: mx.array,
         batch: DecoderPoolingBatch,
     ) -> tuple[torch.Tensor | None, ...]:
-        outputs: list[torch.Tensor | None] = []
-        for span in batch.spans:
+        outputs: list[torch.Tensor | None] = [None] * len(batch.spans)
+        grouped: dict[PoolingTask, list[tuple[int, DecoderPoolingSpan]]] = {}
+        for idx, span in enumerate(batch.spans):
             if not span.is_complete:
-                outputs.append(None)
                 continue
-            outputs.append(self._pool_complete_span(hidden_states, span))
+            task = span.pooling_params.task or EMBED_TASK
+            if task not in self.poolers_by_task:
+                self._raise_unsupported_task(span.pooling_params.task)
+            grouped.setdefault(task, []).append((idx, span))
+        for task, entries in grouped.items():
+            pooler = self.poolers_by_task[task]
+            pool_batch = getattr(pooler, "pool_batch", None)
+            if callable(pool_batch):
+                tensors = pool_batch(
+                    hidden_states,
+                    [span for _, span in entries],
+                )
+                for (idx, _), tensor in zip(entries, tensors, strict=True):
+                    outputs[idx] = tensor
+            else:
+                for idx, span in entries:
+                    outputs[idx] = pooler.pool_one(hidden_states, span)
         return tuple(outputs)
-
-    def _pool_complete_span(
-        self,
-        hidden_states: mx.array,
-        span: DecoderPoolingSpan,
-    ) -> torch.Tensor:
-        task = span.pooling_params.task or EMBED_TASK
-        pooler = self.poolers_by_task.get(task)
-        if pooler is None:
-            self._raise_unsupported_task(span.pooling_params.task)
-        return pooler.pool_one(hidden_states, span)
 
     def _supported_poolers_by_task(
         self,
