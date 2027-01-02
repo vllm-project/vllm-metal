@@ -33,16 +33,22 @@ _ARGS = flint.ModelArgs(
 )
 
 
+@pytest.mark.parametrize("module_suffix", ["", ".layers"], ids=["flat", "package"])
 @pytest.mark.parametrize(
     ("layer_idx", "window"),
     [(0, -1), (1, _WINDOW)],
     ids=["full_nope", "sliding_rope"],
 )
-def test_paged_attention_matches_mlx_lm(layer_idx: int, window: int) -> None:
+def test_paged_attention_matches_mlx_lm(
+    layer_idx: int, window: int, module_suffix: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Position-free full layers, windowed RoPE layers and the learned
     ``softmax_offset`` sinks must all reach the kernel."""
     mx.random.seed(0)
     attention = flint.Attention(_ARGS, layer_idx)
+    monkeypatch.setattr(
+        type(attention), "__module__", f"{flint.__name__}{module_suffix}"
+    )
     # Checkpoint sinks are nonzero; the zero init would hide dropped sinks.
     attention.softmax_offset = mx.random.normal((_ARGS.num_attention_heads,))
     x = mx.random.normal((1, _SEQ_LEN, _ARGS.hidden_size))
