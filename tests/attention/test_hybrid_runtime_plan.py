@@ -32,6 +32,7 @@ from tests.stub_runner import (
     initialize_hybrid_runtime,
     make_bailing_hybrid_plan,
     make_gdn_hybrid_plan,
+    make_gdn_shortconv_hybrid_plan,
     make_nemotron_hybrid_plan,
 )
 from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
@@ -406,14 +407,12 @@ class TestRuntimeUsesThePlan:
     def test_prefix_caching_rejects_a_family_without_it(self) -> None:
         expected = (
             "hybrid paged attention does not support prefix caching for "
-            "the 'nemotron_h' state family"
+            "the 'gdn+conv' state family"
         )
 
         with pytest.raises(NotImplementedError) as excinfo:
             HybridPagedAttentionRuntime(
-                hybrid_plan=make_nemotron_hybrid_plan(
-                    "M-*M", state_dtypes=(torch.float32, torch.float32)
-                ),
+                hybrid_plan=make_gdn_shortconv_hybrid_plan(),
                 dtype=mx.float32,
                 prefix_caching=True,
             )

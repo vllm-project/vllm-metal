@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Hybrid GDN prefix-caching parity matrix: cache-on vs cache-off, greedy.
+"""Hybrid prefix-caching parity matrix: cache-on vs cache-off, greedy.
 
 Runs the same deterministic prompt matrix in two spawned children (Metal is
 not fork-safe) — one with ``enable_prefix_caching=False`` and one with
 ``True`` (aligned state checkpoints) — and asserts token-identical
 outputs.  The matrix is shaped like PR #547's qualification gate:
 
-- token-exact prompts sliced at mamba block edges (k*544 - 1 / +0 / +1),
+- token-exact prompts sliced at state block edges (k*block - 1 / +0 / +1),
 - divergent suffixes grafted at 1-block and 2-block shared depths,
 - a short-after-long prefix-of-prefix case,
 - two rounds (round 2 = exact-repeat hits on round-1 blocks),
@@ -31,8 +31,8 @@ thing: the cached child must resolve to align mode with
 block-aligned ``num_computed_tokens > 0`` (a genuine restore).
 
 ``tests/e2e/test_hybrid_prefix_caching_e2e.py`` wraps this harness with ``--quick``.
-The quick gate caps both cache modes at the resolved 544-token block size so
-prefill-shape rounding does not confound the one-block comparisons.
+The quick gate caps both cache modes at one state block so prefill-shape
+rounding does not confound the one-block comparisons.
 Use the full matrix to diagnose other scheduling configurations.
 
 Not in CI — requires local model weights.
@@ -41,6 +41,8 @@ Usage:
     python tools/hybrid_apc_parity_matrix.py
     python tools/hybrid_apc_parity_matrix.py --model /path/to/Qwen3.5-0.8B
     python tools/hybrid_apc_parity_matrix.py --quick           # pytest gate
+    python tools/hybrid_apc_parity_matrix.py --quick 528 \\
+        --model mlx-community/granite-4.0-h-micro-4bit
     python tools/hybrid_apc_parity_matrix.py --shared-corpus   # tie-level demo
 """
 
@@ -58,6 +60,8 @@ MODEL_DEFAULT = os.environ.get("QWEN35_MODEL_PATH", "Qwen/Qwen3.5-0.8B")
 GPU_MEMORY_UTILIZATION = 0.5
 # Qwen3.5-0.8B's resolved state block size.
 QUICK_PREFILL_TOKENS = 544
+# Fits a prompt of three state blocks at Nemotron 3.5 Lightning's 2,096 tokens each.
+MAX_MODEL_LEN = 8192
 
 CORPUS_A = (
     "The vLLM Metal backend executes transformer inference on Apple "
@@ -65,13 +69,13 @@ CORPUS_A = (
     "cache into fixed size blocks that the scheduler allocates on "
     "demand, and prefix caching lets a later request reuse blocks "
     "whose content hashes match. "
-) * 60
+) * 180
 CORPUS_B = (
     "Recurrent state space layers summarize an arbitrarily long history "
     "into a fixed size matrix that is updated once per token, trading "
     "recall precision for constant memory and linear compute on long "
     "sequences of text. "
-) * 60
+) * 180
 
 SUFFIXES = (
     " Summarize the key points now.",
@@ -142,16 +146,14 @@ def run_child(model, enable_prefix_caching, mnbt, shared_corpus, quick, queue):
     try:
         kwargs = {
             "model": model,
-            "max_model_len": 2048,
+            "max_model_len": MAX_MODEL_LEN,
             "max_num_seqs": 4,
             "enable_prefix_caching": enable_prefix_caching,
             "gpu_memory_utilization": GPU_MEMORY_UTILIZATION,
             # profile_run builds a single (1, max_num_batched_tokens) dummy
-            # sequence. Without a cap the LLM-class default (8192) makes that
-            # dummy four times longer than max_model_len, and its full-vocab
-            # logits alone can push the measured overhead past the KV budget
-            # on 16 GB hosts (negative kv_budget -> startup rejection). Keep
-            # the profile within the shapes this harness actually runs.
+            # sequence. At the LLM-class default (8192) its full-vocab logits
+            # alone can push the measured overhead past the KV budget on 16 GB
+            # hosts (negative kv_budget -> startup rejection).
             "max_num_batched_tokens": 2048 if mnbt is None else mnbt,
         }
         if mnbt is not None:
@@ -165,8 +167,7 @@ def run_child(model, enable_prefix_caching, mnbt, shared_corpus, quick, queue):
         if quick:
             assert mnbt == block_size, (
                 f"quick parity requires a prefill cap matching the resolved "
-                f"block size ({mnbt=} != {block_size=}); use the full matrix "
-                "for other model geometries"
+                f"block size; pass --quick {block_size}"
             )
 
         tok = llm.get_tokenizer()
@@ -247,18 +248,23 @@ def main() -> int:
     )
     parser.add_argument(
         "--quick",
-        action="store_true",
-        help=f"reduced gate for the slow pytest wrapper: {QUICK_PREFILL_TOKENS}-token prefill cap, "
-        "1-block edges and 1-block-depth hits",
+        type=int,
+        nargs="?",
+        const=QUICK_PREFILL_TOKENS,
+        metavar="BLOCK",
+        help="reduced gate for the slow pytest wrapper: one-block prefill cap, "
+        "1-block edges and 1-block-depth hits; BLOCK is the model's state block "
+        f"size (default: {QUICK_PREFILL_TOKENS}, Qwen3.5-0.8B's)",
     )
     args = parser.parse_args()
 
-    arms = ((f"mnbt{QUICK_PREFILL_TOKENS}", QUICK_PREFILL_TOKENS),)
-    if not args.quick:
-        arms = (("defaults", None), ("mnbt1088", 1088))
+    quick = args.quick is not None
+    arms = (("defaults", None), ("mnbt1088", 1088))
+    if quick:
+        arms = ((f"mnbt{args.quick}", args.quick),)
     failed = False
     for arm_name, mnbt in arms:
-        n_cases, mismatches = run_pair(args.model, mnbt, args.shared_corpus, args.quick)
+        n_cases, mismatches = run_pair(args.model, mnbt, args.shared_corpus, quick)
         failed = failed or bool(mismatches)
         print(
             f"[{arm_name}] {n_cases} comparisons, {len(mismatches)} mismatches",

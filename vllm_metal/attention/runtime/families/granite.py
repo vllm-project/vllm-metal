@@ -30,7 +30,7 @@ GRANITE_STATE_KIND = StateKindSpec(
     layer_name="mamba",
 )
 
-GRANITE_FAMILY = StateFamilySpec(label="granite", supports_prefix_caching=False)
+GRANITE_FAMILY = StateFamilySpec(label="granite", supports_prefix_caching=True)
 
 
 def build_granite_hybrid_plan(
