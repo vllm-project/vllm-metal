@@ -12,7 +12,11 @@ from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 from tests.stub_runner import make_stub_runner
 from vllm_metal.metal import get_ops
-from vllm_metal.v1.sampling_batch import SamplingBatch, native_sampling_key
+from vllm_metal.v1.sampling_batch import (
+    NativeSamplingPlan,
+    SamplingBatch,
+    native_sampling_key,
+)
 
 VOCAB_SIZE = 512
 BATCH_SIZE = 4
@@ -44,86 +48,45 @@ def _random_params(**overrides) -> SamplingParams:
     return SamplingParams(**defaults)
 
 
-class TestNativeRandomEligibility:
-    def test_plain_temperature_top_k_top_p_batch_is_eligible(self) -> None:
+class TestNativeSamplingEligibility:
+    def test_mixed_filters_and_seeds_can_share_a_native_draw(self) -> None:
         params = [
-            _random_params(temperature=0.7),
-            _random_params(temperature=1.0),
+            _random_params(temperature=0.0),
+            _random_params(seed=7, min_p=0.1),
+            _random_params(temperature=1.0, top_k=40, top_p=0.8, logprob_token_ids=[]),
         ]
-
-        assert SamplingBatch.params_allow_native_random(params)
-
-    def test_empty_specific_token_list_is_eligible(self) -> None:
-        assert SamplingBatch.params_allow_native_random(
-            [_random_params(logprob_token_ids=[])]
-        )
+        assert NativeSamplingPlan.select(params, lambda: mx.random.key(0))
 
     @pytest.mark.parametrize(
-        ("label", "params_list"),
+        "overrides",
         [
-            ("greedy request", [_random_params(temperature=0.0)]),
-            (
-                "mixed greedy and random",
-                [_random_params(), _random_params(temperature=0.0)],
-            ),
-            (
-                "mixed top_k",
-                [_random_params(top_k=20), _random_params(top_k=40)],
-            ),
-            (
-                "mixed top_p",
-                [_random_params(top_p=0.95), _random_params(top_p=0.8)],
-            ),
-            (
-                "mixed min_p",
-                [_random_params(min_p=0.1), _random_params(min_p=0.0)],
-            ),
-            (
-                "seeded request",
-                [_random_params(seed=7), _random_params()],
-            ),
+            {"frequency_penalty": 0.5},
+            {"presence_penalty": 0.5},
+            {"repetition_penalty": 1.2},
+            {"logprobs": 1},
+            {"logprob_token_ids": [1, 2]},
+            {"allowed_token_ids": [1, 2]},
+            {"logit_bias": {1: 5.0}},
         ],
     )
-    def test_per_row_masks_keep_mixed_batches_eligible(
-        self, label, params_list
-    ) -> None:
-        """Masks are per row: one request must never push the whole batch
-        onto the torch sampler (that serialises every decode step)."""
-        assert SamplingBatch.params_allow_native_random(params_list)
+    @pytest.mark.parametrize("temperature", [0.0, 0.7])
+    def test_unsupported_options_fall_back(self, temperature, overrides) -> None:
+        params = SamplingParams(temperature=temperature, **overrides)
+        assert not NativeSamplingPlan.supports(params, allow_random=True)
 
-    @pytest.mark.parametrize(
-        ("label", "params_list"),
-        [
-            ("empty batch", []),
-            ("frequency penalty", [_random_params(frequency_penalty=0.5)]),
-            ("presence penalty", [_random_params(presence_penalty=0.5)]),
-            ("repetition penalty", [_random_params(repetition_penalty=1.2)]),
-            ("sample logprobs", [_random_params(logprobs=1)]),
-            (
-                "logprob token ids",
-                [_random_params(logprob_token_ids=[1, 2])],
-            ),
-            (
-                "allowed token ids",
-                [_random_params(allowed_token_ids=[1, 2])],
-            ),
-            ("logit bias", [_random_params(logit_bias={1: 5.0})]),
-            ("min tokens still pending", [_random_params(min_tokens=2)]),
-        ],
-    )
-    def test_ineligible_batches_fall_back(self, label, params_list) -> None:
-        assert not SamplingBatch.params_allow_native_random(params_list)
+    def test_empty_batch_has_no_plan(self) -> None:
+        assert not NativeSamplingPlan.select([], None)
 
-    def test_bad_words_fall_back(self) -> None:
-        params = _random_params()
+    @pytest.mark.parametrize("temperature", [0.0, 0.7])
+    def test_bad_words_fall_back(self, temperature) -> None:
+        params = SamplingParams(temperature=temperature)
         params._bad_words_token_ids = [[99]]
+        assert not NativeSamplingPlan.supports(params, allow_random=True)
 
-        assert not SamplingBatch.params_allow_native_random([params])
 
-    def test_min_tokens_returns_to_native_random_once_reached(self) -> None:
-        params = [_random_params(min_tokens=2), _random_params()]
-        assert not SamplingBatch.params_allow_native_random(params, [1, 0])
-        assert SamplingBatch.params_allow_native_random(params, [2, 0])
+def test_duplicate_stop_ids_do_not_restore_a_blocked_grammar_token() -> None:
+    mask = get_ops().make_stop_token_mask([(0, 1, True, [0, 0])])
+    assert mask(mx.array([[3.0, 2.0]])).tolist() == [[-mx.inf, 2.0]]
 
 
 class TestTopKTopPMaskParity:
@@ -539,7 +502,6 @@ class TestMlxRandomTokens:
             _random_params(temperature=1.5, top_k=4, top_p=1.0),
             _random_params(temperature=2.0, top_k=0, top_p=1.0),
         ]
-        assert SamplingBatch.params_allow_native_random(params)
 
         greedy_row, narrow_row, wide_row = set(), set(), set()
         key = mx.random.key(1)

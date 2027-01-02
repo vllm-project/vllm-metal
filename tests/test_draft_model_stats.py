@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.stub_draft_model import StubDraftModel
-from tests.stub_runner import adopt_draft_group, make_stub_runner
+from tests.stub_runner import make_stub_runner
 from tests.test_draft_model_proposer import (
     _context,
     _proposer,
@@ -25,10 +25,9 @@ def _worker(runner):
 def test_worker_reports_effective_limits_and_detached_snapshots(min_draft_tokens):
     proposer = _proposer(
         StubDraftModel(),
-        max_model_len=4096,
+        max_model_len=32,
         min_speculative_tokens=min_draft_tokens,
     )
-    adopt_draft_group(proposer, 0, 32)
     worker = _worker(make_stub_runner(_drafter=proposer))
     expected = {
         "num_context_limit_fallback_requests": 0,
@@ -48,7 +47,7 @@ def test_counter_is_cumulative_after_cleanup_and_independent_of_log_level(caplog
     worker = _worker(runner)
     caplog.set_level("ERROR", logger="vllm_metal.v1.spec_decode.draft_model_proposer")
     for expected_count in (1, 2):
-        state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(31)))
+        state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(33)))
         runner._request_states["r"] = state
         ctx = _context("r", state, runner._request_states, num_speculative_tokens=3)
         assert proposer.propose(ctx) is None

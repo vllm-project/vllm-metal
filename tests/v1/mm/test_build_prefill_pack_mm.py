@@ -37,9 +37,7 @@ def _make_prefill_entry(
     prefill = PrefillRequest(
         req_id=req_id,
         token_ids=token_ids,
-        sampling_params=SamplingParams(temperature=0.0),
         block_ids=[],
-        generator=None,
         prompt_len=prompt_len,
         start_pos=start_pos,
         full_prompt_token_ids=None,
@@ -126,8 +124,8 @@ class TestBuildPrefillPackMmFullPrompt:
 
         assert pack[0].full_prompt_token_ids == [1, 99, 99, 2, 3, 4]
 
-    def test_resumed_text_request_keeps_generated_tokens(self) -> None:
-        runner = make_stub_runner(encoder_cache=EncoderCache())
+    def test_resumed_drafter_can_catch_up_on_generated_tokens(self) -> None:
+        runner = make_stub_runner(encoder_cache=EncoderCache(), _drafter=object())
         runner._request_states["req-0"] = RequestState(
             token_ids=[1, 2, 3, 9, 8],  # 3 prompt + 2 generated
             prompt_len=3,

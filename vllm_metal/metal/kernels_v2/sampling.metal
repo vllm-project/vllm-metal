@@ -89,3 +89,48 @@ kernel void gumbel_sample(
         }
     }
 }
+
+struct StopWindow {
+    int first_row;
+    int row_count;
+    int id_offset;
+    int signed_count;  // Negative when a grammar can leave only stops.
+};
+
+#define MASK_STOPS_ARGS(T) \
+    device T* logits [[buffer(0)]], \
+    const device StopWindow* spans [[buffer(1)]], \
+    const device int* ids [[buffer(2)]], \
+    constant uint& vocab [[buffer(3)]], \
+    uint2 group [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_simdgroup]]
+
+template <typename T>
+kernel void mask_stops(MASK_STOPS_ARGS(T)) {
+    StopWindow span = spans[group.x];
+    if (group.y >= uint(span.row_count)) return;
+    device T* row = logits + size_t(uint(span.first_row) + group.y) * vocab;
+    const device int* stops = ids + span.id_offset;
+    uint count = abs(span.signed_count);
+    bool restore = false;
+    if (span.signed_count < 0) {
+        uint available = 0;
+        for (uint i = lane; i < vocab; i += 32)
+            available += float(row[i]) != -INFINITY;
+        uint blocked = 0;
+        for (uint i = lane; i < count; i += 32)
+            blocked += float(row[stops[i]]) != -INFINITY;
+        restore = simd_sum(available) == simd_sum(blocked);
+        simdgroup_barrier(mem_flags::mem_device);
+    }
+    for (uint i = lane; i < count; i += 32) {
+        int id = stops[i];
+        if (!restore || !isfinite(float(row[id])))
+            row[id] = T(-INFINITY);
+    }
+}
+
+template [[host_name("mask_stops_half")]] kernel void mask_stops<half>(MASK_STOPS_ARGS(half));
+template [[host_name("mask_stops_bfloat16_t")]] kernel void mask_stops<bfloat>(MASK_STOPS_ARGS(bfloat));
+template [[host_name("mask_stops_float")]] kernel void mask_stops<float>(MASK_STOPS_ARGS(float));
+#undef MASK_STOPS_ARGS

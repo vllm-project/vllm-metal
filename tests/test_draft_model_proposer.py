@@ -22,7 +22,6 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.math_utils import cdiv
 
 from tests.stub_draft_model import VOCAB_SIZE, StubDraftModel
-from tests.stub_runner import adopt_draft_group
 from vllm_metal.attention.context import OffsetCache, get_context
 from vllm_metal.hub import HubCache
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
@@ -31,7 +30,6 @@ from vllm_metal.v1.spec_decode.draft_model_proposer import DraftDims, DraftModel
 from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 
 BLOCK_SIZE = 16
-SCHEDULER_GROUP_INDEX = 0
 PROMPT_LEN = 20
 
 
@@ -44,7 +42,10 @@ class _CachelessDraftModel:
         return mx.zeros((1, int(input_ids.shape[1]), VOCAB_SIZE), dtype=mx.float32)
 
 
-def test_bind_paged_cache_initializes_backend(monkeypatch):
+@pytest.mark.parametrize("target_limit, effective_limit", [(2048, 2048), (8192, 4096)])
+def test_bind_paged_cache_initializes_backend(
+    monkeypatch, target_limit, effective_limit
+):
     model = _CachelessDraftModel()
     backend = Mock()
     backend.patch_model.return_value = 1
@@ -80,7 +81,7 @@ def test_bind_paged_cache_initializes_backend(monkeypatch):
         storage=storage,
         kv_cache_config=config,
         dtype=mx.float16,
-        target_max_model_len=2048,
+        target_max_model_len=target_limit,
     )
 
     runtime_cls.assert_called_once_with(block_size=BLOCK_SIZE, dtype=mx.float16)
@@ -90,7 +91,7 @@ def test_bind_paged_cache_initializes_backend(monkeypatch):
     backend.patch_model.assert_called_once_with(model)
     assert proposer._scheduler_group_index == 3
     assert proposer._block_size == 32
-    assert proposer._max_model_len == 2048
+    assert proposer.get_stats()["max_model_len"] == effective_limit
 
 
 def test_profile_warmup_clips_to_draft_context_limit() -> None:
@@ -229,7 +230,7 @@ def _proposer(
         selective_logits_supported=selective_logits_supported,
         allow_deferred_zero_k_ingest=allow_deferred_zero_k_ingest,
     )
-    adopt_draft_group(proposer, SCHEDULER_GROUP_INDEX, max_model_len)
+    proposer._scheduler_group_index = 0
     return proposer
 
 
@@ -287,7 +288,6 @@ def _prefills_context(
         PrefillRequest(
             req_id=req_id,
             token_ids=list(token_ids),
-            sampling_params=SamplingParams(temperature=0.0),
             block_ids=[
                 list(
                     range(
@@ -298,7 +298,6 @@ def _prefills_context(
                     )
                 )
             ],
-            generator=None,
             prompt_len=None,
             start_pos=start_pos,
             full_prompt_token_ids=full_prompt_token_ids,
@@ -376,10 +375,10 @@ def test_missing_scheduler_lookahead_fails_before_forward() -> None:
 
 
 @pytest.mark.parametrize(
-    "target_end, expected_drafts", [(29, True), (30, False), (32, False), (35, False)]
+    "target_end, expected_drafts", [(29, 3), (30, 2), (31, 1), (32, 0), (35, 0)]
 )
 @pytest.mark.parametrize("prefill", [False, True])
-def test_context_limit_suppresses_drafts_but_ingests_valid_prefix(
+def test_context_limit_shortens_drafts_and_ingests_valid_prefix(
     target_end, expected_drafts, prefill
 ) -> None:
     model = StubDraftModel()
@@ -394,12 +393,12 @@ def test_context_limit_suppresses_drafts_but_ingests_valid_prefix(
         )
         ctx = _context("r1", state, {"r1": state}, num_speculative_tokens=3)
     drafts = proposer.propose(ctx)
-    assert (drafts is not None) == expected_drafts
+    assert (len(drafts.draft_token_ids[0]) if drafts else 0) == expected_drafts
     # A non-drafting final prefill need not ingest its sampled token yet.
-    expected_ingest = min(target_end + (not prefill or expected_drafts), 32)
+    expected_ingest = min(target_end + (not prefill or expected_drafts > 0), 32)
     assert model.input_lens[0] == expected_ingest
     assert proposer._draft_seq_lens["r1"] == expected_ingest
-    assert len(model.input_lens) == (3 if expected_drafts else 1)
+    assert len(model.input_lens) == max(expected_drafts, 1)
 
 
 def test_cache_hit_seeds_draft_seq_len_from_scheduler_boundary() -> None:
@@ -426,7 +425,7 @@ def test_no_cache_hit_ingests_the_whole_committed_range() -> None:
     assert model.input_lens[0] == PROMPT_LEN
 
 
-@pytest.mark.parametrize("temperature,max_tokens", [(1.0, 16), (0.0, 1)])
+@pytest.mark.parametrize("temperature,max_tokens", [(1.0, 16), (0.0, 1), (0.0, 2)])
 def test_ineligible_request_ingests_but_never_drafts(temperature, max_tokens) -> None:
     """Ineligible requests still ingest committed KV without running lookahead."""
     model = StubDraftModel()
@@ -440,8 +439,26 @@ def test_ineligible_request_ingests_but_never_drafts(temperature, max_tokens) ->
         _context("r1", state, {"r1": state}, num_speculative_tokens=3)
     )
 
-    assert drafts is None  # nothing to draft for
-    assert len(model.block_tables) == 1  # but ingest still ran
+    assert drafts is None
+    assert len(model.block_tables) == 1
+
+
+def test_short_prefill_leaves_lookahead_while_long_request_continues() -> None:
+    model = _PositionEncodingDraftModel()
+    proposer = _proposer(model)
+    ctx = _prefills_context(
+        [("short", [1, 2, 3]), ("long", [4, 5, 6, 7, 8])], num_speculative_tokens=3
+    )
+    short = ctx.request_states["short"]
+    short.generated_tokens = 1
+    short.sampling_params.max_tokens = 3
+
+    drafts = proposer.propose(ctx)
+
+    assert drafts is not None
+    assert drafts.req_ids == ["short", "long"]
+    assert drafts.draft_token_ids == [[3], [5, 6, 7]]
+    assert model.input_lens == [10, 1, 1]
 
 
 def test_intermediate_prefill_chunk_ingests_without_drafting() -> None:
@@ -453,9 +470,7 @@ def test_intermediate_prefill_chunk_ingests_without_drafting() -> None:
     prefill = PrefillRequest(
         req_id="r1",
         token_ids=list(range(16)),
-        sampling_params=SamplingParams(temperature=0.0),
         block_ids=[[0]],
-        generator=None,
         prompt_len=None,
         start_pos=0,
         full_prompt_token_ids=None,
@@ -987,19 +1002,3 @@ def test_full_attention_draft_accepted() -> None:
         layer_types=["full_attention"] * 4,
     )
     _require_full_attention_draft(cfg_explicit)  # should not raise
-
-
-def test_scheduler_adoption_uses_target_limit_after_auto_fit() -> None:
-    model = StubDraftModel()
-    proposer = _proposer(model, max_model_len=4096)
-    # The engine auto-fits the target limit after memory profiling;
-    # bind_paged_cache passes it through (see its own unit test above).
-    adopt_draft_group(proposer, 0, 32)
-    state = _request_state(token_ids=list(range(31)), scheduler_block_ids=[0, 1])
-    # The checkpoint's original limit would allow drafting into a third block.
-    # The engine's final limit suppresses lookahead while retaining valid ingest.
-    assert (
-        proposer.propose(_context("r", state, {"r": state}, num_speculative_tokens=3))
-        is None
-    )
-    assert model.input_lens == [31]

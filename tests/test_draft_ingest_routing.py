@@ -59,7 +59,7 @@ def _plan(n_ingest: int, draft_seq_len: int) -> _DraftPlan:
         committed_len=committed,
         draft_seq_len=draft_seq_len,
         ingest_tokens=list(range(100, 100 + n_ingest)),
-        is_drafting=True,
+        limit=1,
     )
 
 

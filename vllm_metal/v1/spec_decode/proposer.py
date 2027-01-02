@@ -60,12 +60,7 @@ class CommittedSpan:
 
 @dataclass(frozen=True, slots=True)
 class ProposeContext:
-    """Per-step state a proposer may consume to draft the next tokens.
-
-    Carries everything computed during target sampling that a drafter needs.
-    Long-lived collaborators (models, caches, the assistant runtime) are held
-    by the proposer implementation itself, not here.
-    """
+    """Target rows and committed tokens available to the next draft."""
 
     target_hidden_states: mx.array | None
     decode_reqs: Sequence[tuple[str, RequestState]]
@@ -78,11 +73,7 @@ class ProposeContext:
     cu_seqlens: Sequence[int]
     num_decode_segments: int
     num_speculative_tokens: int
-    # Request ids the scheduler finished this step. vLLM can hand a finished
-    # id straight back out to a new request in the same step, so a proposer
-    # that keeps its own per-request state must clear against this, not
-    # against absence from request_states (which the new request repopulates
-    # under the same id).
+    # vLLM may reissue a finished ID in this same step. Clear old state first.
     finished_req_ids: set[str]
     target_aux_hidden_states: tuple[mx.array, ...] = ()
     # Hybrid targets cap the next verification span at a state checkpoint.
@@ -113,20 +104,61 @@ class ProposeContext:
                 is_prefill=True,
             )
 
-    def draft_limit(self, req_id: str, state: RequestState) -> int:
-        """Maximum drafts the target can verify for this request next step."""
-        limit = self.num_speculative_tokens
-        if self.draft_caps is not None:
-            limit = min(limit, self.draft_caps.get(req_id, limit))
-        max_tokens = state.sampling_params.max_tokens
-        if max_tokens is not None:
-            # Leave room for the correction or bonus token.
-            limit = min(limit, max_tokens - state.generated_tokens - 1)
-        return max(0, limit)
+    def sampled_requests(self) -> Iterator[tuple[str, RequestState, Sequence[int]]]:
+        """Yield the tokens just committed by decode or final prefill."""
+        for (req_id, state), tokens in zip(
+            self.decode_reqs, self.decode_token_ids, strict=True
+        ):
+            if tokens:
+                yield req_id, state, tokens
+
+        for i, (prefill, mode) in enumerate(
+            zip(self.prefill_reqs, self.prefill_result_modes, strict=True)
+        ):
+            if mode == "intermediate":
+                continue
+            yield (
+                prefill.req_id,
+                self.request_states[prefill.req_id],
+                (self.prefill_token_ids[i],),
+            )
+
+
+def draft_autoregressive[H: (mx.array, None)](
+    tokens: mx.array,
+    hidden: H,
+    *,
+    limits: Sequence[int],
+    advance: Callable[[mx.array, H, int, Sequence[int]], tuple[mx.array, H]],
+) -> mx.array:
+    """Drop rows at their limits and restore request order in each output column."""
+    batch = tokens.shape[0]
+    active: Sequence[int] = range(batch)
+    columns = [tokens]
+    next_exit = min(limits)
+    output_rows = None
+    for step in range(1, max(limits)):
+        if step == next_exit:
+            keep = [j for j, i in enumerate(active) if limits[i] > step]
+            index = mx.array(keep, dtype=mx.int32)
+            tokens = mx.take(tokens, index, axis=0)
+            if hidden is not None:
+                hidden = mx.take(hidden, index, axis=0)
+            active = [active[j] for j in keep]
+            output_rows = mx.array(active, dtype=mx.int32)
+            next_exit = min(limits[i] for i in active)
+        tokens, hidden = advance(tokens, hidden, step, active)
+        if output_rows is None:
+            columns.append(tokens)
+        else:
+            col = mx.zeros((batch,), dtype=tokens.dtype)
+            col[output_rows] = tokens
+            columns.append(col)
+    return mx.stack(columns, axis=1)
 
 
 class PendingDraftTokens:
-    """Submit a GPU proposal now and read it once at the runner hand-off."""
+    """Schedule a device proposal and materialize it once at handoff."""
 
     def __init__(
         self,
@@ -140,18 +172,18 @@ class PendingDraftTokens:
         mx.async_eval(tokens, *buffers)
         self.req_ids = req_ids
         self._tokens = tokens
-        self._limits = limits
+        self._limits = limits if limits and min(limits) < tokens.shape[1] else None
         self._on_ready = on_ready
 
     @cached_property
     def draft_token_ids(self) -> list[list[int]]:
         """Keep the same editable rows if a probe reads them before hand-off."""
         rows: list[list[int]] = self._tokens.tolist()  # type: ignore[assignment]
+        if self._limits is not None:
+            rows = [row[:limit] for row, limit in zip(rows, self._limits, strict=True)]
         if self._on_ready is not None:
             self._on_ready(rows)
-        if self._limits is None:
-            return rows
-        return [row[:limit] for row, limit in zip(rows, self._limits, strict=True)]
+        return rows
 
 
 class MetalProposer(Protocol):
@@ -194,22 +226,11 @@ class MetalProposer(Protocol):
         group_index: Sequence[int],
         max_model_len: int,
     ) -> None:
-        """Attach the scheduler-owned KV pool for the proposer's own layers.
-
-        ``group_index`` lists the scheduler cache groups of those layers in
-        layer order. Called only when :meth:`kv_specs` reported a non-empty
-        set; no-op otherwise.
-        """
+        """Attach the scheduler's draft KV pool, if any."""
         ...
 
     def profile_warmup(self, runner: MetalModelRunner, tokens: mx.array) -> None:
-        """Materialize the proposer's own allocations during memory profiling.
-
-        No-op for proposers whose memory is already covered by the target's
-        warmup; a proposer that builds extra buffers on first use (DFlash's
-        captured-feature projection and block drafting) realizes them here so
-        the profile sees them.
-        """
+        """Include proposer allocations in the runner's memory profile."""
         ...
 
 

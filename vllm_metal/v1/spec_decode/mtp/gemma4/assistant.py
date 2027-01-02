@@ -18,10 +18,8 @@ from vllm.logger import init_logger
 from vllm_metal.attention.context import clear_context, prepare_grouped
 from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
-from vllm_metal.v1.spec_decode.target_dependent_ar import (
-    draft_autoregressive,
-    select_hidden_rows,
-)
+from vllm_metal.v1.spec_decode.proposer import draft_autoregressive
+from vllm_metal.v1.spec_decode.target_dependent_ar import select_hidden_rows
 
 logger = init_logger(__name__)
 
@@ -100,20 +98,31 @@ class Gemma4MTPAssistantRuntime:
         seeds: Sequence[Gemma4MTPDraftSeed],
         target_hidden_states: mx.array,
         embed_target_tokens: Callable[[mx.array], mx.array],
-        num_speculative_tokens: int,
+        limits: Sequence[int],
     ) -> mx.array:
-        """Use one fixed target KV context for all draft steps.
-
-        The assistant reads the target's KV without appending to it. Each
-        step embeds the previous token with the target's embedding table.
-        """
-        if not seeds or num_speculative_tokens == 0:
-            return mx.zeros((len(seeds), num_speculative_tokens), dtype=mx.int32)
+        """Each draft step reads the same target KV and embeds the preceding token."""
         sharing = self.kv_sharing
         if sharing is None:
             raise RuntimeError("Gemma4 MTP assistant requires target KV sharing")
 
-        def draft_step(ids: mx.array, hidden: mx.array) -> tuple[mx.array, mx.array]:
+        hidden = select_hidden_rows(
+            target_hidden_states, [s.target_hidden_row for s in seeds]
+        )
+        ids = mx.array([s.token_id for s in seeds], dtype=mx.int32)
+        # Active rows can only drop out, so equal sizes imply identical KV bindings.
+        context_size = 0
+
+        def advance(
+            ids: mx.array, hidden: mx.array, _step: int, active: Sequence[int]
+        ) -> tuple[mx.array, mx.array]:
+            nonlocal context_size
+            if len(active) != context_size:
+                prepare_grouped(
+                    [(seeds[i].block_ids, seeds[i].target_position, 1) for i in active],
+                    [],
+                    sharing.group_block_sizes,
+                )
+                context_size = len(active)
             tokens, feedback = self.model.draft_step(
                 target_hidden_states=hidden[None],
                 target_input_embeddings=embed_target_tokens(ids[None]),
@@ -122,22 +131,10 @@ class Gemma4MTPAssistantRuntime:
             )
             return tokens, feedback[0]
 
-        hidden = select_hidden_rows(
-            target_hidden_states, [s.target_hidden_row for s in seeds]
-        )
-        ids = mx.array([s.token_id for s in seeds], dtype=mx.int32)
-        prepare_grouped(
-            [(s.block_ids, s.target_position, 1) for s in seeds],
-            [],
-            sharing.group_block_sizes,
-        )
         try:
-            tokens, feedback = draft_step(ids, hidden)
+            tokens, feedback = advance(ids, hidden, 0, range(len(seeds)))
             return draft_autoregressive(
-                tokens,
-                feedback,
-                num_steps=num_speculative_tokens,
-                advance=lambda ids, h, _step, _rows: draft_step(ids, h),
+                tokens, feedback, limits=limits, advance=advance
             )
         finally:
             clear_context()

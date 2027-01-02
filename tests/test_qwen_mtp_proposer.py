@@ -145,9 +145,10 @@ def _request(
     blocks: Sequence[int],
     *,
     min_tokens: int = 0,
-    max_tokens: int | None = None,
+    max_tokens: int = 16,
     generated_tokens: int = 1,
     structured: bool = False,
+    stop_token_ids: Sequence[int] = (),
 ) -> RequestState:
     return RequestState(
         token_ids=list(token_ids),
@@ -158,6 +159,7 @@ def _request(
             temperature=0.0,
             max_tokens=max_tokens,
             min_tokens=min_tokens,
+            stop_token_ids=list(stop_token_ids) or None,
             structured_outputs=(
                 StructuredOutputsParams(json={"type": "object"}) if structured else None
             ),
@@ -193,9 +195,7 @@ def _ctx(
             PrefillRequest(
                 req_id=req_id,
                 token_ids=list(chunk),
-                sampling_params=state.sampling_params,
                 block_ids=state.block_ids,
-                generator=None,
                 prompt_len=None if mode == "intermediate" else state.prompt_len,
                 start_pos=start_pos,
                 full_prompt_token_ids=state.token_ids[: state.prompt_len],
@@ -382,7 +382,8 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     h_a = _hidden(len(tail_a) + 1, seed=6)
     h_b = _hidden(len(tail_b), seed=7)
 
-    r0 = _request([*shared, *tail_a, 50], [0, 1], min_tokens=2)
+    # A grammar blocks drafting but the proposer still commits the KV.
+    r0 = _request([*shared, *tail_a, 50], [0, 1], structured=True)
     assert (
         proposer.propose(
             _ctx(
@@ -410,6 +411,7 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     assert _drafts_of(out)["r1"] == ref_b
     _assert_entries(storage, [0, 2], k_b, v_b)
 
+    r0.sampling_params.structured_outputs = None
     out_a = proposer.propose(
         _ctx(
             hidden=h_a[-1:],
@@ -422,6 +424,34 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     )
     assert _drafts_of(out_a)["r0"] == ref_a
     _assert_entries(storage, [0, 1], k_a, v_a)
+
+
+def test_draft_stop_mask_tracks_remaining_rows_until_the_minimum() -> None:
+    drafter = _drafter()
+    preferred = mx.zeros((VOCAB_SIZE,))
+    preferred[5] = 10.0
+    preferred[7] = 5.0
+    object.__setattr__(
+        drafter,
+        "_lm_head_fn",
+        lambda h: mx.broadcast_to(preferred, (h.shape[0], VOCAB_SIZE)),
+    )
+    with patch(f"{__name__}._drafter", return_value=drafter):
+        proposer, _, _ = _proposer()
+    prompt = [(7 * i + 3) % VOCAB_SIZE for i in range(20)] + [11]
+    state = _request(
+        prompt, [0, 1], min_tokens=3, generated_tokens=0, stop_token_ids=(5,)
+    )
+    out = proposer.propose(
+        _ctx(
+            hidden=_hidden(2, seed=7),
+            requests={"short": _request(prompt, [2, 3]), "r0": state},
+            decode=[("short", (), [17]), ("r0", (), [17])],
+            draft_caps={"short": 1, "r0": K},
+        )
+    )
+
+    assert _drafts_of(out) == {"short": [5], "r0": [7, 7, 5]}
 
 
 @pytest.mark.parametrize(

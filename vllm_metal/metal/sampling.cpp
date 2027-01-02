@@ -128,3 +128,73 @@ array sampling_filter_primitive_fn(
       {contiguous(logits), contiguous(temperatures), contiguous(top_k),
        contiguous(top_p), contiguous(min_p)});
 }
+
+class StopMaskPrimitive : public Primitive {
+ public:
+  StopMaskPrimitive(Stream stream, int width) : Primitive(stream), width_(width) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("StopMaskPrimitive only supports GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    const auto& logits = inputs[0];
+    auto& out = outputs[0];
+    auto& device = metal::device(stream().device);
+    auto* lib = device.get_library("sampling_kern");
+    auto& enc = metal::get_command_encoder(stream());
+    // Alias the input even when the runner retains the step buffer.
+    out.copy_shared_buffer(logits);
+    auto name = "mask_stops_" + dtype_to_metal(logits.dtype());
+    enc.set_compute_pipeline_state(device.get_kernel(name, lib, name, {}));
+    enc.set_output_array(out, 0);
+    enc.set_input_array(inputs[1], 1);
+    enc.set_input_array(inputs[2], 2);
+    enc.set_bytes(static_cast<uint32_t>(logits.shape(1)), 3);
+    enc.dispatch_threadgroups(
+        MTL::Size::Make(inputs[1].shape(0), width_, 1), MTL::Size::Make(32, 1, 1));
+  }
+
+  const char* name() const override { return "StopMaskPrimitive"; }
+  bool is_equivalent(const Primitive& other) const override {
+    return width_ == static_cast<const StopMaskPrimitive&>(other).width_;
+  }
+
+ private:
+  int width_;
+};
+
+StopTokenMask make_stop_token_mask(const std::vector<StopSpan>& spans) {
+  if (spans.empty()) throw std::invalid_argument("expected at least one stop span");
+  std::vector<int> windows, tokens;
+  windows.reserve(spans.size() * 4);
+  int width = 0, end = 0, max_id = 0;
+  for (const auto& [first, count, restore, ids] : spans) {
+    if (first < end || count <= 0 || first > INT_MAX - count || ids.empty())
+      throw std::invalid_argument("expected ordered, disjoint, nonempty stop spans");
+    end = first + count;
+    width = std::max(width, count);
+    // Duplicate IDs would overcount blocked vocabulary columns.
+    int offset = static_cast<int>(tokens.size());
+    tokens.insert(tokens.end(), ids.begin(), ids.end());
+    auto begin = tokens.begin() + offset;
+    std::sort(begin, tokens.end());
+    tokens.erase(std::unique(begin, tokens.end()), tokens.end());
+    if (tokens[offset] < 0) throw std::invalid_argument("negative stop token ID");
+    max_id = std::max(max_id, tokens.back());
+    int n = static_cast<int>(tokens.size()) - offset;
+    windows.insert(windows.end(), {first, count, offset, restore ? -n : n});
+  }
+  return {array(windows.data(), {static_cast<int>(spans.size()), 4}, int32),
+          array(tokens.data(), {static_cast<int>(tokens.size())}, int32),
+          width, end, max_id};
+}
+
+array StopTokenMask::apply(const array& logits) const {
+  if (logits.ndim() != 2 || logits.shape(0) < required_rows || logits.shape(1) <= max_id ||
+      (logits.dtype() != float32 && logits.dtype() != float16 && logits.dtype() != bfloat16))
+    throw std::invalid_argument("stop mask requires matching fp16/bf16/fp32 [rows, vocab] logits");
+  auto s = default_stream(Device::gpu);
+  return array(logits.shape(), logits.dtype(), std::make_shared<StopMaskPrimitive>(s, width),
+               {contiguous(logits), spans, ids});
+}

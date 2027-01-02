@@ -67,12 +67,9 @@ class NgramProposer(NoOwnKVProposer):
 
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
         self._update_throttle(ctx)
-        if ctx.num_speculative_tokens <= 0:
-            return None
-
         drafting = [
-            (req_id, state)
-            for req_id, state in self._controller.draft_eligible_requests(ctx)
+            (req_id, state, limit)
+            for req_id, state, limit in self._controller.draft_eligible_requests(ctx)
             if not self._on_cooldown(req_id)
         ]
         if not drafting:
@@ -80,18 +77,15 @@ class NgramProposer(NoOwnKVProposer):
 
         drafts = self._ngram.propose(
             ctx.num_speculative_tokens,
-            [state.token_ids for _, state in drafting],
+            [state.token_ids for _, state, _ in drafting],
         )
 
         req_ids: list[str] = []
         draft_token_ids: list[list[int]] = []
-        for (req_id, state), draft in zip(drafting, drafts, strict=True):
+        for (req_id, state, limit), draft in zip(drafting, drafts, strict=True):
             if not draft:
                 if len(state.token_ids) >= self._ngram.min_n:
                     self._record_miss(req_id)
-                continue
-            limit = ctx.draft_limit(req_id, state)
-            if limit == 0:
                 continue
             if len(draft) > limit:
                 draft = draft[:limit]

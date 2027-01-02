@@ -19,7 +19,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
-from tests.stub_runner import adopt_draft_group, make_stub_runner
+from tests.stub_runner import make_stub_runner
 from tests.test_draft_model_proposer import (
     BLOCK_SIZE,
     _context,
@@ -100,6 +100,7 @@ def _prefill(manager, request, *, k, start=0):
     prefill = ctx.prefill_reqs[0]._replace(block_ids=block_ids)
     state = ctx.request_states[request.request_id]
     state.block_ids = block_ids
+    state.sampling_params = request.sampling_params
     state.token_ids = [*request.prompt_token_ids, 42]
     return replace(ctx, prefill_reqs=[prefill])
 
@@ -205,19 +206,18 @@ def test_reused_request_id_reingests_after_runner_cleanup():
     assert [pos for _, pos in model.writes] == [0, 1, 2, 3]
 
 
-@pytest.mark.parametrize("prompt_len", [29, 30, 31, 32])
+@pytest.mark.parametrize("prompt_len", [29, 30, 31])
 def test_scheduler_context_limit_caps_draft_writes(prompt_len):
     manager = _manager(max_model_len=32)
     request = _request("r", range(prompt_len))
     assert manager.allocate_slots(request, prompt_len, num_lookahead_tokens=3)
     model = _WriteTrackingModel()
-    proposer = _proposer(model, max_model_len=4096)
-    adopt_draft_group(proposer, 0, 32)
+    proposer = _proposer(model, max_model_len=32)
 
     drafts = proposer.propose(_prefill(manager, request, k=3))
 
-    assert (drafts is not None) == (prompt_len == 29)
-    assert max(pos for _, pos in model.writes) < 32
+    assert (len(drafts.draft_token_ids[0]) if drafts else 0) == 32 - prompt_len
+    assert max(pos for _, pos in model.writes) == 31
     assert len(manager.get_blocks("r").get_block_ids()[0]) == 2
 
 

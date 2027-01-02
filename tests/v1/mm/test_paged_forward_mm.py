@@ -193,9 +193,7 @@ def _mm_prefill(
     return PrefillRequest(
         req_id=req_id,
         token_ids=token_ids,
-        sampling_params=SamplingParams(temperature=0.0),
         block_ids=[[0]],
-        generator=None,
         prompt_len=prompt_len,
         start_pos=start_pos,
         full_prompt_token_ids=full_prompt,
@@ -731,9 +729,7 @@ class TestMixedMmAndText:
         text_prefill = PrefillRequest(
             req_id="req-text",
             token_ids=[1, 2, 3],
-            sampling_params=SamplingParams(temperature=0.0),
             block_ids=[[1]],
-            generator=None,
             prompt_len=3,
             start_pos=0,
             full_prompt_token_ids=None,

@@ -26,6 +26,11 @@ ones. The target samples every drafted position and keeps the drafts it matches,
 so speculation does not change the output distribution beyond floating-point
 rounding. Higher temperatures accept fewer drafts.
 
+Requests can draft before reaching `min_tokens`, even when it equals `max_tokens`.
+The native sampler suppresses stop tokens at each position below the minimum,
+including the bonus token. If a grammar permits only stops, those choices remain
+available. Qwen MTP also masks stop tokens when proposing drafts.
+
 These methods currently have these Metal-specific constraints:
 
 - Requests with penalties, token constraints or sample logprobs run without
@@ -73,8 +78,7 @@ Other speculative methods and hybrid state families are rejected at startup.
 ## Qwen3.5 MTP
 
 Qwen MTP serves text only and supports prefix caching. Disable TurboQuant.
-Drafting waits until the request reaches `min_tokens` and stays off for
-structured output.
+Qwen MTP skips drafting for requests with structured output.
 
 If the target includes `mtp.*` weights, as in `Qwen/Qwen3.5-0.8B`, omit
 `model`. Otherwise, use the matching head. These recipes enable three draft
@@ -131,12 +135,10 @@ Follow the upstream [draft-model guide](https://docs.vllm.ai/en/latest/features/
 for configuration details. The draft must use the target vocabulary and full
 attention. Sliding-window and hybrid draft models are rejected at startup.
 Its committed KV and speculative lookahead share the Metal KV memory budget
-with the target. The scheduler allocates both; no separate draft scratch pool
-is reserved. Drafting stops when its write span would exceed the smaller of
-the draft model's context limit and the engine's final target context limit.
-When no configured positive draft width can fit, the engine logs the request
-and effective context limit once and continues with target-only decoding.
-Temporary dynamic-width skips and K=0 steps do not trigger this message.
+with the target. The scheduler allocates both. The runner shortens drafts
+to fit both models' context limits. If the draft model runs out of context
+while the target can still generate, the engine logs the fallback once per
+request and continues with the target alone. Steps with K=0 skip this check.
 
 For benchmark diagnostics, read one statistics snapshot per worker. The RPC
 returns a list with one entry per worker (`None` for non-draft-model workers):
@@ -151,7 +153,8 @@ Each ordinary draft-model worker returns `num_context_limit_fallback_requests`,
 lifetimes once, survives preemption and completion, and resets when the drafter
 is recreated. Reading it does not reset it. `min_draft_tokens` is the smallest
 positive width reachable in the configured batch-size schedule (zero if all
-widths are zero); `max_model_len` is the effective target/draft limit.
+widths are zero). A particular request can receive fewer drafts as it nears
+its output or context limit. `max_model_len` is the effective target/draft limit.
 Other decoding methods return `None`. These worker diagnostics are not exported
 as Prometheus metrics or added to vLLM's scheduler statistics.
 

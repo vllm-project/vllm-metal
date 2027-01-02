@@ -61,14 +61,14 @@ def _install_plan_logger(dmp, plans: list) -> None:
         _orig_decode = dmp.DraftModelProposer._make_decode_plan
         _orig_prefill = dmp.DraftModelProposer._make_prefill_plan
 
-        def _logged_decode(self, req_id, state, k, drafting_req_ids):
-            plan = _orig_decode(self, req_id, state, k, drafting_req_ids)
+        def _logged_decode(self, req_id, state, limit):
+            plan = _orig_decode(self, req_id, state, limit)
             if plan is not None:
                 plans.append((plan.draft_seq_len, len(plan.ingest_tokens)))
             return plan
 
-        def _logged_prefill(self, prefill, result_mode, k, drafting_req_ids):
-            plan = _orig_prefill(self, prefill, result_mode, k, drafting_req_ids)
+        def _logged_prefill(self, prefill, limit):
+            plan = _orig_prefill(self, prefill, limit)
             if plan is not None:
                 plans.append((plan.draft_seq_len, len(plan.ingest_tokens)))
             return plan

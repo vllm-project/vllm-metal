@@ -254,16 +254,14 @@ def _run_controlled_recovery(batch_size, path):
             def propose(ctx):
                 req_ids, drafts = [], []
                 eligible = runner._spec_decode_controller.draft_eligible_requests(ctx)
-                for req_id, state in eligible:
+                for req_id, state, limit in eligible:
                     offset = state.generated_tokens
-                    if offset == 37:
-                        continue
                     tokens = reference[tuple(state.token_ids[: state.prompt_len])]
                     # Check recovery at every round, not just the final output.
                     assert state.token_ids[state.prompt_len :] == tokens[:offset]
                     accepted = accepted_by_offset[offset]
-                    draft = tokens[offset : offset + 3]
-                    if accepted < 3:
+                    draft = tokens[offset : offset + limit]
+                    if accepted < limit:
                         draft[accepted] = (draft[accepted] + 1) % vocab_size
                     proposals.append(
                         {
