@@ -22,6 +22,7 @@ _SUPPORTED_MPS_QUANTIZATIONS = frozenset(
         "fp8_per_tensor",
         "fp8_per_channel",
         "modelopt",
+        "modelopt_fp4",
         "compressed-tensors",
     }
 )
@@ -75,10 +76,10 @@ def configure_mps(config, *, omni=False):
         or config.additional_config.get("turboquant", False)
     ):
         raise NotImplementedError(
-            "Experimental MPS requires an unquantized, dense FP8 or W4A16 MoE autoregressive "
-            "decoder or encoder-decoder model with a supported attention head "
-            "size, optional ShortConv or Gated DeltaNet state, fp16/bf16, "
-            "one GPU, and no LoRA/KV transfer."
+            "Experimental MPS requires an unquantized, dense FP8/NVFP4, or W4A16 "
+            "MoE autoregressive decoder or encoder-decoder model with a supported "
+            "attention head size, optional ShortConv or Gated DeltaNet state, "
+            "fp16/bf16, one GPU, and no LoRA/KV transfer."
         )
     spec = config.speculative_config
     if spec is not None and (

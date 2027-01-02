@@ -15,9 +15,11 @@ VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
 
 Release wheels include both native launchers and the shared Metal shaders;
 no compiler is needed. Source checkouts use the [development setup](CONTRIBUTING.md#development-setup).
-Use FP16/BF16 checkpoints, or dense FP8 models with per-tensor or per-channel
+Use FP16/BF16 checkpoints, dense FP8 models with per-tensor or per-channel
 scaling (`fp8`, `modelopt`, `compressed-tensors`, or online `--quantization
-fp8_per_tensor` / `fp8_per_channel`).
+fp8_per_tensor` / `fp8_per_channel`), or dense W4A4 NVFP4 checkpoints
+(`modelopt_fp4` or `compressed-tensors`; pass `--kv-cache-dtype bfloat16` if
+the checkpoint sets FP8 KV cache metadata).
 MoE models with softmax top-k routing and bias-free SwiGLU experts can use
 packed `compressed-tensors` W4A16 weights. The shared Metal kernels read the
 INT4 codes directly with symmetric scales per group of 32, 64 or 128 weights.
