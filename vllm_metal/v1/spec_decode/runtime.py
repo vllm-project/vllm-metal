@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_metal.v1.sampling_batch import NativeSamplingPlan
+from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS, NativeSamplingPlan
 from vllm_metal.v1.spec_decode.mtp.qwen import is_qwen_mtp
 
 if TYPE_CHECKING:
@@ -24,9 +24,15 @@ if TYPE_CHECKING:
 _UNSUPPORTED_SAMPLING = (
     "Speculative decode verification on Metal supports greedy "
     "requests and, with native sampling, temperature, top-k, "
-    "top-p and min-p. It does not support penalties, token "
-    "constraints, sample logprobs, or logit_bias."
+    "top-p and min-p. Verifying structured output requires greedy sampling. "
+    "Penalties, token constraints, sample logprobs and logit_bias are unsupported."
 )
+
+
+def _can_verify_grammar(params: SamplingParams) -> bool:
+    return (
+        params.structured_outputs is None or params.temperature < GREEDY_TEMPERATURE_EPS
+    )
 
 
 def is_supported_hybrid_spec_method(
@@ -79,11 +85,8 @@ class SpeculativeDecodeController:
         self._next_native_rng_key = next_native_rng_key
 
     def _can_verify(self, params: SamplingParams) -> bool:
-        # Sampled grammars can use native draws without opting into drafting.
-        return NativeSamplingPlan.supports(
-            params,
-            allow_random=self._next_native_rng_key is not None
-            and params.structured_outputs is None,
+        return _can_verify_grammar(params) and NativeSamplingPlan.supports(
+            params, allow_random=self._next_native_rng_key is not None
         )
 
     @staticmethod
@@ -221,17 +224,18 @@ class SpeculativeDecodeController:
         if not decode_segments:
             return []
 
-        for (req_id, _), segment in zip(decode_reqs, decode_segments, strict=True):
+        params = []
+        for (req_id, state), segment in zip(decode_reqs, decode_segments, strict=True):
             if req_id != segment.req_id:
                 raise ValueError(
                     "Speculative decode verification received mismatched request "
                     f"metadata: {req_id!r} != {segment.req_id!r}"
                 )
+            if not _can_verify_grammar(state.sampling_params):
+                raise NotImplementedError(_UNSUPPORTED_SAMPLING)
+            params.append(state.sampling_params)
 
-        plan = NativeSamplingPlan.select(
-            [state.sampling_params for _, state in decode_reqs],
-            self._next_native_rng_key,
-        )
+        plan = NativeSamplingPlan.select(params, self._next_native_rng_key)
         if plan is None:
             raise NotImplementedError(_UNSUPPORTED_SAMPLING)
 

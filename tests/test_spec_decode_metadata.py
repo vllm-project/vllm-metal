@@ -226,14 +226,15 @@ class TestSpecDecodePolicy:
 
         assert controller.draft_limit(greedy, [1], 3) == 3
         assert controller.draft_limit(sampled, [1], 3) == 0
-        with pytest.raises(
-            NotImplementedError, match="Speculative decode verification"
-        ):
+        reqs = [("r0", sampled)]
+        with pytest.raises(NotImplementedError, match="structured output"):
             controller.validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [7]}),
-                [("r0", sampled)],
+                reqs,
                 is_hybrid=False,
             )
+        with pytest.raises(NotImplementedError, match="structured output"):
+            controller.verify(_logits([7, 9]), reqs, [_segment("r0", 0, [7])])
 
     @pytest.mark.parametrize("generated", [1, 2])
     def test_min_tokens_never_delays_drafting(self, generated) -> None:
