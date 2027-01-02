@@ -1791,3 +1791,161 @@ def test_mps_supports_quantization_limits_moe_to_packed_compressed_tensors(
         ),
     )
     assert _supports_quantization(model) is supported
+
+
+@pytest.mark.parametrize("method", ["ngram", "ngram_gpu"])
+def test_configure_mps_accepts_ngram_speculation(method):
+    from vllm_metal.pytorch_backend.worker import configure_mps
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(layer_types=None),
+            get_head_size=lambda: 64,
+            is_diffusion=False,
+            is_mm_prefix_lm=False,
+            has_inner_state=False,
+            use_mla=False,
+            quantization=None,
+            is_moe=False,
+            runner_type="generate",
+            dtype=torch.bfloat16,
+            is_encoder_decoder=False,
+            is_hybrid=False,
+            max_model_len=1024,
+            enforce_eager=False,
+        ),
+        parallel_config=SimpleNamespace(world_size=1, data_parallel_size=1),
+        lora_config=None,
+        kv_transfer_config=None,
+        additional_config={},
+        watermark_config=None,
+        speculative_config=SimpleNamespace(
+            method=method,
+            draft_sample_method="greedy",
+            rejection_sample_method="standard",
+            enable_adaptive_verification=False,
+        ),
+        cache_config=SimpleNamespace(block_size=16, mamba_ssm_cache_dtype="auto"),
+        scheduler_config=SimpleNamespace(async_scheduling=None),
+        compilation_config=SimpleNamespace(mode=None, cudagraph_mode=None),
+    )
+    configure_mps(config)
+    assert config.scheduler_config.async_scheduling is False
+
+
+def test_ngram_speculator_runs_on_mps(mps_worker):
+    mps_worker.run(_check_ngram_speculator)
+
+
+def _reference_ngram(tokens, min_n, max_n, k, last_tok, eligible):
+    if not eligible or len(tokens) <= min_n:
+        return [last_tok] * k
+    best_n, best_pos = 0, -1
+    for n in range(min_n, min(max_n, len(tokens) - 1) + 1):
+        suffix = tokens[-n:]
+        for pos in range(len(tokens) - n - 1, -1, -1):
+            if tokens[pos : pos + n] == suffix:
+                best_n, best_pos = n, pos
+                break
+    if best_n == 0:
+        return [last_tok] * k
+    start = best_pos + best_n
+    draft = list(tokens[start : start + k])
+    draft.extend([last_tok] * (k - len(draft)))
+    return draft
+
+
+def _check_ngram_speculator():
+    from vllm.v1.worker.gpu.spec_decode.ngram.speculator import NgramGPUSpeculator
+
+    from vllm_metal.pytorch_backend.bindings import install
+
+    install()
+    device = torch.device("mps")
+    max_num_reqs, max_model_len, k = 6, 32, 4
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            prompt_lookup_min=2,
+            prompt_lookup_max=4,
+            num_speculative_tokens=k,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_reqs),
+        model_config=SimpleNamespace(max_model_len=max_model_len),
+    )
+
+    # Row 0: longest-n beats shorter rightmost match, rightmost breaks equal-n ties.
+    # Row 1: match near the end with fewer than k tokens available -> tail falls back.
+    # Row 2: no match -> all slots fall back to last_sampled.
+    # Row 3: ineligible (num_sampled == 0) with length > seq_lens_cpu_upper_bound.
+    # Row 4: sequence too short (len <= min_n) -> all slots fall back.
+    seqs = {
+        0: [1, 2, 3, 9, 8, 1, 2, 3, 4, 5, 6, 1, 2, 7, 1, 2, 3],
+        1: [4, 5, 6, 7, 4, 5],
+        2: [10, 11, 12, 13, 14, 15],
+        3: [1, 2, 3, 4] * 7,
+        4: [7, 8],
+    }
+    token_ids = torch.zeros(
+        (max_num_reqs, max_model_len), dtype=torch.int32, device=device
+    )
+    total_len = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+    last_sampled = torch.tensor(
+        [90, 91, 92, 93, 94, 95], dtype=torch.int64, device=device
+    )
+    for slot, seq in seqs.items():
+        token_ids[slot, : len(seq)] = torch.tensor(
+            seq, dtype=torch.int32, device=device
+        )
+        total_len[slot] = len(seq)
+
+    req_states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=token_ids),
+        total_len=SimpleNamespace(gpu=total_len),
+    )
+    speculator = NgramGPUSpeculator(vllm_config, device, req_states)
+
+    slots = [2, 0, 3, 1, 4]
+    num_sampled_list = [1, 1, 0, 2, 1]
+    batch = SimpleNamespace(
+        num_reqs=len(slots),
+        idx_mapping=torch.tensor(slots, dtype=torch.int64, device=device),
+        # Deliberately tighter than row 3 (ineligible chunked prefill).
+        seq_lens_cpu_upper_bound=torch.tensor([6, 17, 10, 6, 2], dtype=torch.int32),
+    )
+    out = speculator.propose(
+        batch,
+        None,
+        None,
+        None,
+        None,
+        torch.tensor(num_sampled_list, dtype=torch.int32, device=device),
+        None,
+        last_sampled,
+        None,
+        None,
+        None,
+    )
+    expected = [
+        _reference_ngram(seqs[slot], 2, 4, k, 90 + slot, sampled > 0)
+        for slot, sampled in zip(slots, num_sampled_list, strict=True)
+    ]
+    assert out.dtype == torch.int64
+    assert out.device.type == "mps"
+    assert out.tolist() == expected
+
+    # Dummy run leaves buffers intact and returns the requested batch slice.
+    dummy = speculator.propose(
+        batch,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        dummy_run=True,
+    )
+    assert dummy.shape == (len(slots), k)

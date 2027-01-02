@@ -82,7 +82,7 @@ def configure_mps(config, *, omni=False):
         )
     spec = config.speculative_config
     if spec is not None and (
-        spec.method != "eagle3"
+        spec.method not in ("eagle3", "ngram", "ngram_gpu")
         or spec.draft_sample_method != "greedy"
         or spec.rejection_sample_method != "standard"
         or spec.enable_adaptive_verification
@@ -90,7 +90,9 @@ def configure_mps(config, *, omni=False):
         or model.is_encoder_decoder
         or config.watermark_config is not None
     ):
-        raise NotImplementedError("MPS speculation currently supports greedy EAGLE3")
+        raise NotImplementedError(
+            "MPS speculation currently supports greedy EAGLE3 and n-gram"
+        )
     block_size = config.cache_config.block_size
     # The engine core resets a hybrid model's block size to its smallest
     # group's, which is max_model_len for mamba groups.

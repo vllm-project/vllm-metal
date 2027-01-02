@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MPS tensor operations for upstream MRv2's greedy EAGLE3 path.
+"""MPS tensor operations for upstream MRv2's greedy EAGLE3 and n-gram paths.
 
 The model, auxiliary-state extraction, proposal loop, verifier bookkeeping and
 cache management remain upstream. These replace its Triton-only device helpers.
@@ -143,3 +143,120 @@ def flatten_sampled(
     columns = (offsets - cu_num_logits[rows]).long()
     values = sampled[rows, columns.clamp_max(sampled.shape[1] - 1)]
     output.copy_(torch.where(columns < num_sampled[rows], values, output))
+
+
+def ngram_init(self, vllm_config, device, req_states):
+    spec = vllm_config.speculative_config
+    assert spec is not None
+    assert spec.prompt_lookup_min is not None
+    assert spec.prompt_lookup_max is not None
+    assert 1 <= spec.prompt_lookup_min <= spec.prompt_lookup_max
+    self.vllm_config = vllm_config
+    self.device = device
+    self.req_states = req_states
+    self.speculative_config = spec
+    self.num_speculative_steps = spec.num_speculative_tokens
+    self.min_n = spec.prompt_lookup_min
+    self.max_n = spec.prompt_lookup_max
+    self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+    self.max_model_len = vllm_config.model_config.max_model_len
+    self.drafts = torch.zeros(
+        (self.max_num_reqs, self.num_speculative_steps),
+        dtype=torch.int64,
+        device=device,
+    )
+
+
+@torch.inference_mode()
+def ngram_propose(
+    self,
+    input_batch,
+    attn_metadata,
+    slot_mappings,
+    last_hidden_states,
+    aux_hidden_states,
+    num_sampled,
+    num_rejected,
+    last_sampled,
+    next_prefill_tokens,
+    temperature,
+    seeds,
+    dp_sync_state=None,
+    dummy_run=False,
+    skip_attn_for_dummy_run=False,
+    mm_inputs=None,
+    is_profile=False,
+    num_speculative_tokens=None,
+):
+    del (
+        attn_metadata,
+        slot_mappings,
+        last_hidden_states,
+        aux_hidden_states,
+        num_rejected,
+        next_prefill_tokens,
+        temperature,
+        seeds,
+        dp_sync_state,
+        skip_attn_for_dummy_run,
+        mm_inputs,
+        is_profile,
+        num_speculative_tokens,
+    )
+    num_reqs = input_batch.num_reqs
+    out = self.drafts[:num_reqs]
+    if dummy_run or num_reqs == 0:
+        return out
+
+    slots = input_batch.idx_mapping.long()
+    last_tok = last_sampled.view(-1)[slots].to(torch.int64)
+    upper = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+    if upper is not None:
+        max_len = min(int(upper[:num_reqs].max()) + 2, self.max_model_len)
+    else:
+        max_len = self.max_model_len
+
+    if max_len <= self.min_n:
+        out.copy_(last_tok[:, None].expand(num_reqs, self.num_speculative_steps))
+        return out
+
+    device = out.device
+    token_ids = self.req_states.all_token_ids.gpu
+    seq_lens = self.req_states.total_len.gpu[slots].long()
+    hist = token_ids[slots, :max_len]
+
+    suf_offsets = torch.arange(self.max_n, device=device, dtype=torch.int64)
+    suf_pos = (seq_lens[:, None] - self.max_n + suf_offsets[None, :]).clamp(
+        0, max_len - 1
+    )
+    suffix = hist.gather(1, suf_pos)
+
+    pos = torch.arange(max_len, device=device, dtype=torch.int64)
+    best_n = torch.zeros(num_reqs, device=device, dtype=torch.int64)
+    best_pos = torch.zeros(num_reqs, device=device, dtype=torch.int64)
+
+    for n in range(self.min_n, min(self.max_n, max_len - 1) + 1):
+        width = max_len - n
+        match = pos[:width] <= (seq_lens[:, None] - n - 1)
+        suf_start = self.max_n - n
+        for j in range(n):
+            match &= (
+                hist[:, j : j + width] == suffix[:, suf_start + j : suf_start + j + 1]
+            )
+        # Positive (pos + 1) lets amax pick the rightmost matching position.
+        row_best = torch.where(match, pos[:width] + 1, 0).amax(dim=1)
+        found = row_best > 0
+        best_n = torch.where(found, n, best_n)
+        best_pos = torch.where(found, row_best - 1, best_pos)
+
+    eligible = (num_sampled > 0) & (best_n > 0)
+    draft_start = best_pos + best_n
+    avail = (seq_lens - draft_start).clamp_min(0)
+    k_offsets = torch.arange(
+        self.num_speculative_steps, device=device, dtype=torch.int64
+    )
+    gather_pos = (draft_start[:, None] + k_offsets[None, :]).clamp(0, max_len - 1)
+    valid = eligible[:, None] & (k_offsets[None, :] < avail[:, None])
+    gathered = hist.gather(1, gather_pos).to(torch.int64)
+    out.copy_(torch.where(valid, gathered, last_tok[:, None]))
+    return out
