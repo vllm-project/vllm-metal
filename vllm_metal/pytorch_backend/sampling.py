@@ -13,6 +13,8 @@
 # https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/worker/gpu/sample/logit_bias.py#L303-L349
 # Penalties wrappers, rebound because upstream uses Triton bincount/penalty kernels:
 # https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/worker/gpu/sample/penalties.py#L186-L295
+# Thinking-budget wrapper, rebound because upstream uses Triton marker-scan kernels:
+# https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/worker/gpu/sample/thinking_budget.py
 # ruff: noqa: N803
 
 from functools import cache
@@ -367,3 +369,181 @@ def apply_grammar_bitmask(
     )
     mask.index_copy_(0, rows, forbidden)
     logits.masked_fill_(mask[:-1], -float("inf"))
+
+
+# Upstream's cold-scan block width; bounds temporary scan memory on long prompts.
+_THINKING_SCAN_BLOCK = 1024
+
+
+def _last_marker_match(
+    window: torch.Tensor,
+    base: torch.Tensor,
+    end_pos: torch.Tensor,
+    active: torch.Tensor,
+    marker: torch.Tensor,
+    current: torch.Tensor,
+) -> torch.Tensor:
+    marker_len = marker.shape[0]
+    if window.shape[1] < marker_len:
+        return current
+    pos = base[:, None].to(current.dtype) + torch.arange(
+        window.shape[1] - marker_len + 1, device=window.device, dtype=current.dtype
+    )
+    matched = (
+        active[:, None]
+        & (pos + marker_len <= end_pos[:, None])
+        & (window.unfold(1, marker_len, 1) == marker).all(dim=-1)
+    )
+    best = torch.where(matched, pos, -1).amax(dim=1)
+    return torch.maximum(current, best)
+
+
+def _load_effective_tokens(
+    all_token_ids: torch.Tensor,
+    input_ids: torch.Tensor,
+    reqs: torch.Tensor,
+    tlen: torch.Tensor,
+    first_pos: torch.Tensor,
+    pos: torch.Tensor,
+) -> torch.Tensor:
+    in_idx = (first_pos[:, None] + pos - tlen[:, None] + 1).clamp(
+        0, input_ids.shape[0] - 1
+    )
+    draft = input_ids[in_idx]
+    if all_token_ids.shape[1] == 0:
+        return draft
+    committed = all_token_ids[reqs[:, None], pos.clamp(0, all_token_ids.shape[1] - 1)]
+    return torch.where(pos < tlen[:, None], committed, draft)
+
+
+def apply_thinking_budget(
+    logits: torch.Tensor,
+    req_ids: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    thinking_token_budget: torch.Tensor,
+    all_token_ids: torch.Tensor,
+    total_len: torch.Tensor,
+    input_ids: torch.Tensor,
+    expanded_local_pos: torch.Tensor,
+    cached_last_start: torch.Tensor,
+    cached_last_end: torch.Tensor,
+    cached_scan_pos: torch.Tensor,
+    reasoning_start_token_ids: torch.Tensor,
+    natural_reasoning_end_token_ids: torch.Tensor,
+    reasoning_end_token_ids: torch.Tensor,
+) -> None:
+    """Apply per-request thinking_token_budget in place on MPS."""
+    num_tokens, vocab_size = logits.shape
+    start_len = reasoning_start_token_ids.shape[0]
+    natural_end_len = natural_reasoning_end_token_ids.shape[0]
+    end_len = reasoning_end_token_ids.shape[0]
+    if (
+        num_tokens == 0
+        or vocab_size == 0
+        or req_ids.numel() == 0
+        or not (start_len and natural_end_len and end_len)
+    ):
+        return
+
+    device = logits.device
+    overlap = max(start_len, natural_end_len) - 1
+
+    reqs = req_ids.long()
+    safe_reqs = reqs.clamp_min(0)
+    active_req = (reqs >= 0) & (thinking_token_budget[safe_reqs] >= 0)
+    tlen = total_len[safe_reqs]
+    spos = cached_scan_pos[safe_reqs]
+    lstart = cached_last_start[safe_reqs]
+    lend = cached_last_end[safe_reqs]
+    reset = spos > tlen
+    spos = torch.where(reset, 0, spos).clamp_min(0)
+    lstart = torch.where(reset, -1, lstart)
+    lend = torch.where(reset, -1, lend)
+
+    row_reqs = expanded_idx_mapping.long()
+    safe_row_reqs = row_reqs.clamp_min(0)
+    row_budget = thinking_token_budget[safe_row_reqs]
+    active_row = (row_reqs >= 0) & (row_budget >= 0)
+    row_local = expanded_local_pos.long()
+
+    # Read both loop bounds in one scalar sync so decode scans only newly
+    # committed tokens instead of the full max_model_len row.
+    req_span = torch.where(active_req, (tlen - spos).clamp_min(0), 0)
+    max_span, max_local = torch.stack(
+        (req_span.max().long(), torch.where(active_row, row_local, 0).max())
+    ).tolist()
+
+    # Phase 1: incrementally update cached committed-token marker positions.
+    max_col = all_token_ids.shape[1] - 1
+    for chunk_off in range(0, max_span, _THINKING_SCAN_BLOCK):
+        rem = max_span - chunk_off
+        win_w = min(_THINKING_SCAN_BLOCK + overlap, rem)
+        base = spos.long() + chunk_off
+        cols = (base[:, None] + torch.arange(win_w, device=device)).clamp(0, max_col)
+        window = all_token_ids[safe_reqs[:, None], cols]
+        lstart = _last_marker_match(
+            window, base, tlen, active_req, reasoning_start_token_ids, lstart
+        )
+        lend = _last_marker_match(
+            window, base, tlen, active_req, natural_reasoning_end_token_ids, lend
+        )
+
+    new_scan_pos = (tlen - overlap).clamp_min(0).to(cached_scan_pos.dtype)
+    # Inactive or negative slots write to a spare tail slot so they never
+    # collide with slot 0.
+    dst = torch.where(active_req, safe_reqs, cached_last_start.shape[0])
+    for buf, vals in (
+        (cached_last_start, lstart),
+        (cached_last_end, lend),
+        (cached_scan_pos, new_scan_pos),
+    ):
+        tmp = torch.cat((buf, buf.new_zeros(1)))
+        tmp.index_copy_(0, dst, vals)
+        buf.copy_(tmp[:-1])
+
+    # Phase 2: scan uncommitted draft tokens (if any) and force the end marker.
+    row_tlen = total_len[safe_row_reqs].long()
+    eff_len = row_tlen + row_local
+    first_pos = torch.arange(num_tokens, device=device) - row_local
+    row_last_start = cached_last_start[safe_row_reqs]
+    row_last_end = cached_last_end[safe_row_reqs]
+
+    if max_local > 0:
+
+        def _scan_draft(marker: torch.Tensor, current: torch.Tensor) -> torch.Tensor:
+            mlen = marker.shape[0]
+            lo = (row_tlen - mlen + 1).clamp_min(0)
+            pos = lo[:, None] + torch.arange(max_local + mlen - 1, device=device)
+            window = _load_effective_tokens(
+                all_token_ids, input_ids, safe_row_reqs, row_tlen, first_pos, pos
+            )
+            return _last_marker_match(window, lo, eff_len, active_row, marker, current)
+
+        row_last_start = _scan_draft(reasoning_start_token_ids, row_last_start)
+        row_last_end = _scan_draft(natural_reasoning_end_token_ids, row_last_end)
+
+    should_force = (
+        active_row
+        & (row_last_start >= 0)
+        & (row_last_start > row_last_end)
+        & ((eff_len - (row_last_start.long() + start_len)) >= row_budget.long())
+    )
+
+    end_prefix_len = torch.zeros(num_tokens, dtype=torch.long, device=device)
+    if end_len > 1:
+        tail_w = end_len - 1
+        tail_pos = eff_len[:, None] - tail_w + torch.arange(tail_w, device=device)
+        tail = _load_effective_tokens(
+            all_token_ids, input_ids, safe_row_reqs, row_tlen, first_pos, tail_pos
+        )
+        for prefix_len in range(1, end_len):
+            match = (eff_len >= prefix_len) & (
+                tail[:, tail_w - prefix_len :] == reasoning_end_token_ids[:prefix_len]
+            ).all(dim=1)
+            end_prefix_len = torch.where(match, prefix_len, end_prefix_len)
+
+    force_token_id = reasoning_end_token_ids[end_prefix_len].long()
+    rows = torch.arange(num_tokens, device=device)
+    col = torch.where(should_force, force_token_id, 0)
+    cur = logits[rows, col]
+    logits[rows, col] = torch.where(should_force, logits.new_full((), 1.0e9), cur)

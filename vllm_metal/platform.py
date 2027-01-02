@@ -383,23 +383,24 @@ class MetalPlatform(Platform):
                 parameter="logprobs",
             )
 
-        unsupported_controls = [
-            name
-            for name, enabled in (
-                (
-                    "thinking_token_budget",
-                    getattr(params, "thinking_token_budget", None) is not None,
-                ),
-            )
-            if enabled
-        ]
         if envs.VLLM_METAL_BACKEND == "mps":
-            unsupported_controls += [
+            unsupported_controls = [
                 name
                 for name, enabled in (
                     ("temperature", params.temperature != 0 and cls._mps_speculative),
                     ("bad_words", bool(params.bad_words)),
                     ("logprob_token_ids", params.logprob_token_ids is not None),
+                )
+                if enabled
+            ]
+        else:
+            unsupported_controls = [
+                name
+                for name, enabled in (
+                    (
+                        "thinking_token_budget",
+                        getattr(params, "thinking_token_budget", None) is not None,
+                    ),
                 )
                 if enabled
             ]

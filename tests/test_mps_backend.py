@@ -1474,6 +1474,178 @@ def test_mps_logit_bias_controls(state):
     assert torch.equal(out, expected)
 
 
+def test_mps_thinking_budget_matches_upstream(state):
+    """Upstream ThinkingBudgetState matches CPUThinkingBudgetState on MPS.
+
+    Covers multi-token start/natural-end/forced-end markers, budget=0, mixed
+    unbudgeted slots, incremental cache updates, speculative draft windows,
+    forced-end prefix continuation, and preemption cache resets.
+    """
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.worker.cpu.sampler import CPUThinkingBudgetState
+    from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
+    from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
+
+    device = torch.device("mps")
+    vocab_size = 32
+    reasoning_cfg = SimpleNamespace(
+        reasoning_start_token_ids=[10, 11],
+        natural_reasoning_end_token_ids=[20, 21],
+        reasoning_end_token_ids=[19, 20, 21],
+    )
+    cpu_req_state = SimpleNamespace(
+        max_num_reqs=state.max_num_reqs,
+        device=torch.device("cpu"),
+        all_token_ids=torch.zeros((4, 64), dtype=torch.int32),
+        total_len=torch.zeros(4, dtype=torch.int32),
+    )
+    mps_tb = ThinkingBudgetState(state, reasoning_cfg)
+    cpu_tb = CPUThinkingBudgetState(cpu_req_state, reasoning_cfg)
+
+    for slot, budget in ((0, 2), (1, 0), (2, 1), (3, None)):
+        params = SamplingParams(temperature=0.0, thinking_token_budget=budget)
+        mps_tb.add_request(slot, params)
+        cpu_tb.add_request(slot, params)
+    mps_tb.apply_staged_writes()
+
+    def set_history(seqs: dict[int, list[int]]) -> None:
+        for slot, seq in seqs.items():
+            t = torch.tensor(seq, dtype=torch.int32)
+            state.all_token_ids.gpu[slot, : len(seq)] = t.to(device)
+            state.total_len.gpu[slot] = len(seq)
+            cpu_req_state.all_token_ids[slot, : len(seq)] = t
+            cpu_req_state.total_len[slot] = len(seq)
+
+    def run_step(
+        idx_map: list[int],
+        exp_map: list[int],
+        local_pos: list[int],
+        input_ids: list[int],
+        seed: int,
+    ) -> torch.Tensor:
+        torch.manual_seed(seed)
+        base_logits = torch.randn(len(exp_map), vocab_size, dtype=torch.float32)
+        mps_logits = base_logits.to(device)
+        cpu_logits = base_logits.clone()
+        idx_np = np.array(idx_map, dtype=np.int32)
+        seq_ub = np.full(len(idx_map), 64, dtype=np.int32)
+
+        def make_ctx(dev: torch.device) -> LogitsContext:
+            return LogitsContext(
+                expanded_idx_mapping=torch.tensor(
+                    exp_map, dtype=torch.int32, device=dev
+                ),
+                idx_mapping=torch.tensor(idx_map, dtype=torch.int32, device=dev),
+                idx_mapping_np=idx_np,
+                expanded_local_pos=torch.tensor(
+                    local_pos, dtype=torch.int32, device=dev
+                ),
+                input_ids=torch.tensor(input_ids, dtype=torch.int32, device=dev),
+                pos=torch.zeros(len(exp_map), dtype=torch.int64, device=dev),
+                seq_lens_upper_bound_np=seq_ub,
+            )
+
+        mps_tb.apply(mps_logits, make_ctx(device))
+        cpu_tb.apply(cpu_logits, make_ctx(torch.device("cpu")))
+        torch.testing.assert_close(mps_logits.cpu(), cpu_logits, atol=0.0, rtol=0.0)
+        return mps_logits.cpu()
+
+    # Step 1 (cold scan):
+    # - slot 0: under budget (1 reasoning token < 2)
+    # - slot 1: budget=0 right after start marker -> forces 19
+    # - slot 2: reasoning already closed naturally
+    # - slot 3: unbudgeted with unclosed reasoning -> untouched
+    set_history(
+        {
+            0: [1, 10, 11, 5],
+            1: [2, 10, 11],
+            2: [10, 11, 5, 20, 21, 6],
+            3: [10, 11, 5, 6, 7],
+        }
+    )
+    out1 = run_step([0, 1, 2, 3], [0, 1, 2, 3], [0, 0, 0, 0], [5, 11, 6, 7], seed=1)
+    assert out1[1, 19].item() == 1.0e9
+    assert (out1[0] == 1.0e9).sum().item() == 0
+    assert (out1[2] == 1.0e9).sum().item() == 0
+    assert (out1[3] == 1.0e9).sum().item() == 0
+
+    # Step 2 (incremental + speculative verification + preemption reset):
+    # - slot 0 hits budget=2 and drafts [19, 20, 21]:
+    #   row 0 -> forces 19; row 1 -> forces 20; row 2 -> forces 21;
+    #   row 3 sees [20, 21] natural end -> no force.
+    # - slot 1 preempted to shorter history without <think> -> cache resets, no force.
+    # - slot 2 drafts [10, 11, 8] -> crosses start marker + budget=1 -> forces 19.
+    set_history(
+        {
+            0: [1, 10, 11, 5, 6],
+            1: [2],
+            2: [10, 11, 5, 20, 21, 6],
+            3: [10, 11, 5, 6, 7, 8],
+        }
+    )
+    out2 = run_step(
+        idx_map=[0, 1, 2, 3],
+        exp_map=[0, 0, 0, 0, 1, 2, 2, 2, 2, 3],
+        local_pos=[0, 1, 2, 3, 0, 0, 1, 2, 3, 0],
+        input_ids=[6, 19, 20, 21, 2, 6, 10, 11, 8, 8],
+        seed=2,
+    )
+    assert out2[0, 19].item() == 1.0e9
+    assert out2[1, 20].item() == 1.0e9
+    assert out2[2, 21].item() == 1.0e9
+    assert (out2[3] == 1.0e9).sum().item() == 0
+    assert (out2[4] == 1.0e9).sum().item() == 0
+    assert (out2[5:8] == 1.0e9).sum().item() == 0
+    assert out2[8, 19].item() == 1.0e9
+    assert (out2[9] == 1.0e9).sum().item() == 0
+
+
+def test_mps_thinking_budget_cold_scan_across_chunk_boundary():
+    """Chunked cold scan finds multi-token markers straddling the 1024-token boundary."""
+    from vllm_metal.pytorch_backend.sampling import apply_thinking_budget
+
+    device = torch.device("mps")
+    all_ids = torch.full((2, 1200), 3, dtype=torch.int32, device=device)
+    # Slot 0: start marker [10, 11] straddles chunk boundary at 1023..1024.
+    all_ids[0, 1023] = 10
+    all_ids[0, 1024] = 11
+    # Slot 1: start at 100, closed at 1023..1024 -> must not force.
+    all_ids[1, 100] = 10
+    all_ids[1, 101] = 11
+    all_ids[1, 1023] = 20
+    all_ids[1, 1024] = 21
+
+    logits = torch.zeros((3, 32), dtype=torch.float32, device=device)
+    cached_start = torch.full((2,), -1, dtype=torch.int32, device=device)
+    cached_end = torch.full((2,), -1, dtype=torch.int32, device=device)
+    cached_scan = torch.zeros(2, dtype=torch.int32, device=device)
+    # Include a -1 padded slot to ensure inactive rows do not clobber slot 0.
+    slots = torch.tensor([0, 1, -1], dtype=torch.int32, device=device)
+
+    apply_thinking_budget(
+        logits,
+        slots,
+        slots,
+        torch.tensor([10, 10], dtype=torch.int32, device=device),
+        all_ids,
+        torch.tensor([1100, 1100], dtype=torch.int32, device=device),
+        torch.tensor([3, 3, 3], dtype=torch.int32, device=device),
+        torch.zeros(3, dtype=torch.int32, device=device),
+        cached_start,
+        cached_end,
+        cached_scan,
+        torch.tensor([10, 11], dtype=torch.int32, device=device),
+        torch.tensor([20, 21], dtype=torch.int32, device=device),
+        torch.tensor([20, 21], dtype=torch.int32, device=device),
+    )
+    assert cached_start.cpu().tolist() == [1023, 100]
+    assert cached_end.cpu().tolist() == [-1, 1023]
+    assert cached_scan.cpu().tolist() == [1099, 1099]
+    assert logits[0, 20].item() == 1.0e9
+    assert (logits[1] == 1.0e9).sum().item() == 0
+    assert (logits[2] == 1.0e9).sum().item() == 0
+
+
 def test_mps_grammar_bitmask(mps_worker):
     mps_worker.run(_check_grammar_bitmask)
 

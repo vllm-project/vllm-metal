@@ -98,6 +98,7 @@ def install():
         prompt_logprob,
         sampler,
         states,
+        thinking_budget,
     )
 
     from vllm_metal.pytorch_backend import runtime, sampling
@@ -169,6 +170,7 @@ def install():
     logit_bias.apply_logit_bias = sampling.apply_logit_bias
     penalties.bincount = sampling.bincount
     penalties.apply_penalties = sampling.apply_penalties
+    thinking_budget.apply_thinking_budget = sampling.apply_thinking_budget
     logprob.compute_token_logprobs = sampling.compute_token_logprobs
     prompt_logprob.compute_token_logprobs = sampling.compute_token_logprobs
     # MPS topk over a chunk's logits peaks at about 6x their size: 3 GB for
