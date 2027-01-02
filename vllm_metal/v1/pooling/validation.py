@@ -12,6 +12,7 @@ from vllm.v1.core.sched.output import NewRequestData
 from vllm_metal.v1.pooling.contract import (
     CLASSIFY_TASK,
     EMBED_TASK,
+    TOKEN_CLASSIFY_TASK,
     PoolingBackend,
 )
 from vllm_metal.v1.pooling.options import unsupported_pooling_option
@@ -22,6 +23,7 @@ SUPPORTED_POOLER_TASKS: tuple[PoolingTask | None, ...] = (
     None,
     EMBED_TASK,
     CLASSIFY_TASK,
+    TOKEN_CLASSIFY_TASK,
 )
 
 
@@ -85,6 +87,9 @@ class PoolingConfigView:
     def sequence_pooling_types(self) -> tuple[str | None, str | None]:
         seq_pooling_type = self.pooler_config.seq_pooling_type
         pooling_type = self.pooler_config.pooling_type
+        if pooling_type is not None and pooling_type == self.token_pooling_type:
+            # vLLM resolved it to tok_pooling_type, for example STEP.
+            pooling_type = None
         return (
             str(seq_pooling_type) if seq_pooling_type is not None else None,
             str(pooling_type) if pooling_type is not None else None,
@@ -96,6 +101,11 @@ class PoolingConfigView:
             if pooling_type is not None:
                 return pooling_type
         return None
+
+    @property
+    def token_pooling_type(self) -> str | None:
+        tok_pooling_type = self.pooler_config.tok_pooling_type
+        return str(tok_pooling_type) if tok_pooling_type is not None else None
 
     @property
     def embed_activation_allowed(self) -> bool:
@@ -119,7 +129,8 @@ class PoolingConfigView:
         if self.task not in SUPPORTED_POOLER_TASKS:
             raise NotImplementedError(
                 "Metal pooling supports only pooler_config.task unset, 'embed', "
-                f"or 'classify'; got {self.task!r} for model={self.label}."
+                f"'classify' or 'token_classify'; got {self.task!r} for "
+                f"model={self.label}."
             )
 
         sequence_pooling_type = self.unsupported_sequence_pooling_type
