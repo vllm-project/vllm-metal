@@ -165,13 +165,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # elementwise glue. Bitwise-identical on the quantized serving path;
     # set to "1" to enable, the default keeps the eager per-op dispatch.
     "VLLM_METAL_COMPILED_MLP": _bool("VLLM_METAL_COMPILED_MLP", False),
-    # MLX-native random sampling (default on); greedy behavior is unchanged.
-    # Seeded requests use per-request MLX keys in sync and deferred sampling.
-    # Penalties, sample logprobs,
-    # allowed-token IDs, bad words, and structured outputs keep random
-    # sampling on torch. Drafts are always verified natively.
-    # Set to "0" to sample every non-greedy step with the torch sampler, which
-    # leaves only greedy requests to speculation.
+    # Set to "0" to use Torch for random draws and limit speculation to greedy requests.
     "VLLM_METAL_NATIVE_SAMPLING": _bool("VLLM_METAL_NATIVE_SAMPLING", True),
     # Emergency override for automatic M5 NAX prefill attention.
     "VLLM_METAL_DISABLE_NAX": _bool("VLLM_METAL_DISABLE_NAX", False),
