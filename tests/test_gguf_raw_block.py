@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for the raw-block GGUF tensor and its K-quant, IQ3_XXS and IQ2 kernels.
+"""Tests for the raw-block GGUF tensor and its K-quant, IQ3 and IQ2 kernels.
 
 K-quant fixtures are built as raw blocks field-by-field because gguf-py
 cannot quantize K-quants; ``gguf.quants.dequantize`` stays the authoritative
@@ -26,11 +26,15 @@ _RAW_QTYPES = [
     GGMLQuantizationType.IQ2_S,
     GGMLQuantizationType.IQ2_XS,
     GGMLQuantizationType.IQ2_XXS,
+    GGMLQuantizationType.IQ3_S,
 ]
 _FAST_QTYPES = (
     GGMLQuantizationType.Q2_K,
     GGMLQuantizationType.Q3_K,
     GGMLQuantizationType.Q6_K,
+    GGMLQuantizationType.IQ3_XXS,
+    GGMLQuantizationType.IQ3_S,
+    GGMLQuantizationType.IQ2_S,
 )
 
 
@@ -63,6 +67,7 @@ def _make_raw_tensor(
         GGMLQuantizationType.IQ2_S,
         GGMLQuantizationType.IQ2_XS,
         GGMLQuantizationType.IQ2_XXS,
+        GGMLQuantizationType.IQ3_S,
     ):
         raw = build_iq_grid_blocks(rows, cols, qtype)
     else:
@@ -82,6 +87,7 @@ def _make_raw_tensor(
         (GGMLQuantizationType.IQ2_S, 2, 82),
         (GGMLQuantizationType.IQ2_XS, 2, 74),
         (GGMLQuantizationType.IQ2_XXS, 2, 66),
+        (GGMLQuantizationType.IQ3_S, 3, 110),
     ],
 )
 def test_contract_matches_logical_shape(qtype, bits, block_bytes):
@@ -354,8 +360,8 @@ def _assert_close_to(out: mx.array, expected: mx.array) -> None:
 )
 def test_gather_matmul_matches_expert_oracle(monkeypatch, qtype, fast_flag, tokens):
     # SwitchGLU's unsorted call: x (B, L, 1, 1, in) routed by indices (B, L, k).
-    # Fast SIMD K-quants switch to dense above 8 assignments/expert; legacy and
-    # IQ raw-block qtypes keep the 2 assignments/expert cutoff even with =1.
+    # Fast SIMD qtypes switch to dense above 8 assignments/expert; legacy
+    # kernels (and IQ2_XS/IQ2_XXS) keep the 2 assignments/expert cutoff.
     monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", fast_flag)
     uses_fast = fast_flag == "1" and qtype in _FAST_QTYPES
     dequantizes = (tokens * 2) > (8 if uses_fast else 2) * _NUM_EXPERTS
@@ -368,6 +374,31 @@ def test_gather_matmul_matches_expert_oracle(monkeypatch, qtype, fast_flag, toke
 
     assert out.shape == (1, tokens, 2, 1, 8)
     assert calls["gemm"] == int(dequantizes)
+    _assert_close_to(out, _gather_oracle(x, indices, experts))
+
+
+@pytest.mark.parametrize(
+    "qtype", [GGMLQuantizationType.Q6_K, GGMLQuantizationType.IQ3_S]
+)
+@pytest.mark.parametrize("group_experts", [1, 3])
+def test_gather_matmul_expert_groups_match_oracle(monkeypatch, qtype, group_experts):
+    # Stacks above the dense limit dequantize only the used experts, a group
+    # at a time; shrink the limit so the small fixture takes that arm.
+    import vllm_metal.gguf.raw_block as raw_block
+
+    qt, experts = _make_expert_tensor(qtype)
+    rows_per_expert = qt.out_features // _NUM_EXPERTS
+    monkeypatch.setattr(
+        raw_block,
+        "_GATHER_DENSE_MAX_ELEMENTS",
+        group_experts * rows_per_expert * qt.in_features,
+    )
+    x = mx.random.normal((1, 40, 1, 1, qt.in_features))
+    indices = mx.random.randint(0, _NUM_EXPERTS - 1, (1, 40, 2))  # one expert unused
+
+    out = qt.gather_matmul(x, indices, num_experts=_NUM_EXPERTS)
+
+    assert out.shape == (1, 40, 2, 1, rows_per_expert)
     _assert_close_to(out, _gather_oracle(x, indices, experts))
 
 
