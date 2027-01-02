@@ -506,7 +506,6 @@ class MetalModelRunner:
         # when pp.size > 1; stays None on the single-stage path.
         self._pp_model: PipelinedModel | None = None
 
-        # Structured-output bitmask applier for the paged path.
         self._structured_output_applier = MetalStructuredOutputApplier(
             mask_stride=vllm_config.num_speculative_tokens
             + (0 if self.model_config.is_diffusion else 1)
@@ -1894,27 +1893,15 @@ class MetalModelRunner:
         # Sampling waits for the forward already submitted by _start_paged_forward.
         logits = self._mask_sampling_logits(logits)
 
-        # ---- apply structured output bitmask if present ----
+        # Mask before splitting rows for verification, decode and prefill.
         if grammar_output is not None:
             logits = self._structured_output_applier.apply_paged(
-                scheduler_output,
-                grammar_output,
-                decode_reqs,
-                prefill_reqs,
-                logits_cu_seqlens,
-                num_decode_segments,
-                logits,
-                decode_segments=decode_segments,
+                grammar_output, decode_segments, prefill_reqs, logits_cu_seqlens, logits
             )
 
-        # ---- sample tokens ----
         vocab_size = self._vocab_size
         next_native_rng_key = (
-            self._next_native_sample_key
-            if self._native_sampling_enabled
-            and grammar_output is None
-            and not scheduler_output.has_structured_output_requests
-            else None
+            self._next_native_sample_key if self._native_sampling_enabled else None
         )
         if has_scheduled_drafts:
             decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
@@ -3104,12 +3091,7 @@ class MetalModelRunner:
                 return self._attach_kv_connector_output(batch.to_model_runner_output())
             return None
 
-        # Defensive invariant: the vLLM scheduler sets has_structured_output_requests
-        # only when at least one SO request is present in the *current* scheduled
-        # batch (not the global queue). Any such request on the paged path must
-        # contribute a paged decode or prefill entry, so has_paged_work() must be
-        # True. If this fires, a scheduler change broke that contract and the
-        # bitmask would have been silently skipped on the synchronous tail.
+        # The synchronous tail has no logits to mask.
         if (
             self._paged_attention_runtime is not None
             and scheduler_output.has_structured_output_requests

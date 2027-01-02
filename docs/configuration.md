@@ -71,15 +71,18 @@ The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler conf
 ## Scheduling and sampling
 
 MLX suppresses stop tokens until `min_tokens`, including during speculative
-verification. A sub-batch uses Torch if any request needs penalties, sample
-logprobs, allowed-token IDs, bad words or `logit_bias`. Structured output
-also sends ordinary random draws to Torch. Draft verification stays native.
+verification. If a grammar allows only stop tokens, they remain available.
+Structured requests can use MLX from the first token, including seeded draws.
+Grammar steps run synchronously. A sub-batch uses Torch if any request needs
+penalties, sample logprobs, allowed-token IDs, bad words or `logit_bias`.
+Draft verification stays native.
 
 MLX and Torch use different random streams. A fixed seed can produce different
 tokens when a request switches samplers, including after upgrading to native
-`min_tokens` support. MLX keys seeded draws by output position. Reproducing
-the sequence requires identical logits and sampling parameters. Batch shape can
-change logits, and unseeded draws also depend on scheduling and batch order.
+`min_tokens` or structured sampling. MLX keys seeded draws by output position.
+Reproducing the sequence requires identical logits and sampling parameters.
+Batch shape can change logits, and unseeded draws also depend on scheduling
+and batch order.
 
 The MLX backend supports `--async-scheduling-depth 2` (the default); larger
 depths are rejected. `--masked-token-ids` is not supported with pipeline

@@ -215,6 +215,26 @@ class TestSpecDecodePolicy:
         params.repetition_penalty = 1.1
         assert controller.draft_limit(state, [1], 3) == 0
 
+    def test_only_greedy_grammar_requests_can_draft(self) -> None:
+        controller = SpeculativeDecodeController(_engine_key)
+        greedy = _request_state()
+        sampled = _request_state(temperature=0.7)
+        for state in (greedy, sampled):
+            state.sampling_params.structured_outputs = StructuredOutputsParams(
+                regex="a*"
+            )
+
+        assert controller.draft_limit(greedy, [1], 3) == 3
+        assert controller.draft_limit(sampled, [1], 3) == 0
+        with pytest.raises(
+            NotImplementedError, match="Speculative decode verification"
+        ):
+            controller.validate_supported(
+                _scheduler_output(scheduled_spec_decode_tokens={"r0": [7]}),
+                [("r0", sampled)],
+                is_hybrid=False,
+            )
+
     @pytest.mark.parametrize("generated", [1, 2])
     def test_min_tokens_never_delays_drafting(self, generated) -> None:
         state = _request_state(

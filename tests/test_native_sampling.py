@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import mlx.core as mx
 import pytest
 import torch
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 from tests.stub_runner import make_stub_runner
@@ -725,15 +725,22 @@ class TestSeededNativeSampling:
         mx.eval(*others)
         assert all(o.tolist() != a.tolist() for o in others)
 
-    def test_same_seed_reproduces_tokens(self) -> None:
+    def test_seeded_draws_depend_on_prepared_logits_and_position(self) -> None:
         logits = mx.random.normal((1, VOCAB_SIZE), key=mx.random.key(5))
-        params = [_random_params(temperature=1.5, top_k=0, top_p=1.0, seed=42)]
-        runs = [
-            [self._sample(logits, params, [n], engine_seed=e)[0] for n in range(32)]
-            for e in (0, 1)
-        ]
-        assert runs[0] == runs[1]
-        assert len(set(runs[0])) > 1
+        logits[:, 8:] = -mx.inf
+
+        def stream(engine_seed, grammar):
+            params = _random_params(
+                temperature=1.5, top_k=0, top_p=1.0, seed=42, structured_outputs=grammar
+            )
+            return [
+                self._sample(logits, [params], [n], engine_seed=engine_seed)[0]
+                for n in range(32)
+            ]
+
+        plain = stream(0, None)
+        assert len(set(plain)) > 1
+        assert stream(1, StructuredOutputsParams(regex="[0-9]+")) == plain
 
     def test_different_seeds_differ(self) -> None:
         logits = mx.random.normal((1, VOCAB_SIZE), key=mx.random.key(5))

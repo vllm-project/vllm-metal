@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.pooling_params import PoolingParams
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -38,6 +38,7 @@ from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.distributed.pipeline import PipelineGroup
 from vllm_metal.v1.sampling import Sampler
+from vllm_metal.v1.sampling_batch import create_request_generator
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPDraftSeed
@@ -567,40 +568,23 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             ),
         )
 
-    def _make_grammar_output(
-        self,
-        req_ids: list[str],
-        allowed_token_id: int,
-    ) -> SimpleNamespace:
-        return self._make_grammar_rows(
-            req_ids,
-            [allowed_token_id for _ in req_ids],
-        )
-
-    def _make_grammar_rows(
-        self,
-        req_ids: list[str],
-        allowed_token_ids: list[int],
-    ) -> SimpleNamespace:
-        bitmask = np.zeros((len(allowed_token_ids), 1), dtype=np.int32)
-        for row, allowed_token_id in enumerate(allowed_token_ids):
-            bitmask[row, 0] = 1 << allowed_token_id
-        return SimpleNamespace(
-            structured_output_request_ids=req_ids,
-            grammar_bitmask=bitmask,
-        )
-
     def _install_paged_state(
         self,
         runner: mr.MetalModelRunner,
         decode_reqs: list[tuple[str, mr.RequestState]],
-        decode_segments: tuple[mr.PagedDecodeSegment, ...],
         logits: mx.array,
-        scheduler_output: SimpleNamespace,
+        scheduler_output: SchedulerOutput,
         target_hidden_states: mx.array | None = None,
     ) -> None:
         batch = mr._ExecutionBatch()
         batch.paged_decode_reqs = decode_reqs
+        controller = runner._spec_decode_controller
+        decode_segments = controller.build_decode_segments(
+            decode_reqs,
+            controller.active_spec_decode_tokens(scheduler_output),
+            runner._paged_request_seq_lens,
+        )
+        ends = [0, *(s.start_row + s.num_query_tokens for s in decode_segments)]
         runner._execute_model_state = mr._PagedForwardState(
             batch=batch,
             prefill_reqs=[],
@@ -608,18 +592,10 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             scheduler_output=scheduler_output,
             logits=logits,
             target_hidden_states=target_hidden_states,
-            cu_seqlens=[
-                0,
-                *[s.start_row + s.num_query_tokens for s in decode_segments],
-            ],
-            # Decode-only batches need every row, so the logits layout matches
-            # the packed one whether or not selection is available.
-            logits_cu_seqlens=[
-                0,
-                *[s.start_row + s.num_query_tokens for s in decode_segments],
-            ],
+            cu_seqlens=ends,
+            logits_cu_seqlens=ends,
             decode_segments=decode_segments,
-            num_decode_tokens=sum(s.num_query_tokens for s in decode_segments),
+            num_decode_tokens=ends[-1],
             mm_prefill_deltas={},
         )
 
@@ -1057,15 +1033,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner = self._make_runner()
         req_state = self._make_state([1, 6])
         decode_reqs = [("r0", req_state)]
-        segment = mr.PagedDecodeSegment(
-            req_id="r0",
-            input_token_ids=(6, 7, 8),
-            start_row=0,
-            num_query_tokens=3,
-            draft_token_ids=(7, 8),
-            cache_start_pos=1,
-            block_ids=((0,),),
-        )
         scheduler_output = self._make_scheduler_output(
             {"r0": 3},
             {"r0": [7, 8]},
@@ -1073,7 +1040,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         self._install_paged_state(
             runner,
             decode_reqs,
-            (segment,),
             self._make_logits([7, 8, 9]),
             scheduler_output,
         )
@@ -1120,16 +1086,8 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner._model_adapter = Adapter()
         runner._drafter = Gemma4MTPProposer(runner)
         req_state = self._make_state([1, 6])
+        req_state.block_ids = [[0]]
         decode_reqs = [("r0", req_state)]
-        segment = mr.PagedDecodeSegment(
-            req_id="r0",
-            input_token_ids=(6, 7),
-            start_row=0,
-            num_query_tokens=2,
-            draft_token_ids=(7,),
-            cache_start_pos=1,
-            block_ids=((0,),),
-        )
         scheduler_output = self._make_scheduler_output(
             {"r0": 2},
             {"r0": [7]},
@@ -1138,7 +1096,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         self._install_paged_state(
             runner,
             decode_reqs,
-            (segment,),
             self._make_logits([7, 9]),
             scheduler_output,
             target_hidden_states=mx.array([[1.0, 0.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0]]),
@@ -1195,15 +1152,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner._drafter = Gemma4MTPProposer(runner)
         req_state = self._make_state([1, 6])
         decode_reqs = [("r0", req_state)]
-        segment = mr.PagedDecodeSegment(
-            req_id="r0",
-            input_token_ids=(6,),
-            start_row=0,
-            num_query_tokens=1,
-            draft_token_ids=(),
-            cache_start_pos=1,
-            block_ids=((0,),),
-        )
         scheduler_output = self._make_scheduler_output(
             {"r0": 1},
             {},
@@ -1212,7 +1160,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         self._install_paged_state(
             runner,
             decode_reqs,
-            (segment,),
             self._make_logits([9]),
             scheduler_output,
             target_hidden_states=mx.array([[1.0, 0.0, 0.0, 0.0]]),
@@ -1308,15 +1255,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner = self._make_runner()
         req_state = self._make_state([1, 6])
         decode_reqs = [("r0", req_state)]
-        segment = mr.PagedDecodeSegment(
-            req_id="r0",
-            input_token_ids=(6, 7, 8),
-            start_row=0,
-            num_query_tokens=3,
-            draft_token_ids=(7, 8),
-            cache_start_pos=1,
-            block_ids=((0,),),
-        )
         scheduler_output = self._make_scheduler_output(
             {"r0": 3},
             {"r0": [7, 8]},
@@ -1329,7 +1267,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         self._install_paged_state(
             runner,
             decode_reqs,
-            (segment,),
             logits,
             scheduler_output,
         )
@@ -1342,103 +1279,30 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert req_state.generated_tokens == 3
         assert runner._paged_request_seq_lens["r0"] == 3
 
-    def test_mixed_batch_keeps_plain_decode_request(self) -> None:
+    @pytest.mark.parametrize(
+        "temperature,native", [(0.0, False), (0.7, False), (0.7, True)]
+    )
+    def test_plain_decode_alongside_drafts(self, temperature, native) -> None:
         runner = self._make_runner()
-        draft_state = self._make_state([1, 6])
-        plain_state = self._make_state([2, 3])
-        decode_reqs = [("draft", draft_state), ("plain", plain_state)]
-        segments = (
-            mr.PagedDecodeSegment(
-                req_id="draft",
-                input_token_ids=(6, 7),
-                start_row=0,
-                num_query_tokens=2,
-                draft_token_ids=(7,),
-                cache_start_pos=1,
-                block_ids=((0,),),
-            ),
-            mr.PagedDecodeSegment(
-                req_id="plain",
-                input_token_ids=(3,),
-                start_row=2,
-                num_query_tokens=1,
-                draft_token_ids=(),
-                cache_start_pos=1,
-                block_ids=((1,),),
-            ),
-        )
-        scheduler_output = self._make_scheduler_output(
-            {"draft": 2, "plain": 1},
-            {"draft": [7]},
-        )
+        runner._native_sampling_enabled = native
+        runner._sampler = Sampler()
+        draft = self._make_state([1, 6])
+        plain = self._make_state([2, 3], temperature=temperature)
+        plain.sampling_params.top_k = 1
         self._install_paged_state(
             runner,
-            decode_reqs,
-            segments,
+            [("draft", draft), ("plain", plain)],
             self._make_logits([7, 9, 4]),
-            scheduler_output,
+            self._make_scheduler_output({"draft": 2, "plain": 1}, {"draft": [7]}),
         )
 
-        output = runner.sample_tokens(grammar_output=None)
+        output = runner.sample_tokens(None)
 
-        assert output is not None
         assert output.req_ids == ["draft", "plain"]
         assert output.sampled_token_ids == [[7, 9], [4]]
-        assert draft_state.token_ids == [1, 6, 7, 9]
-        assert plain_state.token_ids == [2, 3, 4]
-
-    @pytest.mark.parametrize("native_sampling", [False, True])
-    def test_mixed_batch_routes_plain_request_through_sampler(
-        self, native_sampling: bool
-    ) -> None:
-        runner = self._make_runner()
-        runner._native_sampling_enabled = native_sampling
-        runner.vllm_config.speculative_config = SimpleNamespace(method="ngram")
-        runner._drafter = Mock()
-        runner._drafter.propose.return_value = None
-        runner._sampler = Mock(spec=Sampler)
-        runner._sampler.forward.side_effect = Sampler().forward
-        draft_state = self._make_state([1, 6])
-        plain_state = self._make_state([2, 3], temperature=0.7)
-        plain_state.sampling_params.top_k = 1
-        decode_reqs = [("draft", draft_state), ("plain", plain_state)]
-        segments = (
-            mr.PagedDecodeSegment(
-                req_id="draft",
-                input_token_ids=(6, 7),
-                start_row=0,
-                num_query_tokens=2,
-                draft_token_ids=(7,),
-                cache_start_pos=1,
-                block_ids=((0,),),
-            ),
-            mr.PagedDecodeSegment(
-                req_id="plain",
-                input_token_ids=(3,),
-                start_row=2,
-                num_query_tokens=1,
-                draft_token_ids=(),
-                cache_start_pos=1,
-                block_ids=((1,),),
-            ),
-        )
-        scheduler_output = self._make_scheduler_output(
-            {"draft": 2, "plain": 1},
-            {"draft": [7]},
-        )
-        self._install_paged_state(
-            runner,
-            decode_reqs,
-            segments,
-            self._make_logits([7, 9, 4]),
-            scheduler_output,
-        )
-        output = runner.sample_tokens(grammar_output=None)
-
-        assert output is not None
-        assert output.sampled_token_ids == [[7, 9], [4]]
-        assert runner._sampler.forward.call_count == int(not native_sampling)
-        assert runner._native_sampling_step == int(native_sampling)
+        assert draft.token_ids == [1, 6, 7, 9]
+        assert plain.token_ids == [2, 3, 4]
+        assert runner._native_sampling_step == int(native)
 
     def test_prompt_logprobs_decode_stays_native(self, monkeypatch) -> None:
         monkeypatch.setenv("VLLM_METAL_DECODE_PIPELINE", "1")
@@ -1457,273 +1321,184 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         assert decision.eligible
 
-    @pytest.mark.parametrize(
-        "blocker",
-        [
-            "eligible",
-            "eligible_mixed",
-            "mixed_decode_fallback",
-            "mixed_prefill_fallback",
-            "speculative_mixed",
-            "grammar_output",
-            "structured_output",
-        ],
-    )
-    def test_sync_native_sampling_respects_runner_exclusions(self, blocker) -> None:
-        """Only native sub-batches consume a key, respecting runner exclusions."""
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_mixed_decode_applies_grammar_before_min_tokens(self, enabled) -> None:
         runner = self._make_runner()
-        runner._native_sampling_enabled = True
-        expected_steps = 1
-        runner._sampler = Mock(spec=Sampler)
-        runner._sampler.forward.side_effect = Sampler().forward
-        state = self._make_state([1, 6], temperature=0.7)
-        segment = mr.PagedDecodeSegment(
-            req_id="r0",
-            input_token_ids=(6,),
-            start_row=0,
-            num_query_tokens=1,
-            draft_token_ids=(),
-            cache_start_pos=1,
-            block_ids=((0,),),
-        )
-        scheduler_output = self._make_scheduler_output(
-            {"r0": 1}, {}, num_spec_tokens_to_schedule=0
-        )
-        scheduler_output.has_structured_output_requests = blocker == "structured_output"
-        grammar_output = None
-        if blocker == "speculative_mixed":
-            runner.vllm_config.speculative_config = SimpleNamespace(method="ngram")
-            runner._drafter = Mock()
-            runner._drafter.propose.return_value = None
-        elif blocker == "grammar_output":
-            grammar_output = self._make_grammar_output(["r0"], 4)
+        runner._native_sampling_enabled = enabled
+        runner._sampler = Sampler()
+
+        def state(temperature, seed=None):
+            params = SamplingParams(
+                temperature=temperature,
+                seed=seed,
+                top_k=1,
+                min_tokens=2,
+                stop_token_ids=[5],
+                structured_outputs=StructuredOutputsParams(regex="[0-9]+"),
+            )
+            return mr.RequestState(
+                [1, 2],
+                1,
+                params,
+                generator=create_request_generator(params),
+                generated_tokens=1,
+            )
+
+        seeded = state(1.0, 42)
+        before = seeded.generator.get_state()
+        reqs = [("random", state(1.0)), ("seeded", seeded), ("greedy", state(0.0))]
+        scheduled = self._make_scheduler_output({rid: 1 for rid, _ in reqs}, {}, 0)
+        scheduled.has_structured_output_requests = True
+        logits = self._make_logits([0, 0, 0])
+        logits[:, :, 5] = 8
         self._install_paged_state(
             runner,
-            [("r0", state)],
-            (segment,),
-            self._make_logits([4]),
-            scheduler_output,
+            reqs,
+            logits,
+            scheduled,
         )
-        mixed = blocker in (
-            "eligible_mixed",
-            "speculative_mixed",
-            "mixed_decode_fallback",
-            "mixed_prefill_fallback",
+
+        # Only the seeded row has no legal alternative to the stop token.
+        grammar = GrammarOutput(
+            ["greedy", "random", "seeded"],
+            np.array([[1 << 9], [(1 << 5) | (1 << 7)], [1 << 5]], dtype=np.int32),
         )
-        fully_native = blocker in ("eligible", "eligible_mixed", "speculative_mixed")
-        if mixed:
-            state.sampling_params.top_k = 1
-            if blocker == "mixed_decode_fallback":
-                state.sampling_params.presence_penalty = 0.5
-            prefill = mr.PrefillRequest(
-                req_id="p0",
-                token_ids=[5],
-                block_ids=[[1]],
-                prompt_len=1,
-                start_pos=0,
-                full_prompt_token_ids=None,
-            )
-            scheduler_output.num_scheduled_tokens["p0"] = 1
-            scheduler_output.total_num_scheduled_tokens += 1
-            paged_state = runner._execute_model_state
-            output_idx = paged_state.batch.add_output("p0", [])
-            paged_state.batch.paged_prefill_entries = [
-                mr._PendingPrefillEntry(output_idx, prefill, "final")
-            ]
-            admit_prefill_request(
-                runner,
-                prefill,
-                SamplingParams(
-                    temperature=0.7,
-                    top_k=1,
-                    presence_penalty=0.5
-                    if blocker == "mixed_prefill_fallback"
-                    else 0.0,
-                ),
-            )
-            runner._execute_model_state = paged_state._replace(
-                prefill_reqs=[prefill],
-                logits=self._make_logits([4, 7]),
-                cu_seqlens=[0, 1, 2],
-                logits_cu_seqlens=[0, 1, 2],
-            )
-            if fully_native:
-                expected_steps = 2
+        output = runner.sample_tokens(grammar)
+        assert output.sampled_token_ids == [[7], [5], [9]]
+        assert runner._native_sampling_step == int(enabled)
+        assert seeded.generator.get_state().equal(before) == enabled
 
-        batch, _ = runner._sample_paged_batch(grammar_output)
-
-        assert len(state.token_ids) == 3
-        assert 0 <= state.token_ids[-1] < 16
-        if fully_native:
-            runner._sampler.forward.assert_not_called()
-        else:
-            runner._sampler.forward.assert_called_once()
-        if blocker == "eligible" or mixed:
-            assert runner._native_sampling_step == expected_steps
-        else:
-            assert runner._native_sampling_step == 0
-        if mixed:
-            output = batch.to_model_runner_output()
-            assert output.req_ids == ["p0", "r0"]
-            assert output.sampled_token_ids == [[7], [4]]
-            assert state.token_ids == [1, 6, 4]
-            assert runner._request_states["p0"].token_ids == [5, 7]
-            if not fully_native:
-                torch_logits = runner._sampler.forward.call_args.args[0]
-                assert torch_logits.argmax(dim=-1).tolist() == [
-                    4 if blocker == "mixed_decode_fallback" else 7
-                ]
-
-    @pytest.mark.parametrize("draft_temperature", [0.0, 0.7])
-    def test_structured_output_plain_spec_decode_request_is_allowed(
-        self, draft_temperature: float
+    @pytest.mark.parametrize("fallback", [None, "decode", "prefill"])
+    def test_masked_decode_and_final_prefill_choose_samplers_independently(
+        self, fallback
     ) -> None:
         runner = self._make_runner()
         runner._native_sampling_enabled = True
+        runner._sampler = Sampler()
+
+        def params(phase):
+            return SamplingParams(
+                temperature=0.7,
+                top_k=1,
+                repetition_penalty=2.0 if phase == fallback else 1.0,
+                structured_outputs=StructuredOutputsParams(regex="[0-9]+"),
+            )
+
+        state = mr.RequestState([1, 6], 1, params("decode"), generated_tokens=1)
+        reqs = [("d", state)]
+        prefill = mr.PrefillRequest("p", [5], [[1]], 1, 0, [5])
+        admit_prefill_request(runner, prefill, params("prefill"))
+        batch = mr._ExecutionBatch()
+        batch.paged_decode_reqs = reqs
+        batch.paged_prefill_entries = [
+            mr._PendingPrefillEntry(batch.add_output("p", []), prefill, "final")
+        ]
+        scheduled = self._make_scheduler_output(
+            {"d": 1, "p": 1}, {}, num_spec_tokens_to_schedule=0
+        )
+        scheduled.has_structured_output_requests = True
+        # Repetition penalizes the last generated token or the prompt token.
+        logits = self._make_logits([0, 0])
+        logits[0, 0, 6], logits[0, 0, 4] = 4, 3
+        logits[0, 1, 5], logits[0, 1, 7] = 4, 3
+        runner._execute_model_state = mr._PagedForwardState(
+            batch=batch,
+            prefill_reqs=[prefill],
+            decode_reqs=reqs,
+            scheduler_output=scheduled,
+            logits=logits,
+            target_hidden_states=None,
+            cu_seqlens=[0, 1, 2],
+            logits_cu_seqlens=[0, 1, 2],
+            decode_segments=runner._spec_decode_controller.build_decode_segments(
+                reqs, {}, {}
+            ),
+            num_decode_tokens=1,
+            mm_prefill_deltas={},
+        )
+        grammar = GrammarOutput(
+            ["p", "d"],
+            np.array([[(1 << 5) | (1 << 7)], [(1 << 4) | (1 << 6)]], dtype=np.int32),
+        )
+        output = runner.sample_tokens(grammar)
+        prefill_token = 7 if fallback == "prefill" else 5
+        decode_token = 4 if fallback == "decode" else 6
+        assert output.req_ids == ["p", "d"]
+        assert output.sampled_token_ids == [[prefill_token], [decode_token]]
+        assert state.token_ids == [1, 6, decode_token]
+        assert runner._request_states["p"].token_ids == [5, prefill_token]
+        assert runner._native_sampling_step == (2 if fallback is None else 1)
+
+    @pytest.mark.parametrize("draft_temperature", [0.0, 0.7])
+    def test_masked_draws_before_and_after_drafted_rows(
+        self, draft_temperature
+    ) -> None:
+        runner = self._make_runner()
+        runner._native_sampling_enabled = True
+        runner._sampler = Sampler()
         runner._spec_decode_controller = SpeculativeDecodeController(
             runner._next_native_sample_key
         )
-        structured_state = self._make_state([1, 6])
-        draft_state = self._make_state([2, 3], temperature=draft_temperature)
-        draft_state.sampling_params.top_k = 1 if draft_temperature else 0
-        decode_reqs = [("structured", structured_state), ("draft", draft_state)]
-        segments = (
-            mr.PagedDecodeSegment(
-                req_id="structured",
-                input_token_ids=(6,),
-                start_row=0,
-                num_query_tokens=1,
-                draft_token_ids=(),
-                cache_start_pos=1,
-                block_ids=((0,),),
-            ),
-            mr.PagedDecodeSegment(
-                req_id="draft",
-                input_token_ids=(3, 7),
-                start_row=1,
-                num_query_tokens=2,
-                draft_token_ids=(7,),
-                cache_start_pos=1,
-                block_ids=((1,),),
-            ),
+        runner._structured_output_applier = MetalStructuredOutputApplier(mask_stride=2)
+        first = self._make_state([1, 6], temperature=0.7)
+        last = self._make_state([2, 3])
+        for state in (first, last):
+            state.sampling_params.structured_outputs = StructuredOutputsParams(
+                regex="[0-9]+"
+            )
+        draft = self._make_state([3, 4], temperature=draft_temperature)
+        draft.sampling_params.top_k = 1 if draft_temperature else 0
+        reqs = [("first", first), ("draft", draft), ("last", last)]
+        drafts = {"draft": [7]}
+        scheduled = self._make_scheduler_output(
+            {"first": 1, "draft": 2, "last": 1}, drafts
         )
-        scheduler_output = self._make_scheduler_output(
-            {"structured": 1, "draft": 2},
-            {"draft": [7]},
-        )
+        scheduled.has_structured_output_requests = True
         self._install_paged_state(
             runner,
-            decode_reqs,
-            segments,
-            self._make_logits([0, 7, 9]),
-            scheduler_output,
+            reqs,
+            self._make_logits([0, 7, 9, 0]),
+            scheduled,
+        )
+        grammar = GrammarOutput(
+            ["last", "first"], np.array([[1 << 5], [0], [1 << 6], [0]], dtype=np.int32)
         )
 
-        output = runner.sample_tokens(
-            grammar_output=self._make_grammar_output(["structured"], 5),
-        )
+        output = runner.sample_tokens(grammar)
 
-        assert output is not None
-        assert output.req_ids == ["structured", "draft"]
-        assert output.sampled_token_ids == [[5], [7, 9]]
-        assert structured_state.token_ids == [1, 6, 5]
-        assert draft_state.token_ids == [2, 3, 7, 9]
-
-    def test_structured_output_after_spec_decode_uses_segment_start_row(self) -> None:
-        runner = self._make_runner()
-        draft_state = self._make_state([1, 6])
-        structured_state = self._make_state([2, 3])
-        decode_reqs = [("draft", draft_state), ("structured", structured_state)]
-        segments = (
-            mr.PagedDecodeSegment(
-                req_id="draft",
-                input_token_ids=(6, 7),
-                start_row=0,
-                num_query_tokens=2,
-                draft_token_ids=(7,),
-                cache_start_pos=1,
-                block_ids=((0,),),
-            ),
-            mr.PagedDecodeSegment(
-                req_id="structured",
-                input_token_ids=(3,),
-                start_row=2,
-                num_query_tokens=1,
-                draft_token_ids=(),
-                cache_start_pos=1,
-                block_ids=((1,),),
-            ),
-        )
-        scheduler_output = self._make_scheduler_output(
-            {"draft": 2, "structured": 1},
-            {"draft": [7]},
-        )
-        self._install_paged_state(
-            runner,
-            decode_reqs,
-            segments,
-            self._make_logits([7, 9, 0]),
-            scheduler_output,
-        )
-
-        output = runner.sample_tokens(
-            grammar_output=self._make_grammar_output(["structured"], 5),
-        )
-
-        assert output is not None
-        assert output.req_ids == ["draft", "structured"]
-        assert output.sampled_token_ids == [[7, 9], [5]]
-        assert draft_state.token_ids == [1, 6, 7, 9]
-        assert structured_state.token_ids == [2, 3, 5]
+        assert output.sampled_token_ids == [[6], [7, 9], [5]]
+        assert draft.token_ids == [3, 4, 7, 9]
+        assert last.token_ids == [2, 3, 5]
+        assert runner._native_sampling_step == 1 + int(draft_temperature > 0)
 
     def test_structured_output_masks_same_request_spec_decode_rows(self) -> None:
         runner = self._make_runner()
-        # One speculative token: each structured request owns two bitmask rows.
         runner._structured_output_applier = MetalStructuredOutputApplier(mask_stride=2)
-        req_state = self._make_state([1, 6])
-        decode_reqs = [("r0", req_state)]
-        segment = mr.PagedDecodeSegment(
-            req_id="r0",
-            input_token_ids=(6, 7),
-            start_row=0,
-            num_query_tokens=2,
-            draft_token_ids=(7,),
-            cache_start_pos=1,
-            block_ids=((0,),),
+        state = self._make_state([1, 6])
+        state.sampling_params.structured_outputs = StructuredOutputsParams(
+            regex="[0-9]+"
         )
-        scheduler_output = self._make_scheduler_output(
-            {"r0": 2},
-            {"r0": [7]},
-        )
+        reqs = [("r0", state)]
+        drafts = {"r0": [7]}
+        scheduled = self._make_scheduler_output({"r0": 2}, drafts)
+        scheduled.has_structured_output_requests = True
         self._install_paged_state(
             runner,
-            decode_reqs,
-            (segment,),
+            reqs,
             self._make_logits([0, 0]),
-            scheduler_output,
+            scheduled,
         )
+        grammar = GrammarOutput(["r0"], np.array([[1 << 7], [1 << 9]], dtype=np.int32))
 
-        output = runner.sample_tokens(
-            grammar_output=self._make_grammar_rows(["r0"], [7, 9]),
-        )
+        output = runner.sample_tokens(grammar)
 
-        assert output is not None
         assert output.sampled_token_ids == [[7, 9]]
-        assert req_state.token_ids == [1, 6, 7, 9]
+        assert state.token_ids == [1, 6, 7, 9]
 
     def test_rejects_sampled_drafts_without_native_sampling(self) -> None:
         runner = self._make_runner()
         req_state = self._make_state([1, 6], temperature=0.7)
         decode_reqs = [("r0", req_state)]
-        segment = mr.PagedDecodeSegment(
-            req_id="r0",
-            input_token_ids=(6, 7),
-            start_row=0,
-            num_query_tokens=2,
-            draft_token_ids=(7,),
-            cache_start_pos=1,
-            block_ids=((0,),),
-        )
         scheduler_output = self._make_scheduler_output(
             {"r0": 2},
             {"r0": [7]},
@@ -1731,7 +1506,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         self._install_paged_state(
             runner,
             decode_reqs,
-            (segment,),
             self._make_logits([7, 9]),
             scheduler_output,
         )

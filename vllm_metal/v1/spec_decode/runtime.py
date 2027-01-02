@@ -78,6 +78,14 @@ class SpeculativeDecodeController:
     ) -> None:
         self._next_native_rng_key = next_native_rng_key
 
+    def _can_verify(self, params: SamplingParams) -> bool:
+        # Sampled grammars can use native draws without opting into drafting.
+        return NativeSamplingPlan.supports(
+            params,
+            allow_random=self._next_native_rng_key is not None
+            and params.structured_outputs is None,
+        )
+
     @staticmethod
     def active_spec_decode_tokens(
         scheduler_output: SchedulerOutput,
@@ -164,10 +172,7 @@ class SpeculativeDecodeController:
                     f"token accounting for {req_id!r}: expected "
                     f"{expected_num_scheduled}, got {actual_num_scheduled}"
                 )
-            if not NativeSamplingPlan.supports(
-                request_by_id[req_id].sampling_params,
-                allow_random=self._next_native_rng_key is not None,
-            ):
+            if not self._can_verify(request_by_id[req_id].sampling_params):
                 raise NotImplementedError(_UNSUPPORTED_SAMPLING)
 
     def build_decode_segments(
@@ -288,9 +293,7 @@ class SpeculativeDecodeController:
             or not params.stop_token_ids_set.isdisjoint(sampled_ids)
         ):
             return 0
-        if not NativeSamplingPlan.supports(
-            params, allow_random=self._next_native_rng_key is not None
-        ):
+        if not self._can_verify(params):
             return 0
         return limit
 
